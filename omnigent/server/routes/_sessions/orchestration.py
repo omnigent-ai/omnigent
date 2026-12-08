@@ -2739,8 +2739,9 @@ def _context_labels_from_turn_usage(
     claude-native ``external_session_usage`` path writes, so the web context
     ring renders identically: the numerator
     (:data:`_LAST_CONTEXT_TOKENS_LABEL_KEY`) from ``context_tokens`` and the
-    denominator (:data:`_LAST_CONTEXT_WINDOW_LABEL_KEY`) from the model's
-    catalog window. This is what lets a model-unpinned claude-sdk session show a
+    denominator (:data:`_LAST_CONTEXT_WINDOW_LABEL_KEY`) from the harness's
+    ``usage.context_window``, else the observed model's catalog window. The
+    model fallback is what lets a model-unpinned claude-sdk session show a
     context ring at all — it has no spec model to size the window from.
 
     Returns an empty dict when the turn reports no ``context_tokens`` (a native
@@ -2756,8 +2757,11 @@ def _context_labels_from_turn_usage(
     if not isinstance(context_tokens, int) or context_tokens < 0:
         return {}
     labels: dict[str, str] = {_LAST_CONTEXT_TOKENS_LABEL_KEY: str(context_tokens)}
+    reported_window = resp_usage.get("context_window")
     model = resp_usage.get("model")
-    if isinstance(model, str) and model:
+    if isinstance(reported_window, int) and reported_window > 0:
+        labels[_LAST_CONTEXT_WINDOW_LABEL_KEY] = str(reported_window)
+    elif isinstance(model, str) and model:
         from omnigent.llms.context_window import get_model_context_window
 
         try:
@@ -11588,10 +11592,11 @@ async def _relay_runner_stream_once(
                             # Persist the context-window indicator labels for an
                             # in-process turn (claude-sdk / openai-agents / pi):
                             # numerator from usage.context_tokens, denominator
-                            # from the observed model's window. This is the only
-                            # path that gives a model-unpinned claude-sdk session
-                            # a context ring — it has no spec model to size the
-                            # window from — and mirrors the labels the native
+                            # from usage.context_window or the observed model's
+                            # window. The model fallback is the only path that
+                            # gives a model-unpinned claude-sdk session a context
+                            # ring — it has no spec model to size the window
+                            # from — and mirrors the labels the native
                             # external_session_usage path writes. Empty (a no-op)
                             # for a turn without context_tokens, so native
                             # terminal harnesses (which post their own usage) are

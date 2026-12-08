@@ -713,6 +713,33 @@ def _resolve_replay_context_window(
     return window if window and window > 0 else DEFAULT_CONTEXT_WINDOW
 
 
+def _configured_context_window(
+    declared_window: int | None, model: str | None, model_override: str | None
+) -> int | None:
+    """
+    Resolve the context window the session's configuration states, if any.
+
+    The CLI reports its model without the ``[1m]`` marker, so a window looked up
+    from that report misses both a declared window and the 1M context beta.
+
+    :param declared_window: The spec's ``executor.context_window``, or ``None``.
+    :param model: The turn's launch model, e.g. ``"claude-sonnet-4-5[1m]"``.
+    :param model_override: The session's model override, which takes
+        precedence over the declared window.
+    :returns: The window in tokens, or ``None`` when the configuration states
+        neither an applicable declared window nor a ``[1m]`` model.
+    """
+    from omnigent.onboarding.providers import split_anthropic_1m_context_marker
+
+    effective_model = model_override or model
+    declares_window = declared_window is not None and model_override is None
+    if not declares_window and not (
+        effective_model and split_anthropic_1m_context_marker(effective_model)[1]
+    ):
+        return None
+    return _resolve_replay_context_window(declared_window, model, model_override)
+
+
 def _render_prior_message(message: Message) -> list[_JsonObject]:
     """
     Render one prior message as role-labelled blocks for the history replay.
@@ -4274,6 +4301,7 @@ class ClaudeSDKExecutor(Executor):
         # concrete model (spec > provider default > catalog default) before
         # spawning, so no ``databricks-*`` default is injected there.
         model = cfg.model or await self._spec_or_default_model()
+        configured_window = _configured_context_window(self._context_window, model, cfg.model)
 
         # Build env: Databricks gateway settings derived from profile-backed
         # creds. CLAUDECODE removal happens around the subprocess spawn in
@@ -5094,6 +5122,8 @@ class ClaudeSDKExecutor(Executor):
         # it runs.
         if turn_usage is None:
             turn_usage = _usage_from_observed_call(last_call_usage, observed_model or model)
+        if turn_usage is not None and configured_window is not None:
+            turn_usage["context_window"] = configured_window
         if client_state is not None and (turn_usage is not None or compaction_occurred):
             # Compaction makes an older reading stale.
             client_state.last_context_tokens = (

@@ -7314,6 +7314,70 @@ async def test_assistant_message_model_flows_to_turn_usage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "declared_window", "model_override", "expected_window"),
+    [
+        ("claude-sonnet-4-5[1m]", None, None, 1_000_000),
+        ("claude-sonnet-4-5", 1_000_000, None, 1_000_000),
+        ("claude-sonnet-4-5", 1_000_000, "claude-haiku-4-5", None),
+        ("claude-sonnet-4-5", None, "claude-sonnet-4-5[1m]", 1_000_000),
+        ("claude-sonnet-4-5", None, None, None),
+    ],
+)
+async def test_turn_usage_reports_the_configured_context_window(
+    model, declared_window, model_override, expected_window, monkeypatch
+) -> None:
+    """Usage carries the window the session configures, which the CLI's model report drops."""
+    from claude_agent_sdk.types import ClaudeAgentOptions as SDKClaudeAgentOptions
+    from claude_agent_sdk.types import ResultMessage as SDKResultMessage
+    from claude_agent_sdk.types import StreamEvent as SDKStreamEvent
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
+
+    class _AsstMsg:
+        def __init__(self) -> None:
+            self.content: list[object] = []
+            self.model = "claude-sonnet-4-5"
+
+    class _FakeSDK(_sdk_types()):
+        AssistantMessage = _AsstMsg
+        StreamEvent = SDKStreamEvent
+        ResultMessage = SDKResultMessage
+        ClaudeAgentOptions = SDKClaudeAgentOptions
+
+        class ClaudeSDKClient(_SDKClient):
+            async def receive_response(self):  # type: ignore[no-untyped-def]
+                yield _AsstMsg()
+                yield SDKResultMessage(
+                    subtype="result",
+                    session_id="s1",
+                    result="hi",
+                    total_cost_usd=0.0,
+                    duration_ms=1,
+                    duration_api_ms=1,
+                    is_error=False,
+                    num_turns=1,
+                    usage={"input_tokens": 100, "output_tokens": 50},
+                )
+
+    executor = ClaudeSDKExecutor(model=model, context_window=declared_window)
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
+        events = [
+            e
+            async for e in executor.run_turn(
+                [{"role": "user", "content": "hi"}], [], "", ExecutorConfig(model=model_override)
+            )
+        ]
+
+    turn = next(e for e in events if isinstance(e, TurnComplete))
+    assert turn.usage is not None
+    assert turn.usage["model"] == "claude-sonnet-4-5"
+    assert turn.usage.get("context_window") == expected_window
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_result_message_usage_none_yields_turn_complete_without_usage() -> None:
     """When ``ResultMessage.usage`` is ``None``, ``TurnComplete.usage`` is ``None``.
