@@ -26,7 +26,7 @@ def test_role_wake_holds_table_round_trips_and_reruns(tmp_path: Path) -> None:
         ]
         with engine.begin() as conn:
             cfg.attributes["connection"] = conn
-            command.downgrade(cfg, "38e0276b368c")
+            command.downgrade(cfg, "e669ed1d6da3")
         assert _TABLE not in sa.inspect(engine).get_table_names()
 
         # A run interrupted after MySQL committed the table: running it again keeps it.

@@ -1,7 +1,7 @@
 """Hold routine ticket turns for a project's roles until its digest interval is up.
 
 Revision ID: 303e10537cb3
-Revises: 38e0276b368c
+Revises: e669ed1d6da3
 
 Adds the ``project_role_wake_holds`` table. With a project's ``role_wake_digest``
 setting on, routine turns for a role wait here and go out together as one turn. Nothing
@@ -26,7 +26,7 @@ from omnigent.db.compression import CompressedText
 from omnigent.db.db_models import Uuid16
 
 revision: str = "303e10537cb3"
-down_revision: str | None = "38e0276b368c"
+down_revision: str | None = "e669ed1d6da3"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 
