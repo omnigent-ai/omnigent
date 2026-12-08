@@ -288,7 +288,7 @@ const AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n";
 
 // The opening of a note that starts with its run time, as unattended_run_note sends it.
 const AUTOMATION_CONTEXT_OPENING =
-  /\n\n<omnigent-automation-context>\n(?:Run time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n)?$/;
+  /\n\n<omnigent-automation-context>\n(?:(?:Run time|Scheduled occurrence time): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n)?$/;
 
 /** Hide only a canonical suffix; arbitrary text inside matching tags stays visible. */
 export function stripAutomationContext(text: string): string {

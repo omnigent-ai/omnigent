@@ -853,25 +853,54 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("identity", ["pending", "stable_id", "input_stable_id"])
 async def test_repeated_forward_of_a_queued_or_running_message_is_dropped(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, identity: str, db_uri: str, tmp_path: Path
 ) -> None:
-    """A re-forward under the same pending id reaches the terminal once, not twice.
-
-    The server forwards a message again under its pending id after its own wait
-    for the first forward gives up, while the runner may still hold that first
-    forward. A repeat of the running message, or of one queued behind it, is
-    dropped; the same id after its turn has ended is a new send.
-    """
+    """Native mirroring must not let a lost-ack retry restart an accepted input."""
     monkeypatch.setattr(claude_native_bridge, "post_tools_changed", lambda *_a, **_k: None)
     gate = asyncio.Event()
     app, _pm, harness = _build_native_app(gate)
     running_id = "pending_" + "a" * 32
     queued_id = "pending_" + "b" * 32
 
+    session_id = "11b4a5755857531509b492c3f9a7a1a6"
+    server_client = None
+    if identity != "pending":
+        from omnigent.runtime import pending_inputs
+        from omnigent.runtime.agent_cache import AgentCache
+        from omnigent.server.app import create_app
+        from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+        from omnigent.stores.artifact_store.local import LocalArtifactStore
+        from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+        from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+        from tests.server.helpers import create_test_agent
+
+        artifacts = LocalArtifactStore(str(tmp_path / "mirror-artifacts"))
+        server = create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            artifact_store=artifacts,
+            agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        )
+        server_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server), base_url="http://server"
+        )
+        agent = await create_test_agent(server_client)
+        created = await server_client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        running_id, queued_id = [
+            pending_inputs.record(
+                session_id, [{"type": "input_text", "text": text}], stable_id=token * 32
+            )
+            for text, token in [("1", "a"), ("2", "b")]
+        ]
+
     async def post(client: httpx.AsyncClient, text: str, pending_id: str) -> str:
         response = await client.post(
-            "/v1/sessions/11b4a5755857531509b492c3f9a7a1a6/events",
+            f"/v1/sessions/{session_id}/events",
             json={
                 "type": "message",
                 "role": "user",
@@ -879,6 +908,9 @@ async def test_repeated_forward_of_a_queued_or_running_message_is_dropped(
                 "agent_id": "0c5de81a62eeb73d54466214cf37e5db",
                 "content": [{"type": "input_text", "text": text}],
                 "pending_id": pending_id,
+                **(
+                    {identity: ("a" if text == "1" else "b") * 32} if identity != "pending" else {}
+                ),
             },
         )
         assert response.status_code == 202, response.text
@@ -898,10 +930,36 @@ async def test_repeated_forward_of_a_queued_or_running_message_is_dropped(
         await poll_until_async(lambda: settled(2), timeout_s=budget(5))
         assert harness.turn_latest_texts == ["1", "2"]
 
-        assert await post(client, "1", running_id) == "accepted"
-        await poll_until_async(lambda: settled(3), timeout_s=budget(5))
-
-    assert harness.turn_latest_texts == ["1", "2", "1"]
+        if server_client is not None:
+            try:
+                # The real transcript route persists both echoes and releases pending input IDs.
+                for text in ["1", "2"]:
+                    mirrored = await server_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "external_conversation_item",
+                            "data": {
+                                "item_type": "message",
+                                "item_data": {
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": text}],
+                                },
+                                "response_id": "native-transcript",
+                                "source_id": f"native-transcript:{text}",
+                            },
+                        },
+                    )
+                    assert mirrored.status_code == 202, mirrored.text
+                assert not pending_inputs.snapshot_for(session_id)
+                assert await post(client, "1", running_id) == "duplicate"
+                assert harness.turn_latest_texts == ["1", "2"]
+            finally:
+                await server_client.aclose()
+        else:
+            # Legacy pending-only identities still expire at turn end.
+            assert await post(client, "1", running_id) == "accepted"
+            await poll_until_async(lambda: settled(3), timeout_s=budget(5))
+            assert harness.turn_latest_texts == ["1", "2", "1"]
 
 
 @pytest.mark.asyncio

@@ -974,6 +974,28 @@ class _TakenInputIds(set[str]):
         return stored_id in self.stored
 
 
+@dataclasses.dataclass(frozen=True)
+class _InboxWakeDelivery:
+    trigger_id: str
+    stable_id: str
+    is_rewake: bool
+    notice_key: str
+
+
+def _taken_input_identities(body: Mapping[str, Any]) -> set[str]:
+    """Keep persisted and native stable aliases in the same acceptance index."""
+    identities: set[str] = set()
+    for field, kind in (
+        ("persisted_item_id", "stored"),
+        ("stable_id", "stable"),
+        ("input_stable_id", "stable"),
+    ):
+        value = body.get(field)
+        if isinstance(value, str) and value:
+            identities.add(f"{kind}:{value}")
+    return identities
+
+
 def _history_message_from_body(body: _JsonObject) -> _JsonObject:
     """Preserve the persisted initiating item when recording an incoming message."""
     return {
@@ -1808,7 +1830,7 @@ def create_runner_app(
     # still held a sub-agent result (typically: the server was down when the
     # child finished). The catch-up scan re-attempts these on tunnel reconnect.
     _stranded_wake_parents: set[str] = set()
-    _stranded_wake_kinds: dict[str, tuple[str, bool, int]] = {}
+    _stranded_wake_kinds: dict[str, _InboxWakeDelivery] = {}
     # Single-flight holder for the paced stranded-wake retry loop, so
     # back-to-back reconnects don't stack concurrent retry loops.
     _stranded_wake_retry_task: list[asyncio.Task[None]] = []
@@ -4828,18 +4850,17 @@ def create_runner_app(
     def _remember_taken_input(
         conv_id: str, body: Mapping[str, Any], *, active: bool = False
     ) -> None:
-        stored_id = body.get("persisted_item_id")
-        if isinstance(stored_id, str) and stored_id:
+        for identity in _taken_input_identities(body):
             taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
-            taken.remember(stored_id)
+            taken.remember(identity)
             if active:
-                taken.add(f"stored:{stored_id}")
+                taken.add(identity)
 
     def _forget_refused_input(conv_id: str, body: Mapping[str, Any]) -> None:
         taken = _turn_pending_ids.get(conv_id)
-        stored_id = body.get("persisted_item_id")
-        if taken is not None and isinstance(stored_id, str):
-            taken.stored.pop(stored_id, None)
+        if taken is not None:
+            for identity in _taken_input_identities(body):
+                taken.stored.pop(identity, None)
 
     def _release_taken_turn(conv_id: str) -> None:
         taken = _turn_pending_ids.get(conv_id)
@@ -4879,19 +4900,19 @@ def create_runner_app(
     def _message_already_taken(conv_id: str, body: Mapping[str, Any]) -> bool:
         """Reject a repeated accepted input, without confusing persistence with acceptance."""
         pending_id = body.get("pending_id")
-        stored_id = body.get("persisted_item_id")
+        identities = _taken_input_identities(body)
         taken = _turn_pending_ids.get(conv_id)
         if taken is not None:
-            if isinstance(stored_id, str) and (
-                taken.accepted(stored_id)
-                or (conv_id in _active_turns and f"stored:{stored_id}" in taken)
+            if any(
+                taken.accepted(identity) or (conv_id in _active_turns and identity in taken)
+                for identity in identities
             ):
                 return True
             if conv_id in _active_turns and isinstance(pending_id, str) and pending_id in taken:
                 return True
         return any(
             (isinstance(pending_id, str) and queued.get("pending_id") == pending_id)
-            or (isinstance(stored_id, str) and queued.get("persisted_item_id") == stored_id)
+            or bool(identities & _taken_input_identities(queued))
             for queued in _session_message_buffers.get(conv_id, ())
         )
 
@@ -5727,18 +5748,19 @@ def create_runner_app(
         child_id: str,
         created_by: str | None,
         *,
-        is_rewake: bool = False,
-        stable_id: str,
-        notice_key: str,
+        delivery: _InboxWakeDelivery,
     ) -> None:
         delivered = await _deliver_subagent_wake_post(
-            server_client, parent_id, notice, created_by=created_by, stable_id=stable_id
+            server_client, parent_id, notice, created_by=created_by, stable_id=delivery.stable_id
         )
+        # A delayed reply from an older episode must not clear its recovery wake.
+        if _stranded_wake_kinds.get(parent_id) is not delivery:
+            return
         if delivered:
             _stranded_wake_parents.discard(parent_id)
             _stranded_wake_kinds.pop(parent_id, None)
-            if is_rewake:
-                _last_rewake_notice[parent_id] = notice_key
+            if delivery.is_rewake:
+                _last_rewake_notice[parent_id] = delivery.notice_key
         else:
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.add(parent_id)
@@ -5775,26 +5797,31 @@ def create_runner_app(
         notice_key = f"{notice}:{pending}"
         # Reconnecting retries a failed wake's kind, even when its caller uses the default.
         previous = _stranded_wake_kinds.get(session_id)
-        if previous and previous[0] == trigger_id:
-            identity_kind, identity_pending = previous[1:]
-        else:
-            identity_kind, identity_pending = is_rewake, pending if is_rewake else 0
         if is_rewake and notice_key == _last_rewake_notice.get(session_id):
             return
+        if previous and previous.trigger_id == trigger_id and not is_rewake:
+            delivery = previous
+        else:
+            # Recovery is a new delivery episode; reconnect retries keep this identity.
+            generation = f"recovery:{uuid.uuid4().hex}" if is_rewake else "False:0"
+            delivery = _InboxWakeDelivery(
+                trigger_id=trigger_id,
+                stable_id=uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"inbox-wake:{session_id}:{trigger_id}:{generation}",
+                ).hex,
+                is_rewake=is_rewake,
+                notice_key=notice_key,
+            )
         _subagent_wake_pending.add(session_id)
-        _stranded_wake_kinds[session_id] = (trigger_id, identity_kind, identity_pending)
+        _stranded_wake_kinds[session_id] = delivery
         _wake_task = loop.create_task(
             _post_subagent_wake_notice(
                 session_id,
                 notice,
                 source_id,
                 created_by,
-                is_rewake=identity_kind,
-                notice_key=f"{notice}:{identity_pending}" if identity_kind else notice_key,
-                stable_id=uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    f"inbox-wake:{session_id}:{trigger_id}:{identity_kind}:{identity_pending}",
-                ).hex,
+                delivery=delivery,
             )
         )
         _wake_task.add_done_callback(_background_tasks.discard)

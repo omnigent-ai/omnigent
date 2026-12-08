@@ -846,8 +846,9 @@ async def test_replacement_save_keeps_identity_and_refuses_foreign_or_person_ite
     assert app.state.factory.file_lifecycle._page(project_id, "deleting", limit=10) == []
 
 
+@pytest.mark.parametrize("replacements", [1, 2, 4], ids=["one-swap", "two-swaps", "busy"])
 async def test_content_read_refreshes_metadata_when_replacement_removes_captured_blob(
-    board: Any, monkeypatch: pytest.MonkeyPatch
+    board: Any, monkeypatch: pytest.MonkeyPatch, replacements: int
 ) -> None:
     """A paused real-store read must survive replacement and return the current ETag."""
     import asyncio
@@ -858,34 +859,52 @@ async def test_content_read_refreshes_metadata_when_replacement_removes_captured
     original = _created(await _upload(client, url))
     blobs = _blobs(app)
     get = blobs.get
-    captured, resume = threading.Event(), threading.Event()
+    from tests._helpers.polling import poll_until_async
+
+    captured = [threading.Event() for _ in range(replacements)]
+    resume = [threading.Event() for _ in range(replacements)]
+    reads = 0
 
     def pause_old_read(key: str) -> bytes:
-        if key == original["id"] and not captured.is_set():
-            captured.set()
-            assert resume.wait(10), "The replacement did not release the paused read"
+        nonlocal reads
+        index = reads
+        reads += 1
+        if index < replacements:
+            captured[index].set()
+            assert resume[index].wait(10), "The replacement did not release the paused read"
         return get(key)
 
     monkeypatch.setattr(blobs, "get", pause_old_read)
     reading = asyncio.create_task(client.get(original["url"], headers=AS_ALICE))
     try:
-        assert await asyncio.to_thread(captured.wait, 10)
-        _created(
-            await _upload(
-                client,
-                url,
-                name="revised.txt",
-                content=b"Revised content",
-                content_type="text/plain",
-                replace_id=original["id"],
+        for index in range(replacements):
+            await poll_until_async(
+                lambda index=index: captured[index].is_set() or reading.done(), timeout_s=10
             )
-        )
-        assert not blobs.exists(original["id"])
+            if reading.done():
+                break
+            _created(
+                await _upload(
+                    client,
+                    url,
+                    name="revised.txt",
+                    content=f"Revised content {index}".encode(),
+                    content_type="text/plain",
+                    replace_id=original["id"],
+                )
+            )
+            resume[index].set()
     finally:
-        resume.set()
+        for event in resume:
+            event.set()
         response = await asyncio.wait_for(reading, timeout=10)
-    assert response.status_code == 200, response.text
-    assert response.content == b"Revised content"
+    assert response.status_code == (503 if replacements == 4 else 200), response.text
+    if replacements == 4:
+        assert response.headers["retry-after"] == "1"
+        response = await client.get(original["url"], headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+    assert not blobs.exists(original["id"])
+    assert response.content == f"Revised content {replacements - 1}".encode()
     assert "revised.txt" in response.headers["content-disposition"]
     current = await client.get(original["url"], headers=AS_ALICE)
     assert response.headers["etag"] == current.headers["etag"]

@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import FormParserError
 from starlette.datastructures import FormData, UploadFile
+from starlette.responses import JSONResponse
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files
@@ -246,7 +247,16 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         cached = {"ETag": etag, "Cache-Control": FILE_CONTENT_CACHE_CONTROL}
         if _if_none_match_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=cached)
-        stored, content = await run(request, caller, files.read_file, stored)
+        try:
+            stored, content = await run(request, caller, files.read_file, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.STORAGE_UNAVAILABLE:
+                raise
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"code": exc.code, "message": exc.message}},
+                headers={"Retry-After": "1"},
+            )
         etag = _file_content_etag(stored.blob_key or stored.id)
         cached["ETag"] = etag
         if _if_none_match_matches(request.headers.get("if-none-match"), etag):

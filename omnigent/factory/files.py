@@ -605,14 +605,18 @@ def file_bytes(factory: FactoryRuntime, stored: StoredFile) -> bytes:
 def read_file(
     factory: FactoryRuntime, caller: FactoryCaller, stored: StoredFile
 ) -> tuple[StoredFile, bytes]:
-    """Retry one missing blob against the current authorized project file."""
-    try:
-        return stored, file_bytes(factory, stored)
-    except OmnigentError as exc:
-        if exc.code != ErrorCode.NOT_FOUND:
-            raise
-    current = stored_file(factory, caller, stored.id)
-    return current, file_bytes(factory, current)
+    """Refresh a missing blob up to three times through the authorized project scope."""
+    for attempt in range(4):
+        if attempt:
+            stored = stored_file(factory, caller, stored.id)
+        try:
+            return stored, file_bytes(factory, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.NOT_FOUND:
+                raise
+    raise OmnigentError(
+        "The file changed during the read. Retry the request.", code=ErrorCode.STORAGE_UNAVAILABLE
+    )
 
 
 def is_text(stored: StoredFile) -> bool:
