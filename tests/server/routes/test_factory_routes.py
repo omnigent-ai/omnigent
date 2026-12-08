@@ -316,6 +316,8 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     assert response.status_code == 200, response.text
     assert response.json()["factory_enabled"] is False
     assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["factory_enabled"] is False
+    invalid = await client.get(url, params={"limit": 0}, headers=AS_ALICE)
+    assert invalid.status_code == 422, invalid.text
     assert BOB in checked
     # The allowlist limits only who creates factories: a grantee whose own flag is off
     # still uses a shared one at their level, and the flag above only tells the owner.
