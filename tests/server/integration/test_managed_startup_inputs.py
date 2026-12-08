@@ -213,7 +213,7 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
         authored.append(await save("Scheduled activity"))
     await save("More ticket activity", "ticket_update")
     clock[0] += 60
-    await save("Digest activity", "digest")
+    await save("Stuck tool activity", "stuck_tool_call")
     clock[0] += 86400
     await service._expire_stale(session.id)
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
@@ -287,10 +287,11 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
 
 
 @pytest.mark.parametrize(
-    "fault", ["invalid_ledger", "full_queue", "refused_note", "refused_scheduled_prompt"]
+    "fault",
+    ["invalid_ledger", "full_queue", "refused_note", "refused_scheduled_prompt", "unlisted_kind"],
 )
 async def test_catch_up_failures_leave_authored_inputs_deliverable(
-    auth_app: FastAPI, db_uri: str, fault: str
+    auth_app: FastAPI, db_uri: str, fault: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Real admission and dispatch keep housekeeping faults from hiding a person's input.
     from sqlalchemy import insert
@@ -361,7 +362,9 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
         with scheduled_run_scope(run_log_context(task, run)):
             human = await save(task.prompt)
     else:
-        human = await save("A person's instruction")
+        human = await save(
+            "A person's instruction", "unlisted_kind" if fault == "unlisted_kind" else None
+        )
     if fault == "invalid_ledger":
         with get_or_create_engine(db_uri).begin() as connection:
             connection.execute(
@@ -373,7 +376,7 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
                     updated_at=human.created_at,
                 )
             )
-    elif fault != "refused_scheduled_prompt":
+    elif fault not in ("refused_scheduled_prompt", "unlisted_kind"):
         store.record_automatic_expiry(session.id, trigger=uuid4().hex, since=human.created_at)
         if fault == "full_queue":
             store.append(
@@ -399,6 +402,21 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
         await asyncio.gather(*service._deliveries.values())
         assert store.get_item(session.id, human.id).status == "failed"
         assert any(item.type == "error" for item in store.list_items(session.id).data)
+        if fault == "unlisted_kind":
+            # Unknown producers must retain visible failures and survive the stale window.
+            import time
+
+            assert store.get_item(session.id, human.id).response_id == PENDING_INPUT_RESPONSE_ID
+            assert store.get_automatic_expiry(session.id) is None
+            stale = await save("An unfamiliar automatic update", "unlisted_kind")
+            monkeypatch.setattr(time, "time", lambda: stale.created_at + 3600)
+            await service._housekeeping(auth_app, session.id)
+            assert store.get_item(session.id, stale.id).status == "in_progress"
+            assert [item.id for item in store.list_pending_inputs(session.id)] == [
+                human.id,
+                stale.id,
+            ]
+            assert store.get_automatic_expiry(session.id) is None
         if scheduled is not None and run is not None:
             assert store.get_item(session.id, human.id).response_id == PENDING_INPUT_RESPONSE_ID
             await poll_until_async(lambda: scheduled.get_run(run.id).status == "failed")

@@ -2361,7 +2361,7 @@ async def test_expired_digest_joins_saved_input_catch_up_without_queries_when_di
     if saved:
         await save(batch.text, batch.input_id, "ticket_update")
     clock[0] += 60
-    await save("Scheduled activity", uuid.uuid4().hex, "scheduled_prompt")
+    await save("Stuck tool activity", uuid.uuid4().hex, "stuck_tool_call")
     clock[0] += 3600 if saved else notifications.NO_ROUTER_MAX_AGE_SECONDS
     if saved:
         await inputs._expire_stale(lead)

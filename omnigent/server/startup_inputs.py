@@ -129,6 +129,10 @@ def _settled_startup(conv: Conversation) -> str | None:
     return None
 
 
+# A new automatic kind is kept until it is added here.
+EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call"})
+
+
 def automatic_kind(item: ConversationItem, session_id: str | None = None) -> str | None:
     """What sent a saved input nobody typed, e.g. ``"ticket_update"``, or ``None``."""
     if session_id is not None and item.id == initial_input_id(session_id):
@@ -1282,10 +1286,7 @@ class ManagedStartupInputs:
             _logger.exception("Unable to deliver saved message for session %s", session_id)
             if (context is None or not context.submitted) and automatic_kind(
                 item, session_id
-            ) not in (
-                None,
-                CATCH_UP,
-            ):
+            ) in EXPIRABLE_AUTOMATIC_KINDS:
                 try:
                     await self._expire_automatic(session_id, item)
                     return
@@ -1337,7 +1338,7 @@ class ManagedStartupInputs:
 
     async def _expire_automatic(self, session_id: str, item: ConversationItem) -> bool:
         """Count an unseen automatic input when its saved copy expires."""
-        if automatic_kind(item, session_id) in (None, CATCH_UP):
+        if automatic_kind(item, session_id) not in EXPIRABLE_AUTOMATIC_KINDS:
             return False
         expired = await asyncio.to_thread(
             self.conversations.record_automatic_expiry,
