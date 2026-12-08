@@ -18,13 +18,22 @@ function resizeToContent() {
   resizeFrame = requestAnimationFrame(() => {
     resizeFrame = null;
     window.arcaConnect.resizeToContent({
-      height: document.documentElement.scrollHeight,
+      height: document.body.getBoundingClientRect().height || document.documentElement.scrollHeight,
       phase: document.body.dataset.phase,
     });
   });
 }
 
 void document.fonts?.ready.then(resizeToContent).catch(() => {});
+
+window.addEventListener(
+  "focus",
+  () => {
+    if (document.body.dataset.phase !== "asking") return;
+    requestAnimationFrame(() => confirmBtn.focus({ preventScroll: true }));
+  },
+  { once: true },
+);
 
 window.arcaConnect.onInit(({ serverUrl, command, reason }) => {
   // textContent only: the server URL is remote-influenced data.
@@ -34,11 +43,10 @@ window.arcaConnect.onInit(({ serverUrl, command, reason }) => {
   titleEl.textContent = reconnect
     ? "Reconnect Arca for this preview?"
     : "Connect your Arca instance?";
-  introEl.textContent = reconnect
-    ? "To load this preview, run the command below over "
-    : "This runs the command below over ";
+  introEl.textContent = reconnect ? "To load this preview, allow " : "Allow ";
   confirmBtn.textContent = reconnect ? "Reconnect" : "Connect";
   resizeToContent();
+  confirmBtn.focus({ preventScroll: true });
 });
 
 confirmBtn.addEventListener("click", () => {

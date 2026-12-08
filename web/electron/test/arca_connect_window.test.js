@@ -3,9 +3,12 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
+const vm = require("node:vm");
 const {
   createArcaConnectFlow,
   CONTENT_WIDTH,
+  CONFIRM_CHANNEL,
+  RESIZE_CHANNEL,
   MIN_CONTENT_HEIGHT,
   RUNNING_CONTENT_HEIGHT,
   MAX_CONTENT_HEIGHT,
@@ -23,11 +26,21 @@ function renderConsole(t, { scrollHeight }) {
     },
   );
   t.after(() => dom.window.close());
-  const page = { document: dom.window.document, events: {}, sizes: [] };
+  const page = {
+    document: dom.window.document,
+    events: {},
+    sizes: [],
+    confirmations: 0,
+    cancellations: 0,
+  };
   // Electron supplies this bridge; no remote process is launched by a renderer test.
   dom.window.arcaConnect = {
-    confirm() {},
-    cancel() {},
+    confirm() {
+      page.confirmations += 1;
+    },
+    cancel() {
+      page.cancellations += 1;
+    },
     resizeToContent: (size) => page.sizes.push(size),
   };
   dom.window.Terminal = class Terminal {
@@ -60,14 +73,14 @@ for (const copy of [
     name: "ordinary connection",
     reason: null,
     title: "Connect your Arca instance?",
-    intro: "This runs the command below over ",
+    intro: "Allow ",
     button: "Connect",
   },
   {
     name: "preview reconnect",
     reason: "preview-reconnect",
     title: "Reconnect Arca for this preview?",
-    intro: "To load this preview, run the command below over ",
+    intro: "To load this preview, allow ",
     button: "Reconnect",
   },
 ]) {
@@ -83,6 +96,7 @@ for (const copy of [
     assert.equal(document.getElementById("title").textContent, copy.title);
     assert.equal(document.getElementById("intro").textContent, copy.intro);
     assert.equal(confirm.textContent, copy.button);
+    assert.equal(document.activeElement, confirm);
     assert.equal(sizes.at(-1).height, 360);
     assert.equal(sizes.at(-1).phase, "asking");
     confirm.click();
@@ -103,8 +117,58 @@ for (const copy of [
   });
 }
 
+it("applies the selected appearance through supported style tokens only", (t) => {
+  const { document } = renderConsole(t, { scrollHeight: 360 });
+  const { world, flow } = flowHarness();
+  void flow.run(null, "https://example.test");
+  const entrypoint = path.basename(world.windows[0].options.webPreferences.preload);
+  let bridge;
+  let receive;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../src", entrypoint), "utf8"), {
+    document,
+    CSS: { supports: (_property, value) => !value.includes("invalid") },
+    require(name) {
+      assert.equal(name, "electron");
+      return {
+        contextBridge: {
+          exposeInMainWorld: (_name, value) => {
+            bridge = value;
+          },
+        },
+        ipcRenderer: {
+          on: (_channel, callback) => {
+            receive = callback;
+          },
+        },
+      };
+    },
+  });
+  bridge.onInit(() => {});
+  receive(null, {
+    appearance: {
+      colorScheme: "dark",
+      tokens: {
+        "--brand-accent": "#123456",
+        "--card-solid": "#181f25",
+        "--text-ui": "16px",
+        "--text-sm": "15px",
+        "--popover": "invalid",
+        "--background-image": "url(https://example.test/image.png)",
+      },
+    },
+  });
+  const style = document.documentElement.style;
+  assert.equal(style.colorScheme, "dark");
+  assert.equal(style.getPropertyValue("--brand-accent"), "#123456");
+  assert.equal(style.getPropertyValue("--card-solid"), "#181f25");
+  assert.equal(style.getPropertyValue("--text-ui"), "16px");
+  assert.equal(style.getPropertyValue("--text-sm"), "15px");
+  assert.equal(style.getPropertyValue("--popover"), "");
+  assert.equal(style.getPropertyValue("--background-image"), "");
+});
+
 /** A fake Electron world: BrowserWindow + ipcMain + a controllable connect. */
-function flowHarness() {
+function flowHarness({ workArea } = {}) {
   const world = {
     windows: [],
     ipc: new EventEmitter(),
@@ -131,6 +195,17 @@ function flowHarness() {
     setContentSize(width, height) {
       this.contentSize = [width, height];
     }
+    setBounds(bounds, animate) {
+      this.contentSize = [bounds.width, bounds.height];
+      this.bounds = bounds;
+      this.resizeAnimated = animate;
+    }
+    setPosition(x, y) {
+      this.position = [x, y];
+    }
+    getContentBounds() {
+      return { x: 0, y: 0, width: this.contentSize?.[0], height: this.contentSize?.[1] };
+    }
     loadFile() {
       // The page "loads" immediately: fire the init + show hooks.
       this.webContents.emit("did-finish-load");
@@ -155,6 +230,12 @@ function flowHarness() {
   }
   const flow = createArcaConnectFlow({
     BrowserWindow: FakeWindow,
+    screen: workArea
+      ? {
+          getPrimaryDisplay: () => ({ workArea }),
+          getDisplayMatching: () => ({ workArea }),
+        }
+      : undefined,
     ipcMain: {
       on: (channel, fn) => world.ipc.on(channel, fn),
     },
@@ -200,6 +281,33 @@ function flowHarness() {
 }
 
 describe("arca connect console flow", () => {
+  it("centers consent over the parent and removes its scrim when connecting", async () => {
+    const { world, flow } = flowHarness();
+    const parent = new EventEmitter();
+    const removedStyles = [];
+    parent.webContents = {
+      insertCSS: async () => "consent-scrim",
+      removeInsertedCSS: async (key) => removedStyles.push(key),
+    };
+    let bounds = { x: 140, y: 80, width: 1400, height: 900 };
+    parent.getContentBounds = () => bounds;
+    void flow.run(parent, "https://example.test");
+    const win = world.windows[0];
+    world.sendFrom(win, RESIZE_CHANNEL, { height: 540 });
+    assert.deepEqual(win.contentSize, [CONTENT_WIDTH, 540]);
+    assert.deepEqual(win.position, [560, 260]);
+    bounds = { x: 240, y: 120, width: 1200, height: 800 };
+    parent.emit("move");
+    assert.deepEqual(win.position, [560, 250]);
+    world.sendFrom(win, CONFIRM_CHANNEL);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(removedStyles, ["consent-scrim"]);
+    win.close();
+    assert.equal(parent.listenerCount("move"), 0);
+    assert.equal(parent.listenerCount("resize"), 0);
+  });
+
   it("does not share another workspace's in-flight identity", async () => {
     const { world, flow } = flowHarness();
     const server = "https://account.databricks.com/omnigent?o=123";

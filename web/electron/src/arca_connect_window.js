@@ -20,7 +20,7 @@
 const CONFIRM_CHANNEL = "arca-connect:confirm";
 const CANCEL_CHANNEL = "arca-connect:cancel";
 const RESIZE_CHANNEL = "arca-connect:resize";
-const CONTENT_WIDTH = 720;
+const CONTENT_WIDTH = 560;
 const MIN_CONTENT_HEIGHT = 300;
 const RUNNING_CONTENT_HEIGHT = 500;
 const MAX_CONTENT_HEIGHT = 640;
@@ -30,8 +30,10 @@ const { arcaTarget } = require("./arcaIdentity");
  * @param {{
  *   BrowserWindow: typeof import("electron").BrowserWindow,
  *   ipcMain: import("electron").IpcMain,
+ *   screen?: import("electron").Screen,
  *   pagePath: string,
  *   preloadPath: string,
+ *   readAppearance?: (parent: unknown) => Promise<object | null> | undefined,
  *   startConnect: (serverUrl: string, onOutput: (text: string) => void) =>
  *     ReturnType<typeof import("./arca").startArcaConnect>,
  *   commandLine: (serverUrl: string) => string,
@@ -44,8 +46,10 @@ const { arcaTarget } = require("./arcaIdentity");
 function createArcaConnectFlow({
   BrowserWindow,
   ipcMain,
+  screen,
   pagePath,
   preloadPath,
+  readAppearance,
   startConnect,
   commandLine,
   startLogin,
@@ -79,13 +83,20 @@ function createArcaConnectFlow({
     const consoleState = consoles.get(event.sender.id);
     const consoleWindow = consoleState?.win;
     const measured = Number(payload?.height);
-    if (!consoleWindow || !Number.isFinite(measured) || measured <= 0) return;
+    if (
+      !consoleWindow ||
+      !consoleState.initialized() ||
+      !Number.isFinite(measured) ||
+      measured <= 0
+    )
+      return;
     const minimum =
       consoleState.phase() === "running" ? RUNNING_CONTENT_HEIGHT : MIN_CONTENT_HEIGHT;
     const height = Math.min(MAX_CONTENT_HEIGHT, Math.max(minimum, Math.ceil(measured)));
     try {
       if (!consoleWindow.isDestroyed()) {
-        consoleWindow.setContentSize(CONTENT_WIDTH, height, true);
+        consoleState.center(height);
+        if (!consoleWindow.isVisible?.()) consoleWindow.show();
       }
     } catch {
       // Window mid-teardown; content sizing is best-effort.
@@ -126,11 +137,15 @@ function createArcaConnectFlow({
       return activeRun.promise;
     }
     const promise = new Promise((resolve) => {
-      // Opens as a compact consent card; grows on Confirm when the page
-      // reveals its terminal pane (see index.html's data-phase styling).
+      // The renderer measures consent and terminal content to size the window.
       const win = new BrowserWindow({
         parent: parentWin ?? undefined,
-        modal: true,
+        modal: false,
+        frame: false,
+        transparent: true,
+        hasShadow: false,
+        roundedCorners: false,
+        backgroundColor: "#00000000",
         width: CONTENT_WIDTH,
         height: MIN_CONTENT_HEIGHT,
         useContentSize: true,
@@ -155,6 +170,50 @@ function createArcaConnectFlow({
       let loginAttempted = false;
       let connect = null;
       let settled = false;
+      let appearance = null;
+      let initialized = false;
+      let scrimVisible = true;
+      const scrim = Promise.resolve(
+        parentWin?.webContents?.insertCSS?.(`
+          :root:not(:has(.omnigent-app))::after,
+          .omnigent-app > .text-foreground::after {
+            content: "" !important;
+            position: fixed !important;
+            inset: 0 !important;
+            z-index: 2147483647 !important;
+            isolation: isolate !important;
+            background: color-mix(in srgb, var(--background) 70%, transparent) !important;
+            backdrop-filter: blur(var(--blur-xs, 4px)) !important;
+          }
+        `),
+      ).catch(() => null);
+      const removeScrim = () => {
+        if (!scrimVisible) return;
+        scrimVisible = false;
+        void scrim
+          .then((key) => {
+            if (key && !parentWin.isDestroyed?.()) {
+              return parentWin.webContents.removeInsertedCSS(key);
+            }
+          })
+          .catch(() => {});
+      };
+      const center = (height = win.getContentBounds?.().height ?? MIN_CONTENT_HEIGHT) => {
+        if (win.isDestroyed()) return;
+        const anchor = parentWin?.getContentBounds?.() ?? screen?.getPrimaryDisplay?.().workArea;
+        win.setContentSize(CONTENT_WIDTH, height);
+        if (anchor) {
+          win.setPosition(
+            Math.round(anchor.x + (anchor.width - CONTENT_WIDTH) / 2),
+            Math.round(anchor.y + (anchor.height - height) / 2),
+          );
+        }
+      };
+      const followParent = () => {
+        center();
+      };
+      parentWin?.on?.("move", followParent);
+      parentWin?.on?.("resize", followParent);
       const sendInit = (reason) => {
         try {
           if (win.isDestroyed()) return;
@@ -163,6 +222,7 @@ function createArcaConnectFlow({
             serverUrl,
             command: commandLine(serverUrl),
             reason: reason ?? null,
+            appearance,
           });
         } catch {
           // Window torn down mid-send; the close handler settles the flow.
@@ -184,6 +244,7 @@ function createArcaConnectFlow({
       };
 
       const runCommand = (login = false) => {
+        removeScrim();
         phase = "running";
         connect = login
           ? startLogin(serverUrl)
@@ -218,6 +279,8 @@ function createArcaConnectFlow({
       consoles.set(consoleId, {
         win,
         phase: () => phase,
+        initialized: () => initialized,
+        center,
         onConfirm: () => {
           if (phase !== "asking") return;
           log(`arca connect: user confirmed; running against ${serverUrl}`);
@@ -235,6 +298,9 @@ function createArcaConnectFlow({
       });
 
       win.on("closed", () => {
+        removeScrim();
+        parentWin?.removeListener?.("move", followParent);
+        parentWin?.removeListener?.("resize", followParent);
         consoles.delete(consoleId);
         if (phase === "running" && connect) {
           // Closing mid-run kills the command: an unwatched enrollment must
@@ -255,10 +321,21 @@ function createArcaConnectFlow({
       // did-finish-load fires after the page's top-level script ran, so its
       // IPC listeners exist before init arrives (ready-to-show can race them).
       win.webContents.once("did-finish-load", () => {
-        sendInit(options.reason);
-      });
-      win.once("ready-to-show", () => {
-        win.show();
+        const initialize = (snapshot) => {
+          appearance = snapshot ?? null;
+          initialized = true;
+          sendInit(options.reason);
+        };
+        if (readAppearance) {
+          void Promise.resolve()
+            .then(() => readAppearance(parentWin))
+            .then(initialize, (error) => {
+              log(`Connection appearance unavailable: ${error.message}`);
+              initialize(null);
+            });
+        } else {
+          initialize(null);
+        }
       });
       void win.loadFile(pagePath);
       activeRun = {

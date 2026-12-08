@@ -18,65 +18,116 @@
     <style>
       :root {
         color-scheme: light dark;
-        --fg: #1f2328;
-        --muted: #656d76;
-        --border: #d0d7de;
-        --accent: #0969da;
+        /* Match the bundled shell page to the app's Dialog and Button styles. */
+        --popover: #fff;
+        --background: #fff;
+        --card-solid: #fff;
+        --popover-foreground: #11171c;
+        --muted: #0000000f;
+        --muted-foreground: #71717a;
+        --foreground-tertiary: #a1a1aa;
+        --secondary: #eceef1;
+        --tertiary: color-mix(in srgb, var(--secondary) 25%, var(--popover));
+        --border: #e4e4e7;
+        --menu-surface-border: rgb(0 0 0 / 8%);
+        --primary-cta: #11171c;
+        --primary-cta-foreground: #fff;
+        --brand-accent: #df3c85;
+        --ring: #11171c;
+        --text-ui: 14px;
+        --text-base: var(--text-ui);
+        --text-sm: calc(var(--text-ui) - 1px);
+        --radius-lg: 8px;
+        --shadow-dialog: 0 14px 48px -19px rgb(0 0 0 / 20%);
+        --accent: #3b82f6;
         --danger: #cf222e;
+        --success: #2ea65c;
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --fg: #e6edf3;
-          --muted: #8d96a0;
-          --border: #30363d;
-          --accent: #4493f8;
+          --popover: color-mix(in srgb, #0e0b19 95%, white);
+          --background: #1a2129;
+          --card-solid: #181f25;
+          --popover-foreground: #f5f5f4;
+          --muted: rgb(248 248 248 / 12.7333%);
+          --muted-foreground: rgb(245 245 244 / 56%);
+          --foreground-tertiary: rgb(245 245 244 / 24%);
+          --secondary: #1f272d;
+          --border: oklch(0.28 0.005 240);
+          --menu-surface-border: rgb(255 255 255 / 8%);
+          --primary-cta: #e8ecf0;
+          --primary-cta-foreground: #11171c;
+          --ring: #e8ecf0;
           --danger: #f85149;
         }
       }
       * {
         box-sizing: border-box;
       }
+      [hidden] {
+        display: none !important;
+      }
       html,
       body {
-        height: 100%;
+        position: relative;
+        isolation: isolate;
         margin: 0;
+      }
+      html {
+        background: transparent;
+        overflow: hidden;
       }
       body {
         display: flex;
         flex-direction: column;
-        gap: 10px;
-        padding: 16px;
+        gap: 16px;
+        padding: 24px;
+        border: 1px solid var(--menu-surface-border);
+        border-radius: 30px;
+        box-shadow: var(--shadow-dialog);
         font:
-          13px/1.45 -apple-system,
-          BlinkMacSystemFont,
-          "Segoe UI",
-          sans-serif;
-        color: var(--fg);
-        background: Canvas;
+          450 var(--text-ui) / 1.6 var(--ui-font-family, ui-sans-serif),
+          system-ui,
+          sans-serif,
+          "Apple Color Emoji",
+          "Segoe UI Emoji",
+          "Segoe UI Symbol",
+          "Noto Color Emoji";
+        -webkit-font-smoothing: antialiased;
+        color: var(--popover-foreground);
+        background: transparent;
         user-select: none;
       }
-      /* The consent card grows with its copy, so the measured height keeps its bottom padding. */
-      body[data-phase="asking"] {
-        height: auto;
-        min-height: 100%;
+      body::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: -2;
+        border-radius: inherit;
+        background: var(--popover);
+        pointer-events: none;
       }
       h1 {
+        position: relative;
+        flex: none;
         margin: 0;
-        font-size: 15px;
+        min-height: 32px;
+        font-size: 1.25em;
+        line-height: 32px;
         font-weight: 600;
+        text-align: center;
       }
       p {
         margin: 0;
-        color: var(--muted);
+        color: var(--muted-foreground);
       }
       #server {
         font-weight: 500;
-        color: var(--fg);
+        color: var(--popover-foreground);
       }
-      /* One terminal box: the `$ command` line pinned up top, and — once the
-         run starts — an xterm.js pane streaming the live output below it. In
-         the asking phase it hugs the command; on confirm it expands. */
       #console {
+        position: relative;
+        z-index: 1;
         display: flex;
         flex-direction: column;
         gap: 8px;
@@ -86,40 +137,33 @@
           Menlo,
           monospace;
         border: 1px solid var(--border);
-        border-radius: 6px;
+        border-radius: 12px;
         padding: 10px;
+        overflow: hidden;
         background: #0d1117;
         color: #e6edf3;
         user-select: text;
+      }
+      body[data-phase="asking"] h1 {
+        margin-top: 12px;
+      }
+      body[data-phase="asking"] #console {
+        margin-top: 12px;
+        margin-inline: 12px;
       }
       body:not([data-phase="asking"]) #console {
         flex: 1;
         min-height: 0;
       }
-      #command {
-        margin: 0;
-        flex: none;
-        font: inherit;
-        /* Wrap rather than scroll: the user is asked to READ this command,
-           and scrollbars in a small consent card hide the tail of the very
-           thing being consented to. break-all because a URL is one long
-           unbreakable token. */
-        white-space: pre-wrap;
-        word-break: break-all;
-      }
-      /* Shell prompt, as CSS generated content: visually a `$ ` prefix, but
-         never part of a copy/paste selection. */
       #command::before {
         content: "$ ";
         color: #8d96a0;
         user-select: none;
       }
-      /* The xterm.js mount point; the addon-fit sizes the grid to it. */
       #terminal {
         flex: 1;
-        min-height: 0;
+        min-height: 180px;
       }
-      /* Output exists only once a run started. */
       body[data-phase="asking"] #terminal,
       body[data-phase="asking"] #status {
         display: none;
@@ -138,43 +182,72 @@
       }
       footer {
         display: flex;
+        flex-shrink: 0;
+        align-items: center;
         justify-content: flex-end;
         gap: 8px;
+        margin-top: auto;
+        padding-top: 16px;
+      }
+      .trust-note {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-right: auto;
+        font-size: calc(var(--text-ui) - 1px);
+      }
+      .trust-note svg {
+        flex: none;
       }
       button {
-        padding: 5px 14px;
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        background: Canvas;
-        color: var(--fg);
+        display: inline-flex;
+        flex-shrink: 0;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 32px;
+        padding: 0 10px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-lg);
+        background: transparent;
+        background-clip: padding-box;
+        color: var(--popover-foreground);
         font: inherit;
+        white-space: nowrap;
         cursor: pointer;
+        outline: none;
+        transition:
+          background-color 150ms,
+          border-color 150ms,
+          box-shadow 150ms,
+          transform 150ms;
+      }
+      button:not(.primary):hover {
+        background: var(--muted);
+      }
+      button:focus-visible {
+        border-color: var(--ring);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 50%, transparent);
+      }
+      button:active:not(:disabled) {
+        transform: translateY(1px);
       }
       button.primary {
-        background: var(--accent);
-        border-color: var(--accent);
-        color: #fff;
+        background-color: var(--primary-cta);
+        color: var(--primary-cta-foreground);
       }
       button:disabled {
+        pointer-events: none;
         opacity: 0.5;
         cursor: default;
-      }
-      /* Inline spinner for the (still disabled) Connect button while the
-         command runs. Flex centering keeps the ring optically middle-aligned
-         with the label at any font metrics. */
-      button.loading {
-        display: inline-flex;
-        align-items: center;
-        gap: 7px;
-        opacity: 0.85;
       }
       button.loading::before {
         content: "";
         flex: none;
-        width: 10px;
-        height: 10px;
-        border: 2px solid rgb(255 255 255 / 40%);
-        border-top-color: #fff;
+        width: 16px;
+        height: 16px;
+        border: 2px solid color-mix(in srgb, currentColor 40%, transparent);
+        border-top-color: currentColor;
         border-radius: 50%;
         animation: spin 0.8s linear infinite;
       }
@@ -183,15 +256,20 @@
           transform: rotate(360deg);
         }
       }
+      #command {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      body[data-phase="running"] {
+        height: 100vh;
+      }
     </style>
   </head>
   <body data-phase="asking">
     <h1 id="title">Connect your Arca instance?</h1>
-    <p>
-      <span id="intro">This runs the command below over </span><span id="server">…</span>. While
-      connected as a runner, that server can execute agent code and commands on the Arca instance on
-      its behalf. If the instance isn't signed in to that server, sign-in opens in your browser
-      first. Only confirm for servers you trust.
+    <p class="connection-description">
+      <span id="intro">Allow </span><span id="server">…</span> to run agents and commands on your
+      cloud instance. Your browser will open for sign-in if needed.
     </p>
     <div id="console">
       <div id="command">…</div>
@@ -199,8 +277,26 @@
     </div>
     <div id="status"></div>
     <footer>
+      <p class="trust-note">
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+          focusable="false"
+        >
+          <circle cx="12" cy="12" r="10" />
+          <path d="M12 16v-4M12 8h.01" />
+        </svg>
+        <span>Only confirm for servers you trust.</span>
+      </p>
       <button id="cancel" type="button">Cancel</button>
-      <button id="confirm" type="button" class="primary">Connect</button>
+      <button id="confirm" type="button" class="primary" autofocus>Connect</button>
     </footer>
     <script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
     <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
