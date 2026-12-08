@@ -1425,6 +1425,8 @@ describe("space tabs", () => {
       { place: { kind: "space", id: "board" } },
       { opener: "restore", disposition: "background", position: "end" },
     );
+    // Reopen closed tab is offered only when it would bring a tab back.
+    expect(store.snapshot().canReopen).toBe(false);
     expect(store.reopenClosed()).toBeNull();
     expect(store.tabs().filter((tab) => "place" in tab && tab.place.kind === "space")).toHaveLength(
       1,

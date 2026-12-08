@@ -318,7 +318,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     tabs,
     selectedTabId,
     revision,
-    canReopen: closed.some((entry) => entry.tab.binding?.kind !== "terminal"),
+    canReopen: closed.some(
+      (entry) => entry.tab.binding?.kind !== "terminal" && !spaceTabOpen(entry.tab.binding),
+    ),
   });
   let snapshot = makeSnapshot();
 
@@ -1039,13 +1041,13 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (tabs.length >= MAX_WORKSPACE_TABS) return null;
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       if (closedEntryRefusal(closed[index], isLive) !== null) continue;
-      // A space shows in one tab: one shown again since its close already has it.
       if (spaceTabOpen(closed[index].tab.binding)) continue;
       return reopenClosedEntry(index);
     }
     return null;
   }
 
+  /** A space shows in one tab: a closed one shown again since already has it, so isn't reopened. */
   function spaceTabOpen(binding: TabBinding | undefined): boolean {
     return (
       binding?.kind === "space" &&

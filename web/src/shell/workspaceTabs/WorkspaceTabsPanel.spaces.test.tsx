@@ -356,6 +356,40 @@ describe("space tabs in the tabs sidebar", () => {
       await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
     });
 
+    it("names the space whose show was refused after the viewer moved to another session", async () => {
+      const { rerender } = renderPanel();
+      fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
+      await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+      let reject: (error: Error) => void = () => {};
+      vi.mocked(linkSpaceToSession).mockImplementation(
+        () =>
+          new Promise((_resolve, fail) => {
+            reject = fail;
+          }),
+      );
+      act(() => {
+        workspaceTabsSession(SESSION).store.reopenClosed();
+      });
+      await waitFor(() =>
+        expect(linkSpaceToSession).toHaveBeenLastCalledWith("board", SESSION, true, {
+          handlesActions: false,
+        }),
+      );
+
+      rerender({ conversationId: OTHER, rootSessionId: OTHER });
+      await screen.findByRole("tablist", { name: "Workspace tabs" });
+      await act(async () => reject(new Error("Request failed (500)")));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Couldn't show Board in this session"),
+      );
+
+      // Back in the session, the tab of the space it still doesn't show is gone.
+      rerender({ conversationId: SESSION, rootSessionId: SESSION });
+      await screen.findByRole("tablist", { name: "Workspace tabs" });
+      await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+    });
+
     it("takes back a hidden space's tab chosen on the New tab page when it can't be shown", async () => {
       shown = [];
       renderPanel();

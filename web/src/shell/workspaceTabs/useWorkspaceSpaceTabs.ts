@@ -189,16 +189,17 @@ export function useWorkspaceSpaceTabs({
     }
     for (const key of plan.show) {
       const spaceId = spaceIdFromRailKey(key);
-      if (spaceId === null) setSpaceDraft(conversationId, true);
-      else
-        showSpaceInSession({
-          spaceId,
-          sessionId: conversationId,
-          shown: true,
-          handlesActions: false,
-        }).catch(() =>
-          refused(conversationId, key, `Couldn't show ${nameOf(key)} in this session`),
-        );
+      if (spaceId === null) {
+        setSpaceDraft(conversationId, true);
+        continue;
+      }
+      const message = `Couldn't show ${nameOf(key)} in this session`;
+      showSpaceInSession({
+        spaceId,
+        sessionId: conversationId,
+        shown: true,
+        handlesActions: false,
+      }).catch(() => refused(conversationId, key, message));
     }
   }, [
     pending,
