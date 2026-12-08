@@ -65,7 +65,10 @@ export function ticketQuestionKey(text: string): string {
 export function ticketQuestionMatches(snapshot: string, question: string): boolean {
   const snapshotKey = ticketQuestionKey(snapshot);
   const questionKey = ticketQuestionKey(question);
-  return Array.from(question).length === 500
-    ? snapshotKey.startsWith(questionKey)
-    : snapshotKey === questionKey;
+  if (Array.from(question).length !== 500) return snapshotKey === questionKey;
+  if (snapshotKey.startsWith(questionKey)) return true;
+  const completedOpening = question.replace(/&(?:l|#(?:0*6?|x0*3?))?$/i, "‹");
+  return (
+    completedOpening !== question && snapshotKey.startsWith(ticketQuestionKey(completedOpening))
+  );
 }

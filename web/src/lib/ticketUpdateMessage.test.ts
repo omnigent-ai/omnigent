@@ -17,11 +17,21 @@ describe("router ticket frames", () => {
     const question = `${"a".repeat(490)}>>>abcdefg`;
     expect(ticketQuestionKey(question.replace(">>>", "> > >"))).toBe(ticketQuestionKey(question));
     expect(ticketQuestionMatches("Which release? Please confirm.", "Which release?")).toBe(false);
+    expect(ticketQuestionMatches(`${"a".repeat(498)}‹`, `${"a".repeat(498)}&q`)).toBe(false);
+    expect(ticketQuestionMatches(`${"a".repeat(498)}‹`, `${"a".repeat(498)}&`)).toBe(false);
   });
   it.each([
     ["a prose boundary", "word ".repeat(120), "word ".repeat(120)],
     ["an entity", `&lt;${"a".repeat(600)}`, `‹${"a".repeat(600)}`],
     ["a spaced delimiter", `> > >${"a".repeat(600)}`, `> > >${"a".repeat(600)}`],
+    [
+      "an entity cut after its ampersand",
+      `${"a".repeat(499)}&lt; please check <project_mandate>`,
+      `${"a".repeat(499)}‹ please check ‹project_mandate>`,
+    ],
+    ["a partial named entity", `${"a".repeat(498)}&lt;`, `${"a".repeat(498)}‹`],
+    ["a partial decimal entity", `${"a".repeat(496)}&#060;`, `${"a".repeat(496)}‹`],
+    ["a partial hexadecimal entity", `${"a".repeat(494)}&#x003c;`, `${"a".repeat(494)}‹`],
   ])("matches a long ask comment with %s", (_name, comment, snapshot) => {
     expect(ticketQuestionMatches(snapshot, Array.from(comment.trim()).slice(0, 500).join(""))).toBe(
       true,
