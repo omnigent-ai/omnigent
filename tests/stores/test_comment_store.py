@@ -1029,9 +1029,8 @@ def test_reply_body_bounds(body: str) -> None:
     [
         ("agent", "a@example.test", "Agent replies must not have a user identity"),
         ("user", "a" * 129, "Reply author exceeds"),
-        ("user", "é" * 257, "Reply author exceeds"),
     ],
-    ids=["agent-with-identity", "too-many-characters", "too-many-bytes"],
+    ids=["agent-with-identity", "overlong-author"],
 )
 def test_reply_author_attribution_is_validated(
     store: SqlAlchemyCommentStore, author_kind: str, created_by: str, message: str

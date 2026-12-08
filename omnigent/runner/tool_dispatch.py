@@ -5295,9 +5295,11 @@ async def _execute_comment_tool(
         status_filter = _optional_string(args.get("status"))
         if status_filter is not None:
             all_comments = [c for c in all_comments if c.get("status") == status_filter]
+        # Servers without the capability, or with threads switched off, refuse thread reads.
+        threads_available = await server_comment_replies_enabled(server_client)
         for comment in all_comments:
-            # Older servers omit reply_count and have no thread endpoint.
-            if not comment.get("reply_count"):
+            # Older servers also omit reply_count.
+            if not threads_available or not comment.get("reply_count"):
                 comment["replies"] = []
                 continue
             comment_id = _optional_string(comment.get("id"))

@@ -27,7 +27,8 @@ def test_reply_tool_and_list_context(db_uri: str, monkeypatch: pytest.MonkeyPatc
     tool = ReplyToCommentTool()
     monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
     disabled = json.loads(tool.invoke(json.dumps({"comment_id": parent.id, "body": "No"}), ctx))
-    assert "not enabled" in disabled["error"] and parent.reply_count == 0
+    assert "not enabled" in disabled["error"]
+    assert store.get(parent.id, parent.conversation_id).reply_count == 0
     monkeypatch.setenv(FEATURES_ENV_VAR, "comment_replies")
     for index in range(21):
         output = json.loads(
@@ -187,3 +188,26 @@ async def test_runner_comment_context_degrades_per_thread() -> None:
             )
         )
         assert "at most 200 replies" in error["error"]
+
+    # Threads switched off after replies existed: keep the count, skip thread reads and advice.
+    disabled_calls = []
+
+    def respond_disabled(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"comment_replies": False})
+        disabled_calls.append(request)
+        return httpx.Response(200, json=[{"id": "2" * 32, "reply_count": 3}])
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond_disabled), base_url="http://test"
+    ) as client:
+        comment = json.loads(
+            await _execute_comment_tool(
+                "list_comments", "{}", conversation_id="1" * 32, server_client=client
+            )
+        )["comments"][0]
+    assert [request.url.path for request in disabled_calls] == [
+        f"/v1/sessions/{'1' * 32}/comments"
+    ]
+    assert comment["reply_count"] == 3 and comment["replies"] == []
+    assert "replies_note" not in comment
