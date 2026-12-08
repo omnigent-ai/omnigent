@@ -162,22 +162,34 @@ class TestSqlAgent:
             assert loaded.description == "A test agent"
             assert loaded.updated_at is not None
 
-    def test_description_caps_stored_size_only_on_mysql(self, db_uri: str) -> None:
-        """A description compressing past MySQL's 65,535-byte BLOB is refused before the write."""
+    @pytest.mark.parametrize("features", ["", "core_hardening", "-core_hardening"])
+    def test_description_caps_stored_size_only_on_mysql(
+        self, db_uri: str, monkeypatch: pytest.MonkeyPatch, features: str
+    ) -> None:
+        """The default permits binding; the gate refuses oversize MySQL values early."""
+        monkeypatch.setenv("OMNIGENT_FEATURES", features)
+        enabled = features == "core_hardening"
         column_type = SqlAgent.__table__.c.description.type
-        assert column_type.compile(dialect=mysql.dialect()) == "BLOB"
+        mysql_dialect = mysql.dialect()
+        assert column_type.compile(dialect=mysql_dialect) == "BLOB"
         value = _incompressible_text(100_000)
-        with pytest.raises(ValueError, match="size limit"):
-            column_type.dialect_impl(mysql.dialect()).process_bind_param(value, None)
+        codec = column_type.dialect_impl(mysql_dialect)
+        if enabled:
+            with pytest.raises(ValueError, match="size limit"):
+                codec.process_bind_param(value, mysql_dialect)
+        else:
+            assert len(codec.process_bind_param(value, mysql_dialect)) > 65_535
 
         managed = make_managed_session_maker(get_or_create_engine(db_uri))
         agent = _make_agent()
         agent.description = value
         if make_url(db_uri).get_backend_name() == "mysql":
-            # Rejected while binding parameters, before MySQL sees the statement.
             with pytest.raises(StatementError) as raised, managed() as session:
                 session.add(agent)
-            assert isinstance(raised.value.orig, ValueError)
+            if enabled:
+                assert isinstance(raised.value.orig, ValueError)
+            else:
+                assert raised.value.orig.args[0] == 1406
             return
 
         with managed() as session:

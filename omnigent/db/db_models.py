@@ -36,6 +36,7 @@ from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopedJSON, EnvelopedText
 from omnigent.entities.comment import COMMENT_ANCHOR_MAX_STORED_BYTES
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.util.uuid import InvalidUuidError as InvalidUuidError
 from omnigent.util.uuid import normalize_uuid as normalize_uuid
 from omnigent.util.uuid import uuid_to_bytes as uuid_to_bytes
@@ -54,6 +55,17 @@ _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
 # MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
 # compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
 _MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
+
+
+class _AgentDescriptionText(CompressedText):
+    """Read the MySQL description bound at bind time, including for cached statements."""
+
+    cache_ok = True
+
+    def process_bind_param(self, value: str | None, dialect: object) -> bytes | None:
+        if resolve_feature_flags().enabled(Feature.CORE_HARDENING):
+            return super().process_bind_param(value, dialect)
+        return CompressedText().process_bind_param(value, dialect)
 
 
 class Uuid16(TypeDecorator[str]):
@@ -230,7 +242,10 @@ class SqlAgent(OmnigentBase):
     # AGENT_KIND: server=1, user=2). The store converts to/from the
     # string name at the row↔entity boundary.
     kind: Mapped[int] = mapped_column(SmallInteger)
-    description: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
+    description: Mapped[str | None] = mapped_column(
+        CompressedText().with_variant(_AgentDescriptionText(max_stored_bytes=65_535), "mysql"),
+        nullable=True,
+    )
     updated_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Owner of a user agent (the creating user). Gates agent-code mutation to
     # the owner; NULL for server agents and pre-migration rows (an unowned
