@@ -3,6 +3,10 @@
 Create tickets beside the board and include image or video context in their
 descriptions and comments, with recoverable drafts and authenticated previews.
 
+API and agent-tool creation accept an optional `external_ref` HTTP or HTTPS URL, up to
+2,048 characters: `{"title":"Investigate the report","external_ref":"https://tracker.example.test/issues/7"}`.
+The ticket's activity shows it as an external link; each create still files a new ticket.
+
 ## Sub-features
 
 - `inline-creation`: Header and empty-lane New ticket actions open one panel beside

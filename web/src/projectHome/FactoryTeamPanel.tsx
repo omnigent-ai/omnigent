@@ -14,10 +14,13 @@ const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 
 export function FactoryTeamPanel({
   projectId,
+  focusOnOpen,
   onClose,
   onEditTeam,
 }: {
   projectId: string;
+  /** Whether the person just opened the panel, so its heading takes focus. */
+  focusOnOpen: boolean;
   onClose: () => void;
   onEditTeam: () => void;
 }) {
@@ -26,8 +29,9 @@ export function FactoryTeamPanel({
     queryFn: () => listIdentities(projectId),
   });
   const heading = useRef<HTMLHeadingElement>(null);
+  const focusHeading = useRef(focusOnOpen);
   useEffect(() => {
-    heading.current?.focus();
+    if (focusHeading.current) heading.current?.focus();
   }, []);
   const all = identities.data?.data ?? [];
   // Retired roles start no sessions, so they stay in the Team dialog only.

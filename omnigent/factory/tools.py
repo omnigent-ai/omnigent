@@ -544,7 +544,8 @@ TOOLS: tuple[_Tool, ...] = (
         "ticket_create",
         "File a ticket; only title is needed. It starts in the first stage; labels, "
         "related tickets or a later stage need Editor. Tickets outlive sessions and "
-        "can't be deleted. Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
+        "can't be deleted. Optional external_ref is an HTTP or HTTPS URL saved as a ticket link. "
+        "Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
         TicketCreate,
         _in_thread(tickets.create_ticket),
     ),

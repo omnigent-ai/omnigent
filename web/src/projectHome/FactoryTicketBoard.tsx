@@ -104,6 +104,7 @@ import {
   FACTORY_NEW_TICKET,
   PROJECT_PANEL_CHAT_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
+  PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
   projectToolSearch,
   withLegacyFilesTool,
@@ -244,6 +245,9 @@ function FactoryProjectHome({
   );
   const selectedTool =
     requestedTool === "files" && (ticketId !== null || composerOpen) ? null : requestedTool;
+  // The tool the page loads with leaves focus alone; one opened afterwards takes it.
+  const [loadedTool, setLoadedTool] = useState(selectedTool);
+  if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
     40,
@@ -331,11 +335,15 @@ function FactoryProjectHome({
   // Closing a tool focuses its tab first, so focus doesn't drop out with the panel.
   // The URL may still say view=files until the rewrite above lands, so tool changes start from it.
   const closeTool = useCallback(() => {
-    toolTabs.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus();
+    // A phone has no rail tab, so focus returns to the project menu that opens its tools.
+    const returnTo = phone
+      ? document.querySelector<HTMLElement>(`[${PROJECT_ACTIONS_TRIGGER_ATTRIBUTE}]`)
+      : toolTabs.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    returnTo?.focus();
     const next = new URLSearchParams(withLegacyFilesTool(searchParams) ?? searchParams);
     next.delete(PROJECT_TOOL_PARAM);
     replaceSearchParams(next);
-  }, [searchParams, replaceSearchParams]);
+  }, [phone, searchParams, replaceSearchParams]);
   const selectTool = useCallback(
     (tool: FactoryProjectToolId | null) => {
       if (tool === null) {
@@ -473,6 +481,7 @@ function FactoryProjectHome({
         ) : (
           <FactoryTeamPanel
             projectId={projectId}
+            focusOnOpen={loadedTool !== "team"}
             onClose={closeTool}
             onEditTeam={() => setTeamOpen(true)}
           />
