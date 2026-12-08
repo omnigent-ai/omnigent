@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent.errors import HarnessTransportClosedError
-from omnigent.inner import _proc
+from omnigent.inner import _proc, codex_executor
 from omnigent.inner.codex_executor import (
     CodexExecutor,
     _CodexAppServerSession,
@@ -387,6 +387,111 @@ async def test_cancelling_reader_is_not_reported_as_transport_loss() -> None:
     with pytest.raises(asyncio.CancelledError):
         await reader
     assert session._transport_error is None
+
+
+@pytest.mark.parametrize(
+    ("stage", "thread_id", "reasoning_effort"),
+    [
+        ("thread/start", None, None),
+        ("thread/settings/update", "thread-1", "high"),
+        ("turn/start", "thread-1", None),
+    ],
+)
+async def test_silent_app_server_fails_the_turn_at_the_unanswered_stage(
+    stage: str,
+    thread_id: str | None,
+    reasoning_effort: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(codex_executor, "_RPC_RESPONSE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(codex_executor, "_THREAD_START_RESPONSE_TIMEOUT_SECONDS", 0.05)
+    session, stream = _session()
+    session.thread_id = thread_id
+    session._recent_stderr.append("WARN loading remote config")
+    reader = asyncio.create_task(session._reader_loop())
+
+    async with asyncio.timeout(1):
+        with pytest.raises(HarnessTransportClosedError) as caught:
+            await _collect_turn(session, reasoning_effort=reasoning_effort)
+        stream.feed_eof()
+        await reader
+    assert str(caught.value) == (
+        f"Codex app-server did not answer {stage} within 0.05s; stderr: WARN loading remote config"
+    )
+    assert caught.value.replay_safe is False
+    assert session._transport_error is caught.value
+    assert not session._pending_requests
+
+
+async def test_thread_start_waits_beyond_the_control_rpc_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(codex_executor, "_RPC_RESPONSE_TIMEOUT_SECONDS", 0.01)
+    session, stream = _session()
+    session.thread_id = None
+    reader = asyncio.create_task(session._reader_loop())
+    turn = asyncio.create_task(_collect_turn(session))
+    request_id = await _pending_request(session, "thread/start")
+    await asyncio.sleep(0.1)
+    assert not turn.done()
+    assert session._transport_error is None
+
+    monkeypatch.setattr(codex_executor, "_RPC_RESPONSE_TIMEOUT_SECONDS", 30.0)
+    stream.feed_data(_frame({"id": request_id, "result": {"thread": {"id": "thread-2"}}}))
+    start_id = await _pending_start(session)
+    stream.feed_data(
+        b"".join(
+            [
+                _frame({"id": start_id, "result": {"turn": {"id": "turn-1"}}}),
+                _frame(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": "turn-1",
+                            "item": {
+                                "id": "answer-1",
+                                "type": "agentMessage",
+                                "phase": "final_answer",
+                                "text": "Done",
+                            },
+                        },
+                    }
+                ),
+            ]
+        )
+    )
+    stream.feed_eof()
+    async with asyncio.timeout(1):
+        events = await turn
+        await reader
+    assert session.thread_id == "thread-2"
+    assert [event.response for event in events if isinstance(event, TurnComplete)] == ["Done"]
+
+
+async def test_next_turn_replaces_an_app_server_that_stopped_answering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(codex_executor, "_RPC_RESPONSE_TIMEOUT_SECONDS", 0.05)
+    first, stream = _session()
+    first.close = AsyncMock()
+    second = _FakeAppSession([[TurnComplete(response="Recovered")]])
+    sessions = [first, second]
+    executor = CodexExecutor(
+        codex_path="/bin/echo", app_session_factory=lambda **kwargs: sessions.pop(0)
+    )
+    history = [{"role": "user", "content": "check workspace", "session_id": "session-1"}]
+    reader = asyncio.create_task(first._reader_loop())
+
+    async with asyncio.timeout(1):
+        with pytest.raises(HarnessTransportClosedError, match="did not answer turn/start"):
+            await _collect_executor_turn(executor, history)
+        history.append({"role": "user", "content": "try again", "session_id": "session-1"})
+        events = await _collect_executor_turn(executor, history)
+        stream.feed_eof()
+        await reader
+    assert [event.response for event in events if isinstance(event, TurnComplete)] == ["Recovered"]
+    first.close.assert_awaited_once()
+    assert not sessions
 
 
 async def test_success_then_eof_recreates_the_native_session_for_the_next_user_turn() -> None:

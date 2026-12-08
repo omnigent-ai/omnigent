@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from omnigent import errors as omnigent_errors
+from omnigent.inner import codex_executor
 from omnigent.inner.codex_executor import CodexExecutor
 from omnigent.inner.executor import ExecutorError, ExecutorEvent
 
@@ -51,6 +52,8 @@ def _write_scripted_app_server(tmp_path: Path, *, mode: str) -> Path:
     flight and the event consumer is left awaiting an event that never comes.
     ``mode="pending_rpc"``: read ``turn/start`` then exit WITHOUT replying --
     the pending RPC future is left unresolved.
+    ``mode="silent:<method>"``: never reply to ``<method>`` but stay alive with
+    stdout open, like a wedged app-server.
     """
     script = tmp_path / "codex"
     script.write_text(
@@ -73,6 +76,8 @@ def _write_scripted_app_server(tmp_path: Path, *, mode: str) -> Path:
                     continue
                 request = json.loads(line)
                 method = request.get("method")
+                if mode == f"silent:{{method}}":
+                    continue
                 if method == "turn/start" and mode == "pending_rpc":
                     sys.stdout.flush()
                     raise SystemExit(0)
@@ -183,3 +188,16 @@ async def test_pending_rpc_failed_when_app_server_closes_stdout(
             "expected an ExecutorError event or a typed transport error once "
             f"the in-flight RPC's transport is lost; got {events!r}"
         )
+
+
+@pytest.mark.timeout(120)
+async def test_startup_fails_when_live_app_server_never_answers_initialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live app-server that never answers ``initialize`` must fail the turn promptly."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "src-codex-home"))
+    monkeypatch.setattr(codex_executor, "_RPC_RESPONSE_TIMEOUT_SECONDS", 1.0)
+    with pytest.raises(omnigent_errors.HarnessTransportClosedError) as caught:
+        await _drive_until_eof(tmp_path, mode="silent:initialize")
+    assert str(caught.value) == "Codex app-server did not answer initialize within 1s"
+    assert caught.value.replay_safe is False

@@ -187,6 +187,10 @@ _TURN_EVENT_WARN_SECONDS = 600.0
 # warning cadence is unchanged.
 _TURN_EVENT_POLL_SECONDS = 5.0
 _TURN_COMPLETED_DRAIN_SECONDS = 1.0
+# Codex answers control RPCs within seconds; a missing reply means a wedged app-server.
+_RPC_RESPONSE_TIMEOUT_SECONDS = 30.0
+# thread/start also waits for required MCP servers, each bounded by its startup_timeout_sec.
+_THREAD_START_RESPONSE_TIMEOUT_SECONDS = 300.0
 # Leaves room under the harness adapter's 2s interrupt settle budget for the turn to end.
 _TURN_INTERRUPT_TIMEOUT_S = 1.5
 # Wall-clock budget for the ``codex --version`` probe. A broken codex
@@ -4736,20 +4740,33 @@ class _CodexAppServerSession:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[CodexMessage] = loop.create_future()
         self._pending_requests[request_id] = future
+        timeout = (
+            _THREAD_START_RESPONSE_TIMEOUT_SECONDS
+            if method == "thread/start"
+            else _RPC_RESPONSE_TIMEOUT_SECONDS
+        )
         try:
             try:
-                await self._send_message(
-                    {
-                        "id": request_id,
-                        "method": method,
-                        "params": params,
-                    }
-                )
-            except Exception as exc:
-                if self._transport_error is not None:
-                    raise self._transport_error from exc
-                raise
-            response = await future
+                async with asyncio.timeout(timeout):
+                    try:
+                        await self._send_message(
+                            {
+                                "id": request_id,
+                                "method": method,
+                                "params": params,
+                            }
+                        )
+                    except Exception as exc:
+                        if self._transport_error is not None:
+                            raise self._transport_error from exc
+                        raise
+                    response = await future
+            except TimeoutError as exc:
+                detail = f"Codex app-server did not answer {method} within {timeout:g}s"
+                if self._recent_stderr:
+                    detail = f"{detail}; stderr: {' | '.join(self._recent_stderr[-5:])}"
+                self._note_transport_closed(detail, clean_eof=False)
+                raise self._transport_error or HarnessTransportClosedError(detail) from exc
         finally:
             self._pending_requests.pop(request_id, None)
             if not future.done():

@@ -7707,6 +7707,28 @@ async def test_disabled_mcp_not_applied_early_exit_does_not_retry(disabled_mcp_s
     assert RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
 
 
+async def test_silent_app_server_fails_initialize_without_relaunch(
+    disabled_mcp_session, monkeypatch
+):
+    from omnigent.errors import HarnessTransportClosedError
+
+    harness = disabled_mcp_session
+    monkeypatch.setattr("omnigent.inner.codex_executor._RPC_RESPONSE_TIMEOUT_SECONDS", 0.05)
+
+    async def unanswered_request(method, params):
+        return await _CodexAppServerSession._request(harness.session, method, params)
+
+    harness.initialize.side_effect = unanswered_request
+    async with asyncio.timeout(5):
+        with pytest.raises(
+            HarnessTransportClosedError, match=r"did not answer initialize within 0\.05s"
+        ):
+            await harness.session.start()
+    assert len(harness.spawns) == 1
+    assert harness.processes[0].stdin.closed
+    assert harness.session._proc is None
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Codex reads /etc layers only on POSIX")
 async def test_strict_mcp_refuses_launch_before_spawn(disabled_mcp_session):
     from omnigent import mcp_disabled_servers as disabled
