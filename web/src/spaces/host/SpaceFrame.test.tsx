@@ -989,9 +989,39 @@ describe("SpaceFrame", () => {
       await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
       await waitFor(() =>
         expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-          expect.objectContaining({ token, answered: false, returnFocus: true }),
+          expect.objectContaining({ token, answered: false }),
         ]),
       );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
+    });
+
+    it("doesn't ask for focus back when focus moves out of the space during the settling delay", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      act(() => elsewhere.focus());
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
     });
 
     it("doesn't ask for focus back when the viewer's focus is elsewhere as the sheet closes", async () => {
@@ -1320,7 +1350,12 @@ describe("SpaceFrame", () => {
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
       await waitFor(() =>
         expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-          expect.objectContaining({ token, answered: false, returnFocus: true }),
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
         ]),
       );
     });

@@ -197,6 +197,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       settlePendingInputShown(data.token, data.answered === true, data.returnFocus === true);
       return;
     }
+    if (data.kind === 'event' && data.event === 'sessions.pendingInputFocus' && typeof data.token === 'string') {
+      restorePendingInputFocus(data.token);
+      return;
+    }
     if (data.kind !== 'response' || typeof data.id !== 'string') {
       return;
     }
@@ -1369,19 +1373,31 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // The answer UI Omnigent opened for showPendingInput, by token, until it closes. Its trigger is the
   // element that had focus when it was asked for; it takes focus back when the host asks.
   var pendingInputShown = new Map();
+  var pendingFocusReturn = new Map();
+  function applyPendingInputFocus(shown) {
+    // Leave focus alone once the viewer has moved it inside the space, or the client is gone.
+    var active = document.activeElement;
+    var stillWhereSheetLeftIt = !active || active === document.body || active === shown.trigger;
+    if (disposed || !stillWhereSheetLeftIt) return;
+    var target = focusReturnTarget(shown);
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+  function restorePendingInputFocus(token) {
+    var shown = pendingFocusReturn.get(token);
+    if (!shown) return;
+    pendingFocusReturn.delete(token);
+    applyPendingInputFocus(shown);
+  }
   function settlePendingInputShown(token, answered, returnFocus) {
     var shown = pendingInputShown.get(token);
     if (!shown) return;
     pendingInputShown.delete(token);
     shown.resolve(Object.freeze({ answered: answered }));
     if (returnFocus) {
-      // The host already waited for the space to settle and verified focus stayed in the space
-      // frame, so restore immediately without a second timer that could race a parent-page click.
-      var active = document.activeElement;
-      var stillWhereSheetLeftIt = !active || active === document.body || active === shown.trigger;
-      if (disposed || !stillWhereSheetLeftIt) return;
-      var target = focusReturnTarget(shown);
-      if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+      applyPendingInputFocus(shown);
+    } else if (!disposed) {
+      pendingFocusReturn.clear();
+      pendingFocusReturn.set(token, shown);
     }
   }
   // The space can re-render the control that opened the answer UI, so its old node may be gone; the
@@ -1418,6 +1434,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     Array.from(pendingInputShown.keys()).forEach(function (token) {
       settlePendingInputShown(token, false, false);
     });
+    pendingFocusReturn.clear();
     Array.from(pendingInputChips).forEach(function (entry) {
       dropPendingInputChip(entry);
     });

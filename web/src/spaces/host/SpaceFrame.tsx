@@ -796,16 +796,15 @@ export function SpaceFrame({
       // Answered only once the server's count says so: a failed answer still waits, and a session
       // no longer loaded may still wait.
       const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";
-      if (!returnFocus) {
-        bridgeRef.current?.pendingInputClosed(shown.token, answered);
-        return;
-      }
-      // The space may re-render the control that opened the sheet, so the return waits for that to
-      // settle. It goes ahead only while the viewer's focus is still in the space's frame.
+      // Resolve showPendingInput right away so the space redraws before focus is restored.
+      bridgeRef.current?.pendingInputClosed(shown.token, answered);
+      if (!returnFocus) return;
+      // After the space's close redraw settles, restore focus only if focus stayed in the space frame.
       window.setTimeout(() => {
         const spaceFrame = frameHostRef.current?.querySelector("iframe");
-        const focusStillInSpace = spaceFrame != null && document.activeElement === spaceFrame;
-        bridgeRef.current?.pendingInputClosed(shown.token, answered, focusStillInSpace);
+        if (spaceFrame != null && document.activeElement === spaceFrame) {
+          bridgeRef.current?.returnPendingInputFocus(shown.token);
+        }
       }, PENDING_INPUT_FOCUS_RETURN_MS);
     },
     [sessionState],

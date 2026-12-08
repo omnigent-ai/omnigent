@@ -364,6 +364,17 @@ export interface SpacePendingInputClosedMessage {
   returnFocus?: boolean;
 }
 
+/**
+ * Sent after `sessions.pendingInputClosed` once the space has had a chance to redraw and the host
+ * confirmed focus remained in the space frame: asks the SDK to restore focus to the opener.
+ */
+export interface SpacePendingInputFocusMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.pendingInputFocus";
+  token: string;
+}
+
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;
 export interface SpaceThemeMessage {
   v: typeof SPACE_PROTOCOL_VERSION;
@@ -378,6 +389,7 @@ export type SpaceHostMessage =
   | SpaceAgentStartingMessage
   | SpacePendingInputEventMessage
   | SpacePendingInputClosedMessage
+  | SpacePendingInputFocusMessage
   | SpaceThemeMessage;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;

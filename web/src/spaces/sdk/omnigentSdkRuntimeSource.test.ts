@@ -1942,11 +1942,12 @@ describe("omnigent SDK pending input", () => {
       expect(trigger.focus).not.toHaveBeenCalled();
     });
 
-    it("focuses the control now at the anchor's spot when the one that opened it was re-rendered", async () => {
+    it("focuses the control now at the anchor's spot when the one that opened it was re-rendered on close", async () => {
       const replacement = { isConnected: true, focus: vi.fn(), closest: () => replacement };
+      const opener = { isConnected: true, focus: vi.fn() };
       const document = {
         visibilityState: "visible",
-        activeElement: { isConnected: false, focus: vi.fn() },
+        activeElement: opener as unknown,
         elementFromPoint: vi.fn(() => replacement),
       };
       const runtime = loadRuntime({ document: document as unknown as Document });
@@ -1955,6 +1956,10 @@ describe("omnigent SDK pending input", () => {
         anchor: {
           getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
         } as unknown as Element,
+      });
+      // Replace the opener in the close continuation, as templates do when redrawing after close.
+      const redrawn = shown.then(() => {
+        opener.isConnected = false;
       });
       await vi.waitFor(() =>
         expect(lastFrameMessage(hostPort)).toMatchObject({
@@ -1972,11 +1977,19 @@ describe("omnigent SDK pending input", () => {
         event: "sessions.pendingInputClosed",
         token: "t1",
         answered: false,
-        returnFocus: true,
       });
-
       await expect(shown).resolves.toEqual({ answered: false });
+      await redrawn;
+
+      // Once the redraw has replaced the opener, the host asks the frame to restore focus.
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
       await vi.waitFor(() => expect(replacement.focus).toHaveBeenCalledTimes(1));
+      expect(opener.focus).not.toHaveBeenCalled();
       expect(document.elementFromPoint).toHaveBeenCalledWith(30, 30);
     });
 
