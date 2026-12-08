@@ -4,8 +4,9 @@ A runner reports such a dialog with each status edge as ``blocked_on``. Once a
 reason holds for :data:`TERMINAL_PROMPT_GRACE_S` and no other elicitation of the
 session's own is pending, a ``terminal_prompt`` elicitation is published, and a
 sub-agent's is mirrored to its ancestors; it is answered in the terminal, so
-verdicts for it are refused. It is resolved when the reason changes or clears,
-and re-checked while another one is pending.
+verdicts for it are ignored. It is resolved when the reason changes or clears,
+withdrawn when one of the session's own cards arrives after it, and re-checked
+while one is pending.
 """
 
 from __future__ import annotations
@@ -45,6 +46,21 @@ def is_terminal_prompt_id(elicitation_id: str) -> bool:
 
 def _is_prompt(reason: str | None) -> bool:
     return bool(reason) and reason not in _NOT_A_PROMPT and not PROVIDER_RETRY_REASON.match(reason)
+
+
+def _new_elicitation_id() -> str:
+    return f"{TERMINAL_PROMPT_ID_PREFIX}{secrets.token_hex(12)}"
+
+
+def _is_own_card_request(event: dict[str, Any]) -> bool:
+    """Whether *event* asks for a card of the session's own: not a terminal prompt or a mirror."""
+    elicitation_id = event.get("elicitation_id")
+    return (
+        event.get("type") == "response.elicitation_request"
+        and isinstance(elicitation_id, str)
+        and not is_terminal_prompt_id(elicitation_id)
+        and not (event.get("params") or {}).get("target_session_id")
+    )
 
 
 def _has_own_pending_card(session_id: str) -> bool:
@@ -143,11 +159,32 @@ class TerminalPromptTracker:
                 self._clear(session_id, current)
             if not reason:
                 return
-            prompt = _Prompt(
-                reason=reason, elicitation_id=f"{TERMINAL_PROMPT_ID_PREFIX}{secrets.token_hex(12)}"
-            )
+            prompt = _Prompt(reason=reason, elicitation_id=_new_elicitation_id())
             self._schedule(key, prompt)
             self._prompts[key] = prompt
+
+    def observe(self, session_id: str, event: dict[str, Any]) -> None:
+        """
+        Withdraw a shown prompt when a card of the session's own arrives after it.
+
+        The harness's card for the same dialog can outlast the grace; the prompt
+        returns, under a new id, once no such card is pending.
+
+        :param session_id: Session the event was published on, e.g. ``"conv_abc123"``.
+        :param event: A published elicitation event.
+        """
+        # Checked before the lock: this runs again for the events published under it.
+        if not _is_own_card_request(event):
+            return
+        key = (current_workspace_id(), session_id)
+        with self._lock:
+            prompt = self._prompts.get(key)
+            if prompt is None or not prompt.published:
+                return
+            self._clear(session_id, prompt)
+            prompt.published = False
+            prompt.elicitation_id = _new_elicitation_id()
+            self._schedule(key, prompt)
 
     def relinquish(self, session_id: str) -> None:
         """

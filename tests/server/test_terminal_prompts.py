@@ -125,7 +125,20 @@ def test_a_card_from_the_harness_itself_is_not_doubled_and_the_prompt_follows_it
     # The harness card stops waiting while the terminal still shows the dialog.
     pending_elicitations.resolve(_SID, "elicit_claude_harness")
     timers.fire_all()
-    assert [prompt["content_preview"] for prompt in _prompts(_SID)] == [_PROMPT]
+    [shown] = pending_elicitations.snapshot_for(_SID)
+    assert shown["params"]["content_preview"] == _PROMPT
+
+    # A harness card arriving after the prompt shows replaces it, as the server wires it.
+    pending_elicitations.set_elicitation_observer(terminal_prompts.observe)
+    pending_elicitations.record_publish(_SID, harness_card)
+    assert [event["elicitation_id"] for event in pending_elicitations.snapshot_for(_SID)] == [
+        "elicit_claude_harness"
+    ]
+    pending_elicitations.resolve(_SID, "elicit_claude_harness")
+    timers.fire_all()
+    [returned] = pending_elicitations.snapshot_for(_SID)
+    assert returned["params"]["content_preview"] == _PROMPT
+    assert returned["elicitation_id"] != shown["elicitation_id"]
 
 
 def test_a_replica_that_loses_the_session_neither_publishes_nor_keeps_its_prompt(
