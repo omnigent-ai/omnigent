@@ -3,11 +3,14 @@
 Revision ID: 4d8e2b7f1a63
 Revises: 2f989bb985f7
 
-Deploy schema before reply writers. Running older processes ignore this additive
-table, but this revision is the binary rollback floor: older binaries refuse
-unknown revisions at startup (omnigent.db.utils). Stop reply writers and downgrade
-schema to 2f989bb985f7 with this build before starting an older binary. Downgrade
-drops all replies; export any needed data first.
+Deploy schema before reply writers. Older processes ignore the additive table,
+index and summary columns, but they refuse unknown revisions at startup
+(omnigent.db.utils). To roll back, stop reply writers and downgrade to 2f989bb985f7
+with this build, which only re-stamps the revision; an older binary then starts.
+The replies, indexes and summary columns stay, inert, until a staged cleanup. An
+older binary's comment or conversation deletes can leave orphan reply rows: they
+have UUID ids and no foreign keys, so they are harmless, and that cleanup removes
+them. Upgrading again finds everything present and changes nothing.
 
 The body is an encryption-capable envelope, including framing and metadata,
 bounded to 16,383 stored bytes. The new table has no defaults or foreign keys.
@@ -17,7 +20,7 @@ on this existing table defaults to zero for legacy writers and rows.
 The primary-key prefix supports thread/conversation cleanup; the thread index
 supports (created_at, id) pagination, and the author index bounds identity remapping.
 SQLite/D1 CHECKs enforce types and bounds.
-Each direction inspects every object, so committed but unstamped DDL can be retried.
+Upgrade inspects every object, so committed but unstamped DDL can be retried.
 """
 
 import sqlalchemy as sa
@@ -49,12 +52,6 @@ _INDEXES = (
         ["workspace_id", "created_by", "conversation_id", "comment_id", "id"],
     ),
 )
-# Summary column -> its CHECK names, in creation order; some exist only on SQLite/D1.
-_SUMMARY_CHECKS = {
-    "reply_count": ("ck_comments_reply_count", "ck_comments_reply_count_integer"),
-    "last_reply_author_kind": ("ck_comments_last_reply_author_kind",),
-    "last_reply_created_at": ("ck_comments_last_reply_created_at_integer",),
-}
 
 
 def _comment_columns() -> set[str]:
@@ -160,29 +157,4 @@ def _create_replies_table(constraints: list[sa.CheckConstraint]) -> None:
 
 
 def downgrade() -> None:
-    """Drop replies after all reply writers have stopped; each step skips absent objects."""
-    bind = op.get_bind()
-    if bind.dialect.name == "sqlite" and not getattr(
-        bind.connection.driver_connection, "in_transaction", False
-    ):
-        # Keep every drop, the batch table rebuild and the version stamp in one transaction.
-        bind.exec_driver_sql("BEGIN")
-    for table, name, _columns in reversed(_INDEXES):
-        inspector = sa.inspect(bind)
-        if inspector.has_table(table) and inspector.has_index(table, name):
-            op.drop_index(name, table_name=table)
-    if sa.inspect(bind).has_table("comment_replies"):
-        op.drop_table("comment_replies")
-    present = _comment_columns()
-    dropped = [name for name in _SUMMARY_CHECKS if name in present]
-    if not dropped:
-        return
-    # MySQL commits each DROP on its own, so a retry may find some CHECKs gone already.
-    checks = {check["name"] for check in sa.inspect(bind).get_check_constraints("comments")}
-    with op.batch_alter_table("comments") as batch:
-        for column in dropped:
-            for check in _SUMMARY_CHECKS[column]:
-                if check in checks:
-                    batch.drop_constraint(check, type_="check")
-        for column in reversed(dropped):
-            batch.drop_column(column)
+    """Re-stamp only: compatibility rollback keeps the additive schema and data."""

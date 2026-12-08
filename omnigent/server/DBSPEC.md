@@ -311,19 +311,23 @@ serves oldest-first keyset pagination; the primary-key prefix serves bounded
 cleanup when a thread or conversation is deleted. Application cleanup owns
 these cascades.
 
-Deploy migration `4d8e2b7f1a63` before reply writers. This revision is the binary
-rollback floor: older binaries reject unknown revisions at startup. Stop writers
-and downgrade schema to `2f989bb985f7` using the newer build before rolling back
-the binary. Downgrade drops replies, so export any needed data first.
+Deploy migration `4d8e2b7f1a63` before reply writers. Older binaries reject
+unknown revisions at startup, so to roll back, stop reply writers and downgrade to
+`2f989bb985f7` with the newer build. The downgrade only re-stamps the revision:
+the table, its indexes and the summary columns below stay, inert, until a staged
+cleanup. An older binary's comment or conversation deletes can leave orphan reply
+rows; with UUID ids and no foreign keys they are harmless, and that cleanup
+removes them. Upgrading again finds every object present and changes nothing.
 
 
 Comment rows also contain a transactional thread summary: reply_count SMALLINT
 NOT NULL DEFAULT 0, last_reply_author_kind nullable SMALLINT (user=1, agent=2),
-and last_reply_created_at nullable BIGINT epoch microseconds. The zero default supports existing rows and writers.
-Reply writers maintain these fields under the parent lock; deleting the latest
-reply uses one reverse thread-index read with LIMIT 1. Listings read the parent
-columns and cap checks read its count, without scanning the reply history. The
-summary contains no body or author identity. The identity-remap command moves
+and last_reply_created_at nullable BIGINT epoch microseconds. The zero default
+supports existing rows and writers. Reply writers, added with the reply API,
+must maintain these fields under the parent lock; deleting the latest reply uses
+one reverse thread-index read with LIMIT 1. Listings read the parent columns and
+cap checks read its count, without scanning the reply history. The summary
+contains no body or author identity. The identity-remap command moves
 `comment_replies.created_by` after its main remap commits, in bounded keyset
 batches over `ix_comment_replies_author (workspace_id, created_by,
 conversation_id, comment_id, id)`, one transaction per batch; a rerun resumes an

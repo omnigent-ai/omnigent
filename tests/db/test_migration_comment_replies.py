@@ -144,16 +144,20 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
             with engine.begin() as connection:
                 config.attributes["connection"] = connection
                 command.downgrade(config, _PREVIOUS)
-            assert "comment_replies" not in sa.inspect(engine).get_table_names()
-            assert not {
-                "reply_count",
-                "last_reply_author_kind",
-                "last_reply_created_at",
-            }.intersection(column["name"] for column in sa.inspect(engine).get_columns("comments"))
-            downgraded = sa.Table("comments", sa.MetaData(), autoload_with=engine)
+            assert _get_current_db_revision(engine) == _PREVIOUS
+            # Rollback only re-stamps: every object and row stays for a later cleanup.
+            assert _reply_schema_present(engine)
             with engine.connect() as connection:
-                restored = sa.select(*(downgraded.c[name] for name in legacy))
-                assert connection.execute(restored).one()._asdict() == legacy
+                assert connection.execute(sa.select(table.c.id)).scalar_one() == row["id"]
+            with engine.begin() as connection:
+                config.attributes["connection"] = connection
+                command.upgrade(config, _REVISION)
+            assert _reply_schema_present(engine)
+            restored = sa.Table("comments", sa.MetaData(), autoload_with=engine)
+            with engine.connect() as connection:
+                kept = sa.select(*(restored.c[name] for name in legacy))
+                assert connection.execute(kept).one()._asdict() == legacy
+                assert connection.execute(sa.select(table.c.id)).scalar_one() == row["id"]
     finally:
         engine.dispose()
 
@@ -183,15 +187,43 @@ def _reply_schema_present(engine: sa.Engine) -> bool:
     return found[0]
 
 
-@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+_SUMMARY = {
+    "reply_count": ("ck_comments_reply_count", "ck_comments_reply_count_integer"),
+    "last_reply_author_kind": ("ck_comments_last_reply_author_kind",),
+    "last_reply_created_at": ("ck_comments_last_reply_created_at_integer",),
+}
+
+
+def _remove_reply_schema(engine: sa.Engine, *, keep_summary: bool) -> None:
+    """Model a database without this revision's objects, or with only its summary columns."""
+    with engine.begin() as connection:
+        operations = Operations(MigrationContext.configure(connection))
+        if sa.inspect(connection).has_table("comment_replies"):
+            operations.drop_table("comment_replies")
+        if keep_summary:
+            return
+        checks = {
+            check["name"] for check in sa.inspect(connection).get_check_constraints("comments")
+        }
+        with operations.batch_alter_table("comments") as batch:
+            for names in _SUMMARY.values():
+                for name in names:
+                    if name in checks:
+                        batch.drop_constraint(name, type_="check")
+            for column in _SUMMARY:
+                batch.drop_column(column)
+
+
+@pytest.mark.parametrize("case", ["fresh", "partial", "downgrade"])
 def test_retry_after_failed_version_stamp(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, direction: str
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     engine = get_or_create_engine(db_uri)
-    upgrading = direction == "upgrade"
-    start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
+    downgrading = case == "downgrade"
+    start, target = (_REVISION, _PREVIOUS) if downgrading else (_PREVIOUS, _REVISION)
     try:
         _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+        _remove_reply_schema(engine, keep_summary=False)
         comments = sa.Table("comments", sa.MetaData(), autoload_with=engine)
         legacy = {
             "workspace_id": 0,
@@ -207,16 +239,16 @@ def test_retry_after_failed_version_stamp(
         }
         with engine.begin() as connection:
             connection.execute(comments.insert().values(**legacy))
-        _migrate_on_one_connection(engine, start)
-        if not upgrading:
-            # MySQL commits each DROP CHECK alone; model one that landed before an interruption.
-            with engine.begin() as connection:
-                operations = Operations(MigrationContext.configure(connection))
-                with operations.batch_alter_table("comments") as batch:
-                    batch.drop_constraint("ck_comments_reply_count", type_="check")
-            assert "ck_comments_reply_count" not in {
-                check["name"] for check in sa.inspect(engine).get_check_constraints("comments")
-            }
+        if downgrading:
+            _migrate_on_one_connection(engine, start)
+        elif case == "partial":
+            # Summary columns committed but not the table: upgrade adds only what is missing.
+            _migrate_on_one_connection(engine, _REVISION)
+            _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+            _remove_reply_schema(engine, keep_summary=True)
+            assert not sa.inspect(engine).has_table("comment_replies")
+        else:
+            assert _reply_schema_present(engine) is downgrading
 
         def fail_stamp(*args: object, **kwargs: object) -> None:
             raise RuntimeError("version stamp interrupted")
@@ -224,21 +256,20 @@ def test_retry_after_failed_version_stamp(
         with monkeypatch.context() as patch:
             patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
             with pytest.raises(RuntimeError, match="version stamp interrupted"):
-                _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+                _migrate_on_one_connection(engine, target, downgrade=downgrading)
         assert _get_current_db_revision(engine) == start
-        _reply_schema_present(engine)
-        _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+        _migrate_on_one_connection(engine, target, downgrade=downgrading)
         assert _get_current_db_revision(engine) == target
-        assert _reply_schema_present(engine) is upgrading
+        assert _reply_schema_present(engine)
 
         # Model committed schema changes whose version stamp was not saved.
         with engine.begin() as connection:
             connection.execute(
                 sa.text("UPDATE alembic_version SET version_num = :start"), {"start": start}
             )
-        _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+        _migrate_on_one_connection(engine, target, downgrade=downgrading)
         assert _get_current_db_revision(engine) == target
-        assert _reply_schema_present(engine) is upgrading
+        assert _reply_schema_present(engine)
         restored = sa.Table("comments", sa.MetaData(), autoload_with=engine)
         with engine.connect() as connection:
             row = connection.execute(sa.select(*(restored.c[name] for name in legacy))).one()
