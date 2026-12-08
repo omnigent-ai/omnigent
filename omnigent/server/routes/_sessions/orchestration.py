@@ -5714,35 +5714,37 @@ async def _turn_may_be_running(
     return bool(page.data)
 
 
-async def _install_harness_and_relaunch(
-    refused: _HostLaunchAttempt,
+async def _launch_managed_runner(
     conv: Conversation,
-    *,
     conversation_store: ConversationStore,
-    host_store: HostStore,
     host_registry: HostRegistry,
-    host_id: str,
-    replace_move_claim: bool,
+    host_conn: HostConnection,
+    *,
+    host_store: HostStore | None,
+    replace_move_claim: bool = False,
 ) -> _HostLaunchAttempt:
     """
-    Install a managed host's missing harness CLI, then retry the refused launch once.
+    Launch a runner on a managed host, installing a missing harness CLI and retrying once.
 
     A sandbox image need not bake in every harness CLI, and nobody can reach the
-    sandbox to run setup on it. Returns *refused* unchanged when the harness or
-    host cannot install, and with the install failure as its error when it fails.
+    sandbox to run setup on it. A failed install becomes the refused attempt's error.
     """
     from omnigent.onboarding.harness_install import ui_install_key
     from omnigent.server.routes.hosts import harness_setup_supported, install_harness_on_host
 
+    move_claim = {"replace_move_claim": True} if replace_move_claim else {}
+    attempt = await _launch_runner_on_host(
+        conv, conversation_store, host_registry, host_conn, **move_claim
+    )
+    if attempt.error_code != _HARNESS_NOT_CONFIGURED_ERROR_CODE or host_store is None:
+        return attempt
     harness = _resolve_harness(conv)
-    host_conn = host_registry.get(host_id)
     if (
         harness is None
         or ui_install_key(harness) is None
-        or host_conn is None
         or not harness_setup_supported(host_conn)
     ):
-        return refused
+        return attempt
     try:
         result = await install_harness_on_host(
             host_registry=host_registry,
@@ -5762,12 +5764,12 @@ async def _install_harness_and_relaunch(
         _logger.warning(
             "Installing harness %s on managed host %s failed: %s",
             harness,
-            host_id,
+            host_conn.host_id,
             install_error,
             extra={"session_id": conv.id},
         )
         return dataclasses.replace(
-            refused,
+            attempt,
             error=(
                 f"harness {harness!r} is not installed in the managed sandbox, "
                 f"and installing it there failed: {install_error}"
@@ -5776,13 +5778,9 @@ async def _install_harness_and_relaunch(
     # The refused attempt rotated the binding; relaunch from the row it left.
     fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
     if fresh is None:
-        return refused
+        return attempt
     return await _launch_runner_on_host(
-        fresh,
-        conversation_store,
-        host_registry,
-        host_conn,
-        **({"replace_move_claim": True} if replace_move_claim else {}),
+        fresh, conversation_store, host_registry, host_conn, **move_claim
     )
 
 
@@ -5937,24 +5935,15 @@ async def _bind_and_launch_managed_runner(
         if host_registry is not None:
             if host_conn is not None:
                 try:
-                    launch_attempt = await _launch_runner_on_host(
+                    launch_attempt = await _launch_managed_runner(
                         conv,
                         conversation_store,
                         host_registry,
                         host_conn,
+                        host_store=host_store,
                         # Only a move's launch replaces its own claim.
-                        **({"replace_move_claim": True} if held_runner_id is not None else {}),
+                        replace_move_claim=held_runner_id is not None,
                     )
-                    if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
-                        launch_attempt = await _install_harness_and_relaunch(
-                            launch_attempt,
-                            conv,
-                            conversation_store=conversation_store,
-                            host_store=host_store,
-                            host_registry=host_registry,
-                            host_id=managed.host_id,
-                            replace_move_claim=held_runner_id is not None,
-                        )
                     runner_id = launch_attempt.runner_id
                     runner_launch_acknowledged = launch_attempt.acknowledged
                     reason = (

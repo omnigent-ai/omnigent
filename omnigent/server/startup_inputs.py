@@ -920,10 +920,14 @@ class ManagedStartupInputs:
         if state == "pending" and conv.runner_id is None:
             # The launch bound this host on a replica without its tunnel, so it
             # could not start the runner; start it here.
-            from omnigent.server.routes.sessions import _launch_runner_on_host
+            from omnigent.server.routes._sessions.orchestration import _launch_managed_runner
 
-            attempt = await _launch_runner_on_host(
-                conv, self.conversations, self.hosts, connection
+            attempt = await _launch_managed_runner(
+                conv,
+                self.conversations,
+                self.hosts,
+                connection,
+                host_store=getattr(app.state, "host_store", None),
             )
             if attempt.error or attempt.error_code:
                 reason = attempt.error or attempt.error_code or "the host refused the launch"

@@ -147,8 +147,14 @@ async def startup_env(teardown_env: _Env, monkeypatch: pytest.MonkeyPatch) -> As
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> str:
-    agent = await create_test_agent(env.client, name=name)
+async def _create(
+    env: _Env,
+    *,
+    name: str = "startup-probe",
+    executor: dict[str, Any] | None = None,
+    **options: Any,
+) -> str:
+    agent = await create_test_agent(env.client, name=name, executor=executor)
     response = await env.client.post(
         "/v1/sessions",
         json={"agent_id": agent["id"], "host_type": "managed", "initial_input": _INPUT, **options},
@@ -1387,11 +1393,11 @@ async def test_saved_sdk_skill_resolves_after_launch_and_replaces_pending_bubble
     assert hidden.data.is_meta and hidden.id == turn["persisted_item_id"]
 
 
-def _connect_host(env: _Env, host_id: str) -> Any:
+def _connect_host(env: _Env, host_id: str, *, version: str = "test") -> Any:
     return env.app.state.host_registry.register(
         host_id,
         AsyncMock(),
-        HostHelloFrame(version="test", frame_protocol_version=1, name="startup-test", runners=[]),
+        HostHelloFrame(version=version, frame_protocol_version=1, name="startup-test", runners=[]),
         owner=None,
         registered_with_managed_token=True,
     )
@@ -1403,12 +1409,18 @@ def _stub_launch(
     *,
     error_code: str | None = None,
     error: str | None = None,
+    refusals: int | None = None,
 ) -> AsyncMock:
-    """Stand in for the host's spawn verdict; the real launch binds the runner first."""
+    """Stand in for the host's spawn verdict; the real launch binds the runner first.
 
-    async def launch(conv: Any, *_: Any) -> _HostLaunchAttempt:
+    :param refusals: Return the refusal for only this many launches, then launch.
+    """
+
+    async def launch(conv: Any, *_: Any, **__: Any) -> _HostLaunchAttempt:
         runner_id = uuid4().hex
         env.conv_store.set_runner_id(conv.id, runner_id)
+        if refusals is not None and stub.await_count > refusals:
+            return _HostLaunchAttempt(runner_id=runner_id)
         return _HostLaunchAttempt(runner_id=runner_id, error_code=error_code, error=error)
 
     stub = AsyncMock(side_effect=launch)
@@ -1460,6 +1472,66 @@ async def test_refused_recovery_launch_is_reported_once(
     [error] = env.conv_store.list_items(session_id).data
     assert isinstance(error.data, ErrorData) and error.data.code == "startup_input_failed"
     assert "harness is not configured on this host" in error.data.message
+
+
+@pytest.mark.parametrize(
+    ("host_version", "install_result", "expected_error"),
+    [
+        ("test", {"status": "ok"}, None),
+        (
+            "test",
+            {"status": "failed", "error": "npm not found"},
+            "installing it there failed: npm not found",
+        ),
+        ("0.6.0", {"status": "ok"}, "harness is not configured on this host"),
+    ],
+    ids=["installed", "install-failed", "host-without-setup"],
+)
+async def test_recovery_launch_installs_a_missing_installable_harness(
+    startup_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    host_version: str,
+    install_result: dict[str, Any],
+    expected_error: str | None,
+) -> None:
+    """The host's replica installs a missing harness CLI before refusing the launch."""
+    env = startup_env
+    session_id = await _create(
+        env,
+        initial_input=None,
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
+    host_id = uuid4().hex
+    env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+    connection = _connect_host(env, host_id, version=host_version)
+    launch = _stub_launch(
+        env,
+        monkeypatch,
+        error_code="harness_not_configured",
+        error="harness is not configured on this host",
+        refusals=1,
+    )
+    install = AsyncMock(return_value=install_result)
+    monkeypatch.setattr("omnigent.server.routes.hosts.install_harness_on_host", install)
+    startup = env.app.state.startup_inputs
+
+    await startup._recover_session(env.app, session_id, connection)
+    supports_setup = host_version != "0.6.0"
+    assert [call.kwargs["harness"] for call in install.await_args_list] == (
+        ["pi-native"] if supports_setup else []
+    )
+    installed = supports_setup and install_result["status"] == "ok"
+    assert launch.await_count == (2 if installed else 1)
+    items = env.conv_store.list_items(session_id).data
+    if expected_error is None:
+        assert items == []
+        assert await startup._recover_session(env.app, session_id, connection) is False
+        conv = env.conv_store.get_conversation(session_id)
+        assert conv is not None and STARTUP_LABEL not in conv.labels
+    else:
+        [error] = items
+        assert isinstance(error.data, ErrorData) and error.data.code == "startup_input_failed"
+        assert expected_error in error.data.message
 
 
 async def test_finished_startup_skips_pending_input_reads(

@@ -628,12 +628,8 @@ async def install_harness_on_host(
     if result.get("status") == "failed":
         return result
 
-    # An install can flip gateway backing (a freshly installed CLI now
-    # resolves the workspace gateway), so take the map the host just
-    # recomputed instead of waiting for its next readiness push.
-    # Decoded through the same tolerant reader the tunnel path uses: this
-    # is a host-supplied reply body, so a non-mapping is "unknown", not a
-    # 500 out of ``dict(...)``.
+    # An install can flip gateway backing, so record the map the host just recomputed;
+    # it is a host-supplied body, so a non-mapping decodes as "unknown".
     installed_gateway = optional_str_bool_map(result, "gateway_inference")
     if installed_gateway is not None:
         host_registry.record_gateway_inference(host_conn.host_id, installed_gateway)
