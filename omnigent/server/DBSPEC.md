@@ -323,6 +323,8 @@ and last_reply_created_at nullable BIGINT epoch microseconds. The zero default s
 Reply writers maintain these fields under the parent lock; deleting the latest
 reply uses one reverse thread-index read with LIMIT 1. Listings read the parent
 columns and cap checks read its count, without scanning the reply history. The
-summary contains no body or author identity. Identity remaps rewrite
-`comment_replies.created_by` with one update inside the remap transaction, like
-every other author column.
+summary contains no body or author identity. The identity-remap command moves
+`comment_replies.created_by` after its main remap commits, in bounded keyset
+batches over `ix_comment_replies_author (workspace_id, created_by,
+conversation_id, comment_id, id)`, one transaction per batch; a rerun resumes an
+interrupted move.

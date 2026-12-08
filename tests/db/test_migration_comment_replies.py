@@ -74,6 +74,13 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
                 "created_at",
                 "id",
             ],
+            "ix_comment_replies_author": [
+                "workspace_id",
+                "created_by",
+                "conversation_id",
+                "comment_id",
+                "id",
+            ],
         }
         comments = sa.Table("comments", sa.MetaData(), autoload_with=engine)
         with engine.begin() as connection:
@@ -152,7 +159,10 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
 
 
 _REVISION = "4d8e2b7f1a63"
-_REPLY_OBJECTS = (("comment_replies", "ix_comment_replies_thread"),)
+_REPLY_OBJECTS = (
+    ("comment_replies", "ix_comment_replies_thread"),
+    ("comment_replies", "ix_comment_replies_author"),
+)
 
 
 def _reply_schema_present(engine: sa.Engine) -> bool:

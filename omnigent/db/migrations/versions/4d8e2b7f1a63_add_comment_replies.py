@@ -15,7 +15,8 @@ Parent comments carry reply_count and latest-reply kind and time, maintained und
 the parent lock so listings and cap checks never scan a whole thread. The count
 on this existing table defaults to zero for legacy writers and rows.
 The primary-key prefix supports thread/conversation cleanup; the thread index
-supports (created_at, id) pagination. SQLite/D1 CHECKs enforce types and bounds.
+supports (created_at, id) pagination, and the author index bounds identity remapping.
+SQLite/D1 CHECKs enforce types and bounds.
 Each direction inspects every object, so committed but unstamped DDL can be retried.
 """
 
@@ -41,6 +42,11 @@ _INDEXES = (
         "comment_replies",
         "ix_comment_replies_thread",
         ["workspace_id", "conversation_id", "comment_id", "created_at", "id"],
+    ),
+    (
+        "comment_replies",
+        "ix_comment_replies_author",
+        ["workspace_id", "created_by", "conversation_id", "comment_id", "id"],
     ),
 )
 # Summary column -> its CHECK names, in creation order; some exist only on SQLite/D1.

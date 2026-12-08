@@ -1825,6 +1825,15 @@ class SqlCommentReply(OmnigentBase):
             "created_at",
             "id",
         ),
+        # Identity remapping walks one author's replies in bounded keyset batches.
+        Index(
+            "ix_comment_replies_author",
+            "workspace_id",
+            "created_by",
+            "conversation_id",
+            "comment_id",
+            "id",
+        ),
     )
 
 
