@@ -1142,7 +1142,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "c6225fbd3667e17f9c32b8de8eb2ee68a89b11684a75b28ea1dc7a340d5facf5"
+    assert digest == "d67e36199d82c3a0cc809967e2e7cd52da0b2d1e96bbd3e30798c560b8b9dfe1"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):

@@ -1,4 +1,4 @@
-"""The Factory beta Slack link: the owner's link routes, the channel claim and the audit."""
+"""Slack link and ticket-label journeys guard channel claims, destinations and audit."""
 
 from __future__ import annotations
 
@@ -109,3 +109,73 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
         "channel_id": CHANNEL,
         "took_over": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "permalink, accepted",
+    [
+        ("https://slack.com/archives/C0FACTORY/p1700000000000100", True),
+        (
+            "https://slack.com/archives/C0FACTORY/p1700000000000200"
+            "?thread_ts=1700000000.000100&cid=C0FACTORY&tracking=ignored",
+            True,
+        ),
+        ("http://slack.com/archives/C0FACTORY/p1700000000000100", False),
+        ("https://example.test/archives/C0FACTORY/p1700000000000100", False),
+        ("https://slack.example.com/archives/C0FACTORY/p1700000000000100", False),
+        ("https://user@slack.com/archives/C0FACTORY/p1700000000000100", False),
+        ("https://slack.com:443/archives/C0FACTORY/p1700000000000100", False),
+        ("https://slack.com/archives/C0FACTORY/p170000000000010", False),
+        ("https://slack.com/archives/C0FACTORY", False),
+        ("https://slack.com/archives/C0FACTORY/p1700000000000100#reply", False),
+        (
+            "https://slack.com/archives/C0FACTORY/p1700000000000100?cid=C0OTHER",
+            False,
+        ),
+        (
+            "https://slack.com/archives/C0FACTORY/p1700000000000100?thread_ts=bad",
+            False,
+        ),
+        (
+            "https://slack.com/archives/C0FACTORY/p1700000000000100"
+            "?thread_ts=1700000000.000100&thread_ts=1700000000.000200",
+            False,
+        ),
+        (
+            "https://slack.com/archives/C0FACTORY/p1700000000000100?thread_ts=1700000000.00010000",
+            False,
+        ),
+        ("https://slack.com/archives/C0UNLINKED/p1700000000000100", False),
+        ("https://slack.com/archives/C0OTHER/p1700000000000100", False),
+    ],
+)
+async def test_ticket_thread_labels_validate_both_writes_against_live_links(
+    make: Any, db_uri: str, permalink: str, accepted: bool
+) -> None:
+    """Real create/edit routes reject forged destinations before saving a durable label."""
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()["id"]
+    other = await _project(client, db_uri)
+    await _link(client, other, "C0OTHER")
+    path = f"/v1/projects/{project}/tickets"
+    existing = await client.post(path, json={"title": "Existing Slack request"})
+    assert existing.is_success, existing.text
+    label = {"key": "slack-thread", "value": permalink}
+    for method, url, body in (
+        ("POST", path, {"title": "Slack request", "labels": [label]}),
+        ("PATCH", f"{path}/{existing.json()['id']}", {"add_labels": [label]}),
+    ):
+        response = await client.request(method, url, json=body)
+        if accepted:
+            assert response.is_success, response.text
+            assert label in response.json()["labels"]
+        else:
+            assert response.status_code == 400, response.text
+            assert response.json()["error"]["code"] == "invalid_input"
+    if accepted:
+        assert (await client.delete(f"{_links(project)}/{binding}")).is_success
+        refused = await client.patch(
+            f"{path}/{existing.json()['id']}", json={"add_labels": [label]}
+        )
+        assert refused.status_code == 400, refused.text

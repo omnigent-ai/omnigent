@@ -55,6 +55,7 @@ from omnigent.server.routes._gzip_route import (
 )
 from omnigent.server.routes.sessions import _ancestor_session_ids, create_sessions_router
 from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
@@ -252,6 +253,8 @@ class _ConversationStore:
         self,
         conversation_id: str,
         items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[Any]:
         """Record appended items and return them with fake ids.
 
@@ -6985,7 +6988,13 @@ async def test_kiro_duplicate_repost_restores_skipped_entries_unpersisted() -> N
     class _DedupingStore(_ConversationStore):
         """Store whose matched item is already persisted: every append dedupes."""
 
-        def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+        def append(
+            self,
+            conversation_id: str,
+            items: list[Any],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[Any]:
             result = [
                 ConversationItem(
                     id=item.stable_id or f"item_{i}",
@@ -7455,14 +7464,20 @@ class _BlockingStore(_ConversationStore):
         self.release_first_append = threading.Event()
         self.append_count = 0
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[Any]:
         self.append_count += 1
         if self.append_count == 1:
             self.first_append_started.set()
             assert self.release_first_append.wait(timeout=5)
             if self.fail_first_append:
                 raise RuntimeError("database unavailable")
-        return super().append(conversation_id, items)
+        return super().append(conversation_id, items, delivery_claim=delivery_claim)
 
 
 class _FailOnceStore(_ConversationStore):
@@ -7472,11 +7487,17 @@ class _FailOnceStore(_ConversationStore):
         super().__init__()
         self.failures_left = 1
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[Any]:
         if self.failures_left:
             self.failures_left -= 1
             raise RuntimeError("database unavailable")
-        return super().append(conversation_id, items)
+        return super().append(conversation_id, items, delivery_claim=delivery_claim)
 
 
 @pytest.mark.asyncio
