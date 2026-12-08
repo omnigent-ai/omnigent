@@ -1674,6 +1674,48 @@ def insert_fts_bulk(
         )
 
 
+def last_fts_rowid(session: Session) -> int | None:
+    """
+    The FTS5 table's highest rowid, so a writer can address the rows it inserts next.
+
+    :param session: An active SQLAlchemy session.
+    :returns: The highest rowid, ``0`` for an empty table, or ``None`` on
+        dialects without FTS5.
+    """
+    if not (session.bind and _supports_fts5(session.bind.dialect.name)):
+        return None
+    return (
+        session.execute(
+            text(f"SELECT rowid FROM {_FTS_TABLE} ORDER BY rowid DESC LIMIT 1")
+        ).scalar()
+        or 0
+    )
+
+
+def delete_fts_rowid_range(
+    session: Session, conversation_id: str, after_rowid: int, last_rowid: int
+) -> None:
+    """
+    Remove a conversation's FTS rows whose rowids are in ``(after_rowid, last_rowid]``.
+
+    The rowid range bounds the scan; the conversation filter keeps any other
+    conversation's rows in that range. No-op on dialects without FTS5.
+
+    :param session: An active SQLAlchemy session.
+    :param conversation_id: The conversation whose rows should be removed.
+    :param after_rowid: The highest rowid before the rows were inserted.
+    :param last_rowid: The highest rowid after they were inserted.
+    """
+    if session.bind and _supports_fts5(session.bind.dialect.name):
+        session.execute(
+            text(
+                f"DELETE FROM {_FTS_TABLE} WHERE rowid > :after_rowid "
+                "AND rowid <= :last_rowid AND conversation_id = :cid"
+            ),
+            {"after_rowid": after_rowid, "last_rowid": last_rowid, "cid": conversation_id},
+        )
+
+
 def delete_fts_by_conversation(session: Session, conversation_id: str) -> None:
     """
     Remove all FTS rows for a conversation (SQLite-family dialects only).

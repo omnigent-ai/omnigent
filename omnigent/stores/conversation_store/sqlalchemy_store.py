@@ -74,8 +74,8 @@ from omnigent.db.utils import (
     SchemaPolicy,
     _supports_fts5,
     build_search_snippet,
-    delete_fts_by_conversation,
     delete_fts_by_conversation_ids,
+    delete_fts_rowid_range,
     ensure_fts_table,
     extract_search_text,
     generate_conversation_id,
@@ -84,6 +84,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     insert_fts_bulk,
     is_postgresql_family,
+    last_fts_rowid,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
@@ -7752,16 +7753,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _upsert_labels(session, new_conv_id, fork_labels, now)
             return new_conv
 
-        def stage_items(session: Session, batch: slice) -> None:
+        def stage_items(session: Session, batch: slice) -> tuple[int, int] | None:
             for item_values in prepared_item_rows[batch]:
                 session.add(SqlConversationItem(**item_values))
+            # Search rows are addressable only by rowid, so keep the range they take.
+            after_rowid = last_fts_rowid(session)
             insert_fts_bulk(session, fts_rows[batch])
+            last_rowid = last_fts_rowid(session)
+            return None if after_rowid is None or last_rowid is None else (after_rowid, last_rowid)
 
         # Journal rows and items are invisible until the conversation is published.
         # A failed batch must not expose a fork with only part of its history.
         reserve_fork_journal(self._session_immediate, new_conv_id)
-        staged_item_count = 0
+        search_rowid_ranges: list[tuple[int, int]] = []
         try:
+            # An earlier attempt whose cleanup failed may have left items under this id.
+            self._discard_unpublished_fork_items(new_conv_id)
             if copy_journal:
                 copy_journal_for_fork(
                     self._session_immediate,
@@ -7770,23 +7777,27 @@ class SqlAlchemyConversationStore(ConversationStore):
                     through_entry_ids=journal_through,
                 )
             for batch in _fork_item_batches(prepared_item_rows):
-                staged_item_count = batch.stop
-                run_write_transaction(
+                rowid_range = run_write_transaction(
                     self._conv_session_immediate,
                     "copy_fork_items_batch",
                     lambda session, batch=batch: stage_items(session, batch),
                 )
+                if rowid_range is not None:
+                    search_rowid_ranges.append(rowid_range)
             new_conv = run_write_transaction(
                 self._conv_session_immediate,
                 "insert_fork_conversation",
                 insert_ap,
             )
         except BaseException:
-            # Release the journal reservation last, so a retry of this id cannot
-            # stage over items that are still being removed.
-            self._discard_fork_items(
-                new_conv_id, [row["id"] for row in prepared_item_rows[:staged_item_count]]
-            )
+            try:
+                self._discard_unpublished_fork_items(new_conv_id, search_rowid_ranges)
+            except Exception:
+                _logger.warning(
+                    "couldn't remove the staged items of failed fork %s",
+                    new_conv_id,
+                    exc_info=True,
+                )
             discard_fork_journal(self._session_immediate, new_conv_id)
             raise
 
@@ -7852,30 +7863,52 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 
-    def _discard_fork_items(self, fork_id: str, item_ids: list[str]) -> None:
+    def _discard_unpublished_fork_items(
+        self, fork_id: str, search_rowid_ranges: list[tuple[int, int]] | None = None
+    ) -> None:
         """
-        Remove an unpublished fork's staged items in bounded transactions.
+        Remove a reserved fork's staged items and search rows in bounded transactions.
 
-        :param fork_id: The fork whose conversation row was never written.
-        :param item_ids: Ids of the items whose copy transaction was attempted.
+        :param fork_id: A fork id whose journal this caller has reserved.
+        :param search_rowid_ranges: Rowid ranges its search rows were staged in.
+            Search rows outside them are left in place; search ignores rows
+            whose item is gone.
+        :raises ConversationAlreadyExistsError: If a conversation already uses
+            *fork_id*, whose items must be kept.
         """
-        for batch in batched(item_ids, _FORK_ITEM_COPY_BATCH):
-            run_write_transaction(
-                self._conv_session_immediate,
-                "discard_fork_items_batch",
-                lambda session, batch=batch: session.execute(
-                    delete(SqlConversationItem).where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == fork_id,
-                        SqlConversationItem.id.in_(batch),
-                    )
-                ),
+
+        def discard_batch(session: Session) -> int:
+            if session.get(SqlConversation, (current_workspace_id(), fork_id)) is not None:
+                raise ConversationAlreadyExistsError(f"conversation id {fork_id!r} already exists")
+            fork_items = (
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == fork_id,
             )
-        if item_ids:
+            item_ids = session.scalars(
+                select(SqlConversationItem.id).where(*fork_items).limit(_FORK_ITEM_COPY_BATCH)
+            ).all()
+            if item_ids:
+                session.execute(
+                    delete(SqlConversationItem).where(
+                        *fork_items, SqlConversationItem.id.in_(item_ids)
+                    )
+                )
+            return len(item_ids)
+
+        while (
+            run_write_transaction(
+                self._conv_session_immediate, "discard_fork_items_batch", discard_batch
+            )
+            == _FORK_ITEM_COPY_BATCH
+        ):
+            pass
+        for after_rowid, last_rowid in search_rowid_ranges or []:
             run_write_transaction(
                 self._conv_session_immediate,
-                "discard_fork_item_search_rows",
-                lambda session: delete_fts_by_conversation(session, fork_id),
+                "discard_fork_search_rows",
+                lambda session, after_rowid=after_rowid, last_rowid=last_rowid: (
+                    delete_fts_rowid_range(session, fork_id, after_rowid, last_rowid)
+                ),
             )
 
     def list_session_roots_for_agent(self, agent_id: str, limit: int) -> list[str]:

@@ -75,23 +75,26 @@ class _CommitSerializationFailure(Exception):
 
 
 class _RetryOnceMaker:
-    """Wrap a real maker and inject one failure before its first commit."""
+    """Wrap a real maker and inject one failure before its first matching commit."""
 
-    def __init__(self, delegate: Any) -> None:
-        """Create a CockroachDB-shaped maker around a real test session."""
+    def __init__(self, delegate: Any, failing_query: str | None = None) -> None:
+        """Create a CockroachDB-shaped maker that fails *failing_query*, or the first query."""
         self.engine = MagicMock()
         self.engine.dialect.name = "cockroachdb"
         self.query_name_prefix = delegate.query_name_prefix
         self._delegate = delegate
+        self._failing_query = failing_query
+        self._failed = False
         self.attempts = 0
 
     @contextmanager
     def __call__(self, query_name: str) -> Iterator[Session]:
-        """Roll back the first attempt, then allow the second to commit."""
+        """Roll back the first matching attempt, then allow the replay to commit."""
         with self._delegate(query_name) as session:
             yield session
             self.attempts += 1
-            if self.attempts == 1:
+            if not self._failed and self._failing_query in (None, query_name):
+                self._failed = True
                 raise DBAPIError("commit", {}, _CommitSerializationFailure(), False)
 
 
@@ -6136,13 +6139,16 @@ def test_fork_of_a_long_session_copies_its_items_in_bounded_transactions(
     assert [item.response_id for item in copied] == [item.response_id for item in source_items]
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["cleanup", "failed-cleanup"])
 @pytest.mark.parametrize("failed_write", ["copy_fork_items_batch", "insert_fork_conversation"])
 def test_a_failed_fork_copy_leaves_no_partial_fork(
     conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     failed_write: str,
+    cleanup_fails: bool,
 ) -> None:
-    """Items staged before a failed batch or publish are removed, and the same id can retry."""
+    """A failed copy is removed in bounded writes, or by the next attempt, and the id can retry."""
     from sqlalchemy import func, select
 
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
@@ -6157,15 +6163,38 @@ def test_a_failed_fork_copy_leaves_no_partial_fork(
     )
     fork_id = uuid.uuid4().hex
     item_writes = 0
+    copy_started = False
+    search_row_deletes: list[tuple[str, dict[str, Any]]] = []
 
     def interrupt(_conn, _cursor, statement, parameters, context, _executemany):
-        nonlocal item_writes
-        if not (current_query_name() or "").endswith(failed_write) or not context.isinsert:
+        nonlocal copy_started, item_writes
+        query_name = current_query_name() or ""
+        if statement.startswith("DELETE FROM conversation_items_fts"):
+            search_row_deletes.append((statement, context.compiled_parameters[0]))
+        if cleanup_fails and copy_started and query_name.endswith("discard_fork_items_batch"):
+            raise _lost_connection(statement, parameters)
+        copy_started = copy_started or query_name.endswith("copy_fork_items_batch")
+        if not query_name.endswith(failed_write) or not context.isinsert:
             return
         if context.compiled.statement.table.name == "conversation_items":
             item_writes += 1
         if failed_write == "insert_fork_conversation" or item_writes == 2:
             raise _lost_connection(statement, parameters)
+
+    def count_rows(engine: Any, model: Any) -> int:
+        with Session(engine) as session:
+            return session.scalar(
+                select(func.count()).select_from(model).where(model.conversation_id == fork_id)
+            )
+
+    def count_search_rows() -> int | None:
+        if conversation_store._conv_engine.dialect.name != "sqlite":
+            return None
+        with conversation_store._conv_engine.connect() as connection:
+            return connection.execute(
+                text("SELECT COUNT(*) FROM conversation_items_fts WHERE conversation_id = :id"),
+                {"id": fork_id},
+            ).scalar_one()
 
     event.listen(conversation_store._conv_engine, "before_cursor_execute", interrupt)
     try:
@@ -6174,28 +6203,28 @@ def test_a_failed_fork_copy_leaves_no_partial_fork(
     finally:
         event.remove(conversation_store._conv_engine, "before_cursor_execute", interrupt)
 
+    committed_batch_sizes = [2] if failed_write == "copy_fork_items_batch" else [2, 2, 1]
     assert conversation_store.get_conversation(fork_id) is None
-    for engine, model in (
-        (conversation_store._conv_engine, SqlConversationItem),
-        (conversation_store._engine, SqlSessionJournalHead),
-    ):
-        with Session(engine) as session:
-            remaining = session.scalar(
-                select(func.count()).select_from(model).where(model.conversation_id == fork_id)
-            )
-        assert (model.__tablename__, remaining) == (model.__tablename__, 0)
-    if conversation_store._conv_engine.dialect.name == "sqlite":
-        with conversation_store._conv_engine.connect() as connection:
-            search_rows = connection.execute(
-                text("SELECT COUNT(*) FROM conversation_items_fts WHERE conversation_id = :id"),
-                {"id": fork_id},
-            ).scalar_one()
-        assert search_rows == 0
+    assert count_rows(conversation_store._engine, SqlSessionJournalHead) == 0
+    left_behind = sum(committed_batch_sizes) if cleanup_fails else 0
+    assert count_rows(conversation_store._conv_engine, SqlConversationItem) == left_behind
+    if count_search_rows() is not None:
+        assert count_search_rows() == left_behind
+        if not cleanup_fails:
+            assert all("rowid >" in statement for statement, _ in search_row_deletes)
+            assert [
+                parameters["last_rowid"] - parameters["after_rowid"]
+                for _, parameters in search_row_deletes
+            ] == committed_batch_sizes
 
     fork = conversation_store.fork_conversation(source.id, conversation_id=fork_id)
-    copied = conversation_store.list_items(fork.id).data
+    copied = conversation_store.list_items(fork.id, limit=1000).data
     assert [item.data for item in copied] == [item.data for item in source_items]
+    assert count_rows(conversation_store._conv_engine, SqlConversationItem) == len(source_items)
     assert conversation_store.list_items(source.id).data == source_items
+    _grant_search_access(db_uri, fork.id)
+    hits = conversation_store.search("item", conversation_id=fork.id, accessible_by=_SEARCHER)
+    assert sorted(hit.id for hit in hits) == sorted(item.id for item in copied)
 
 
 @pytest.mark.parametrize("up_to_response_id", [None, "resp_001", "resp_002"])
@@ -8160,13 +8189,13 @@ def test_fork_retry_reuses_prepared_ids_and_encoded_payloads(
         "omnigent.stores.conversation_store.sqlalchemy_store.generate_item_id",
         generate_id,
     )
-    retrying_ap_maker = _RetryOnceMaker(store._conv_session_immediate)
+    retrying_ap_maker = _RetryOnceMaker(store._conv_session_immediate, "copy_fork_items_batch")
     store._conv_session_immediate = retrying_ap_maker
 
     fork = store.fork_conversation(source.id)
 
-    # The item batch is replayed once, then the conversation row is published.
-    assert retrying_ap_maker.attempts == 3
+    # After the leftover check, the item batch is replayed once and the conversation is published.
+    assert retrying_ap_maker.attempts == 4
     # Copied payloads reuse the source's stored encoding verbatim (only
     # compaction payloads re-encode, and this source has none), so a retry
     # replays SQL alone: zero decode/encode hook calls on either attempt.

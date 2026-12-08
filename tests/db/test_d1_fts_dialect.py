@@ -25,8 +25,11 @@ from omnigent.db.utils import (
     _FTS_TABLE,
     _supports_fts5,
     delete_fts_by_conversation,
+    delete_fts_rowid_range,
     ensure_fts_table,
     insert_fts,
+    insert_fts_bulk,
+    last_fts_rowid,
 )
 
 _D1_BASE = "http://d1.test/db"
@@ -124,3 +127,27 @@ def test_fts_lifecycle_on_d1(d1_engine):
     with d1_engine.connect() as conn:
         remaining = conn.execute(text(f"SELECT count(*) FROM {_FTS_TABLE}")).scalar()
     assert remaining == 0
+
+
+def test_fts_rowid_range_delete_on_d1(d1_engine):
+    """A writer removes only its conversation's rows in the rowid range it inserted."""
+    fork_id, other_id = "1" * 32, "2" * 32
+    ensure_fts_table(d1_engine)
+    with Session(d1_engine) as s:
+        after_rowid = last_fts_rowid(s)
+        insert_fts_bulk(
+            s,
+            [
+                ("a" * 32, fork_id, "staged"),
+                ("b" * 32, other_id, "concurrent"),
+                ("c" * 32, fork_id, "staged"),
+            ],
+        )
+        last_rowid = last_fts_rowid(s)
+        insert_fts(s, "d" * 32, fork_id, "later")
+        delete_fts_rowid_range(s, fork_id, after_rowid, last_rowid)
+        s.commit()
+    with d1_engine.connect() as conn:
+        remaining = conn.execute(text(f"SELECT search_text FROM {_FTS_TABLE}")).scalars().all()
+    assert (after_rowid, last_rowid) == (0, 3)
+    assert sorted(remaining) == ["concurrent", "later"]
