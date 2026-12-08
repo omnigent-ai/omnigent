@@ -266,6 +266,27 @@ def test_automation_targets_keep_the_callers_scope(policy, actor, target, status
 
 
 @pytest.mark.parametrize(
+    "actor,project,hidden",
+    [
+        ("named", "P", False),
+        ("named", "Q", True),
+        ("single", "P", False),
+        # Origins in two projects can read neither project's data.
+        ("mixed", "P", True),
+        ("mixed", "Q", True),
+        ("broken", "P", True),
+        ("named_broken", "P", True),
+        ("unknown", "P", True),
+        ("named_unfiled", "Q", False),
+        ("person", "Q", False),
+    ],
+)
+def test_project_data_keeps_the_callers_scope(policy, actor, project, hidden):
+    scope, _, _, connection, _ = policy
+    assert scope.project_hidden(connection(actor), project) is hidden
+
+
+@pytest.mark.parametrize(
     "actor,parent,requested,explicit,result",
     [
         ("named", None, None, False, "P"),

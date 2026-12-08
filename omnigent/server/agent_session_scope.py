@@ -182,6 +182,17 @@ class AgentSessionScope:
             for session_id, own_project in source.sessions
         )
 
+    def project_hidden(self, connection: HTTPConnection, project_id: str) -> bool:
+        """Whether a scoped agent may not read *project_id*'s data, as :meth:`hidden` decides."""
+        source = self.source(connection)
+        if source is None:
+            return False
+        return (
+            source.unresolved
+            or not source.sessions
+            or any(own is not None and own != project_id for _, own in source.sessions)
+        )
+
     def require(
         self, connection: HTTPConnection, session_id: str, operation: SessionOperation = "change"
     ) -> None:

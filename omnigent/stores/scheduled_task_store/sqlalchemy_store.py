@@ -807,12 +807,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
         kinds: Collection[str] | None = None,
+        project_id: str | None = None,
     ) -> list[ScheduledTask]:
         """List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
 
         When *owner_user_id* is given, only tasks owned by that user are returned.
         Tasks bound to *exclude_agent_ids* are left out, and only *kinds* are read
-        when given, so listing automations never loads an agent's timers.
+        when given, so listing automations never loads an agent's timers. A
+        *project_id* filters the rows those columns' indexes find.
         """
         with self._session("list_tasks") as session:
             stmt = (
@@ -831,6 +833,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         sorted(encode_scheduled_task_kind(kind) for kind in kinds)
                     )
                 )
+            if project_id is not None:
+                stmt = stmt.where(SqlScheduledTask.project_id == project_id)
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
 

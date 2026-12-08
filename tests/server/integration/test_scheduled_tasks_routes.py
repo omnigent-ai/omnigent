@@ -532,6 +532,7 @@ async def test_automations_feature_disables_access_and_scheduling(
         info = (await client.get("/v1/info", headers=_headers())).json()
         assert info["automations_enabled"] is False
         assert info["scheduled_task_projects"] is False
+        assert info["scheduled_task_project_list"] is False
         assert info["scheduled_task_inbox"] is False
         assert info["scheduled_task_one_time"] is False
         bundle = await client.get(f"/v1/sessions/{session_id}/agent/contents", headers=_headers())
@@ -547,6 +548,7 @@ async def test_automations_feature_disables_access_and_scheduling(
             ("POST", f"{task_url}/run"),
             ("GET", f"{task_url}/runs"),
             ("DELETE", task_url),
+            ("GET", f"/v1/projects/{uuid.uuid4().hex}/automations"),
         ):
             body = _create_body() if method == "POST" else {} if method == "PATCH" else None
             response = await client.request(method, url, json=body, headers=_headers())
@@ -1939,6 +1941,7 @@ async def test_create_files_runs_into_an_owned_project(
     _make_user(db_uri, "bob@example.com")
     info = (await auth_client.get("/v1/info", headers=_headers())).json()
     assert info["scheduled_task_projects"] is True
+    assert info["scheduled_task_project_list"] is True
     mine = await _make_project(auth_client, "mine")
     bobs = await _make_project(auth_client, "bob's", owner="bob@example.com")
 
@@ -2012,6 +2015,9 @@ async def test_task_projects_are_refused_without_a_project_store(
     async with _serve(app, mock_llm, tmp_path) as client:
         info = (await client.get("/v1/info", headers=_headers())).json()
         assert info["scheduled_task_projects"] is False
+        assert info["scheduled_task_project_list"] is False
+        listed = await client.get(f"/v1/projects/{'p' * 32}/automations", headers=_headers())
+        assert listed.status_code == 404, listed.text
         filed = await client.post(
             "/v1/scheduled-tasks", json=_create_body(project_id="p" * 32), headers=_headers()
         )
@@ -2041,6 +2047,10 @@ async def test_single_user_task_projects_are_the_projects_api_projects(
         )
         assert by_id.status_code == 200, by_id.text
         assert by_id.json()["project_id"] == existing["id"]
+        listed = await client.get(f"/v1/projects/{existing['id']}/automations")
+        assert [(row["id"], row["viewer_role"]) for row in listed.json()["data"]] == [
+            (by_id.json()["id"], "owner")
+        ]
 
 
 async def test_create_rejects_unsupported_public_fields(
@@ -8295,6 +8305,130 @@ async def test_the_local_user_has_no_automations_shared_with_them(
         listed = await client.get("/v1/scheduled-tasks/shared")
     assert listed.status_code == 200, listed.text
     assert listed.json() == {"scheduled_tasks": [], "next_cursor": None}
+
+
+@_SHARING
+async def test_a_project_lists_the_automations_each_caller_may_read(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
+
+    _make_user(db_uri, "bob@example.com")
+    project = await _make_project(auth_client, "Board")
+    other = await _make_project(auth_client, "Other")
+    shared = await _create_task(auth_client, name="shared", project_id=project)
+    private = await _create_task(auth_client, name="private", project_id=project)
+    elsewhere = await _create_task(auth_client, name="elsewhere", project_id=other)
+    await _create_task(auth_client, name="unfiled")
+    gone = await _create_task(auth_client, name="gone", project_id=project)
+    assert (await _share(auth_client, shared, "bob@example.com")).status_code == 200
+    assert (await _share(auth_client, private, "carol@example.com")).status_code == 200
+    assert (await auth_client.delete(f"/v1/scheduled-tasks/{gone}", headers=_headers())).is_success
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    for fields in (
+        {
+            "kind": "reminder",
+            "rrule": "FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=14;BYHOUR=15;BYMINUTE=0;COUNT=1",
+            "session_mode": "continue",
+            "session_id": _owned_session(db_uri),
+        },
+        {"agent_id": next(iter(PROACTIVE_AGENT_IDS))},
+    ):
+        store.create(
+            scheduled_task_id=uuid.uuid4().hex,
+            user_id="alice@example.com",
+            project_id=project,
+            **{**_create_body(), **fields},
+        )
+    # A run past its maximum age, which the owner's own list would fail.
+    stale_run = uuid.uuid4().hex
+    store.create_run(stale_run, shared, "running", int(time.time()) - 7 * 3600)
+    for age, status in ((300, "succeeded"), (200, "failed"), (100, "failed")):
+        store.create_run(
+            uuid.uuid4().hex,
+            private,
+            status,
+            int(time.time()) - age,
+            finished_at=int(time.time()) - age,
+            error_code="launch_failed" if status == "failed" else None,
+        )
+    url = f"/v1/projects/{project}/automations"
+
+    listed = await auth_client.get(url, headers=_headers())
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["object"] == "list"
+    rows = {row["id"]: row for row in listed.json()["data"]}
+    assert set(rows) == {shared, private}
+    assert rows[shared] == {
+        "id": shared,
+        "name": "shared",
+        "rrule": _VALID_RRULE,
+        "timezone": "America/Los_Angeles",
+        "state": "active",
+        "owner_user_id": "alice@example.com",
+        "owner_display_name": None,
+        "viewer_role": "owner",
+        "last_run_at": None,
+        "last_run_status": "running",
+        "last_run_error_code": None,
+        "failure_streak": 0,
+        "overdue": False,
+        "next_run_at": rows[shared]["next_run_at"],
+    }
+    assert rows[shared]["next_run_at"] is not None
+    assert (
+        rows[private]["last_run_status"],
+        rows[private]["last_run_error_code"],
+        rows[private]["failure_streak"],
+    ) == ("failed", "launch_failed", 2)
+    # Reading the list wrote nothing.
+    assert store.get_run(stale_run).status == "running"
+    other_rows = await auth_client.get(f"/v1/projects/{other}/automations", headers=_headers())
+    assert [row["id"] for row in other_rows.json()["data"]] == [elsewhere]
+
+    # Without the project, an automation shared with someone stays out of reach here.
+    for caller, project_url in (
+        (_BOB, url),
+        (_headers("dave@example.com"), url),
+        (_headers(), f"/v1/projects/{uuid.uuid4().hex}/automations"),
+        (_headers(), "/v1/projects/not-a-project/automations"),
+    ):
+        refused = await auth_client.get(project_url, headers=caller)
+        assert refused.status_code == 404, (caller, project_url, refused.text)
+
+    # A Factory share opens the project, and rows follow automations sharing.
+    owner_project = SqlAlchemyProjectStore(db_uri).get(project, user_id="alice@example.com")
+    assert owner_project is not None
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id="alice@example.com", changes={"enabled": True}
+    )
+    SqlProjectShareProvider(db_uri).grant(
+        owner_project, "bob@example.com", LEVEL_READ, actor="alice@example.com"
+    )
+    for features, expected in (
+        ("factory,-automations_v2", []),
+        ("factory,automations_v2", [shared]),
+    ):
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        as_bob = await auth_client.get(url, headers=_BOB)
+        assert as_bob.status_code == 200, as_bob.text
+        assert [row["id"] for row in as_bob.json()["data"]] == expected
+    assert {
+        (row["viewer_role"], row["owner_display_name"], row["last_run_status"])
+        for row in as_bob.json()["data"]
+    } == {("viewer", "alice@example.com", "running")}
+    assert (await auth_client.get(url, headers=_CAROL)).status_code == 404
+
+    # An agent reads its own project's automations, never another project's.
+    agent = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        agent[ORCHESTRATION_SOURCE_HEADER], other
+    )
+    assert (await auth_client.get(url, headers=agent)).status_code == 404
+    from_agent = await auth_client.get(f"/v1/projects/{other}/automations", headers=agent)
+    assert [row["id"] for row in from_agent.json()["data"]] == [elsewhere]
 
 
 _SLACK_TRIGGER = {

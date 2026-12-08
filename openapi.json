@@ -6921,6 +6921,169 @@
         "title": "ProactiveAgentToggle",
         "type": "object"
       },
+      "ProjectAutomation": {
+        "description": "One automation filed under a project, with how its recent runs went.",
+        "properties": {
+          "failure_streak": {
+            "description": "Failed runs in a row since the last success",
+            "format": "int64",
+            "title": "Failure Streak",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_run_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At"
+          },
+          "last_run_error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the latest run failed, if it did",
+            "title": "Last Run Error Code"
+          },
+          "last_run_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run Status"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "next_run_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Run At"
+          },
+          "overdue": {
+            "description": "Active, but too long without a successful run",
+            "title": "Overdue",
+            "type": "boolean"
+          },
+          "owner_display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The owner's name, for a viewer only",
+            "title": "Owner Display Name"
+          },
+          "owner_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner User Id"
+          },
+          "rrule": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null for a trigger the server polls on its own",
+            "title": "Rrule"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "timezone": {
+            "title": "Timezone",
+            "type": "string"
+          },
+          "viewer_role": {
+            "description": "owner, who may change it, or viewer, someone it is shared with",
+            "enum": [
+              "owner",
+              "viewer"
+            ],
+            "title": "Viewer Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "rrule",
+          "timezone",
+          "state",
+          "owner_user_id",
+          "owner_display_name",
+          "viewer_role",
+          "last_run_at",
+          "last_run_status",
+          "last_run_error_code",
+          "failure_streak",
+          "overdue",
+          "next_run_at"
+        ],
+        "title": "ProjectAutomation",
+        "type": "object"
+      },
+      "ProjectAutomationList": {
+        "description": "The automations filed under a project that the caller may read.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectAutomation"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "object": {
+            "const": "list",
+            "default": "list",
+            "title": "Object",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "ProjectAutomationList",
+        "type": "object"
+      },
       "ProjectList": {
         "description": "Response for `GET /v1/projects`.",
         "properties": {
@@ -8840,6 +9003,11 @@
             },
             "title": "Scheduled Task Overlap Modes",
             "type": "array"
+          },
+          "scheduled_task_project_list": {
+            "default": false,
+            "title": "Scheduled Task Project List",
+            "type": "boolean"
           },
           "scheduled_task_projects": {
             "default": false,
@@ -22156,6 +22324,49 @@
         "summary": "Update Project",
         "tags": [
           "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/automations": {
+      "get": {
+        "description": "List the automations filed under a project that the caller may read.\n\nThe caller must own the project or hold a Factory share on it, and an agent\nfiled in a project may read only that one; anyone else gets 404. Rows are the\nautomations the caller could open on their own: theirs, and those shared with\nthem, which a viewer can't change. Each row is a summary without the prompt,\ntarget or session. Reading writes nothing, so a run past its maximum age still\nreads as running until its owner's list or its history fails it.",
+        "operationId": "list_project_automations_v1_projects__project_id__automations_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectAutomationList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Project Automations",
+        "tags": [
+          "scheduled_tasks"
         ]
       }
     },

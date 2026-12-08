@@ -34,7 +34,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from omnigent.db.account_authority import account_generation, current_account_user
-from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_RETRIES,
@@ -97,6 +97,7 @@ from omnigent.server.scheduled.rrule import (
     is_one_time_rule,
     validate_rrule,
 )
+from omnigent.server.scheduled.run_health import failure_streak, is_overdue
 from omnigent.server.scheduled.run_reconciler import force_fail_stale_runs
 from omnigent.server.scheduled.run_sharing import delete_task_grants
 from omnigent.server.scheduled.run_stats import (
@@ -224,6 +225,34 @@ class AutomationFailurePage(BaseModel):
     next_cursor: str | None
 
 
+class ProjectAutomation(BaseModel):
+    """One automation filed under a project, with how its recent runs went."""
+
+    id: str
+    name: str
+    rrule: str | None = Field(description="Null for a trigger the server polls on its own")
+    timezone: str
+    state: str
+    owner_user_id: str | None
+    owner_display_name: str | None = Field(description="The owner's name, for a viewer only")
+    viewer_role: ScheduledTaskViewerRole = Field(
+        description="owner, who may change it, or viewer, someone it is shared with"
+    )
+    last_run_at: int | None
+    last_run_status: str | None
+    last_run_error_code: str | None = Field(description="Why the latest run failed, if it did")
+    failure_streak: int = Field(description="Failed runs in a row since the last success")
+    overdue: bool = Field(description="Active, but too long without a successful run")
+    next_run_at: str | None
+
+
+class ProjectAutomationList(BaseModel):
+    """The automations filed under a project that the caller may read."""
+
+    object: Literal["list"] = "list"
+    data: list[ProjectAutomation]
+
+
 class ScheduledTaskRunStatsDay(BaseModel):
     """How many of a scheduled task's runs were scheduled on one day, by outcome."""
 
@@ -248,6 +277,9 @@ class ScheduledTaskRunStats(BaseModel):
         )
     )
 
+
+# Runs read per automation for its failure streak and last success.
+_PROJECT_AUTOMATION_HEALTH_RUNS = 50
 
 # 9999-12-31T23:59:59Z, the last second ``datetime`` can format.
 _MAX_FIRST_RUN_AT = 253402300799
@@ -2060,6 +2092,117 @@ def create_scheduled_tasks_router(
             ],
             "next_cursor": next_cursor,
         }
+
+    def _readable_project(request: Request, project_id: str, caller: str) -> Project | None:
+        """The caller's own project, or a Factory project shared with them at any level.
+
+        Blocking: call off the loop.
+        """
+        if project_store is None:
+            return None
+        project = project_store.get(project_id, user_id=_project_owner(caller))
+        if project is not None:
+            return project
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None or not factory.may_be_enabled():
+            return None
+        shared = factory.shared_projects(caller, [project_id])
+        return shared[0][0] if shared else None
+
+    @router.get("/projects/{project_id}/automations", response_model=ProjectAutomationList)
+    async def list_project_automations(request: Request, project_id: str) -> ProjectAutomationList:
+        """List the automations filed under a project that the caller may read.
+
+        The caller must own the project or hold a Factory share on it, and an agent
+        filed in a project may read only that one; anyone else gets 404. Rows are the
+        automations the caller could open on their own: theirs, and those shared with
+        them, which a viewer can't change. Each row is a summary without the prompt,
+        target or session. Reading writes nothing, so a run past its maximum age still
+        reads as running until its owner's list or its history fails it.
+        """
+        caller = _owner(request)
+        caller_id = None if caller == RESERVED_USER_LOCAL else caller
+        project = await asyncio.to_thread(_readable_project, request, project_id, caller)
+        if project is not None and agent_scope_enabled(request):
+            if await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_hidden, request, project.id
+            ):
+                project = None
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+
+        def read(
+            project: Project,
+        ) -> tuple[
+            list[tuple[ScheduledTask, ScheduledTaskViewerRole]],
+            dict[str, str],
+            dict[str, list[ScheduledTaskRun]],
+        ]:
+            # Only a project's owner files automations into it, so its owner's and the
+            # caller's own cover every readable row through indexed owner reads. With no
+            # caller (single-user) every task is the caller's.
+            owners: list[str | None] = [caller_id]
+            if caller_id is not None and project.user_id not in (None, caller_id):
+                owners.append(project.user_id)
+            found = {
+                task.id: task
+                for owner_id in owners
+                for task in store.list(
+                    owner_user_id=owner_id,
+                    exclude_agent_ids=PROACTIVE_AGENT_IDS,
+                    kinds=("automation",),
+                    project_id=project.id,
+                )
+            }
+            tasks = sorted(found.values(), key=lambda task: (task.created_at, task.id))
+            visible = [
+                (task, role)
+                for task in tasks
+                if (role := scheduled_task_viewer_role(request, task, caller_id, permission_store))
+                is not None
+            ]
+            ids = [task.id for task, _ in visible]
+            runs = {
+                task_id: store.list_runs(task_id, limit=_PROJECT_AUTOMATION_HEALTH_RUNS)[0]
+                for task_id in ids
+            }
+            return visible, store.list_latest_run_status_for_tasks(ids), runs
+
+        visible, latest_status, runs = await asyncio.to_thread(read, project)
+        names = await _owner_display_names([task for task, role in visible if role == "viewer"])
+        hide_trigger_rrule = _hides_trigger_rrule(request)
+        now = datetime.now(UTC)
+        rows = []
+        for task, role in visible:
+            hidden_rule = hide_trigger_rrule and is_trigger_automation(task)
+            status = latest_status.get(task.id)
+            task_runs = runs[task.id]
+            rows.append(
+                ProjectAutomation(
+                    id=task.id,
+                    name=task.name,
+                    rrule=None if hidden_rule else task.rrule,
+                    timezone=task.timezone,
+                    state=task.state,
+                    owner_user_id=task.user_id,
+                    owner_display_name=(
+                        names.get(task.user_id or "", task.user_id) if role == "viewer" else None
+                    ),
+                    viewer_role=role,
+                    last_run_at=task.last_run_at,
+                    last_run_status=status,
+                    last_run_error_code=(
+                        next((run.error_code for run in task_runs if run.status == "failed"), None)
+                        if status == "failed"
+                        else None
+                    ),
+                    failure_streak=failure_streak(task_runs),
+                    # A trigger's saved rule isn't when it polls, so it can't tell.
+                    overdue=not hidden_rule and is_overdue(task, task_runs, now),
+                    next_run_at=_next_run_at(task, request),
+                )
+            )
+        return ProjectAutomationList(data=rows)
 
     @router.get("/scheduled-tasks/{scheduled_task_id}")
     async def get_scheduled_task(

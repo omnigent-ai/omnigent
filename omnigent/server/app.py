@@ -515,6 +515,8 @@ class ServerInfoResponse(BaseModel):
     filesystem_attachments: FilesystemAttachmentsInfo | None = None
     # Scheduled tasks accept ``project_id``; older servers reject it.
     scheduled_task_projects: bool = False
+    # ``GET /v1/projects/{id}/automations`` lists a project's automations.
+    scheduled_task_project_list: bool = False
     # Bounded latest-failure feed for the Inbox.
     scheduled_task_inbox: bool = False
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
@@ -4743,6 +4745,7 @@ def create_app(
                     "all_types": filesystem_attachment_policy.all_types,
                 },
                 "scheduled_task_projects": automations_enabled and project_store is not None,
+                "scheduled_task_project_list": automations_enabled and project_store is not None,
                 "scheduled_task_inbox": automations_enabled,
                 "scheduled_task_one_time": automations_enabled
                 and bool(app.state.one_time_automations_enabled),
