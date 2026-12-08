@@ -742,6 +742,10 @@ describe("Slack DM triggers", () => {
     );
     // A partial run keeps its window instead of skipping pages it never read.
     expect(prompt).toContain("otherwise the previous check time");
+    // A privacy filter's summary can leave messages out, so it isn't an empty window.
+    expect(prompt).toContain(
+      "If it answers with a summary or other text in place of those lines, the read failed, even if that text mentions no new message: keep the previous check time and say so in your reply.",
+    );
     expect(prompt).toContain("If a saved ID stops working, for example with channel_not_found");
     expect(prompt).toContain("users.list for a handle or display name");
     // A channel list saved to a file is searched with one command instead of several tries.
@@ -869,8 +873,9 @@ describe("Slack thread replies", () => {
       "read the replies posted in it after its through and by the time you noted, for example with conversations.replies with the channel ID, ts set to the thread ts, oldest set to its through, latest set to the time you noted as a Unix timestamp, inclusive false",
     );
     expect(prompt).toContain("replies posted after the time you noted (the next run reads them)");
+    // A privacy filter's summary can leave a reply out, so it must not move through past it.
     expect(prompt).toContain(
-      "If a read fails or you can't read every page of a thread, keep its through and send nothing for it in this run, so the next run reads it again.",
+      "pass the same one as for history reads, and treat an answer with a summary or other text in place of its lines as a failed read, even if it mentions no new reply. If a read fails or you can't read every page of a thread, keep its through and send nothing for it in this run, so the next run reads it again, and say in your reply that you couldn't read that thread.",
     );
     // A worker's own thread posts (bot replies, or the owner's account with the attribution
     // line) must not come back to it as new replies.
@@ -1464,6 +1469,13 @@ describe("trigger header", () => {
     expect(prompt).toContain("retry on later polls for up to 24 hours");
     expect(prompt).toContain("then drop it and report the code");
     expect(prompt).not.toContain("sys_session_create");
+    // A privacy filter's summary keeps both the check time and the thread's progress.
+    expect(prompt).toContain(
+      "If it answers with a summary or other text in place of those lines, the read failed",
+    );
+    expect(prompt).toContain(
+      "treat an answer with a summary or other text in place of its lines as a failed read",
+    );
   });
 
   it.each(TRIGGER_SOURCES)("round-trips a %s trigger through the saved prompt", (source) => {
