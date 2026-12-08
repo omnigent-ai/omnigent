@@ -11063,6 +11063,35 @@ def test_find_child_conversations_by_labels_ignores_keys_that_differ_in_case(
     )
 
 
+def test_find_child_conversations_by_labels_rechecks_matches_that_change(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A match archived or relabelled before it is loaded gets the listing's answer."""
+    from omnigent.stores.conversation_store import ConversationStore
+
+    parent = conversation_store.create_conversation()
+    for index in range(3):
+        child = conversation_store.create_conversation(
+            parent_conversation_id=parent.id, title=f"worker:{index}"
+        )
+        conversation_store.set_labels(child.id, {"native.task": "task-1"})
+    labels = {"native.task": ["task-1"]}
+    first, second, third = conversation_store.find_child_conversations_by_labels(parent.id, labels)
+    get_conversations = conversation_store.get_conversations
+
+    def change_then_load(conversation_ids: list[str], **kwargs: Any) -> dict[str, Conversation]:
+        conversation_store.update_conversation(first.id, archived=True)
+        conversation_store.set_labels(second.id, {"native.task": "task-2"})
+        return get_conversations(conversation_ids, **kwargs)
+
+    monkeypatch.setattr(conversation_store, "get_conversations", change_then_load)
+    found = conversation_store.find_child_conversations_by_labels(parent.id, labels, limit=1)
+    assert [child.id for child in found] == [third.id]
+    assert found == ConversationStore.find_child_conversations_by_labels(
+        conversation_store, parent.id, labels, limit=1
+    )
+
+
 def test_child_label_lookup_runs_each_page_in_its_own_transaction(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1907,7 +1907,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         found: dict[str, Conversation] = {}
         for batch in batched(child_ids, _CHILD_LABEL_HYDRATE_BATCH):
             found.update(self.get_conversations(list(batch)))
-        return [found[child_id] for child_id in child_ids if child_id in found]
+        children = [found[child_id] for child_id in child_ids if child_id in found]
+        if len(children) < len(child_ids) or any(
+            child.archived
+            or not any(child.labels.get(key) in values for key, values in labels.items())
+            for child in children
+        ):
+            # A match changed after the index read, so the listing answers instead.
+            return super().find_child_conversations_by_labels(
+                parent_conversation_id, labels, limit=limit
+            )
+        return children
 
     def _child_conversation_ids_with_labels(
         self,
