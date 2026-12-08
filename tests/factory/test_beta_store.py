@@ -25,6 +25,8 @@ from omnigent.factory.beta.store import (
     WorkerLease,
     day_of,
 )
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_beta_factory_tables import _imported_modules
 from tests.factory._beta_helpers import FakeClock
@@ -190,6 +192,41 @@ def test_supplied_engine_serves_beta_storage_and_is_disposed(
         assert created == [(db_uri, engine)]
     finally:
         supplied.close()
+    assert engine.pool is not pool
+
+
+def test_runtime_opens_the_supplied_beta_engine_only_on_first_use(
+    db_uri: str, project: str
+) -> None:
+    """Guards the flags-off promise through runtime forwarding and first-use timing."""
+    created: list[tuple[str, sa.Engine]] = []
+
+    def engine_factory(uri: str) -> sa.Engine:
+        engine = create_small_pool_engine(
+            uri, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
+        )
+        created.append((uri, engine))
+        return engine
+
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: False,
+        access_provider=DefaultProjectAccessProvider(),
+        beta_engine_factory=engine_factory,
+    )
+    try:
+        assert created == []
+        assert runtime.project(project) is None
+        assert created == []
+        beta = runtime.beta
+        assert len(created) == 1
+        uri, engine = created[0]
+        assert uri == db_uri and beta._engine is engine
+        pool = engine.pool
+        assert runtime.beta is beta
+        assert created == [(db_uri, engine)]
+    finally:
+        runtime.close()
     assert engine.pool is not pool
 
 
