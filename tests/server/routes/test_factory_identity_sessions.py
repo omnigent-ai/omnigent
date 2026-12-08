@@ -461,7 +461,8 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         ]
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
-    ],
+    ]
+    + [("placed-lead-no-runner", "inprocess")],
 )
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any,
@@ -484,6 +485,49 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = None
+    if state == "placed-lead-no-runner":
+        # A saved Lead can look live while its host has no runner; Start must restore it.
+        from omnigent.host.frames import (
+            HostLaunchRunnerFrame,
+            HostRunnerStatusFrame,
+            decode_host_frame,
+        )
+        from tests.server.helpers import register_test_runner
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+
+        identity_id = LEAD_IDENTITY_UUID
+        started = await _start(first, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+        app = first._transport.app
+        host_id = _online_host(app, monkeypatch)
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session_id, host_id, workspace="/work/p")
+        launches = []
+
+        def answer(connection, payload):
+            frame = decode_host_frame(payload)
+            if isinstance(frame, HostRunnerStatusFrame):
+                connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
+                return
+            if isinstance(frame, HostLaunchRunnerFrame):
+                launches.append(frame)
+                register_test_runner(app, token_bound_runner_id(frame.binding_token), owner=ALICE)
+            _answer_workspace_and_launch(connection, payload)
+
+        monkeypatch.setattr(app.state.host_registry, "send_text", answer)
+        resumed = await _start(first, project_id, identity_id)
+        assert resumed.status_code == 200, resumed.text
+        assert (resumed.json()["session_id"], resumed.json()["created"]) == (session_id, False)
+        assert len(launches) == 1, resumed.json()
+        session = store.get_conversation(session_id)
+        assert session is not None and not session.archived
+        assert session.runner_id == token_bound_runner_id(launches[0].binding_token)
+        assert app.state.tunnel_registry.get(session.runner_id) is not None
+        assert identities.get_identity(project_id, identity_id).active_session_id == session_id
+        return
     if state.startswith("deadline-"):
         # A delayed host reply must still end in adoption or safe disposal without another start.
         from omnigent.factory import identity_sessions, runtime
