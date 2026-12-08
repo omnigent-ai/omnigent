@@ -377,6 +377,7 @@ const SHADOW_CSS = `
 const NO_HIGHLIGHTS: readonly ReviewTextHighlight[] = [];
 const NO_COMMANDS: PaletteCommand[] = [];
 const NO_VIEWED_MARKS: ReadonlyMap<string, string> = new Map();
+const NO_PATHS: ReadonlySet<string> = new Set();
 const NO_SEARCH_LINES: readonly ReviewSearchLine[] = [];
 
 /** Why "Mark all files as viewed" waits: a mark records each file's loaded changes. */
@@ -572,9 +573,19 @@ export function DiffReview<A = undefined>({
     setPinnedFor(revealPath ?? null);
     setPinnedPath(revealPath ?? null);
   }
+  // Files marked viewed during this visit stay listed, folded, until the person changes a
+  // filter, so hiding viewed files doesn't pull the file being read out from under them.
+  const [justMarkedPaths, setJustMarkedPaths] = useState<ReadonlySet<string>>(NO_PATHS);
+  const hiddenViewedPaths = useMemo(
+    () =>
+      justMarkedPaths.size === 0
+        ? viewedPaths
+        : new Set([...viewedPaths].filter((path) => !justMarkedPaths.has(path))),
+    [viewedPaths, justMarkedPaths],
+  );
   const shownFiles = useMemo(
-    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined, viewedPaths),
-    [files, filters, pinnedPath, viewedPaths],
+    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined, hiddenViewedPaths),
+    [files, filters, pinnedPath, hiddenViewedPaths],
   );
   const shownPaths = useMemo(() => shownFiles.map((file) => file.path), [shownFiles]);
   const searchedPaths = useMemo(
@@ -691,6 +702,7 @@ export function DiffReview<A = undefined>({
   const dispatchFilter = useCallback(
     (action: DiffFilterAction) => {
       setPinnedPath(null);
+      setJustMarkedPaths(NO_PATHS);
       if (action.type === "setOwnedFilesOnly") writeOwnedFilesOnly(reviewScope, action.value);
       if (action.type === "clearFilters") writeOwnedFilesOnly(reviewScope, false);
       setChosen((current) => ({
@@ -742,6 +754,7 @@ export function DiffReview<A = undefined>({
         const fingerprint = viewedFingerprint(file, contents.get(file.path));
         if (fingerprint === null) return;
         markViewed(reviewScope, file.path, fingerprint);
+        setJustMarkedPaths((current) => new Set(current).add(file.path));
       }
       forgetCollapsed([file.path]);
     },

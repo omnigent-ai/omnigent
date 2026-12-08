@@ -1820,6 +1820,27 @@ describe("file headers", () => {
     );
   });
 
+  it("keeps a file marked while viewed files are hidden listed, folded, until a filter changes", () => {
+    render(<DiffReview {...review()} />);
+    const listed = () =>
+      codeView.items.filter((item) => item.id.startsWith("diff:")).map((item) => item.id);
+    const viewedFiles = () => settingIn(toolbarCommandGroups()[0]!.commands, "Viewed files");
+    act(() => void chooseSettingValue(viewedFiles(), "Hide"));
+    // The reader marks the file they're on: it folds but stays where it is.
+    clickViewed(FIRST);
+    expect(listed()).toEqual([`diff:${FIRST}`, `diff:${SECOND}`]);
+    expect(itemFor(FIRST).collapsed).toBe(true);
+    expect(viewedToggle(FIRST)).toHaveAttribute("aria-pressed", "true");
+    clickViewed(SECOND);
+    expect(listed()).toEqual([`diff:${FIRST}`, `diff:${SECOND}`]);
+    // Changing a filter applies it to every viewed file.
+    act(() => void chooseSettingValue(viewedFiles(), "Show"));
+    act(() => void chooseSettingValue(viewedFiles(), "Hide"));
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(
+      "2 / 2 viewed · 0 shown",
+    );
+  });
+
   it("offers Viewed files in ⌘K wherever files can be marked, without the filter commands", () => {
     // A pull request's review marks files viewed but offers no generated or language rows.
     render(<DiffReview {...review({ presentation: {} })} />);
