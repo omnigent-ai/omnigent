@@ -41,6 +41,7 @@ from omnigent.server.scheduled.telemetry import (
 )
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     STARTUP_LABEL,
     ConversationNotFoundError,
@@ -576,6 +577,68 @@ class ManagedStartupInputs:
             await self._report_failure(
                 session_id, "launch_withdrawn", message, publish_status=False
             )
+
+    async def drop_unclaimed(
+        self,
+        session_id: str,
+        dropped: Callable[[ConversationItem], bool],
+        *,
+        note_id: str,
+        note: Callable[[int], str],
+    ) -> int:
+        """Discard the session's unclaimed saved inputs that *dropped* picks.
+
+        One pass over one page of the queue, which holds at most ``MAX_PENDING_INPUTS``.
+        Each input still waiting is removed by a compare-and-set from that state, so an
+        input a claim has taken is never touched. A failed input is left too: its claim
+        may have sent it before its receipt timed out. A removed input's cap entry goes
+        after it. A single transcript note, *note* of the count, says what was dropped,
+        even when a later step of the pass fails.
+
+        :param note_id: Names the note, so a repeated pass doesn't add another.
+        :returns: How many inputs were dropped.
+        """
+        from omnigent.server.factory_turn_cap import finish_input
+
+        count = 0
+        try:
+            items, _ = await asyncio.to_thread(
+                self.conversations.list_pending_inputs_page, session_id, limit=MAX_PENDING_INPUTS
+            )
+            for item in items:
+                if item.status != "in_progress" or not dropped(item):
+                    continue
+                if not await to_thread_joined(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="in_progress",
+                    status=None,
+                ):
+                    continue
+                count += 1
+                options = (
+                    item.data.startup_options
+                    if isinstance(item.data, (MessageData, SlashCommandData))
+                    else None
+                )
+                if options is not None and options.factory_level_cap is not None:
+                    try:
+                        await asyncio.to_thread(
+                            finish_input, self.conversations, session_id, item.id
+                        )
+                    except Exception:
+                        # The entry stays, so the session stays capped until /clear or a
+                        # restart of the Lead removes it.
+                        _logger.exception(
+                            "Could not release the cap of dropped input %s in session %s",
+                            item.id,
+                            session_id,
+                        )
+        finally:
+            if count:
+                await self._report_failure(session_id, note_id, note(count), publish_status=False)
+        return count
 
     async def accepts(self, conv: Conversation, app: Any) -> bool:
         """Whether a new message must wait behind the session's startup."""
