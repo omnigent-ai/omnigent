@@ -236,11 +236,10 @@ import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/ca
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useBranding } from "@/lib/branding";
 import { relativeTime } from "@/lib/relativeTime";
-import { toast } from "sonner";
 import { showToast } from "@/components/ui/toast";
-import { copyText } from "@/lib/clipboard";
 import { getShareableAppLink, getShareableSessionLink } from "@/lib/shareLink";
 import { showArchiveUndoToast } from "./archiveUndoToast";
+import { copyLinkWithToast } from "./copyLinkWithToast";
 import {
   type ProjectExpansionCommand,
   type ProjectExpansionId,
@@ -5852,14 +5851,6 @@ const contextBundle: MenuComponents = {
   SubTrigger: ContextMenuSubTrigger,
   SubContent: ContextMenuSubContent,
 };
-
-/** Copies a menu item's shareable link, showing the link itself when the clipboard refuses. */
-function copyLinkWithToast(url: string) {
-  void copyText(url).then(
-    () => toast.success("Link copied"),
-    () => toast.error("Couldn’t copy the link", { description: url }),
-  );
-}
 
 // The row menu of a session that isn't open lists no Session chords.
 const NO_DESKTOP_COMMANDS: ReadonlySet<DesktopCommand> = new Set();
