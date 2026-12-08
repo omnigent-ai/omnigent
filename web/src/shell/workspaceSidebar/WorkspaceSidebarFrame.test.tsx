@@ -1,7 +1,7 @@
 // A workspace sidebar hosted with no chat session: the shared frame, tab model and tab
 // actions on their own, as a page that only opens links hosts them.
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { GitPullRequestIcon } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -171,8 +171,8 @@ const command = (label: string) => {
   if (!found) throw new Error(`No ⌘K command "${label}"`);
   return found;
 };
-const stripTab = (number: number) =>
-  screen.getByRole("tab", { name: new RegExp(`#${number}(?!\\d)`) });
+const stripTab = (number: number, container: HTMLElement = document.body) =>
+  within(container).getByRole("tab", { name: new RegExp(`#${number}(?!\\d)`) });
 
 afterEach(() => {
   cleanup();
@@ -266,15 +266,18 @@ describe("a workspace sidebar without a session", () => {
   it("refuses Switch app in a full sidebar, where Reopen would find no room for the tab", async () => {
     const store = makeStore(MAX_WORKSPACE_TABS);
     let actions: WorkspaceSidebarTabActions | undefined;
-    render(<Host store={store} onActions={(each) => (actions = each)} />);
+    const { container } = render(<Host store={store} onActions={(each) => (actions = each)} />);
     // ⌘K's row keeps the command, saying why it can't run.
     expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
       available: false,
       reason: FULL_STRIP_SWITCH_APP_REASON,
     });
-    fireEvent.contextMenu(stripTab(1));
-    await screen.findByRole("menuitem", { name: /Move right/ });
-    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    fireEvent.contextMenu(
+      stripTab(1, container.querySelector<HTMLElement>("[data-tab-strip-entry]")!),
+    );
+    const menu = within(await screen.findByRole("menu"));
+    await menu.findByRole("menuitem", { name: /Move right/ });
+    expect(menu.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
     await act(async () => actions!.switchApp("p1"));
     expect(store.findTab("p1")?.place).toEqual(pull(1));
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
@@ -310,12 +313,15 @@ describe("a workspace sidebar without a session", () => {
   it("offers Switch app one tab short of a full sidebar, and Reopen then fills it", async () => {
     const store = makeStore(MAX_WORKSPACE_TABS - 1);
     let actions: WorkspaceSidebarTabActions | undefined;
-    render(<Host store={store} onActions={(each) => (actions = each)} />);
+    const { container } = render(<Host store={store} onActions={(each) => (actions = each)} />);
     expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
       available: true,
     });
-    fireEvent.contextMenu(stripTab(1));
-    fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
+    fireEvent.contextMenu(
+      stripTab(1, container.querySelector<HTMLElement>("[data-tab-strip-entry]")!),
+    );
+    const menu = within(await screen.findByRole("menu"));
+    fireEvent.click(await menu.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
     await waitFor(() => expect(store.findTab("p1")).toBeUndefined());
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS - 1);
     expect(store.tabs()[0]).toMatchObject({ place: { kind: "new" } });

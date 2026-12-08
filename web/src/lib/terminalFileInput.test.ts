@@ -22,14 +22,14 @@ describe("terminalFileItemsLabel", () => {
 
 describe("terminalFilesNotice", () => {
   it("says the file wasn't added and points to the chat", () => {
-    expect(terminalFilesNotice([file("shot.png")], { readOnly: false })).toEqual({
+    expect(terminalFilesNotice([file("shot.png")], "unsupported")).toEqual({
       title: "Files can't be added to a terminal yet",
       description: "shot.png wasn't added. Attach it in the chat instead.",
     });
   });
 
   it("speaks of several files in the plural", () => {
-    expect(terminalFilesNotice([file("a.png"), file("b.txt")], { readOnly: false })).toEqual({
+    expect(terminalFilesNotice([file("a.png"), file("b.txt")], "unsupported")).toEqual({
       title: "Files can't be added to a terminal yet",
       description: "a.png and b.txt weren't added. Attach them in the chat instead.",
     });
@@ -37,13 +37,35 @@ describe("terminalFilesNotice", () => {
 
   // A pasted screenshot often has no name; it reads as the composer names it.
   it("names an unnamed pasted image as the composer does", () => {
-    expect(terminalFilesNotice([file("")], { readOnly: false }).description).toBe(
+    expect(terminalFilesNotice([file("")], "unsupported").description).toBe(
       "image.png wasn't added. Attach it in the chat instead.",
     );
   });
 
+  it.each([
+    [
+      "unsafe-name",
+      "This name can't be typed safely",
+      "shot.png wasn't added because a name has characters a terminal can't take, such as control or invisible characters. Rename it, or attach it in the chat instead.",
+    ],
+    [
+      "abandoned",
+      "The drop stopped",
+      "shot.png wasn't added because the terminal changed while it was being added. Drop it again.",
+    ],
+    ["failed", "Couldn't add the dropped items", "shot.png wasn't added. Try dropping it again."],
+  ] as const)("says why a drop ended: %s", (reason, title, description) => {
+    expect(terminalFilesNotice([file("shot.png")], reason)).toEqual({ title, description });
+  });
+
+  it("speaks of a stopped drop of several items in the plural", () => {
+    expect(terminalFilesNotice([file("a.png"), file("b")], "abandoned").description).toBe(
+      "a.png and b weren't added because the terminal changed while they were being added. Drop them again.",
+    );
+  });
+
   it("tells a viewer the terminal is view-only", () => {
-    expect(terminalFilesNotice([file("shot.png")], { readOnly: true })).toEqual({
+    expect(terminalFilesNotice([file("shot.png")], "read-only")).toEqual({
       title: "This terminal is view-only",
       description: "You can't type in it, so shot.png wasn't added.",
     });

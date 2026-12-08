@@ -74,6 +74,8 @@ export interface UpdatesTransport {
    */
   isWatching: (id: string) => boolean;
   setWatchedTickets: (tickets: TicketWatch[], options?: { force?: boolean }) => void;
+  /** Reconnect if the routing key changed since the connection opened. */
+  refreshRouting: () => void;
   subscribe: (listener: FrameListener) => () => void;
 }
 
@@ -420,6 +422,26 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       default:
         this.transport.setWatched(ids);
     }
+  }
+
+  /**
+   * Apply a routing key that changed after this tab connected. The key is part of the
+   * sharing scope, so a tab in a group (leader or follower) leaves it and joins the
+   * one for the new key; a tab on its own socket reconnects that socket.
+   */
+  refreshRouting(): void {
+    if (this.mode === "stopped") return;
+    const environment = this.resolveEnvironment();
+    if (
+      environment !== null &&
+      this.environment !== null &&
+      environment.scope !== this.environment.scope
+    ) {
+      this.stop();
+      this.start();
+      return;
+    }
+    this.transport.refreshRouting();
   }
 
   setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {

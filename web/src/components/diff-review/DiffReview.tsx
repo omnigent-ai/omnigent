@@ -84,6 +84,7 @@ import {
   type DiffReviewCommand,
   FIND_IN_CHANGES_LABEL,
 } from "./diffReviewCommands";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { useDiffFileOrder } from "./diffFileOrderPreference";
 import { useOwnedFilesOnly, writeOwnedFilesOnly } from "./ownedFilesPreference";
 import {
@@ -429,6 +430,8 @@ export function DiffReview<A = undefined>({
 }: DiffReviewProps<A>) {
   // The diff lists its files in the tree's order, so the two read the same top to bottom.
   const [fileOrder, setFileOrder] = useDiffFileOrder();
+  // With Pull Requests v2, a narrow toolbar gathers its filters and toggles into Diff options.
+  const pullRequestsV2 = usePullRequestsV2();
   const files = useMemo(() => treeOrderedFiles(givenFiles, fileOrder), [givenFiles, fileOrder]);
   const viewer = useRef<CodeViewHandle<A>>(null);
   const [shell, setShell] = useState<HTMLDivElement | null>(null);
@@ -2390,6 +2393,7 @@ export function DiffReview<A = undefined>({
     extra: source?.toolbar,
     status: source?.toolbarStatus,
     compact: reviewToolbarIsCompact(width),
+    gatherIntoOptions: pullRequestsV2,
     treePopover: !wide,
     ...(viewedCount ? { viewed: viewedCount, allFileCount: files.length } : {}),
   };

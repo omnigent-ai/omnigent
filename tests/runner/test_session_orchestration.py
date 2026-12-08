@@ -1,6 +1,12 @@
 """Tool wire contracts, native discovery, and uncertain delivery handling."""
 
+import asyncio
+import errno
 import json
+import socket
+import struct
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -9,6 +15,7 @@ import pytest
 
 from omnigent.host.frames import CAP_LONG_SESSION_MESSAGES, HOST_CAPABILITIES
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.session_message import execute_message_tool
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
 from omnigent.session_host import SessionRoutingTransport
 from omnigent.spec.types import AgentSpec
@@ -16,6 +23,7 @@ from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
 )
+from omnigent.util import http_retry
 
 
 @pytest.mark.parametrize("spec", [AgentSpec(spec_version=1), None])
@@ -1631,3 +1639,167 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
         )
     assert len(posts) == 1
     assert ("refused" if failure == "forbidden" else "could not be confirmed") in result["error"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "persistent", "hint", "outcome"),
+    [
+        ("unreachable", False, None, "queued"),
+        ("refused", False, None, "queued"),
+        ("host_offline", False, None, "queued"),
+        ("host_offline", False, "2", "queued"),
+        ("host_offline", False, "600", "refused"),
+        ("unreachable", True, None, "refused"),
+        ("refused", True, None, "refused"),
+        ("host_offline", True, None, "refused"),
+        ("runner_capability_mismatch", False, None, "refused"),
+        ("429", False, "2", "unconfirmed"),
+        ("storage_unavailable", False, None, "unconfirmed"),
+        ("runner_unavailable", False, None, "unconfirmed"),
+        ("malformed_503", False, None, "unconfirmed"),
+        ("timeout", False, None, "unconfirmed"),
+        ("reset", False, None, "unconfirmed"),
+        ("500", False, None, "unconfirmed"),
+        ("403", False, None, "refused"),
+    ],
+)
+async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeypatch):
+    # Real HTTP failures distinguish safe retries from duplicate deliveries after lost replies.
+    async with _outage_server(monkeypatch, failure, persistent, hint) as state:
+
+        async def short_read(request):
+            request.extensions["timeout"]["read"] = 0.05
+
+        async with httpx.AsyncClient(
+            base_url=state.url, trust_env=False, event_hooks={"request": [short_read]}
+        ) as client:
+            result = json.loads(
+                await execute_message_tool(
+                    {"session_id": uuid4().hex, "message": "Work"}, client, "manager"
+                )
+            )
+        assert ("queued" if result.get("queued") else result["delivery"]) == outcome
+        assert len(state.delivered) <= 1
+        if failure == "host_offline":
+            assert all(state.hold_headers)
+        assert state.delivered == (["Work"] if outcome in ("queued", "unconfirmed") else [])
+        retried = outcome == "queued" or persistent
+        assert bool(state.pauses) == retried
+        assert state.now < 60
+        if hint == "2" and state.pauses:
+            assert 2 <= state.pauses[0] <= 2.5
+        if outcome == "unconfirmed" or failure == "403" or hint == "600":
+            assert state.requests == 1
+        elif failure in ("host_offline", "runner_capability_mismatch"):
+            assert state.requests == len(state.pauses) + 1
+        elif failure == "unreachable":
+            assert state.connect_failures == (len(state.pauses) + 1 if persistent else 1)
+
+
+@asynccontextmanager
+async def _outage_server(monkeypatch, failure, persistent, hint):
+    """A minimal HTTP peer with a virtual retry clock and real socket failures."""
+    state = SimpleNamespace(
+        now=0.0, pauses=[], requests=0, delivered=[], connect_failures=0, hold_headers=[]
+    )
+    release = asyncio.Event()
+    handlers = set()
+
+    async def handle(reader, writer):
+        handlers.add(asyncio.current_task())
+        try:
+            headers = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
+            state.hold_headers.append(
+                "x-omnigent-hold-when-host-offline: on" in [line.lower() for line in headers]
+            )
+            length = next(
+                (
+                    int(line.split(":", 1)[1])
+                    for line in headers
+                    if line.lower().startswith("content-length:")
+                ),
+                0,
+            )
+            body = await reader.readexactly(length)
+            state.requests += 1
+            fails = persistent or state.requests == 1
+            fault = failure if fails else "ok"
+            if body and fault not in ("host_offline", "runner_capability_mismatch", "403"):
+                state.delivered.append(json.loads(body)["data"]["message"])
+            if fault == "timeout":
+                await release.wait()
+                return
+            if fault == "reset":
+                writer.get_extra_info("socket").setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+                writer.transport.abort()
+                return
+            status = int(fault) if fault.isdigit() else 200
+            response_body = b'{"queued": true}'
+            if fault in (
+                "host_offline",
+                "runner_capability_mismatch",
+                "storage_unavailable",
+                "runner_unavailable",
+            ):
+                status = 503
+                response_body = json.dumps(
+                    {"error": {"code": fault, "message": "Unavailable"}}
+                ).encode()
+            if fault == "malformed_503":
+                status, response_body = 503, b'{"error": ["runner_unavailable"]}'
+            retry_after = f"Retry-After: {hint}\r\n" if hint else ""
+            writer.write(
+                (
+                    f"HTTP/1.1 {status} Result\r\nContent-Length: {len(response_body)}\r\n"
+                    f"Connection: close\r\n{retry_after}\r\n"
+                ).encode()
+                + response_body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            handlers.discard(asyncio.current_task())
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    address = listener.getsockname()
+    state.url = f"http://127.0.0.1:{address[1]}"
+    server = None
+    connect = socket.socket.connect
+
+    def connect_with_outage(sock, target):
+        if (
+            target == address
+            and failure == "unreachable"
+            and (persistent or state.connect_failures == 0)
+        ):
+            state.connect_failures += 1
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+        return connect(sock, target)
+
+    async def pause(seconds):
+        nonlocal server
+        state.pauses.append(seconds)
+        state.now += seconds
+        if failure == "refused" and not persistent and server is None:
+            server = await asyncio.start_server(handle, sock=listener)
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: state.now, raising=False)
+    monkeypatch.setattr(http_retry, "_sleep", pause, raising=False)
+    monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: high / 2)
+    monkeypatch.setattr(socket.socket, "connect", connect_with_outage)
+    try:
+        if failure != "refused":
+            server = await asyncio.start_server(handle, sock=listener)
+        yield state
+    finally:
+        release.set()
+        if server:
+            server.close()
+            await server.wait_closed()
+        else:
+            listener.close()
+        if handlers:
+            await asyncio.gather(*handlers)

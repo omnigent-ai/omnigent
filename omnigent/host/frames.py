@@ -142,7 +142,8 @@ SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
 # The server accepts ``"tmux-unavailable"`` readiness. An older server's live
 # readiness decoder rejects the whole frame for it, so hosts down-map it to True.
 SERVER_CAP_TMUX_READINESS = "tmux_readiness"
-SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS]
+SERVER_CAP_DISK_STATUS = "disk_status"
+SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_DISK_STATUS]
 
 
 def parse_server_capabilities(header_value: str | None) -> frozenset[str]:
@@ -245,6 +246,7 @@ class HostFrameKind(str, Enum):
     HELLO = "host.hello"
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
+    DISK_STATUS = "host.disk_status"
     LAUNCH_RUNNER = "host.launch_runner"
     LAUNCH_RUNNER_RESULT = "host.launch_runner_result"
     STOP_RUNNER = "host.stop_runner"
@@ -287,6 +289,7 @@ class HostFrameKind(str, Enum):
     FS_RESULT = "host.fs_result"
     WORKSPACE_CALL = "host.workspace_call"
     WORKSPACE_REPLY = "host.workspace_reply"
+    WORKSPACE_CANCEL = "host.workspace_cancel"
     FS_WRITE_REQUEST = "host.fs_write_request"
     MODEL_OPTIONS = "host.model_options"
     MODEL_OPTIONS_RESULT = "host.model_options_result"
@@ -412,6 +415,31 @@ class HostHarnessReadinessFrame:
     configured_harnesses: dict[str, HarnessAvailability]
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+
+
+@dataclass
+class HostDiskVolume:
+    """Free space on one filesystem the host writes to.
+
+    :param path: The filesystem's mount point, e.g. ``"/home"``.
+    :param free_bytes: Bytes the host's user can still write.
+    :param total_bytes: The filesystem's size in bytes.
+    """
+
+    path: str
+    free_bytes: int
+    total_bytes: int
+
+
+@dataclass
+class HostDiskStatusFrame:
+    """Host → server: free space on the filesystems holding its home, data and temp dirs.
+
+    Sent on connect and every few minutes, only to a server advertising
+    :data:`SERVER_CAP_DISK_STATUS`.
+    """
+
+    volumes: list[HostDiskVolume]
 
 
 @dataclass
@@ -1354,6 +1382,18 @@ class HostWorkspaceCallFrame:
 
 
 @dataclass
+class HostWorkspaceCancelFrame:
+    """Server → host: the caller of a streaming read left, so its work can stop.
+
+    Sent only for methods in ``CANCELLABLE_STREAMS``; an older host ignores the kind.
+
+    :param request_id: The call to stop.
+    """
+
+    request_id: str
+
+
+@dataclass
 class HostWorkspaceReplyFrame:
     """Host → server: one response message of a workspace call, or its end.
 
@@ -1704,6 +1744,7 @@ HostFrame = (
     | HostHelloFrame
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
+    | HostDiskStatusFrame
     | HostLaunchRunnerFrame
     | HostLaunchRunnerResultFrame
     | HostStopRunnerFrame
@@ -1745,6 +1786,7 @@ HostFrame = (
     | HostFsRequestFrame
     | HostFsResultFrame
     | HostWorkspaceCallFrame
+    | HostWorkspaceCancelFrame
     | HostWorkspaceReplyFrame
     | HostFsWriteFrame
     | HostModelOptionsFrame
@@ -1883,6 +1925,16 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+            }
+        )
+    if isinstance(frame, HostDiskStatusFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.DISK_STATUS.value,
+                "volumes": [
+                    {"path": v.path, "free_bytes": v.free_bytes, "total_bytes": v.total_bytes}
+                    for v in frame.volumes
+                ],
             }
         )
     if isinstance(frame, HostLaunchRunnerFrame):
@@ -2326,6 +2378,10 @@ def encode_host_frame(frame: HostFrame) -> str:
                 ),
                 **({"account_rights": True} if frame.account_rights else {}),
             }
+        )
+    if isinstance(frame, HostWorkspaceCancelFrame):
+        return _encode_payload(
+            {"kind": HostFrameKind.WORKSPACE_CANCEL.value, "request_id": frame.request_id}
         )
     if isinstance(frame, HostWorkspaceReplyFrame):
         return _encode_payload(
@@ -2805,6 +2861,8 @@ def _decode_known_host_frame(
                 error=_required_str(msg, "error"),
                 retryable=_required_bool(msg, "retryable"),
             )
+        case HostFrameKind.DISK_STATUS:
+            return _decode_disk_status(msg)
         case HostFrameKind.HARNESS_READINESS:
             return _decode_harness_readiness(msg)
         case HostFrameKind.LAUNCH_RUNNER:
@@ -2942,6 +3000,8 @@ def _decode_known_host_frame(
                 vouch=_optional_pull_request_vouch(msg, "vouch"),
                 account_rights=_optional_bool(msg, "account_rights"),
             )
+        case HostFrameKind.WORKSPACE_CANCEL:
+            return HostWorkspaceCancelFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.WORKSPACE_REPLY:
             message = _optional_nullable_str(msg, "message")
             return HostWorkspaceReplyFrame(
@@ -3102,6 +3162,38 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
     )
+
+
+DISK_STATUS_MAX_VOLUMES = 64
+_DISK_STATUS_MAX_PATH_CHARS = 4096
+_DISK_STATUS_MAX_BYTES = 2**63 - 1
+
+
+def _decode_disk_status(msg: _JsonObject) -> HostDiskStatusFrame:
+    """Decode a host.disk_status frame."""
+    raw = msg.get("volumes")
+    if not isinstance(raw, list) or len(raw) > DISK_STATUS_MAX_VOLUMES:
+        raise ValueError(f"disk status frame requires at most {DISK_STATUS_MAX_VOLUMES} volumes")
+    volumes = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("disk status volume must be an object")
+        volume = HostDiskVolume(
+            path=_required_str(entry, "path").encode("utf-8", errors="replace").decode("utf-8"),
+            free_bytes=_required_int(entry, "free_bytes"),
+            total_bytes=_required_int(entry, "total_bytes"),
+        )
+        if (
+            not 0 <= volume.free_bytes <= volume.total_bytes <= _DISK_STATUS_MAX_BYTES
+            or volume.total_bytes <= 0
+        ):
+            raise ValueError(
+                "disk status volume sizes must fit signed int64 with a positive total"
+            )
+        if len(volume.path) > _DISK_STATUS_MAX_PATH_CHARS:
+            raise ValueError("disk status volume path is too long")
+        volumes.append(volume)
+    return HostDiskStatusFrame(volumes=volumes)
 
 
 def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:

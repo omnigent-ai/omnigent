@@ -567,6 +567,7 @@ function MainSplitPanes({
               terminal={terminal}
               readOnly={readOnly}
               active={visible && active && focused && !underChat}
+              shown={visible && active && !underChat}
               focusOnConnect={() =>
                 split !== undefined &&
                 takeConnectFocus(paneKey) &&

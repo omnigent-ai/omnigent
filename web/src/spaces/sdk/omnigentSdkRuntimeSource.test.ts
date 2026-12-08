@@ -455,6 +455,12 @@ describe("omnigent SDK runtime", () => {
         .catch(() => undefined);
       expect(accepted()).toMatchObject({ ok: true });
       expect(lastFrameMessage(hostPort)).not.toHaveProperty("params.display");
+      void client.navigation.openUrl("https://example.com/docs").catch(() => undefined);
+      expect(accepted()).toMatchObject({ ok: true });
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "navigation.v1.openUrl",
+        params: { url: "https://example.com/docs" },
+      });
     });
 
     it("sends navigation calls without any granted capability and resolves with the host result", async () => {
@@ -1770,6 +1776,81 @@ describe("omnigent SDK pending input", () => {
     expect(first).toHaveBeenCalledTimes(1);
   });
 
+  describe("while the viewer decides whether to let the space see their sessions", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("holds a session call's deadline until the decision, then runs it from a full deadline", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      let outcome = "pending";
+      client.sessions.list({ limit: 5 }, { timeoutMs: 1_000 }).then(
+        () => {
+          outcome = "listed";
+        },
+        (error: { code: string }) => {
+          outcome = error.code;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBe("pending");
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(outcome).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+
+    it("keeps a session call that starts meanwhile without a deadline until the decision", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      let outcome = "pending";
+      client.sessions.list({ limit: 5 }, { timeoutMs: 1_000 }).then(
+        () => {
+          outcome = "listed";
+        },
+        (error: { code: string }) => {
+          outcome = error.code;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBe("pending");
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+
+    it("does not hold a data call's deadline", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      let outcome = "pending";
+      client.data
+        .collection("cards")
+        .get("c1", { timeoutMs: 1_000 })
+        .then(
+          () => {
+            outcome = "read";
+          },
+          (error: { code: string }) => {
+            outcome = error.code;
+          },
+        );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+  });
+
   it("never hands a listener an older report after a newer one", async () => {
     const runtime = loadRuntime();
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
@@ -1918,8 +1999,172 @@ describe("omnigent SDK pending input", () => {
       "list",
       "onPendingInputChange",
       "pendingInput",
+      "pendingInputChip",
       "showPendingInput",
     ]);
+  });
+
+  it("pendingInputChip tracks live pending state, updates its label, and opens showPendingInput on click", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const onClose = vi.fn();
+    const chip = client.sessions.pendingInputChip("s1", { onClose });
+    doc.body.appendChild(chip);
+
+    expect(chip.tagName).toBe("BUTTON");
+    expect(chip.hidden).toBe(true);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: true,
+      result: { items: [{ sessionId: "s1", kind: "permission", count: 1, since: 10 }] },
+    });
+    await vi.waitFor(() => expect(chip.hidden).toBe(false));
+    expect(chip.textContent).toBe("Needs approval");
+
+    // Clicking the chip requests showPendingInput anchored to the chip itself.
+    chip.click();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "sessions.v1.showPendingInput",
+        params: expect.objectContaining({ sessionId: "s1" }),
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "chip-t1" } });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInputClosed",
+      token: "chip-t1",
+      answered: true,
+    });
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledWith({ answered: true }));
+
+    // A later update flips to a question, then hides the chip once cleared.
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInput",
+      items: [{ sessionId: "s1", kind: "question", count: 1, since: 20 }],
+    });
+    await vi.waitFor(() => expect(chip.textContent).toBe("Needs answer"));
+    expect(chip.hidden).toBe(false);
+
+    hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
+    await vi.waitFor(() => expect(chip.hidden).toBe(true));
+    chip.remove();
+  });
+
+  it("pendingInputChip with alwaysShow stays visible without subscribing and forwards errors on click", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+    const onError = vi.fn();
+    const chip = client.sessions.pendingInputChip("s2", {
+      label: "Needs approval",
+      alwaysShow: true,
+      onError,
+    });
+    doc.body.appendChild(chip);
+
+    expect(chip.hidden).toBe(false);
+    expect(chip.textContent).toBe("Needs approval");
+    // alwaysShow does not subscribe (and therefore does not ask for consent) until clicked.
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+
+    chip.click();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "sessions.v1.showPendingInput",
+        params: expect.objectContaining({ sessionId: "s2" }),
+      }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: false,
+      error: { code: "PERMISSION_DENIED", message: "Viewer declined", retryable: false },
+    });
+    await vi.waitFor(() =>
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "PERMISSION_DENIED" })),
+    );
+    chip.remove();
+  });
+
+  it("pendingInputChip prunes chips removed after mounting while keeping chips mounted asynchronously", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc, MutationObserver });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+
+    // 1. Mount and remove an alwaysShow chip in the same tick, before any scan.
+    const detached = client.sessions.pendingInputChip("s1", {
+      label: "Needs response",
+      alwaysShow: true,
+    });
+    doc.body.appendChild(detached);
+    detached.remove();
+
+    // 2. Create a default chip, wait across microtasks/timers before mounting it.
+    const delayed = client.sessions.pendingInputChip("s1");
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    doc.body.appendChild(delayed);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: true,
+      result: { items: [{ sessionId: "s1", kind: "question", count: 1, since: 30 }] },
+    });
+
+    // The delayed-mount chip still receives live updates; the removed chip was pruned.
+    await vi.waitFor(() => expect(delayed.hidden).toBe(false));
+    expect(delayed.textContent).toBe("Needs answer");
+    expect(detached.textContent).toBe("Needs response");
+    delayed.remove();
+  });
+
+  it("pendingInputChip disables itself in preview or without sessions.read capability", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, {
+      ...SESSIONS_CONTEXT,
+      capabilities: ["data.read", "data.write"],
+    });
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+    const chip = client.sessions.pendingInputChip("s1", {
+      label: "Needs approval",
+      alwaysShow: true,
+    });
+    expect(chip.disabled).toBe(true);
+    expect(chip.hidden).toBe(false);
+    chip.click();
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+
+    // Preview mode also disables the chip even when sessions.read is granted.
+    const previewDoc = document.implementation.createHTMLDocument("preview");
+    const previewRuntime = loadRuntime({ document: previewDoc });
+    const { hostPort: previewPort, client: previewClient } = await connected(previewRuntime, {
+      ...SESSIONS_CONTEXT,
+      preview: true,
+    });
+    const previewSentBefore = previewPort.peer?.posted.length ?? 0;
+    const previewChip = previewClient.sessions.pendingInputChip("s1", {
+      label: "Needs approval",
+      alwaysShow: true,
+    });
+    expect(previewChip.disabled).toBe(true);
+    expect(previewChip.hidden).toBe(false);
+    previewChip.click();
+    expect(requestsOn(previewPort, previewSentBefore)).toEqual([]);
   });
 });
 

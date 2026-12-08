@@ -29,6 +29,12 @@ class FileSearchMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     FILE_SEARCH_MODE_FUZZY: _ClassVar[FileSearchMode]
     FILE_SEARCH_MODE_SUBSTRING: _ClassVar[FileSearchMode]
 
+class FileSearchSource(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    FILE_SEARCH_SOURCE_UNSPECIFIED: _ClassVar[FileSearchSource]
+    FILE_SEARCH_SOURCE_GIT_INDEX: _ClassVar[FileSearchSource]
+    FILE_SEARCH_SOURCE_WORKING_TREE: _ClassVar[FileSearchSource]
+
 class SearchOrder(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     SEARCH_ORDER_UNSPECIFIED: _ClassVar[SearchOrder]
@@ -122,6 +128,9 @@ CONTENT_ENCODING_BINARY: ContentEncoding
 FILE_SEARCH_MODE_UNSPECIFIED: FileSearchMode
 FILE_SEARCH_MODE_FUZZY: FileSearchMode
 FILE_SEARCH_MODE_SUBSTRING: FileSearchMode
+FILE_SEARCH_SOURCE_UNSPECIFIED: FileSearchSource
+FILE_SEARCH_SOURCE_GIT_INDEX: FileSearchSource
+FILE_SEARCH_SOURCE_WORKING_TREE: FileSearchSource
 SEARCH_ORDER_UNSPECIFIED: SearchOrder
 SEARCH_ORDER_WALK: SearchOrder
 SEARCH_ORDER_PRIORITY: SearchOrder
@@ -273,7 +282,7 @@ class StatPathResponse(_message.Message):
     def __init__(self, entry: _Optional[_Union[Entry, _Mapping]] = ...) -> None: ...
 
 class SearchFilesRequest(_message.Message):
-    __slots__ = ("query", "mode", "maximum_results", "path", "include", "exclude", "include_git_ignored", "include_directories", "exclude_directories", "retry_untracked")
+    __slots__ = ("query", "mode", "maximum_results", "path", "include", "exclude", "include_git_ignored", "include_directories", "exclude_directories", "retry_untracked", "source")
     QUERY_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     MAXIMUM_RESULTS_FIELD_NUMBER: _ClassVar[int]
@@ -284,6 +293,7 @@ class SearchFilesRequest(_message.Message):
     INCLUDE_DIRECTORIES_FIELD_NUMBER: _ClassVar[int]
     EXCLUDE_DIRECTORIES_FIELD_NUMBER: _ClassVar[int]
     RETRY_UNTRACKED_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
     query: str
     mode: FileSearchMode
     maximum_results: int
@@ -294,7 +304,8 @@ class SearchFilesRequest(_message.Message):
     include_directories: _containers.RepeatedScalarFieldContainer[str]
     exclude_directories: _containers.RepeatedScalarFieldContainer[str]
     retry_untracked: bool
-    def __init__(self, query: _Optional[str] = ..., mode: _Optional[_Union[FileSearchMode, str]] = ..., maximum_results: _Optional[int] = ..., path: _Optional[str] = ..., include: _Optional[_Iterable[str]] = ..., exclude: _Optional[_Iterable[str]] = ..., include_git_ignored: _Optional[bool] = ..., include_directories: _Optional[_Iterable[str]] = ..., exclude_directories: _Optional[_Iterable[str]] = ..., retry_untracked: _Optional[bool] = ...) -> None: ...
+    source: FileSearchSource
+    def __init__(self, query: _Optional[str] = ..., mode: _Optional[_Union[FileSearchMode, str]] = ..., maximum_results: _Optional[int] = ..., path: _Optional[str] = ..., include: _Optional[_Iterable[str]] = ..., exclude: _Optional[_Iterable[str]] = ..., include_git_ignored: _Optional[bool] = ..., include_directories: _Optional[_Iterable[str]] = ..., exclude_directories: _Optional[_Iterable[str]] = ..., retry_untracked: _Optional[bool] = ..., source: _Optional[_Union[FileSearchSource, str]] = ...) -> None: ...
 
 class FileSearchResult(_message.Message):
     __slots__ = ("entry", "score", "matched_indices")
@@ -307,20 +318,22 @@ class FileSearchResult(_message.Message):
     def __init__(self, entry: _Optional[_Union[Entry, _Mapping]] = ..., score: _Optional[int] = ..., matched_indices: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class SearchFilesResponse(_message.Message):
-    __slots__ = ("results", "truncated", "indexed_paths", "index_incomplete", "refreshing", "untracked_unavailable")
+    __slots__ = ("results", "truncated", "indexed_paths", "index_incomplete", "refreshing", "untracked_unavailable", "source")
     RESULTS_FIELD_NUMBER: _ClassVar[int]
     TRUNCATED_FIELD_NUMBER: _ClassVar[int]
     INDEXED_PATHS_FIELD_NUMBER: _ClassVar[int]
     INDEX_INCOMPLETE_FIELD_NUMBER: _ClassVar[int]
     REFRESHING_FIELD_NUMBER: _ClassVar[int]
     UNTRACKED_UNAVAILABLE_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
     results: _containers.RepeatedCompositeFieldContainer[FileSearchResult]
     truncated: bool
     indexed_paths: int
     index_incomplete: bool
     refreshing: bool
     untracked_unavailable: bool
-    def __init__(self, results: _Optional[_Iterable[_Union[FileSearchResult, _Mapping]]] = ..., truncated: _Optional[bool] = ..., indexed_paths: _Optional[int] = ..., index_incomplete: _Optional[bool] = ..., refreshing: _Optional[bool] = ..., untracked_unavailable: _Optional[bool] = ...) -> None: ...
+    source: FileSearchSource
+    def __init__(self, results: _Optional[_Iterable[_Union[FileSearchResult, _Mapping]]] = ..., truncated: _Optional[bool] = ..., indexed_paths: _Optional[int] = ..., index_incomplete: _Optional[bool] = ..., refreshing: _Optional[bool] = ..., untracked_unavailable: _Optional[bool] = ..., source: _Optional[_Union[FileSearchSource, str]] = ...) -> None: ...
 
 class SearchTextRequest(_message.Message):
     __slots__ = ("query", "case_sensitive", "regular_expression", "whole_word", "include", "exclude", "maximum_results", "include_git_ignored", "include_directories", "exclude_directories", "order", "focused_paths", "changed_against")
@@ -405,7 +418,7 @@ class ComparisonUnavailable(_message.Message):
     def __init__(self, problem: _Optional[_Union[ComparisonProblem, str]] = ..., reference: _Optional[str] = ..., shallow: _Optional[bool] = ..., detail: _Optional[str] = ..., field: _Optional[_Union[ComparisonField, str]] = ...) -> None: ...
 
 class WorkingCopyBase(_message.Message):
-    __slots__ = ("kind", "head", "base", "reference", "reference_commit", "unavailable", "merge_base", "base_display", "head_display", "head_is_working_copy")
+    __slots__ = ("kind", "head", "base", "reference", "reference_commit", "unavailable", "merge_base", "base_display", "head_display", "head_is_working_copy", "snapshot")
     KIND_FIELD_NUMBER: _ClassVar[int]
     HEAD_FIELD_NUMBER: _ClassVar[int]
     BASE_FIELD_NUMBER: _ClassVar[int]
@@ -416,6 +429,7 @@ class WorkingCopyBase(_message.Message):
     BASE_DISPLAY_FIELD_NUMBER: _ClassVar[int]
     HEAD_DISPLAY_FIELD_NUMBER: _ClassVar[int]
     HEAD_IS_WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
     kind: ComparisonKind
     head: str
     base: str
@@ -426,7 +440,20 @@ class WorkingCopyBase(_message.Message):
     base_display: str
     head_display: str
     head_is_working_copy: bool
-    def __init__(self, kind: _Optional[_Union[ComparisonKind, str]] = ..., head: _Optional[str] = ..., base: _Optional[str] = ..., reference: _Optional[str] = ..., reference_commit: _Optional[str] = ..., unavailable: _Optional[_Union[ComparisonUnavailable, _Mapping]] = ..., merge_base: _Optional[str] = ..., base_display: _Optional[str] = ..., head_display: _Optional[str] = ..., head_is_working_copy: _Optional[bool] = ...) -> None: ...
+    snapshot: WorkingCopySnapshot
+    def __init__(self, kind: _Optional[_Union[ComparisonKind, str]] = ..., head: _Optional[str] = ..., base: _Optional[str] = ..., reference: _Optional[str] = ..., reference_commit: _Optional[str] = ..., unavailable: _Optional[_Union[ComparisonUnavailable, _Mapping]] = ..., merge_base: _Optional[str] = ..., base_display: _Optional[str] = ..., head_display: _Optional[str] = ..., head_is_working_copy: _Optional[bool] = ..., snapshot: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ...) -> None: ...
+
+class WorkingCopySnapshot(_message.Message):
+    __slots__ = ("commit", "captured_at_unix", "capturing", "skipped_files")
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    CAPTURED_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    CAPTURING_FIELD_NUMBER: _ClassVar[int]
+    SKIPPED_FILES_FIELD_NUMBER: _ClassVar[int]
+    commit: str
+    captured_at_unix: int
+    capturing: bool
+    skipped_files: int
+    def __init__(self, commit: _Optional[str] = ..., captured_at_unix: _Optional[int] = ..., capturing: _Optional[bool] = ..., skipped_files: _Optional[int] = ...) -> None: ...
 
 class ResolveWorkingCopyBaseRequest(_message.Message):
     __slots__ = ("comparison", "repository")
@@ -493,12 +520,14 @@ class WorkingFileMetadata(_message.Message):
     def __init__(self, size: _Optional[int] = ..., modified_unix_nanos: _Optional[int] = ..., changed_unix_nanos: _Optional[int] = ..., inode: _Optional[int] = ..., device: _Optional[int] = ...) -> None: ...
 
 class ListWorkingCopyChangesRequest(_message.Message):
-    __slots__ = ("comparison", "repository")
+    __slots__ = ("comparison", "repository", "from_snapshot")
     COMPARISON_FIELD_NUMBER: _ClassVar[int]
     REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    FROM_SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
     comparison: Comparison
     repository: str
-    def __init__(self, comparison: _Optional[_Union[Comparison, _Mapping]] = ..., repository: _Optional[str] = ...) -> None: ...
+    from_snapshot: bool
+    def __init__(self, comparison: _Optional[_Union[Comparison, _Mapping]] = ..., repository: _Optional[str] = ..., from_snapshot: _Optional[bool] = ...) -> None: ...
 
 class ListWorkingCopyChangesResponse(_message.Message):
     __slots__ = ("base", "files", "unrepresentable_names")
@@ -561,14 +590,16 @@ class ListRepositoryRefsResponse(_message.Message):
     def __init__(self, refs: _Optional[_Iterable[str]] = ..., truncated: _Optional[bool] = ..., default_branch_ref: _Optional[str] = ...) -> None: ...
 
 class ListBranchCommitsRequest(_message.Message):
-    __slots__ = ("base_revision", "head_revision", "repository")
+    __slots__ = ("base_revision", "head_revision", "repository", "include_working_copy")
     BASE_REVISION_FIELD_NUMBER: _ClassVar[int]
     HEAD_REVISION_FIELD_NUMBER: _ClassVar[int]
     REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
     base_revision: str
     head_revision: str
     repository: str
-    def __init__(self, base_revision: _Optional[str] = ..., head_revision: _Optional[str] = ..., repository: _Optional[str] = ...) -> None: ...
+    include_working_copy: bool
+    def __init__(self, base_revision: _Optional[str] = ..., head_revision: _Optional[str] = ..., repository: _Optional[str] = ..., include_working_copy: _Optional[bool] = ...) -> None: ...
 
 class BranchCommit(_message.Message):
     __slots__ = ("object", "subject", "author_name", "author_time_unix", "root", "body")
@@ -587,14 +618,16 @@ class BranchCommit(_message.Message):
     def __init__(self, object: _Optional[str] = ..., subject: _Optional[str] = ..., author_name: _Optional[str] = ..., author_time_unix: _Optional[int] = ..., root: _Optional[bool] = ..., body: _Optional[str] = ...) -> None: ...
 
 class ListBranchCommitsResponse(_message.Message):
-    __slots__ = ("base", "commits", "truncated")
+    __slots__ = ("base", "commits", "truncated", "working_copy")
     BASE_FIELD_NUMBER: _ClassVar[int]
     COMMITS_FIELD_NUMBER: _ClassVar[int]
     TRUNCATED_FIELD_NUMBER: _ClassVar[int]
+    WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
     base: WorkingCopyBase
     commits: _containers.RepeatedCompositeFieldContainer[BranchCommit]
     truncated: bool
-    def __init__(self, base: _Optional[_Union[WorkingCopyBase, _Mapping]] = ..., commits: _Optional[_Iterable[_Union[BranchCommit, _Mapping]]] = ..., truncated: _Optional[bool] = ...) -> None: ...
+    working_copy: WorkingCopySnapshot
+    def __init__(self, base: _Optional[_Union[WorkingCopyBase, _Mapping]] = ..., commits: _Optional[_Iterable[_Union[BranchCommit, _Mapping]]] = ..., truncated: _Optional[bool] = ..., working_copy: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ...) -> None: ...
 
 class ResolveRepositoryContextRequest(_message.Message):
     __slots__ = ()

@@ -864,7 +864,7 @@ def test_failure_report_projects_and_caps_runner_status_publications(
 
 @pytest.mark.parametrize("stop_available", [True, False])
 @pytest.mark.parametrize("year_boundary", [True, False])
-def test_status_publications_use_completion_before_failure_not_the_next_turn(
+def test_status_publications_include_bounded_history_before_completion(
     tmp_path: Path, stop_available: bool, year_boundary: bool
 ) -> None:
     base = (
@@ -876,7 +876,7 @@ def test_status_publications_use_completion_before_failure_not_the_next_turn(
     lab.root = tmp_path / "working"
     log = lab.root / "data" / "logs" / "runner" / "runner-test.log"
     log.parent.mkdir(parents=True)
-    times = [base + n for n in (9, 10.5, 12.5, 20.5, 31)]
+    times = [base + n for n in (-21, -19, 9, 10.5, 12.5, 20.5, 31)]
     if year_boundary:
         first_stamp, last_stamp = (
             datetime.fromtimestamp(wall, tz=UTC).astimezone() for wall in (times[0], times[-1])
@@ -909,10 +909,11 @@ def test_status_publications_use_completion_before_failure_not_the_next_turn(
     )
     observations = [
         Observation(base + n, "stream", "idle" if n in (12, 21) else "running")
-        for n in (1, 12, 21, 30)
+        for n in (-40, 1, 12, 21, 30)
     ]
     rows = lab.status_publications("a" * 32, observations, base + 15)
-    expected = times[1:4] if stop_available else times[2:4]
+    # The window starts 30 seconds before the last completion preceding the failure.
+    expected = times[1:6] if stop_available else times[2:6]
     assert [row["wall"] for row in rows] == expected
     assert all(row["source"] == "osc" and row["replay"] is True for row in rows)
     assert all(row["statusUpdatedAt"] is None and row["updatedAt"] is None for row in rows)

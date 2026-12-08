@@ -533,6 +533,7 @@ class ScheduledTaskStore(ABC):
         *,
         limit: int = 100,
         after_id: str | None = None,
+        scheduled_through: int | None = None,
     ) -> tuple[builtins.list[ScheduledTaskRun], str | None]:
         """
         List one page of a task's runs ordered by ``scheduled_at DESC, id DESC``
@@ -545,6 +546,8 @@ class ScheduledTaskStore(ABC):
 
         :param scheduled_task_id: The task whose runs to return.
         :param limit: Maximum number of runs per page. Defaults to 100.
+        :param scheduled_through: Include only occurrences scheduled at or before
+            this epoch. Uses the task/time index without scanning newer history.
         :param after_id: Return runs ordered after this run id (exclusive).
         :returns: ``(runs, next_cursor)``.
         """

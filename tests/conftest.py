@@ -327,6 +327,12 @@ def pytest_addoption(parser):
     :param parser: the pytest option parser.
     """
     parser.addoption(
+        "--two-process-server",
+        action="store_true",
+        default=False,
+        help="Start the E2E server with the explicit --two-process option.",
+    )
+    parser.addoption(
         "--integration",
         action="store_true",
         default=False,
