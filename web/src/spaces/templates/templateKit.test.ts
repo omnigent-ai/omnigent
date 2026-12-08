@@ -1484,3 +1484,70 @@ describe("latest action", () => {
     expect(tools.latestAction(["evaluate"])?.id).toBe("receipt-1");
   });
 });
+
+describe("createPendingInput", () => {
+  const createPendingInput = new Function(
+    `${SPACE_TASK_HELPERS}; return createPendingInput;`,
+  )() as (
+    client: unknown,
+    errs: Map<string, unknown>,
+    scheduleRender: () => void,
+    msg: (e: unknown) => string,
+  ) => {
+    status: string;
+    waits: (sessionId: string) => boolean;
+    settled: (task: { id: string; version: string; value: Record<string, unknown> }) => boolean;
+    taskWaits: (
+      task: { id: string; version: string; value: Record<string, unknown> },
+      recordWaits: boolean,
+    ) => boolean;
+    start: () => void;
+  };
+
+  it("preserves a waiting -> cleared transition delivered before any render, and clears on record rewrite or restart", () => {
+    let onItems: ((items: { sessionId: string }[]) => void) | null = null;
+    let onError: ((error: unknown) => void) | null = null;
+    const pending = createPendingInput(
+      {
+        sessions: {
+          canList: true,
+          onPendingInputChange: (
+            listener: (items: { sessionId: string }[]) => void,
+            errListener: (error: unknown) => void,
+          ) => {
+            onItems = listener;
+            onError = errListener;
+            return () => {
+              onItems = null;
+            };
+          },
+          showPendingInput: () => Promise.resolve({ answered: true }),
+        },
+      },
+      new Map(),
+      () => undefined,
+      (e) => String(e),
+    );
+    const taskV1 = { id: "t1", version: "v1", value: { status: "needs_input", session_id: "w1" } };
+
+    pending.start();
+    // Both reports arrive back-to-back before any render reads taskWaits.
+    onItems!([{ sessionId: "w1" }]);
+    onItems!([]);
+
+    expect(pending.taskWaits(taskV1, true)).toBe(false);
+    expect(pending.settled(taskV1)).toBe(true);
+
+    // Rewriting the task record to a new version clears settlement.
+    const taskV2 = { id: "t1", version: "v2", value: { status: "needs_input", session_id: "w1" } };
+    expect(pending.settled(taskV2)).toBe(false);
+    expect(pending.taskWaits(taskV2, true)).toBe(true);
+
+    // Permission failure + watch restart before the next report keeps the task record fallback.
+    onError!(new Error("denied"));
+    expect(pending.status).toBe("denied");
+    pending.start();
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+  });
+});

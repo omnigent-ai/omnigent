@@ -849,10 +849,12 @@ export const SPACE_TASK_HELPERS = `
     const supported = !!(sessions && sessions.canList && sessions.onPendingInputChange && sessions.showPendingInput);
     let status = supported ? "off" : "unsupported";
     let waitingIds = new Set();
-    // Task versions observed while their session was in waitingIds. Once that session leaves
-    // waitingIds, that (task, session, version) stays settled as Answered until the agent rewrites
-    // the task (changing version) or the session asks again.
-    const seenAt = new Map();
+    // Recorded per session whenever a live report drops it from waitingIds (independent of render
+    // timing). Each transition sequence number settles at most one task record version so a later
+    // rewrite by the agent clears the Answered label.
+    let transitionSeq = 0;
+    const settledAtSeq = new Map();
+    const taskSettlement = new Map();
     // Whether Omnigent has reported the viewer's waiting sessions since watching began.
     let reported = false;
     let stop = null;
@@ -860,25 +862,25 @@ export const SPACE_TASK_HELPERS = `
       const sessionId = task.value.session_id;
       if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return false;
       if (waitingIds.has(sessionId)) return false;
-      const recorded = seenAt.get(task.id);
-      return !!recorded && recorded.sessionId === sessionId && recorded.version === task.version;
+      const seq = settledAtSeq.get(sessionId);
+      if (!seq) return false;
+      const recorded = taskSettlement.get(task.id);
+      if (recorded && recorded.sessionId === sessionId && recorded.settledSeq === seq) {
+        return recorded.version === task.version;
+      }
+      taskSettlement.set(task.id, { sessionId, version: task.version, settledSeq: seq });
+      return true;
     }
     return {
       get status() { return status; },
       waits: (sessionId) => waitingIds.has(sessionId),
       settled: isSettled,
-      // Whether a task waits on the viewer: observed live waiting always counts (even if the task
-      // record hasn't updated), and an observed waiting session leaving waitingIds settles that
-      // task version as answered. Sessions never observed waiting keep their task record fallback
-      // so sessions outside the sidebar window never disappear.
+      // Prefer live waiting; otherwise use the record unless this task version was settled.
       taskWaits(task, recordWaits) {
         const sessionId = task.value.session_id;
         if (["done", "skipped"].includes(task.value.status)) return false;
         if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return recordWaits;
-        if (waitingIds.has(sessionId)) {
-          seenAt.set(task.id, { sessionId, version: task.version });
-          return true;
-        }
+        if (waitingIds.has(sessionId)) return true;
         if (isSettled(task)) return false;
         return recordWaits;
       },
@@ -888,7 +890,12 @@ export const SPACE_TASK_HELPERS = `
         reported = false;
         scheduleRender();
         stop = sessions.onPendingInputChange((items) => {
+          const prev = waitingIds;
           waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
+          for (const id of waitingIds) settledAtSeq.delete(id);
+          for (const id of prev) {
+            if (!waitingIds.has(id)) settledAtSeq.set(id, ++transitionSeq);
+          }
           reported = true;
           scheduleRender();
         }, () => {
