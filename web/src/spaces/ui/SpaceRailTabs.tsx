@@ -549,7 +549,9 @@ export function useSpaceRailTabState(
       attemptsRef.current = { request: requested, count: 0, maximized: false };
     // Full screen is asked for once: leaving it afterwards is the viewer's choice. A phone
     // reads only its sheet, since the desktop panel's maximized state can outlive it.
-    if (mobile ? chosen.fullScreen : requested.maximize ? maximized || chosen.fullScreen : !maximized)
+    if (
+      mobile ? chosen.fullScreen : requested.maximize ? maximized || chosen.fullScreen : !maximized
+    )
       attemptsRef.current.maximized = true;
     const onTab = chosen.conversationId === conversationId && chosen.key === requested.key;
     // A phone shows a requested space over the session, its only way to show one. Once the
@@ -1271,11 +1273,7 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
       if (keepSidebarLatchRef.current?.spaceId !== coverId) {
         keepSidebarLatchRef.current = { spaceId: coverId, keep: keepSidebarNow };
       }
-      if (
-        collapsedSidebarForRef.current === coverId ||
-        keepSidebarLatchRef.current.keep ||
-        mobile
-      )
+      if (collapsedSidebarForRef.current === coverId || keepSidebarLatchRef.current.keep || mobile)
         return;
       collapsedSidebarForRef.current = coverId;
       onSidebarOpenChangeRef.current?.(false);

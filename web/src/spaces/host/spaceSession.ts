@@ -139,10 +139,7 @@ export async function openSpaceInSession(
 export async function openSpaceFullScreen(
   app: SpaceInfo,
   navigate: SpaceNavigate,
-  {
-    keepSidebar = false,
-    fullScreen = true,
-  }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
+  { keepSidebar = false, fullScreen = true }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
 ): Promise<void> {
   const sessionId = app.permissions.publish
     ? await getSpaceSession(app.id).catch(() => null)
