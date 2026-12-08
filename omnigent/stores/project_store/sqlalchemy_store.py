@@ -25,6 +25,7 @@ from omnigent.db.db_models import (
     SqlProjectOwnershipTransfer,
     SqlProjectReliabilityState,
     SqlProjectRoleKpiRevision,
+    SqlProjectRoleWakeHold,
     SqlProjectShare,
     SqlProjectTicket,
     SqlProjectTicketEvent,
@@ -888,6 +889,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 SqlProjectIdentityProposal,
                 SqlProjectOwnershipTransfer,
                 SqlProjectReliabilityState,
+                SqlProjectRoleWakeHold,
             ):
                 session.execute(
                     delete(model).where(

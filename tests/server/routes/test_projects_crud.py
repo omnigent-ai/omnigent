@@ -1128,7 +1128,7 @@ async def test_a_comment_ccing_a_persona_reaches_only_that_personas_session(
 
     delivered: list[tuple[str, str, str]] = []
 
-    async def deliver_to_session(app, project, session_id, *, stable_id, text) -> bool:
+    async def deliver_to_session(app, project, session_id, *, stable_id, text, **_) -> bool:
         delivered.append((session_id, stable_id, text))
         return True
 
@@ -1179,7 +1179,7 @@ async def test_review_routes_worker_and_reviewer_and_binds_approval_to_a_commit(
 
     delivered: list[tuple[str, str]] = []
 
-    async def deliver_to_session(app, project, session_id, *, stable_id, text) -> bool:
+    async def deliver_to_session(app, project, session_id, *, stable_id, text, **_) -> bool:
         delivered.append((session_id, text))
         return True
 

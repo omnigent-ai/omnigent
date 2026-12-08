@@ -1207,6 +1207,31 @@ class SqlProjectReliabilityState(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
+class SqlProjectRoleWakeHold(OmnigentBase):
+    """A routine ticket turn held for a role until its project's digest interval is up.
+
+    Every row held for one session is delivered as one turn at the earliest
+    ``deliver_at``, then deleted. ``identity_id`` lets a turn held for a role that has
+    since moved to a new session reach that one instead.
+    """
+
+    __tablename__ = "project_role_wake_holds"
+
+    # Not auto-incrementing, so MySQL stores workspace 0 as given.
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    stable_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    # The project's owner, to read the project back when the digest goes out.
+    user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    identity_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    text: Mapped[str] = mapped_column(CompressedText, nullable=False)
+    # Arrival order among the session's held turns, which often share a second.
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    deliver_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 class SqlProjectMergedPr(OmnigentBase):
     """One counted merge in a project's "PRs merged": a PR, or a PR-less Merged ticket.
 

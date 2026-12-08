@@ -495,8 +495,14 @@ def _spawn_mention_delivery(
         return
 
     async def deliver(session_id: str, stable_id: str, message: str) -> bool:
+        # An agent's mention is routine; a person's wakes the role at once.
         return await notifications.deliver_to_session(
-            app, project, session_id, stable_id=stable_id, text=message
+            app,
+            project,
+            session_id,
+            stable_id=stable_id,
+            text=message,
+            routine=who.session_id is not None,
         )
 
     async def run() -> None:
@@ -588,8 +594,9 @@ def _spawn_review_routing(
         return
 
     async def deliver(session_id: str, stable_id: str, message: str) -> bool:
+        # Review traffic comes from an agent's comment or stage move, so it is routine.
         return await notifications.deliver_to_session(
-            app, project, session_id, stable_id=stable_id, text=message
+            app, project, session_id, stable_id=stable_id, text=message, routine=True
         )
 
     async def run() -> None:

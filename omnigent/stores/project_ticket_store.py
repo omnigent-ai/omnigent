@@ -42,6 +42,7 @@ from omnigent.db.db_models import (
     SqlConversationMetadata,
     SqlProject,
     SqlProjectCommitLineStats,
+    SqlProjectRoleWakeHold,
     SqlProjectShare,
     SqlProjectTicket,
     SqlProjectTicketCounter,
@@ -4887,6 +4888,125 @@ class ProjectTicketStore:
                 )
                 if event is not None and event.notification_state in _UNDELIVERED:
                     event.notification_state = NOTIFICATION_QUEUED
+
+    def hold_role_wake(
+        self,
+        project_id: str,
+        session_id: str,
+        *,
+        stable_id: str,
+        text: str,
+        user_id: str | None,
+        identity_id: str | None,
+        now: int,
+        delay: int,
+    ) -> None:
+        """Hold a routine turn for *session_id*, to go out with the others held for it.
+
+        The session's first held turn sets when they all go: *delay* seconds after it.
+        A retry with the same *stable_id* keeps the turn already held.
+
+        :param user_id: The project's owner, to read the project back at delivery.
+        :param identity_id: The role the session belongs to, if it moves to a new one.
+        """
+        workspace_id = current_workspace_id()
+        session_key = _identifier(session_id)
+        try:
+            with self._write("hold_role_wake") as session:
+                held = session.get(SqlProjectRoleWakeHold, (workspace_id, session_key, stable_id))
+                if held is not None:
+                    return
+                deliver_at, last = session.execute(
+                    select(
+                        func.min(SqlProjectRoleWakeHold.deliver_at),
+                        func.max(SqlProjectRoleWakeHold.sequence),
+                    ).where(
+                        SqlProjectRoleWakeHold.workspace_id == workspace_id,
+                        SqlProjectRoleWakeHold.session_id == session_key,
+                    )
+                ).one()
+                session.add(
+                    SqlProjectRoleWakeHold(
+                        workspace_id=workspace_id,
+                        session_id=session_key,
+                        stable_id=stable_id,
+                        project_id=_identifier(project_id),
+                        user_id=user_id,
+                        identity_id=_identifier(identity_id) if identity_id else None,
+                        text=text,
+                        sequence=0 if last is None else last + 1,
+                        created_at=now,
+                        deliver_at=now + delay if deliver_at is None else deliver_at,
+                    )
+                )
+        except IntegrityError:
+            # A concurrent retry of the same turn already holds it.
+            return
+
+    def due_role_wakes(self, now: int) -> builtins.list[dict[str, Any]]:
+        """Privileged delivery worker: sessions in any workspace whose held turns are due."""
+        with self._session("due_role_wakes") as session:
+            rows = session.execute(
+                select(
+                    SqlProjectRoleWakeHold.workspace_id,
+                    SqlProjectRoleWakeHold.session_id,
+                    func.min(SqlProjectRoleWakeHold.created_at),
+                )
+                .group_by(SqlProjectRoleWakeHold.workspace_id, SqlProjectRoleWakeHold.session_id)
+                .having(func.min(SqlProjectRoleWakeHold.deliver_at) <= now)
+            ).all()
+        return [
+            {"workspace_id": workspace_id, "session_id": session_id, "oldest_at": oldest_at}
+            for workspace_id, session_id, oldest_at in rows
+        ]
+
+    def held_role_wakes(self, session_id: str) -> builtins.list[dict[str, Any]]:
+        """The turns held for *session_id* in this workspace, oldest first."""
+        with self._session("held_role_wakes") as session:
+            rows = session.scalars(
+                select(SqlProjectRoleWakeHold)
+                .where(
+                    SqlProjectRoleWakeHold.workspace_id == current_workspace_id(),
+                    SqlProjectRoleWakeHold.session_id == _identifier(session_id),
+                )
+                .order_by(SqlProjectRoleWakeHold.sequence, SqlProjectRoleWakeHold.created_at)
+            ).all()
+            return [
+                {
+                    "stable_id": row.stable_id,
+                    "text": row.text,
+                    "project_id": row.project_id,
+                    "user_id": row.user_id,
+                    "identity_id": row.identity_id,
+                    "created_at": row.created_at,
+                }
+                for row in rows
+            ]
+
+    def release_role_wakes(self, session_id: str, stable_ids: Collection[str]) -> None:
+        """Forget held turns once they were delivered or can never be."""
+        if not stable_ids:
+            return
+        with self._write("release_role_wakes") as session:
+            session.execute(
+                delete(SqlProjectRoleWakeHold).where(
+                    SqlProjectRoleWakeHold.workspace_id == current_workspace_id(),
+                    SqlProjectRoleWakeHold.session_id == _identifier(session_id),
+                    SqlProjectRoleWakeHold.stable_id.in_(list(stable_ids)),
+                )
+            )
+
+    def postpone_role_wakes(self, session_id: str, until: int) -> None:
+        """Retry a session's held turns at *until*, after nothing could take them."""
+        with self._write("postpone_role_wakes") as session:
+            session.execute(
+                update(SqlProjectRoleWakeHold)
+                .where(
+                    SqlProjectRoleWakeHold.workspace_id == current_workspace_id(),
+                    SqlProjectRoleWakeHold.session_id == _identifier(session_id),
+                )
+                .values(deliver_at=until)
+            )
 
     def mark_notified(self, project_id: str, ticket_id: str, event_id: str) -> None:
         with self._write("mark_ticket_notification_queued") as session:

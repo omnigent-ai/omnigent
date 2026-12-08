@@ -1806,6 +1806,75 @@ async def test_notification_enqueue_survives_crash_without_duplicate_message(
     assert service.tickets.pending_notifications() == []
 
 
+async def test_a_roles_routine_review_turns_wait_for_one_digest_and_a_person_takes_them_along(
+    project_client, project_app, db_uri, monkeypatch
+):
+    """With the setting on, Review traffic waits; a person's mention goes at once."""
+    clock = [time.time()]
+    monkeypatch.setattr(notifications_module, "time", SimpleNamespace(time=lambda: clock[0]))
+    store = SqlAlchemyConversationStore(db_uri)
+    service = project_app.state.project_ticket_notifications
+    created = (await project_client.post("/v1/projects", json={"name": "Digest"})).json()
+    project_path = f"/v1/projects/{created['id']}"
+    setting = {"role_wake_digest": {"minutes": 12}}
+    assert (await project_client.patch(project_path, json={"config": setting})).status_code == 200
+    roles = f"{project_path}/identities"
+    reviewer = (
+        await project_client.post(roles, json={"name": "Reviewer", "instructions": "r"})
+    ).json()["active_session_id"]
+    builder = (
+        await project_client.post(roles, json={"name": "Builder", "instructions": "b"})
+    ).json()["active_session_id"]
+    for session_id in (reviewer, builder):
+        store.set_host_id(session_id, uuid4().hex, "/tmp/project")
+    as_builder = {ORCHESTRATION_SOURCE_HEADER: builder}
+    tickets = f"{project_path}/tickets"
+    stages = (await project_client.get(f"{tickets}/stages")).json()["stages"]
+    review = {"id": "code_review", "name": "Code review"}
+    staged = {"stages": [*stages[:2], review, *stages[2:]]}
+    assert (await project_client.put(f"{tickets}/stages", json=staged)).status_code == 200
+    ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
+    path = f"{tickets}/{ticket['id']}"
+    await project_client.post(f"{path}/sessions", json={"session_id": builder}, headers=as_builder)
+
+    def reviewer_turns() -> list[str]:
+        return [item.data.content[0]["text"] for item in store.list_pending_inputs(reviewer)]
+
+    before = len(reviewer_turns())
+    moved = await project_client.patch(
+        path, json={"stage_id": "code_review", "comment": f"At {'a' * 40}"}, headers=as_builder
+    )
+    assert moved.status_code == 200, moved.text
+    for note in ("Note one", "Note two"):
+        await project_client.post(f"{path}/comments", json={"text": note}, headers=as_builder)
+    await asyncio.gather(*ticket_routes._mention_tasks)
+    await service.flush_page(project_app)
+    assert len(reviewer_turns()) == before
+
+    clock[0] += 12 * 60
+    await service.flush_page(project_app)
+    [digest] = reviewer_turns()[before:]
+    assert "3 routine updates" in digest and "--- 3 of 3 ---" in digest
+    assert digest.index("a" * 40) < digest.index("Note one") < digest.index("Note two")
+
+    # A person's mention wakes the role at once and takes the held turn with it.
+    await project_client.post(f"{path}/comments", json={"text": "Note three"}, headers=as_builder)
+    await asyncio.gather(*ticket_routes._mention_tasks)
+    assert len(reviewer_turns()) == before + 1
+    await project_client.post(f"{path}/comments", json={"text": "@Reviewer please look now"})
+    await asyncio.gather(*ticket_routes._mention_tasks)
+    woken = reviewer_turns()[before + 1 :]
+    assert len(woken) == 2
+    assert any("please look now" in turn for turn in woken)
+    assert any("Note three" in turn for turn in woken)
+
+    # With the setting off, Review traffic goes at once again.
+    assert (await project_client.patch(project_path, json={"config": {}})).status_code == 200
+    await project_client.post(f"{path}/comments", json={"text": "Note four"}, headers=as_builder)
+    await asyncio.gather(*ticket_routes._mention_tasks)
+    assert "Note four" in reviewer_turns()[-1]
+
+
 def test_a_failing_project_backs_off_exponentially_with_jitter():
     """5 s doubling to a 5 min ceiling, each shortened by at most a fifth."""
 
@@ -2098,6 +2167,37 @@ async def test_worker_notes_wait_for_digest_until_an_urgent_event_flushes_them(
     assert urgent.startswith("Automatic ticket update")
     assert "Which option?" in urgent and "Later note" in urgent
     assert tickets.pending_notifications() == []
+
+
+async def test_the_role_digest_setting_stretches_the_leads_digest_when_it_names_the_lead(
+    project_client, project_app, db_uri, monkeypatch
+):
+    clock = [time.time()]
+    monkeypatch.setattr(notifications_module, "time", SimpleNamespace(time=lambda: clock[0]))
+    project = (await project_client.post("/v1/projects", json={"name": "Slow Lead"})).json()
+    setting = {"role_wake_digest": {"minutes": 12, "lead": True}}
+    patched = await project_client.patch(f"/v1/projects/{project['id']}", json={"config": setting})
+    assert patched.status_code == 200
+    lead = project["main_session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(lead, uuid4().hex, "/tmp/project")
+    worker = store.create_conversation(project_id=project["id"]).id
+    service = project_app.state.project_ticket_notifications
+    base = f"/v1/projects/{project['id']}/tickets"
+    ticket = (await project_client.post(base, json={"title": "Background work"})).json()
+    await service.flush_page(project_app)
+    turns = len(store.list_pending_inputs(lead))
+    owner = (await project_client.get(f"{base}/{ticket['id']}/events")).json()["data"][0]
+    actor = TicketActor(user_id=owner["user_id"], session_id=worker)
+    service.tickets.comment(project["id"], ticket["id"], CommentOnTicket(text="Late note"), actor)
+    _router_takes_its_updates(store, lead)
+    clock[0] += service.digest_seconds + 1
+    await service.flush_page(project_app)
+    assert len(store.list_pending_inputs(lead)) == turns
+    clock[0] += 12 * 60
+    await service.flush_page(project_app)
+    assert len(store.list_pending_inputs(lead)) == turns + 1
+    assert "Late note" in store.list_pending_inputs(lead)[-1].data.content[0]["text"]
 
 
 async def test_person_comments_go_to_the_tickets_worker_and_fall_back_to_the_orchestrator(

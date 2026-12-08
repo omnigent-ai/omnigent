@@ -1,7 +1,9 @@
 """Drain ticket events into the existing durable session-input queue.
 
 Urgent events wake the project's main conversation at once and carry any batched
-events with them; the rest wait for one periodic digest turn.
+events with them; the rest wait for one periodic digest turn. With a project's
+``role_wake_digest`` setting on, an agent's routine ticket turns for a role wait too
+and go out together; see :mod:`omnigent.server.role_wake_digest`.
 """
 
 from __future__ import annotations
@@ -30,6 +32,11 @@ from omnigent.server.project_router import (
     project_identities,
     router_session_id,
     router_session_ids,
+)
+from omnigent.server.role_wake_digest import (
+    digest_stable_id,
+    held_turns_message,
+    role_wake_digest,
 )
 from omnigent.server.session_delivery import deliver_to_session
 from omnigent.server.startup_inputs import ManagedStartupInputs
@@ -72,6 +79,8 @@ GIVE_UP_SWEEP_SECONDS = 60.0
 FOLD_WHILE_UNREAD_SECONDS = 120.0
 # While backing off, how often to look for a new router, e.g. a healed Lead.
 ROUTER_CHECK_SECONDS = 30.0
+# Held role turns that nothing could take are tried again this much later.
+HELD_RETRY_SECONDS = 60
 DeliveryOutcome = Literal["delivered", "idle", "failed"]
 
 
@@ -167,6 +176,9 @@ class ProjectTicketNotifications:
         # The router each backing-off project last failed to reach, and its owner.
         self._failed_router: dict[tuple[Any, str], tuple[str, str | None]] = {}
         self._router_checked_at: dict[tuple[Any, str], float] = {}
+        # Projects whose digest setting stretches the Lead's own digest, as last read; in
+        # memory, so a restart's first digest for one uses the default interval.
+        self._lead_digest_seconds: dict[tuple[Any, str], float] = {}
         self._swept_at = 0.0
         self._random = rng or random.Random()
         self._wake = asyncio.Event()
@@ -214,9 +226,9 @@ class ProjectTicketNotifications:
             del self._retry[key]
             self._failed_router.pop(key, None)
             self._router_checked_at.pop(key, None)
-        due_before = now - self.digest_seconds
         for project in pending:
             key = (project["workspace_id"], project["project_id"])
+            due_before = now - self._lead_digest_seconds.get(key, self.digest_seconds)
             person_due = self._person_edits_due(project, now)
             digest_due = force_digest or project["oldest_at"] <= due_before or person_due
             if not (project["urgent"] or digest_due):
@@ -245,6 +257,7 @@ class ProjectTicketNotifications:
                     )
                     outcome = "failed"
             self._record_outcome(key, outcome, now)
+        await self._deliver_due_holds(app, now)
 
     def retry_delay(self, failures: int) -> float:
         """Seconds to wait after *failures* consecutive failed deliveries, jittered down."""
@@ -309,13 +322,43 @@ class ProjectTicketNotifications:
         stable_id: str,
         text: str,
         automatic: str | None = None,
+        routine: bool = False,
     ) -> bool:
         """
         Queue one user turn on a session in ``project`` and wake it if idle.
 
-        :returns: ``True`` once something will drain the turn. Sessions that are
-            missing, archived or outside the project return ``False``.
+        :param routine: The turn comes from an agent's ticket activity. With the project's
+            ``role_wake_digest`` setting on, a role's turn is held and goes out with the
+            others held for it in one digest. Any other turn to the session takes the
+            held ones along.
+        :returns: ``True`` once something will drain the turn, or it is held. Sessions
+            that are missing, archived or outside the project return ``False``.
         """
+        if routine and await self._hold_for_digest(
+            app, project, session_id, stable_id=stable_id, text=text
+        ):
+            return True
+        delivered = await self._deliver_now(
+            app, project, session_id, stable_id=stable_id, text=text, automatic=automatic
+        )
+        if delivered:
+            # The session is being woken anyway, so nothing held for it waits longer.
+            try:
+                await self._deliver_held(app, session_id, now=time.time(), project=project)
+            except Exception:
+                _logger.warning("Could not send held turns to %s", session_id, exc_info=True)
+        return delivered
+
+    async def _deliver_now(
+        self,
+        app: Any,
+        project: Project,
+        session_id: str,
+        *,
+        stable_id: str,
+        text: str,
+        automatic: str | None = None,
+    ) -> bool:
         conversation = await asyncio.to_thread(
             self.inputs.conversations.get_conversation, session_id
         )
@@ -330,6 +373,127 @@ class ProjectTicketNotifications:
             stable_id=stable_id,
             automatic=automatic,
         )
+
+    async def _hold_for_digest(
+        self, app: Any, project: Project, session_id: str, *, stable_id: str, text: str
+    ) -> bool:
+        """Hold a routine turn for a role when the project's digest setting is on.
+
+        :returns: ``True`` when the turn is held; anything else is delivered at once.
+        """
+        setting = role_wake_digest(project.config)
+        if setting is None:
+            return False
+        try:
+            identity = next(
+                (
+                    identity
+                    for identity in await project_identities(app, project)
+                    if identity.active_session_id == session_id
+                ),
+                None,
+            )
+            if identity is None:
+                return False
+            if not setting.lead and session_id in await router_session_ids(app, project):
+                return False
+            await asyncio.to_thread(
+                self.tickets.hold_role_wake,
+                project.id,
+                session_id,
+                stable_id=stable_id,
+                text=text,
+                user_id=project.user_id,
+                identity_id=identity.id,
+                now=int(time.time()),
+                delay=int(setting.seconds),
+            )
+        except Exception:
+            # Holding is an optimisation: a turn that can't be held goes now.
+            _logger.warning("Could not hold a turn for %s", session_id, exc_info=True)
+            return False
+        return True
+
+    async def _deliver_due_holds(self, app: Any, now: float) -> None:
+        """Send every session whose held turns are due one digest turn."""
+        try:
+            due = await asyncio.to_thread(self.tickets.due_role_wakes, int(now))
+        except Exception:
+            _logger.exception("Could not read held role turns")
+            return
+        for entry in due:
+            with workspace_scope(entry["workspace_id"]):
+                try:
+                    await self._deliver_held(app, entry["session_id"], now=now)
+                except Exception:
+                    _logger.exception("Could not send held turns to %s", entry["session_id"])
+
+    async def _deliver_held(
+        self, app: Any, session_id: str, *, now: float, project: Project | None = None
+    ) -> None:
+        """Deliver everything held for *session_id* as one turn, then forget it.
+
+        A role that moved to a new session gets them there. Turns nobody can take are
+        retried later, and given up after :attr:`give_up_seconds`.
+        """
+        held = await asyncio.to_thread(self.tickets.held_role_wakes, session_id)
+        if not held:
+            return
+        first = held[0]
+        stable_ids = [turn["stable_id"] for turn in held]
+        if project is None:
+            project = await asyncio.to_thread(
+                self.projects.get, first["project_id"], user_id=first["user_id"]
+            )
+        target = (
+            await self._held_target(app, project, session_id, first["identity_id"])
+            if project is not None
+            else None
+        )
+        if project is not None and target is not None:
+            if await self._deliver_now(
+                app,
+                project,
+                target,
+                stable_id=digest_stable_id(stable_ids),
+                text=held_turns_message([turn["text"] for turn in held]),
+            ):
+                await asyncio.to_thread(self.tickets.release_role_wakes, session_id, stable_ids)
+                return
+            if first["created_at"] > now - self.give_up_seconds:
+                await asyncio.to_thread(
+                    self.tickets.postpone_role_wakes, session_id, int(now) + HELD_RETRY_SECONDS
+                )
+                return
+        _logger.warning(
+            "Gave up on %d held turn(s) for session %s of project %s: no session can take them",
+            len(held),
+            session_id,
+            first["project_id"],
+        )
+        await asyncio.to_thread(self.tickets.release_role_wakes, session_id, stable_ids)
+
+    async def _held_target(
+        self, app: Any, project: Project, session_id: str, identity_id: str | None
+    ) -> str | None:
+        """The session held turns go to: their own, or their role's new one if it moved."""
+        conversation = await asyncio.to_thread(
+            self.inputs.conversations.get_conversation, session_id
+        )
+        if (
+            conversation is not None
+            and not conversation.archived
+            and conversation.project_id == project.id
+        ):
+            return session_id
+        if identity_id is None:
+            return None
+        wanted = identity_id.replace("-", "").lower()
+        for identity in await project_identities(app, project):
+            moved_to = identity.active_session_id
+            if identity.id.replace("-", "").lower() == wanted and moved_to != session_id:
+                return moved_to
+        return None
 
     async def _route_to_workers(
         self,
@@ -511,6 +675,12 @@ class ProjectTicketNotifications:
                 break
         if project is None:
             return "failed"
+        setting = role_wake_digest(project.config)
+        key = (current_workspace_id(), project.id)
+        if setting is not None and setting.lead:
+            self._lead_digest_seconds[key] = setting.seconds
+        else:
+            self._lead_digest_seconds.pop(key, None)
         for event in events:
             # Lets the turn name a shared member who acted, as distinct from the owner.
             event["project_owner"] = project.user_id
@@ -539,7 +709,6 @@ class ProjectTicketNotifications:
         if not digest_due and not any(event["urgent"] for event in remaining):
             return "idle"
         router_session = await router_session_id(app, project)
-        key = (current_workspace_id(), project.id)
         if router_session is None:
             self._failed_router.pop(key, None)
             return "failed"
