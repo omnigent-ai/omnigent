@@ -668,13 +668,31 @@ export async function openProjectIdentitySession(
 }
 
 /**
+ * Whether a project's tickets may be deleted along with it, as the server allows only for
+ * a throwaway project: a name starting with "zz-" or containing "throwaway".
+ */
+export function isThrowawayProjectName(name: string): boolean {
+  return name.startsWith("zz-") || name.toLowerCase().includes("throwaway");
+}
+
+/** Why a project with tickets can't be deleted, and how to delete it anyway. */
+export const PROJECT_WITH_TICKETS_MESSAGE =
+  "This project has tickets, so it can't be deleted: ticket history is kept. To delete it " +
+  "with its tickets, rename it to start with \u201czz-\u201d or to include \u201cthrowaway\u201d.";
+
+/**
  * Delete a project. Only the container is removed; member sessions are kept
  * (never cascade-deleted). Their `project_id` is left dangling server-side, but
  * the dual-read listing joins against the (now-absent) project, so they surface
- * as unfiled. Returns 404 if not found / not owned.
+ * as unfiled. `deleteTickets` also deletes its tickets, which the server allows only
+ * for a throwaway project. Returns 404 if not found / not owned.
  */
-export async function deleteProject(id: string): Promise<void> {
-  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
+export async function deleteProject(
+  id: string,
+  { deleteTickets = false }: { deleteTickets?: boolean } = {},
+): Promise<void> {
+  const query = deleteTickets ? "?delete_tickets=true" : "";
+  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
   });
   if (!res.ok) throw new Error(await readError(res));

@@ -67,6 +67,8 @@ import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/se
 import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
+  isThrowawayProjectName,
+  PROJECT_WITH_TICKETS_MESSAGE,
   getProject as apiGetProject,
   listProjects as apiListProjects,
   type ProjectConfig,
@@ -2913,10 +2915,13 @@ export function useDeleteProject() {
     }: Pick<ProjectSummary, "id" | "name"> & {
       stopRunning?: boolean;
     }): Promise<DeleteProjectResult> => {
+      // Decided before any member is archived, so a refused delete changes nothing.
+      let deleteTickets = false;
       if (id !== null && info !== "loading" && info.project_tickets) {
         const tickets = await listTickets(id, { limit: 1 });
         if (tickets.data.length > 0) {
-          throw new Error("Projects with tickets cannot be deleted; ticket history is retained.");
+          if (!isThrowawayProjectName(name)) throw new Error(PROJECT_WITH_TICKETS_MESSAGE);
+          deleteTickets = true;
         }
       }
       const members = await fetchAllProjectSessions(name);
@@ -2967,7 +2972,7 @@ export function useDeleteProject() {
       // All members detached — remove the first-class container if present.
       // (A label-only folder has no row; clearing the labels above already
       // makes it vanish from the project list.)
-      if (id !== null) await apiDeleteProject(id);
+      if (id !== null) await apiDeleteProject(id, { deleteTickets });
       return { status: "deleted", succeeded, failed };
     },
     onSettled: (result) => {
@@ -2982,6 +2987,21 @@ export function useDeleteProject() {
       void queryClient.invalidateQueries({ queryKey: ARCHIVED_PROJECT_NAMES_KEY });
     },
   });
+}
+
+/** Whether a project has any tickets, while *enabled*; `undefined` until known. */
+export function useProjectHasTickets(projectId: string | null, enabled: boolean) {
+  const info = useServerInfo();
+  const ticketsOn = info !== "loading" && info.project_tickets === true;
+  const query = useQuery({
+    queryKey: ["project-tickets", projectId, "any"],
+    queryFn: async () => (await listTickets(projectId!, { limit: 1 })).data.length > 0,
+    enabled: enabled && ticketsOn && projectId !== null,
+    staleTime: 0,
+  });
+  // Unknown on an error: the delete checks again before it changes anything.
+  if (projectId === null || (info !== "loading" && !ticketsOn) || query.isError) return false;
+  return query.data;
 }
 
 /**

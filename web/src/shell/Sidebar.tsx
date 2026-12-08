@@ -188,6 +188,7 @@ import {
   useProjectSessions,
   useMoveToProject,
   useDeleteProject,
+  useProjectHasTickets,
   useRenameProject,
   useProjectConfig,
   useUpdateProjectConfig,
@@ -200,7 +201,11 @@ import {
   useAutomationsEnabled,
 } from "@/hooks/useConversations";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
-import type { ProjectIdentityBranch } from "@/lib/projectsApi";
+import {
+  isThrowawayProjectName,
+  PROJECT_WITH_TICKETS_MESSAGE,
+  type ProjectIdentityBranch,
+} from "@/lib/projectsApi";
 import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
 import { SidebarBranchRows, branchSessionIds } from "./SidebarBranchRows";
 import {
@@ -7506,6 +7511,9 @@ export function useProjectFolderMenu(
   //   null = staged removal. Reset to `undefined` each time the modal opens.
   const [pendingIcon, setPendingIcon] = useState<string | null | undefined>(undefined);
   const deleteProject = useDeleteProject();
+  // A project with tickets deletes only when it's a throwaway one, taking its tickets.
+  const hasTickets = useProjectHasTickets(projectId, deleteOpen);
+  const ticketsBlockDelete = hasTickets === true && !isThrowawayProjectName(projectName);
   const renameProject = useRenameProject();
   const updateConfig = useUpdateProjectConfig();
   // Fetch the full config only while the menu or rename modal is open, so we can
@@ -7763,12 +7771,25 @@ export function useProjectFolderMenu(
         <DialogContent onClick={(e) => e.stopPropagation()}>
           <DialogHeader>
             <DialogTitle>Delete project?</DialogTitle>
-            {deleteRunningCount === null ? (
+            {ticketsBlockDelete ? (
+              <DialogDescription data-testid="delete-project-tickets-refused">
+                {PROJECT_WITH_TICKETS_MESSAGE}
+              </DialogDescription>
+            ) : deleteRunningCount === null ? (
               <DialogDescription>
                 This deletes the project{" "}
                 <span className="rounded bg-muted px-1 py-0.5 font-mono text-[0.95em] break-all">
                   {projectName}
-                </span>{" "}
+                </span>
+                {hasTickets && (
+                  <>
+                    {" "}
+                    <span className="font-medium" data-testid="delete-project-with-tickets">
+                      and its tickets
+                    </span>
+                    ,
+                  </>
+                )}{" "}
                 and archives <span className="font-medium">all of its sessions</span>. Their history
                 is kept. You can find and restore them anytime from Settings.
               </DialogDescription>
@@ -7796,33 +7817,36 @@ export function useProjectFolderMenu(
               onClick={() => setDeleteOpen(false)}
               disabled={deleteProject.isPending}
             >
-              Cancel
+              {ticketsBlockDelete ? "Close" : "Cancel"}
             </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              loading={deleteProject.isPending}
-              onClick={() => {
-                deleteProject.mutate(
-                  deleteRunningCount === null
-                    ? { id: projectId, name: projectName }
-                    : { id: projectId, name: projectName, stopRunning: true },
-                  {
-                    onSuccess: (result) => {
-                      if (result.status === "needs_running_confirmation") {
-                        setDeleteRunningCount(result.runningCount);
-                        return;
-                      }
-                      setDeleteOpen(false);
-                      setMenuOpen(false);
-                      onDeleted?.();
+            {!ticketsBlockDelete && (
+              <Button
+                type="button"
+                variant="destructive"
+                disabled={hasTickets === undefined}
+                loading={deleteProject.isPending}
+                onClick={() => {
+                  deleteProject.mutate(
+                    deleteRunningCount === null
+                      ? { id: projectId, name: projectName }
+                      : { id: projectId, name: projectName, stopRunning: true },
+                    {
+                      onSuccess: (result) => {
+                        if (result.status === "needs_running_confirmation") {
+                          setDeleteRunningCount(result.runningCount);
+                          return;
+                        }
+                        setDeleteOpen(false);
+                        setMenuOpen(false);
+                        onDeleted?.();
+                      },
                     },
-                  },
-                );
-              }}
-            >
-              {deleteRunningCount === null ? "Delete project" : "Delete anyway"}
-            </Button>
+                  );
+                }}
+              >
+                {deleteRunningCount === null ? "Delete project" : "Delete anyway"}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

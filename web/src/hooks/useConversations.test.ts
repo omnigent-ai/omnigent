@@ -4111,12 +4111,9 @@ describe("useArchiveConversation", () => {
 });
 
 describe("useDeleteProject", () => {
-  it("rejects a project containing tickets before touching any sessions", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({ data: [{ id: "ticket", stage_id: "open" }], has_more: false }),
-    );
+  function ticketsWrapper() {
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-    const wrapper = ({ children }: { children: ReactNode }) =>
+    return ({ children }: { children: ReactNode }) =>
       createElement(
         QueryClientProvider,
         { client: queryClient },
@@ -4126,15 +4123,40 @@ describe("useDeleteProject", () => {
           children,
         ),
       );
-    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+  }
+
+  it("refuses a project with tickets before touching any sessions, saying how to delete it", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: [{ id: "ticket", stage_id: "open" }], has_more: false }),
+    );
+    const { result } = renderHook(() => useDeleteProject(), { wrapper: ticketsWrapper() });
 
     result.current.mutate({ id: "p_1", name: "Sprint 42", stopRunning: true });
     await waitFor(() => expect(result.current.isError).toBe(true));
 
-    expect(result.current.error?.message).toContain("Projects with tickets cannot be deleted");
+    expect(result.current.error?.message).toContain("rename it to start with");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects/p_1/tickets?limit=1");
     expect(fetchMock.mock.calls[0][1].method).toBe("GET");
+  });
+
+  it("deletes a throwaway project with its tickets", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "ticket", stage_id: "open" }], has_more: false }),
+      )
+      .mockResolvedValueOnce(mockResponse({ data: [{ id: "conv_a" }], has_more: false }))
+      .mockResolvedValueOnce(archivedConv("conv_a"))
+      .mockResolvedValueOnce(mockResponse({ id: "p_1", object: "project.deleted", deleted: true }));
+    const { result } = renderHook(() => useDeleteProject(), { wrapper: ticketsWrapper() });
+
+    result.current.mutate({ id: "p_1", name: "zz-demo (throwaway)" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(fetchMock.mock.calls[2][0]).toBe("/v1/sessions/conv_a");
+    const [deleteUrl, deleteInit] = fetchMock.mock.calls[3] as [string, RequestInit];
+    expect(deleteUrl).toBe("/v1/projects/p_1?delete_tickets=true");
+    expect(deleteInit.method).toBe("DELETE");
   });
 
   function archivedConv(id: string) {
