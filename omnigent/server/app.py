@@ -2683,8 +2683,6 @@ def create_app(
             except Exception:
                 _logger.exception("Space cleanup of deleted accounts deferred at startup")
 
-        # Beta hooks always join; each event passes its own scoped gate. The retention
-        # loop always starts; each ten-minute tick does nothing unless its gate is open.
         def factory_background_open() -> bool:
             return deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
@@ -2694,11 +2692,7 @@ def create_app(
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
-        app.state.factory_retention_task = (
-            app.state.factory.start_beta_retention(enabled=factory_background_open)
-            if app.state.factory is not None
-            else None
-        )
+        app.state.factory_retention_task = None
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2881,8 +2875,6 @@ def create_app(
             if app.state.factory is not None
             else None
         )
-        if factory_notifications is not None:
-            factory_notifications.start(turn_end_enabled=factory_background_open)
         from omnigent.factory.stuck_tool_calls import StuckToolCallCheck
         from omnigent.server.routes._sessions.common import running_session_ids
 
@@ -2894,20 +2886,34 @@ def create_app(
                 owner_scope=factory_owner_scope,
                 running_sessions=running_session_ids,
             )
-            if (
-                app.state.factory is not None
-                and conversation_store is not None
-                and app.state.factory.may_be_enabled()
-            )
+            if (app.state.factory is not None and conversation_store is not None)
             else None
         )
         if stuck_tool_calls is not None and conversation_store is not None:
             conversation_store.stuck_tool_call_cleanup_enabled = factory_background_open
-            stuck_tool_calls.start()
+
+        def start_factory_background() -> None:
+            if not factory_background_open():
+                return
+            task = app.state.factory_retention_task
+            if task is None or task.done():
+                app.state.factory_retention_task = app.state.factory.start_beta_retention(
+                    enabled=factory_background_open
+                )
+            if factory_notifications is not None:
+                factory_notifications.start(turn_end_enabled=factory_background_open)
+            if stuck_tool_calls is not None:
+                stuck_tool_calls.start()
+
+        if app.state.factory is not None:
+            app.state.factory.install_background_start(start_factory_background)
+            start_factory_background()
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if app.state.factory is not None:
+                app.state.factory.install_background_start(None)
             if stuck_tool_calls is not None:
                 if conversation_store is not None:
                     conversation_store.stuck_tool_call_cleanup_enabled = None
@@ -3199,9 +3205,13 @@ def create_app(
 
     def factory_enabled_for(owner_id: str | None) -> bool:
         """Resolve the owner's Factory flag without inheriting the caller's identity."""
-        return deployment_gate_enabled(
+        enabled = deployment_gate_enabled(
             lambda: app.state.feature_flags.enabled_for(Feature.FACTORY, owner_id), "factory"
         )
+        factory = getattr(app.state, "factory", None)
+        if enabled and factory is not None:
+            factory.ensure_background_started()
+        return enabled
 
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for

@@ -104,8 +104,13 @@ class StuckToolCallCheck:
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        if not self._factory.background_enabled():
+            return
+
         async def run() -> None:
-            while True:
+            while self._factory.background_enabled():
                 await asyncio.sleep(_CHECK_SECONDS)
                 try:
                     await self.check_once()

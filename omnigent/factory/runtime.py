@@ -347,6 +347,11 @@ class FactoryRuntime:
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        self._background_start: Callable[[], None] | None = None
+        self._background_loop: asyncio.AbstractEventLoop | None = None
+        self._background_start_pending = False
+        self._background_start_again = False
+        self._background_start_lock = threading.Lock()
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
@@ -598,11 +603,66 @@ class FactoryRuntime:
 
     def background_enabled(self) -> bool:
         """Whether deployment-wide Factory usage callbacks may run. Runs no query."""
-        return (
+        enabled = (
             self.may_be_enabled()
             if self._background_enabled is None
             else self._background_enabled()
         )
+        if enabled:
+            self.ensure_background_started(enabled=True)
+        return enabled
+
+    def install_background_start(self, start: Callable[[], None] | None) -> None:
+        """Install the lifespan's idempotent starter without creating tasks or timers."""
+        with self._background_start_lock:
+            self._background_start = start
+            self._background_loop = asyncio.get_running_loop() if start is not None else None
+            self._background_start_pending = False
+            self._background_start_again = False
+
+    def ensure_background_started(self, *, enabled: bool | None = None) -> None:
+        """Start enabled background capabilities on the next existing Factory gate read."""
+        if self._background_start is None:
+            return
+        if enabled is None:
+            enabled = (
+                self.may_be_enabled()
+                if self._background_enabled is None
+                else self._background_enabled()
+            )
+        if not enabled:
+            return
+        with self._background_start_lock:
+            loop = self._background_loop
+            if loop is None or loop.is_closed():
+                return
+            if self._background_start_pending:
+                self._background_start_again = True
+                return
+            self._background_start_pending = True
+        try:
+            loop.call_soon_threadsafe(self._start_background, context=contextvars.Context())
+        except RuntimeError:
+            with self._background_start_lock:
+                self._background_start_pending = False
+                self._background_start_again = False
+
+    def _start_background(self) -> None:
+        with self._background_start_lock:
+            start = self._background_start
+        try:
+            if start is not None and (
+                self.may_be_enabled()
+                if self._background_enabled is None
+                else self._background_enabled()
+            ):
+                start()
+        finally:
+            with self._background_start_lock:
+                self._background_start_pending = False
+                again, self._background_start_again = self._background_start_again, False
+            if again:
+                self.ensure_background_started()
 
     def project_active(self, project: Project) -> bool:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""
@@ -1935,13 +1995,13 @@ class FactoryRuntime:
         *,
         enabled: Callable[[], bool],
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
-    ) -> asyncio.Task[None]:
-        """Start the idle retention loop even if the background gate is closed.
-
-        Each tick checks the gate before doing work; no user or workspace scope is needed.
-        """
+    ) -> asyncio.Task[None] | None:
+        """Start retention only while the live deployment gate is open."""
+        if not enabled():
+            return None
         return asyncio.create_task(
-            self.run_beta_retention(enabled=enabled, interval_seconds=interval_seconds)
+            self.run_beta_retention(enabled=enabled, interval_seconds=interval_seconds),
+            name="factory-retention",
         )
 
     async def run_beta_retention(
@@ -1952,16 +2012,16 @@ class FactoryRuntime:
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
-        The loop always runs, but each tick does nothing while *enabled*, the server's
-        background gate, is closed. The default interval is ten minutes.
+        The loop exits while *enabled*, the server's background gate, is closed.
+        The default interval is ten minutes.
         Every process may run it: the workers' leases let one run at a time. When
         cancelled mid-run, it lets that bounded run finish and release its lease.
         """
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
-        while True:
+        while enabled():
             await asyncio.sleep(interval_seconds)
             if not enabled():
-                continue
+                return
             run = asyncio.ensure_future(asyncio.to_thread(self._retention_run, holder))
             try:
                 await asyncio.shield(run)

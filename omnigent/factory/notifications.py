@@ -292,21 +292,27 @@ class FactoryNotifications:
     def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
         """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag."""
         self._enabled = turn_end_enabled
+        if not self._enabled() or (self._task is not None and not self._task.done()):
+            return
         self._loop = asyncio.get_running_loop()
-        self._stops = [
-            self._runtime.on_ticket_events(lambda _change: self.wake()),
-            self._runtime.on_turn_end(lambda _end: self.wake(), enabled=turn_end_enabled),
-        ]
+        if not self._stops:
+            self._stops = [
+                self._runtime.on_ticket_events(lambda _change: self.wake()),
+                self._runtime.on_turn_end(lambda _end: self.wake(), enabled=turn_end_enabled),
+            ]
         self._task = asyncio.create_task(self._run(), name="factory-notifications")
 
     def wake(self) -> None:
         """Ask for a pass soon. Safe from any thread; runs no query."""
+        if not self._enabled():
+            return
         loop = self._loop
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._wake.set)
 
     async def stop(self) -> None:
-        for stop in self._stops:
+        stops, self._stops = self._stops, []
+        for stop in stops:
             stop()
         if self._task is not None:
             self._task.cancel()
@@ -321,7 +327,7 @@ class FactoryNotifications:
             task.exception()
 
     async def _run(self) -> None:
-        while True:
+        while self._enabled():
             interval = POLL_SECONDS
             try:
                 await self.run_pass()
@@ -329,6 +335,8 @@ class FactoryNotifications:
                     interval = DIGEST_POLL_SECONDS
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
+            if not self._enabled():
+                return
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), interval)
             self._wake.clear()

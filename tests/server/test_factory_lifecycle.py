@@ -504,16 +504,23 @@ class _PilotOnlyFlags(FeatureFlags):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features", ["", "factory", "pilot", "background-closed"])
+@pytest.mark.parametrize("features", ["", "factory", "pilot", "background-closed", "closes-later"])
+@pytest.mark.parametrize(
+    "loop_name", ["factory-retention", "factory-notifications", "stuck-tool-call-check"]
+)
 async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
-    runtime_init: None, db_uri: str, tmp_path: Path, features: str
+    runtime_init: None, db_uri: str, tmp_path: Path, features: str, loop_name: str
 ) -> None:
     from omnigent.server import session_hooks
 
     app = _app(
         db_uri,
         tmp_path,
-        "" if features == "pilot" else "factory" if features == "background-closed" else features,
+        ""
+        if features == "pilot"
+        else "factory"
+        if features in {"background-closed", "closes-later"}
+        else features,
     )
     if features == "pilot":
         app.state.feature_flags = _PilotOnlyFlags()
@@ -521,10 +528,62 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
     elif features == "background-closed":
         app.state.factory_background_gate = lambda: False
     async with app.router.lifespan_context(app):
+        factory = app.state.factory
+        if features in {"", "background-closed"}:
+            loop = cast(Any, asyncio.get_running_loop())
+            tasks_before = asyncio.all_tasks()
+            timers_before = list(loop._scheduled)
+            ready_before = list(loop._ready)
+            with recorded_statements(engines=[sa.Engine]) as statements:
+                factory.ensure_background_started()
+                factory._background_start()
+                assert asyncio.all_tasks() == tasks_before
+                assert list(loop._scheduled) == timers_before
+                assert list(loop._ready) == ready_before
+                assert statements == []
+            assert not any(task.get_name() == loop_name for task in asyncio.all_tasks())
+            assert app.state.factory_retention_task is None
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            if features == "background-closed":
+                app.state.factory_background_gate = lambda: True
+            assert await asyncio.to_thread(factory.enabled_for, None)
+        await asyncio.sleep(0)
+        matching = [task for task in asyncio.all_tasks() if task.get_name() == loop_name]
+        assert len(matching) == 1
+        factory.ensure_background_started()
+        await asyncio.sleep(0)
+        assert [task for task in asyncio.all_tasks() if task.get_name() == loop_name] == matching
         task = app.state.factory_retention_task
         assert task is not None and not task.done()
         assert app.state.factory in session_hooks._hooks
-    assert task.cancelled()
+        if features == "closes-later":
+            workers = [
+                worker
+                for worker in asyncio.all_tasks()
+                if worker.get_name()
+                in {"factory-retention", "factory-notifications", "stuck-tool-call-check"}
+            ]
+            async with asyncio.timeout(5):
+                while any(
+                    getattr(getattr(worker.get_coro(), "cr_await", None), "__name__", None)
+                    not in {"sleep", "wait_for"}
+                    for worker in workers
+                ):
+                    await asyncio.sleep(0)
+            loop = cast(Any, asyncio.get_running_loop())
+            timers_before = set(loop._scheduled)
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            with recorded_statements(engines=[sa.Engine]) as statements:
+                for worker in workers:
+                    cast(Any, worker)._fut_waiter.set_result(None)
+                await asyncio.wait_for(asyncio.gather(*workers), 5)
+                assert statements == []
+            assert matching[0].done() and not matching[0].cancelled()
+            assert not any(
+                handle not in timers_before and not handle.cancelled()
+                for handle in loop._scheduled
+            )
+    assert task.cancelled() or (features == "closes-later" and task.done())
     assert app.state.factory not in session_hooks._hooks
 
 
@@ -580,30 +639,21 @@ async def test_retention_asks_the_gate_before_each_run(
     )
     runtime.slack_manager_tasks = lambda: tasks
     runtime.slack_manager_permissions = SqlAlchemyPermissionStore(db_uri)
-    closed_ticks, pass_finished = asyncio.Event(), asyncio.Event()
-    gate_open, ran, checks = False, False, 0
+    gate_open = False
 
     def enabled() -> bool:
-        nonlocal checks, ran
-        checks += 1
-        if checks >= 3:
-            closed_ticks.set()
-        if gate_open and not ran:
-            ran = True
-            return True
-        if ran:
-            pass_finished.set()
-        return False
+        return gate_open and not runtime._stores
 
     task = runtime.start_beta_retention(enabled=enabled, interval_seconds=0.01)
     try:
-        assert task is not None
         with recorded_statements(engines=[sa.Engine]) as statements:
-            await asyncio.wait_for(closed_ticks.wait(), 5)
-            assert statements == [] and runtime._stores == {} and not ran
+            assert task is None
+            assert statements == [] and runtime._stores == {}
             if opens_later:
                 gate_open = True
-                await asyncio.wait_for(pass_finished.wait(), 5)
+                task = runtime.start_beta_retention(enabled=enabled, interval_seconds=0.01)
+                assert task is not None
+                await asyncio.wait_for(task, 5)
                 assert any("beta_factory_docs" in sql for sql in statements)
     finally:
         if task is not None:
@@ -628,7 +678,7 @@ async def test_retention_asks_the_gate_before_each_run(
         assert saved is None
     else:
         assert saved is not None and saved.state == "active"
-    assert task is not None and task.cancelled()
+    assert task is None or task.done()
 
 
 @pytest.mark.asyncio
