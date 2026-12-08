@@ -22,5 +22,7 @@ export function commentThreadSnapshot(overrides: Partial<CommentThreadSnapshot> 
 }
 
 export function commentThreadFence(snapshot = commentThreadSnapshot()) {
-  return `\`\`\`omnigent-comment-thread\n${JSON.stringify(snapshot, null, 2)}\n\`\`\``;
+  // Match the server formatter's protection from attachment-marker preprocessing.
+  const encoded = JSON.stringify(snapshot, null, 2).replaceAll("[Attached", "\\u005bAttached");
+  return `\`\`\`omnigent-comment-thread\n${encoded}\n\`\`\``;
 }

@@ -576,7 +576,7 @@ describe("UserBubble literal text", () => {
         ...snapshot.comment,
         id: "comment-2",
         path: "docs/你好.md",
-        body: "**Unicode** and `code`\n\n```ts\nconst greeting = '你好';\n```",
+        body: "**Unicode** and `code`\n\n```ts\nconst greeting = '你好';\n```\n\nKeep [Attached: example.ts] and [Attached file: docs/example.md] visible.",
       },
       replies: Array.from({ length: 3 }, () => ({
         author_kind: "user" as const,
@@ -626,6 +626,9 @@ describe("UserBubble literal text", () => {
       "/c/thread-session?file=src%2Fexample.ts&comment=comment-1",
     );
     expect(cards[1]).toHaveTextContent("Unicode and code");
+    expect(cards[1]).toHaveTextContent(
+      "Keep [Attached: example.ts] and [Attached file: docs/example.md] visible.",
+    );
     expect(screen.getAllByText("Asked the agent to reply in this thread")).toHaveLength(2);
     expect(screen.getByTestId("message-bubble")).not.toHaveTextContent("reply_to_comment");
     expect(within(cards[1]).getByRole("button", { name: "Copy Code" })).toBeVisible();
