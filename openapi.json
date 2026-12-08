@@ -8611,6 +8611,11 @@
           "branding": {
             "$ref": "#/components/schemas/BrandingInfo"
           },
+          "chrome_browser_profile_setup": {
+            "default": false,
+            "title": "Chrome Browser Profile Setup",
+            "type": "boolean"
+          },
           "codex_nonblocking_decline": {
             "default": false,
             "title": "Codex Nonblocking Decline",
