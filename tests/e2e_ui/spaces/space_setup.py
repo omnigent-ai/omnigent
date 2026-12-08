@@ -23,14 +23,21 @@ def session(base: str) -> str:
     return resp.json()["session_id"]
 
 
-def published_space(base: str, name: str) -> str:
+def published_space(
+    base: str, name: str, *, html: str = PAGE_HTML, capabilities: list[str] | None = None
+) -> str:
     """A published space with no session linked to it yet."""
     space = httpx.post(f"{base}/v1/spaces", json={"name": name}, timeout=10.0)
     space.raise_for_status()
     space_id = str(space.json()["id"])
     revision = httpx.post(
         f"{base}/v1/spaces/{space_id}/revisions",
-        json={"html": PAGE_HTML, "sdk_version": 1, "capabilities": [], "collections": {}},
+        json={
+            "html": html,
+            "sdk_version": 1,
+            "capabilities": capabilities or [],
+            "collections": {},
+        },
         timeout=15.0,
     )
     revision.raise_for_status()
