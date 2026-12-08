@@ -180,8 +180,10 @@ def test_sanitize_text_for_speech_omits_code_tables_urls_and_secrets() -> None:
     sensitive = "password='two words' sk_abcdefghijklmnop ----"
     assert "two words" not in sanitize_text_for_speech(sensitive)
     assert "abcdefghijklmnop" not in sanitize_text_for_speech(sensitive)
+    pem_header = "-----" + "BEGIN PRIVATE KEY-----"
+    pem_footer = "-----" + "END PRIVATE KEY-----"
     assert "private material" not in sanitize_text_for_speech(
-        "-----BEGIN PRIVATE KEY-----\nprivate material\n-----END PRIVATE KEY-----"
+        f"{pem_header}\nprivate material\n{pem_footer}"
     )
 
 
@@ -852,3 +854,62 @@ async def test_voice_websocket_keeps_handshake_and_payloads_out_of_debug_logs(
             await ws.close()
     for private in ("private-hint", "private-credential", "private dictated words"):
         assert private not in caplog.text
+
+
+async def test_stt_adapter_resilience_future_models_pinning_and_tolerant_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """STT adapters pass novel future models through unpinned and tolerate unknown events."""
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "test-openai-key")
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-el-key")
+
+    cfg = load_voice_config()
+    assert cfg.openai is not None and cfg.elevenlabs is not None
+
+    # OpenAI STT accepts novel future model in unpinned mode & ignores unknown events/missing keys.
+    ws = _ScriptedFakeWs()
+    ws.push({"type": "session.created", "extra": "ignored"})
+    ws.push({"type": "session.updated", "extra": "ignored"})
+    ws.push({"type": "future.upstream.event", "payload": {"k": "v"}})
+    ws.push({"type": "input_audio_buffer.speech_stopped"})  # missing item_id / audio_end_ms
+    ws.push({"type": "input_audio_buffer.committed"})  # missing item_id
+
+    async def connect(*args: object) -> _ScriptedFakeWs:
+        return ws
+
+    stream = OpenAIRealtimeSTTEngine(cfg.openai, ws_connector=connect).create_async_stream(
+        STTStreamOptions(model="gpt-transcribe-2099")
+    )
+    await stream.start()
+    await stream.close()
+    assert (
+        ws.sent[0]["session"]["audio"]["input"]["transcription"]["model"] == "gpt-transcribe-2099"
+    )
+
+    # ElevenLabs STT accepts novel future model in unpinned mode.
+    el_urls: list[str] = []
+    el_ws = _ScriptedFakeWs()
+    el_ws.push({"message_type": "session_started", "future_key": 123})
+    el_ws.push({"message_type": "future_server_metric"})
+
+    async def connect_el(url: str, *args: object) -> _ScriptedFakeWs:
+        el_urls.append(url)
+        return el_ws
+
+    el_stream = ElevenLabsScribeSTTEngine(
+        cfg.elevenlabs, ws_connector=connect_el
+    ).create_async_stream(STTStreamOptions(model="scribe_v9_future"))
+    await el_stream.start()
+    await el_stream.close()
+    assert "model_id=scribe_v9_future" in el_urls[0]
+
+    # Admin-pinned stt_models enforces closed allowlist.
+    pinned_cfg = load_voice_config(
+        {"voice": {"providers": {"openai": {"stt_models": ["gpt-4o-transcribe"]}}}}
+    )
+    assert pinned_cfg.openai is not None
+    with pytest.raises(VoiceProviderError) as pinned_err:
+        OpenAIRealtimeSTTEngine(pinned_cfg.openai).create_async_stream(
+            STTStreamOptions(model="gpt-transcribe-2099")
+        )
+    assert pinned_err.value.code == "model_unavailable"

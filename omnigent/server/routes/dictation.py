@@ -84,7 +84,6 @@ from omnigent.server.dictation import (
     get_cloud_engine,
     get_engine,
     max_streams,
-    preload_engine_in_background,
 )
 from omnigent.server.routes._voice_policy import authorized_cloud_settings, is_single_voice_user
 from omnigent.server.voice import (
@@ -286,7 +285,6 @@ def create_dictation_router(
     resolve_engine = engine_provider or get_engine
     # Router-scoped so each app (and each test app) gets its own cap.
     slots = asyncio.Semaphore(max_streams())
-    preload_engine_in_background(resolve_engine)
 
     @router.websocket("/dictation/stream")
     async def dictation_stream(websocket: WebSocket) -> None:

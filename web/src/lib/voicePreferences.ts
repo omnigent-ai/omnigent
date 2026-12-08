@@ -512,7 +512,10 @@ export function resolveEffectiveStt(
     provider,
     model:
       settings.stt_model &&
-      (role || !descriptor?.models.length || descriptor.models.includes(settings.stt_model))
+      (role ||
+        descriptor?.allows_custom_models ||
+        !descriptor?.models.length ||
+        descriptor.models.includes(settings.stt_model))
         ? settings.stt_model
         : (descriptor?.default_model ?? null),
     language: settings.stt_language,
@@ -541,9 +544,13 @@ export interface EffectiveTtsSelection {
   label: string;
 }
 
-export function effectiveSpeechSpeed(provider: string, speed: number): number {
-  const min = provider === "elevenlabs" ? 0.7 : 0.5;
-  const max = provider === "elevenlabs" ? 1.2 : provider === "openai" ? 1.5 : 2;
+export function effectiveSpeechSpeed(
+  provider: string,
+  speed: number,
+  bounds?: { min?: number; max?: number },
+): number {
+  const min = bounds?.min ?? (provider === "elevenlabs" ? 0.7 : 0.5);
+  const max = bounds?.max ?? (provider === "elevenlabs" ? 1.2 : provider === "openai" ? 1.5 : 2);
   return Math.min(max, Math.max(min, speed));
 }
 
@@ -557,19 +564,27 @@ export function resolveEffectiveTts(
   const provider = settings.tts_provider;
   const descriptor = findProvider(caps?.synthesis_providers, provider);
   const supportedVoice =
-    !descriptor?.voices.length || descriptor.voices.some((v) => v.id === settings.tts_voice);
+    descriptor?.allows_custom_voices ||
+    !descriptor?.voices.length ||
+    descriptor.voices.some((v) => v.id === settings.tts_voice);
   return {
     provider,
     model:
       settings.tts_model &&
-      (role || !descriptor?.models.length || descriptor.models.includes(settings.tts_model))
+      (role ||
+        descriptor?.allows_custom_models ||
+        !descriptor?.models.length ||
+        descriptor.models.includes(settings.tts_model))
         ? settings.tts_model
         : (descriptor?.default_model ?? null),
     voice:
       settings.tts_voice && (role || supportedVoice)
         ? settings.tts_voice
         : (descriptor?.default_voice ?? null),
-    speed: effectiveSpeechSpeed(provider, settings.tts_speed),
+    speed: effectiveSpeechSpeed(provider, settings.tts_speed, {
+      min: descriptor?.min_speed,
+      max: descriptor?.max_speed,
+    }),
     isCloud: isCloudVoiceProvider(provider),
     blockedReason: selectionBlockedReason(
       provider,
@@ -589,7 +604,7 @@ const CLI_SECRET_RE =
   /(?<![\w-])--[\w-]*(?:password|passwd|token|secret|api[_-]?key|credential)[ \t]+(?:(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s'"`\\])+)/gi;
 const FENCE_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 const FORMATTED_LABEL_RE = /(\*\*|__)([\w .-]+)([:=]?)\1/g;
-const PRIVATE_KEY_RE =
+const PEM_KEY_BLOCK_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi;
 const SECRET_TOKEN_RE =
   /\bsk_[A-Za-z0-9_-]{8,}\b|\bsk-[A-Za-z0-9_-]{10,}\b|\bdapi[A-Za-z0-9]{10,}\b|\bAIza[A-Za-z0-9_-]{20,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b|\bBearer\s+\S+/gi;
@@ -622,7 +637,7 @@ function omitMarkdownBlocks(text: string): string {
   let listIndent = 0;
   while (i < lines.length) {
     const line = lines[i];
-    const prefix = QUOTE_PREFIX_RE.exec(line)?.[0] ?? "";
+    const prefix = line.match(QUOTE_PREFIX_RE)?.[0] ?? "";
     const depth = prefix.split(">").length - 1;
     const content = line.slice(prefix.length);
     if (
@@ -631,11 +646,11 @@ function omitMarkdownBlocks(text: string): string {
         depth === fenceDepth &&
         listIndent &&
         content.trim() &&
-        markdownColumns(/^[ \t]+/.exec(content)?.[0] ?? "") < listIndent)
+        markdownColumns(content.match(/^[ \t]+/)?.[0] ?? "") < listIndent)
     )
       fence = "";
-    const listPrefix = !fence ? (LIST_PREFIX_RE.exec(content)?.[0] ?? "") : "";
-    const marker = FENCE_RE.exec(content.slice(listPrefix.length));
+    const listPrefix = !fence ? (content.match(LIST_PREFIX_RE)?.[0] ?? "") : "";
+    const marker = content.slice(listPrefix.length).match(FENCE_RE);
     if (fence) {
       if (depth === fenceDepth && marker && marker[1].startsWith(fence) && !marker[2].trim())
         fence = "";
@@ -684,7 +699,7 @@ export function sanitizeTextForSpeech(text: string): {
   requestText: string;
   truncated: boolean;
 } {
-  let cleaned = omitMarkdownBlocks(text.replace(PRIVATE_KEY_RE, "Redacted private key."))
+  let cleaned = omitMarkdownBlocks(text.replace(PEM_KEY_BLOCK_RE, "Redacted private key."))
     .replace(FORMATTED_LABEL_RE, "$2$3")
     .replace(AUTHORIZATION_RE, "redacted secret")
     .replace(CLI_SECRET_RE, "redacted secret")

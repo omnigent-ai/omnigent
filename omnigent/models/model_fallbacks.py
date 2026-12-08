@@ -22,6 +22,16 @@ class StaticModelFallback:
     discovery_gap: str
 
 
+@dataclass(frozen=True)
+class StaticVoiceCatalogFallback:
+    """A release-curated voice preset list with auditable ownership and provenance."""
+
+    voices: tuple[tuple[str, str], ...]
+    owner: str
+    provenance: str
+    discovery_gap: str
+
+
 OPENAI_VOICE_TRANSCRIPTION = StaticModelFallback(
     model_ids=("gpt-live-transcribe", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"),
     owner="Omnigent voice transcription",
@@ -29,11 +39,75 @@ OPENAI_VOICE_TRANSCRIPTION = StaticModelFallback(
     discovery_gap="the model listing does not identify supported transcription sessions",
 )
 
+OPENAI_VOICE_TRANSCRIPTION_MANUAL_ONLY = StaticModelFallback(
+    model_ids=("gpt-live-transcribe",),
+    owner="Omnigent voice transcription",
+    provenance="OpenAI Realtime transcription models that require manual audio buffer commits",
+    discovery_gap="the model listing does not advertise whether server_vad is supported",
+)
+
 OPENAI_VOICE_SYNTHESIS = StaticModelFallback(
     model_ids=("gpt-realtime-2.1-mini",),
     owner="Omnigent voice synthesis",
     provenance="OpenAI text-to-speech migration guide for Realtime audio models",
     discovery_gap="the model listing does not identify supported synthesis endpoints",
+)
+
+OPENAI_VOICE_LIVE = StaticModelFallback(
+    model_ids=("gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime"),
+    owner="Omnigent voice conversation",
+    provenance="OpenAI Realtime WebRTC full-duplex conversation models",
+    discovery_gap="the model listing does not identify WebRTC realtime conversation sessions",
+)
+
+OPENAI_VOICE_CATALOG = StaticVoiceCatalogFallback(
+    voices=(
+        ("coral", "Coral"),
+        ("alloy", "Alloy"),
+        ("ash", "Ash"),
+        ("ballad", "Ballad"),
+        ("echo", "Echo"),
+        ("sage", "Sage"),
+        ("shimmer", "Shimmer"),
+        ("verse", "Verse"),
+        ("marin", "Marin"),
+        ("cedar", "Cedar"),
+    ),
+    owner="Omnigent voice synthesis and live conversation",
+    provenance="OpenAI Realtime / Audio built-in voice names",
+    discovery_gap="OpenAI exposes no API endpoint to list built-in voice names",
+)
+
+ELEVENLABS_VOICE_TRANSCRIPTION = StaticModelFallback(
+    model_ids=("scribe_v3_live", "scribe_v2_realtime"),
+    owner="Omnigent voice transcription",
+    provenance="ElevenLabs Scribe Realtime streaming transcription models",
+    discovery_gap="fallback presets used before or without live provider model discovery",
+)
+
+ELEVENLABS_VOICE_SYNTHESIS = StaticModelFallback(
+    model_ids=(
+        "eleven_flash_v2_5",
+        "eleven_v4_turbo",
+        "eleven_turbo_v2_5",
+        "eleven_multilingual_v2",
+    ),
+    owner="Omnigent voice synthesis",
+    provenance="ElevenLabs streaming text-to-speech models",
+    discovery_gap="fallback presets used before or without live provider model discovery",
+)
+
+ELEVENLABS_VOICE_CATALOG = StaticVoiceCatalogFallback(
+    voices=(
+        ("EXAVITQu4vr4xnSDxMaL", "Sarah"),
+        ("JBFqnCBsd6RMkjVDRZzb", "George"),
+        ("N2lVS1w4EtoT3dr4eOWO", "Callum"),
+        ("pNInz6obpgDQGcFmaJgB", "Adam"),
+        ("Xb7hH8MSUJpSbSDYk0k2", "Alice"),
+    ),
+    owner="Omnigent voice synthesis",
+    provenance="ElevenLabs default premade voice IDs",
+    discovery_gap="fallback presets used when server config does not list account voices",
 )
 
 

@@ -17,7 +17,6 @@ import asyncio
 import base64
 import contextlib
 import json
-import re
 import struct
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
@@ -29,7 +28,6 @@ import httpx
 from websockets.exceptions import ConnectionClosed
 
 from omnigent.server.voice import (
-    DEFAULT_OPENAI_VOICES,
     DEFAULT_TTS_SPEED,
     MAX_TTS_INPUT_CHARS,
     MAX_TTS_SPEECH_CHARS,
@@ -41,6 +39,7 @@ from omnigent.server.voice import (
     build_tls_ssl_context,
     effective_tts_speed,
     load_voice_config,
+    openai_wire_voice,
     sanitize_text_for_speech,
     to_websocket_base_url,
 )
@@ -56,7 +55,6 @@ from omnigent.server.voice_stt import (
 _TTS_READ_TIMEOUT_S = 45.0
 _TTS_CHUNK_BYTES = 16_384
 _MAX_TTS_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MiB safety ceiling per read-aloud clip
-_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 HttpClientFactory = Callable[[httpx.Timeout, Any], httpx.AsyncClient]
 
@@ -144,14 +142,13 @@ class OpenAITTSEngine:
 
         sanitized, truncated = prepare_speech_text(request.text, truncated=request.truncated)
         model = (request.model or "").strip() or self._config.default_tts_model
-        if model not in self._config.tts_models:
+        if not self._config.allows_tts_model(model):
             raise VoiceProviderError(
                 "model_unavailable",
                 f"Model {model!r} is not enabled for OpenAI text-to-speech.",
             )
-        allowed_voices = {v.id for v in self._config.voices}
         voice = (request.voice or "").strip() or self._config.default_voice
-        if not _VOICE_ID_RE.match(voice) or (allowed_voices and voice not in allowed_voices):
+        if not self._config.allows_voice(voice):
             raise VoiceProviderError(
                 "invalid_voice", f"Voice {voice!r} is not enabled for OpenAI text-to-speech."
             )
@@ -194,14 +191,21 @@ class OpenAITTSEngine:
                     event = await receive()
                 kind = event.get("type")
                 if kind == "response.output_audio.delta":
-                    chunk = base64.b64decode(event["delta"], validate=True)
+                    delta_raw = event.get("delta")
+                    if not isinstance(delta_raw, str):
+                        raise VoiceProviderError("provider_error", "Invalid OpenAI speech audio.")
+                    chunk = base64.b64decode(delta_raw, validate=True)
                     total += len(chunk)
                     if total > _MAX_TTS_RESPONSE_BYTES or len(chunk) % 2:
                         raise VoiceProviderError("provider_error", "Invalid OpenAI speech audio.")
                     if chunk:
                         yield chunk
                 elif kind == "response.done":
-                    if not total or event["response"]["status"] != "completed":
+                    response_obj = event.get("response")
+                    status = (
+                        response_obj.get("status") if isinstance(response_obj, Mapping) else None
+                    )
+                    if not total or status != "completed":
                         raise VoiceProviderError(
                             "provider_error", "OpenAI speech did not complete."
                         )
@@ -233,9 +237,7 @@ class OpenAITTSEngine:
                                 "audio": {
                                     "output": {
                                         "format": {"type": "audio/pcm", "rate": OPENAI_PCM_RATE},
-                                        "voice": voice
-                                        if any(voice == name for name, _ in DEFAULT_OPENAI_VOICES)
-                                        else {"id": voice},
+                                        "voice": openai_wire_voice(voice),
                                         "speed": effective_tts_speed(
                                             self.provider_id, request.speed
                                         ),
@@ -321,14 +323,13 @@ class ElevenLabsTTSEngine:
 
         sanitized, truncated = prepare_speech_text(request.text, truncated=request.truncated)
         model = (request.model or "").strip() or self._config.default_tts_model
-        if model not in self._config.tts_models:
+        if not self._config.allows_tts_model(model):
             raise VoiceProviderError(
                 "model_unavailable",
                 f"Model {model!r} is not enabled for ElevenLabs text-to-speech.",
             )
-        allowed_voices = {v.id for v in self._config.voices}
         voice = (request.voice or "").strip() or self._config.default_voice
-        if not _VOICE_ID_RE.match(voice) or (allowed_voices and voice not in allowed_voices):
+        if not self._config.allows_voice(voice):
             raise VoiceProviderError(
                 "invalid_voice",
                 f"Voice {voice!r} is not enabled for ElevenLabs text-to-speech.",
