@@ -27,6 +27,8 @@ import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPr
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import {
   decodeTriggerPrompt,
+  triggerServiceName,
+  TRIGGER_TEMPLATES,
   encodeTriggerPrompt,
   emptyTriggerFields,
 } from "@/components/scheduled/triggerTemplates";
@@ -133,6 +135,7 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
   const state = {
     enabled,
     taskRows: [] as Record<string, unknown>[],
+    taskCreates: [] as Record<string, unknown>[],
     taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
     ticket: newTicket(),
@@ -166,6 +169,12 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     state.requests.push(`${method} ${path}`);
     if (path === "/v1/me") return json({ user_id: OWNER });
     if (path === "/v1/info") return json(INFO);
+    if (path === "/v1/scheduled-tasks" && method === "POST") {
+      state.taskCreates.push(body);
+      const row = { ...body, id: "created-task", state: "active", owner_user_id: OWNER };
+      state.taskRows.push(row);
+      return json(row);
+    }
     if (path.startsWith("/v1/scheduled-tasks/") && method === "PATCH") {
       state.taskEdits.push(body);
       const row = state.taskRows.find((task) => task.id === path.split("/").at(-1));
@@ -188,6 +197,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
       });
     if (path === "/v1/harnesses") return json({ data: [] });
     if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
+    if (path === "/v1/projects")
+      return json({ data: [{ id: PROJECT_ID, name: "Payments" }], has_more: false });
     if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
     if (path === PROJECT)
       return json({
@@ -481,6 +492,7 @@ it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "u
       <FactoryConnectionsMenu
         projectId={PROJECT_ID}
         projectName="Payments"
+        initialStage={STAGES[0]}
         owner={mode !== "shared"}
         slackAvailable={false}
         onOpenSlackSettings={() => undefined}
@@ -650,6 +662,109 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(false);
   expect(updatedPrompt).not.toContain("Post each pending link-back");
 });
+
+// The real save must retain intake instructions and consent without changing ordinary trigger defaults.
+it.each([
+  ["jira", false, false],
+  ["jira", false, true],
+  ["linear", false, false],
+  ["github", false, false],
+  ["pagerduty", false, false],
+  ["github", true, false],
+  ["github", true, "google_calendar"],
+  ["ordinary", false, false],
+] as const)(
+  "saves the %s intake journey with link-back opt-in %s and provider switch %s",
+  async (source, optIn, switchProvider) => {
+    const server = serve();
+    await resolveIdentity();
+    const ordinary = source === "ordinary";
+    const initialProvider = ordinary ? "jira" : source;
+    const provider = switchProvider === true ? "linear" : switchProvider || initialProvider;
+    mount(
+      <SidebarDataProvider identityReady={false}>
+        {ordinary ? (
+          <CreateScheduledTaskDialog
+            open
+            onOpenChange={() => undefined}
+            initialTrigger="jira"
+            initialName="Ignored ordinary name"
+            initialPrompt="Ignored ordinary instructions"
+          />
+        ) : (
+          <FactoryConnectionsMenu
+            projectId={PROJECT_ID}
+            projectName="Payments"
+            initialStage={STAGES[0]}
+            owner
+            onOpenSlackSettings={() => undefined}
+          />
+        )}
+      </SidebarDataProvider>,
+      undefined,
+      CONNECTIONS_INFO,
+    );
+    if (!ordinary) {
+      fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+      fireEvent.click(
+        within(
+          await screen.findByRole("region", { name: triggerServiceName(initialProvider) }),
+        ).getByRole("button", { name: "Set up automation" }),
+      );
+    }
+    await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(screen.getByLabelText("Automation title")).toHaveValue(
+        ordinary
+          ? TRIGGER_TEMPLATES.jira.name
+          : `${triggerServiceName(initialProvider)} intake for Payments`,
+      ),
+    );
+    expect(screen.getByTestId("task-trigger-link-back")).toHaveAttribute(
+      "data-state",
+      ordinary ? "checked" : "unchecked",
+    );
+    if (optIn) fireEvent.click(screen.getByTestId("task-trigger-link-back"));
+    if (switchProvider) {
+      fireEvent.click(screen.getByTestId("task-trigger-type"));
+      fireEvent.click(await screen.findByTestId(`task-trigger-type-${provider}`));
+    }
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), {
+      target: { value: provider === "github" ? "example/repo" : "PAY" },
+    });
+    if (ordinary) {
+      expect(screen.getByTestId("task-trigger-instructions")).toHaveValue("");
+      fireEvent.change(screen.getByTestId("task-trigger-instructions"), {
+        target: { value: "Ordinary instructions" },
+      });
+    }
+    const save = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(server.taskCreates).toHaveLength(1));
+    const body = server.taskCreates[0];
+    expect(body.name).toBe(
+      ordinary
+        ? TRIGGER_TEMPLATES.jira.name
+        : `${triggerServiceName(initialProvider)} intake for Payments`,
+    );
+    expect(body.project_id).toBe(ordinary ? undefined : PROJECT_ID);
+    const saved = decodeTriggerPrompt(String(body.prompt));
+    expect(saved?.source).toBe(provider);
+    expect(saved?.linkBack).toBe((ordinary || optIn) && provider !== "google_calendar");
+    expect(String(body.prompt).includes("Post each pending link-back")).toBe(
+      (ordinary || optIn) && provider !== "google_calendar",
+    );
+    if (ordinary) expect(saved?.instructions).toBe("Ordinary instructions");
+    else {
+      expect(saved?.instructions).toContain("external_ref");
+      expect(saved?.instructions).toContain("Do not change the source item's status");
+      expect(saved?.instructions).toContain(`project_id "${PROJECT_ID}"`);
+      expect(saved?.instructions).toContain('stage_id "open"');
+      expect(saved?.instructions).toContain("comment on that Factory ticket");
+    }
+  },
+);
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
   const server = serve();

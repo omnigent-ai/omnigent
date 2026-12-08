@@ -545,6 +545,7 @@ function FactoryProjectHome({
                   projectId={projectId}
                   projectName={projectName}
                   owner={owner}
+                  initialStage={stages[0]}
                   slackAvailable={settings.data.beta_available === true}
                   onOpenSlackSettings={() => setRulesDialog("settings")}
                 />
