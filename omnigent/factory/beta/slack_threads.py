@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 THREAD_LABEL = "slack-thread"
 _PERMALINK = re.compile(
-    r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)?slack\.com"
+    r"https://(?:[a-z0-9-]+\.)*slack\.com"
     r"/archives/([CG][A-Z0-9]{2,30})/p([0-9]{16})(?:\?([^#\s]*))?"
 )
 
