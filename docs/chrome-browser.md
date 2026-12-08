@@ -105,8 +105,25 @@ Chrome profile in to your managed work account. With your own Chrome, start
 the same Chrome command without `--headless`, sign in to Chrome with the work
 account, accept the managed-profile prompt, then restart Chrome with the
 profile it moved the account into (`--profile-directory`). These manual steps
-have not been verified end to end with Omnigent yet. Host-owned Chrome has no
-guided sign-in yet.
+have not been verified end to end with Omnigent yet.
+
+Host-owned Chrome on a host with a screen can run that sign-in for you when the
+deployment has a profile setup setting (below). The host closes its headless
+Chrome and opens a visible Chrome window on the same profile at
+`setup_start_url`; you sign in there and accept the managed-profile prompt.
+The window is visible because headless Chrome can't show security-key or passkey
+prompts, and only the host can control it: while it is open, the tab and agents
+can't reach Chrome. Setup finishes when a tab in the new work profile reaches
+`setup_done_pattern`, or, without one, when you close the window; either way
+Chrome must show a signed-in account, or setup fails. The host then
+relaunches headless Chrome on that profile and the same port, and reopens each
+session's pages. A window with no page change for 10 minutes, or closed without
+an account, ends setup and Chrome comes back as it was. One setup runs per host,
+at most 3 start in 10 minutes, and a reset deletes the profile and signs it
+out. The tab's button for this comes in a later release; the server routes are
+`POST /v1/sessions/{session_id}/resources/chrome_browser/setup` (and
+`.../setup/cancel`, `.../reset`, and `GET .../setup` for the host's current
+setup state), for the session's owner, who must also own the host.
 
 A signed-in profile is shared with everything on the host. Every agent in every
 session on the host can reach this Chrome over the DevTools protocol and act as

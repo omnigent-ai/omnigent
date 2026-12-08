@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import threading
 import time
@@ -40,7 +41,12 @@ from omnigent.host.frames import (
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
+    HostChromeProfileResetResultFrame,
+    HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusResultFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
     HostCreateDirResultFrame,
@@ -1221,6 +1227,35 @@ async def _receive_loop(
                         "error": frame.error,
                     }
                 )
+            continue
+
+        if isinstance(
+            frame,
+            HostChromeProfileSetupResultFrame
+            | HostChromeProfileSetupCancelResultFrame
+            | HostChromeProfileSetupStatusResultFrame
+            | HostChromeProfileResetResultFrame,
+        ):
+            if isinstance(frame, HostChromeProfileSetupResultFrame):
+                pending = conn.pending_chrome_profile_setup_starts
+            elif isinstance(frame, HostChromeProfileSetupCancelResultFrame):
+                pending = conn.pending_chrome_profile_setup_cancels
+            elif isinstance(frame, HostChromeProfileSetupStatusResultFrame):
+                pending = conn.pending_chrome_profile_setup_statuses
+            else:
+                pending = conn.pending_chrome_profile_resets
+            chrome_future = pending.pop(frame.request_id, None)
+            if chrome_future is not None and not chrome_future.done():
+                chrome_future.set_result(dataclasses.asdict(frame))
+            continue
+
+        if isinstance(frame, HostChromeProfileSetupCompletedFrame):
+            # The host's state file is the record; runners show it in the tab.
+            _logger.info(
+                "Chrome browser setup on host %s %s",
+                host_id,
+                "finished" if frame.success else f"ended: {frame.reason}",
+            )
             continue
 
         if isinstance(frame, HostHarnessLoginCancelResultFrame):

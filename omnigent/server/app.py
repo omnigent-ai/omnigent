@@ -162,6 +162,7 @@ from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvi
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
+from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
 from omnigent.server.routes.dictation import create_dictation_router
@@ -5067,6 +5068,17 @@ def create_app(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
                 conversation_store=conversation_store,
+            ),
+            prefix="/v1",
+            tags=["chrome-browser"],
+        )
+        app.include_router(
+            create_chrome_browser_setup_router(
+                host_registry=host_registry,
+                conversation_store=conversation_store,
+                host_store=host_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
             ),
             prefix="/v1",
             tags=["chrome-browser"],

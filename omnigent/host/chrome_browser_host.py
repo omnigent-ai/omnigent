@@ -188,7 +188,7 @@ def _owns_profile(process: psutil.Process, profile_dir: Path) -> bool:
         return False
 
 
-def _terminate_tree(process: psutil.Process, grace_s: float = _STOP_GRACE_S) -> None:
+def terminate_process_tree(process: psutil.Process, grace_s: float = _STOP_GRACE_S) -> None:
     """Stop *process* and its children, waiting up to *grace_s* before killing them."""
     try:
         processes = [process, *process.children(recursive=True)]
@@ -420,14 +420,20 @@ class ChromeBrowserHost:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._mode_changed.set)
         process = self._process
-        for pid in (process.pid if process is not None else None, _read_pid(self._pid_file)):
+        # The profile lock's holder is the visible setup Chrome while setup holds the profile.
+        candidates = (
+            process.pid if process is not None else None,
+            _read_pid(self._pid_file),
+            _lock_pid(self._profile_dir),
+        )
+        for pid in candidates:
             if pid is None:
                 continue
             with contextlib.suppress(psutil.Error):
                 chrome = psutil.Process(pid)
                 if _owns_profile(chrome, self._profile_dir):
                     # One Chrome at most, so the stop stays within about a second.
-                    _terminate_tree(chrome, grace_s=_SIGNAL_STOP_GRACE_S)
+                    terminate_process_tree(chrome, grace_s=_SIGNAL_STOP_GRACE_S)
                     return
 
     async def hold_for_setup(self) -> None:
@@ -695,7 +701,7 @@ class ChromeBrowserHost:
     async def _terminate(self, process: asyncio.subprocess.Process) -> None:
         if process.returncode is None:
             with contextlib.suppress(psutil.Error):
-                await asyncio.to_thread(_terminate_tree, psutil.Process(process.pid))
+                await asyncio.to_thread(terminate_process_tree, psutil.Process(process.pid))
         # Reap it, so the profile lock is released before anything relaunches.
         with contextlib.suppress(ProcessLookupError):
             await process.wait()
@@ -711,7 +717,7 @@ class ChromeBrowserHost:
                 continue
             if _owns_profile(process, self._profile_dir):
                 _logger.info("Stopping a leftover Chrome browser (pid %s)", pid)
-                _terminate_tree(process)
+                terminate_process_tree(process)
         self._pid_file.unlink(missing_ok=True)
         lock_pid = _lock_pid(self._profile_dir)
         if lock_pid is not None and not self._lock_holder_alive(lock_pid):

@@ -50,7 +50,10 @@ from omnigent.host.frames import (
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeProfileResetFrame,
+    HostChromeProfileSetupFrame,
     HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusFrame,
     HostCloneRepositoryFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
@@ -1264,6 +1267,35 @@ def _relayed_launch_frame(body: dict[str, str], request_id: str) -> HostLaunchRu
 
 _HOST_PROFILE_SETUP = '{"setup_start_url": "https://host.example.com/start"}'
 _SERVER_PROFILE_SETUP = {"setup_start_url": "https://server.example.com/start"}
+
+
+async def test_chrome_profile_frames_are_unavailable_without_host_owned_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that doesn't own its Chrome answers setup and reset as unavailable."""
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", _HOST_PROFILE_SETUP)
+    host = _make_host_process()
+    assert host._current_chrome_profile_setup() is not None
+    await host._dispatch_host_frame(  # type: ignore[arg-type]
+        None, HostChromeProfileSetupSettingsFrame(profile_setup=_SERVER_PROFILE_SETUP)
+    )
+    setting = host._current_chrome_profile_setup()
+    assert setting is not None and setting.setup_start_url == "https://server.example.com/start"
+
+    started = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupFrame(request_id="r1", setup_id="s1", session_id="conv_1")
+    )
+    reset = await host._handle_chrome_profile_frame(
+        HostChromeProfileResetFrame(request_id="r2", session_id="conv_1")
+    )
+    status = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupStatusFrame(request_id="r3")
+    )
+
+    assert (status.request_id, status.status) == ("r3", "unavailable")
+    assert (started.request_id, started.status) == ("r1", "unavailable")
+    assert (reset.request_id, reset.status) == ("r2", "unavailable")
+    assert started.error and "--chrome-browser" in started.error
 
 
 @pytest.mark.parametrize(
@@ -5394,16 +5426,18 @@ def test_reap_orphans_never_steals_tracked_runner_exit_code(tmp_path: Path) -> N
     runner.wait()
 
 
-def test_reap_orphans_never_steals_the_host_owned_chrome_exit_code() -> None:
-    """The host's Chrome supervisor reads Chrome's exit code; the reaper leaves it."""
+@pytest.mark.parametrize("owner", ["_chrome_browser", "_chrome_profile_setup"])
+def test_reap_orphans_never_steals_the_host_owned_chrome_exit_code(owner: str) -> None:
+    """The headless Chrome's supervisor and the setup window read their Chrome's exit code."""
 
     class _Chrome:
         child_pid: int | None = None
 
     host = _make_host_process()
     chrome = subprocess.Popen(["python3", "-c", "import sys; sys.exit(42)"])
-    host._chrome_browser = _Chrome()  # type: ignore[assignment]
-    host._chrome_browser.child_pid = chrome.pid
+    chrome_owner = _Chrome()
+    chrome_owner.child_pid = chrome.pid
+    setattr(host, owner, chrome_owner)
     import psutil
 
     deadline = time.monotonic() + 5.0
