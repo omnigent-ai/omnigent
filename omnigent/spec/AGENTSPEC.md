@@ -161,6 +161,12 @@ by the client, not at runtime by the server — the spec is self-contained).
   URLs, and snippets from Nimble's AI search API. Requires `api_key`; optional
   `max_results` (1-100, default 5) and `search_depth` (`lite` default, or
   `deep`). Works with any non-OpenAI model.
+- **WebRouter** (`search_provider: webrouter`): opt-in; install the extra with
+  `pip install 'omnigent[webrouter]'`. Runs one search through
+  [WebRouter](https://docs.webrouter.net), falling back across search
+  backends. Keyless by default; optional `webrouter_backend` plus `api_key`
+  put that keyed backend first. Never reads backend keys from the environment.
+  Optional `max_results` (1-20, default 5).
 
 **`web_fetch` — zero-config web research:** Spawns an internal sub-agent with
 `terminal_run` to search the web and fetch pages using plain HTTP. No API keys
