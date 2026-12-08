@@ -144,6 +144,7 @@ function serve({
   level = OWNER,
   identities = [LEAD, REVIEWER, DESIGNER],
   reviewerIds: initialReviewerIds,
+  reviewStage,
   override,
   projectConfig = {},
   betaAvailable = false,
@@ -158,6 +159,7 @@ function serve({
   level?: number;
   identities?: unknown[];
   reviewerIds?: string[];
+  reviewStage?: string | null;
   override?: (
     method: string,
     path: string,
@@ -180,6 +182,7 @@ function serve({
     enabled: true,
     mandate: "Keep payments safe.",
     stages: { stages: [{ id: "open", name: "Open" }], initial_stage_id: "open" },
+    ...(reviewStage !== undefined && { review_stage: reviewStage }),
     permission_level: owned ? MANAGER : level,
     beta_available: betaAvailable,
   };
@@ -1653,6 +1656,71 @@ function OwnershipProbe() {
 }
 
 describe("Factory routing and opt-in", () => {
+  it("shows and repairs a missing reviewer across the board, setup and Team", async () => {
+    const recorded = serve({
+      owned: true,
+      reviewerIds: [],
+      reviewStage: "open",
+    });
+    renderHome(true, true);
+
+    const boardStatus = await screen.findByRole("region", { name: "Agent review" });
+    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+    expect(within(boardStatus).getByText("No reviewer set")).toBeInTheDocument();
+    expect(within(boardStatus).queryByRole("combobox")).not.toBeInTheDocument();
+    expect(within(setupStatus).getByText("No reviewer set")).toBeInTheDocument();
+
+    fireEvent.change(within(setupStatus).getByRole("combobox", { name: "Choose reviewer" }), {
+      target: { value: REVIEWER_ID },
+    });
+    await waitFor(() =>
+      expect(within(boardStatus).queryByText("No reviewer set")).not.toBeInTheDocument(),
+    );
+    expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+    expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+    expect(writes(recorded).at(-1)).toEqual({
+      method: "PUT",
+      path: `${PROJECT}/factory/reviewer`,
+      body: JSON.stringify({ identity_ids: [REVIEWER_ID] }),
+    });
+
+    const dialog = await openTeam();
+    pick(dialog, "Routing");
+    expect(within(dialog).getByText("Reviewer (first)")).toBeInTheDocument();
+  });
+
+  it("keeps a project without a review workflow in its manual owner-only state", async () => {
+    serve({ owned: true, reviewerIds: [], reviewStage: null });
+    renderHome(true, true);
+
+    expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
+    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+    expect(await within(setupStatus).findByText("Project owner only")).toBeInTheDocument();
+    expect(
+      within(setupStatus).queryByText("Automatic review handoffs need a configured role."),
+    ).not.toBeInTheDocument();
+    expect(within(setupStatus).queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("keeps reviewer-status retries from submitting project settings", async () => {
+    serve({
+      owned: true,
+      reviewerIds: [],
+      reviewStage: "open",
+      override: (method, path) =>
+        method === "GET" && path === `${PROJECT}/identities`
+          ? [503, { error: { message: "Temporary failure" } }]
+          : undefined,
+    });
+    renderHome(true, true);
+
+    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+    expect(await within(setupStatus).findByRole("button", { name: "Try again" })).toHaveAttribute(
+      "type",
+      "button",
+    );
+  });
+
   it("retains cached ownership after a failed project-list refresh", async () => {
     let failed = false;
     serve({

@@ -72,6 +72,7 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
+import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -518,7 +519,19 @@ function FactoryProjectHome({
                   projectName={projectName}
                   access={teamAccess(owner, level)}
                   betaAvailable={settings.data.beta_available === true}
+                  reviewWorkflow={settings.data.review_stage != null}
                 />
+              }
+              reviewerStatus={
+                settings.data.review_stage != null ? (
+                  <FactoryReviewerStatus
+                    projectId={projectId}
+                    owner={owner}
+                    reviewWorkflow
+                    label="Agent review"
+                    compact
+                  />
+                ) : null
               }
               filesButton={
                 <Button
@@ -679,6 +692,7 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
   teamButton,
+  reviewerStatus,
   filesButton,
   betaViews,
   viewNavigation,
@@ -707,6 +721,7 @@ export function FactoryTicketBoard({
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
   teamButton: ReactNode;
+  reviewerStatus?: ReactNode;
   filesButton: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
@@ -910,6 +925,7 @@ export function FactoryTicketBoard({
         </div>
       )}
       {teamButton}
+      {reviewerStatus && <div className="order-last basis-full">{reviewerStatus}</div>}
       {filesButton}
       {betaViews}
       {move.isError && (

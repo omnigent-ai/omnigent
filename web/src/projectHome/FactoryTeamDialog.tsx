@@ -138,6 +138,7 @@ export function FactoryTeamButton({
   projectName,
   access,
   betaAvailable = false,
+  reviewWorkflow,
   buttonRef,
 }: {
   projectId: string;
@@ -145,6 +146,7 @@ export function FactoryTeamButton({
   access: TeamAccess;
   /** Whether the project's beta features, such as role KPIs, are available. */
   betaAvailable?: boolean;
+  reviewWorkflow: boolean;
   buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const [open, setOpen] = useState(false);
@@ -159,6 +161,7 @@ export function FactoryTeamButton({
           projectName={projectName}
           access={access}
           betaAvailable={betaAvailable}
+          reviewWorkflow={reviewWorkflow}
           onClose={() => setOpen(false)}
         />
       )}
@@ -171,6 +174,7 @@ export function FactoryTeamDialog({
   projectName,
   access,
   betaAvailable = false,
+  reviewWorkflow,
   onClose,
 }: {
   projectId: string;
@@ -178,6 +182,8 @@ export function FactoryTeamDialog({
   access: TeamAccess;
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
+  /** Whether this project has an automatic review handoff stage. */
+  reviewWorkflow: boolean;
   onClose: () => void;
 }) {
   const identities = useQuery({
@@ -315,6 +321,7 @@ export function FactoryTeamDialog({
                   reviewerSupported={reviewerSupported}
                   reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
                   reviewerIdentityIds={identities.data.reviewer_identity_ids}
+                  reviewWorkflow={reviewWorkflow}
                 />
               </section>
               {/* Kept mounted under Routing, so an unsaved draft survives a look at it. */}
@@ -464,7 +471,7 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-function useTeamCache(projectId: string) {
+export function useTeamCache(projectId: string) {
   const queryClient = useQueryClient();
   const queryKey = factoryKeys.identities(projectId);
   return {
@@ -1227,6 +1234,7 @@ function RoutingChoices({
   reviewerSupported,
   reviewerIdentityId,
   reviewerIdentityIds,
+  reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
@@ -1234,6 +1242,7 @@ function RoutingChoices({
   reviewerSupported: boolean;
   reviewerIdentityId: string | null;
   reviewerIdentityIds?: string[];
+  reviewWorkflow: boolean;
 }) {
   const { refresh, cacheAssignment } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1286,6 +1295,7 @@ function RoutingChoices({
           identities={identities}
           identityIds={reviewerIdentityIds}
           owner={access.owner}
+          reviewWorkflow={reviewWorkflow}
         />
       ) : (
         reviewerSupported && (
@@ -1321,11 +1331,13 @@ function ReviewerChoices({
   identities,
   identityIds,
   owner,
+  reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   identityIds: string[];
   owner: boolean;
+  reviewWorkflow: boolean;
 }) {
   const { refresh, cacheReviewers } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1363,7 +1375,16 @@ function ReviewerChoices({
         up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
       </p>
       {identityIds.length === 0 ? (
-        <p>Project owner only</p>
+        <div className="flex flex-col gap-1">
+          <p className={reviewWorkflow ? "text-amber-700 dark:text-amber-300" : undefined}>
+            {reviewWorkflow ? "No reviewer set" : "Project owner only"}
+          </p>
+          {reviewWorkflow && (
+            <p className="text-muted-foreground">
+              Automatic review handoffs need a configured role.
+            </p>
+          )}
+        </div>
       ) : (
         <ol className="flex flex-col gap-2">
           {identityIds.map((id, index) => {

@@ -1,0 +1,153 @@
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import {
+  factoryKeys,
+  listIdentities,
+  setFactoryReviewer,
+  setFactoryReviewers,
+  writeErrorMessage,
+  type IdentityPage,
+} from "@/lib/factoryApi";
+import { cn } from "@/lib/utils";
+import { useTeamCache } from "./FactoryTeamDialog";
+
+function configuredReviewerIds(page: IdentityPage): string[] {
+  if (page.reviewer_identity_ids !== undefined) return page.reviewer_identity_ids;
+  return page.reviewer_identity_id ? [page.reviewer_identity_id] : [];
+}
+
+/** The configured review authority, with an optional owner-only repair control. */
+export function FactoryReviewerStatus({
+  projectId,
+  owner,
+  repair = false,
+  reviewWorkflow = false,
+  label,
+  compact = false,
+}: {
+  projectId: string;
+  owner: boolean;
+  repair?: boolean;
+  reviewWorkflow?: boolean;
+  label: string;
+  compact?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const { cacheAssignment, cacheReviewers, refresh } = useTeamCache(projectId);
+  const identities = useQuery({
+    queryKey: factoryKeys.identities(projectId),
+    queryFn: () => listIdentities(projectId),
+  });
+  const multipleReviewers = identities.data?.reviewer_identity_ids !== undefined;
+  const mutationKey = [
+    "factory",
+    projectId,
+    multipleReviewers ? "reviewers-write" : "reviewer-write",
+  ];
+  const mutationFilter = { mutationKey, exact: true };
+  const busy = useIsMutating(mutationFilter) > 0;
+  const choose = useMutation({
+    mutationKey,
+    mutationFn: (identityId: string) =>
+      multipleReviewers
+        ? setFactoryReviewers(projectId, [identityId])
+        : setFactoryReviewer(projectId, identityId),
+    onSuccess: async (assigned) => {
+      if ("identity_ids" in assigned && Array.isArray(assigned.identity_ids)) {
+        cacheReviewers(assigned.identity_ids);
+      } else cacheAssignment("reviewer", assigned.identity_id);
+      await refresh();
+    },
+  });
+  const page = identities.data;
+  const supported =
+    page !== undefined &&
+    (Array.isArray(page.reviewer_identity_ids) ||
+      page.reviewer_identity_id === null ||
+      typeof page.reviewer_identity_id === "string");
+  const identityIds = page && supported ? configuredReviewerIds(page) : [];
+  const names = identityIds.map(
+    (id) => page?.data.find((identity) => identity.id === id)?.name ?? id,
+  );
+  const available = page?.data.filter((identity) => !identity.retired) ?? [];
+
+  if (identities.isPending) {
+    return (
+      <section aria-label={label} className="flex items-center gap-2 text-sm">
+        <span className="font-medium">{label}</span>
+        <Spinner className="size-4" aria-label={`Loading ${label.toLowerCase()}`} />
+      </section>
+    );
+  }
+  if (identities.isError && page === undefined) {
+    return (
+      <section aria-label={label} className="flex items-center gap-2 text-sm">
+        <span className="font-medium">{label}</span>
+        <span className="text-muted-foreground">Reviewer status unavailable</span>
+        <Button type="button" size="sm" variant="outline" onClick={() => void identities.refetch()}>
+          Try again
+        </Button>
+      </section>
+    );
+  }
+  if (!page || !supported) return null;
+
+  return (
+    <section
+      aria-label={label}
+      className={cn(
+        "flex text-sm",
+        compact ? "items-center gap-2" : "flex-col gap-1 rounded-md border p-3",
+      )}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium">{label}</span>
+        <span
+          className={
+            reviewWorkflow && identityIds.length === 0
+              ? "text-amber-700 dark:text-amber-300"
+              : undefined
+          }
+        >
+          {identityIds.length === 0
+            ? reviewWorkflow
+              ? "No reviewer set"
+              : "Project owner only"
+            : `${identityIds.length === 1 ? "Reviewer" : "Reviewers"}: ${names.join(", ")}`}
+        </span>
+      </div>
+      {reviewWorkflow && identityIds.length === 0 && (
+        <p className="text-muted-foreground">Automatic review handoffs need a configured role.</p>
+      )}
+      {reviewWorkflow && repair && owner && identityIds.length === 0 && available.length > 0 && (
+        <label className="flex flex-col gap-1">
+          Choose an existing role
+          <select
+            aria-label="Choose reviewer"
+            className="rounded-md border bg-background p-2"
+            value=""
+            disabled={busy}
+            onChange={(event) => {
+              if (event.target.value && queryClient.isMutating(mutationFilter) === 0) {
+                choose.mutate(event.target.value);
+              }
+            }}
+          >
+            <option value="">Choose reviewer…</option>
+            {available.map((identity) => (
+              <option key={identity.id} value={identity.id}>
+                {identity.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {choose.isError && (
+        <p role="alert" className="text-destructive">
+          {writeErrorMessage(choose.error)}
+        </p>
+      )}
+    </section>
+  );
+}
