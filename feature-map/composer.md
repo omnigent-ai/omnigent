@@ -341,17 +341,19 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   token total, a stacked bar with one theme-coloured segment per row that has a
   figure (free space is the empty track), and a legend row per category with
   its swatch and value; rows without a figure show their state ("Not measured")
-  instead. Escape and the "—" control close it and return focus to the ring; a
-  click outside closes it. The landing page's ring is a plain tooltip. The
+  instead. Escape from the tray, ring, or composer and the "—" control close
+  it and return focus to the ring; a click outside closes it. The landing page's
+  ring is a plain tooltip. The
   server resolves every row against the last turn's reported usage it reads in
   the same request, and the tray only renders them: the total and Free
   space are measured; the system prompt, attachments and conversation history
   are size-based estimates; Other is the measured
-  total minus those estimates (tool schemas, harness-added content, the last
-  reply) and says so when the estimates exceed the total. The system prompt
-  follows how the harness receives instructions: no figure and "Not delivered
-  by this harness" where it has no channel for them. Tool definitions list the
-  agent's MCP servers and tool counts without a size. The per-file attachment
+  total minus those estimates (tool schemas, harness-added content, and other
+  unmeasured rows) and says so when the estimates exceed the total. The system
+  prompt follows how the harness receives instructions: no figure and "Not
+  delivered by this harness" where it has no channel for them. Tool definitions
+  list the agent's MCP servers and tool counts when its configuration is available.
+  The per-file attachment
   list is folded behind a "Show N attachments" toggle. Each attachment shows its
   size and whether it was sent inline (with an estimate, or "Size only" for
   PDFs and other binary files), saved to the workspace, or not delivered (file

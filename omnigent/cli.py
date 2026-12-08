@@ -5035,10 +5035,7 @@ def server(
         # `omnigent server --background` is the canonical spelling for the
         # detached server; the deprecated ``server start`` alias routes to the
         # same helper so both spellings can never drift.
-        if two_process:
-            _run_background_server(two_process=True)
-        else:
-            _run_background_server()
+        _run_background_server(two_process=two_process)
         return
 
     port_source = ctx.get_parameter_source("port")
@@ -5222,7 +5219,6 @@ def server(
     permission_store = SqlAlchemyPermissionStore(db_uri, **schema_kwargs)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri, **schema_kwargs)
     project_store = SqlAlchemyProjectStore(db_uri, **schema_kwargs)
-    memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"), **schema_kwargs)
     preference_store = None
     if authority_id is not None:
         from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
@@ -5230,17 +5226,6 @@ def server(
         preference_store = SqlAlchemyPreferenceStore(
             db_uri, authority_id=authority_id, **schema_kwargs
         )
-    artifact_store = _create_artifact_store(art_loc)
-    from omnigent.stores.space_store.local import LocalSpaceStore
-
-    space_location = _space_location(cfg, config_path)
-    # With spaces off the store does no cleanup and touches nothing until a deleted account
-    # notes its spaces' cleanup, which waits until spaces are on again.
-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
-
-    space_store = LocalSpaceStore(
-        space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
-    )
 
     if pair_lease is not None:
         arguments = [
@@ -5277,6 +5262,19 @@ def server(
             ),
         )
         return
+
+    memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"), **schema_kwargs)
+    artifact_store = _create_artifact_store(art_loc)
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    space_location = _space_location(cfg, config_path)
+    # With spaces off the store does no cleanup and touches nothing until a deleted account
+    # notes its spaces' cleanup, which waits until spaces are on again.
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    space_store = LocalSpaceStore(
+        space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
+    )
 
     # Initialize the runtime with store references so workflow code
     # can access them via getter functions (get_agent_cache(), etc.).
@@ -5646,11 +5644,7 @@ def _run_background_server(*, two_process: bool = False) -> None:
 
     :returns: None.
     """
-    startup = (
-        ensure_local_omnigent_server(two_process=True)
-        if two_process
-        else ensure_local_omnigent_server()
-    )
+    startup = ensure_local_omnigent_server(two_process=two_process)
     verb = (
         "Started background server at"
         if startup.spawned

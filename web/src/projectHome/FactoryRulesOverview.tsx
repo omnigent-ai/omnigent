@@ -195,7 +195,11 @@ export function FactoryRulesOverview({
           or the effective sign-off policy for a ticket.
         </p>
         {!work ? (
-          <p>Work rules are not available on this server.</p>
+          <p>
+            {settings.work_rules_error
+              ? "Stored work rules are invalid. Ask the project owner to repair them."
+              : "Work rules are not available on this server."}
+          </p>
         ) : (
           work.kinds.map((kind) => (
             <div key={kind.id} className="space-y-1 border-t pt-3">

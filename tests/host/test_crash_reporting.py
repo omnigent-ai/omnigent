@@ -75,6 +75,17 @@ def test_exit_events_never_carry_url_credentials(
         assert "synthetic-password" not in json.dumps(record_to_row(record, "host"))
 
 
+def test_host_started_reports_how_long_the_process_took_to_start(
+    fresh_hooks: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=cr.__name__)
+
+    cr.log_host_started()
+
+    (started,) = _events(caplog, cr.HOST_STARTED_EVENT)
+    assert started.attributes["process_age_ms"] >= 0  # type: ignore[attr-defined]
+
+
 _CREDENTIAL_URL = "https://synthetic-user:synthetic-password@example.invalid/login"
 
 

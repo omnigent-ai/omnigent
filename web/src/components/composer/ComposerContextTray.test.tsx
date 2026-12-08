@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useApprovalPromptOnScreen, useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { getSessionContextBreakdown, type SessionContextBreakdown } from "@/lib/sessionsApi";
 import type { AnyBlock } from "@/lib/blocks";
@@ -105,6 +106,7 @@ const trayRegion = () => screen.findByRole("region", { name: "Context usage" });
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   useChatStore.setState({ conversationId: null, blocks: [] });
   vi.mocked(getSessionContextBreakdown).mockReset();
 });
@@ -197,6 +199,65 @@ describe("ComposerContextTray", () => {
     expect(ring).toHaveFocus();
     expect(ring).toHaveAttribute("aria-expanded", "false");
   });
+
+  it.each(["ring", "collapse control"])(
+    "closes from the %s without declining a visible approval",
+    async (focusTarget) => {
+      vi.mocked(getSessionContextBreakdown).mockResolvedValue(BREAKDOWN);
+      useChatStore.setState({
+        blocks: [
+          {
+            type: "elicitation",
+            ctx: {
+              agent: null,
+              depth: 0,
+              turn: 0,
+              timestamp: 0,
+              responseId: "resp_1",
+              itemId: null,
+            },
+            elicitationId: "approval_1",
+            targetSessionId: null,
+            message: "Allow this action?",
+            phase: "tool_call",
+            policyName: "confirm-action",
+            contentPreview: "{}",
+            requestedSchema: {},
+            url: null,
+            status: "pending",
+            response: null,
+          },
+        ],
+      });
+      const submitApproval = vi
+        .spyOn(useChatStore.getState(), "submitApproval")
+        .mockResolvedValue();
+      renderHook(() => {
+        useApproveHotkey();
+        useApprovalPromptOnScreen("approval_1", true);
+      });
+      const user = userEvent.setup();
+      renderTray();
+      const ring = screen.getByTestId("composer-context-ring");
+      await user.click(ring);
+      await trayRegion();
+      if (focusTarget === "collapse control") await user.tab();
+      expect(
+        focusTarget === "ring" ? ring : screen.getByRole("button", { name: "Close context usage" }),
+      ).toHaveFocus();
+
+      await user.keyboard("{Escape}");
+
+      expect(screen.queryByRole("region", { name: "Context usage" })).not.toBeInTheDocument();
+      expect(ring).toHaveFocus();
+      expect(submitApproval).not.toHaveBeenCalled();
+      act(() => {
+        screen.getByRole("button", { name: "Elsewhere" }).focus();
+      });
+      await user.keyboard("{Escape}");
+      expect(submitApproval).toHaveBeenCalledWith("approval_1", "decline");
+    },
+  );
 
   it("closes on a click outside it, and a second ring click toggles it shut", async () => {
     vi.mocked(getSessionContextBreakdown).mockResolvedValue(BREAKDOWN);

@@ -659,9 +659,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
         within the startup timeout, or if port contention persists after
         a free-port respawn.
     """
-    desired_sig = (
-        server_config_signature(two_process=True) if two_process else server_config_signature()
-    )
+    desired_sig = server_config_signature(two_process=two_process)
     desired_base_path = _resolve_effective_base_path()
     reused = local_server_url_if_healthy()
     if reused is not None:
@@ -712,11 +710,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     port = pick_local_port()
     retried = False
     while True:
-        spawned = (
-            _spawn_local_server(port, desired_base_path, two_process=True)
-            if two_process
-            else _spawn_local_server(port, desired_base_path)
-        )
+        spawned = _spawn_local_server(port, desired_base_path, two_process=two_process)
         startup_error: click.ClickException | None = None
         try:
             if two_process:
@@ -727,11 +721,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
                 _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
         except click.ClickException as exc:
             startup_error = exc
-        foreign_owner = (
-            _foreign_port_owner(port, spawned.proc.pid, two_process=True)
-            if two_process
-            else _foreign_port_owner(port, spawned.proc.pid)
-        )
+        foreign_owner = _foreign_port_owner(port, spawned.proc.pid, two_process=two_process)
         if foreign_owner is None:
             if startup_error is not None:
                 raise startup_error
@@ -1129,7 +1119,7 @@ def register_local_server(port: int, *, two_process: bool = False) -> None:
     _write_local_server_record(
         os.getpid(),
         port,
-        server_config_signature(two_process=True) if two_process else server_config_signature(),
+        server_config_signature(two_process=two_process),
         _resolve_effective_base_path(),
     )
 
