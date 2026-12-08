@@ -9037,12 +9037,13 @@ describe("a new automation's random minute", () => {
   });
 
   it.each([
-    { pending: "loading" as const, typed: null, shown: "09:30 AM" },
-    { pending: SERVER_INFO_OFFLINE_FALLBACK, typed: null, shown: "09:30 AM" },
-    { pending: "loading" as const, typed: "7:45 AM", shown: "07:45 AM" },
+    { pending: "loading" as const, focused: false, typed: null, time: [9, 30] },
+    { pending: SERVER_INFO_OFFLINE_FALLBACK, focused: false, typed: null, time: [9, 30] },
+    { pending: "loading" as const, focused: true, typed: null, time: [9, 30] },
+    { pending: "loading" as const, focused: true, typed: "7:45 AM", time: [7, 45] },
   ])(
-    "picks the minute once /v1/info settles, keeping a time typed before ($typed)",
-    ({ pending, typed, shown }) => {
+    "picks the minute once /v1/info settles, keeping a time typed before (focused: $focused, typed: $typed)",
+    async ({ pending, focused, typed, time: [hour, minute] }) => {
       vi.spyOn(Math, "random").mockReturnValue(0.5);
       const dialog = (info: ServerInfo | "loading") => (
         <CapabilitiesProvider info={info}>
@@ -9052,11 +9053,21 @@ describe("a new automation's random minute", () => {
       const { rerender } = render(dialog(pending));
       openAutomationSection("Schedule");
       expect(timeField()).toHaveValue("09:00 AM");
+      if (focused) act(() => timeField().focus());
       if (typed !== null) fireEvent.change(timeField(), { target: { value: typed } });
       rerender(dialog({ ...SERVER_INFO_OFFLINE_FALLBACK, ...AUTOMATION_INFO }));
       openAutomationSection("Schedule");
       fireEvent.blur(timeField());
-      expect(timeField()).toHaveValue(shown);
+      const clock = `${hour}:${String(minute).padStart(2, "0")}`;
+      expect(timeField()).toHaveValue(`${clock.padStart(5, "0")} AM`);
+      expect(screen.getByTestId("task-schedule-trigger")).toHaveTextContent(
+        `Every day at ${clock} AM`,
+      );
+      fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+      fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+        target: { value: "Review pull requests" },
+      });
+      expect(await submittedRule()).toBe(`FREQ=DAILY;BYHOUR=${hour};BYMINUTE=${minute}`);
     },
   );
 });
