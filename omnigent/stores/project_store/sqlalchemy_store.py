@@ -76,6 +76,7 @@ from omnigent.entities.project import (
     OwnershipTransfer,
     ProjectIdentity,
     ProjectShare,
+    SetupPartChanged,
     SetupProposal,
     SetupRole,
     normalize_project_description,
@@ -830,9 +831,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             if expected_mandate_hash is not None and expected_mandate_hash != text_hash(
                 row.mandate or ""
             ):
-                raise OmnigentError(
-                    "The mandate changed since this was proposed", code=ErrorCode.CONFLICT
-                )
+                raise SetupPartChanged("The mandate changed since this was proposed")
             changed = False
             current_main = row.main_session_id or row.legacy_orchestrator_session_id
             if main_session_id is not None and current_main != main_session_id:
@@ -1492,10 +1491,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             if expected_hash is not None and expected_hash != text_hash(
                 config.get(DESCRIPTION_CONFIG_KEY) or ""
             ):
-                raise OmnigentError(
-                    "The project description changed since this was proposed",
-                    code=ErrorCode.CONFLICT,
-                )
+                raise SetupPartChanged("The project description changed since this was proposed")
             config.pop(DESCRIPTION_CONFIG_KEY, None)
             if stored:
                 config[DESCRIPTION_CONFIG_KEY] = stored

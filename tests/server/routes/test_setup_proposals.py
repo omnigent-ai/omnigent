@@ -565,3 +565,48 @@ async def test_the_proposing_lead_hears_what_the_owner_did(
     # Each outcome has its own stable ID, so a retried delivery can't repeat it.
     assert len({entry["stable_id"] for entry in delivered}) == 2
     assert all(len(entry["stable_id"]) == 32 for entry in delivered)
+
+
+@pytest.mark.asyncio
+async def test_the_outcome_reaches_the_router_when_the_proposer_is_gone(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    lead = project["lead"][ORCHESTRATION_SOURCE_HEADER]
+    proposal = (await _propose(client, project, project["lead"], roles=[_role("PM")])).json()
+    coordinator = (
+        await client.post(
+            f"{project['path']}/identities",
+            json={"name": "Coordinator", "instructions": "You route the board."},
+            headers=OWNER,
+        )
+    ).json()
+    session = _agent_session(db_uri, project["id"], coordinator["id"])
+    SqlAlchemyProjectStore(db_uri).set_identity_session(
+        project["id"],
+        coordinator["id"],
+        session,
+        user_id=ALICE,
+        expected_session_id=coordinator.get("active_session_id"),
+    )
+    routed = await client.put(
+        f"{project['path']}/routing", json={"router_identity_id": coordinator["id"]}, headers=OWNER
+    )
+    assert routed.status_code == 200, routed.text
+    tried: list[str] = []
+
+    class LeadGone:
+        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+            tried.append(session_id)
+            # The proposing Lead session was rolled over, so nothing drains it.
+            return session_id != lead
+
+    monkeypatch.setattr(
+        multi_user_app.state, "project_ticket_notifications", LeadGone(), raising=False
+    )
+    applied = await client.post(
+        f"{project['path']}/setup/proposals/{proposal['id']}/apply", json={}, headers=OWNER
+    )
+    assert applied.status_code == 200, applied.text
+    assert tried == [lead, session]

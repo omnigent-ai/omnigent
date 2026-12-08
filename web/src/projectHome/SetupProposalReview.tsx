@@ -38,23 +38,28 @@ export function setupProposalKey(projectId: string | null) {
 }
 
 /** The project's pending setup proposal, or `null`; off on servers without the feature. */
-export function useSetupProposal(projectId: string | null) {
+export function useSetupProposal(projectId: string | null, { enabled = true } = {}) {
   const info = useServerInfo();
-  const enabled = info !== "loading" && info.project_setup_proposals === true;
+  const supported = info !== "loading" && info.project_setup_proposals === true;
   return useQuery({
     queryKey: setupProposalKey(projectId),
     queryFn: () => getSetupProposal(projectId as string),
-    enabled: projectId !== null && enabled,
-    // The Lead proposes from its chat, so look again while someone is watching.
-    refetchInterval: 10_000,
+    enabled: projectId !== null && supported && enabled,
+    // The Lead proposes from its chat: look often while one waits, rarely otherwise.
+    refetchInterval: (query) => (query.state.data ? 10_000 : 60_000),
   });
 }
 
 /** The pending setup the owner should review, or `null` when there is none or it isn't theirs. */
 export function useOwnersPendingSetup(projectId: string | null): SetupProposal | null {
+  return useOwnersSetupQuery(projectId).data ?? null;
+}
+
+/** The pending setup's query, polled for the project's owner only. */
+function useOwnersSetupQuery(projectId: string | null) {
   const project = useProjectRecord(projectId).data;
-  const proposal = useSetupProposal(projectId).data ?? null;
-  return project !== undefined && project.shared !== true ? proposal : null;
+  const owner = project !== undefined && project.shared !== true;
+  return useSetupProposal(projectId, { enabled: owner });
 }
 
 function proposedParts(proposal: SetupProposal): SetupPart[] {
@@ -78,33 +83,46 @@ export function SetupProposalBanner({
   projectId: string | null;
   className?: string;
 }) {
-  const proposal = useOwnersPendingSetup(projectId);
-  const [open, setOpen] = useState(false);
-  if (proposal === null || projectId === null) return null;
+  const query = useOwnersSetupQuery(projectId);
+  const latest = query.data ?? null;
+  // The proposal under review, kept as it was when opened: applying consumes it on the
+  // server, and the Lead may replace it meanwhile.
+  const [reviewing, setReviewing] = useState<SetupProposal | null>(null);
+  const recheck = async () => {
+    const fresh = (await query.refetch()).data ?? null;
+    setReviewing((current) => (current && fresh && fresh.id === current.id ? fresh : current));
+  };
+  if (projectId === null) return null;
   return (
     <>
-      <section
-        aria-label="Proposed setup"
-        data-testid="setup-proposal-banner"
-        className={cn(
-          "flex flex-wrap items-center gap-2 rounded-lg border border-brand-accent/40 bg-brand-accent/5 p-3 text-sm",
-          className,
-        )}
-      >
-        <SparklesIcon aria-hidden className="size-4 text-brand-accent" />
-        <span className="min-w-0 flex-1">
-          <span className="font-medium">The Lead proposed a setup</span>
-          <span className="text-muted-foreground"> · {setupSummary(proposal)}</span>
-        </span>
-        <Button size="sm" onClick={() => setOpen(true)}>
-          Review
-        </Button>
-      </section>
-      {open && (
+      {latest !== null && (
+        <section
+          aria-label="Proposed setup"
+          data-testid="setup-proposal-banner"
+          className={cn(
+            "flex flex-wrap items-center gap-2 rounded-lg border border-brand-accent/40 bg-brand-accent/5 p-3 text-sm",
+            className,
+          )}
+        >
+          <SparklesIcon aria-hidden className="size-4 text-brand-accent" />
+          <span className="min-w-0 flex-1">
+            <span className="font-medium">The Lead proposed a setup</span>
+            <span className="text-muted-foreground"> · {setupSummary(latest)}</span>
+          </span>
+          <Button size="sm" onClick={() => setReviewing(latest)}>
+            Review
+          </Button>
+        </section>
+      )}
+      {reviewing !== null && (
         <SetupProposalDialog
+          key={reviewing.id}
           projectId={projectId}
-          proposal={proposal}
-          onClose={() => setOpen(false)}
+          proposal={reviewing}
+          replacedBy={latest !== null && latest.id !== reviewing.id ? latest : null}
+          onReviewReplacement={() => setReviewing(latest)}
+          onRecheck={recheck}
+          onClose={() => setReviewing(null)}
         />
       )}
     </>
@@ -122,10 +140,19 @@ const RESULT_LABELS: Record<SetupApplyResult["status"], string> = {
 export function SetupProposalDialog({
   projectId,
   proposal,
+  replacedBy = null,
+  onReviewReplacement,
+  onRecheck,
   onClose,
 }: {
   projectId: string;
+  /** The proposal as it was when the owner opened the review. */
   proposal: SetupProposal;
+  /** A newer proposal from the Lead, which this one can no longer be applied over. */
+  replacedBy?: SetupProposal | null;
+  onReviewReplacement?: () => void;
+  /** Refresh the proposal's stale marks after the server refused a stale part. */
+  onRecheck?: () => void;
   onClose: () => void;
 }) {
   const client = useQueryClient();
@@ -143,18 +170,22 @@ export function SetupProposalDialog({
     void client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) });
     void client.invalidateQueries({ queryKey: projectRecordKey(projectId) });
   };
+  // A part that went stale can't be applied, so it's never sent even if it was ticked.
+  const applicable = (part: SetupPart) => chosenParts.has(part) && !proposal.stale.includes(part);
   const apply = useMutation({
     mutationFn: () =>
       applySetupProposal(projectId, proposal.id, {
-        description: chosenParts.has("description"),
-        mandate: chosenParts.has("mandate"),
-        stages: chosenParts.has("stages"),
+        description: applicable("description"),
+        mandate: applicable("mandate"),
+        stages: applicable("stages"),
         roles: [...chosenRoles],
         instructions: Object.fromEntries(
           Object.entries(edits).filter(([name]) => chosenRoles.has(name)),
         ),
       }),
-    onSettled: refresh,
+    onSuccess: refresh,
+    // A 409 means a part went stale or the Lead replaced the proposal: show the latest marks.
+    onError: () => onRecheck?.(),
   });
   const dismiss = useMutation({
     mutationFn: () => dismissSetupProposal(projectId, proposal.id),
@@ -168,7 +199,7 @@ export function SetupProposalDialog({
     else next.delete(value);
     return next;
   };
-  const nothingChosen = chosenParts.size === 0 && chosenRoles.size === 0;
+  const nothingChosen = !parts.some(applicable) && chosenRoles.size === 0;
   const blankEdit = Object.entries(edits).some(
     ([name, text]) => chosenRoles.has(name) && !text.trim(),
   );
@@ -271,7 +302,7 @@ export function SetupProposalDialog({
                   <div className="flex items-center gap-2">
                     <Checkbox
                       id={`setup-part-${part}`}
-                      checked={chosenParts.has(part)}
+                      checked={chosenParts.has(part) && !stale}
                       disabled={busy || stale}
                       onCheckedChange={(checked) =>
                         setChosenParts(toggle(chosenParts, part, checked === true))
@@ -298,6 +329,19 @@ export function SetupProposalDialog({
             </p>
           </div>
         )}
+        {replacedBy !== null && !apply.data && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 p-2 text-sm"
+          >
+            <span className="min-w-0 flex-1">
+              The Lead replaced this with a newer proposal, so it can't be applied.
+            </span>
+            <Button size="sm" variant="outline" onClick={onReviewReplacement}>
+              Review the new one
+            </Button>
+          </div>
+        )}
         {(apply.error ?? dismiss.error) && (
           <p role="alert" className="text-sm text-destructive">
             {(apply.error ?? dismiss.error)?.message}
@@ -312,7 +356,7 @@ export function SetupProposalDialog({
                 Dismiss
               </Button>
               <Button
-                disabled={busy || nothingChosen || blankEdit}
+                disabled={busy || nothingChosen || blankEdit || replacedBy !== null}
                 onClick={() => apply.mutate()}
                 data-testid="setup-proposal-apply"
               >

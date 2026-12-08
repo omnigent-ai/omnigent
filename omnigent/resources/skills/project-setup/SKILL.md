@@ -200,9 +200,6 @@ message, in this order:
 4. The stages, as one line (Open → Design → Working → Review → Done).
 5. The first line of the description.
 6. Each persona in full under its role's name. They're short by design.
-7. The next step: "I've sent this for your review. Apply it from the card here
-   or in the Team panel; you can untick anything or edit a persona first."
-
 Then call `sys_project_setup_propose` with the same plan:
 
 - `reason`: one line on what they asked for, e.g. "From your setup interview";
@@ -213,6 +210,12 @@ Then call `sys_project_setup_propose` with the same plan:
   changes;
 - `stages`: the complete stage list, only if it changes. Never drop a stage
   that holds tickets unless you add `moves` to a stage that stays.
+
+Only once the tool succeeds, tell them: "It's waiting for your review. Apply it
+from the card here or in the Team panel; you can untick anything or edit a
+persona first." Never say it's been sent before the tool returns.
+
+An example plan message:
 
 ```
 Here's the setup I'd create. Nothing exists yet.
@@ -231,8 +234,6 @@ Description: "Ship a billing export that finance can run weekly without help."
 
 Personas
 **Backend Engineer**: You are the Backend Engineer for Billing Export. …
-
-I've sent this for your review. Apply it from the card here or in the Team panel.
 ```
 
 If they ask for changes in chat, revise the plan, show only what changed, and

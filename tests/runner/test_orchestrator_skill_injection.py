@@ -215,6 +215,7 @@ def test_project_setup_skill_interviews_in_chat_and_creates_only_after_go():
         "`sys_ticket_stages_update`",
         "`sys_project_update`",
         "Then call `sys_project_setup_propose` with the same plan",
+        "Never say it's been sent before the tool returns",
         "never applies it",
         "Never drop a stage that holds tickets unless you add `moves`",
         "## 5. After the owner applies",

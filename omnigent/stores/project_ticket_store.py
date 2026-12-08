@@ -61,6 +61,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
+from omnigent.entities.project import SetupPartChanged
 from omnigent.entities.project_ticket import (
     EVENT_CODES,
     LEGACY_STATUS_CODES,
@@ -3750,10 +3751,7 @@ class ProjectTicketStore:
             if expected_hash is not None and expected_hash != stage_document_hash(
                 _stages_document(current, _decode_config(project.config))
             ):
-                raise OmnigentError(
-                    "The board's stages changed since this was proposed",
-                    code=ErrorCode.CONFLICT,
-                )
+                raise SetupPartChanged("The board's stages changed since this was proposed")
             try:
                 configuration = _inherit_end_stages(body, current)
             except ValidationError as error:

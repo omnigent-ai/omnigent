@@ -184,6 +184,15 @@ PROJECT_IDENTITY_SCOPE_MAX_BYTES = 16383
 # Most characters in a setup proposal's reason, and in one proposed role's summary line.
 SETUP_PROPOSAL_REASON_MAX_CHARS = 1_000
 SETUP_ROLE_SUMMARY_MAX_CHARS = 200
+
+
+class SetupPartChanged(OmnigentError):
+    """A setup part's current text no longer matches what the proposal was written against."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code=ErrorCode.CONFLICT)
+
+
 # An owner applies a setup proposal after the Lead already replaced it with a newer one.
 SETUP_REPLACED_MESSAGE = (
     "This setup was replaced by a newer proposal from the Lead; review that one instead"

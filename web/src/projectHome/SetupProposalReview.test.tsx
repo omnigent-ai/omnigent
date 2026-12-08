@@ -19,22 +19,26 @@ vi.mock("./useProjectAgentSession", () => ({
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof ProjectsApi>()),
   getSetupProposal: vi.fn(async () => state.proposal),
-  applySetupProposal: vi.fn(async () => ({
-    id: "setup-1",
-    applied: 3,
-    failed: 1,
-    results: [
-      { item: "mandate", status: "applied" },
-      { item: "stages", status: "skipped" },
-      { item: "role", name: "Backend Engineer", status: "applied" },
-      {
-        item: "role",
-        name: "Reviewer",
-        status: "failed",
-        detail: "An identity named Reviewer already exists",
-      },
-    ],
-  })),
+  applySetupProposal: vi.fn(async () => {
+    // Applying consumes the proposal on the server, as the real route does.
+    state.proposal = null;
+    return {
+      id: "setup-1",
+      applied: 3,
+      failed: 1,
+      results: [
+        { item: "mandate", status: "applied" },
+        { item: "stages", status: "skipped" },
+        { item: "role", name: "Backend Engineer", status: "applied" },
+        {
+          item: "role",
+          name: "Reviewer",
+          status: "failed",
+          detail: "An identity named Reviewer already exists",
+        },
+      ],
+    };
+  }),
   dismissSetupProposal: vi.fn(async () => ({ id: "setup-1", dismissed: true })),
 }));
 
@@ -72,11 +76,13 @@ function proposal(overrides: Partial<SetupProposal> = {}): SetupProposal {
 }
 
 function renderBanner() {
+  const client = new QueryClient();
   render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={client}>
       <SetupProposalBanner projectId="p1" />
     </QueryClientProvider>,
   );
+  return client;
 }
 
 afterEach(() => {
@@ -124,6 +130,43 @@ describe("the Lead's proposed setup", () => {
     expect(results).toHaveTextContent("Backend EngineerDone");
     expect(results).toHaveTextContent("ReviewerFailed: An identity named Reviewer already exists");
     expect(within(dialog).queryByRole("button", { name: "Apply" })).toBeNull();
+  });
+
+  it("can't apply a proposal the Lead replaced while it was open", async () => {
+    state.proposal = proposal();
+    const client = renderBanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Review" }));
+    state.proposal = proposal({ id: "setup-2", reason: "A newer plan." });
+    await client.invalidateQueries({ queryKey: ["setup-proposal", "p1"] });
+    const dialog = screen.getByTestId("setup-proposal-dialog");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "The Lead replaced this with a newer proposal",
+    );
+    expect(within(dialog).getByRole("button", { name: "Apply" })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Review the new one" }));
+    expect(await screen.findByText("A newer plan.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled();
+  });
+
+  it("shows a part that went stale during the review and stops sending it", async () => {
+    state.proposal = proposal();
+    renderBanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Review" }));
+    vi.mocked(applySetupProposal).mockImplementationOnce(async () => {
+      state.proposal = proposal({ stale: ["mandate"] });
+      throw new Error("The project's mandate changed since the Lead proposed this");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    const mandate = await screen.findByRole("checkbox", { name: "Mandate" });
+    await waitFor(() => expect(mandate).toBeDisabled());
+    expect(mandate).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() =>
+      expect(vi.mocked(applySetupProposal).mock.calls.at(-1)?.[2]).toMatchObject({
+        mandate: false,
+        stages: true,
+      }),
+    );
   });
 
   it("can't apply a part that changed since it was proposed", async () => {

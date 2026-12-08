@@ -38,6 +38,7 @@ from omnigent.entities.project import (
     MandateProposal,
     ProjectIdentity,
     ProjectShare,
+    SetupPartChanged,
     SetupProposal,
     SetupRole,
     normalize_project_description,
@@ -1552,9 +1553,16 @@ def create_projects_router(
             return
         stable_id = hashlib.sha256(f"setup:{proposal.id}:{action}".encode()).hexdigest()[:32]
         try:
-            await notifications.deliver_to_session(
-                request.app, project, proposal.session_id, stable_id=stable_id, text=text
+            identities = await asyncio.to_thread(
+                project_store.list_identities, project.id, user_id=project.user_id
             )
+            # A proposer rolled over or archived since: tell whoever routes the board now.
+            targets = [proposal.session_id, choose_router(project, identities).session_id]
+            for target in dict.fromkeys(filter(None, targets)):
+                if await notifications.deliver_to_session(
+                    request.app, project, target, stable_id=stable_id, text=text
+                ):
+                    return
         except Exception:
             logger.exception("Couldn't tell the proposer what happened to its setup proposal")
 
@@ -1708,14 +1716,12 @@ def create_projects_router(
                 return
             try:
                 await apply()
-            except OmnigentError as exc:
+            except SetupPartChanged:
                 # Each write re-checks its part's hash under the project row lock.
-                stale = exc.code == ErrorCode.CONFLICT and "since this was proposed" in exc.message
-                results.append(
-                    {"item": part, "status": "stale"}
-                    if stale
-                    else {"item": part, "status": "failed", "detail": exc.message}
-                )
+                results.append({"item": part, "status": "stale"})
+                return
+            except OmnigentError as exc:
+                results.append({"item": part, "status": "failed", "detail": exc.message})
                 return
             except Exception:
                 logger.exception("Applying a project setup's %s failed", part)
