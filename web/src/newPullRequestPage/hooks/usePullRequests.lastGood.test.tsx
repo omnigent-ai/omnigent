@@ -42,12 +42,16 @@ const goodAnswer = {
     selected_account: "octo",
   },
 };
-// The host's answer when gh's sign-in check failed: no PR, not signed in, no accounts.
+// The host's answer when gh's sign-in check gave no answer: no PR, no accounts, and its word
+// that the check failed.
 const uncheckedSignIn = {
   ...goodAnswer,
   pr: null,
+  accounts_check: "failed",
   auth: { ...goodAnswer.auth, authenticated: false, accounts: [], selected_account: null },
 };
+// A real sign-out: the same, without a failed check.
+const { accounts_check: _check, ...signedOut } = uncheckedSignIn;
 
 let reads: PullRequestInfoRead[] = [];
 function Probe() {
@@ -95,5 +99,23 @@ describe("usePullRequestInfos through a poll that couldn't check gh's sign-in", 
     expect(reads[0]?.data?.pr?.title).toBe("Example change");
     expect(reads[0]?.data?.auth?.selected_account).toBe("octo");
     expect(reads[0]?.data?.kept_after_failed_check).toBe(true);
+  });
+
+  it("shows a sign-out on the next poll", async () => {
+    fetchMock.mockResolvedValueOnce(json(goodAnswer));
+    const client = new QueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <Probe />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => expect(reads[0]?.data?.pr?.title).toBe("Example change"));
+
+    fetchMock.mockResolvedValueOnce(json(signedOut));
+    await act(() => client.refetchQueries());
+
+    await vi.waitFor(() => expect(reads[0]?.data?.pr).toBeNull());
+    expect(reads[0]?.data?.auth?.authenticated).toBe(false);
+    expect(reads[0]?.data?.kept_after_failed_check).toBeUndefined();
   });
 });

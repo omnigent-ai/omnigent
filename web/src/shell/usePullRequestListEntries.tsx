@@ -546,7 +546,15 @@ export function usePullRequestListEntries(
         mergeHint: merge && "hint" in merge ? merge.hint : undefined,
         mergeUnavailable: offline || !!info?.error || !canEdit || !data?.capabilities.merging,
         editCapabilities: canEdit && data ? data.capabilities : null,
-        ...(pr && info?.dataUpdatedAt ? { detailsReadAt: info.dataUpdatedAt } : {}),
+        ...(pr && info?.dataUpdatedAt
+          ? {
+              detailsReadAt:
+                (data?.kept_after_failed_check && data.last_good_at) || info.dataUpdatedAt,
+            }
+          : {}),
+        ...(data?.kept_after_failed_check && data.last_good_at
+          ? { keptDetailsReadAt: data.last_good_at }
+          : {}),
       };
     });
   }, [

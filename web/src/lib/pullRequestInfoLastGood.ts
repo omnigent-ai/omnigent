@@ -1,6 +1,7 @@
-// A session's host can answer one poll without checking gh's sign-in (it timed out, or gh was
-// rate limited), which reads like a signed-out host. A PR that answered well moments ago keeps
-// that answer through such a poll, marked as kept, instead of blanking or showing a sign-in error.
+// A session's host can answer one poll without checking gh's sign-in (the check timed out, or
+// gh was rate limited) and says so with `accounts_check: "failed"`. A PR that answered well
+// moments ago keeps that answer through such a poll, marked as kept, instead of blanking or
+// showing a sign-in error. Without the host's word, as from an older host, nothing is kept.
 
 import type { PullRequestFreshnessSource } from "@/lib/pullRequestFreshness";
 import type { PullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
@@ -20,23 +21,23 @@ function authenticatedOf(info: PullRequestInfo): boolean {
   return info.auth ? info.auth.authenticated : info.authenticated !== false;
 }
 
-/** A GitHub answer that names no account at all: gh's sign-in check may simply have failed. */
-function listsNoAccounts(info: PullRequestInfo): boolean {
-  const provider = info.provider === undefined ? "github" : info.provider;
-  const accounts = accountsOf(info);
-  return provider === "github" && (accounts === null || accounts.length === 0);
+/** When the answer a read shows was read: a kept answer's last good read, else its own. */
+export function pullRequestInfoLastGoodAt(info: PullRequestInfo): number | undefined {
+  return info.kept_after_failed_check ? info.last_good_at : info.dispatched_at;
 }
 
 /**
- * What a PR's read should show: `next`, or the last good answer `previous` while `next` only
- * says gh's sign-in couldn't be checked and `previous` is under {@link PULL_REQUEST_LAST_GOOD_MS}.
+ * What a PR's read should show: `next`, or `previous`'s last good answer while the host says
+ * `next`'s sign-in check gave no answer and that answer is under
+ * {@link PULL_REQUEST_LAST_GOOD_MS} old.
  *
- * - No PR and not signed in: `previous` as it was, marked `kept_after_failed_check`, with its own
- *   `dispatched_at`, so it reads as old as it is.
+ * - No PR and not signed in: `previous` as it was.
  * - The PR but no account: `next`'s PR with `previous`'s accounts, so the account it's read as
  *   doesn't vanish for one poll.
  *
- * Anything else is a real answer and wins, including a sign-in gh reports as failing.
+ * Either is marked `kept_after_failed_check` with the last good answer's own `last_good_at`, so
+ * a run of such polls can't keep it past the limit. Any other answer wins, including a sign-out,
+ * which the host never reports as a failed check.
  */
 export function pullRequestInfoKeptThroughFailedCheck(
   next: PullRequestInfo,
@@ -44,12 +45,11 @@ export function pullRequestInfoKeptThroughFailedCheck(
   prUrl: string,
   now: number,
 ): PullRequestInfo {
-  if (!previous || previous.pr?.url !== prUrl || !listsNoAccounts(next)) return next;
-  const goodAt = previous.dispatched_at;
+  if (next.accounts_check !== "failed" || !previous || previous.pr?.url !== prUrl) return next;
+  const goodAt = pullRequestInfoLastGoodAt(previous);
   if (goodAt === undefined || now - goodAt > PULL_REQUEST_LAST_GOOD_MS) return next;
-  if (!next.pr && !authenticatedOf(next)) {
-    return { ...previous, kept_after_failed_check: true };
-  }
+  const kept = { kept_after_failed_check: true, last_good_at: goodAt } as const;
+  if (!next.pr && !authenticatedOf(next)) return { ...previous, ...kept };
   const keptAccount = selectedAccountOf(previous);
   if (next.pr?.url === prUrl && !selectedAccountOf(next) && keptAccount) {
     const keptAccounts = accountsOf(previous);
@@ -60,6 +60,7 @@ export function pullRequestInfoKeptThroughFailedCheck(
         : {}),
       accounts: keptAccounts ?? undefined,
       selected_account: keptAccount,
+      ...kept,
     };
   }
   return next;
@@ -77,7 +78,7 @@ export function pullRequestInfoFreshnessSource(read: {
 }): PullRequestFreshnessSource {
   if (read.data?.kept_after_failed_check) {
     return {
-      updatedAt: read.data.dispatched_at ?? 0,
+      updatedAt: read.data.last_good_at ?? 0,
       restored: true,
       refreshing: read.isFetching,
       failed: true,

@@ -29,6 +29,7 @@ import { REVIEWER_STATE_META } from "@/newPullRequestPage/shell/PullRequestRevie
 import {
   PullRequestListStatsGapMark,
   pullRequestListEntryStatsCell,
+  PullRequestListKeptDetailsMark,
 } from "@/shell/PullRequestListStatsGap";
 import type { OpenGesture } from "@/shell/pullRequestOpenIntent";
 import {
@@ -542,6 +543,7 @@ function Updated({ entry, now }: { entry: PullRequestListEntry; now: number }) {
       {updatedAt !== undefined && (
         <time dateTime={new Date(updatedAt).toISOString()}>{compactAge(updatedAt, now)}</time>
       )}
+      <PullRequestListKeptDetailsMark entry={entry} className="ml-1" />
       {cell.kind === "gap" && (
         <PullRequestListStatsGapMark label={cell.label} reason={cell.reason} />
       )}

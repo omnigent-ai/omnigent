@@ -457,11 +457,19 @@ export interface PullRequestInfo {
   /** Set by this client on an overview restored from this device, until GitHub answers again. */
   restored?: true;
   /**
-   * Set by this client on a PR's last good answer, kept while the host's polls couldn't check
-   * gh's sign-in; its `dispatched_at` stays that answer's own. See
-   * {@link pullRequestInfoKeptThroughFailedCheck}.
+   * Set by this client on a PR's last good answer, or its accounts, kept while the host's polls
+   * couldn't check gh's sign-in. See {@link pullRequestInfoKeptThroughFailedCheck}.
    */
   kept_after_failed_check?: true;
+  /** With `kept_after_failed_check`: when the kept answer was read, as a `dispatched_at`. */
+  last_good_at?: number;
+  /**
+   * `"failed"` when one of the host's sign-in checks for this read gave no answer (timed out
+   * or rate limited), so its accounts may be missing or the last good ones. Never a sign-out.
+   */
+  accounts_check?: "failed";
+  /** When the host listed the accounts this read names, in seconds since the epoch. */
+  accounts_checked_at?: number;
   /**
    * The list's batched snapshot of this PR that was newest when this read began, which the
    * read's answer now covers. Absent where no batch had one, as on older shells.

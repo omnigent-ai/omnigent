@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 
+import { PullRequestFreshness } from "@/components/PullRequestFreshness";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   PULL_REQUEST_LIST_STATS_SORT_UNAVAILABLE,
@@ -48,6 +49,30 @@ export function PullRequestListStatsGapMark({
       </TooltipTrigger>
       <TooltipContent className="max-w-xs">{description}</TooltipContent>
     </Tooltip>
+  );
+}
+
+/**
+ * A muted clock beside a row's Updated value while its details are kept because the host's
+ * latest polls couldn't check gh's sign-in; it says how old they are. Nothing while current.
+ */
+export function PullRequestListKeptDetailsMark({
+  entry,
+  className,
+}: {
+  entry: PullRequestListEntry;
+  className?: string;
+}) {
+  if (entry.keptDetailsReadAt === undefined) return null;
+  return (
+    <PullRequestFreshness
+      state={{ updatedAt: entry.keptDetailsReadAt, refreshing: false, failed: true }}
+      form="clock"
+      describe={(age) =>
+        `Couldn't refresh from the session's host. Showing what it reported ${age}.`
+      }
+      className={className}
+    />
   );
 }
 

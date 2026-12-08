@@ -371,3 +371,28 @@ it("shows Link to This Session in a Not Linked row for its owner, and not for an
   renderRow(renderList({ ownsSessionTree: false }).view());
   expect(screen.queryByRole("button", { name: "Link #7 to this session" })).toBeNull();
 });
+
+describe("a row kept because the host couldn't check its sign-in", () => {
+  it("dates the row's details and its kept mark from the kept answer's read", () => {
+    const loaded = loadedRow();
+    reads.of = () => ({
+      ...loaded,
+      data: { ...loaded.data!, kept_after_failed_check: true, last_good_at: 500 },
+      dataUpdatedAt: 2_000,
+    });
+
+    const { entry } = renderList().view();
+
+    expect(entry.keptDetailsReadAt).toBe(500);
+    expect(entry.detailsReadAt).toBe(500);
+  });
+
+  it("marks nothing on a row whose answer is current", () => {
+    reads.of = () => loadedRow();
+
+    const { entry } = renderList().view();
+
+    expect(entry.keptDetailsReadAt).toBeUndefined();
+    expect(entry.detailsReadAt).toBe(1);
+  });
+});

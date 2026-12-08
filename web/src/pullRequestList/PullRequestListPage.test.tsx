@@ -495,6 +495,8 @@ const fixture = vi.hoisted(() => ({
   /** The desktop shell can read stats, so Diff and Updated are laid out. */
   statsColumns: true,
   statsGaps: new Map<string, PullRequestListStatsGap>(),
+  /** When each row's kept details were read, for rows the host's latest polls couldn't check. */
+  keptDetailsReadAt: new Map<string, number>(),
   /** Where the row menu's "Show details" ran, and whether its menu was still open. */
   detailsShown: [] as { number: number; menuOpen: boolean }[],
   /** Descriptions the rows' reads brought, by URL; a row without one wasn't read. */
@@ -557,6 +559,9 @@ vi.mock("@/shell/usePullRequestListEntries", () => ({
       offline: false,
       statsService: "github",
       statsGap: fixture.statsGaps.get(listRow.url),
+      ...(fixture.keptDetailsReadAt.has(listRow.url)
+        ? { keptDetailsReadAt: fixture.keptDetailsReadAt.get(listRow.url) }
+        : {}),
       status: "ready",
       error: undefined,
       mergeHead: undefined,
@@ -750,6 +755,7 @@ beforeEach(() => {
   fixture.stats = "ready";
   fixture.statsColumns = true;
   fixture.statsGaps = new Map();
+  fixture.keptDetailsReadAt = new Map();
   fixture.detailsShown = [];
   fixture.bodies = new Map();
   fixture.prs = new Map();
@@ -1626,6 +1632,21 @@ describe("PullRequestListPage", () => {
     const { grid } = renderList();
     expect(grid).toHaveClass("no-stats");
     expect(within(grid).getByRole("img", { name: "grace · Approved" })).toBeInTheDocument();
+  });
+
+  it("marks a row whose details are kept because the host couldn't check its sign-in", () => {
+    const kept = row({ number: 1, title: "Kept" });
+    fixture.rows = [kept, row({ number: 2, title: "Current" })];
+    fixture.keptDetailsReadAt = new Map([[kept.url, Date.now() - 3 * 60_000]]);
+
+    renderList();
+
+    expect(
+      within(rowNamed("Kept")).getByRole("img", {
+        name: "Couldn't refresh from the session's host. Showing what it reported 3 min ago.",
+      }),
+    ).toBeInTheDocument();
+    expect(within(rowNamed("Current")).queryByRole("img", { name: /Couldn't refresh/ })).toBeNull();
   });
 
   it("keeps Diff and Updated on desktop and says why a row has none", async () => {

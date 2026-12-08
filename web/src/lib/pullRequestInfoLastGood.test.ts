@@ -11,6 +11,13 @@ import {
 
 const URL = "https://github.example.com/example/repo/pull/7";
 const ACCOUNT = { login: "octo", active: true, state: "success", host: "github.example.com" };
+const SIGNED_OUT_AUTH = {
+  authenticated: false,
+  hint: null,
+  cli: null,
+  accounts: [],
+  selected_account: null,
+};
 
 function answer(fields: Partial<PullRequestInfo>): PullRequestInfo {
   return {
@@ -32,43 +39,64 @@ const good = answer({
     selected_account: "octo",
   },
 });
-// What a poll whose gh sign-in check failed answers: no PR, not signed in, no accounts.
+// What a poll answers when the host's gh sign-in check gave no answer: no PR, no accounts,
+// and the host's word that the check failed.
 const uncheckedSignIn = answer({
   pr: null,
   dispatched_at: 2_000,
-  auth: { authenticated: false, hint: null, cli: null, accounts: [], selected_account: null },
+  accounts_check: "failed",
+  auth: SIGNED_OUT_AUTH,
 });
+// A poll with the PR but no account, its check having given no answer.
+function prWithoutAccount(dispatchedAt: number): PullRequestInfo {
+  return answer({
+    pr: { url: URL, title: "Renamed" } as PullRequestInfo["pr"],
+    dispatched_at: dispatchedAt,
+    accounts_check: "failed",
+    auth: { ...SIGNED_OUT_AUTH, authenticated: true },
+  });
+}
 
 describe("pullRequestInfoKeptThroughFailedCheck", () => {
-  it("keeps the last good answer, marked, through a poll that couldn't check the sign-in", () => {
+  it("keeps the last good answer, marked, through a poll whose check gave no answer", () => {
     const shown = pullRequestInfoKeptThroughFailedCheck(uncheckedSignIn, good, URL, 2_000);
 
-    expect(shown).toEqual({ ...good, kept_after_failed_check: true });
-    // Still as old as the answer it is, so it ages and reads as stale.
-    expect(shown.dispatched_at).toBe(1_000);
+    expect(shown).toEqual({ ...good, kept_after_failed_check: true, last_good_at: 1_000 });
   });
 
-  it("keeps the account of a PR that answered without one", () => {
-    const noAccount = answer({
-      pr: { url: URL, title: "Renamed" } as PullRequestInfo["pr"],
-      dispatched_at: 2_000,
-      auth: { authenticated: true, hint: null, cli: null, accounts: [], selected_account: null },
-    });
+  it("shows a sign-out within one poll: the host never reports one as a failed check", () => {
+    const signedOut = answer({ pr: null, dispatched_at: 2_000, auth: SIGNED_OUT_AUTH });
 
-    const shown = pullRequestInfoKeptThroughFailedCheck(noAccount, good, URL, 2_000);
+    expect(pullRequestInfoKeptThroughFailedCheck(signedOut, good, URL, 2_000)).toBe(signedOut);
+  });
+
+  it("keeps the account of a PR that answered without one, marked", () => {
+    const shown = pullRequestInfoKeptThroughFailedCheck(prWithoutAccount(2_000), good, URL, 2_000);
 
     expect(shown.pr?.title).toBe("Renamed");
     expect(shown.auth?.selected_account).toBe("octo");
     expect(shown.auth?.accounts).toEqual([ACCOUNT]);
-    expect(shown.kept_after_failed_check).toBeUndefined();
+    expect(shown.kept_after_failed_check).toBe(true);
+    expect(shown.last_good_at).toBe(1_000);
   });
 
-  it("shows the new answer once the last good one is too old", () => {
-    const now = 1_000 + PULL_REQUEST_LAST_GOOD_MS + 1;
+  it.each([
+    ["the PR but no account", prWithoutAccount],
+    ["no PR", (at: number) => ({ ...uncheckedSignIn, dispatched_at: at })],
+  ])("measures a run of failed polls from the last good answer: %s", (_case, poll) => {
+    let shown = good;
+    let now = 1_000;
+    // A poll every 30 s, each kept from the one before it.
+    while (now + 30_000 <= 1_000 + PULL_REQUEST_LAST_GOOD_MS) {
+      now += 30_000;
+      shown = pullRequestInfoKeptThroughFailedCheck(poll(now), shown, URL, now);
+      expect(shown.kept_after_failed_check).toBe(true);
+      expect(shown.last_good_at).toBe(1_000);
+    }
 
-    expect(pullRequestInfoKeptThroughFailedCheck(uncheckedSignIn, good, URL, now)).toBe(
-      uncheckedSignIn,
-    );
+    now += 30_000;
+    const past = poll(now);
+    expect(pullRequestInfoKeptThroughFailedCheck(past, shown, URL, now)).toBe(past);
   });
 
   it.each([
@@ -76,17 +104,14 @@ describe("pullRequestInfoKeptThroughFailedCheck", () => {
       "an account gh reports as failing",
       answer({
         pr: null,
-        auth: {
-          authenticated: false,
-          hint: null,
-          cli: null,
-          accounts: [{ ...ACCOUNT, state: "error" }],
-          selected_account: "octo",
-        },
+        auth: { ...SIGNED_OUT_AUTH, accounts: [{ ...ACCOUNT, state: "error" }] },
       }),
     ],
-    ["another code host", answer({ ...uncheckedSignIn, provider: "gitlab" })],
-  ])("lets a real answer win: %s", (_case, next) => {
+    [
+      "an older host that sends no check",
+      answer({ ...uncheckedSignIn, accounts_check: undefined }),
+    ],
+  ])("lets an answer without the host's failed check win: %s", (_case, next) => {
     expect(pullRequestInfoKeptThroughFailedCheck(next, good, URL, 2_000)).toBe(next);
   });
 
@@ -101,7 +126,7 @@ describe("pullRequestInfoKeptThroughFailedCheck", () => {
 });
 
 describe("pullRequestInfoFreshnessSource", () => {
-  it("marks a kept answer with its own age and couldn't refresh", () => {
+  it("marks a kept answer with its last good age and couldn't refresh", () => {
     const kept = pullRequestInfoKeptThroughFailedCheck(uncheckedSignIn, good, URL, 2_000);
     const read = { data: kept, dataUpdatedAt: 2_000, isFetching: false, isError: false };
 

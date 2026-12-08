@@ -92,6 +92,7 @@ import {
   PullRequestListStatsGapMark,
   PullRequestListUnavailableSort,
   pullRequestListEntryStatsCell,
+  PullRequestListKeptDetailsMark,
 } from "./PullRequestListStatsGap";
 import { REVIEWER_STATE_META } from "../newPullRequestPage/shell/PullRequestReviewers";
 import {
@@ -172,6 +173,11 @@ export interface PullRequestListEntry {
   editCapabilities?: PullRequestCapabilities | null;
   /** When the row's own read of its PR answered, which its reviewers come from; absent before. */
   detailsReadAt?: number;
+  /**
+   * When the row's shown details were read, while they're kept because the host's latest
+   * polls couldn't check gh's sign-in; absent while they're current.
+   */
+  keptDetailsReadAt?: number;
 }
 
 /** A row action, shared by the row's menus and its ⌘K command. */
@@ -1339,13 +1345,16 @@ function UpdatedCell({ entry, now }: { entry: PullRequestListEntry; now: number 
   if (updatedAt === undefined) return null;
   const exact = absoluteTime(updatedAt);
   return (
-    <time
-      dateTime={new Date(updatedAt).toISOString()}
-      title={`Updated ${exact}`}
-      aria-label={`Updated ${exact}`}
-      className="text-xs tabular-nums text-muted-foreground"
-    >
-      {relativeTime(updatedAt, now)}
-    </time>
+    <span className="inline-flex items-center gap-1">
+      <time
+        dateTime={new Date(updatedAt).toISOString()}
+        title={`Updated ${exact}`}
+        aria-label={`Updated ${exact}`}
+        className="text-xs tabular-nums text-muted-foreground"
+      >
+        {relativeTime(updatedAt, now)}
+      </time>
+      <PullRequestListKeptDetailsMark entry={entry} />
+    </span>
   );
 }
