@@ -58,6 +58,9 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
         if engine.dialect.name == "cockroachdb":
             metadata = sa.MetaData()
             tickets = SqlProjectTicket.__table__.to_metadata(metadata)
+            for constraint in list(tickets.constraints):
+                if isinstance(constraint, sa.CheckConstraint):
+                    tickets.constraints.remove(constraint)
             tickets.indexes.remove(
                 next(index for index in tickets.indexes if index.name == _INDEX)
             )
@@ -128,6 +131,8 @@ def _assert_schema(engine: sa.Engine) -> None:
         expected_type = model_column.type.compile(dialect=engine.dialect).upper()
         if engine.dialect.name == "cockroachdb" and isinstance(model_column.type, sa.BigInteger):
             expected_type = "INTEGER"
+        if engine.dialect.name == "cockroachdb" and isinstance(model_column.type, Uuid16):
+            expected_type = "BLOB"
         assert actual_type == expected_type
         assert column["nullable"] == model_column.nullable
         assert column["default"] is model_column.server_default is None
@@ -373,7 +378,7 @@ def test_downgrade_drops_only_the_new_schema_and_upgrade_restores_it(
         connection.execute(tickets.insert().values(**_ticket_values(1)))
     inspector = sa.inspect(engine)
     before = {
-        "tables": inspector.get_table_names(),
+        "tables": sorted(inspector.get_table_names()),
         "ticket_columns": [column["name"] for column in inspector.get_columns(_TICKETS)],
         "ticket_indexes": [index["name"] for index in inspector.get_indexes(_TICKETS)],
         "ticket_checks": sorted(
@@ -386,7 +391,7 @@ def test_downgrade_drops_only_the_new_schema_and_upgrade_restores_it(
     _assert_schema(engine)
     _migrate(engine, "downgrade", _PREVIOUS)
     inspector = sa.inspect(engine)
-    assert inspector.get_table_names() == before["tables"]
+    assert sorted(inspector.get_table_names()) == before["tables"]
     assert [column["name"] for column in inspector.get_columns(_TICKETS)] == before[
         "ticket_columns"
     ]
@@ -453,8 +458,44 @@ def test_number_index_allows_benign_reflected_dialect_defaults() -> None:
                 "postgresql_with": {},
             },
             "include_columns": [],
-        }
+        },
+        dialect_name=None,
     )
+    reflected_crdb = {
+        "column_names": _INDEX_COLUMNS,
+        "unique": True,
+        "column_sorting": dict.fromkeys(_INDEX_COLUMNS, ("nulls_first",)),
+        "dialect_options": {
+            "postgresql_ops": dict.fromkeys(_INDEX_COLUMNS),
+            "postgresql_using": "prefix",
+        },
+        "include_columns": [],
+    }
+    with pytest.raises(RuntimeError, match="definition"):
+        migration._validate_number_index(reflected_crdb, dialect_name=None)
+    migration._validate_number_index(reflected_crdb, dialect_name="cockroachdb")
+    with pytest.raises(RuntimeError, match="definition"):
+        migration._validate_number_index(
+            {
+                **reflected_crdb,
+                "dialect_options": {
+                    **reflected_crdb["dialect_options"],
+                    "postgresql_using": "gin",
+                },
+            },
+            dialect_name="cockroachdb",
+        )
+    with pytest.raises(RuntimeError, match="definition"):
+        migration._validate_number_index(
+            {
+                **reflected_crdb,
+                "column_sorting": {
+                    **reflected_crdb["column_sorting"],
+                    "number": ("desc", "nulls_last"),
+                },
+            },
+            dialect_name="cockroachdb",
+        )
 
 
 def test_postgres_rebuilds_an_invalid_interrupted_unique_index(

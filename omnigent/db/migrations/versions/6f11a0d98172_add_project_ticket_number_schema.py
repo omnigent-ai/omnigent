@@ -81,19 +81,33 @@ def _number_column() -> ReflectedColumn | None:
     )
 
 
-def _is_default_index_option(name: str, value: Any) -> bool:
+def _is_default_index_option(name: str, value: Any, *, dialect_name: str | None) -> bool:
     if value is None or value is False:
         return True
     if isinstance(value, (dict, list, tuple)) and not value:
         return True
+    if dialect_name == "cockroachdb" and name == "postgresql_using" and value == "prefix":
+        return True
+    if dialect_name == "cockroachdb" and name == "postgresql_ops":
+        return value == dict.fromkeys(_NUMBER_INDEX_COLUMNS)
     return name.endswith("_using") and value == "btree"
 
 
-def _validate_number_index(index: Mapping[str, Any]) -> None:
+def _validate_number_index(index: Mapping[str, Any], *, dialect_name: str | None) -> None:
     dialect_options = index.get("dialect_options") or {}
     has_nondefault_options = any(
-        not _is_default_index_option(name, value) for name, value in dialect_options.items()
+        not _is_default_index_option(name, value, dialect_name=dialect_name)
+        for name, value in dialect_options.items()
     )
+    column_sorting = index.get("column_sorting") or {}
+    if dialect_name == "cockroachdb":
+        default_column_sorting = dict.fromkeys(_NUMBER_INDEX_COLUMNS, ("nulls_first",))
+        has_nondefault_options = has_nondefault_options or column_sorting not in (
+            {},
+            default_column_sorting,
+        )
+    else:
+        has_nondefault_options = has_nondefault_options or bool(column_sorting)
     actual = (
         index["column_names"],
         bool(index["unique"]),
@@ -107,7 +121,8 @@ def _validate_number_index(index: Mapping[str, Any]) -> None:
 
 def _validate_postgres_number_index(index: Mapping[str, Any]) -> None:
     _validate_number_index(
-        {"column_names": list(index["columns"]), "unique": index["indisunique"]}
+        {"column_names": list(index["columns"]), "unique": index["indisunique"]},
+        dialect_name="postgresql",
     )
     actual = (
         index["access_method"],
@@ -255,7 +270,7 @@ def _add_number_index() -> None:
         _publish_schema_changes()
         index = _number_index()
     assert index is not None
-    _validate_number_index(index)
+    _validate_number_index(index, dialect_name=op.get_bind().dialect.name)
 
 
 def _add_counter_table() -> None:
@@ -285,22 +300,17 @@ def _drop_counter_table() -> None:
 
 
 def _drop_number_index() -> None:
-    if op.get_bind().dialect.name == "postgresql":
-        with op.get_context().autocommit_block():
-            index = _postgres_number_index()
-            if index is not None:
-                _validate_postgres_number_index(index)
-                op.drop_index(
-                    _NUMBER_INDEX,
-                    table_name=_TICKETS,
-                    schema=index["nspname"],
-                    postgresql_concurrently=True,
-                )
+    dialect_name = op.get_bind().dialect.name
+    if dialect_name == "postgresql":
+        index = _postgres_number_index()
+        if index is not None:
+            _validate_postgres_number_index(index)
+            op.drop_index(_NUMBER_INDEX, table_name=_TICKETS, schema=index["nspname"])
         return
 
     index = _number_index()
     if index is not None:
-        _validate_number_index(index)
+        _validate_number_index(index, dialect_name=dialect_name)
         op.drop_index(_NUMBER_INDEX, table_name=_TICKETS)
         _publish_schema_changes()
 
@@ -332,7 +342,7 @@ def _ensure_unallocated() -> None:
 
 def downgrade() -> None:
     _ensure_unallocated()
-    # PostgreSQL concurrent index work must precede transactional DDL.
+    # Remove the index before dropping the table and column it references.
     _drop_number_index()
     _drop_counter_table()
     _drop_number_column()
