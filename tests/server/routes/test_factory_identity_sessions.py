@@ -3508,3 +3508,55 @@ async def test_role_starts_and_deleted_claims_keep_deployment_session_ids(
         assert again.status_code == 200 and again.json()["session_id"] == started_id
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize(
+    "offline_hosts", [0, 1, 21], ids=["no-history", "offline-first", "overflow"]
+)
+async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
+    client_for: Any, db_uri: str, form: str, offline_hosts: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A real first-run journey guards role starts without saved agents or placement changes.
+    client = client_for("factory")
+    app = client._transport.app
+    created = await client.post("/v1/projects", json={"name": "First project"}, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    roster = f"/v1/projects/{pid}/identities"
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    role = await client.post(roster, json={"name": "Developer"}, headers=HEADERS)
+    assert role.status_code == 200, role.text
+    _use_role_form(client, form)
+    for identity_id, name in [("orchestrator", "Lead"), (role.json()["id"], "Developer")]:
+        refused = await _start(client, pid, identity_id)
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["error"]["code"] == "factory_role_agent_required", refused.text
+        assert refused.json()["error"]["message"] == f"Connect a host to start the {name}"
+    assert app.state.factory.conversation_store.list_conversations().data == []
+    for index in range(offline_hosts):
+        host_id = uuid.uuid4().hex
+        app.state.host_store.upsert_on_connect(host_id, f"000-offline-{index:02}", ALICE)
+        app.state.host_store.set_offline(host_id)
+    if offline_hosts > 20:
+        # An incomplete scan must preserve main's ordinary session creation.
+        uncertain = await _start(client, pid, "orchestrator")
+        assert uncertain.status_code == 200, uncertain.text
+    _online_host(app, monkeypatch)
+    for identity_id in ["orchestrator", role.json()["id"]]:
+        started = await _start(client, pid, identity_id)
+        assert started.status_code == 200, started.text
+        session = app.state.factory.conversation_store.get_conversation(
+            started.json()["session_id"]
+        )
+        assert session is not None and session.agent_id == NATIVE_AGENT_ID
+        assert session.host_id is None and session.workspace is None
+        again = await _start(client, pid, identity_id)
+        assert again.status_code == 200 and again.json()["session_id"] == session.id
+    ticket = await client.post(
+        f"/v1/projects/{pid}/tickets", json={"title": "Our first task"}, headers=HEADERS
+    )
+    assert ticket.status_code == 200 and ticket.json()["title"] == "Our first task", ticket.text
