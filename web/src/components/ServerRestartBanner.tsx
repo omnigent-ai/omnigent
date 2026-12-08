@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Spinner } from "@/components/ui/spinner";
 import { authenticatedFetch } from "@/lib/identity";
@@ -13,10 +13,12 @@ import {
 export function ServerRestartBanner() {
   const queryClient = useQueryClient();
   const [restarting, setRestarting] = useState(false);
+  const failureGeneration = useRef(0);
 
   useEffect(() => {
     let failuresInARow = 0;
     const onRestart = () => {
+      failureGeneration.current += 1;
       if (++failuresInARow >= 3) setRestarting(true);
     };
     const onAnswer = () => {
@@ -40,6 +42,7 @@ export function ServerRestartBanner() {
       timer = setTimeout(() => void check(), queryRetryDelay(attempts, null));
     };
     const check = async () => {
+      const generation = failureGeneration.current;
       const probeController = new AbortController();
       controller = probeController;
       let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -66,7 +69,7 @@ export function ServerRestartBanner() {
         clearTimeout(timeout);
       }
       if (cancelled) return;
-      if (back) {
+      if (back && generation === failureGeneration.current) {
         setRestarting(false);
         // Reads that succeeded or recovered on their own need no extra request.
         void queryClient.invalidateQueries({

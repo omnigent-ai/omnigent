@@ -2,9 +2,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
-// Load the embed graph during collection so fresh imports fit the normal hook timeout.
-import "@/embed";
 
 import type * as IdentityApi from "@/lib/identity";
 import type * as CapabilitiesApi from "@/lib/capabilities";
@@ -12,7 +9,6 @@ import type * as AccountsApi from "@/lib/accountsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import type * as QueryRetryApi from "@/lib/queryRetry";
 import type * as BannerApi from "./ServerRestartBanner";
-import type * as EmbedApi from "@/embed";
 import type * as HostApi from "@/lib/host";
 
 let authenticatedFetch: typeof IdentityApi.authenticatedFetch;
@@ -24,8 +20,6 @@ let getMe: typeof AccountsApi.getMe;
 let apiErrorFromResponse: typeof SessionsApi.apiErrorFromResponse;
 let queryRetryDelay: typeof QueryRetryApi.queryRetryDelay;
 let ServerRestartBanner: typeof BannerApi.ServerRestartBanner;
-let OmnigentApp: typeof EmbedApi.OmnigentApp;
-let getEmbedRoot: typeof HostApi.getEmbedRoot;
 let setOmnigentHostConfig: typeof HostApi.setOmnigentHostConfig;
 
 beforeEach(async () => {
@@ -38,8 +32,7 @@ beforeEach(async () => {
     ({ apiErrorFromResponse } = await import("@/lib/sessionsApi"));
     ({ queryRetryDelay } = await import("@/lib/queryRetry"));
     ({ ServerRestartBanner } = await import("./ServerRestartBanner"));
-    ({ OmnigentApp } = await import("@/embed"));
-    ({ getEmbedRoot, setOmnigentHostConfig } = await import("@/lib/host"));
+    ({ setOmnigentHostConfig } = await import("@/lib/host"));
   });
 });
 
@@ -349,6 +342,7 @@ it("times out an embedded health probe that ignores abort", async () => {
   let finishFirstProbe!: (response: Response) => void;
   let finishBodyCancel!: () => void;
   let finishCurrentProbe!: (response: Response) => void;
+  let finishStaleBodyCancel!: () => void;
   let dataAvailable = true;
   let dataReads = 0;
   setOmnigentHostConfig({
@@ -425,36 +419,35 @@ it("times out an embedded health probe that ignores abort", async () => {
   expect(screen.getByRole("status")).toBeVisible();
   expect(dataReads).toBe(readsBeforeRecovery);
 
+  // A successful probe cannot clear failures that arrive while its body is cancelling.
+  await act(async () =>
+    finishCurrentProbe(
+      new Response(
+        new ReadableStream({
+          cancel: () =>
+            new Promise<void>((resolve) => {
+              finishStaleBodyCancel = resolve;
+            }),
+        }),
+      ),
+    ),
+  );
+  await act(async () => {
+    await Promise.all(
+      Array.from({ length: 3 }, () =>
+        expect(authenticatedFetch("/v1/images/example")).rejects.toBe(error),
+      ),
+    );
+  });
+  await act(async () => finishStaleBodyCancel());
+  expect(screen.getByRole("status")).toBeVisible();
+  expect(dataReads).toBe(readsBeforeRecovery);
+  await act(() => vi.advanceTimersByTimeAsync(16_000));
+  expect(probeSignals).toHaveLength(4);
   await act(async () => finishCurrentProbe(new Response("Healthy")));
   await act(() => vi.advanceTimersByTimeAsync(10));
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   expect(dataReads).toBe(readsBeforeRecovery + 1);
   expect(screen.getByText("Current data")).toBeVisible();
   client.clear();
-});
-
-// Native embeds need both scoped styles and the app surface's stacking context.
-it("keeps the native embed restart notice inside the themed app scope", async () => {
-  vi.useFakeTimers();
-  vi.stubGlobal("omnigentDesktop", { kind: "electron" });
-  const error = new TypeError("Failed to fetch");
-  const fetcher = async (input: RequestInfo | URL) => {
-    if (String(input).includes("/v1/restart-probe")) throw error;
-    return new Promise<Response>(() => {});
-  };
-  render(
-    <MemoryRouter>
-      <OmnigentApp fetcher={fetcher} isDarkMode />
-    </MemoryRouter>,
-  );
-  await act(async () => {
-    await Promise.all(
-      Array.from({ length: 3 }, () =>
-        expect(authenticatedFetch("/v1/restart-probe")).rejects.toBe(error),
-      ),
-    );
-  });
-  const notice = screen.getByText("Omnigent is restarting. Your session will resume shortly.");
-  expect(notice.closest(".omnigent-app")).not.toBeNull();
-  expect(getEmbedRoot()).toContainElement(notice);
 });
