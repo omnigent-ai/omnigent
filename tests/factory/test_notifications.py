@@ -2302,7 +2302,7 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
 async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
     board: _Board, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    # Two real batches expose aggregate-reset races and saved-input double counting.
+    # Real batches expose accounting races and unbounded destination label reads.
     from fastapi import FastAPI
     from sqlalchemy import event
     from sqlalchemy.orm import Session
@@ -2312,6 +2312,7 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
     from omnigent.server.schemas import SessionEventInput
     from omnigent.server.startup_inputs import ManagedStartupInputs, automatic_kind
     from omnigent.stores.automatic_updates import parse_automatic_expiry
+    from tests._helpers.statements import recorded_statements
 
     clock = [1_800_000_001]
     monkeypatch.setattr(time, "time", lambda: clock[0])
@@ -2364,13 +2365,23 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
         if mode == "settlement_crash":
             event.listen(Session, "after_commit", lose_process)
         try:
-            await worker._deliver_digest(project, batches[1], batches[1].input_id)
+            with recorded_statements(board.db_uri) as statements:
+                await worker._deliver_digest(project, batches[1], batches[1].input_id)
         except RuntimeError as exc:
             assert mode == "settlement_crash" and "Process stopped" in str(exc)
         finally:
             if mode == "settlement_crash":
                 event.remove(Session, "after_commit", lose_process)
         assert crashed == (mode == "settlement_crash")
+        if mode == "unsaved":
+            label_reads = [
+                normalized
+                for statement in statements
+                if (
+                    normalized := " ".join(statement.replace('"', "").replace("`", "").split())
+                ).startswith("SELECT conversation_labels.key, conversation_labels.value")
+            ]
+            assert label_reads and "conversation_labels.key IN (" in label_reads[-1]
         if original is not None:
             assert (
                 parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1

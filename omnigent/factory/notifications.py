@@ -735,7 +735,7 @@ class FactoryNotifications:
             if settled and expired and not saved and access is not None and not own:
                 try:
                     session = await asyncio.to_thread(
-                        self._runtime.project_session, project, batch.session_id
+                        self._runtime.project_session, project, batch.session_id, label_keys=()
                     )
                     store = self._runtime.conversation_store
                     if session is not None and store is not None:
