@@ -848,11 +848,15 @@ class ChromeProfileSetup:
     async def _wait_for_relaunch(self) -> bool:
         """Wait for the host to have headless Chrome running again."""
         deadline = self._clock() + self._relaunch_timeout_s
-        while self._clock() < deadline and not self._stopping:
+        while (
+            self._clock() < deadline
+            and not self._stopping
+            and self._chrome.mode is not ChromeBrowserMode.STOPPED
+        ):
             if self._chrome.pid is not None:
                 return True
             await asyncio.sleep(0.1)
-        if not self._stopping:
+        if not self._stopping and self._chrome.mode is not ChromeBrowserMode.STOPPED:
             _logger.warning(
                 "Chrome browser did not restart within %.0fs", self._relaunch_timeout_s
             )

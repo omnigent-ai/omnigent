@@ -420,7 +420,13 @@ class ChromeBrowserHost:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._mode_changed.set)
         process = self._process
-        for pid in (process.pid if process is not None else None, _read_pid(self._pid_file)):
+        # The profile lock's holder is the visible setup Chrome while setup holds the profile.
+        candidates = (
+            process.pid if process is not None else None,
+            _read_pid(self._pid_file),
+            _lock_pid(self._profile_dir),
+        )
+        for pid in candidates:
             if pid is None:
                 continue
             with contextlib.suppress(psutil.Error):

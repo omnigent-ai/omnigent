@@ -644,7 +644,7 @@ async def test_a_session_that_ends_during_setup_gets_no_reopened_pages(
     await poll_until_async(lambda: host.mode is ChromeBrowserMode.HELD_FOR_SETUP)
 
     # Session b's runner stops while Chrome is held, so its tabs can't close yet.
-    await host.close_runner_tabs("runner-b", "session-b", live_sessions=["session-a"])
+    await host.close_runner_tabs("runner-b", {"session-a": "runner-a", "session-b": "runner-b"})
     assert await setup.cancel()
 
     state = read_state(host.state_file)
@@ -690,3 +690,19 @@ async def test_an_adopted_window_already_on_the_done_page_finishes_setup(
 
     # No event follows the adoption, so only a check right after it can finish.
     assert await setup._follow(cdp, _SETTING, already_set_up=False) is None  # type: ignore[arg-type]
+
+
+async def test_a_stop_signal_during_setup_closes_the_setup_window(host: ChromeBrowserHost) -> None:
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle")
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: setup.child_pid is not None)
+    window = psutil.Process(setup.child_pid)
+    await poll_until_async(lambda: (host.profile_dir / "SingletonLock").is_symlink())
+
+    await asyncio.to_thread(host.stop_for_signal_exit)
+
+    assert host.mode is ChromeBrowserMode.STOPPED
+    await poll_until_async(lambda: not window.is_running() or window.status() == "zombie")
+    assert (await _finished(outcomes)).reason == REASON_CHROME_EXITED
+    await setup.close()
