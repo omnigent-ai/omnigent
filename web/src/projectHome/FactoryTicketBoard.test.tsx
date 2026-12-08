@@ -4261,6 +4261,10 @@ describe("Factory board cursor and draft handling", () => {
     refuseSettings = true;
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      // Let the failed refresh reach the page before checking what survived it.
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
     });
     expect(screen.getByRole("tabpanel", { name: "Files" })).toBe(panel);
     expect(draft).toHaveValue("Keep during transient failure");
@@ -5209,8 +5213,17 @@ describe("Factory project tools", () => {
     } as unknown as ReturnType<typeof useProjectFolderMenu>);
     try {
       // A Manager also has Share in the menu, which opening a tool must not open.
-      serve({ owned: true, level: LEVEL_MANAGE, override: serveRoster() });
-      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`, {
+      let refuseSettings = false;
+      const roster = serveRoster();
+      serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        override: (method, path) =>
+          refuseSettings && path === `/v1/projects/${PROJECT_ID}/factory`
+            ? [500, { error: { message: "Temporary settings failure" } }]
+            : roster(method, path),
+      });
+      const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`, {
         factoryAvailable: true,
       });
       const board = await screen.findByTestId("factory-ticket-board");
@@ -5259,6 +5272,26 @@ describe("Factory project tools", () => {
       // A hidden board loses its scroll position, as it does in a browser.
       laneScroller.scrollTop = 0;
       fireEvent.scroll(laneScroller);
+      // A folder draft survives a failed settings refresh.
+      fireEvent.pointerDown(within(files).getByRole("button", { name: "New" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      const draft = within(files).getByRole("textbox", { name: "New folder name" });
+      fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
+      refuseSettings = true;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        // Let the failed refresh reach the page before checking what survived it.
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.getByRole("tabpanel", { name: "Files" })).toBe(files);
+      expect(draft).toBeInTheDocument();
+      expect(draft).toHaveValue("Keep during transient failure");
+      refuseSettings = false;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      });
       fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
       expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
       expect(board.closest("[hidden]")).toBeNull();

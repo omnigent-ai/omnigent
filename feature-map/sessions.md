@@ -795,7 +795,8 @@ the header menu), and each place is a separate entry point.
   **Write**, beside a rendered **Preview**, and **Save** stores it; a long
   mandate shows its size against the 32,000-byte limit. Everyone else who can
   read the project gets **View mandate**, a read-only rendered view, so a shared
-  Viewer's ⋯ menu holds only that item. With beta available, agents' proposed
+  Viewer's ⋯ menu holds only that item, plus **Files** and **Team** on phones.
+  With beta available, agents' proposed
   replacements show above it under **Proposed changes**, each as a line diff
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
   counted in a warning; the owner and Managers **Accept** one to make it the
