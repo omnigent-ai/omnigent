@@ -1230,6 +1230,8 @@ export function SpaceFrame({
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
       >
         <DialogContent
+          // Stay above DialogOverlay (z-50) if reopened while the close animation is still mounted.
+          className="z-[51]"
           showCloseButton={false}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
