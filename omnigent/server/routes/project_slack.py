@@ -281,13 +281,16 @@ def create_project_slack_router(
         active = provisioner(request)
         if binding is not None and can_manage and active is not None:
             body["overlaps"] = active.known_overlaps(project, binding)
-        if binding is not None and can_manage and relay_store is not None:
+        if binding is not None and relay_store is not None:
             from omnigent.server.routes.slack_relay import outbox_json
+            from omnigent.server.slack_watcher_health import watcher_health
 
-            # What hasn't gone out yet and why, so people can fix the cause or cancel it.
             items = await asyncio.to_thread(relay_store.unsent, binding.id)
             now = time.time()
-            body["outbox"] = [outbox_json(item, now, binding) for item in items]
+            body["watcher"] = watcher_health(binding, items, now=now).as_json()
+            if can_manage:
+                # What hasn't gone out yet and why, so people can fix the cause or cancel it.
+                body["outbox"] = [outbox_json(item, now, binding) for item in items]
         return body
 
     async def answering_role_json(project: Project) -> dict[str, Any]:

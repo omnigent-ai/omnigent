@@ -848,6 +848,71 @@ async def test_a_refused_post_says_why_and_the_lead_or_link_managers_can_cancel_
     assert done.status_code == 409 and "already posted" in done.text, done.text
 
 
+async def test_a_quiet_watcher_is_flagged_carded_once_and_cleared_by_its_next_call(
+    multi_user_app, multi_user_client, db_uri, monkeypatch
+):
+    """Posts waiting on a watcher that stopped calling in show it, and tell the owner once."""
+    import time
+
+    from sqlalchemy import create_engine, update
+
+    from omnigent.db.db_models import SqlProjectSlackOutbox
+    from omnigent.server.slack_watcher_health import WatcherHealthLoop
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-quiet (throwaway)")
+    pid = project["id"]
+    base = f"/v1/projects/{pid}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    slack = multi_user_app.state.project_slack_store
+    binding = slack.set_state(pid, "active", actor_user_id=ALICE)
+    slack.pin_bot_identity(
+        binding.id, channel_id="C0ZZTEST1", slack_team_id="T0ZZTEST1", bot_user_id="U0BOT"
+    )
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    monkeypatch.setattr(multi_user_app.state, "inbox_item_store", inbox, raising=False)
+    monkeypatch.setattr(
+        multi_user_app.state, "inbox_items_enabled_for", lambda _user: True, raising=False
+    )
+    lead = _lead_headers(db_uri, project, ALICE)
+    queued = await client.post(
+        f"{base}/posts", json={"channel": "C0ZZTEST1", "message": "Build 44 is out."}, headers=lead
+    )
+    assert queued.status_code == 201, queued.text
+    status = (await client.get(f"{base}/outbox", headers=lead)).json()["watcher"]
+    assert status["checking_in"] is True and status["waiting"] == 1
+
+    # An hour on: the post still waits and the watcher's last call was an hour ago.
+    hour_ago = int(time.time()) - 3600
+    slack.note_watcher_call(slack.get(pid), hour_ago)
+    with create_engine(db_uri).begin() as connection:
+        connection.execute(update(SqlProjectSlackOutbox).values(created_at=hour_ago))
+    quiet = (await client.get(f"{base}/outbox", headers=lead)).json()["watcher"]
+    assert (quiet["checking_in"], quiet["last_call_at"]) == (False, hour_ago)
+    assert "databricks auth login --profile oss" in quiet["note"]
+    sources = (await client.get(base, headers=_as_user(ALICE))).json()["watcher"]
+    assert sources["checking_in"] is False
+
+    loop = WatcherHealthLoop(
+        multi_user_app,
+        projects=SqlAlchemyProjectStore(db_uri),
+        conversations=SqlAlchemyConversationStore(db_uri),
+    )
+    assert await loop.check_all() == [binding.id]
+    assert await loop.check_all() == []  # one card per quiet spell
+    [card] = inbox.list_for_user(ALICE, limit=10)[0]
+    assert "has stopped checking in" in card.title and card.status == "unread"
+
+    # The watcher's next call clears the flag and resolves the card.
+    called = await client.get(f"/v1/slack-relay/{binding.id}/posts", headers=_as_user(ALICE))
+    assert called.status_code == 200, called.text
+    back = (await client.get(f"{base}/outbox", headers=lead)).json()["watcher"]
+    assert back["checking_in"] is True
+    assert inbox.get(card.id, ALICE).status == "done"
+
+
 async def test_neither_a_reply_nor_a_lead_post_pings_the_channel(
     multi_user_app, multi_user_client, db_uri
 ):

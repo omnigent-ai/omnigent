@@ -2894,10 +2894,15 @@ def create_app(
             from omnigent.server import project_landing
 
             project_landing.start(app_inst)
+        slack_watcher_health = getattr(app_inst.state, "slack_watcher_health", None)
+        if slack_watcher_health is not None:
+            slack_watcher_health.start()
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if slack_watcher_health is not None:
+                await slack_watcher_health.stop()
             if reliability_loop is not None:
                 await reliability_loop.stop()
             if stuck_check is not None:
@@ -5318,6 +5323,11 @@ def create_app(
                 from omnigent.stores.project_slack_relay_store import SlackRelayStore
 
                 app.state.project_slack_relay_store = SlackRelayStore(kpi_location)
+                from omnigent.server.slack_watcher_health import WatcherHealthLoop
+
+                app.state.slack_watcher_health = WatcherHealthLoop(
+                    app, projects=project_store, conversations=conversation_store
+                )
                 if conversation_store is not None:
                     app.include_router(
                         create_slack_relay_router(

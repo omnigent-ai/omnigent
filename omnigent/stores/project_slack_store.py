@@ -37,6 +37,15 @@ WATCHER_CREATE_SENT = "watcher_create_sent"
 _BOT_USER_ID_KEY = "_bot_user_id"
 # A fingerprint of the watcher's fields as last saved on the automation service.
 WATCHER_VERSION_KEY = "_watcher_version"
+# When the watcher last called the relay, and the owner's open card about it going quiet.
+WATCHER_SEEN_KEY = "_watcher_seen_at"
+WATCHER_QUIET_CARD_KEY = "_watcher_quiet_card"
+# A watcher's calls are recorded at most this often, so each run writes once.
+WATCHER_SEEN_WRITE_EVERY_S = 60
+# Keys only the server writes; a person's saved destination never sets them.
+_SERVER_DESTINATION_KEYS = frozenset(
+    {_BOT_USER_ID_KEY, WATCHER_VERSION_KEY, WATCHER_SEEN_KEY, WATCHER_QUIET_CARD_KEY}
+)
 # Slack workspace and user IDs, e.g. T0123ABC and U0456DEF.
 TEAM_ID = re.compile(r"^[TE][A-Z0-9]{2,30}$")
 USER_ID = re.compile(r"^[UW][A-Z0-9]{2,30}$")
@@ -210,7 +219,7 @@ class ProjectSlackStore:
             saved_destination = {
                 key: value
                 for key, value in destination.items()
-                if key not in (_BOT_USER_ID_KEY, WATCHER_VERSION_KEY)
+                if key not in _SERVER_DESTINATION_KEYS
             }
             if row is None:
                 row = SqlProjectSlackBinding(
@@ -233,9 +242,15 @@ class ProjectSlackStore:
             else:
                 moved = row.channel_id != channel_id
                 same_team = slack_team_id is None or slack_team_id == row.slack_team_id
-                previous_bot = (row.destination or {}).get(_BOT_USER_ID_KEY)
+                previous = row.destination or {}
+                previous_bot = previous.get(_BOT_USER_ID_KEY)
                 if not moved and same_team and previous_bot:
                     saved_destination[_BOT_USER_ID_KEY] = previous_bot
+                if not moved:
+                    # The same watcher keeps its last call and any open card about it.
+                    for key in (WATCHER_SEEN_KEY, WATCHER_QUIET_CARD_KEY):
+                        if key in previous:
+                            saved_destination[key] = previous[key]
                 if moved or slack_team_id is not None:
                     row.slack_team_id = slack_team_id
                 row.channel_id = channel_id
@@ -406,6 +421,67 @@ class ProjectSlackStore:
             return _binding(row)
 
         return run_write_transaction(self._session_immediate, "set_slack_watcher_version", write)
+
+    def note_watcher_call(self, binding: SlackBinding, now: int) -> str | None:
+        """Record that the link's watcher called the relay at *now*.
+
+        Writes only when the last record is older than ``WATCHER_SEEN_WRITE_EVERY_S`` or a
+        quiet card is open, which this call clears.
+
+        :returns: The owner's quiet-watcher card this call cleared, if one was open.
+        """
+        seen = binding.destination.get(WATCHER_SEEN_KEY)
+        recent = isinstance(seen, int) and now - seen < WATCHER_SEEN_WRITE_EVERY_S
+        if recent and WATCHER_QUIET_CARD_KEY not in binding.destination:
+            return None
+
+        def write(session: Session) -> str | None:
+            row = session.get(
+                SqlProjectSlackBinding, (current_workspace_id(), binding.id), with_for_update=True
+            )
+            if row is None:
+                return None
+            destination = dict(row.destination or {})
+            card = destination.pop(WATCHER_QUIET_CARD_KEY, None)
+            destination[WATCHER_SEEN_KEY] = now
+            row.destination = destination
+            return card if isinstance(card, str) else None
+
+        return run_write_transaction(self._session_immediate, "note_slack_watcher_call", write)
+
+    def set_watcher_quiet_card(
+        self, binding_id: str, card_id: str, *, seen_at: int | None
+    ) -> bool:
+        """Record the owner's card about a quiet watcher, unless the watcher called since.
+
+        :param seen_at: The last call the card was about; a newer one means it's back.
+        :returns: Whether the card was recorded.
+        """
+
+        def write(session: Session) -> bool:
+            row = session.get(
+                SqlProjectSlackBinding, (current_workspace_id(), binding_id), with_for_update=True
+            )
+            if row is None or (row.destination or {}).get(WATCHER_SEEN_KEY) != seen_at:
+                return False
+            row.destination = {**(row.destination or {}), WATCHER_QUIET_CARD_KEY: card_id}
+            return True
+
+        return run_write_transaction(self._session_immediate, "set_slack_watcher_card", write)
+
+    def active(self, *, limit: int = 500) -> list[SlackBinding]:
+        """Every active link, oldest first, for the quiet-watcher check."""
+        with self._session("list_active_slack_bindings") as session:
+            rows = session.scalars(
+                select(SqlProjectSlackBinding)
+                .where(
+                    SqlProjectSlackBinding.workspace_id == current_workspace_id(),
+                    SqlProjectSlackBinding.state == "active",
+                )
+                .order_by(SqlProjectSlackBinding.created_at)
+                .limit(limit)
+            ).all()
+            return [_binding(row) for row in rows]
 
     def release(self, project_id: str, *, actor_user_id: str) -> SlackBinding | None:
         """Unlink: delete the project's link so its channel is free. ``None`` if none."""

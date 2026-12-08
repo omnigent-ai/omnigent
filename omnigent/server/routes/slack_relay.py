@@ -575,6 +575,14 @@ def create_slack_relay_router(
             raise OmnigentError("Unknown Slack link", code=ErrorCode.NOT_FOUND)
         return binding, project
 
+    async def note_watcher_call(request: Request, binding: SlackBinding) -> None:
+        """Record the watcher's call; one that ends a quiet spell resolves the owner's card."""
+        card = await asyncio.to_thread(slack_store.note_watcher_call, binding, int(time.time()))
+        if card is not None:
+            from omnigent.server.slack_watcher_health import resolve_quiet_card
+
+            await resolve_quiet_card(request.app, binding.owner_user_id, card)
+
     def refresh_watcher(request: Request, project: Project, binding: SlackBinding) -> None:
         """Bring the calling watcher's instructions up to date, in the background."""
         provisioner = getattr(request.app.state, "slack_provisioner", None)
@@ -631,6 +639,7 @@ def create_slack_relay_router(
         link's idle responders, in the background.
         """
         binding, project = await relay_link(request, binding_id)
+        await note_watcher_call(request, binding)
         refresh_watcher(request, project, binding)
         if idle_sweep_due(binding.id, now=time.time()):
             task = asyncio.create_task(sweep_idle_responders(request.app, project, binding.id))
@@ -835,6 +844,7 @@ def create_slack_relay_router(
         Each is acked like a reply, with the posted message's ts.
         """
         binding, project = await relay_link(request, binding_id)
+        await note_watcher_call(request, binding)
         refresh_watcher(request, project, binding)
         posts = await asyncio.to_thread(relay_store.claim_posts, binding.id)
         return {
@@ -1120,11 +1130,17 @@ def create_slack_relay_router(
                 raise OmnigentError("No such Slack post or reply", code=ErrorCode.NOT_FOUND)
             return {"object": "project.slack_outbox_item", **outbox_json(item, now, binding)}
         items = await asyncio.to_thread(relay_store.unsent, binding.id, thread_ts=thread_ts)
-        return {
+        body: dict[str, Any] = {
             "object": "list",
             "link_state": binding.state,
             "data": [outbox_json(item, now, binding) for item in items],
         }
+        if thread_ts is None:
+            from omnigent.server.slack_watcher_health import watcher_health
+
+            # Whether the channel watcher is calling in for what waits on it.
+            body["watcher"] = watcher_health(binding, items, now=now).as_json()
+        return body
 
     @router.post("/projects/{project_id}/slack/outbox/{item_id}/cancel")
     async def cancel_slack_item(request: Request, project_id: str, item_id: str) -> dict[str, Any]:

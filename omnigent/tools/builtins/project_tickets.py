@@ -1360,8 +1360,10 @@ class SysSlackStatusTool(_TicketTool):
     help_text = (
         "Check whether Slack posts and replies queued with sys_slack_reply went out: pass id "
         "for one, or omit it to list those not posted yet, oldest first. Each says whether it "
-        "was posted, how long it has waited, and why one failed. For the project's Lead, or a "
-        "Slack thread's responder for its own thread."
+        "was posted, how long it has waited, and why one failed. The list's watcher block says "
+        "whether the channel watcher is checking in; when it isn't, re-queuing won't help, so "
+        "pass its note's fix to the owner. For the project's Lead, or a Slack thread's "
+        "responder for its own thread."
     )
     arguments = CheckSlackOutbox
 

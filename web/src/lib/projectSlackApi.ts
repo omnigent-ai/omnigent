@@ -32,6 +32,19 @@ export interface ProjectSlackLink {
   members_only?: boolean;
   /** Posts and replies not yet in Slack, oldest first; only for people who manage the link. */
   outbox?: ProjectSlackOutboxItem[];
+  /** Whether the channel watcher is calling in for what waits on it. */
+  watcher?: ProjectSlackWatcher;
+}
+
+/** The channel watcher's check-ins, for the posts and replies that wait on it. */
+export interface ProjectSlackWatcher {
+  /** False when items have waited past the server's threshold with no call from it. */
+  checking_in: boolean;
+  /** Its last call to the factory, in epoch seconds, once one is recorded. */
+  last_call_at: number | null;
+  waiting: number;
+  waiting_since: number | null;
+  note: string | null;
 }
 
 export type ProjectSlackOutboxState = "pending" | "claimed" | "uncertain" | "failed" | "cancelled";

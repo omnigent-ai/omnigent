@@ -267,6 +267,24 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
               off so messages aren&apos;t answered twice.
             </p>
           )}
+          {data.watcher && !data.watcher.checking_in && (
+            <p
+              className="text-amber-600 dark:text-amber-400"
+              role="alert"
+              data-testid="project-slack-watcher-quiet"
+            >
+              The channel watcher hasn&apos;t checked in{" "}
+              {data.watcher.last_call_at !== null
+                ? `since ${new Date(data.watcher.last_call_at * 1000).toLocaleString()}`
+                : "since this server started tracking it"}
+              , and{" "}
+              {data.watcher.waiting === 1
+                ? "1 post or reply waits"
+                : `${data.watcher.waiting} posts or replies wait`}{" "}
+              for it. It runs with the owner&apos;s Databricks login, so the usual fix is to run{" "}
+              <code>databricks auth login --profile oss</code> where the watcher runs.
+            </p>
+          )}
           {data.automation_link && (
             <a
               href={data.automation_link}

@@ -187,10 +187,31 @@ describe("ProjectSlackSection posts not yet in Slack", () => {
     await waitFor(() => expect(screen.queryByTestId("project-slack-outbox")).toBeNull());
   });
 
+  it("warns that the watcher stopped checking in, with the usual fix", async () => {
+    slackApi.getProjectSlack.mockResolvedValue(
+      link({
+        ...linked,
+        can_manage: false,
+        watcher: {
+          checking_in: false,
+          last_call_at: 1_800_000_000,
+          waiting: 2,
+          waiting_since: 1_799_999_000,
+          note: "The channel watcher hasn't checked in.",
+        },
+      }),
+    );
+    renderSection();
+    const warning = await screen.findByTestId("project-slack-watcher-quiet");
+    expect(warning).toHaveTextContent("2 posts or replies wait");
+    expect(warning).toHaveTextContent("databricks auth login --profile oss");
+  });
+
   it("shows nothing waiting to a member, who can't cancel", async () => {
     slackApi.getProjectSlack.mockResolvedValue(link({ ...linked, can_manage: false }));
     renderSection();
     await screen.findByTestId("project-slack-link");
     expect(screen.queryByTestId("project-slack-outbox")).toBeNull();
+    expect(screen.queryByTestId("project-slack-watcher-quiet")).toBeNull();
   });
 });
