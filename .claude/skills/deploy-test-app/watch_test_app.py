@@ -36,6 +36,9 @@ SCRIPT_COPY = WATCH_DIR / "bin"
 SKILL_PATH = Path(".claude") / "skills" / "deploy-test-app"
 COPY_IGNORE = shutil.ignore_patterns("__pycache__", "test_*.py")
 POLL_SECONDS = 60
+FETCH_TIMEOUT_SECONDS = 120
+# Failures a poll can hit (git, uv, the deploy script, files, parsing); logged, then retried.
+POLL_ERRORS = (OSError, subprocess.SubprocessError, RuntimeError, ValueError, KeyError)
 RETRY_FAILED_SYNC_SECONDS = 900
 REGULAR_STATE_DIR = Path.home() / ".omnigent"
 # Session- and host-scoped variables a launching agent session may carry. watch-start
@@ -90,9 +93,15 @@ def check_tmux_session(name: str) -> str:
     return name
 
 
-def git(worktree: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def git(
+    worktree: Path, *args: str, check: bool = True, timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(worktree), *args], capture_output=True, text=True, check=check
+        ["git", "-C", str(worktree), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+        timeout=timeout,
     )
 
 
@@ -174,11 +183,28 @@ def head(worktree: Path) -> str:
 
 
 def fetch_tip(worktree: Path) -> str | None:
-    fetched = git(worktree, "fetch", "--quiet", "origin", INTEGRATION_BRANCH, check=False)
-    if fetched.returncode != 0:
-        log(f"fetch failed: {fetched.stderr.strip()[:200]}")
+    """The branch tip, or None after a failed, rate-limited or hung fetch."""
+    try:
+        fetched = git(
+            worktree,
+            "fetch",
+            "--quiet",
+            "origin",
+            INTEGRATION_BRANCH,
+            check=False,
+            timeout=FETCH_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"fetch timed out after {FETCH_TIMEOUT_SECONDS}s; retrying on the next poll")
         return None
-    return git(worktree, "rev-parse", f"origin/{INTEGRATION_BRANCH}").stdout.strip()
+    if fetched.returncode != 0:
+        log(f"fetch failed, retrying on the next poll: {fetched.stderr.strip()[:200]}")
+        return None
+    resolved = git(worktree, "rev-parse", f"origin/{INTEGRATION_BRANCH}", check=False)
+    if resolved.returncode != 0:
+        log(f"could not resolve origin/{INTEGRATION_BRANCH}; retrying on the next poll")
+        return None
+    return resolved.stdout.strip()
 
 
 def move_worktree(worktree: Path, sha: str) -> None:
@@ -328,35 +354,48 @@ def command_watch(args: argparse.Namespace) -> int:
                 continue
             if time.monotonic() >= next_poll:
                 next_poll = time.monotonic() + args.interval
-                tip = fetch_tip(worktree)
-                failed_at = (state.get("failed") or {}).get(tip or "")
-                retry_ok = failed_at is None or time.time() - failed_at > RETRY_FAILED_SYNC_SECONDS
-                if tip and tip != state["synced"] and retry_ok:
-                    synced = sync(host, worktree, tip, state)
-                    restart_delay = 5
-                    if synced and (source := new_watcher_scripts(worktree)):
-                        log(f"watcher scripts changed at {tip[:12]}; restarting the watcher")
-                        host.stop()
-                        copy_scripts(source)
-                        script = str(SCRIPT_COPY / "deploy_test_app.py")
-                        os.execv(
-                            sys.executable,
-                            [
-                                sys.executable,
-                                script,
-                                "watch",
-                                "--worktree",
-                                str(worktree),
-                                "--interval",
-                                str(args.interval),
-                            ],
-                        )
+                try:
+                    poll_and_sync(host, worktree, state, args.interval)
+                except POLL_ERRORS as error:  # one bad poll must not stop the host
+                    log(f"poll error, retrying on the next poll: {error!r}")
+                restart_delay = 5 if host.exited() is None else restart_delay
             time.sleep(2)
     finally:
         host.stop()
         PID_FILE.unlink(missing_ok=True)
         log("watcher stopped")
     return 0
+
+
+def poll_and_sync(host: Host, worktree: Path, state: dict, interval: int) -> None:
+    """One poll: sync a new tip, then restart the watcher if its own scripts changed."""
+    tip = fetch_tip(worktree)
+    if not tip or tip == state["synced"]:
+        return
+    failed_at = (state.get("failed") or {}).get(tip)
+    if failed_at is not None and time.time() - failed_at <= RETRY_FAILED_SYNC_SECONDS:
+        return
+    if not sync(host, worktree, tip, state):
+        return
+    source = new_watcher_scripts(worktree)
+    if source is None:
+        return
+    log(f"watcher scripts changed at {tip[:12]}; restarting the watcher")
+    host.stop()
+    copy_scripts(source)
+    script = str(SCRIPT_COPY / "deploy_test_app.py")
+    os.execv(
+        sys.executable,
+        [
+            sys.executable,
+            script,
+            "watch",
+            "--worktree",
+            str(worktree),
+            "--interval",
+            str(interval),
+        ],
+    )
 
 
 def tmux(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:

@@ -31,8 +31,18 @@ in that directory. A full deploy takes 4–6 minutes, mostly the web UI build.
 
 ## Test-app host (check or restart)
 
-A persistent host for the test app runs in tmux session `omni-test-app` and
-follows `daniellok/kanban-team-ux` (details below). To check or restart it:
+A persistent host for the test app runs in tmux session `omni-test-app`
+(`tmux attach -t omni-test-app`; detach with Ctrl-b d) and follows
+`daniellok/kanban-team-ux` (details below).
+
+On each merge, within about a minute it redeploys the app from the new tip,
+waits for `verify` to pass, then restarts the host on that commit; a sync takes
+about two minutes. If the deploy fails, the host stays on the last good commit
+and the sync is retried after 15 minutes. A failed, rate-limited or hung fetch
+is logged and retried on the next poll without touching the host.
+
+Log: `~/.cache/omnigent-test-app-deploys/daniel-omni-test-app/watch/watch.log`
+(one line per event, with UTC time and SHA). To check, stop or restart it:
 
 ```bash
 python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-status   # synced SHA, host online?
@@ -40,6 +50,9 @@ tail -n 20 ~/.cache/omnigent-test-app-deploys/daniel-omni-test-app/watch/watch.l
 python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-stop     # stops watcher + host
 python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-start    # run from any checkout
 ```
+
+Restart = `watch-stop` then `watch-start`. A merged change to these scripts
+needs no restart; the watcher reloads itself after syncing it.
 
 Don't deploy by hand while it runs unless you mean to: its next sync puts the
 app back on the branch tip.
