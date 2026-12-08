@@ -138,6 +138,29 @@ describe("a write storage refuses", () => {
     });
     expect(result.current).toBe(false);
   });
+
+  it("gives way to a choice another window stored while nothing here was listening", () => {
+    const first = renderHook(() => useFileViewPreference("diffLayout"));
+    refuseStorageWrites();
+    act(() => writeFileViewPreference("diffLayout", "split"));
+    expect(first.result.current).toBe("split");
+    // Every reader here closes; another window then saves its own choices, unheard.
+    first.unmount();
+    vi.restoreAllMocks();
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...DEFAULT_FILE_VIEW_PREFERENCES, diffLayout: "unified", wrapLines: true }),
+    );
+    const reopened = renderHook(() => useFileViewPreference("diffLayout"));
+    expect(reopened.result.current).toBe("unified");
+    // A later choice here keeps the other window's.
+    act(() => writeFileViewPreference("hideWhitespace", true));
+    expect(readFileViewPreferences()).toMatchObject({
+      diffLayout: "unified",
+      wrapLines: true,
+      hideWhitespace: true,
+    });
+  });
 });
 
 describe("useStickyScroll", () => {

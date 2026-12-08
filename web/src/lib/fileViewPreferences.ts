@@ -43,9 +43,18 @@ export const DEFAULT_FILE_VIEW_PREFERENCES: FileViewPreferences = {
   stickyScroll: true,
 };
 
-// The choices a write couldn't store, such as in private browsing or over quota; they apply
-// until the app reloads, or until another window stores its own.
-let unsaved: FileViewPreferences | null = null;
+// The choices a write couldn't store, such as in private browsing or over quota, and what storage
+// held then. They apply only while storage still holds that, so any newer saved choice wins.
+let unsaved: { preferences: FileViewPreferences; over: string | null | undefined } | null = null;
+
+/** The stored record's text; undefined where storage can't be read. */
+function readStoredText(): string | null | undefined {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Read the persisted file-view preferences. Returns the defaults when
@@ -56,9 +65,12 @@ let unsaved: FileViewPreferences | null = null;
  */
 export function readFileViewPreferences(): FileViewPreferences {
   if (typeof window === "undefined") return DEFAULT_FILE_VIEW_PREFERENCES;
-  if (unsaved) return unsaved;
+  const raw = readStoredText();
+  if (unsaved) {
+    if (raw === unsaved.over) return unsaved.preferences;
+    unsaved = null;
+  }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_FILE_VIEW_PREFERENCES;
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -99,7 +111,7 @@ export function writeFileViewPreferences(prefs: FileViewPreferences): void {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
     unsaved = null;
   } catch {
-    unsaved = prefs;
+    unsaved = { preferences: prefs, over: readStoredText() };
   }
   window.dispatchEvent(new Event(CHANGE_EVENT));
 }
@@ -110,11 +122,9 @@ export function resetUnsavedFileViewPreferences(): void {
 }
 
 function subscribe(listener: () => void): () => void {
-  // Another window's stored choice, or its clearing storage, wins over one kept unsaved here.
+  // Another window's stored choice re-reads, where it wins over one kept unsaved here.
   const onStorage = (event: StorageEvent) => {
-    if (!isStorageEventFor(event, STORAGE_KEY)) return;
-    unsaved = null;
-    listener();
+    if (isStorageEventFor(event, STORAGE_KEY)) listener();
   };
   window.addEventListener(CHANGE_EVENT, listener);
   window.addEventListener("storage", onStorage);
