@@ -2199,6 +2199,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A paged tree does not share one read instant, so it cannot vouch for
@@ -2217,9 +2218,15 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     from omnigent.runtime.policies import builder as builder_mod
 
     root = conversation_store.create_conversation(title="paged-root")
-    child = conversation_store.create_conversation(
-        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
-    )
+    # The child must be the first page so deleting it invalidates the next cursor.
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+            lambda: root.created_at + 1,
+        )
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+        )
     row = conversation_store.get_conversation(child.id)
 
     class _MutateDuringPaging:
@@ -2301,3 +2308,24 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
     ]
 
     assert ancestor_ids_from_tree(tree, "a") == [], shape
+
+
+@pytest.mark.parametrize("initial", [None, "1"])
+def test_direct_specs_cannot_seed_the_session_cap(
+    conversation_store: SqlAlchemyConversationStore, initial: str | None
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+    key = TURN_LEVEL_CAP_LABEL
+
+    session = conversation_store.create_conversation()
+    spec = AgentSpec(
+        spec_version=1,
+        guardrails=GuardrailsSpec(labels={key: LabelDef(initial=initial)}),
+    )
+    with pytest.raises(OmnigentError, match="server-internal"):
+        build_policy_engine(
+            spec=spec, conversation_id=session.id, conversation_store=conversation_store
+        )
+    assert key not in conversation_store.get_conversation(session.id).labels

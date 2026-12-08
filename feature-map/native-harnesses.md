@@ -55,6 +55,21 @@ implements them separately, so a fix for one harness does not reach the others.
   usable entry the session still launches, without Omnigent's tools, and the
   launch logs a warning naming the missing entry. claude-sdk applies the same
   check (see [Composer](./composer.md)).
+- `claude-caller-settings`: both `omnigent claude --settings <file-or-json>` and
+  Claude sessions with `terminal_launch_args` compose caller settings before launch.
+  File paths resolve in the terminal workspace; later caller values win, then
+  Omnigent's bridge values win conflicts. Caller hooks precede bridge hooks and a
+  caller status line follows bridge context capture. The selected CLI must support
+  the read-only `--bare doctor` check. Unsandboxed validation supports plain Claude
+  and parsed `env` wrappers; opaque wrappers require a sandbox. CLI composition
+  requires an upgraded runner. Invalid merged settings refuse startup with a
+  configuration error. Unreadable or malformed inputs keep their original argument
+  and emit a warning without settings contents.
+  Coverage: `tests/harnesses/claude_native/test_caller_settings.py`,
+  `tests/harnesses/claude_native/test_claude_native_settings_validation.py`,
+  `tests/runner/test_comment_relay.py` (CLI route),
+  `tests/runner/test_app_claude_native_launch_args.py` (automatic launch), and
+  `tests/e2e/test_claude_native_deleted_runner_cwd_e2e.py` (real Claude, own environment).
 - `launch-cli`: `omnigent <name>` starts the harness in the user's terminal with
   an Omnigent session behind it. With `OMNIGENT_SESSION_ENV_PASSTHROUGH=NAME,...`
   the named shell variables reach only the new runner that command launches; a
@@ -1438,6 +1453,15 @@ Cross-harness journeys:
   Both use real loopback WebSockets with a controlled peer.
   `tests/harnesses/codex_native/test_codex_native_app_server_event_stream.py` adds multiple waiting
   consumers and reconnecting the same client to receive fresh events.
+- **`disconnect`, Codex app-server startup (component tests):**
+  `tests/harnesses/codex_native/app_server/test_startup.py::test_start_recovers_a_preinitialization_failure_on_the_same_transport`
+  runs a controlled child through silence, an unanswered initialize request,
+  and a fatal thread-start resource refusal. Its replacement must initialize
+  on the same URL and the original child must be reaped. The same module checks
+  the one-replacement limit, cancellation during backoff, and permanent errors.
+  This launcher is shared by `omnigent codex`, New Chat, and a cold resume on
+  an existing session. Run with plain `uv run pytest`; no vendor CLI or live
+  provider is used, and the test does not exhaust the host's real resources.
 - **`disconnect`, Codex startup consumers (component tests):**
   `tests/harnesses/codex_native/session/test_subscription.py::test_wait_for_thread_started_fails_when_stream_ends`
   checks the CLI error with a fake client;
@@ -1642,8 +1666,14 @@ against the real app, including retries and independent calls that share a call 
   kept, and a Claude Code session started outside Omnigent still uses its own. Its
   host-local notes can then answer a recall question by themselves and make
   `long-term-memory` look like it works when it doesn't, so recall from a
-  different harness for a cross-harness check. Codex asks for approval before
-  each memory tool call unless it has been allowed for the session.
+  different harness for a cross-harness check. The built-in `memory_get`,
+  `memory_list`, and `memory_search` MCP tools are marked read-only;
+  `memory_write` and `memory_delete` are not. In Claude's `dontAsk` mode, the
+  managed Omnigent relay allows enabled built-in reads and writes automatically;
+  it does not automatically allow deletes or change other modes. This applies
+  to the dynamic relay and to the enterprise relay when configured, not to
+  colliding proxy tools. Codex may ask for approval according to its permission
+  settings.
 
 - For user/project defaults and startup-argument precedence, use
   [Preferences and config defaults](./preferences.md). The read-only Startup

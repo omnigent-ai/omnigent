@@ -1,9 +1,9 @@
 """The project ticket board tables migration (d708d1f74e10) and the models it must match.
 
-Checks both schema paths (the migration and the ORM metadata) for each table's
-columns, nullability, primary key, indexes and SQLite-family bounds, that there
-are no foreign keys (schema Rule R032) or SQL defaults, the MySQL column types,
-that no existing table changes, and that the downgrade drops the tables.
+Checks both current schema paths (migrations through head and ORM metadata) for
+each table's columns, nullability, primary key, indexes and SQLite-family bounds,
+that there are no foreign keys (schema Rule R032) or SQL defaults, the MySQL
+column types, and the original table migration's downgrade contract.
 """
 
 from __future__ import annotations
@@ -17,9 +17,10 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from sqlalchemy import orm
-from sqlalchemy.dialects import mysql
+from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.schema import CreateTable
 
 from omnigent.db.db_models import (
     SqlProjectIdentity,
@@ -67,9 +68,10 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("next_event_position", "INTEGER", False),
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", False),
-        ("owner_id", "VARCHAR(256)", True),
+        ("owner_id", "VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin", True),
         ("assignee_id", "BINARY(16)", True),
         ("kind", "VARCHAR(64)", True),
+        ("number", "BIGINT", True),
     ],
     "project_ticket_events": [
         ("workspace_id", "BIGINT", False),
@@ -151,6 +153,7 @@ _INDEXES = {
             "created_at",
             "id",
         ],
+        "uq_project_tickets_number": ["workspace_id", "project_id", "number"],
     },
     "project_ticket_events": {
         "ix_project_ticket_events_position": [
@@ -229,12 +232,13 @@ def test_columns_keys_and_indexes(db_engine: Engine, table: str) -> None:
     assert inspector.get_pk_constraint(table)["constrained_columns"] == _PRIMARY_KEYS[table]
     indexes = {index["name"]: index for index in inspector.get_indexes(table)}
     assert {name: index["column_names"] for name, index in indexes.items()} == _INDEXES[table]
-    assert not any(index["unique"] for index in indexes.values())
+    expected_unique = {"uq_project_tickets_number"} if table == "project_tickets" else set()
+    assert {name for name, index in indexes.items() if index["unique"]} == expected_unique
     assert inspector.get_foreign_keys(table) == []
 
 
 @pytest.mark.parametrize("model", _MODELS, ids=lambda model: model.__tablename__)
-def test_mysql_column_types(model: Any) -> None:
+def test_model_column_types(model: Any) -> None:
     """On MySQL, IDs are BINARY(16) and envelopes VARBINARY of their cap, never a BLOB."""
     dialect = mysql.dialect()
     table = model.__table__
@@ -242,6 +246,10 @@ def test_mysql_column_types(model: Any) -> None:
         (column.name, column.type.compile(dialect=dialect), column.nullable)
         for column in table.columns
     ] == _COLUMNS[table.name]
+    if model is SqlProjectTicket:
+        for other_dialect in (postgresql.dialect(), sqlite.dialect()):
+            ddl = str(CreateTable(table).compile(dialect=other_dialect))
+            assert "owner_id VARCHAR(256)," in ddl
 
 
 def _check_constraints(engine: Engine) -> dict[str, set[tuple[str, str]]]:
@@ -264,13 +272,16 @@ def test_sqlite_bounds_match_between_migration_and_metadata(tmp_path: Path) -> N
     try:
         migrated_checks = _check_constraints(migrated)
         assert migrated_checks == _check_constraints(created)
-        # Every column of every table carries at least one bound.
+        # Every column has a bound except the ticket number, whose range the allocator enforces.
         for table, columns in _COLUMNS.items():
             bounded = {
                 name.removeprefix(f"ck_{table}_").rsplit("_", 1)[0]
                 for name, _ in migrated_checks[table]
             }
-            assert bounded == {name for name, _, _ in columns}
+            expected = {name for name, _, _ in columns}
+            if table == "project_tickets":
+                expected.remove("number")
+            assert bounded == expected
     finally:
         created.dispose()
         migrated.dispose()

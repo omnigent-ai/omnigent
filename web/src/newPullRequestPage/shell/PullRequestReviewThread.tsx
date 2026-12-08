@@ -28,7 +28,7 @@ export interface ReviewThreadContext {
   prUrl: string;
   account: string | null;
   canReply: boolean;
-  /** The conversation's own comment box is offered, so Quote Reply can quote into it. */
+  /** The conversation's own comment box is offered, so Quote reply can quote into it. */
   canComment?: boolean;
   canCreate?: boolean;
   /** Changes shows a previous push's lines, so a new conversation waits for the latest push. */

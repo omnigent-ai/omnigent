@@ -12,6 +12,7 @@
 import {
   type FormEvent,
   type KeyboardEvent,
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -58,7 +59,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
 import { copyText } from "@/lib/clipboard";
 import { updateSession } from "@/lib/sessionsApi";
-import { getOmnigentUserSearch } from "@/lib/host";
+import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 import { getSessionSharePath, getShareableSessionLink } from "@/lib/shareLink";
 import { workspaceSharingBlocked } from "@/lib/permissionsApi";
 import { useRebasePath } from "@/lib/routing";
@@ -66,10 +67,8 @@ import { automationSharePath } from "@/lib/automationFromSession";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
 import type { Session } from "@/lib/types";
-import { type Space, setSpaceShareMode } from "@/spaces/api/spaceApi";
-import { updateCachedSpace } from "@/spaces/ui/spaceQueries";
+import type { Space } from "@/spaces/api/spaceApi";
 import { spaceLink, spaceTemplateLink } from "@/spaces/ui/spaceNavigation";
-import { useOmnigentAnalytics } from "@/lib/analytics";
 import { cn } from "@/lib/utils";
 
 const PUBLIC_USER = "__public__";
@@ -173,11 +172,13 @@ function shareTarget(props: PermissionsModalProps): ShareTarget {
   return { kind: "session", id: props.sessionId };
 }
 
-export function PermissionsModal(props: PermissionsModalProps) {
+export const PermissionsModal = memo(function PermissionsModal(props: PermissionsModalProps) {
   const { workspace, filePath, open, onOpenChange } = props;
   const enablesWorkspaceSharing =
     props.sessionId !== undefined ? (props.enablesWorkspaceSharing ?? true) : true;
   const target = shareTarget(props);
+  // The control that had focus when the dialog opened, where focus returns on close.
+  const openerRef = useRef<HTMLElement | null>(null);
   // An automation has no public access, workspace files or link: its grantees
   // read the sessions its runs create. Nor does a workflow: its grantees run it.
   const automation = props.automation ?? null;
@@ -193,15 +194,11 @@ export function PermissionsModal(props: PermissionsModalProps) {
   // server-side gate is the real enforcement point regardless.
   const info = useServerInfo();
   // A space is shared as a space (view, edit, manage) or as a template (template use only),
-  // where the server supports template links. Read-only sharing allows template use too: it
-  // gives less than Can view.
+  // set when it is made. Template use is offered where the server supports template links.
   const templateLinks = info !== "loading" && info.space_template_links === true;
-  const templatesSupported = templateLinks;
-  const [shareMode, setShareMode] = useState(space?.share_mode ?? "space");
-  useEffect(() => setShareMode(space?.share_mode ?? "space"), [space?.share_mode]);
-  const templateMode = templateLinks && shareMode === "template";
+  const templateMode = templateLinks && space?.share_mode === "template";
   // A deployment's own access rules can share templates without grants kept here; then the
-  // dialog offers the mode and the link, not a list of grants it can't read.
+  // dialog offers the template link, not a list of grants it can't read.
   const grantsManaged =
     !space || info === "loading" || info.space_sharing !== false || !templateLinks;
   const spaceLevels = SPACE_LEVELS.filter((level) =>
@@ -474,6 +471,9 @@ export function PermissionsModal(props: PermissionsModalProps) {
       "The people below can view this workflow, run it and make a copy. Their runs stay private.";
   } else if (space && revokeOnly) {
     description = `${SHARING_OFF_REASON} The people below keep their access until you remove it.`;
+  } else if (space && templateMode) {
+    description =
+      "Can use as template lets people make a space of their own from its page and defaults. They never see this space, its data or its drafts.";
   } else if (space) {
     description = sharingReadOnly
       ? "This server allows read-only sharing — invite others to view this space."
@@ -507,7 +507,21 @@ export function PermissionsModal(props: PermissionsModalProps) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent
+        className="sm:max-w-md"
+        // Opened from a control outside a Radix trigger, so Radix has nothing to return focus to.
+        onOpenAutoFocus={() => {
+          const active = document.activeElement;
+          openerRef.current =
+            active instanceof HTMLElement && active !== document.body ? active : null;
+        }}
+        onCloseAutoFocus={(event) => {
+          const opener = openerRef.current;
+          if (!opener?.isConnected) return;
+          event.preventDefault();
+          opener.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {automation
@@ -539,43 +553,6 @@ export function PermissionsModal(props: PermissionsModalProps) {
             </div>
           </DialogDescription>
         </DialogHeader>
-        {space && templatesSupported && (
-          <div className="flex flex-col gap-2">
-            <span id="space-share-mode-label" className="text-sm font-medium">
-              Share as
-            </span>
-            <ShareModeToggle
-              labelledBy="space-share-mode-label"
-              componentId="diagnostics.permissions.space_share_mode"
-              value={shareMode === "template" ? "template" : "space"}
-              onSelect={(next) => {
-                setError(null);
-                setSpaceShareMode(space.id, next).then(
-                  (saved) => {
-                    setShareMode(saved.share_mode ?? next);
-                    // The space's toolbar and lists read its mode from the cache.
-                    updateCachedSpace(queryClient, saved);
-                  },
-                  (err: unknown) =>
-                    setError(
-                      err instanceof Error &&
-                        /shared with anyone|Remove everyone/i.test(err.message)
-                        ? "Remove everyone it’s shared with before changing how it’s shared."
-                        : err instanceof Error
-                          ? err.message
-                          : "Couldn’t change how it’s shared.",
-                    ),
-                );
-              }}
-            />
-          </div>
-        )}
-        {space && templateMode && (
-          <p className="text-sm text-muted-foreground">
-            People you share it with get its page and defaults to make a space of their own. They
-            never see this space, its data or its drafts.
-          </p>
-        )}
         {managingAutomation && (
           <AutomationCallout
             title="Sharing is managed by an automation"
@@ -674,6 +651,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
                 </p>
               </div>
               <Switch
+                aria-label={filePath ? "All workspace files" : "Workspace files"}
                 checked={workspaceShared}
                 onCheckedChange={(checked) => {
                   // Where this dialog may not share workspace files, it can only stop sharing them.
@@ -935,12 +913,14 @@ export function PermissionsModal(props: PermissionsModalProps) {
       )}
     </Dialog>
   );
-}
+});
 
 interface AddUserFieldProps {
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
+  /** The input's id, for its label; defaults to this modal's field. */
+  id?: string;
 }
 
 /**
@@ -949,14 +929,14 @@ interface AddUserFieldProps {
  * a free-text suggestion combobox. Free typing is always allowed; suggestions
  * are an aid, not a constraint.
  */
-function AddUserField({ value, onChange, disabled }: AddUserFieldProps) {
+export function AddUserField({ value, onChange, disabled, id = "perm-user" }: AddUserFieldProps) {
   // Read once: the host installs config eagerly before first render, so the
   // branch is stable for the lifetime of the modal.
   const searchUsers = getOmnigentUserSearch();
   if (!searchUsers) {
     return (
       <Input
-        id="perm-user"
+        id={id}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder="alice@example.com"
@@ -965,7 +945,7 @@ function AddUserField({ value, onChange, disabled }: AddUserFieldProps) {
       />
     );
   }
-  return <AddUserCombobox value={value} onChange={onChange} disabled={disabled} />;
+  return <AddUserCombobox value={value} onChange={onChange} disabled={disabled} id={id} />;
 }
 
 // Hand-rolled accessible combobox/listbox rendered INLINE (no Radix Popover).
@@ -981,17 +961,43 @@ function AddUserField({ value, onChange, disabled }: AddUserFieldProps) {
 // Rendering the list as an absolutely-positioned descendant of the dialog keeps
 // it inside the scroll-lock's allow-list (wheel works) and lets us own the
 // combobox a11y roles + keyboard handling directly.
-function AddUserCombobox({ value, onChange, disabled }: AddUserFieldProps) {
+function AddUserCombobox(props: AddUserFieldProps) {
+  const results = useUserSearch(props.value);
+  return <UserSuggestionCombobox {...props} {...results} />;
+}
+
+/** Suggests only the people supplied by the caller, without performing a directory search. */
+export function UserSuggestionCombobox({
+  value,
+  onChange,
+  disabled,
+  id,
+  suggestions,
+  isLoading = false,
+  isSearchSettled = true,
+  requireSuggestionSelection = false,
+  searchError,
+}: AddUserFieldProps & {
+  suggestions: UserSuggestion[];
+  isLoading?: boolean;
+  /** Factory waits through debounce and lookup before Enter can submit a typed ID. */
+  isSearchSettled?: boolean;
+  /** Keep Enter in the open list until a suggestion is selected or no matches remain. */
+  requireSuggestionSelection?: boolean;
+  /** Optional lookup recovery, supplied by Factory sharing only. */
+  searchError?: { retry: () => void };
+}) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
-  const { suggestions, isLoading } = useUserSearch(value);
   const hasQuery = value.trim().length > 0;
   // `disabled` can flip on while the list is open (the sharing policy resolves
   // after the dialog mounts), so close it rather than leave it clickable.
   const isOpen = open && hasQuery && !disabled;
 
   const listId = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const showSuggestions = suggestions.length > 0 && (!isLoading || requireSuggestionSelection);
 
   // Reset the active option whenever the result set changes.
   useEffect(() => {
@@ -1026,13 +1032,18 @@ function AddUserCombobox({ value, onChange, disabled }: AddUserFieldProps) {
     } else if (e.key === "ArrowUp") {
       if (!isOpen) return;
       e.preventDefault();
-      setActiveIndex((i) => Math.max(i - 1, 0));
+      setActiveIndex((i) => (suggestions.length > 0 ? Math.max(i - 1, 0) : -1));
     } else if (e.key === "Enter") {
-      // Only intercept Enter to pick a highlighted suggestion; otherwise let it
-      // fall through to submit the grant form with the typed value.
-      if (isOpen && activeIndex >= 0) {
+      // Ordinary sharing permits typed IDs; callers can opt into stricter selection.
+      if (isOpen && suggestions[activeIndex]) {
         e.preventDefault();
-        commit(activeIndex);
+        if (!requireSuggestionSelection || !isLoading) commit(activeIndex);
+      } else if (
+        requireSuggestionSelection &&
+        (!isSearchSettled || (isOpen && (isLoading || suggestions.length > 0)))
+      ) {
+        e.preventDefault();
+        setOpen(true);
       }
     } else if (e.key === "Escape") {
       // When the dropdown is open, Escape dismisses only the suggestions.
@@ -1047,23 +1058,49 @@ function AddUserCombobox({ value, onChange, disabled }: AddUserFieldProps) {
   }
 
   return (
-    <div className="relative">
+    <div
+      className="relative"
+      data-factory-suggestions-open={requireSuggestionSelection && isOpen ? true : undefined}
+      onKeyDown={
+        requireSuggestionSelection
+          ? (event) => {
+              if (event.key === "Escape" && isOpen) {
+                event.preventDefault();
+                event.stopPropagation();
+                inputRef.current?.focus();
+                setOpen(false);
+              }
+            }
+          : undefined
+      }
+      onBlur={
+        requireSuggestionSelection
+          ? (event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+            }
+          : undefined
+      }
+    >
       <Input
-        id="perm-user"
+        ref={inputRef}
+        id={id}
         role="combobox"
         aria-expanded={isOpen}
         aria-controls={listId}
         aria-autocomplete="list"
-        aria-activedescendant={activeId}
+        aria-activedescendant={isOpen ? activeId : undefined}
         value={value}
         onChange={(e) => {
           onChange(e.target.value);
+          if (requireSuggestionSelection) setActiveIndex(-1);
           setOpen(true);
         }}
         onFocus={() => setOpen(true)}
         // Closes when focus leaves the field. Option clicks use `mousedown` +
         // preventDefault below, so they don't blur the input before committing.
-        onBlur={() => setOpen(false)}
+        onBlur={() => {
+          if (!requireSuggestionSelection) setOpen(false);
+        }}
         onKeyDown={handleKeyDown}
         placeholder="alice@example.com"
         className="mt-1 h-8"
@@ -1073,11 +1110,35 @@ function AddUserCombobox({ value, onChange, disabled }: AddUserFieldProps) {
       {isOpen && (
         // Wider than the (narrow) field so suggested emails aren't truncated.
         <div className="absolute left-0 top-full z-50 mt-1 w-96 rounded-[12px] border border-border bg-popover p-2 text-popover-foreground shadow-menu">
-          {isLoading ? (
+          {requireSuggestionSelection && !isSearchSettled && !searchError && (
+            <p role="status" className="pb-2 text-ui text-muted-foreground">
+              Enter waits for people search. Use Share to submit this ID now.
+            </p>
+          )}
+          {searchError ? (
+            <div role="status" className="py-3 text-center text-ui text-muted-foreground">
+              <p>People search failed. Retry, or use Share to submit this ID.</p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-2"
+                disabled={disabled}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  inputRef.current?.focus();
+                  searchError.retry();
+                }}
+              >
+                Retry search
+              </Button>
+            </div>
+          ) : isLoading ? (
             <div className="py-6 text-center text-ui text-muted-foreground">Searching…</div>
           ) : suggestions.length === 0 ? (
             <div className="py-6 text-center text-ui text-muted-foreground">No matches</div>
-          ) : (
+          ) : null}
+          {showSuggestions && (
             <div ref={listRef} id={listId} role="listbox" className="max-h-72 overflow-y-auto">
               {suggestions.map((s, index) => (
                 <div
@@ -1138,78 +1199,6 @@ function getDeepLink(
     // Unparseable transform output: fall back to the current origin's host.
     return `omnigent://${window.location.host}${path}`;
   }
-}
-
-/** Copies the link that opens a space; only the people it is shared with can open it. */
-const SHARE_MODES = [
-  { value: "space", label: "Space" },
-  { value: "template", label: "Template" },
-] as const;
-
-type ShareMode = (typeof SHARE_MODES)[number]["value"];
-
-/** Two full-width choices, Space and Template, as a radio group. */
-function ShareModeToggle({
-  labelledBy,
-  componentId,
-  value,
-  onSelect,
-}: {
-  labelledBy: string;
-  componentId: string;
-  value: ShareMode;
-  onSelect: (value: ShareMode) => void;
-}) {
-  const { trackValueChange } = useOmnigentAnalytics();
-  const refs = useRef(new Map<ShareMode, HTMLButtonElement | null>());
-  const select = (next: ShareMode) => {
-    if (next === value) return;
-    trackValueChange(componentId, "select", next, { valueHasNoPii: true });
-    onSelect(next);
-  };
-  return (
-    <div
-      role="radiogroup"
-      aria-labelledby={labelledBy}
-      className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1"
-    >
-      {SHARE_MODES.map((mode, index) => {
-        const selected = mode.value === value;
-        return (
-          <button
-            key={mode.value}
-            ref={(element) => {
-              refs.current.set(mode.value, element);
-            }}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            tabIndex={selected ? 0 : -1}
-            onClick={() => select(mode.value)}
-            onKeyDown={(event) => {
-              const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
-              const backward = event.key === "ArrowLeft" || event.key === "ArrowUp";
-              if (!forward && !backward) return;
-              event.preventDefault();
-              const next =
-                SHARE_MODES[(index + (forward ? 1 : -1) + SHARE_MODES.length) % SHARE_MODES.length]
-                  .value;
-              select(next);
-              refs.current.get(next)?.focus();
-            }}
-            className={cn(
-              "h-9 cursor-pointer rounded-md text-sm font-medium transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none",
-              selected
-                ? "bg-background text-foreground shadow-sm ring-1 ring-border"
-                : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
-            )}
-          >
-            {mode.label}
-          </button>
-        );
-      })}
-    </div>
-  );
 }
 
 function SpaceCopyLinkButton({

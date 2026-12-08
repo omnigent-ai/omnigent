@@ -57,6 +57,10 @@ if TYPE_CHECKING:
 import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
+    create_uses_default_automation_project,
+)
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -5684,6 +5688,34 @@ async def _project_id_for_name(
     return project_id
 
 
+async def _default_automation_project_id(
+    server_client: httpx.AsyncClient,
+    get_info: Callable[[], Awaitable[httpx.Response]],
+    *,
+    headers: dict[str, str] | None,
+) -> str | None:
+    """
+    Return the default automation project's id for a create that names no project.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param get_info: Reads the server's cached ``/v1/info`` response.
+    :param headers: Extra headers for the create request, e.g. the orchestration source.
+    :returns: The project id, creating the project if missing, or ``None`` when the
+        server files no automations into projects.
+    :raises ValueError: If the project can't be resolved.
+    """
+    try:
+        info = await get_info()
+        advertised = info.json() if info.status_code < 400 else {}
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(advertised, dict) or advertised.get("scheduled_task_projects") is not True:
+        return None
+    return await _project_id_for_name(
+        server_client, DEFAULT_AUTOMATION_PROJECT_NAME, headers=headers
+    )
+
+
 def _reminder_may_exist(tool_name: str, problem: str, *, details: str | None = None) -> str:
     """An error for a create that may have been saved, so a retry doesn't duplicate it."""
     error: dict[str, str] = {
@@ -5915,19 +5947,32 @@ async def _execute_scheduled_task_tool(
             {"error": f"{tool_name}: project_name must be a string; use project_id: null to clear"}
         )
     project_name = raw_project_name if isinstance(raw_project_name, str) else None
-    wants_project = tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update") and (
-        "project_name" in args or "project_id" in args
+    # A create's null project_id only opts out of the default project, which any server accepts.
+    create_without_project = (
+        tool_name == "sys_scheduled_task_create"
+        and "project_id" in args
+        and args["project_id"] is None
+    )
+    wants_project = (
+        tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update")
+        and ("project_name" in args or "project_id" in args)
+        and not create_without_project
     )
     mutation_headers = (
         {ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id is not None else None
     )
 
-    info: httpx.Response | None = None
+    info: httpx.Response | httpx.HTTPError | None = None
 
     async def get_server_info() -> httpx.Response:
         nonlocal info
         if info is None:
-            info = await server_client.get("/v1/info", timeout=30.0)
+            try:
+                info = await server_client.get("/v1/info", timeout=30.0)
+            except httpx.HTTPError as exc:
+                info = exc
+        if isinstance(info, httpx.HTTPError):
+            raise info
         return info
 
     try:
@@ -5972,7 +6017,27 @@ async def _execute_scheduled_task_tool(
                     # Older servers reject null; retain their omitted-field UTC default.
                     payload.pop("timezone", None)
             if project_name is not None:
-                payload["project_id"] = await _project_id_for_name(server_client, project_name)
+                payload["project_id"] = await _project_id_for_name(
+                    server_client, project_name, headers=mutation_headers
+                )
+            elif create_without_project:
+                payload.pop("project_id")
+            elif create_uses_default_automation_project(args):
+                try:
+                    default_project = await _default_automation_project_id(
+                        server_client, get_server_info, headers=mutation_headers
+                    )
+                except (httpx.HTTPError, ValueError) as exc:
+                    return json.dumps(
+                        {
+                            "error": f"{tool_name}: could not file it into the default "
+                            f"{DEFAULT_AUTOMATION_PROJECT_NAME!r} project ({exc}). Nothing "
+                            "was scheduled. Retry with project_name, or with project_id: "
+                            "null for no project."
+                        }
+                    )
+                if default_project is not None:
+                    payload["project_id"] = default_project
             resp = await server_client.post(
                 "/v1/scheduled-tasks",
                 json=payload,
@@ -6008,7 +6073,7 @@ async def _execute_scheduled_task_tool(
                         resp = existing
                     else:
                         payload["project_id"] = await _project_id_for_name(
-                            server_client, project_name
+                            server_client, project_name, headers=mutation_headers
                         )
                 if resp is None:
                     resp = await server_client.patch(

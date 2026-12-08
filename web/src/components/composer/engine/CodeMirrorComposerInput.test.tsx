@@ -11,11 +11,16 @@ import { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import userEvents from "@testing-library/user-event";
+import type { ComponentType, ReactNode } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { MENTION_TOKEN_CLASS } from "@/components/composer/MentionTokenOverlay";
 import { insertComposerText, insertPastedText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
+import {
+  ComposerPresentationContext,
+  type ComposerPresentation,
+} from "@/shell/composerPresentation";
 import { CodeMirrorComposerInput } from "./testing/codeMirrorComposer";
 import { COMPOSER_EDITING_KEYMAP, leadingCommandSpan } from "./CodeMirrorComposerInput";
 import {
@@ -27,13 +32,17 @@ import {
   type ComposerTextTarget,
 } from "./composerInput";
 
-function mount(props: Partial<Parameters<typeof CodeMirrorComposerInput>[0]> = {}) {
+function mount(
+  props: Partial<Parameters<typeof CodeMirrorComposerInput>[0]> = {},
+  options: { wrapper?: ComponentType<{ children: ReactNode }> } = {},
+) {
   const box: { target: ComposerTextTarget | null } = { target: null };
   const setTarget = (target: ComposerTextTarget | null) => {
     box.target = target;
   };
   const view = render(
     <CodeMirrorComposerInput aria-label="Message the agent" value="" {...props} ref={setTarget} />,
+    options,
   );
   const content = view.container.querySelector<HTMLElement>(".cm-content")!;
   return { ...view, content, setTarget, target: () => box.target! };
@@ -132,9 +141,9 @@ describe("CodeMirrorComposerInput", () => {
     expect(content.getAttribute("aria-readonly")).toBe("true");
   });
 
-  it("leaves spelling, autocorrect and capitalization on, as a textarea does", () => {
+  it("turns spellcheck off, and leaves autocorrect and capitalization on", () => {
     const { content } = mount();
-    expect(content.getAttribute("spellcheck")).toBe("true");
+    expect(content.getAttribute("spellcheck")).toBe("false");
     expect(content.getAttribute("autocorrect")).toBe("on");
     expect(content.getAttribute("autocapitalize")).toBe("sentences");
   });
@@ -449,6 +458,81 @@ describe("COMPOSER_EDITING_KEYMAP", () => {
     );
     expect(keys).not.toContain("Enter");
     expect(keys.filter((key) => /Ctrl-/.test(key) && /Alt-/.test(key))).toEqual([]);
+  });
+});
+
+const FLOATING: ComposerPresentation = {
+  kind: "floating",
+  launch: () => {},
+  onFilePicker: () => {},
+  openAppPage: () => {},
+  subscribeShown: () => () => {},
+};
+
+function InFloatingPanel({ children }: { children: ReactNode }) {
+  return (
+    <ComposerPresentationContext.Provider value={FLOATING}>
+      {children}
+    </ComposerPresentationContext.Provider>
+  );
+}
+
+describe("CodeMirrorComposerInput find", () => {
+  const mountFloating = (props: Parameters<typeof mount>[0] = {}) =>
+    mount(props, { wrapper: InFloatingPanel });
+
+  it("leaves Mod-F to the window outside the floating panel", () => {
+    const { content, container } = mount({ value: "alpha beta" });
+
+    const notClaimed = fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+
+    expect(notClaimed).toBe(true);
+    expect(container.querySelector(".cm-composer-find")).toBeNull();
+  });
+
+  it("opens the find panel on Mod-F, and Enter in its field does not send", () => {
+    const onKeyDown = vi.fn();
+    const { content, container } = mountFloating({ value: "alpha beta", onKeyDown });
+
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+    const field = container.querySelector<HTMLInputElement>(".cm-composer-find-field");
+    expect(field).not.toBeNull();
+    onKeyDown.mockClear();
+
+    fireEvent.keyDown(field!, { key: "Enter", code: "Enter" });
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(content, { key: "Enter", code: "Enter" });
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a find field, previous and next, match case and close, and no replace or regexp", () => {
+    const { content, container } = mountFloating({ value: "alpha beta" });
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+
+    const panel = container.querySelector(".cm-composer-find")!;
+    expect(panel.querySelector("input[name=search]")).not.toBeNull();
+    for (const label of ["Previous match", "Next match", "Match case", "Close find"]) {
+      expect(panel.querySelector(`[aria-label="${label}"]`)).not.toBeNull();
+    }
+    expect(container.querySelector("input[name=replace]")).toBeNull();
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+
+  it("toggles match case from its button, and closes on Escape from the field", () => {
+    const { content, container } = mountFloating({ value: "alpha beta" });
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+    const caseButton = container.querySelector<HTMLButtonElement>('[aria-label="Match case"]')!;
+    expect(caseButton.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(caseButton);
+    expect(caseButton.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.keyDown(container.querySelector(".cm-composer-find-field")!, {
+      key: "Escape",
+      code: "Escape",
+    });
+    expect(container.querySelector(".cm-composer-find")).toBeNull();
   });
 });
 

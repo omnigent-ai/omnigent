@@ -401,6 +401,7 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     """
 
     from omnigent.claude_launcher import ClaudeLauncher
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 
     class _IsaacLauncher(ClaudeLauncher):
         def launch(self, command, args):
@@ -410,10 +411,11 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda *, group: [entry_point])
     monkeypatch.setenv("OMNIGENT_CLAUDE_LAUNCHER", "isaac")
     monkeypatch.chdir(tmp_path)
+    bridge_dir = _test_bridge_dir(tmp_path, monkeypatch)
     body = claude_native._claude_terminal_request(
         ("--resume", "s", "--append-system-prompt", "Review like a staff engineer."),
         command="claude",
-        bridge_dir=_test_bridge_dir(tmp_path, monkeypatch),
+        bridge_dir=bridge_dir,
         append_system_prompt="Claude Code is running in the session terminal.",
     )
     spec = body["spec"]
@@ -421,15 +423,17 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     # Claude's argv is now passed through isaac after the ``--`` separator.
     assert spec["args"][0] == "--"
     assert spec["args"][1:3] == ["--resume", "s"]
-    # Omnigent's prompt joins the caller's flag, so the launch carries the caller's prompt once.
+    # A resumed launch keeps the caller's flag as is; Omnigent's prompt rides SessionStart.
     prompt_values = [
         spec["args"][index + 1]
         for index, arg in enumerate(spec["args"])
         if arg == "--append-system-prompt"
     ]
-    assert prompt_values == [
-        "Claude Code is running in the session terminal.\n\nReview like a staff engineer."
-    ]
+    assert prompt_values == ["Review like a staff engineer."]
+    startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert startup_context.read_text(encoding="utf-8") == (
+        "Claude Code is running in the session terminal."
+    )
     # The bridge MCP + hook injection still rides along.
     assert "--mcp-config" in spec["args"]
     assert "--settings" in spec["args"]
@@ -1069,6 +1073,102 @@ def test_ucode_config_refreshes_live_models_and_builds_picker_options(
         },
     ]
 
+    # The fable filter works on a copy, so the remembered discovery keeps every family.
+    (remembered,) = [catalog for _, catalog in claude_native._live_claude_discovery.values()]
+    assert "fable" in remembered.families
+
+    # Opting in to fable between picker resolutions shows it from the reused discovery.
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    workspace_state.fable_enabled = True
+    entry = ProviderEntry(name="test", kind="databricks", profile="test-profile")
+    with claude_native.reusing_live_claude_discovery(300.0):
+        shown = claude_native._native_claude_config_from_entry(entry)
+    assert len(calls) == 2
+    assert shown is not None
+    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+    assert "system.ai.claude-fable-5" in shown.routable_models
+
+
+def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolutions discover live; the picker's scope reuses a recent success, never a failure."""
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host="https://example.com", token="token"),
+    )
+    answers: list[DatabricksClaudeCatalog | Exception] = [
+        DatabricksClaudeCatalog(
+            families={"opus": "catalog-opus-a"}, model_ids=("catalog-opus-a",)
+        ),
+        DatabricksClaudeCatalog(
+            families={"opus": "catalog-opus-b"}, model_ids=("catalog-opus-b",)
+        ),
+        OSError("model listing unavailable"),
+    ]
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+    key = ("test-profile", "https://example.com")
+
+    first = claude_native._live_claude_catalog(*key)
+    with claude_native.reusing_live_claude_discovery(300.0):
+        assert claude_native._live_claude_catalog(*key) is first
+    assert len(answers) == 2
+
+    # Outside the picker's scope every resolution discovers, refreshing what it reuses.
+    newer = claude_native._live_claude_catalog(*key)
+    assert newer.families == {"opus": "catalog-opus-b"}
+    with claude_native.reusing_live_claude_discovery(300.0):
+        assert claude_native._live_claude_catalog(*key) is newer
+
+    remembered_at, _ = claude_native._live_claude_discovery[key]
+    claude_native._live_claude_discovery[key] = (remembered_at - 301.0, newer)
+    with claude_native.reusing_live_claude_discovery(300.0), pytest.raises(OSError):
+        claude_native._live_claude_catalog(*key)
+    assert claude_native._live_claude_discovery[key] == (remembered_at - 301.0, newer)
+
+
+def test_live_claude_catalog_keeps_each_profile_and_workspace_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reused discovery never answers for another profile's workspace."""
+    hosts = {"profile-a": "https://a.example.com", "profile-b": "https://b.example.com"}
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host=hosts[profile], token=f"token-{profile}"),
+    )
+    discovered: list[str] = []
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        discovered.append(host)
+        model = f"catalog-opus-{host.removeprefix('https://')[0]}"
+        return DatabricksClaudeCatalog(families={"opus": model}, model_ids=(model,))
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+
+    with claude_native.reusing_live_claude_discovery(300.0):
+        first_a = claude_native._live_claude_catalog("profile-a", hosts["profile-a"])
+        first_b = claude_native._live_claude_catalog("profile-b", hosts["profile-b"])
+        again_a = claude_native._live_claude_catalog("profile-a", hosts["profile-a"])
+
+    assert first_a.families == {"opus": "catalog-opus-a"}
+    assert first_b.families == {"opus": "catalog-opus-b"}
+    assert again_a is first_a
+    assert discovered == [hosts["profile-a"], hosts["profile-b"]]
+
 
 def test_claude_native_static_model_options_list_nothing(
     monkeypatch: pytest.MonkeyPatch,
@@ -1402,6 +1502,71 @@ def test_ucode_config_retains_live_fable_when_opted_in(
 
     assert config is not None
     assert config.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+
+    # Opting out, then back in, between picker resolutions shows Fable again.
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    entry = ProviderEntry(name="test", kind="databricks", profile="test-profile")
+    workspace_state.fable_enabled = False
+    with _picker_scope():
+        hidden = claude_native._native_claude_config_from_entry(entry)
+    workspace_state.fable_enabled = True
+    with _picker_scope():
+        shown = claude_native._native_claude_config_from_entry(entry)
+
+    assert hidden is not None and shown is not None
+    assert "ANTHROPIC_DEFAULT_FABLE_MODEL" not in hidden.env
+    assert "system.ai.claude-fable-5" not in hidden.routable_models
+    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+    assert "system.ai.claude-fable-5" in shown.routable_models
+
+
+def _picker_scope() -> contextlib.AbstractContextManager[object]:
+    """The host picker's discovery-reuse scope, or a plain resolution before it existed."""
+    scope = getattr(claude_native, "reusing_live_claude_discovery", None)
+    return scope(300.0) if scope is not None else contextlib.nullcontext()
+
+
+def test_picker_resolutions_keep_each_profiles_workspace_models_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A picker resolution answers with its own profile's current workspace models."""
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    # The staged workspace state, with working per-workspace listings in place of
+    # its failing discovery.
+    _stage_cached_models_fallback(monkeypatch)
+    hosts = {"profile-a": "https://a.example.com", "profile-b": "https://b.example.com"}
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile", hosts.get
+    )
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host=hosts[profile], token=f"token-{profile}"),
+    )
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        model = f"system.ai.claude-opus-{host.removeprefix('https://').split('.')[0]}"
+        return DatabricksClaudeCatalog(families={"opus": model}, model_ids=(model,))
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+
+    def _opus(profile: str) -> str:
+        entry = ProviderEntry(name=profile, kind="databricks", profile=profile)
+        config = claude_native._native_claude_config_from_entry(entry)
+        assert config is not None
+        return config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"]
+
+    with _picker_scope():
+        assert _opus("profile-a") == "system.ai.claude-opus-a"
+        assert _opus("profile-b") == "system.ai.claude-opus-b"
+        assert _opus("profile-a") == "system.ai.claude-opus-a"
+        # The same profile signed in to another workspace gets that workspace's models.
+        hosts["profile-a"] = "https://c.example.com"
+        assert _opus("profile-a") == "system.ai.claude-opus-c"
 
 
 def test_ucode_config_uses_cached_models_when_live_refresh_fails(

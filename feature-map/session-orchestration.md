@@ -1,7 +1,8 @@
 # Session orchestration
 
 An agent in a session that is private or shared read-only can send work to
-another session owned by the same user, then read its status/history. It can also create private sibling
+another session the user owns or has a direct grant to edit. Reads of status/history
+keep their existing access checks. The agent can also create private sibling
 workers grouped in the left sidebar on its host or a new managed sandbox by
 default. Set `OMNIGENT_FEATURES=-sibling_sessions` for standalone workers instead.
 Peer messaging is enabled
@@ -10,8 +11,11 @@ MCP independent creation.
 
 ## Sub-features
 
-- `message`: sender without edit-level sharing, same owner and workspace; shared destinations are
-  allowed and their readers see the message. Normal queue/steering applies.
+- `message`: sender without edit-level sharing; the destination is the
+  caller's own session or one they hold edit-level access to — a direct grant
+  on the destination's root, inherited by its children and held on a side chat
+  itself, while public grants do not count. Shared destinations are allowed
+  and their readers see the message. Normal queue/steering applies.
 - `sender-attribution`: a delivered message starts with `[Message from session <id>]`.
   The destination's Chat drops that line from the user bubble and shows "From
   @<sender>" as a session pill that opens the sender; the agent still receives
@@ -110,7 +114,9 @@ MCP independent creation.
   sibling stays in its creator's project, and an unavailable source project is
   rejected before creation; a different requested project makes a standalone
   session in that project. Without a requested project, a standalone session is
-  filed in its creator's project, if that project still exists. A `project_name`
+  filed in its creator's project, if that project still exists. A session an
+  automation's run creates uses the automation's current project instead, and is
+  standalone when that differs from its creator's. A `project_name`
   argument files the session in the owner's project with that name instead,
   created if missing. On an older server that has `sibling_sessions` on and no
   `sibling_other_project_standalone` in `/v1/info`, the tool refuses
@@ -197,7 +203,8 @@ MCP independent creation.
   `::test_the_tool_archives_sub_agents_in_any_of_the_owners_trees`
   and the browser journeys in
   `tests/e2e_ui/sessions/test_agent_files_sessions_into_projects.py`.
-- `refusal`: disabled orchestration, another owner, edit-shared sender or wrong runner binding
+- `refusal`: disabled orchestration, a destination the caller neither owns
+  nor can edit, edit-shared sender or wrong runner binding
   refuses the operation. Unsupported servers reject independent creation without
   falling back to ordinary creation. Timeouts, 408/429/5xx responses and invalid
   acknowledgements are uncertain and must not auto-retry. After uncertain
@@ -211,6 +218,16 @@ MCP independent creation.
   `sys_session_message`, then inspect the destination's history. Its new user
   bubble shows "From @<sender>"; click the pill to open the sender. The sender's
   Chat shows the send as "To @<destination>"; click the row to read the text.
+- An associated private Factory Slack manager sends through `lead` or
+  `orchestrator`. The server checks its association and resolves the project's
+  live router on each delivery. Concrete session IDs are refused for associated
+  managers, including the router's ID. Other sessions keep the existing
+  unsupported-target result for these aliases. A starting or unavailable router
+  refuses the forward for retry on a later poll, and a forward is never saved
+  behind a router's startup. With the forwarded turn cap switch on, a forward
+  to a running router is saved in its input queue with an Editor cap and
+  delivered in order. The manager's association is checked when the forward is
+  accepted, not again when the saved forward is delivered.
 - In a native session's Chat or agent terminal, ask for the same operation;
   the native MCP relay supplies the tools.
 - In a session with creation tools enabled, ask for a worker with
@@ -301,7 +318,8 @@ updates. Coverage is in `tests/runner/test_session_orchestration.py`,
 
 Preconditions: use an isolated test server with default settings for nested
 creation and peer messaging; set `OMNIGENT_FEATURES=-sibling_sessions` for standalone creation.
-Own both sessions. Same-host creation requires a connected
+Own the sending session. For peer messaging, own the destination or have a direct
+edit grant on it or its root. Same-host creation requires a connected
 owned host/workspace. Managed creation requires a launch-capable provider in the
 server's sandbox configuration (for example, Modal or Daytona). Other deployments
 can supply their own provider through the existing launcher interface.

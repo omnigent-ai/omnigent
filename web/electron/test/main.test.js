@@ -19,6 +19,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const fs = require("node:fs");
+const { pathToFileURL } = require("node:url");
 const os = require("node:os");
 const moduleLoader = require("node:module");
 const path = require("node:path");
@@ -193,6 +194,8 @@ function loadNavigationHarness({
   localHostNow = Date.now,
   // Chords another app holds: the fake GlobalShortcut's register returns false for them.
   refusedChords = [],
+  // macOS user defaults the shell reads, e.g. { DeveloperMode: true }.
+  userDefaults = null,
 } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-navigation-test-"));
   if (savedServerUrl) {
@@ -226,6 +229,7 @@ function loadNavigationHarness({
   };
   const pickers = [];
   const findBars = [];
+  const customHeaderEditors = [];
   const ipc = new Map();
   const webRequest = {};
   const jar = new Map();
@@ -393,6 +397,23 @@ function loadNavigationHarness({
           pickers.push(picker);
           return picker;
         }
+        if (options?.title === "Custom Request Headers") {
+          let destroyed = false;
+          const editor = Object.assign(new EventEmitter(), {
+            webContents: Object.assign(new EventEmitter(), { setWindowOpenHandler: () => {} }),
+            loadedUrl: null,
+            isDestroyed: () => destroyed,
+            close() {
+              destroyed = true;
+              this.emit("closed");
+            },
+            loadFile: async (file) => {
+              editor.loadedUrl = pathToFileURL(file).href;
+            },
+          });
+          customHeaderEditors.push(editor);
+          return editor;
+        }
         if (options?.webPreferences?.preload?.endsWith("find_preload.js")) {
           let destroyed = false;
           const bar = Object.assign(new EventEmitter(), {
@@ -476,7 +497,7 @@ function loadNavigationHarness({
     screen: {},
     session: { defaultSession },
     shell: {},
-    systemPreferences: {},
+    systemPreferences: userDefaults ? { getUserDefault: (key) => userDefaults[key] } : {},
   };
 
   const localRequires = {
@@ -505,7 +526,10 @@ function loadNavigationHarness({
     },
     "./localhost_cors": {
       isLocalhostUrl: require("../src/localhost_cors").isLocalhostUrl,
-      registerLocalhostCors: () => {},
+      // main.js binds this at load, so record the call instead of swapping it.
+      registerLocalhostCors: (...args) => {
+        calls.localhostCors = args;
+      },
     },
     "./browserPermissionPrompt": {
       createBrowserPermissionPrompt: () => ({
@@ -719,6 +743,8 @@ function loadNavigationHarness({
     },
     "./hostIdentity": {
       ...require("../src/hostIdentity"),
+      isHostThisMachine: (input) =>
+        require("../src/hostIdentity").isHostThisMachine(input, localHostCli),
       createHostThisMachineChecker: () =>
         require("../src/hostIdentity").createHostThisMachineChecker({
           cli: localHostCli,
@@ -783,6 +809,7 @@ function loadNavigationHarness({
     "\nmodule.exports.startDesktopOpenListener = startDesktopOpenListener;" +
     "\nmodule.exports.setBrowserHandoffTimeoutMs = (ms) => { browserHandoffTimeoutMs = ms; };" +
     "\nmodule.exports.registerConversationShownReset = registerConversationShownReset;" +
+    "\nmodule.exports.registerLocalhostAccess = registerLocalhostAccess;" +
     "\nmodule.exports.notificationTestApi = { retainedNotifications: () => retainedNotifications, maxRetainedNotifications: () => MAX_RETAINED_NOTIFICATIONS };" +
     "\nmodule.exports.testApi = { handleDeepLink, buildMenu, openFindBar, signOutOfServer, createWindow, createBrowserRegistryForWindow, loadServerUrl, loadSetupPage, pinWindow, setWindowServerUrl, startArcaHostConnect, pickWorkspaceForBridge, registerIpc, registerPermissions, registerSessionExpiryAccess, registerNavigationFallbacks, windows, SETUP_PAGE, SERVER_SELECTOR_V2_PAGE, disposeAuth: () => { databricksAuth?.dispose(); oidcAuth?.dispose(); for (const watch of awayWatches.values()) watch.dispose(); }, setAwayBannerDelayMs: (ms) => { awayBannerDelayMs = ms; }, setReconnectDelaysMs: (delays) => { reconnectDelaysMs = delays; }, reconnectDelaysMs: () => reconnectDelaysMs, setReconnectSlowDelayMs: (ms) => { reconnectSlowDelayMs = ms; }, reconnectSlowDelayMs: () => reconnectSlowDelayMs, setBlockedHintDelayMs: (ms) => { blockedHintDelayMs = ms; }, blockedHintDelayMs: () => blockedHintDelayMs, setServerResponseTimeoutMs: (ms) => { serverResponseTimeoutMs = ms; }, serverResponseTimeoutMs: () => serverResponseTimeoutMs, cancelReconnect };";
   const module = { exports: {} };
@@ -822,6 +849,7 @@ function loadNavigationHarness({
   api.startDesktopOpenListener = module.exports.startDesktopOpenListener;
   api.setBrowserHandoffTimeoutMs = module.exports.setBrowserHandoffTimeoutMs;
   api.registerConversationShownReset = module.exports.registerConversationShownReset;
+  api.registerLocalhostAccess = module.exports.registerLocalhostAccess;
   api.windows.set(win, {
     origin: new URL(serverUrl).origin,
     serverUrl,
@@ -850,6 +878,7 @@ function loadNavigationHarness({
     settingsPath: path.join(userData, "settings.json"),
     pickers,
     findBars,
+    customHeaderEditors,
     emit: (eventName, ...args) => webContents.emit(eventName, ...args),
     emitWindow: (eventName) => {
       for (const listener of winListeners.get(eventName) ?? []) listener();
@@ -902,7 +931,8 @@ describe("Arca extend IPC", () => {
     const features = h.ipc.get("omnigent:get-desktop-features");
     const event = { sender: h.webContents, senderFrame: { url: serverUrl } };
     assert.deepEqual(
-      { ...features(event) },
+      // A copy in this realm: the handler's nested values come from the harness's context.
+      JSON.parse(JSON.stringify(features(event))),
       {
         databricksInternalFeatures: true,
         canExtendArca: true,
@@ -914,6 +944,7 @@ describe("Arca extend IPC", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
     assert.deepEqual(await extend(event, "overnight"), { ok: true, shutdownAt: null });
@@ -3167,6 +3198,131 @@ describe("managed local-host CLI wiring", () => {
   });
 });
 
+describe("Debug → Custom Request Headers (src/main.js)", () => {
+  const server = "https://host.example";
+  const HEADERS = [{ name: "X-Route-Selector", value: "instance-7" }];
+
+  function harness(t, options = {}) {
+    const h = loadNavigationHarness({ serverUrl: `${server}/ml/omnigents`, ...options });
+    t.after(h.cleanup);
+    h.electron.BrowserWindow.getFocusedWindow = () => h.win;
+    return h;
+  }
+
+  /** The request hook main.js hands to the session's single header listener. */
+  function requestHook(h) {
+    h.api.registerLocalhostAccess();
+    return h.calls.localhostCors[3];
+  }
+
+  it("adds the saved headers to a connected server's requests only", (t) => {
+    const h = harness(t);
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
+    const hook = requestHook(h);
+
+    assert.deepEqual(hook({ url: `${server}/v1/sessions`, requestHeaders: { Accept: "*/*" } }), {
+      Accept: "*/*",
+      "X-Route-Selector": "instance-7",
+    });
+    assert.deepEqual(hook({ url: "wss://host.example/v1/stream", requestHeaders: {} }), {
+      "X-Route-Selector": "instance-7",
+    });
+    assert.equal(hook({ url: "https://third-party.example/x.js", requestHeaders: {} }), null);
+  });
+
+  it("stops adding them once no window is connected to that server", (t) => {
+    const h = harness(t);
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
+    const hook = requestHook(h);
+    h.api.pinWindow(h.win, null);
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
+  });
+
+  it("ignores saved headers and hides the menu item in a packaged build without developer mode", (t) => {
+    const h = harness(t, { isPackaged: true, platform: "darwin" });
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
+    h.api.buildMenu();
+
+    // No hook at all: the session keeps its localhost-only request listener.
+    assert.equal(requestHook(h), undefined);
+    assert.equal(h.calls.appMenu.getMenuItemById("custom_request_headers"), null);
+  });
+
+  it("applies them in a packaged build that opted into developer mode", (t) => {
+    const userDefaults = { DeveloperMode: true };
+    const h = harness(t, { isPackaged: true, platform: "darwin", userDefaults });
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
+    const hook = requestHook(h);
+    assert.deepEqual(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), {
+      "X-Route-Selector": "instance-7",
+    });
+
+    // Turned off while running: the menu item goes, and so do the headers.
+    userDefaults.DeveloperMode = false;
+    h.api.buildMenu();
+    assert.equal(h.calls.appMenu.getMenuItemById("custom_request_headers"), null);
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
+  });
+
+  it("applies a save from the editor to the next request and to the menu", (t) => {
+    const h = harness(t);
+    const hook = requestHook(h);
+    h.api.registerIpc();
+    h.api.buildMenu();
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
+
+    h.calls.appMenu.getMenuItemById("custom_request_headers").click();
+    const editor = h.customHeaderEditors.at(-1);
+    const event = { sender: editor.webContents, senderFrame: { url: editor.loadedUrl } };
+    assert.deepEqual(h.ipc.get("omnigent:custom-request-headers-save")(event, HEADERS), {
+      ok: true,
+      headers: HEADERS,
+    });
+
+    assert.deepEqual(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), {
+      "X-Route-Selector": "instance-7",
+    });
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(h.settingsPath, "utf8")).custom_request_headers,
+      HEADERS,
+    );
+    assert.equal(
+      h.calls.appMenu.getMenuItemById("custom_request_headers").label,
+      "Custom Request Headers (1 active)…",
+    );
+
+    // Clearing removes the setting rather than leaving an empty list behind.
+    h.ipc.get("omnigent:custom-request-headers-save")(event, []);
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
+    assert.equal(
+      "custom_request_headers" in JSON.parse(fs.readFileSync(h.settingsPath, "utf8")),
+      false,
+    );
+  });
+
+  it("keeps the other settings on a save and refuses to overwrite an unreadable file", (t) => {
+    const h = harness(t);
+    h.api.registerIpc();
+    h.api.buildMenu();
+    h.calls.appMenu.getMenuItemById("custom_request_headers").click();
+    const editor = h.customHeaderEditors.at(-1);
+    const event = { sender: editor.webContents, senderFrame: { url: editor.loadedUrl } };
+    const save = h.ipc.get("omnigent:custom-request-headers-save");
+
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ omnigent_path: "/opt/omnigent" }));
+    assert.equal(save(event, HEADERS).ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(h.settingsPath, "utf8")), {
+      omnigent_path: "/opt/omnigent",
+      custom_request_headers: HEADERS,
+    });
+
+    const malformed = '{ "omnigent_path": "/opt/omnigent", ';
+    fs.writeFileSync(h.settingsPath, malformed);
+    assert.throws(() => save(event, HEADERS));
+    assert.equal(fs.readFileSync(h.settingsPath, "utf8"), malformed);
+  });
+});
+
 describe("production developer-mode wiring (src/main.js)", () => {
   it("uses the same opt-in to enable the shell window's DevTools capability", () => {
     assert.match(liveCode, /webPreferences:\s*\{[\s\S]{0,400}devTools:\s*developerModeEnabled\(\)/);
@@ -3799,7 +3955,7 @@ describe("OAuth popup COOP-strip wiring (src/main.js)", () => {
   it("composes popupResponseHeadersHook into the localhost-CORS registration as live code", () => {
     assert.match(
       liveCode,
-      /registerLocalhostCors\(\s*session\.defaultSession,\s*isLocalhostTrustedOrigin,\s*popupResponseHeadersHook,?\s*\)/,
+      /registerLocalhostCors\(\s*session\.defaultSession,\s*isLocalhostTrustedOrigin,\s*popupResponseHeadersHook,/,
       [
         "registerLocalhostAccess no longer passes popupResponseHeadersHook to",
         "registerLocalhostCors (which owns the session's single onHeadersReceived),",
@@ -4186,18 +4342,25 @@ describe("floating panel wiring", () => {
     assert.equal(h.ipc.get("omnigent:get-desktop-features")(event).floatingComposerShortcut, false);
   });
 
-  it("Find does nothing while a panel has focus, instead of searching the window behind", (t) => {
+  it("Find does nothing while a panel has focus, instead of searching the window behind", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
-    const panel = { isDestroyed: () => false, getParentWindow: () => null };
+    // No composer has claimed the key in either window.
+    const notClaimed = { executeJavaScript: async () => false };
+    h.webContents.executeJavaScript = notClaimed.executeJavaScript;
+    const panel = {
+      isDestroyed: () => false,
+      getParentWindow: () => null,
+      webContents: notClaimed,
+    };
     h.api.windows.set(panel, { origin: "https://host.example", role: "panel" });
     h.api.buildMenu();
     const find = h.calls.appMenu.getMenuItemById("find");
     h.electron.BrowserWindow.getFocusedWindow = () => panel;
-    find.click();
+    await find.click();
     assert.equal(h.findBars.length, 0);
     h.electron.BrowserWindow.getFocusedWindow = () => h.win;
-    find.click();
+    await find.click();
     assert.equal(h.findBars.length, 1);
   });
 
@@ -5945,6 +6108,7 @@ describe("browser-view teardown on server change (src/main.js)", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
   });
@@ -7899,6 +8063,43 @@ describe("main-owned local host eligibility", () => {
         .hostIsThisMachine,
       false,
     );
+  });
+});
+
+describe("Terminal local paths host check", () => {
+  it("answers changed when enrollment ends during the stat, inside the host cache window", async (t) => {
+    const serverUrl = "https://server.example";
+    const dropped = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-drop-")), "a.txt");
+    fs.writeFileSync(dropped, "x");
+    t.after(() => fs.rmSync(path.dirname(dropped), { recursive: true, force: true }));
+    let enrolled = true;
+    const h = loadNavigationHarness({
+      serverUrl,
+      // The clock never moves, so a cached answer would still be fresh at the second check.
+      localHostNow: () => 0,
+      localHostCli: {
+        readLocalHostId: () => "local",
+        liveDaemonRecordFor: () => {
+          const record = enrolled ? { host_id: "local" } : null;
+          // The host leaves the server right after the first check, while main stats the item.
+          enrolled = false;
+          return record;
+        },
+      },
+    });
+    t.after(h.cleanup);
+    h.webContents.mainFrame ??= { url: `${serverUrl}/c/conv_1` };
+    h.api.registerIpc();
+    const ask = h.ipc.get("omnigent:terminal-local-paths");
+    const event = { sender: h.webContents, senderFrame: h.webContents.mainFrame };
+
+    const answer = await ask(event, {
+      requestId: "drop-1",
+      sessionHostId: "local",
+      paths: [dropped],
+    });
+
+    assert.deepEqual(JSON.parse(JSON.stringify(answer)), { ok: false, refused: "changed" });
   });
 });
 

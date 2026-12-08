@@ -7,6 +7,7 @@ import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages
 import { landingDrafts } from "./landingDrafts";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useComposerContext } from "@/hooks/useComposerContext";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useMcpRegistrySelection } from "@/hooks/useMcpRegistry";
@@ -2329,7 +2330,8 @@ function NewChatWorkspaceControls({ children }: { children: ReactNode }) {
 export function NewChatLandingScreen({
   projectName,
   onSessionStarted,
-}: { projectName?: string; onSessionStarted?: () => void } = {}) {
+  onClose,
+}: { projectName?: string; onSessionStarted?: () => void; onClose?: () => void } = {}) {
   const floating = useComposerPresentation().kind === "floating";
   const [params] = useSearchParams();
   const navigate = useNavigate();
@@ -2375,6 +2377,7 @@ export function NewChatLandingScreen({
       siblingSource={source.data}
       projectHomeName={projectName}
       onSessionStarted={onSessionStarted}
+      onClose={onClose}
     />
   );
   // The panel is a desktop window narrower than the mobile breakpoint by design.
@@ -2385,16 +2388,21 @@ export function NewChatLandingScreen({
   );
 }
 
+/** Stands in for the custom agent a draft is still creating. */
+const PENDING_AGENT_ID = "__pending_custom_agent__";
+
 function NewChatLandingContent({
   siblingSourceId,
   siblingSource,
   projectHomeName,
   onSessionStarted,
+  onClose,
 }: {
   siblingSourceId: string | null;
   siblingSource?: Awaited<ReturnType<typeof getSessionSlim>>;
   projectHomeName?: string;
   onSessionStarted?: () => void;
+  onClose?: () => void;
 }) {
   const [draftState] = useState<LandingDraftState>(() => {
     const state = landingDrafts.get(siblingSourceId) ?? { draft: null, revision: 0 };
@@ -2533,18 +2541,47 @@ function NewChatLandingContent({
     projectLaunch,
   ]);
 
+  // The remembered agent a visit seeds from, read per visit (mount and project reset)
+  // rather than per render, so the lookup pins and the selection share one source and
+  // another tab's later pick doesn't change which agent this visit waits on.
+  const [rememberedAgentId, setRememberedAgentId] = useState(readLastAgentId);
   // Preserve a configured agent through name deduplication when it is in the
   // catalog or first 30 Mine sessions. Templates render while Mine is loading.
+  // The draft's selection this visit restored; a project reset discards it with the pick.
+  const [restoredPickedAgentId, setRestoredPickedAgentId] = useState(() =>
+    landingDraft?.project === projectParam ? landingDraft.pickedAgentId : null,
+  );
   const {
     data: agents,
     isLoading: agentsLoading,
     isError: agentsError,
-    isPlaceholderData: agentsArePlaceholder,
+    isPlaceholderData: agentsAreCatalogOnly,
+    pinnedAgentsResolved,
+    pinnedAgentStatus,
   } = useAvailableAgents({
-    pinnedAgentIds: [prefillConfig?.agentId, prefillConfig?.launchAgentId].filter(
-      (id): id is string => id != null,
-    ),
+    pinnedAgentIds: [
+      prefillConfig?.agentId,
+      prefillConfig?.launchAgentId,
+      rememberedAgentId,
+      // Only a draft this visit restores; another project's selection is discarded.
+      restoredPickedAgentId,
+    ].filter((id): id is string => id != null && id !== "" && id !== PENDING_AGENT_ID),
   });
+  // Wait only for the highest-priority unresolved choice, skipping absent hints. An absent
+  // explicit project agent remains unavailable instead of being replaced.
+  const startingAgentIds = [
+    restoredPickedAgentId,
+    prefillConfig?.launchAgentId,
+    prefillConfig?.agentId,
+    rememberedAgentId,
+  ].filter((id): id is string => id != null && id.trim() !== "" && id !== PENDING_AGENT_ID);
+  const startingAgentStatus = startingAgentIds
+    .map((id) => ({ id, status: pinnedAgentStatus?.[id] }))
+    .find(({ id, status }) => status !== "absent" || id === prefillConfig?.agentId)?.status;
+  const hasStartingAgent = startingAgentIds.length > 0;
+  const agentsArePlaceholder = hasStartingAgent
+    ? startingAgentStatus === "pending"
+    : agentsAreCatalogOnly && !pinnedAgentsResolved;
   const info = useServerInfo();
   // refetchOnFocus: returning from a terminal `omni setup` must clear the
   // readiness badge even if the live push was missed while the tab was hidden.
@@ -2617,7 +2654,6 @@ function NewChatLandingContent({
   const [createAgentOpen, setCreateAgentOpen] = useState(false);
   const [pendingAgent, setPendingAgent] = useState<AgentBundleInput | null>(null);
   // Sentinel id for the pending custom agent in the picker dropdown.
-  const PENDING_AGENT_ID = "__pending_custom_agent__";
 
   // Surface element backing the iOS native server switcher overlay, which
   // the in-session view shows too — the picker stays reachable while starting
@@ -2780,6 +2816,11 @@ function NewChatLandingContent({
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   // Composer text captured when voice dictation starts, so Esc can revert to it.
   const voiceSnapshotRef = useRef("");
+  // Stable, so typing doesn't re-render the memoized mic button.
+  const handleVoiceStart = useStableCallback(() => {
+    voiceSnapshotRef.current = message;
+  });
+  const handleVoiceDiscard = useStableCallback(() => setMessage(voiceSnapshotRef.current));
   const textareaRef = useRef<ComposerTextTarget | null>(null);
   // Held as state too, so an engine switch that replaces the input re-binds the mention mirror.
   const [textareaNode, setTextareaNode] = useState<ComposerTextTarget | null>(null);
@@ -2937,7 +2978,7 @@ function NewChatLandingContent({
   // project-driven visit defers to the project-prefill effect instead
   // (which falls back to the same last pick).
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(
-    () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : readLastAgentId()),
+    () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : rememberedAgentId),
   );
   const agentExplicitlySelectedRef = useRef(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
@@ -3322,7 +3363,7 @@ function NewChatLandingContent({
   const thisMachineInList =
     thisMachineHostId != null && allHosts.some((h) => h.host_id === thisMachineHostId);
   const canConnectThisMachine = Boolean(desktopHost?.cliInstalled);
-  // The floating panel starts agents only on this Mac or in a new sandbox. In the desktop shell
+  // The floating panel offers online hosts, this Mac and new sandboxes. In the desktop shell
   // only the shell's own answer names this Mac, never the loopback guess, and a missing
   // identity names no host; outside the shell only the loopback rule applies.
   const panel = panelDestinations({
@@ -3335,11 +3376,13 @@ function NewChatLandingContent({
     sandboxesOffered: info === "loading" ? null : managedSandboxesEnabled,
   });
   const panelHostId = panel.thisMac?.hostId ?? null;
+  // The panel labels a host as this Mac only on the shell's word.
+  const thisMachineLabelHostId = floating ? panelHostId : thisMachineHostId;
   const showConnectThisMachine =
     siblingMayUseOtherHosts &&
     canConnectThisMachine &&
     (floating
-      ? // The panel trusts only the shell's identity, and can't start on other hosts.
+      ? // The panel trusts only the shell's identity, and offers this Mac beside other hosts.
         !panel.pending && panel.thisMac === null
       : !thisMachineInList && onlineHosts.length === 0);
 
@@ -3423,7 +3466,10 @@ function NewChatLandingContent({
     setSandboxSelected(false);
     setSandboxProfile(null);
     setSelectedHostId(null);
-    setPickedAgentId(projectParam !== "" ? null : readLastAgentId());
+    const remembered = readLastAgentId();
+    setRememberedAgentId(remembered);
+    setRestoredPickedAgentId(null);
+    setPickedAgentId(projectParam !== "" ? null : remembered);
     agentExplicitlySelectedRef.current = false;
     setWorkspace("");
     setBranchName("");
@@ -3464,15 +3510,16 @@ function NewChatLandingContent({
     if (!prefillSettled) return;
     // The panel waits to learn which host is this Mac before it picks any place.
     if (floating && panel.pending) return;
-    const allowed = (hostId: string) => !floating || hostId === panelHostId;
     if (!onboardingHostSettled.current) {
       if (onboardingHost.pending) return;
       onboardingHostSettled.current = true;
+      const onboardingTarget = (hosts ?? []).find((h) => h.host_id === onboardingHost.hostId);
       if (
         onboardingHost.hostId &&
-        allowed(onboardingHost.hostId) &&
         !sandboxSelected &&
-        selectedHostId === null
+        selectedHostId === null &&
+        // The panel takes only a host it offers, like the remembered pick below.
+        (!floating || (onboardingTarget && panelAllowsHost(panelHostId, onboardingTarget)))
       ) {
         writeLastHostChoice(onboardingHost.hostId);
         setSelectedHostId(onboardingHost.hostId);
@@ -3480,14 +3527,6 @@ function NewChatLandingContent({
       }
     }
     if (sandboxSelected) return;
-    if (floating && selectedHostId !== null && !allowed(selectedHostId)) {
-      // A restored draft may name a host the panel can't start on; it takes its default instead.
-      setSelectedHostId(null);
-      setWorkspace("");
-      workspaceFromConfigRef.current = false;
-      seededHostRef.current = null;
-      return;
-    }
     if (selectedHostId !== null) return;
 
     // Read the persisted pick once, as a mount-time seed — deliberately NOT a
@@ -3511,13 +3550,13 @@ function NewChatLandingContent({
       // Wait for the list so a remembered host cannot lose to a default.
       if (hostsLoading) return;
       const stored = (hosts ?? []).find((h) => h.host_id === lastChoice);
-      if (stored && allowed(stored.host_id)) {
+      if (stored && (!floating || panelAllowsHost(panelHostId, stored))) {
         setSelectedHostId(stored.host_id);
         return;
       }
       // A transient host-list gap must not replace the saved VM with the local
       // or sandbox default. Leave the slot empty until it returns or the user picks again.
-      // The panel can't start on that host anyway, so it takes its default.
+      // The panel hides that host, so it takes its default.
       if (!floating) return;
     }
 
@@ -3526,7 +3565,10 @@ function NewChatLandingContent({
       setSandboxProvider(defaultSandboxProvider());
       return;
     }
-    const firstOnline = (hosts ?? []).find((h) => h.status === "online" && allowed(h.host_id));
+    const online = (hosts ?? []).filter((h) => h.status === "online");
+    // Prefer this Mac so the panel's default matches the shell's identity.
+    const firstOnline =
+      (floating ? online.find((h) => h.host_id === panelHostId) : undefined) ?? online[0];
     if (firstOnline) setSelectedHostId(firstOnline.host_id);
   }, [
     hosts,
@@ -5390,7 +5432,7 @@ function NewChatLandingContent({
       sandboxSelected,
       managedSandboxesEnabled,
       selectedHostId,
-      lastAgentId: readLastAgentId(),
+      lastAgentId: rememberedAgentId,
       config: prefillConfig,
     });
     if (step === null) return;
@@ -5440,6 +5482,7 @@ function NewChatLandingContent({
     hosts,
     agents,
     agentsArePlaceholder,
+    rememberedAgentId,
     agentList,
     sandboxSelected,
     managedSandboxesEnabled,
@@ -5913,13 +5956,6 @@ function NewChatLandingContent({
     }
     if (floating && panel.pending)
       return { field: "other", message: "Finding where this can run…" };
-    if (floating && !sandboxSelected && !panelAllowsHost(panel, selectedHostId)) {
-      const thisMac = localMachineLabel(navigator.userAgent);
-      return {
-        field: "other",
-        message: panel.sandboxes ? `Choose ${thisMac} or a new sandbox` : `Choose ${thisMac}`,
-      };
-    }
     if (sandboxSelected) {
       if (sandboxRepoOverCap) {
         return {
@@ -5999,7 +6035,7 @@ function NewChatLandingContent({
   const selectedSandboxLabel =
     sandboxProvider !== null ? sandboxOptionLabel(sandboxProvider) : sandboxLabel;
   const selectedHostDisplayName = selectedHost
-    ? displayNameForHost(selectedHost, thisMachineHostId, navigator.userAgent)
+    ? displayNameForHost(selectedHost, thisMachineLabelHostId, navigator.userAgent)
     : null;
   // The Arca row is remembered by host ID, never inferred from its machine hostname.
   // A recovery-capable desktop restores preview identity on demand. Older
@@ -7129,8 +7165,11 @@ function NewChatLandingContent({
     !!host.sandbox_provider || host.name.toLowerCase().includes("cloud");
   const isReconnectRow = (host: Host) =>
     host.status === "offline" && host.host_id === thisMachineHostId && canConnectThisMachine;
-  // The panel can launch only on this Mac, so other hosts aren't offered.
-  const pickable = (host: Host) => !floating || panelAllowsHost(panel, host.host_id);
+  // The panel hides offline hosts other than this Mac; the main window offers them.
+  // The selected host stays listed (disabled while offline) so the chip's choice is visible.
+  const pickable = (host: Host) =>
+    !floating || host.host_id === selectedHostId || panelAllowsHost(panelHostId, host);
+  const hidesOfflineHosts = offlineHosts.some((host) => !pickable(host));
   // Keep the selected host and this machine's reconnect action above the fold.
   const listedHosts = [
     ...onlineHosts,
@@ -7176,7 +7215,7 @@ function NewChatLandingContent({
         <HostOption
           host={host}
           cloud={isCloudHostEntry(host)}
-          displayName={displayNameForHost(host, thisMachineHostId, navigator.userAgent)}
+          displayName={displayNameForHost(host, thisMachineLabelHostId, navigator.userAgent)}
           subtitle={host.host_id === arcaHostId ? "Arca instance" : undefined}
           action={
             reconnect ? (
@@ -7244,6 +7283,28 @@ function NewChatLandingContent({
     />
   );
 
+  const workspaceTrailingContent = (
+    <>
+      {mcpRegistryPicker}
+      {onClose && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="ml-auto shrink-0 text-muted-foreground"
+              aria-label="Close new session composer"
+              onClick={onClose}
+            >
+              <XIcon />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Close</TooltipContent>
+        </Tooltip>
+      )}
+    </>
+  );
   const workspaceControls = (
     <NewChatWorkspaceControls>
       {/* Keep the tray mounted while the execution target changes. */}
@@ -7252,7 +7313,7 @@ function NewChatLandingContent({
           key="workspace-controls"
           className="px-2 py-0.5 mobile-app:[--composer-context-padding-block:2px] md:h-[37px] md:px-3 md:py-1.5"
           data-testid="new-chat-landing-workspace-controls"
-          trailingContent={mcpRegistryPicker}
+          trailingContent={workspaceTrailingContent}
         >
           {/* Sandbox repository chip — the sandbox counterpart of the
         working-directory chip. There is no filesystem to browse
@@ -7356,7 +7417,7 @@ function NewChatLandingContent({
           key="workspace-controls"
           className="px-2 py-0.5 md:h-[37px] md:px-3 md:py-1.5"
           data-testid="new-chat-landing-workspace-controls"
-          trailingContent={mcpRegistryPicker}
+          trailingContent={workspaceTrailingContent}
         >
           {workspaceLoading && cachedWorkspace === null && (
             <NewChatPickerLoading
@@ -8009,7 +8070,10 @@ function NewChatLandingContent({
                           </DropdownMenuTrigger>
                         </ComposerMenuTooltip>
                         <DropdownMenuContent
-                          align="start"
+                          // On mobile the chip sits at the header's trailing edge, so the menu
+                          // opens inward from it instead of running to the screen edge, where
+                          // a corner status cluster can cover it (as HostBadge's header menu).
+                          align={isMobileViewport ? "end" : "start"}
                           sideOffset={6}
                           className="composer-host-menu min-w-[220px] max-w-[min(360px,calc(100vw-24px))]"
                           data-testid="new-chat-landing-host-menu"
@@ -8182,6 +8246,17 @@ function NewChatLandingContent({
                                   )}
                                 </>
                               )}
+                            </>
+                          )}
+                          {hidesOfflineHosts && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <div
+                                className="px-2 py-1 text-xs leading-[18px] text-muted-foreground/75"
+                                data-testid="new-chat-landing-offline-hosts-hint"
+                              >
+                                Offline hosts: open the main window to use them
+                              </div>
                             </>
                           )}
                           {siblingMayUseOtherHosts && (
@@ -8417,10 +8492,8 @@ function NewChatLandingContent({
                       className="size-8 md:size-7"
                       enableHotkey
                       disabled={creating}
-                      onVoiceStart={() => {
-                        voiceSnapshotRef.current = message;
-                      }}
-                      onVoiceDiscard={() => setMessage(voiceSnapshotRef.current)}
+                      onVoiceStart={handleVoiceStart}
+                      onVoiceDiscard={handleVoiceDiscard}
                       inputRef={textareaRef}
                       onTranscript={dictation.appendFinal}
                       onInterim={dictation.replaceInterim}
