@@ -267,7 +267,8 @@ def build_hermes_native_spawn_env(session_id: str) -> dict[str, str]:
 
 
 # Keys from the user's ``~/.hermes/config.yaml`` that the per-session
-# HERMES_HOME needs for config migrations and inference-provider authentication.
+# HERMES_HOME needs for config migrations, inference-provider authentication,
+# and the plugins that can supply that provider.
 _USER_CONFIG_KEYS = frozenset(
     {
         "_config_version",
@@ -276,6 +277,7 @@ _USER_CONFIG_KEYS = frozenset(
         "custom_providers",
         "fallback_providers",
         "credential_pool_strategies",
+        "plugins",
     }
 )
 
@@ -295,6 +297,29 @@ def _load_user_hermes_config() -> _ConfigObject:
     except Exception:
         _logger.debug("Failed to load user Hermes config at %s", user_config, exc_info=True)
         return {}
+
+
+def _link_user_hermes_plugins(hermes_home: Path) -> None:
+    """Symlink the user's ``~/.hermes/plugins`` into a per-session Hermes home.
+
+    Provider plugins installed there back the copied ``model.provider``. Linking
+    rather than copying keeps plugins installed mid-session visible.
+
+    :param hermes_home: The per-session ``HERMES_HOME``.
+    :returns: None.
+    """
+    user_plugins = Path.home() / ".hermes" / "plugins"
+    session_plugins = hermes_home / "plugins"
+    if not user_plugins.is_dir() or session_plugins.is_symlink():
+        return
+    try:
+        # A home reused from an earlier launch can already hold an empty plugins dir.
+        if session_plugins.is_dir() and not any(session_plugins.iterdir()):
+            session_plugins.rmdir()
+        if not session_plugins.exists():
+            session_plugins.symlink_to(user_plugins, target_is_directory=True)
+    except OSError:
+        _logger.warning("Could not link user Hermes plugins into %s", hermes_home, exc_info=True)
 
 
 _MCP_BRIDGE_CONFIG_FILE = "bridge.json"
@@ -324,9 +349,10 @@ def write_policy_hook_config(
        builtin tools (``sys_session_*``, ``sys_agent_*``, ``load_skill``,
        ``web_fetch``, etc.) to the Hermes model.
 
-    Also copies the user's auth/env files so Hermes can still authenticate with
-    its inference provider. Shared by the ``hermes-native`` TUI path and the
-    headless ``hermes`` executor. The credential-bearing HERMES_HOME and the
+    Also copies the user's auth/env files and links their installed plugins so
+    Hermes can still load and authenticate with its inference provider. Shared
+    by the ``hermes-native`` TUI path and the headless ``hermes`` executor. The
+    credential-bearing HERMES_HOME and the
     runner-shared bridge dir are separable: ``bridge_dir`` (predictable, holds
     only ``bridge.json`` + the relay's ``tool_relay.json``) is the rendezvous
     the runner and ``serve-mcp`` agree on, while ``hermes_home`` may be a
@@ -414,6 +440,8 @@ def write_policy_hook_config(
     user_auth = Path.home() / ".hermes" / "auth.json"
     if user_auth.is_file():
         shutil.copy2(user_auth, hermes_home / "auth.json")
+
+    _link_user_hermes_plugins(hermes_home)
 
     # Pre-populate the allowlist so Hermes doesn't prompt for hook consent.
     allowlist_path = hermes_home / "shell-hooks-allowlist.json"

@@ -149,6 +149,23 @@ class TestSetupHermesHome:
     """The headless executor's HERMES_HOME setup (option B: private-tempdir home,
     shared bridge dir for the runner<->serve-mcp rendezvous only)."""
 
+    @staticmethod
+    def _build_executor(
+        bridge_root: pathlib.Path, user_home: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> HermesExecutor:
+        import omnigent.harnesses.hermes_native.bridge as hnb
+
+        monkeypatch.setattr(hnb, "_BRIDGE_ROOT", bridge_root)
+        monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:6767")
+        monkeypatch.setattr(
+            "omnigent.inner.hermes_executor._get_conversation_id",
+            lambda: "conv_test123",
+        )
+        monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: user_home))
+        executor = HermesExecutor(hermes_path="/usr/bin/hermes-fake", cwd="/tmp")
+        assert executor._hermes_home is not None
+        return executor
+
     @pytest.fixture
     def setup(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
         """Build an executor with a fake bridge root + session id.
@@ -157,15 +174,7 @@ class TestSetupHermesHome:
         tempdir) and the deterministic bridge dir (runner rendezvous)."""
         import omnigent.harnesses.hermes_native.bridge as hnb
 
-        monkeypatch.setattr(hnb, "_BRIDGE_ROOT", tmp_path)
-        monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:6767")
-        monkeypatch.setattr(
-            "omnigent.inner.hermes_executor._get_conversation_id",
-            lambda: "conv_test123",
-        )
-        monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: tmp_path / "nohome"))
-        executor = HermesExecutor(hermes_path="/usr/bin/hermes-fake", cwd="/tmp")
-        assert executor._hermes_home is not None
+        executor = self._build_executor(tmp_path, tmp_path / "nohome", monkeypatch)
         bridge_dir = hnb.bridge_dir_for_session_id("conv_test123")
         return executor._hermes_home, bridge_dir
 
@@ -222,6 +231,22 @@ class TestSetupHermesHome:
         approvals = allowlist["approvals"]
         assert len(approvals) == 1
         assert approvals[0]["event"] == "pre_tool_call"
+
+    async def test_close_keeps_linked_user_plugins(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Removing the private home drops its plugins link, not the user's plugins."""
+        user_plugin = tmp_path / ".hermes" / "plugins" / "example-provider" / "plugin.yaml"
+        user_plugin.parent.mkdir(parents=True)
+        user_plugin.write_text("kind: model-provider\n")
+        executor = self._build_executor(tmp_path / "bridges", tmp_path, monkeypatch)
+        home = executor._hermes_home
+        assert (home / "plugins" / "example-provider" / "plugin.yaml").is_file()
+
+        await executor.close()
+
+        assert not home.exists()
+        assert user_plugin.read_text() == "kind: model-provider\n"
 
 
 # ---------------------------------------------------------------------------
