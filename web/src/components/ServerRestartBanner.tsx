@@ -77,7 +77,7 @@ export function ServerRestartBanner() {
   return (
     <div
       role="status"
-      className="fixed top-3 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-background px-4 py-2 text-sm shadow-md"
+      className="pointer-events-none fixed top-3 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-background px-4 py-2 text-sm shadow-md"
     >
       <Spinner aria-hidden className="size-3.5" />
       {SERVER_RESTART_MESSAGE}
