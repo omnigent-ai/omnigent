@@ -4020,7 +4020,9 @@ async def test_role_handoff_is_only_executable_after_binding(
         "native-retry-inflight",
         "native-retry-restart",
         "native-retry-admission",
+        "native-retry-owner-cancelled",
         "native-confirmed-retry",
+        "native-confirmed-stale-memory",
         "native-duplicate-ack",
         "native-routing-cancelled",
         "native-runner-recovery",
@@ -4493,7 +4495,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
             admission_paused = asyncio.Event()
             admission_release = threading.Event()
             retrying = None
-            if phase == "native-retry-admission":
+            if phase in {"native-retry-admission", "native-retry-owner-cancelled"}:
                 from omnigent.db.query_context import current_query_name
 
                 loop = asyncio.get_running_loop()
@@ -4528,7 +4530,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     assert store.get_item(old.id, stable_id).response_id == "native-echo"
                     assert store.list_pending_inputs(old.id) == []
                     return
-                if phase == "native-retry-admission":
+                if phase in {"native-retry-admission", "native-retry-owner-cancelled"}:
                     from tests._helpers.polling import poll_until_async
 
                     await asyncio.wait_for(admission_paused.wait(), timeout=10)
@@ -4539,6 +4541,21 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         (retrying, reached), timeout=10, return_when=asyncio.FIRST_COMPLETED
                     )
                     assert done
+                    if phase == "native-retry-owner-cancelled":
+                        await asyncio.wait_for(arrived.wait(), timeout=10)
+                        sending.cancel()
+                        admission_release.set()
+                        with pytest.raises(asyncio.CancelledError):
+                            await sending
+                        assert len(seen) == 1
+                        assert len(pending_inputs.snapshot_for(old.id)) == 1
+                        assert store.get_item(old.id, stable_id).status == "incomplete"
+                        release.set()
+                        assert (await retrying).status_code == 202
+                        await persist_echo()
+                        assert store.get_item(old.id, stable_id).response_id == "native-echo"
+                        assert pending_inputs.snapshot_for(old.id) == []
+                        return
                     admission_release.set()
                     await asyncio.wait_for(arrived.wait(), timeout=10)
                     await poll_until_async(lambda: sending.done() or retrying.done(), timeout_s=10)
@@ -4605,15 +4622,22 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     ]
                     assert len(echoes) == 1
                     return
-                if phase == "native-confirmed-retry":
+                if phase in {"native-confirmed-retry", "native-confirmed-stale-memory"}:
                     # A lost acknowledgement after confirmation must not run the prompt twice.
                     release.set()
                     assert (await sending).status_code == 202
                     await persist_echo()
+                    if phase == "native-confirmed-stale-memory":
+                        # Another replica can save the echo while this process retains its bubble.
+                        pending_inputs.record(
+                            old.id, body["data"]["content"], created_by=ALICE, stable_id=stable_id
+                        )
+                        assert len(pending_inputs.snapshot_for(old.id)) == 1
                     retry = await send()
                     assert retry.status_code == 202, retry.text
                     assert len(seen) == 1
                     assert store.list_pending_inputs(old.id) == []
+                    assert pending_inputs.snapshot_for(old.id) == []
                     different = {
                         **body,
                         "data": {
@@ -5072,7 +5096,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 admission_release.set()
                 if retrying is not None:
                     await asyncio.gather(retrying, return_exceptions=True)
-                if phase == "native-retry-admission":
+                if phase in {"native-retry-admission", "native-retry-owner-cancelled"}:
                     sa.event.remove(sa.Engine, "before_cursor_execute", hold_admission)
                 binding_release.set()
                 if rolling is not None:

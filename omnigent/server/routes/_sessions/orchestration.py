@@ -10055,7 +10055,11 @@ async def _dispatch_session_event_to_runner_impl(
                     raise
                 if admitted.deduplicated:
                     # A retry never executes a previously admitted native send again.
-                    forwarded = not admitted.moved and admitted.status == "incomplete"
+                    forwarded = (
+                        not admitted.moved
+                        and admitted.response_id == PENDING_INPUT_RESPONSE_ID
+                        and admitted.status == "incomplete"
+                    )
                     return _SessionEventDispatchResult(
                         item_id=admitted.id
                         if admitted.response_id != PENDING_INPUT_RESPONSE_ID
@@ -10176,12 +10180,28 @@ async def _dispatch_session_event_to_runner_impl(
                     if pending_id is not None:
                         if native_admission is None:
                             pending_inputs.resolve(session_id, pending_id)
-                        elif pending_owner is not None:
-                            pending_inputs.resolve(
-                                session_id,
-                                pending_id,
-                                expected_delivery_attempt_id=pending_owner,
-                            )
+                        elif not (
+                            admitted is not None
+                            and admitted.deduplicated
+                            and not admitted.moved
+                            and admitted.response_id == PENDING_INPUT_RESPONSE_ID
+                            and admitted.status == "incomplete"
+                        ):
+                            # A joined admission can belong to a concurrent forward even
+                            # when this cancelled request created its in-memory bubble.
+                            settlement_owner = pending_owner
+                            if admitted is not None and admitted.deduplicated:
+                                # A durable echo settles stale memory borrowed from another
+                                # request, but must not clear a newer in-memory generation.
+                                observed = input_delivery.get("delivery_attempt_id")
+                                if isinstance(observed, str):
+                                    settlement_owner = observed
+                            if settlement_owner is not None:
+                                pending_inputs.resolve(
+                                    session_id,
+                                    pending_id,
+                                    expected_delivery_attempt_id=settlement_owner,
+                                )
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.
