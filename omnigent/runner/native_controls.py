@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from omnigent.harnesses.claude_native.effort_default import EffortDefaultGuard
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
@@ -1358,6 +1359,9 @@ def build_native_controls(
         bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         await _prepare_claude_native_pane_for_injection(conv_id, bridge_dir)
         command = f"/effort {effort}"
+        # ``/effort`` also saves the level as the person's default for new
+        # sessions; the guard puts their saved default back once Claude writes it.
+        guard = await _begin_effort_default_guard(effort)
         try:
             # An effort switch invalidates the prompt cache on a session with
             # history, so Claude Code asks to confirm; the chat UI cannot render
@@ -1382,7 +1386,28 @@ def build_native_controls(
                     ),
                 },
             )
+        finally:
+            # Even a failed injection may have typed the command, so always watch.
+            if guard is not None:
+                task = asyncio.create_task(guard.watch(), name=f"keep-effort-default-{conv_id}")
+                _background_tasks.add(task)
+                task.add_done_callback(_background_tasks.discard)
         return Response(status_code=204)
+
+    async def _begin_effort_default_guard(effort: str) -> EffortDefaultGuard | None:
+        """Record the person's saved Claude effort before a live switch, or ``None``."""
+        from omnigent.harnesses.claude_native.effort_default import EffortDefaultGuard
+
+        try:
+            guard = EffortDefaultGuard(effort)
+            await asyncio.to_thread(guard.begin)
+        except (OSError, RuntimeError, ValueError):
+            # Never block the switch: at worst Claude keeps the level it saves.
+            _logger.warning(
+                "A Claude effort switch couldn't keep the saved default", exc_info=True
+            )
+            return None
+        return guard
 
     async def _watch_late_model_dialog(
         conv_id: str,

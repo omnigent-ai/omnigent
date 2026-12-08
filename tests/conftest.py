@@ -489,6 +489,27 @@ def _reset_databricks_auth_memory() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_claude_effort_default(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Point the live effort switch's guard at a tmp settings file, briefly.
+
+    A test that posts ``effort_change`` would otherwise read and watch the
+    developer's real ``~/.claude/settings.json`` for twenty minutes.
+
+    :param tmp_path_factory: Pytest's session-scoped temp factory.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    from omnigent.harnesses.claude_native import effort_default
+
+    settings_path = tmp_path_factory.mktemp("claude-config") / "settings.json"
+    monkeypatch.setattr(effort_default, "user_settings_path", lambda env=None: settings_path)
+    monkeypatch.setattr(effort_default, "WATCH_SECONDS", 1.0)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_claude_native_state(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
