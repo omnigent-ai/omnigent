@@ -540,6 +540,7 @@ export function ProjectTeamDialog({
                         {!isLead && (
                           <IdentityCompactTokensField
                             value={draft.compactTokens}
+                            projectDefault={project?.config?.role_compact_tokens}
                             disabled={busy}
                             onChange={(compactTokens) => setDraft({ ...draft, compactTokens })}
                           />

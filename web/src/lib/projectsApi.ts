@@ -76,6 +76,16 @@ export interface ProjectConfig {
    * model's ladder. Unset = the harness's own configured effort.
    */
   effort?: string;
+  /**
+   * Context size in tokens at which the project's role sessions compact, 20k to 1M,
+   * unless a role sets its own. Unset leaves each harness's own size; never the Lead's.
+   */
+  role_compact_tokens?: number;
+  /**
+   * Holds an agent's routine ticket updates for a role, and delivers them together once
+   * the oldest has waited `minutes` (1 to 60). `lead` stretches the Lead's own digest too.
+   */
+  role_wake_digest?: { minutes?: number; lead?: boolean };
   /** Agent memory for the project's roles; on unless `enabled` is false. People only. */
   memory?: { enabled?: boolean };
   /** A daily memory review for each role, on top of agent memory. People only. */

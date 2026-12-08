@@ -723,6 +723,8 @@ class _FakeTeam:
                 "created_by_session_id": SOURCE,
                 "active_session_id": f"{self.inserts + 100:032x}",
                 "active_session_state": "idle",
+                # The server echoes the settings a role is created with.
+                **{key: body.get(key) for key in ("model", "effort", "compact_tokens")},
             }
             self.roles.append(role)
             return httpx.Response(200, json=role)
@@ -807,9 +809,19 @@ async def test_fresh_project_staffs_a_specialist_that_the_team_list_then_shows()
     team = _FakeTeam()
     assert await team.call("sys_project_identity_list", {}) == {"data": []}
     created = await team.call(
-        "sys_project_identity_create", {"name": "MCP Engineer", "instructions": _MCP_PERSONA}
+        "sys_project_identity_create",
+        {
+            "name": "MCP Engineer",
+            "instructions": _MCP_PERSONA,
+            "effort": "high",
+            "compact_tokens": 200_000,
+        },
     )
     assert created["existing"] is False
+    # The result confirms the settings it was created with; an unset model stays out.
+    assert created["identity"]["effort"] == "high"
+    assert created["identity"]["compact_tokens"] == 200_000
+    assert "model" not in created["identity"]
     [listed] = (await team.call("sys_project_identity_list", {}))["data"]
     assert listed["name"] == "MCP Engineer"
     assert listed["instructions"] == _MCP_PERSONA

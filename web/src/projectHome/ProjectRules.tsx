@@ -362,7 +362,8 @@ function AdvancedRules({ projectName, projectId }: { projectName: string; projec
         <div className="min-w-0 flex-1">
           <h3 className="text-sm font-medium">Session defaults</h3>
           <p className="text-sm text-muted-foreground">
-            Host, working directory, worktree and agent for new sessions.
+            Host, working directory, worktree and agent for new sessions, and when role sessions
+            compact or batch their wake-ups.
           </p>
         </div>
         <Button

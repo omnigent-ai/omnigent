@@ -510,7 +510,10 @@ async def _create_identity(body: dict[str, Any], project_id: str, request: Any) 
         )
     return json.dumps(
         {
-            "identity": {key: created[key] for key in ("id", "name", "instructions")},
+            "identity": {
+                **{key: created[key] for key in ("id", "name", "instructions")},
+                **_role_settings(created),
+            },
             "existing": False,
             "note": "Created; it appears in the project's Team dialog.",
         },

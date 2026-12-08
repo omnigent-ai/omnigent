@@ -181,6 +181,26 @@ describe("ProjectTeamDialog", () => {
     ).toHaveAttribute("href", "/settings/custom-agents/agent-copy");
   });
 
+  it("says a role's compaction size reaches Claude Code roles at 100k at the earliest", () => {
+    identities.extra = [{ id: "pe", name: "Platform Engineer", builtin: false, instructions: "" }];
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Team members" })).getByText(
+        "Platform Engineer",
+      ),
+    );
+    fireEvent.click(screen.getByTestId("project-team-runtime-toggle"));
+    expect(screen.getByTestId("project-team-compact-tokens-hint")).toHaveTextContent(
+      "Claude Code roles compact at 100k at the earliest; smaller sizes apply to Codex roles.",
+    );
+  });
+
   it("keeps agent and model collapsed and routing in its own section", () => {
     render(
       <QueryClientProvider client={new QueryClient()}>

@@ -852,4 +852,84 @@ describe("ProjectSettingsDialog", () => {
       expect(screen.getByText("Memory is turned off for this whole server.")).toBeInTheDocument();
     });
   });
+
+  describe("role compaction and wake-up batching", () => {
+    async function pick(testId: string, option: string | RegExp): Promise<void> {
+      fireEvent.pointerDown(screen.getByTestId(testId), { button: 0, pointerType: "mouse" });
+      fireEvent.click(await screen.findByRole("option", { name: option }));
+    }
+
+    it("round-trips both stored settings and clears them", async () => {
+      getProjectMock.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { role_compact_tokens: 200_000, role_wake_digest: { minutes: 15, lead: true } },
+      });
+      renderDialog();
+      await waitFor(() =>
+        expect(screen.getByTestId("project-settings-compact-tokens")).toHaveTextContent("200k"),
+      );
+      expect(screen.getByTestId("project-settings-wake-digest-minutes")).toHaveValue(15);
+      expect(screen.getByTestId("project-settings-wake-digest-lead")).toHaveAttribute(
+        "data-state",
+        "checked",
+      );
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(updateMock).toHaveBeenCalledWith("p_1", {
+          role_compact_tokens: 200_000,
+          role_wake_digest: { minutes: 15, lead: true },
+        }),
+      );
+
+      await pick("project-settings-compact-tokens", "No default");
+      fireEvent.click(screen.getByTestId("project-settings-wake-digest"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(updateMock).toHaveBeenLastCalledWith("p_1", {}));
+    });
+
+    it("turns batching on at 12 minutes without the Lead", async () => {
+      getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+      renderDialog();
+      await waitFor(() =>
+        expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+          false,
+        ),
+      );
+      expect(screen.getByTestId("project-settings-wake-digest-minutes")).toBeDisabled();
+      fireEvent.click(screen.getByTestId("project-settings-wake-digest"));
+      await pick("project-settings-compact-tokens", "50k tokens");
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(updateMock).toHaveBeenCalledWith("p_1", {
+          role_compact_tokens: 50_000,
+          role_wake_digest: { minutes: 12, lead: false },
+        }),
+      );
+    });
+
+    it("refuses batching minutes over 60 and saves a blank field as 12", async () => {
+      getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+      renderDialog();
+      await waitFor(() =>
+        expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+          false,
+        ),
+      );
+      fireEvent.click(screen.getByTestId("project-settings-wake-digest"));
+      const minutes = screen.getByTestId("project-settings-wake-digest-minutes");
+      // The field's own 1-60 limit stops the save, as the browser would.
+      fireEvent.change(minutes, { target: { value: "90" } });
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      expect(updateMock).not.toHaveBeenCalled();
+      fireEvent.change(minutes, { target: { value: "" } });
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(updateMock).toHaveBeenCalledWith("p_1", {
+          role_wake_digest: { minutes: 12, lead: false },
+        }),
+      );
+      expect(updateMock).toHaveBeenCalledTimes(1);
+    });
+  });
 });

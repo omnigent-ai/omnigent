@@ -5,6 +5,7 @@
 import { ChevronDownIcon } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -45,6 +46,11 @@ import {
   readProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
+import {
+  COMPACT_TOKENS_CLAUDE_NOTE,
+  compactTokenSizes,
+  compactTokensLabel,
+} from "@/projectHome/IdentityCompactTokensField";
 import { AgentHarnessPicker } from "./NewChatDialog";
 import {
   ProjectProductApproversSection,
@@ -56,6 +62,18 @@ import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 /** Select sentinel for "no default" — Radix Select can't hold an empty value. */
 const NONE = "__none__";
+
+// The wake digest's hold, as the server reads it: whole minutes, clamped to 1–60.
+const DIGEST_MINUTES_MIN = 1;
+const DIGEST_MINUTES_MAX = 60;
+const DEFAULT_DIGEST_MINUTES = 12;
+
+/** The minutes field as the stored hold: rounded and kept in range; blank is the default. */
+function digestMinutesValue(raw: string): number {
+  const minutes = Math.round(Number(raw));
+  if (!Number.isFinite(minutes) || minutes <= 0) return DEFAULT_DIGEST_MINUTES;
+  return Math.min(DIGEST_MINUTES_MAX, Math.max(DIGEST_MINUTES_MIN, minutes));
+}
 
 /** A labeled row: label + optional hint on the left, the control on the right. */
 function Field({
@@ -159,6 +177,12 @@ export function ProjectSettingsDialog({
   // Default reasoning effort, offered alongside the model for harnesses with an
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
+  // The project's compaction size for its roles, as tokens; "" stores no default.
+  const [compactTokens, setCompactTokens] = useState("");
+  // Batching of routine ticket updates for roles: on/off, its hold in minutes, and the Lead.
+  const [digestOn, setDigestOn] = useState(false);
+  const [digestMinutes, setDigestMinutes] = useState(String(DEFAULT_DIGEST_MINUTES));
+  const [digestLead, setDigestLead] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   // Agent memory for the project's roles, on unless switched off, and the daily review
   // built on it, off unless turned on. A deployment's -memory turns memory off everywhere.
@@ -215,6 +239,16 @@ export function ProjectSettingsDialog({
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
+    setCompactTokens(
+      typeof c.role_compact_tokens === "number" && c.role_compact_tokens > 0
+        ? String(c.role_compact_tokens)
+        : "",
+    );
+    const digest = c.role_wake_digest;
+    const storedMinutes = typeof digest?.minutes === "number" ? digest.minutes : 0;
+    setDigestOn(storedMinutes > 0);
+    setDigestMinutes(String(storedMinutes > 0 ? storedMinutes : DEFAULT_DIGEST_MINUTES));
+    setDigestLead(digest?.lead === true);
     setMemoryOn(c.memory?.enabled !== false);
     setMemoryReviewOn(c.memory_review?.enabled === true);
     setWorkspaceOpen(false);
@@ -268,6 +302,11 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
+    if (compactTokens) config.role_compact_tokens = Number(compactTokens);
+    else delete config.role_compact_tokens;
+    if (digestOn) {
+      config.role_wake_digest = { minutes: digestMinutesValue(digestMinutes), lead: digestLead };
+    } else delete config.role_wake_digest;
     if (!defaultsOnly) {
       // On is the default, so only off is stored; the memories are kept either way.
       if (memoryOn) delete config.memory;
@@ -688,6 +727,72 @@ export function ProjectSettingsDialog({
               </Select>
             </Field>
           )}
+
+          <Field
+            label="Compact role sessions at"
+            hint={`Role sessions compact their context once they grow past this size, from their next session, unless a role sets its own in Team. The Lead is never affected. ${COMPACT_TOKENS_CLAUDE_NOTE}`}
+          >
+            <Select
+              value={compactTokens || NONE}
+              onValueChange={(next) => setCompactTokens(next === NONE ? "" : next)}
+              onOpenChange={onDropdownOpenChange}
+              disabled={isLoading}
+            >
+              <SelectTrigger className="w-full" data-testid="project-settings-compact-tokens">
+                <SelectValue placeholder="No default" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={NONE}>No default</SelectItem>
+                {compactTokenSizes(compactTokens).map((tokens) => (
+                  <SelectItem key={tokens} value={String(tokens)}>
+                    {compactTokensLabel(tokens)} tokens
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+
+          <Field
+            label="Batch routine wake-ups"
+            hint="An agent's routine ticket updates for a role wait, then arrive together once the oldest has waited this long. A person's comment or @mention, an answer to an open ask, a sign-off and a direct message still wake the role at once."
+          >
+            <div className="flex flex-col gap-2 sm:items-end">
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={DIGEST_MINUTES_MIN}
+                  max={DIGEST_MINUTES_MAX}
+                  step={1}
+                  aria-label="Minutes a routine update waits"
+                  data-testid="project-settings-wake-digest-minutes"
+                  className="w-20 rounded-md border bg-transparent px-3 py-2 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  value={digestMinutes}
+                  onChange={(e) => setDigestMinutes(e.target.value)}
+                  disabled={isLoading || !digestOn}
+                />
+                <span className="text-sm text-muted-foreground">minutes</span>
+                <Switch
+                  data-testid="project-settings-wake-digest"
+                  aria-label="Batch routine wake-ups"
+                  checked={digestOn}
+                  onCheckedChange={setDigestOn}
+                  disabled={isLoading}
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="project-settings-wake-digest-lead"
+                  data-testid="project-settings-wake-digest-lead"
+                  checked={digestLead}
+                  onCheckedChange={(checked) => setDigestLead(checked === true)}
+                  disabled={isLoading || !digestOn}
+                />
+                <label htmlFor="project-settings-wake-digest-lead" className="text-sm">
+                  Include the Lead
+                </label>
+              </div>
+            </div>
+          </Field>
 
           {!defaultsOnly && (
             <>
