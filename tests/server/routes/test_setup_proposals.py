@@ -530,3 +530,38 @@ async def test_deleting_the_project_drops_its_pending_setup(
                 assert count == 0, model.__tablename__
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_proposing_lead_hears_what_the_owner_did(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    delivered: list[dict[str, Any]] = []
+
+    class RecordingNotifications:
+        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+            delivered.append({"session": session_id, "stable_id": stable_id, "text": text})
+            return True
+
+    monkeypatch.setattr(
+        multi_user_app.state,
+        "project_ticket_notifications",
+        RecordingNotifications(),
+        raising=False,
+    )
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    lead = project["lead"][ORCHESTRATION_SOURCE_HEADER]
+    applied_one = (await _propose(client, project, project["lead"], roles=[_role("PM")])).json()
+    await client.post(
+        f"{project['path']}/setup/proposals/{applied_one['id']}/apply", json={}, headers=OWNER
+    )
+    dismissed_one = (await _propose(client, project, project["lead"], roles=[_role("QA")])).json()
+    await client.delete(f"{project['path']}/setup/proposals/{dismissed_one['id']}", headers=OWNER)
+    assert [entry["session"] for entry in delivered] == [lead, lead]
+    applied, dismissed = (entry["text"] for entry in delivered)
+    assert "applied your setup proposal" in applied and "- PM: applied" in applied
+    assert "dismissed your setup proposal" in dismissed
+    # Each outcome has its own stable ID, so a retried delivery can't repeat it.
+    assert len({entry["stable_id"] for entry in delivered}) == 2
+    assert all(len(entry["stable_id"]) == 32 for entry in delivered)

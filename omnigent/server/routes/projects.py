@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import re
 import time
@@ -590,6 +591,21 @@ def _open_assigned_titles(tickets: Any, project: Project, name: str) -> list[str
         if not page.get("has_more"):
             return titles
         after = page.get("last_id")
+
+
+def setup_outcome_text(results: list[dict[str, Any]]) -> str:
+    """What the proposing Lead hears after the owner applies its setup, one line per item."""
+    lines = []
+    for result in results:
+        label = result["name"] if result["item"] == "role" else result["item"]
+        detail = f" ({result['detail']})" if result.get("detail") else ""
+        lines.append(f"- {label}: {result['status']}{detail}")
+    return (
+        "The project owner applied your setup proposal. Each part:\n"
+        + "\n".join(lines)
+        + "\nTell them in chat what is now set up. For anything stale or failed, say why and "
+        "propose it again if it's still wanted. Then offer to file the first tickets."
+    )
 
 
 def create_projects_router(
@@ -1527,6 +1543,21 @@ def create_projects_router(
             raise refused
         return normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER)) or ""
 
+    async def _notify_setup_proposer(
+        request: Request, project: Project, proposal: SetupProposal, action: str, text: str
+    ) -> None:
+        """Tell the session that proposed a setup what the owner did with it, once."""
+        notifications = getattr(request.app.state, "project_ticket_notifications", None)
+        if notifications is None or not proposal.session_id:
+            return
+        stable_id = hashlib.sha256(f"setup:{proposal.id}:{action}".encode()).hexdigest()[:32]
+        try:
+            await notifications.deliver_to_session(
+                request.app, project, proposal.session_id, stable_id=stable_id, text=text
+            )
+        except Exception:
+            logger.exception("Couldn't tell the proposer what happened to its setup proposal")
+
     def _refuse_agent_setup_resolution(request: Request) -> None:
         if is_agent_call(request):
             raise OmnigentError(
@@ -1770,6 +1801,9 @@ def create_projects_router(
             # Each hired role starts its one session now; a failure retries on the next list.
             await heal_identity_sessions(request, project, created)
         announce_projects_changed(user_id)
+        await _notify_setup_proposer(
+            request, project, proposal, "applied", setup_outcome_text(results)
+        )
         return {
             "id": proposal.id,
             "results": results,
@@ -1789,6 +1823,15 @@ def create_projects_router(
             project_store.take_setup_proposal, project_id, normalized, user_id=user_id
         )
         announce_projects_changed(user_id)
+        project = await _owned_project(project_id, user_id)
+        await _notify_setup_proposer(
+            request,
+            project,
+            proposal,
+            "dismissed",
+            "The project owner dismissed your setup proposal without applying any of it. "
+            "Ask them in chat what they'd like to change before proposing again.",
+        )
         return {"id": proposal.id, "dismissed": True}
 
     @router.post("/projects/{project_id}/identities")
