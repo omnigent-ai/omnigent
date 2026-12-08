@@ -42,6 +42,12 @@ const clipboardMock = vi.hoisted(() => ({
 
 vi.mock("@/lib/clipboard", () => ({ copyText: clipboardMock.copyText }));
 
+const sendTerminalFileMock = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/terminalFilesApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  sendTerminalFile: sendTerminalFileMock,
+}));
+
 vi.mock("@/lib/terminals", async (importOriginal) => {
   const real = await importOriginal<typeof TerminalsModule>();
   return {
@@ -2069,13 +2075,13 @@ describe("files pasted or dropped on a terminal", () => {
   const screenshot = () => new File(["png"], "shot.png", { type: "image/png" });
 
   it("shows a drop cue and says a dropped file wasn't added", async () => {
+    sendTerminalFileMock.mockReset();
     renderWithFileInput(true);
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
 
     fireEvent.dragEnter(engineMount(), { dataTransfer: { types: ["Files"], files: [] } });
-    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent(
-      "Files can't be added to a terminal yet",
-    );
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent("Drop to add the file");
+    // Not connected yet, so nothing can be typed: the drop is taken and said so.
     const delivered = fireEvent.drop(engineMount(), {
       dataTransfer: { types: ["Files"], files: [screenshot()] },
     });
@@ -2085,6 +2091,8 @@ describe("files pasted or dropped on a terminal", () => {
     expect(
       await screen.findByText("shot.png wasn't added. Attach it in the chat instead."),
     ).toBeInTheDocument();
+    // Not connected, so nothing goes to the terminal's computer either.
+    expect(sendTerminalFileMock).not.toHaveBeenCalled();
   });
 
   it("leaves file pastes and drops alone while the feature is off", async () => {
@@ -2127,6 +2135,7 @@ describe("items dropped on a terminal on this machine", () => {
     resetTerminalLocalPathsForTests();
     resetDesktopHostIdForTests();
     setSessionHost("conv_abc", "host_local");
+    sendTerminalFileMock.mockReset();
   });
 
   afterEach(() => installShell(null));
@@ -2175,7 +2184,7 @@ describe("items dropped on a terminal on this machine", () => {
     expect(screen.queryByText(/wasn't added/)).toBeNull();
   });
 
-  // Older and partial shells keep today's notice and type nothing.
+  // Older and partial shells can't answer own paths: the file is sent and its staged path typed.
   it.each([
     ["an older shell", { getDesktopFeatures: async () => ({}) }],
     [
@@ -2190,10 +2199,61 @@ describe("items dropped on a terminal on this machine", () => {
       "a shell with the feature but not the methods",
       { getDesktopFeatures: async () => ({ terminalLocalPaths: { version: 1 } }) },
     ],
-  ])("keeps the notice in %s", async (_case, shell) => {
+  ])("sends the file and types its staged path in %s", async (_case, shell) => {
     installShell(shell);
+    sendTerminalFileMock.mockResolvedValue({ ok: true, path: "/staged/drop/shot one.png" });
     await renderConnected();
 
+    fireEvent.dragEnter(mount(), { dataTransfer: { types: ["Files"], files: [] } });
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent("Drop to add the file");
+    const file = shot();
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [file] } });
+
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledWith(
+        "/staged/drop/shot\\ one.png ",
+        expect.any(Function),
+      ),
+    );
+    expect(sendTerminalFileMock).toHaveBeenCalledWith(
+      "conv_abc",
+      "terminal_bash_s1",
+      file,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  // A capable shell on this computer: a session elsewhere gets the file sent, not its own path.
+  it("sends a drop on a terminal of another computer there, without asking the shell", async () => {
+    const ask = capableShell();
+    sendTerminalFileMock.mockResolvedValue({ ok: true, path: "/staged/drop/shot one.png" });
+    setSessionHost("conv_abc", "host_remote");
+    await renderConnected();
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledWith(
+        "/staged/drop/shot\\ one.png ",
+        expect.any(Function),
+      ),
+    );
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  // The shell hasn't said which host this computer is: the session may be here.
+  it("refuses a drop while the shell hasn't said which host this computer is", async () => {
+    const ask = vi.fn();
+    installShell({
+      getHostIdentity: () => new Promise(() => {}),
+      onHostStatusChanged: () => () => {},
+      getDesktopFeatures: async () => ({ terminalLocalPaths: { version: 1 } }),
+      terminalLocalPaths: ask,
+      cancelTerminalLocalPaths: vi.fn(),
+    });
+    await renderConnected();
+
+    // The shell types paths, but hasn't said which host is here: the cue doesn't promise a drop.
     fireEvent.dragEnter(mount(), { dataTransfer: { types: ["Files"], files: [] } });
     expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent(
       "Files can't be added to a terminal yet",
@@ -2201,23 +2261,68 @@ describe("items dropped on a terminal on this machine", () => {
     fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
 
     expect(
-      await screen.findByText("shot one.png wasn't added. Attach it in the chat instead."),
+      await screen.findByText("shot one.png wasn't added. Drop it again in a moment."),
     ).toBeInTheDocument();
-    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+    expect(ask).not.toHaveBeenCalled();
+    expect(sendTerminalFileMock).not.toHaveBeenCalled();
   });
 
-  it("asks about the host of this terminal's own session", async () => {
-    const ask = capableShell({ ok: false, refused: "not_local" });
-    setSessionHost("conv_abc", "host_remote");
+  // Until the shell says whether it types paths, a drop here could be a local file or folder.
+  it("refuses a drop while the shell hasn't said whether it types paths", async () => {
+    let features: (value: unknown) => void = () => {};
+    const ask = vi.fn(async () => ({ ok: true, paths: ["/Users/example/folder"] }));
+    installShell({
+      getHostIdentity: async () => ({ cliInstalled: true, hostId: "host_local" }),
+      onHostStatusChanged: () => () => {},
+      getDesktopFeatures: () =>
+        new Promise((resolve) => {
+          features = resolve;
+        }),
+      terminalLocalPaths: ask,
+      cancelTerminalLocalPaths: vi.fn(),
+    });
+    await renderConnected();
+    const folder = new File([""], "folder");
+    const items = [{ kind: "file", webkitGetAsEntry: () => ({ isDirectory: true }) }];
+
+    fireEvent.dragEnter(mount(), { dataTransfer: { types: ["Files"], files: [] } });
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent(
+      "Files can't be added to a terminal yet",
+    );
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [folder], items } });
+
+    expect(
+      await screen.findByText("folder wasn't added. Drop it again in a moment."),
+    ).toBeInTheDocument();
+    expect(sendTerminalFileMock).not.toHaveBeenCalled();
+    expect(ask).not.toHaveBeenCalled();
+
+    // Once the shell answers, the same drop types the folder's own path.
+    await act(async () => features({ terminalLocalPaths: { version: 1 } }));
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [folder], items } });
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledWith(
+        "/Users/example/folder ",
+        expect.any(Function),
+      ),
+    );
+    expect(sendTerminalFileMock).not.toHaveBeenCalled();
+  });
+
+  it("sends a drop when the shell says this computer has no host", async () => {
+    installShell({
+      getHostIdentity: async () => ({ cliInstalled: false, hostId: null }),
+      onHostStatusChanged: () => () => {},
+      getDesktopFeatures: async () => ({ terminalLocalPaths: { version: 1 } }),
+      terminalLocalPaths: vi.fn(),
+      cancelTerminalLocalPaths: vi.fn(),
+    });
+    sendTerminalFileMock.mockResolvedValue({ ok: true, path: "/staged/drop/shot one.png" });
     await renderConnected();
 
     fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
 
-    expect(
-      await screen.findByText("shot one.png wasn't added. Attach it in the chat instead."),
-    ).toBeInTheDocument();
-    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ sessionHostId: "host_remote" }));
-    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+    await waitFor(() => expect(sendTerminalFileMock).toHaveBeenCalledTimes(1));
   });
 
   function deferredShell() {

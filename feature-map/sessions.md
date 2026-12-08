@@ -86,9 +86,6 @@ the header menu), and each place is a separate entry point.
   panes and terminal-styled shell output the active theme's colors, custom themes
   included, following theme changes without reconnecting; Off keeps the fixed
   terminal palette.
-  **Files in terminals** (`terminal_file_upload`) has terminals take files pasted
-  or dropped on them instead of losing them or typing a bare name; see
-  `terminals.md`'s `file-input`. Off leaves every paste and drop as before.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
