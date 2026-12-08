@@ -31,7 +31,15 @@ from omnigent.runner.chrome_browser import (
     resolve_browser_websocket_url,
     validate_cdp_url,
 )
-from omnigent.runner.chrome_browser_state import read_state, update_state
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup, ProfileStateReader
+from omnigent.runner.chrome_browser_state import (
+    SETUP_RUNNING,
+    ChromeBrowserSetup,
+    ChromeBrowserState,
+    read_state,
+    update_state,
+    write_state,
+)
 from tests._helpers.polling import poll_until_async
 
 _PAGE = {"targetId": "page-1", "type": "page", "title": "Home", "url": "https://example.com/"}
@@ -62,6 +70,7 @@ class _FakeChrome:
         # Commands that never get a reply, like a navigation to a slow page.
         self.unanswered: set[str] = set()
         self._attached = 0
+        self.history: dict[str, Any] = _HISTORY
         self._outbox: asyncio.Queue[str] = asyncio.Queue()
 
     def _result(self, method: str) -> dict[str, Any]:
@@ -75,7 +84,7 @@ class _FakeChrome:
         if method == "Page.getFrameTree":
             return {"frameTree": {"frame": {"id": "main-frame"}}}
         if method == "Page.getNavigationHistory":
-            return _HISTORY
+            return self.history
         return {}
 
     async def send(self, message: str) -> None:
@@ -161,11 +170,23 @@ async def _settle() -> None:
 
 
 async def _start(
-    chrome: _FakeChrome, *, read_only: bool = False, ownership: TabOwnership | None = None
+    chrome: _FakeChrome,
+    *,
+    read_only: bool = False,
+    ownership: TabOwnership | None = None,
+    profile_setup: ChromeBrowserProfileSetup | None = None,
+    state_file: Path | None = None,
 ) -> tuple[_FakeViewer, asyncio.Task[None]]:
     viewer = _FakeViewer()
     cdp = CdpConnection(chrome)
-    session = ChromeBrowserSession(viewer, cdp, read_only=read_only, ownership=ownership)
+    session = ChromeBrowserSession(
+        viewer,
+        cdp,
+        read_only=read_only,
+        ownership=ownership,
+        profile_setup=profile_setup,
+        profile_state=ProfileStateReader(state_file),
+    )
 
     async def run_then_close() -> None:
         try:
@@ -982,3 +1003,79 @@ async def test_without_a_state_file_every_tab_is_shown() -> None:
 
     assert _picker(viewer) == ["page-1", "page-2"]
     await _finish(viewer, task)
+
+
+_SIGN_IN_SETTING = ChromeBrowserProfileSetup(
+    setup_start_url="https://sso.example.com/start",
+    needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
+)
+
+
+def _history_at(url: str) -> dict[str, Any]:
+    return {"currentIndex": 0, "entries": [{"id": 1, "url": url, "title": "Sign in"}]}
+
+
+async def test_the_profile_status_follows_the_page() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome, profile_setup=_SIGN_IN_SETTING)
+    assert viewer.of_type("profile") == [{"type": "profile", "status": "ready"}]
+
+    chrome.history = _history_at("https://sso.example.com/signin?next=1")
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+    # Unchanged state is not sent again.
+    chrome.emit("Page.navigatedWithinDocument", {})
+    await _settle()
+    # Back on a usable page, the overlay clears.
+    chrome.history = _history_at("https://docs.example.com/home")
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert viewer.of_type("profile") == [
+        {"type": "profile", "status": "ready"},
+        {"type": "profile", "status": "needs_setup"},
+        {"type": "profile", "status": "ready"},
+    ]
+    await _finish(viewer, task)
+
+
+async def test_the_profile_status_picks_up_the_host_state_file_while_attached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_PROFILE_STATE_POLL_S", 0.01)
+    state_file = tmp_path / "state.json"
+    viewer, task = await _start(
+        _FakeChrome(), profile_setup=_SIGN_IN_SETTING, state_file=state_file
+    )
+
+    write_state(
+        state_file,
+        ChromeBrowserState(
+            setup=ChromeBrowserSetup(
+                state=SETUP_RUNNING, started_by_session="conv_other", message="Finish signing in."
+            )
+        ),
+    )
+    for _ in range(100):
+        if len(viewer.of_type("profile")) > 1:
+            break
+        await asyncio.sleep(0.01)
+
+    assert viewer.of_type("profile")[-1] == {
+        "type": "profile",
+        "status": "setting_up",
+        "message": "Finish signing in.",
+        "started_by_session": "conv_other",
+    }
+    await _finish(viewer, task)
+
+
+async def test_profile_logs_never_carry_the_page_url(caplog: pytest.LogCaptureFixture) -> None:
+    chrome = _FakeChrome()
+    chrome.history = _history_at("https://sso.example.com/signin?doc=quarterly-plan")
+    with caplog.at_level("INFO", logger="omnigent.runner.chrome_browser"):
+        viewer, task = await _start(chrome, profile_setup=_SIGN_IN_SETTING)
+        await _finish(viewer, task)
+
+    assert viewer.of_type("profile")[-1]["status"] == "needs_setup"
+    assert "sso.example.com" not in caplog.text

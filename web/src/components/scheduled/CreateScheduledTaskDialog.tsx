@@ -276,6 +276,7 @@ function ScheduledTaskDialogContent({
   initialPrompt,
   initialTrigger = null,
   initialProject,
+  factoryIntakePreset = false,
   initialTemplateId,
   initialSchedule,
   sessionLink = "",
@@ -295,6 +296,8 @@ function ScheduledTaskDialogContent({
   initialTrigger?: TriggerSource | null;
   /** The owning project selected by a project-scoped setup entry point. */
   initialProject?: { id: string; name: string };
+  /** A Factory preset pins its supplied name/instructions and starts source comments off. */
+  factoryIntakePreset?: boolean;
   initialTemplateId?: AutomationTemplateId;
   /** RRULE a new automation starts from, for example from a space's link. */
   initialSchedule?: string;
@@ -767,9 +770,11 @@ function ScheduledTaskDialogContent({
         }
       } else {
         setName(
-          initialTrigger
-            ? TRIGGER_TEMPLATES[initialTrigger].name
-            : (sourceSession?.title ?? initialName ?? ""),
+          factoryIntakePreset && initialTrigger
+            ? (initialName ?? TRIGGER_TEMPLATES[initialTrigger].name)
+            : initialTrigger
+              ? TRIGGER_TEMPLATES[initialTrigger].name
+              : (sourceSession?.title ?? initialName ?? ""),
         );
         setPickedAgentId(sourceSession?.agentId ?? null);
         setPickedModel("");
@@ -780,7 +785,12 @@ function ScheduledTaskDialogContent({
         setSessionMode(initialTrigger && !sourceSession ? "continue" : "new");
         setStartNewSession(false);
         setTrigger(sourceSession ? null : initialTrigger);
-        setTriggerFields(emptyTriggerFields(initialTrigger ?? "jira"));
+        setTriggerFields({
+          ...emptyTriggerFields(initialTrigger ?? "jira"),
+          ...(factoryIntakePreset && initialTrigger && !sourceSession
+            ? { instructions: parts.userPrompt, linkBack: false, linkBackTouched: true }
+            : {}),
+        });
         const prefilled =
           !(initialTrigger && !sourceSession) && initialSchedule
             ? parseRRuleToScheduleModel(initialSchedule)
@@ -815,6 +825,7 @@ function ScheduledTaskDialogContent({
     initialPrompt,
     initialTrigger,
     initialProject,
+    factoryIntakePreset,
     initialSchedule,
     defaultTriggerSchedule,
     editingTask,
@@ -1724,12 +1735,16 @@ function ScheduledTaskDialogContent({
     setPrompt(draft?.prompt ?? nextPrompt);
     setSystemPrompt(draft?.systemPrompt ?? null);
     setTrigger(draft ? draft.trigger : next === "schedule" ? null : next);
-    setTriggerFields(
-      draft?.triggerFields ?? {
-        ...emptyTriggerFields(next === "schedule" ? "jira" : next),
-        instructions: nextPrompt,
-      },
-    );
+    const defaults = emptyTriggerFields(next === "schedule" ? "jira" : next);
+    const nextFields = {
+      ...(draft?.triggerFields ?? { ...defaults, instructions: nextPrompt }),
+    };
+    if (factoryIntakePreset) {
+      const canKeepChoice = !triggerFields.linkBack || defaults.linkBack;
+      nextFields.linkBack = canKeepChoice ? triggerFields.linkBack : defaults.linkBack;
+      nextFields.linkBackTouched = canKeepChoice ? true : defaults.linkBackTouched;
+    }
+    setTriggerFields(nextFields);
     setSchedule(
       draft?.schedule ?? (next === "schedule" ? draftScheduleRef.current : defaultTriggerSchedule),
     );
@@ -1771,11 +1786,18 @@ function ScheduledTaskDialogContent({
       setTrigger(null);
     } else {
       setTrigger(next);
-      setTriggerFields(
-        next === editingTriggerSource
+      const nextFields = {
+        ...(next === editingTriggerSource
           ? saved.savedFields!
-          : (editSourceDrafts.current[next] ?? { ...emptyTriggerFields(next), instructions }),
-      );
+          : (editSourceDrafts.current[next] ?? { ...emptyTriggerFields(next), instructions })),
+      };
+      if (trigger !== null && triggerFields.linkBackTouched) {
+        const defaults = emptyTriggerFields(next);
+        const canKeepChoice = !triggerFields.linkBack || defaults.linkBack;
+        nextFields.linkBack = canKeepChoice ? triggerFields.linkBack : defaults.linkBack;
+        nextFields.linkBackTouched = canKeepChoice ? true : defaults.linkBackTouched;
+      }
+      setTriggerFields(nextFields);
     }
     // Fall back to the saved workers if the prompt editor's creation call no longer parses.
     setSwitchedWorkerSettings(workerSettings ?? savedWorkerSettings);
