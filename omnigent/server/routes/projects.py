@@ -86,6 +86,7 @@ from omnigent.server.role_session_modes import (
     ROLE_SESSION_CREATE_STATE,
     refuse_stored_skip_modes,
 )
+from omnigent.server.role_session_settings import role_session_settings
 from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import agent_owner_id
@@ -1622,6 +1623,8 @@ def create_projects_router(
                 expected=stale,
             )
             await asyncio.to_thread(_discard_role_agent, stale)
+        elif current is not None:
+            await _apply_role_settings_live(request, project, current, identity)
         await _record_role_event(request, project, user_id, "role.updated", identity.id, body)
         announce_projects_changed(user_id)
         return await _identity_payload(project, identity)
@@ -1870,6 +1873,45 @@ def create_projects_router(
         except (DuplicateInboxItemError, OmnigentError):
             logger.info("Retired-role notice for %s not posted", retired["id"], exc_info=True)
 
+    async def _apply_role_settings_live(
+        request: Request, project: Project, before: ProjectIdentity, after: ProjectIdentity
+    ) -> None:
+        """Give a role's live session its changed model or effort for its next turn.
+
+        Best effort: a session that can't take it now gets it from its next session.
+        A new agent waits for the next session, which runs that agent.
+        """
+        apply = getattr(request.app.state, "project_session_settings", None)
+        session_id = after.active_session_id
+        if apply is None or session_id is None or conversation_store is None:
+            return
+        if after.agent_id != before.agent_id:
+            return
+        old = role_session_settings(project, before)
+        new = role_session_settings(project, after)
+        changes = {
+            field: value
+            for field, value, previous in (
+                ("model_override", new.model, old.model),
+                ("reasoning_effort", new.effort, old.effort),
+            )
+            if value != previous
+        }
+        if not changes:
+            return
+        session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if session is None or session.archived:
+            return
+        try:
+            await apply(request, session_id, changes)
+        except Exception:
+            # The role's edit is saved either way; never fail it over the live switch.
+            logger.warning(
+                "Role %s's live session kept its settings until its next session",
+                after.id,
+                exc_info=True,
+            )
+
     def _discard_role_agent(agent_id: str) -> None:
         """Delete a role's project agent once no session uses it; in-use ones stay hidden."""
         if agent_store is None or conversation_store is None:
@@ -1955,6 +1997,7 @@ def create_projects_router(
                 )
             if create_session is None or conversation_store is None:
                 raise OmnigentError("Sessions are unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+            settings = role_session_settings(project, identity)
             payload = await project_session_payload(
                 request,
                 project,
@@ -1962,8 +2005,8 @@ def create_projects_router(
                     "project_id": project.id,
                     "title": identity.name,
                     "agent_id": identity.agent_id or project.config.get("agent_id"),
-                    "model_override": identity.model,
-                    "reasoning_effort": identity.effort,
+                    "model_override": settings.model,
+                    "reasoning_effort": settings.effort,
                 },
             )
             if not payload.get("agent_id"):

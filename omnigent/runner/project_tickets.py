@@ -455,6 +455,11 @@ async def _list_roles(base: str, request: Any) -> list[dict[str, Any]]:
     return [entry for entry in (await request("GET", base))["data"] if not entry["builtin"]]
 
 
+def _role_settings(role: dict[str, Any]) -> dict[str, Any]:
+    """The model and effort a role sets itself; one without runs at the project's defaults."""
+    return {key: role[key] for key in ("model", "effort") if role.get(key)}
+
+
 def _role_summary(role: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": role["id"],
@@ -463,6 +468,7 @@ def _role_summary(role: dict[str, Any]) -> dict[str, Any]:
         "created_by": "agent" if role.get("created_by_session_id") else "owner",
         "session_id": role.get("active_session_id"),
         "session_state": role.get("active_session_state"),
+        **_role_settings(role),
     }
 
 
@@ -637,10 +643,8 @@ async def _update_identity(body: dict[str, Any], project_id: str, request: Any) 
     if identity is None:
         return error
     updated = await request("PATCH", f"{base}/{identity['id']}", json=body)
-    return json.dumps(
-        {"identity": {key: updated.get(key) for key in ("id", "name", "instructions")}},
-        ensure_ascii=False,
-    )
+    summary = {key: updated.get(key) for key in ("id", "name", "instructions")}
+    return json.dumps({"identity": {**summary, **_role_settings(updated)}}, ensure_ascii=False)
 
 
 async def _propose_identity_change(

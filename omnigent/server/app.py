@@ -4886,6 +4886,9 @@ def create_app(
             register_project_session_branch=lambda handler: setattr(
                 app.state, "project_session_branch", handler
             ),
+            register_project_session_settings=lambda handler: setattr(
+                app.state, "project_session_settings", handler
+            ),
         ),
         prefix="/v1",
         tags=["sessions"],

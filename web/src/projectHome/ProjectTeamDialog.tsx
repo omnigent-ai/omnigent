@@ -526,6 +526,15 @@ export function ProjectTeamDialog({
                           defaultLabel={isLead ? "Default" : "Project default"}
                           onChange={(next) => setDraft({ ...draft, ...next })}
                         />
+                        {!isLead && (
+                          <span
+                            className="text-xs text-muted-foreground"
+                            data-testid="project-team-runtime-timing"
+                          >
+                            Model and effort changes apply from its next turn, and workers it starts
+                            use them. A new agent applies from its next session.
+                          </span>
+                        )}
                       </CollapsibleContent>
                     </Collapsible>
                     {!isLead && (

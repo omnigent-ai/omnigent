@@ -472,6 +472,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -13115,6 +13116,55 @@ def _creator_permission_launch_options(
     )
 
 
+async def _role_worker_defaults(
+    created_by: Conversation,
+    project_id: str | None,
+    requested_fields: frozenset[str],
+    *,
+    worker_agent: Agent,
+    worker_harness_override: str | None,
+    project_store: ProjectStore,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+    user_id: str | None,
+) -> dict[str, str]:
+    """The starting role's own model and effort for a worker it files in its project.
+
+    :param created_by: The session starting the worker; only a role's current session
+        passes its role's settings on.
+    :param project_id: The project the worker is filed in.
+    :param requested_fields: Fields the create request set, which keep their values.
+    :param worker_agent: The agent the worker runs.
+    :param worker_harness_override: The create request's raw ``harness_override``.
+    :returns: ``model_override`` / ``reasoning_effort`` updates for the create.
+    """
+    from omnigent.server.role_session_settings import role_own_settings, role_worker_defaults
+
+    identity_id = (created_by.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+    if not identity_id or project_id is None or project_id != created_by.project_id:
+        return {}
+    identity = await asyncio.to_thread(
+        project_store.get_identity, project_id, identity_id, user_id=user_id
+    )
+    if identity is None or identity.active_session_id != created_by.id:
+        return {}
+    own = role_own_settings(identity)
+    if not own.create_fields() or not created_by.agent_id:
+        return {}
+    role_agent = await asyncio.to_thread(agent_store.get, created_by.agent_id)
+    if role_agent is None:
+        return {}
+    role_harness = await asyncio.to_thread(
+        _create_resolved_harness, role_agent, created_by.harness_override, agent_cache
+    )
+    worker_harness = await asyncio.to_thread(
+        _create_resolved_harness, worker_agent, worker_harness_override, agent_cache
+    )
+    return role_worker_defaults(
+        own, requested_fields, role_harness=role_harness, worker_harness=worker_harness
+    )
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -13330,13 +13380,29 @@ async def _create_session_from_existing_agent(
             body, request, user_id, _fixed_native_harness
         )
 
+    # A worker a role starts runs at the role's own model and effort, ahead of the
+    # project's defaults, unless the request picks its own.
+    role_defaults: dict[str, str] = {}
+    if created_by is not None and project_store is not None:
+        role_defaults = await _role_worker_defaults(
+            created_by,
+            defaults_project_id,
+            requested_fields,
+            worker_agent=agent,
+            worker_harness_override=body.harness_override,
+            project_store=project_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            user_id=user_id,
+        )
+        body = body.model_copy(update=role_defaults)
     if project_defaults:
         from omnigent.server.routes._session_create_validation import project_model_defaults
 
         body = body.model_copy(
             update=project_model_defaults(
                 project_defaults,
-                requested_fields,
+                requested_fields | frozenset(role_defaults),
                 agent_id=agent.id,
                 harness=await asyncio.to_thread(
                     _create_resolved_harness, agent, body.harness_override, agent_cache

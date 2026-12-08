@@ -659,6 +659,7 @@ def register_core_routes(
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     register_project_session_create: Callable[..., None] | None = None,
     register_project_session_branch: Callable[..., None] | None = None,
+    register_project_session_settings: Callable[..., None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
@@ -4168,6 +4169,24 @@ def register_core_routes(
             async with live_change.lock:
                 return await _update_session(request, session_id, body, include_usage, live_change)
         return await _update_session(request, session_id, body, include_usage)
+
+    async def apply_project_session_settings(
+        request: Request, session_id: str, changes: dict[str, str | None]
+    ) -> None:
+        """Apply a project role's changed model or effort to its live session.
+
+        It takes the composer's model-picker path, so the runner switches the live
+        harness before its next turn. ``None`` clears a field.
+
+        :param changes: New ``model_override`` / ``reasoning_effort`` values.
+        """
+        body = UpdateSessionRequest.model_validate(
+            {field: "default" if value is None else value for field, value in changes.items()}
+        )
+        await update_session(request, session_id, body, include_usage=False)
+
+    if register_project_session_settings is not None:
+        register_project_session_settings(apply_project_session_settings)
 
     async def _update_session(
         request: Request,

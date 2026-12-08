@@ -6986,7 +6986,7 @@ class ProjectIdentityRequest(BaseModel):
     :param instructions: Persona appended to the identity's sessions.
     :param agent_id: Default agent for its sessions; empty clears it.
     :param model: Default model override; empty clears it.
-    :param effort: Default reasoning effort; empty clears it.
+    :param effort: Default reasoning effort, e.g. ``"high"``; empty clears it.
     :param scope: What the role owns and doesn't; empty lists clear it.
     """
 
@@ -6998,6 +6998,23 @@ class ProjectIdentityRequest(BaseModel):
     model: str | None = None
     effort: str | None = None
     scope: ProjectRoleScope | None = None
+
+    @field_validator("model")
+    @classmethod
+    def _safe_model(cls, value: str | None) -> str | None:
+        # Its sessions pass it to a CLI's --model, so refuse it here, not at launch.
+        from omnigent.models.model_override import validate_model_override
+
+        return validate_model_override(value) if value else value
+
+    @field_validator("effort")
+    @classmethod
+    def _known_effort(cls, value: str | None) -> str | None:
+        from omnigent.util.reasoning_effort import EFFORT_ORDER
+
+        if value and value not in EFFORT_ORDER:
+            raise ValueError(f"effort must be one of {', '.join(EFFORT_ORDER)}, or empty")
+        return value
 
 
 class ProjectIdentityBranchRequest(BaseModel):

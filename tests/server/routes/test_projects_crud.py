@@ -756,6 +756,41 @@ async def test_identity_sessions_come_back_after_delete_or_archive(
     assert [session["id"] for session in live] == [third]
 
 
+async def test_a_roles_model_and_effort_switch_its_live_session_and_start_its_next(
+    project_client: httpx.AsyncClient,
+) -> None:
+    """A role's edit reaches its running session; a replacement session starts with it."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (
+        await project_client.post(identities, json={"name": "PM", "instructions": "Plan."})
+    ).json()
+    live = pm["active_session_id"]
+
+    async def settings(session_id: str) -> tuple[str | None, str | None]:
+        snapshot = (await project_client.get(f"/v1/sessions/{session_id}")).json()
+        return snapshot.get("model_override"), snapshot.get("reasoning_effort")
+
+    assert await settings(live) == (None, None)
+    edit = await project_client.patch(
+        f"{identities}/{pm['id']}", json={"model": "role-model", "effort": "xhigh"}
+    )
+    assert edit.status_code == 200, edit.text
+    assert await settings(live) == ("role-model", "xhigh")
+    # Clearing the effort returns the live session to the default too.
+    await project_client.patch(f"{identities}/{pm['id']}", json={"effort": ""})
+    assert await settings(live) == ("role-model", None)
+    refused = await project_client.patch(f"{identities}/{pm['id']}", json={"model": "--x"})
+    assert refused.status_code == 422
+
+    await project_client.patch(f"{identities}/{pm['id']}", json={"effort": "high"})
+    assert (await project_client.delete(f"/v1/sessions/{live}")).status_code == 200
+    listing = (await project_client.get(identities)).json()["data"]
+    replacement = next(entry for entry in listing if entry["id"] == pm["id"])
+    assert replacement["active_session_id"] not in (None, live)
+    assert await settings(replacement["active_session_id"]) == ("role-model", "high")
+
+
 async def test_the_polled_team_listing_reads_each_role_in_a_batch(
     multi_user_client: httpx.AsyncClient,
 ) -> None:

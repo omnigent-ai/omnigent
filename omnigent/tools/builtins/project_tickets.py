@@ -207,10 +207,28 @@ _IDENTITY_PERSONA = Field(
 )
 
 
+#: Reasoning efforts a role may run at; the harness clamps one its model lacks.
+RoleEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+_ROLE_MODEL_HELP = (
+    "Model id its sessions and the workers it starts run on, in its harness's vocabulary, "
+    "e.g. 'provider/model-id'."
+)
+_ROLE_EFFORT_HELP = "Reasoning effort its sessions and the workers it starts run at, e.g. 'high'."
+
+
 class CreateIdentity(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = _IDENTITY_NAME
     instructions: str = _IDENTITY_PERSONA
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description=f"{_ROLE_MODEL_HELP} Omit for the project's default.",
+    )
+    effort: RoleEffort | None = Field(
+        default=None, description=f"{_ROLE_EFFORT_HELP} Omit for the project's default."
+    )
 
 
 class UpdateIdentity(BaseModel):
@@ -227,11 +245,20 @@ class UpdateIdentity(BaseModel):
         max_length=PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
         description="The complete replacement persona.",
     )
+    model: str | None = Field(
+        default=None,
+        max_length=256,
+        description=f"{_ROLE_MODEL_HELP} '' returns it to the project's default.",
+    )
+    effort: RoleEffort | Literal[""] | None = Field(
+        default=None,
+        description=f"{_ROLE_EFFORT_HELP} '' returns it to the project's default.",
+    )
 
     @model_validator(mode="after")
     def _has_change(self) -> "UpdateIdentity":
-        if self.name is None and self.instructions is None:
-            raise ValueError("Give a new name or instructions")
+        if all(value is None for value in (self.name, self.instructions, self.model, self.effort)):
+            raise ValueError("Give a new name, instructions, model or effort")
         return self
 
 
@@ -643,7 +670,7 @@ class SysProjectIdentityCreateTool(_TicketTool):
         "persona, teammate or team member, use this, not sys_session_create or a sub-agent; "
         "if it's unclear whether they want a lasting role or a one-off helper, ask first. "
         "Also create one when a recurring workstream needs an owner. Give it a clear name and "
-        "complete persona text. "
+        "complete persona text, and optionally the model and reasoning effort it runs at. "
         "It takes effect at once and appears in the project's Team dialog; tell the user "
         "what you created. Check "
         "sys_project_identity_list first and reuse a suitable role. Names are unique and 'Lead' "
@@ -657,10 +684,13 @@ class SysProjectIdentityCreateTool(_TicketTool):
 class SysProjectIdentityUpdateTool(_TicketTool):
     tool_name = "sys_project_identity_update"
     help_text = (
-        "Rename an agent-created project identity or replace its persona. Identities the "
-        "owner created are owner-only and refuse agent edits; propose a change to one with "
-        "sys_project_identity_propose instead. Only the owner can delete identities. Running "
-        "sessions keep the old persona until they restart."
+        "Rename an agent-created project identity, replace its persona, or set the model and "
+        "reasoning effort it runs at. Identities the owner created are owner-only and refuse "
+        "agent edits; propose a persona change to one with sys_project_identity_propose, and "
+        "ask the owner to set its model or effort in the Team dialog. Only the owner can "
+        "delete identities. Running sessions keep the old persona until they restart; a new "
+        "model or effort applies from the role's next turn, and workers it starts use it "
+        "unless they pick their own."
     )
     arguments = UpdateIdentity
 

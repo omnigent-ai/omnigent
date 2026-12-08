@@ -1079,13 +1079,19 @@ async def test_file_view_rejects_other_paths_and_workspace_escapes(tmp_path):
 
 
 async def test_identity_tools_no_longer_take_or_return_scope() -> None:
-    from omnigent.tools.builtins.project_tickets import CreateIdentity, UpdateIdentity
+    from typing import get_args
+
+    from omnigent.tools.builtins.project_tickets import CreateIdentity, RoleEffort, UpdateIdentity
+    from omnigent.util.reasoning_effort import EFFORT_ORDER
+
+    # The tools offer exactly the efforts the server accepts for a role.
+    assert get_args(RoleEffort) == EFFORT_ORDER
 
     for model in (CreateIdentity, UpdateIdentity):
         assert {"owns", "does_not_own", "scope"}.isdisjoint(model.model_fields)
     with pytest.raises(ValueError):
         CreateIdentity(name="PM", instructions="Plan.", owns=["plans"])
-    with pytest.raises(ValueError, match="new name or instructions"):
+    with pytest.raises(ValueError, match="new name, instructions, model or effort"):
         UpdateIdentity(identity="PM")
     assert "owns" not in TICKET_TOOLS["sys_project_identity_create"]().description()
 
@@ -1106,7 +1112,9 @@ async def test_identity_tools_no_longer_take_or_return_scope() -> None:
         }
         if request.method == "GET":
             return httpx.Response(200, json={"data": [role]})
-        return httpx.Response(200, json={**role, "instructions": "Plan more."})
+        return httpx.Response(
+            200, json={**role, "instructions": "Plan more.", "effort": "xhigh", "model": None}
+        )
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://test"
@@ -1117,16 +1125,19 @@ async def test_identity_tools_no_longer_take_or_return_scope() -> None:
         updated = json.loads(
             await execute_ticket_tool(
                 "sys_project_identity_update",
-                {"identity": "PM", "instructions": "Plan more."},
+                {"identity": "PM", "instructions": "Plan more.", "effort": "xhigh"},
                 client,
                 SOURCE,
             )
         )
     assert "scope" not in listed["data"][0]
-    assert updated == {"identity": {"id": "r1", "name": "PM", "instructions": "Plan more."}}
+    # Only the settings the role sets come back; an unset model is the project's.
+    assert updated == {
+        "identity": {"id": "r1", "name": "PM", "instructions": "Plan more.", "effort": "xhigh"}
+    }
     # The edit sends no scope, so the stored one is left as it was.
     patch = next(body for method, _, body in seen if method == "PATCH")
-    assert patch == {"instructions": "Plan more."}
+    assert patch == {"instructions": "Plan more.", "effort": "xhigh"}
 
 
 async def test_ticket_list_query_searches_and_keeps_the_match():

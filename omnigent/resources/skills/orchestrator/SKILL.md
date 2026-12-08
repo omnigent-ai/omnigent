@@ -245,8 +245,10 @@ this. Message the router as `lead` (or `orchestrator`) with `sys_session_message
   text. It takes effect at once and appears in the project's Team dialog; tell
   the user what you created, then open its session with
   `sys_project_identity_session`. `Lead` and `Orchestrator` are reserved.
-- `sys_project_identity_update` renames or rewrites only identities an agent
-  created. Identities the owner created are theirs to edit, and only the owner
+- `sys_project_identity_update` renames, rewrites or sets the model and
+  reasoning effort of only identities an agent created. A new model or effort
+  applies from the role's next turn, and workers it starts use it. Identities
+  the owner created are theirs to edit, in the Team dialog, and only the owner
   deletes identities.
 
 ### Staff each workstream with a specialist

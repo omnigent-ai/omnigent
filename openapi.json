@@ -7696,7 +7696,7 @@
                 "type": "null"
               }
             ],
-            "description": "Default reasoning effort; empty clears it.",
+            "description": "Default reasoning effort, e.g. `\"high\"`; empty clears it.",
             "title": "Effort"
           },
           "instructions": {

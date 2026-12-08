@@ -139,6 +139,89 @@ async def test_agent_started_sessions_take_their_projects_defaults(
     assert worker.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
 
 
+@pytest.mark.parametrize(
+    ("role", "arguments", "expected"),
+    [
+        pytest.param(
+            {"model": "role-model", "effort": "xhigh"}, {}, ("role-model", "xhigh"), id="role"
+        ),
+        # The role sets only its effort; the project's model still applies.
+        pytest.param({"effort": "xhigh"}, {}, ("project-model", "xhigh"), id="effort-only"),
+        pytest.param(
+            {"model": "role-model", "effort": "xhigh"},
+            {"reasoning_effort": "low"},
+            ("role-model", "low"),
+            id="explicit-wins",
+        ),
+        pytest.param({}, {}, ("project-model", "high"), id="unset-role"),
+    ],
+)
+async def test_a_worker_a_role_starts_takes_the_roles_model_and_effort(
+    creator_client, auth_app, db_uri, monkeypatch, role, arguments, expected
+):
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    worker_agent = await _upload_codex_worker(creator_client)
+    projects = SqlAlchemyProjectStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    project = projects.create(
+        uuid4().hex,
+        "Defaults",
+        "alice",
+        config={"agent_id": worker_agent, "model": "project-model", "effort": "high"},
+    )
+    conversations.set_conversation_project(creator["session_id"], project.id)
+    identity = projects.create_identity(
+        project.id, uuid4().hex, user_id="alice", name="Engineer", instructions="Build.", **role
+    )
+    projects.set_identity_session(
+        project.id, identity.id, creator["session_id"], user_id="alice", expected_session_id=None
+    )
+    conversations.set_labels(creator["session_id"], {PROJECT_IDENTITY_LABEL_KEY: identity.id})
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"placement": "managed", **arguments}),
+            server_client=creator_client,
+            conversation_id=creator["session_id"],
+        )
+    )
+    assert result.get("conversation_id"), result
+    worker = conversations.get_conversation(result["conversation_id"])
+    assert (worker.model_override, worker.reasoning_effort) == expected
+
+
+@pytest.mark.parametrize(
+    ("role_harness", "worker_harness", "requested", "expected"),
+    [
+        ("codex-native", "codex-native", (), {"model_override": "m", "reasoning_effort": "high"}),
+        ("codex-native", "codex-native", ("model_override",), {"reasoning_effort": "high"}),
+        # Model ids and effort levels belong to one harness.
+        ("claude-native", "codex-native", (), {}),
+        (None, None, (), {}),
+    ],
+)
+def test_role_worker_defaults_stay_on_the_roles_harness(
+    role_harness, worker_harness, requested, expected
+):
+    from omnigent.server.role_session_settings import RoleSessionSettings, role_worker_defaults
+
+    own = RoleSessionSettings(model="m", effort="high")
+    assert (
+        role_worker_defaults(
+            own, requested, role_harness=role_harness, worker_harness=worker_harness
+        )
+        == expected
+    )
+
+
 async def test_an_agent_without_a_project_agent_must_name_one(
     creator_client, auth_app, db_uri, monkeypatch
 ):
