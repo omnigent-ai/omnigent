@@ -1530,13 +1530,35 @@ async def test_gateway_token_refresh_resumes_same_session(
     assert session_state.token_minted_at is not None
     # Age the bearer past its refresh interval.
     session_state.token_minted_at -= 901
-    _ = [e async for e in ex.run_turn([_user("second")], [], "SYS")]
+    events = [e async for e in ex.run_turn([_user("second")], [], "SYS")]
+    assert not [e for e in events if isinstance(e, ExecutorError)]
+    assert [e.response for e in events if isinstance(e, TurnComplete)] == ["two"]
     assert len(state["create_kwargs"]) == 1
     [(resumed_id, resume_kwargs)] = state["resume_calls"]
     assert resumed_id == original_session_id
     assert resume_kwargs["provider"]["bearer_token"] == "fixture-bearer-2"
     assert resume_kwargs["provider"]["wire_api"] == "responses"
     assert resume_kwargs["model"] == "databricks-gpt-5-5"
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_token_refresh_failure_fails_the_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="one")]])
+    marker = tmp_path / "minted"
+    gateway = CopilotGatewayConfig(
+        host=_GATEWAY_HOST,
+        auth_command=f"test ! -e {marker} && touch {marker} && printf fixture-bearer",
+    )
+    ex = CopilotExecutor(model="databricks-gpt-5-5", gateway=gateway)
+    _ = [e async for e in ex.run_turn([_user("first")], [], "SYS")]
+    ex._session_states["conv1"].token_minted_at -= 901
+    events = [e async for e in ex.run_turn([_user("second")], [], "SYS")]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert errors and "fixture-bearer" not in errors[0].message
+    assert state["resume_calls"] == []
     await ex.close()
 
 
@@ -1566,6 +1588,8 @@ def test_gateway_session_options_match_the_installed_sdk() -> None:
         client_module.CopilotClient.resume_session,
     ):
         assert session_keys <= set(inspect.signature(method).parameters)
+    client_keys = {"working_directory", "log_level", "use_logged_in_user"}
+    assert client_keys <= set(inspect.signature(client_module.CopilotClient).parameters)
 
 
 @pytest.mark.asyncio
