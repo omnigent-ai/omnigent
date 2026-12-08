@@ -19,7 +19,7 @@ beside the Automations heading reopens it.
   first look at new PagerDuty incidents, and a daily Dependabot merge. Back
   returns to the step the viewer left; Done dismisses the guide.
 - `slack-manager`: linking a Factory project's Slack channel creates an owner-private
-  watcher. Project Settings owns Link, Pause, Resume, Repair and Unlink. Open watcher
+  watcher. Connections owns Link, Pause, Resume, Repair and Unlink. Open watcher
   shows its status and run history in Automations; generated watchers cannot be edited,
   reset or deleted there, even while the project is opted out. A manual run requires
   the current active binding of an opted-in project.
@@ -38,9 +38,9 @@ beside the Automations heading reopens it.
 - **Mobile web:** open Automations from navigation or open `/tasks` directly.
 - **Managed embedded:** open Automations through the host app's navigation.
   The same page and dialog render inside the embedded app.
-- **Slack watcher:** open Project settings → Slack channels → Open watcher to read
-  status and run history. Pause, Resume, Repair and Unlink stay in Project Settings.
-  The Settings lifecycle journey in
+- **Slack watcher:** open Connections → Manage channel links → Open watcher to read
+  status and run history. Link, Pause, Resume, Repair and Unlink stay in Connections.
+  The Connections lifecycle journey in
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` checks that the Automations view
   cannot mutate the generated watcher.
 
