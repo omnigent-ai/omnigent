@@ -14,9 +14,15 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.db.db_models import SqlProject, SqlProjectShare, SqlProjectTicketCounter
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectShare,
+    SqlProjectTicketCounter,
+)
+from omnigent.db.query_context import current_query_name
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import (
     SqlAlchemyProjectStore,
@@ -57,6 +63,7 @@ def _factory_project(store: SqlAlchemyProjectStore, seed: str = "factory-delete"
 
 def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore) -> None:
     project_id = _factory_project(store)
+    assert store.ticket_numbers_ready()
     with store._engine.begin() as connection:
         connection.execute(
             sa.insert(SqlProjectShare).values(
@@ -148,6 +155,9 @@ def test_delete_factory_project_skips_unavailable_sql_grants(db_uri: str) -> Non
 def test_delete_skips_factory_tables_until_they_are_ready(db_uri: str) -> None:
     ready = False
     store = SqlAlchemyProjectStore(db_uri, factory_tables_ready=lambda: ready)
+    with recorded_statements(engines=[store._engine]) as readiness_statements:
+        assert not store.ticket_numbers_ready()
+    assert not any("project_ticket" in sql for sql in readiness_statements)
     project_id = _factory_project(store)
     with recorded_statements(engines=[store._engine]) as deferred:
         assert store.delete(project_id, user_id="owner@example.test")
@@ -177,9 +187,209 @@ def test_delete_skips_ticket_counter_until_number_schema_is_ready(db_uri: str) -
     assert not any("project_ticket_counters" in sql for sql in statements)
 
 
+def test_factory_project_delete_detects_number_schema_lazily(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = _factory_project(store, "lazy-number-schema-delete")
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectTicketCounter).values(
+                workspace_id=0, project_id=project_id, last_number=7
+            )
+        )
+    detect = store._detect_ticket_numbers_ready
+    calls = 0
+
+    def counted_detect(
+        connection: sa.Connection | None = None,
+        *,
+        raise_on_sql_error: bool = False,
+    ) -> bool:
+        nonlocal calls
+        calls += 1
+        assert connection is not None
+        assert raise_on_sql_error
+        return detect(connection, raise_on_sql_error=raise_on_sql_error)
+
+    monkeypatch.setattr(store, "_detect_ticket_numbers_ready", counted_detect)
+    assert store.delete(project_id, user_id="owner@example.test")
+    assert calls == 1
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketCounter)) == 0
+        )
+
+
+def test_factory_project_delete_rolls_back_on_transient_number_schema_error(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = _factory_project(store, "transient-number-schema-delete")
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectTicketCounter).values(
+                workspace_id=0, project_id=project_id, last_number=7
+            )
+        )
+
+    detect = store._detect_ticket_numbers_ready
+    now = [0.0]
+    calls = 0
+    monkeypatch.setattr(store, "_monotonic", lambda: now[0])
+
+    def fail_once(
+        connection: sa.Connection | None = None,
+        *,
+        raise_on_sql_error: bool = False,
+    ) -> bool:
+        nonlocal calls
+        calls += 1
+        assert connection is not None
+        assert raise_on_sql_error
+        if calls == 1:
+            raise sa.exc.SQLAlchemyError("transient schema inspection failure")
+        return detect(connection, raise_on_sql_error=raise_on_sql_error)
+
+    monkeypatch.setattr(store, "_detect_ticket_numbers_ready", fail_once)
+    with pytest.raises(OmnigentError) as first:
+        store.delete(project_id, user_id="owner@example.test")
+    assert first.value.code == ErrorCode.CONFLICT
+    assert isinstance(first.value.__cause__, sa.exc.SQLAlchemyError)
+    with pytest.raises(OmnigentError) as backed_off:
+        store.delete(project_id, user_id="owner@example.test")
+    assert backed_off.value.code == ErrorCode.CONFLICT
+    assert calls == 1
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count())
+                .select_from(SqlProject)
+                .where(SqlProject.id == project_id)
+            )
+            == 1
+        )
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count())
+                .select_from(SqlProjectTicketCounter)
+                .where(SqlProjectTicketCounter.project_id == project_id)
+            )
+            == 1
+        )
+    now[0] = 60.0
+    assert store.delete(project_id, user_id="owner@example.test")
+    assert calls == 2
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count())
+                .select_from(SqlProjectTicketCounter)
+                .where(SqlProjectTicketCounter.project_id == project_id)
+            )
+            == 0
+        )
+
+
+def test_project_store_construction_defers_ticket_number_schema_detection(
+    db_uri: str, store: SqlAlchemyProjectStore
+) -> None:
+    with recorded_statements(engines=[store._engine]) as statements:
+        SqlAlchemyProjectStore(db_uri)
+    assert not any(
+        marker in sql
+        for sql in statements
+        for marker in ("project_tickets", "project_ticket_counters", "pg_index")
+    )
+
+
+@pytest.mark.parametrize("failure", ["false", "error"])
+def test_ticket_number_readiness_backs_off_between_creates_and_caches_success(
+    db_uri: str,
+    store: SqlAlchemyProjectStore,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    project_id = _uid(f"number-readiness-{failure}")
+    store.create(project_id, f"Readiness {failure}", "owner@example.test")
+    now = [0.0]
+    monkeypatch.setattr(store, "_monotonic", lambda: now[0])
+    calls = 0
+
+    def detect(
+        connection: sa.Connection | None = None,
+        *,
+        raise_on_sql_error: bool = False,
+    ) -> bool:
+        nonlocal calls
+        calls += 1
+        assert connection is None
+        assert raise_on_sql_error
+        if calls == 1:
+            if failure == "error":
+                raise sa.exc.SQLAlchemyError("transient schema inspection failure")
+            return False
+        return True
+
+    monkeypatch.setattr(store, "_detect_ticket_numbers_ready", detect)
+    tickets = SqlAlchemyProjectTicketStore(
+        db_uri,
+        ticket_numbers_ready=store.ticket_numbers_ready,
+    )
+    actor = EventActor(user_id="owner@example.test")
+    first = tickets.create_ticket(
+        project_id,
+        title="First",
+        description="",
+        stage_id="open",
+        actor=actor,
+    )
+    second = tickets.create_ticket(
+        project_id,
+        title="Second",
+        description="",
+        stage_id="open",
+        actor=actor,
+    )
+    assert (first.number, second.number) == (None, None)
+    assert calls == 1
+
+    now[0] = 60.0
+    third = tickets.create_ticket(
+        project_id,
+        title="Third",
+        description="",
+        stage_id="open",
+        actor=actor,
+    )
+    fourth = tickets.create_ticket(
+        project_id,
+        title="Fourth",
+        description="",
+        stage_id="open",
+        actor=actor,
+    )
+    assert (third.number, fourth.number) == (1, 2)
+    assert calls == 2
+
+
+def test_ticket_number_schema_probe_has_a_stable_query_name(store: SqlAlchemyProjectStore) -> None:
+    query_names: list[str | None] = []
+
+    def capture(*_args: Any) -> None:
+        query_names.append(current_query_name())
+
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        assert _ticket_number_schema_ready(store._engine)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+    assert query_names and set(query_names) == {
+        "omnigent.project_store.inspect_ticket_number_schema"
+    }
+
+
 @pytest.mark.parametrize(
     ("last_number_type", "primary_key"),
-    [(sa.Integer(), ("workspace_id", "project_id")), (sa.BigInteger(), ("workspace_id",))],
+    [(sa.SmallInteger(), ("workspace_id", "project_id")), (sa.BigInteger(), ("workspace_id",))],
     ids=["wrong-type", "wrong-primary-key"],
 )
 def test_ticket_number_readiness_rejects_incompatible_counter_shape(
@@ -199,12 +409,12 @@ def test_ticket_number_readiness_rejects_incompatible_counter_shape(
         sa.PrimaryKeyConstraint(*primary_key),
     )
     try:
-        with store._engine.begin() as connection:
+        with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             SqlProjectTicketCounter.__table__.drop(connection)
             incompatible.create(connection)
         assert not _ticket_number_schema_ready(store._engine)
     finally:
-        with store._engine.begin() as connection:
+        with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             incompatible.drop(connection, checkfirst=True)
             SqlProjectTicketCounter.__table__.create(connection, checkfirst=True)
 
@@ -216,7 +426,14 @@ def test_ticket_number_readiness_rejects_nonunique_number_index(
     metadata = sa.MetaData()
     tickets = sa.Table("project_tickets", metadata, autoload_with=store._engine)
     number_index = next(
-        index for index in tickets.indexes if index.name == "uq_project_tickets_number"
+        (index for index in tickets.indexes if index.name == "uq_project_tickets_number"),
+        None,
+    ) or sa.Index(
+        "uq_project_tickets_number",
+        tickets.c.workspace_id,
+        tickets.c.project_id,
+        tickets.c.number,
+        unique=True,
     )
     incompatible = sa.Index(
         "uq_project_tickets_number",
@@ -225,14 +442,31 @@ def test_ticket_number_readiness_rejects_nonunique_number_index(
         tickets.c.number,
     )
     try:
-        with store._engine.begin() as connection:
+        with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             number_index.drop(connection)
             incompatible.create(connection)
         assert not _ticket_number_schema_ready(store._engine)
     finally:
-        with store._engine.begin() as connection:
+        with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             incompatible.drop(connection, checkfirst=True)
             number_index.create(connection, checkfirst=True)
+
+
+def test_ticket_number_readiness_rejects_an_invisible_mysql_index(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    if store._engine.dialect.name != "mysql":
+        pytest.skip("MySQL index-visibility contract")
+    assert _ticket_number_schema_ready(store._engine)
+    index = "uq_project_tickets_number"
+    with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.exec_driver_sql(f"ALTER TABLE project_tickets ALTER INDEX {index} INVISIBLE")
+    try:
+        assert not _ticket_number_schema_ready(store._engine)
+    finally:
+        with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql(f"ALTER TABLE project_tickets ALTER INDEX {index} VISIBLE")
+    assert _ticket_number_schema_ready(store._engine)
 
 
 # ── create / get ──────────────────────────────────────────────────────────

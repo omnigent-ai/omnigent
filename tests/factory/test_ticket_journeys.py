@@ -868,6 +868,18 @@ async def test_kind_grouping_pages_counts_and_gates(
     if scenario == "tenant":
         for workspace, project in ((17, board.project), (0, uuid.uuid4().hex)):
             with workspace_scope(workspace):
+                with store._engine.begin() as connection:
+                    connection.execute(
+                        sa.insert(SqlProject).values(
+                            workspace_id=workspace,
+                            id=project,
+                            name=f"Tenant project {workspace}",
+                            user_id=ALICE,
+                            created_at=0,
+                            updated_at=None,
+                            config=None,
+                        )
+                    )
                 store.create_ticket(
                     project,
                     title="Other tenant or project",
@@ -1900,6 +1912,7 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             {
                 **template,
                 "id": uuid.uuid4().hex,
+                "number": None,
                 "created_at": candidates - index if candidates == 601 else index + 1,
                 "title": "Needle" if index < matches else "Other",
                 "requested_by": ALICE if index < matches else BOB,
@@ -1914,6 +1927,7 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             {
                 **template,
                 "id": uuid.uuid4().hex,
+                "number": None,
                 "owner_id": BOB,
                 "requested_by": BOB,
             }

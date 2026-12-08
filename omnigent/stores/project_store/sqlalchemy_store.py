@@ -5,9 +5,12 @@ from __future__ import annotations
 import builtins
 import json
 import re
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 import zstandard
@@ -22,8 +25,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.engine import Connection, Engine, RowMapping
+from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -35,6 +38,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.preference_rows import upsert_preference_row
+from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
@@ -61,10 +65,28 @@ _TICKET_NUMBER_INDEX = "uq_project_tickets_number"
 _TICKET_NUMBER_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
 _TICKET_COUNTER_COLUMNS = ["workspace_id", "project_id", "last_number"]
 _TICKET_COUNTER_PRIMARY_KEY = ["workspace_id", "project_id"]
+_TICKET_NUMBER_READINESS_RETRY_SECONDS = 60.0
 
 
-def _column_type_sql(engine: Engine, column: Mapping[str, Any]) -> str:
-    return column["type"].compile(dialect=engine.dialect).upper()
+@dataclass
+class _DeletionReadiness:
+    tables: bool
+    grants: bool
+    numbers: bool | None
+
+
+SchemaBind = Engine | Connection
+
+
+def _ticket_number_readiness_retry_error() -> OmnigentError:
+    return OmnigentError(
+        "Ticket-number schema readiness is temporarily unavailable",
+        code=ErrorCode.CONFLICT,
+    )
+
+
+def _column_type_sql(bind: SchemaBind, column: Mapping[str, Any]) -> str:
+    return column["type"].compile(dialect=bind.dialect).upper()
 
 
 def _is_default_index_option(name: str, value: Any, *, dialect_name: str) -> bool:
@@ -79,12 +101,13 @@ def _is_default_index_option(name: str, value: Any, *, dialect_name: str) -> boo
     return name.endswith("_using") and value == "btree"
 
 
-def _postgres_number_index_ready(engine: Engine) -> bool:
-    server_version = engine.dialect.server_version_info
+def _postgres_number_index_ready(bind: SchemaBind) -> bool:
+    server_version = bind.dialect.server_version_info
     nulls_not_distinct = "i.indnullsnotdistinct" if (server_version or ()) >= (15,) else "false"
     nulls_not_distinct_group = ", i.indnullsnotdistinct" if (server_version or ()) >= (15,) else ""
-    with engine.connect() as connection:
-        row = (
+
+    def read(connection: Connection) -> RowMapping | None:
+        return (
             connection.execute(
                 text(
                     "SELECT i.indisvalid, i.indisready, i.indislive, i.indisunique, "
@@ -110,6 +133,12 @@ def _postgres_number_index_ready(engine: Engine) -> bool:
             .mappings()
             .one_or_none()
         )
+
+    if isinstance(bind, Engine):
+        with bind.connect() as connection:
+            row = read(connection)
+    else:
+        row = read(bind)
     if row is None:
         return False
     actual = (
@@ -139,17 +168,47 @@ def _postgres_number_index_ready(engine: Engine) -> bool:
     return actual == expected
 
 
-def _ticket_number_schema_ready(engine: Engine) -> bool:
+def _mysql_number_index_ready(bind: SchemaBind) -> bool:
+    def read(connection: Connection) -> str | None:
+        return connection.scalar(
+            text(
+                "SELECT IS_VISIBLE FROM information_schema.statistics "
+                "WHERE table_schema = DATABASE() AND table_name = :table "
+                "AND index_name = :name"
+            ),
+            {"table": "project_tickets", "name": _TICKET_NUMBER_INDEX},
+        )
+
+    if isinstance(bind, Engine):
+        with bind.connect() as connection:
+            visible = read(connection)
+    else:
+        visible = read(bind)
+    return visible == "YES"
+
+
+def _ticket_number_schema_ready(bind: SchemaBind, *, raise_on_sql_error: bool = False) -> bool:
+    """Return whether every additive ticket-number object is usable."""
+    with query_name_scope("omnigent.project_store.inspect_ticket_number_schema"):
+        return _ticket_number_schema_ready_named(
+            bind,
+            raise_on_sql_error=raise_on_sql_error,
+        )
+
+
+def _ticket_number_schema_ready_named(
+    bind: SchemaBind, *, raise_on_sql_error: bool = False
+) -> bool:
     """Return whether every additive ticket-number object is usable."""
     try:
-        inspector = sa_inspect(engine)
+        inspector = sa_inspect(bind)
         ticket_columns = {
             column["name"]: column for column in inspector.get_columns("project_tickets")
         }
         number = ticket_columns.get("number")
-        expected_bigint = "INTEGER" if engine.dialect.name == "cockroachdb" else "BIGINT"
+        expected_bigint = "INTEGER" if bind.dialect.name == "cockroachdb" else "BIGINT"
         if number is None or (
-            _column_type_sql(engine, number),
+            _column_type_sql(bind, number),
             bool(number["nullable"]),
             number["default"],
             number.get("computed"),
@@ -166,11 +225,11 @@ def _ticket_number_schema_ready(engine: Engine) -> bool:
             return False
         index = indexes[0]
         has_nondefault_options = any(
-            not _is_default_index_option(name, value, dialect_name=engine.dialect.name)
+            not _is_default_index_option(name, value, dialect_name=bind.dialect.name)
             for name, value in (index.get("dialect_options") or {}).items()
         )
         column_sorting = index.get("column_sorting") or {}
-        if engine.dialect.name == "cockroachdb":
+        if bind.dialect.name == "cockroachdb":
             default_sorting = dict.fromkeys(_TICKET_NUMBER_INDEX_COLUMNS, ("nulls_first",))
             has_nondefault_options = has_nondefault_options or column_sorting not in (
                 {},
@@ -185,20 +244,22 @@ def _ticket_number_schema_ready(engine: Engine) -> bool:
             bool(index.get("include_columns")),
         ) != (_TICKET_NUMBER_INDEX_COLUMNS, True, False, False):
             return False
-        if engine.dialect.name == "postgresql" and not _postgres_number_index_ready(engine):
+        if bind.dialect.name == "mysql" and not _mysql_number_index_ready(bind):
+            return False
+        if bind.dialect.name == "postgresql" and not _postgres_number_index_ready(bind):
             return False
 
         counter_columns = inspector.get_columns("project_ticket_counters")
         if [column["name"] for column in counter_columns] != _TICKET_COUNTER_COLUMNS:
             return False
         expected_types = {
-            "workspace_id": _column_type_sql(engine, ticket_columns["workspace_id"]),
-            "project_id": _column_type_sql(engine, ticket_columns["project_id"]),
+            "workspace_id": _column_type_sql(bind, ticket_columns["workspace_id"]),
+            "project_id": _column_type_sql(bind, ticket_columns["project_id"]),
             "last_number": expected_bigint,
         }
         for column in counter_columns:
             if (
-                _column_type_sql(engine, column),
+                _column_type_sql(bind, column),
                 bool(column["nullable"]),
                 column["default"],
                 column.get("computed"),
@@ -219,7 +280,13 @@ def _ticket_number_schema_ready(engine: Engine) -> bool:
                 inspector.get_check_constraints("project_ticket_counters"),
             )
         )
-    except (KeyError, SQLAlchemyError, TypeError, ValueError):
+    except NoSuchTableError:
+        return False
+    except SQLAlchemyError:
+        if raise_on_sql_error:
+            raise
+        return False
+    except (KeyError, TypeError, ValueError):
         return False
 
 
@@ -366,7 +433,8 @@ class SqlAlchemyProjectStore(ProjectStore):
             may be cleaned up. None follows factory_tables_ready. A deployment
             without SQL share tables must supply a predicate that returns False.
         :param ticket_numbers_ready: Whether the additive ticket-number column,
-            unique index and counter table are ready. None detects them once.
+            unique index and counter table are ready. None detects them lazily,
+            retries failures, and caches only success.
         """
         super().__init__(storage_location)
         self._access_provider = access_provider
@@ -374,12 +442,14 @@ class SqlAlchemyProjectStore(ProjectStore):
         self._sql_grants_ready = sql_grants_ready
         self._ticket_numbers_ready = ticket_numbers_ready
         self._ticket_numbers_ready_cache: bool | None = None
-        self._deletion_readiness: ContextVar[tuple[bool, bool, bool] | None] = ContextVar(
+        self._ticket_numbers_retry_at = 0.0
+        self._ticket_numbers_last_error = False
+        self._ticket_numbers_readiness_lock = threading.Lock()
+        self._monotonic = time.monotonic
+        self._deletion_readiness: ContextVar[_DeletionReadiness | None] = ContextVar(
             "project_deletion_readiness", default=None
         )
         self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
-        if self._ticket_numbers_ready is None:
-            self._ticket_numbers_ready_cache = self._detect_ticket_numbers_ready()
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.project_store",
@@ -396,39 +466,99 @@ class SqlAlchemyProjectStore(ProjectStore):
     def factory_tables_ready(self) -> bool:
         """Return the current readiness, or this deletion's saved decision."""
         ready = self._deletion_readiness.get()
-        return self._factory_tables_ready() if ready is None else ready[0]
+        return self._factory_tables_ready() if ready is None else ready.tables
 
     def sql_grants_ready(self) -> bool:
         """Return SQL-grant readiness, or this deletion's saved decision."""
         ready = self._deletion_readiness.get()
         if ready is not None:
-            return ready[1]
+            return ready.grants
         return (
             self.factory_tables_ready()
             if self._sql_grants_ready is None
             else self._sql_grants_ready()
         )
 
-    def ticket_numbers_ready(self) -> bool:
-        """Return explicit readiness or one cached validation of the additive schema."""
+    def ticket_numbers_ready(
+        self,
+        connection: Connection | None = None,
+        *,
+        raise_on_sql_error: bool = False,
+    ) -> bool:
+        """Detect lazily, caching only a successful additive-schema validation."""
         ready = self._deletion_readiness.get()
+        if not self.factory_tables_ready():
+            if ready is not None:
+                ready.numbers = False
+            return False
+        if ready is not None and ready.numbers is not None:
+            return ready.numbers
+        with self._ticket_numbers_readiness_lock:
+            if self._ticket_numbers_ready_cache:
+                numbers_ready = True
+            else:
+                now = self._monotonic()
+                if now < self._ticket_numbers_retry_at:
+                    if raise_on_sql_error and self._ticket_numbers_last_error:
+                        raise _ticket_number_readiness_retry_error()
+                    numbers_ready = False
+                else:
+                    try:
+                        numbers_ready = bool(
+                            self._ticket_numbers_ready()
+                            if self._ticket_numbers_ready is not None
+                            else self._detect_ticket_numbers_ready(
+                                connection=connection,
+                                raise_on_sql_error=True,
+                            )
+                        )
+                    except SQLAlchemyError as exc:
+                        self._ticket_numbers_retry_at = (
+                            now + _TICKET_NUMBER_READINESS_RETRY_SECONDS
+                        )
+                        self._ticket_numbers_last_error = True
+                        if raise_on_sql_error:
+                            raise _ticket_number_readiness_retry_error() from exc
+                        numbers_ready = False
+                    else:
+                        self._ticket_numbers_last_error = False
+                        if numbers_ready:
+                            self._ticket_numbers_ready_cache = True
+                        else:
+                            self._ticket_numbers_retry_at = (
+                                now + _TICKET_NUMBER_READINESS_RETRY_SECONDS
+                            )
         if ready is not None:
-            return ready[2]
-        if self._ticket_numbers_ready is not None:
-            return self._ticket_numbers_ready()
-        return bool(self._ticket_numbers_ready_cache)
+            ready.numbers = numbers_ready
+        return numbers_ready
 
-    def _detect_ticket_numbers_ready(self) -> bool:
-        """Validate the additive ticket-number schema outside project deletion."""
-        return _ticket_number_schema_ready(self._engine)
+    def _detect_ticket_numbers_ready(
+        self,
+        connection: Connection | None = None,
+        *,
+        raise_on_sql_error: bool = False,
+    ) -> bool:
+        """Validate the additive schema when a Factory path first needs it."""
+        return _ticket_number_schema_ready(
+            self._engine if connection is None else connection,
+            raise_on_sql_error=raise_on_sql_error,
+        )
 
     @contextmanager
     def project_deletion_scope(self) -> Iterator[None]:
-        """Share both readiness decisions across the route and its worker-thread calls."""
-        tables_ready = self.factory_tables_ready()
-        grants_ready = tables_ready if self._sql_grants_ready is None else self.sql_grants_ready()
-        numbers_ready = tables_ready and self.ticket_numbers_ready()
-        token = self._deletion_readiness.set((tables_ready, grants_ready, numbers_ready))
+        """Share readiness decisions across the route and its worker-thread calls."""
+        ready = self._deletion_readiness.get()
+        if ready is None:
+            tables_ready = self.factory_tables_ready()
+            grants_ready = (
+                tables_ready if self._sql_grants_ready is None else self.sql_grants_ready()
+            )
+            ready = _DeletionReadiness(
+                tables=tables_ready,
+                grants=grants_ready,
+                numbers=False if not tables_ready else None,
+            )
+        token = self._deletion_readiness.set(ready)
         try:
             yield
         finally:
@@ -634,7 +764,16 @@ class SqlAlchemyProjectStore(ProjectStore):
             if row is None or row.user_id != user_id:
                 return False
             factory_enabled = FACTORY_CONFIG_KEY in decode_config(row.config)
-            if factory_enabled and self.factory_tables_ready():
+            factory_tables_ready = self.factory_tables_ready()
+            ticket_numbers_ready = (
+                self.ticket_numbers_ready(
+                    session.connection(),
+                    raise_on_sql_error=True,
+                )
+                if factory_enabled and factory_tables_ready
+                else False
+            )
+            if factory_enabled and factory_tables_ready:
                 from omnigent.factory.identity_store import delete_project_identities_batch
                 from omnigent.factory.seen import seen_key
                 from omnigent.factory.share_provider import (
@@ -672,7 +811,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                         SqlPreference.key == seen_key(project_id),
                     )
                 )
-            if factory_enabled and self.ticket_numbers_ready():
+            if factory_enabled and ticket_numbers_ready:
                 session.execute(
                     delete(SqlProjectTicketCounter).where(
                         SqlProjectTicketCounter.workspace_id == current_workspace_id(),

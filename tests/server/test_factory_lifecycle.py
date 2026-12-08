@@ -150,9 +150,40 @@ async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | N
 
 
 @pytest.mark.asyncio
+async def test_factory_off_server_construction_defers_number_schema_detection(
+    client_for: Any, db_uri: str
+) -> None:
+    engine = get_or_create_engine(db_uri)
+    with recorded_statements(engines=[engine]) as statements:
+        client_for("")
+    assert not any(
+        marker in sql
+        for sql in statements
+        for marker in ("project_tickets", "project_ticket_counters", "pg_index")
+    )
+
+
+@pytest.mark.asyncio
+async def test_deletion_scope_shares_number_readiness_across_worker_threads(db_uri: str) -> None:
+    reads: list[bool] = []
+
+    def numbers_ready() -> bool:
+        reads.append(True)
+        return True
+
+    projects = SqlAlchemyProjectStore(db_uri, ticket_numbers_ready=numbers_ready)
+    with projects.project_deletion_scope():
+        assert await asyncio.to_thread(projects.ticket_numbers_ready)
+        assert await asyncio.to_thread(projects.ticket_numbers_ready)
+    assert reads == [True]
+
+
+@pytest.mark.asyncio
 async def test_default_project_delete_keeps_its_statements(client_for: Any, db_uri: str) -> None:
-    _app, client = client_for("")
+    projects = SqlAlchemyProjectStore(db_uri)
+    _app, client = client_for("", project_store=projects)
     project_id = await _create_project(client)
+    assert projects.ticket_numbers_ready()
     engine = get_or_create_engine(db_uri)
     with engine.begin() as connection:
         connection.execute(
@@ -184,6 +215,7 @@ async def test_project_delete_reads_table_readiness_once(
 ) -> None:
     reads: list[bool] = []
     sql_reads: list[bool] = []
+    number_reads: list[bool] = []
 
     def ready() -> bool:
         value = initially_ready if not reads else not initially_ready
@@ -195,8 +227,16 @@ async def test_project_delete_reads_table_readiness_once(
         sql_reads.append(value)
         return value
 
+    def numbers_ready() -> bool:
+        value = not number_reads
+        number_reads.append(value)
+        return value
+
     projects = SqlAlchemyProjectStore(
-        db_uri, factory_tables_ready=ready, sql_grants_ready=sql_ready
+        db_uri,
+        factory_tables_ready=ready,
+        sql_grants_ready=sql_ready,
+        ticket_numbers_ready=numbers_ready,
     )
     provider = DefaultProjectAccessProvider()
     notified: list[str] = []
@@ -227,6 +267,7 @@ async def test_project_delete_reads_table_readiness_once(
     assert notified == [project_id]
     assert reads == [initially_ready]
     assert sql_reads == [initially_sql_ready]
+    assert number_reads == ([True] if initially_ready else [])
     assert cleaned == ([project_id] if initially_ready else [])
     assert statements
     tables = {

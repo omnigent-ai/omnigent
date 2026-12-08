@@ -936,17 +936,24 @@ def test_ticket_numbers_are_atomic_project_local_and_never_reused(
     assert sorted(ticket.number for ticket in created) == list(range(1, 9))
     assert _create(store, other).number == 1
 
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.delete(SqlProjectTicketCounter).where(SqlProjectTicketCounter.project_id == project)
+        )
+    recovered = _create(store, project)
+    assert recovered.number == 9
+
     highest = max(created, key=lambda ticket: ticket.number)
     assert store.delete_ticket(project, highest.id)
     replacement = _create(store, project)
-    assert replacement.number == 9
+    assert replacement.number == 10
     assert store.get_ticket_by_number(project, highest.number) is None
     assert store.get_ticket_by_number(project, replacement.number) == replacement
     assert store.get_ticket_by_number(other, replacement.number) is None
 
     while store.delete_project_ticket_batch(project)["remaining"]:
         pass
-    assert _create(store, project).number == 10
+    assert _create(store, project).number == 11
 
 
 def test_runtime_honors_ticket_number_schema_readiness(db_uri: str, project: str) -> None:
@@ -1010,6 +1017,21 @@ def test_ticket_number_range_fails_before_ticket_or_event_write(store: Any, proj
     assert store.get_ticket(project, first.id).number == first.number
 
 
+def test_corrupt_ticket_number_state_is_a_server_error(service: Any) -> None:
+    factory, owner = service
+    filed = tickets.create_ticket(factory, owner, title="First")
+    with factory.tickets._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketCounter)
+            .where(SqlProjectTicketCounter.project_id == owner.project.id)
+            .values(last_number=-1)
+        )
+    with pytest.raises(OmnigentError) as raised:
+        tickets.create_ticket(factory, owner, title="Blocked by corrupted state")
+    assert raised.value.code == ErrorCode.INTERNAL_ERROR
+    assert factory.tickets.get_ticket(owner.project.id, filed["id"]) is not None
+
+
 def test_ticket_number_backfill_is_bounded_ordered_and_resumable(store: Any, project: str) -> None:
     """Guards restart-safe legacy assignment without an unbounded NULL scan."""
     created = [_create(store, project, str(index)) for index in range(5)]
@@ -1024,8 +1046,8 @@ def test_ticket_number_backfill_is_bounded_ordered_and_resumable(store: Any, pro
         )
 
     # Let selection finish, then cross the deadline between per-row writes.
-    clock = iter((0.0, 0.0, 0.0, 0.0, 0.0, 2.0))
-    store._monotonic = lambda: next(clock)
+    ticks = [0.0, 0.0, 0.0, 0.0, 0.0, 2.0]
+    store._monotonic = lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0]
     first = store.backfill_ticket_numbers(project, limit=5)
     assert (first.scanned, first.assigned) == (1, 1)
     assert first.next_cursor is not None
@@ -1454,6 +1476,8 @@ def test_failed_seals_leave_no_partial_writes(
                 SqlProjectTicketEvent.project_id == project,
             )
         ) == len(history.items)
+    if operation == "create":
+        assert _create(store, project).number == before.number + 1
 
 
 @pytest.mark.asyncio

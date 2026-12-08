@@ -102,7 +102,6 @@ from omnigent.factory.ticket_store import (
     FILTER_NULL,
     RELATED_IDS_MAX,
     TICKET_EVENT_CAP,
-    TICKET_NUMBER_MAX,
     TICKET_PAGE_MAX,
     Ticket,
     TicketChange,
@@ -110,6 +109,7 @@ from omnigent.factory.ticket_store import (
     TicketEventCapError,
     TicketFilter,
     TicketNumberConflictError,
+    TicketNumberCorruptionError,
     TicketNumberExhaustedError,
     TicketSession,
     TicketStoreError,
@@ -202,6 +202,10 @@ def _store_errors(cap_hint: str = "") -> Iterator[None]:
         raise OmnigentError(f"{exc}{cap_hint}", code=ErrorCode.CONFLICT) from exc
     except (TicketNumberConflictError, TicketNumberExhaustedError) as exc:
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+    except TicketNumberCorruptionError as exc:
+        raise OmnigentError(
+            "Ticket numbering is unavailable", code=ErrorCode.INTERNAL_ERROR
+        ) from exc
     except TicketStoreError as exc:
         raise _invalid(str(exc)) from exc
 
@@ -1393,8 +1397,6 @@ def get_ticket_by_number(
     if matched is None:
         raise _ticket_not_found()
     number = int(matched.group(1))
-    if number > TICKET_NUMBER_MAX:
-        raise _ticket_not_found()
     ticket = factory.tickets.get_ticket_by_number(caller.project.id, number)
     if ticket is None:
         raise _ticket_not_found()

@@ -197,6 +197,10 @@ class TicketNumberConflictError(TicketStoreError):
     """A ticket number collided with the database uniqueness invariant."""
 
 
+class TicketNumberCorruptionError(TicketStoreError):
+    """Stored ticket-number state violates the application invariant."""
+
+
 class TicketNumberExhaustedError(TicketStoreError):
     """A project's permanent ticket-number range is exhausted."""
 
@@ -607,7 +611,7 @@ def _lock_ticket_counter(session: Session, project_id: str) -> SqlProjectTicketC
         or lowest < 1
         or highest > TICKET_NUMBER_MAX
     ):
-        raise TicketStoreError("an existing ticket number is invalid")
+        raise TicketNumberCorruptionError("an existing ticket number is invalid")
     counter = SqlProjectTicketCounter(
         workspace_id=key[0], project_id=project_id, last_number=highest or 0
     )
@@ -620,7 +624,7 @@ def _check_ticket_number_capacity(counter: SqlProjectTicketCounter, count: int) 
     """Validate a requested reservation before any ticket write."""
     current = counter.last_number
     if type(current) is not int or current < 0 or current > TICKET_NUMBER_MAX:
-        raise TicketStoreError("ticket number counter is invalid")
+        raise TicketNumberCorruptionError("ticket number counter is invalid")
     if count < 1 or current > TICKET_NUMBER_MAX - count:
         raise TicketNumberExhaustedError("ticket number range is exhausted")
 
@@ -997,7 +1001,7 @@ class SqlAlchemyProjectTicketStore:
                 and (type(row.number) is not int or not 1 <= row.number <= TICKET_NUMBER_MAX)
                 for row in page
             ):
-                raise TicketStoreError("an existing ticket number is invalid")
+                raise TicketNumberCorruptionError("an existing ticket number is invalid")
             if not page:
                 return TicketNumberBackfillProgress(0, 0, None)
             candidates = [row.id for row in page if row.number is None]
