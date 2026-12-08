@@ -1,6 +1,7 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
+import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
@@ -539,6 +540,13 @@ export const factoryKeys = {
 
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
+  manager_task_id?: string;
+  retiring_manager_task_id?: string;
+  created_manager_task_id?: string | null;
+  desired_state?: "active" | "paused";
+  manager_operation_pending?: boolean;
+  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_reason?: string;
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -596,18 +604,25 @@ function query(
 
 export { request as factoryRequest };
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await authenticatedFetch(path, init);
+async function request<T>(path: string, init?: RequestInit, managerSetup = false): Promise<T> {
+  const res =
+    managerSetup && init
+      ? await managerSetupFetch(path, init)
+      : await authenticatedFetch(path, init);
   if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as T;
 }
 
-function send<T>(path: string, method: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    managerSetup,
+  );
 }
 
 export interface TicketOwnerChange {
@@ -775,7 +790,33 @@ export function listSlackLinks(
 
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
-  return send(projectPath(projectId, "/slack/links"), "POST", link);
+  return send(projectPath(projectId, "/slack/links"), "POST", link, true);
+}
+
+/** Repair the owner's automation for a linked Slack channel. */
+export function repairSlackManager(projectId: string, linkId: string): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Change the desired watcher state through its owning channel link. */
+export function setSlackWatcherPaused(
+  projectId: string,
+  linkId: string,
+  paused: boolean,
+): Promise<SlackLink> {
+  return send(
+    projectPath(
+      projectId,
+      `/slack/links/${encodeURIComponent(linkId)}/${paused ? "pause" : "resume"}`,
+    ),
+    "POST",
+    {},
+  );
 }
 
 /** Unlink a Slack channel from a Factory project (owner only). */

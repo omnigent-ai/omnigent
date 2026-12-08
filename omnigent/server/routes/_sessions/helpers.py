@@ -1865,6 +1865,8 @@ def _targeted_elicitation_event(
 def _ancestor_session_ids(
     conv_store: ConversationStore,
     session_id: str,
+    *,
+    roots: dict[str, str] | None = None,
 ) -> list[str]:
     """
     Return ancestor session ids for a session, nearest parent first.
@@ -1872,12 +1874,16 @@ def _ancestor_session_ids(
     :param conv_store: Store used to read conversation parent links.
     :param session_id: Session to walk upward from, e.g.
         ``"conv_child123"``.
+    :param roots: When given, receives the ``root_conversation_id`` of
+        each session the walk reads, keyed by the id it was read under.
     :returns: Ancestor ids in parent-to-root order. Empty when the
         session is top-level or missing.
     """
     ancestors: list[str] = []
     seen = {session_id}
     current = conv_store.get_conversation(session_id)
+    if roots is not None and current is not None:
+        roots[session_id] = current.root_conversation_id
     while current is not None and current.parent_conversation_id is not None:
         parent_id = current.parent_conversation_id
         if parent_id in seen:
@@ -1885,6 +1891,8 @@ def _ancestor_session_ids(
         ancestors.append(parent_id)
         seen.add(parent_id)
         current = conv_store.get_conversation(parent_id)
+        if roots is not None and current is not None:
+            roots[parent_id] = current.root_conversation_id
     return ancestors
 
 
@@ -1907,7 +1915,11 @@ def _publish_elicitation_request_to_ancestors(
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
     """
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id)
+    roots: dict[str, str] = {}
+    ancestor_ids = _ancestor_session_ids(conv_store, session_id, roots=roots)
+    # A recorded root lets snapshots of other trees skip a pending session unread.
+    if session_id in roots:
+        pending_elicitations.record_root(session_id, roots[session_id])
     if not ancestor_ids:
         return
     elicitation_id = event.get("elicitation_id")
@@ -1922,6 +1934,8 @@ def _publish_elicitation_request_to_ancestors(
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
         for ancestor_id in ancestor_ids:
             session_stream.publish(ancestor_id, mirrored)
+            if ancestor_id in roots:
+                pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
 
 
 def _publish_elicitation_resolved_to_ancestors(
@@ -1970,7 +1984,8 @@ def _pending_elicitation_snapshot_for_session(
 
     Descendants are found by walking up from the sessions that have a
     prompt, so the database work follows their depth rather than the
-    size of the snapshotted session's tree.
+    size of the snapshotted session's tree. Pending sessions recorded
+    under another root are skipped without a read.
 
     :param conv_store: Store used to read the pending sessions' ancestors.
     :param conv: Session conversation being snapshotted.
@@ -1982,6 +1997,14 @@ def _pending_elicitation_snapshot_for_session(
         session_id
         for session_id in pending_elicitations.pending_session_ids()
         if session_id != conv.id
+    ]
+    # A session's root never changes, so one recorded under another root would
+    # fail the walk's root check below; skip it before the walk reads it.
+    roots = pending_elicitations.roots_for(other_pending)
+    other_pending = [
+        session_id
+        for session_id in other_pending
+        if session_id not in roots or roots[session_id] == conv.root_conversation_id
     ]
     if not other_pending:
         return events

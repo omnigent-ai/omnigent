@@ -1531,24 +1531,28 @@ def _pr_status_before(
         data = _pr_json(root, reference, _PR_STATUS_FIELDS)
         if data is None:
             return None, _gh_timed_out.get()
+    return _pr_status(data), False
+
+
+def _pr_status(data: dict[str, Any]) -> PullRequestStatus:
+    """The title, state and draft flag of a ``gh pr view`` answer that asked for them."""
     state = data.get("state")
-    return (
-        PullRequestStatus(
-            title=_pr_title(data),
-            state=state if state in ("OPEN", "MERGED", "CLOSED") else None,
-            is_draft=data.get("isDraft") is True,
-        ),
-        False,
+    return PullRequestStatus(
+        title=_pr_title(data),
+        state=state if state in ("OPEN", "MERGED", "CLOSED") else None,
+        is_draft=data.get("isDraft") is True,
     )
 
 
-def _verify_pr_access(root: str, reference: PullRequestRef) -> None:
-    """Raise unless ``gh`` on the host can read the PR.
+def _verify_pr_access(root: str, reference: PullRequestRef) -> PullRequestStatus:
+    """Raise unless ``gh`` on the host can read the PR; return its title and state.
 
     :raises ValueError: When ``gh`` cannot read it.
     """
-    if _pr_json(root, reference, "number,url") is None:
+    data = _pr_json(root, reference, f"number,url,{_PR_STATUS_FIELDS}")
+    if data is None:
         raise ValueError("Cannot access this pull request using gh on the host")
+    return _pr_status(data)
 
 
 def _adopt_workspace_account(root: str, reference: PullRequestRef) -> None:

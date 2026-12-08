@@ -5504,11 +5504,16 @@ class HeartbeatEvent(_SSEEventBase):
         ``None`` before any user-visible event has fired (first
         heartbeat of the turn, before deltas land), or when the
         producer chose not to populate it.
+    :param input_held: ``True`` when the turn held its input before
+        handing it to the agent since the previous heartbeat (e.g. while
+        Codex is still starting), so the server keeps waiting for the
+        input's transcript receipt. ``None`` otherwise.
     """
 
     type: Literal["response.heartbeat"]
     server_time: str | None = None
     last_event_seq: int | None = None
+    input_held: bool | None = None
 
 
 class SessionHeartbeatEvent(_SSEEventBase):

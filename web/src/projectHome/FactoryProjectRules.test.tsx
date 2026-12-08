@@ -16,10 +16,16 @@ const settings: FactorySettings = {
   stages: { stages: [] },
   permission_level: LEVEL_READ,
 };
+const execCommandDescriptor = Object.getOwnPropertyDescriptor(document, "execCommand");
 
 afterEach(() => {
   toast.dismiss();
   vi.unstubAllGlobals();
+  if (execCommandDescriptor) {
+    Object.defineProperty(document, "execCommand", execCommandDescriptor);
+  } else {
+    delete (document as { execCommand?: unknown }).execCommand;
+  }
 });
 
 function Location() {
@@ -75,6 +81,9 @@ it.each([false, true])(
   "copies the access deep link with clipboard rejection=%s",
   async (reject) => {
     let copied = "";
+    if (reject) {
+      Object.defineProperty(document, "execCommand", { configurable: true, value: () => false });
+    }
     vi.stubGlobal("navigator", {
       clipboard: {
         async writeText(value: string) {

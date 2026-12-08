@@ -2016,6 +2016,14 @@ def create_app(
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.start()
+        # Files staged for terminals: dead terminals' at start, then anything stale hourly.
+        from omnigent.process_logging import data_dir
+        from omnigent.terminals.file_staging import run_terminal_file_sweeper
+
+        app.state.terminal_file_sweeper = asyncio.create_task(
+            run_terminal_file_sweeper(_terminal_registry, data_dir=data_dir()),
+            name="runner-terminal-file-sweeper",
+        )
         if not host_owns_global_cleanup:
             from omnigent.harnesses.codex_native.process_registry import (
                 reconcile_codex_native_process_registry,
@@ -2048,6 +2056,11 @@ def create_app(
             _launch_reaper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await _launch_reaper
+        _file_sweeper = getattr(app.state, "terminal_file_sweeper", None)
+        if _file_sweeper is not None:
+            _file_sweeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _file_sweeper
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.shutdown()

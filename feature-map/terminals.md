@@ -51,10 +51,16 @@ reattach when the session moves to another host.
   runs on this computer's host are typed as their own paths, files and folders
   alike, as escaped shell words with no Enter; the drop cue says "Drop to add the
   path". Elsewhere (a session on another host, a session with no host, a pasted
-  file, the browser, Windows, or an older desktop app) the page says the file
-  wasn't added and points to the chat. Text pastes are unchanged, including a
-  copy that carries text beside an image (spreadsheet cells, rich text). With the
-  flag off every gesture behaves as before.
+  file, the browser, or an older desktop app) up to 10 files are sent one at a
+  time to the terminal's host, staged there owner-only, and their staged paths
+  typed the same way; the drop cue says "Drop to add the file", and a progress
+  notice offers Cancel. Unsandboxed shells stage under the data dir's
+  `omnigent-terminal-files/`, sandboxed ones under their own private directory,
+  and a sandbox without one is refused. Staged files go when the shell closes or
+  exits. Folders, more than 10 files, files over 10 MB, Windows hosts and
+  refused types get a notice instead. Text pastes are unchanged, including a copy that carries text
+  beside an image (spreadsheet cells, rich text). With the flag off every gesture
+  behaves as before.
 
 ## How to get to it (user POV)
 
@@ -235,16 +241,19 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   opens beside them.
 - **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
   file with its name as text, pastes cells beside an image, and drops a file on a
-  real shell with
-  the flag on and off, and reads what the shell received. Unit tests cover the drop
-  on the agent terminal not reaching the chat composer. A third journey gives the
+  real shell with the flag on and off, and reads what the shell received: with
+  the flag on, each file's escaped staged path, a 0600 file that the session's
+  files list doesn't show, removed when the shell closes. Unit tests cover the
+  drop on the agent terminal not reaching the chat composer. A third journey gives the
   page a desktop bridge that answers a path with spaces, a quote and shell syntax,
   and checks a real shell reads the typed word back as that exact path.
   `web/electron/e2e/desktop_terminal_local_paths.e2e.js` drags a file and a folder
   onto the real desktop shell and checks main answers their own paths. A real
   Finder drag isn't automated: in the desktop app with the flag on, drag a file
   from Finder onto a shell of a session on this Mac and expect its escaped path at
-  the prompt; for a session on another host, expect the notice.
+  the prompt. For a session on another host, expect "Adding file" with a
+  percentage and Cancel, then the staged path at the prompt; Cancel before it
+  finishes types nothing. With the flag off, expect neither.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
   coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,
