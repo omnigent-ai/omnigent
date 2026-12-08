@@ -4535,7 +4535,9 @@ async def test_factory_role_keepalive_gates(
     from omnigent.stores.project_store.sqlalchemy_store import encode_config
 
     project_config = factory.project(pid).config
-    project_config["factory"]["auto_start_roles"] = sorted({LEAD_IDENTITY_UUID, _role})
+    project_config.setdefault("factory", {})["auto_start_roles"] = sorted(
+        {LEAD_IDENTITY_UUID, _role}
+    )
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
             sa.update(SqlProject)
