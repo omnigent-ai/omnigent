@@ -132,6 +132,8 @@ _LANES = (
 )
 #: Retry window for immediate comments and review handoffs.
 PENDING_MAX_AGE_SECONDS = 24 * 3600
+HANDOFF_SAVE_GRACE_SECONDS = 3600
+DELIVERY_TIMEOUT_SECONDS = 600
 #: Most comments relayed on one ticket in review per window, so two agents can't loop.
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
@@ -281,6 +283,7 @@ class FactoryNotifications:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._delivery_tasks: set[asyncio.Task[bool | None]] = set()
         self._stops: list[Callable[[], None]] = []
         self._enabled: Callable[[], bool] = lambda: True
 
@@ -307,6 +310,13 @@ class FactoryNotifications:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
+        for task in tuple(self._delivery_tasks):
+            task.cancel()
+
+    def _delivery_finished(self, task: asyncio.Task[bool | None]) -> None:
+        self._delivery_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     async def _run(self) -> None:
         while True:
@@ -784,13 +794,30 @@ class FactoryNotifications:
             taken: list[_Delivery] = []
             pending = False
             for delivery in tier:
-                accepted = await self._deliver(
-                    delivery.session,
-                    delivery.text,
-                    actor=actor,
-                    stable_id=delivery_id(event, delivery.session.id),
-                    automatic=plan.automatic,
+                if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+                    return None
+                attempt = asyncio.create_task(
+                    self._deliver(
+                        delivery.session,
+                        delivery.text,
+                        actor=actor,
+                        stable_id=delivery_id(event, delivery.session.id),
+                        automatic=plan.automatic,
+                    )
                 )
+                self._delivery_tasks.add(attempt)
+                attempt.add_done_callback(self._delivery_finished)
+                try:
+                    accepted = await asyncio.wait_for(
+                        asyncio.shield(attempt),
+                        timeout=DELIVERY_TIMEOUT_SECONDS,
+                    )
+                except TimeoutError:
+                    _logger.warning("Ticket event delivery timed out for %s", event.id)
+                    accepted = None
+                finally:
+                    if not attempt.done():
+                        attempt.cancel()
                 if accepted is None:
                     pending = True
                 elif accepted:
@@ -807,25 +834,39 @@ class FactoryNotifications:
                 return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
         return None
 
-    async def _expired_handoff(self, project: Project, event: TicketEvent) -> int:
+    async def _expired_handoff(self, project: Project, event: TicketEvent) -> int | None:
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
             return NOTIFICATION_SKIPPED
-        handoff = event.payload.get(HANDOFF_PAYLOAD_KEY, {})
-        try:
+
+        def recover_state(current: TicketEvent) -> int:
+            handoff = current.payload.get(HANDOFF_PAYLOAD_KEY, {})
             for session_id in handoff.get("pending", []):
-                if await asyncio.to_thread(
-                    self._runtime.notification_input_saved,
+                if self._runtime.notification_input_saved(
                     project,
                     session_id,
-                    delivery_id(event, session_id),
+                    delivery_id(current, session_id),
                 ):
                     return NOTIFICATION_AWAITING_WORKER
+            if (
+                handoff.get("pending")
+                and self._clock() - current.created_at
+                < PENDING_MAX_AGE_SECONDS + HANDOFF_SAVE_GRACE_SECONDS
+            ):
+                return NOTIFICATION_HANDOFF_PENDING
+            # A database save stuck past the grace can still land after settlement;
+            # its reply then goes to agents instead of the person.
+            return NOTIFICATION_QUEUED if handoff.get("answered") else NOTIFICATION_SKIPPED
+
+        try:
+            await asyncio.to_thread(
+                self._runtime.tickets.recover_notification_handoff, event, recover_state
+            )
         except EnvelopeWorkspaceError:
             raise
         except (SQLAlchemyError, ValueError, EnvelopeDecodeError, EnvelopeCipherUnavailableError):
             _logger.warning("Expired handoff receipt unavailable for event %s", event.id)
             return NOTIFICATION_HANDOFF_PENDING
-        return NOTIFICATION_QUEUED if handoff.get("answered") else NOTIFICATION_SKIPPED
+        return None
 
     async def _coalesce_creation(
         self, project: Project, event: TicketEvent

@@ -1119,6 +1119,8 @@ async def test_event_cap_provenance_is_private_and_does_not_route_notifications(
         "worker-expired",
         "worker-expired-inflight",
         "worker-expires-during-delivery",
+        "worker-first-save-inflight",
+        "worker-dead-claim",
         "router-window",
     ],
 )
@@ -1143,6 +1145,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         "router-legacy-inflight",
     )
     worker_inflight = recovery in ("worker-expired-inflight", "worker-expires-during-delivery")
+    first_save = recovery in ("worker-first-save-inflight", "worker-dead-claim")
     extra_worker = board.role(project, "Tester").active_session_id if worker_inflight else None
     if legacy_inflight:
         monkeypatch.setattr(ticket_store, "now_epoch", lambda: 1_800_000_000)
@@ -1192,6 +1195,17 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     async def remote(session: Any, text: str, **options: Any) -> bool | None:
         if session.id == responder:
+            if first_save:
+                claimed.set()
+                try:
+                    await allow_recovery.wait()
+                except asyncio.CancelledError:
+                    if recovery != "worker-dead-claim":
+                        raise
+                    await allow_recovery.wait()
+                    return None
+                await save_input(session, text, options)
+                return True
             if (
                 recovery
                 in (
@@ -1250,6 +1264,57 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     monkeypatch.setattr(receiver, "run_pass", scan)
     try:
+        if first_save:
+            if recovery == "worker-dead-claim":
+                monkeypatch.setattr(notifications, "DELIVERY_TIMEOUT_SECONDS", 0.01)
+            board.comment(project, ticket, "Please continue")
+            writer_task = asyncio.create_task(writer.run_pass())
+            await asyncio.wait_for(claimed.wait(), 2)
+            pending = board.factory.tickets.first_event(project.id, ticket, "comment")
+            assert pending is not None
+            assert pending.notification_state == NOTIFICATION_HANDOFF_PENDING
+            assert other.conversations.list_pending_inputs(responder) == []
+            if recovery == "worker-dead-claim":
+                finished, _ = await asyncio.wait({writer_task}, timeout=2)
+                assert writer_task in finished
+            receiver._clock = lambda: pending.created_at + notifications.PENDING_MAX_AGE_SECONDS
+            await original_pass()
+            assert other.sent.to() == []
+            assert other.conversations.list_pending_inputs(responder) == []
+            if recovery == "worker-dead-claim":
+                assert other.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+                receiver._clock = lambda: (
+                    pending.created_at
+                    + notifications.PENDING_MAX_AGE_SECONDS
+                    + notifications.HANDOFF_SAVE_GRACE_SECONDS
+                )
+                await original_pass()
+                assert other.states(project, ticket) == [NOTIFICATION_SKIPPED]
+                assert not board.factory.tickets.set_notification_state(
+                    pending,
+                    NOTIFICATION_AWAITING_WORKER,
+                    expected=NOTIFICATION_HANDOFF_PENDING,
+                )
+                assert not other.factory.tickets.awaiting_worker(
+                    project.id, ticket, session_id=responder
+                )
+                assert other.conversations.list_pending_inputs(responder) == []
+                return
+            writer._clock = receiver._clock
+            allow_recovery.set()
+            await asyncio.wait_for(writer_task, 2)
+            [saved] = other.conversations.list_pending_inputs(responder)
+            assert saved.id == notifications.delivery_id(pending, responder)
+            reply = other.comment(project, ticket, "The work is complete.", by=responder)
+            assert reply["payload"]["audience"] == "human"
+            settled = other.factory.tickets.notification_event(pending)
+            assert settled is not None and settled.notification_state == NOTIFICATION_QUEUED
+            assert not other.factory.tickets.awaiting_worker(
+                project.id, ticket, session_id=responder
+            )
+            stored = other.factory.tickets.get_ticket(project.id, ticket)
+            assert stored is not None and stored.latest_update == "The work is complete."
+            return
         if recovery in (
             "worker-expired",
             "worker-expired-inflight",
@@ -1450,6 +1515,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
             await asyncio.gather(writer_task, return_exceptions=True)
             assert len(other.conversations.list_pending_inputs(responder)) == expected_messages
     finally:
+        allow_recovery.set()
         if writer_task is not None:
             writer_task.cancel()
             await asyncio.gather(writer_task, return_exceptions=True)

@@ -2050,6 +2050,20 @@ class SqlAlchemyProjectTicketStore:
             self._session_immediate, "cleanup_ticket_notification_batches", write
         )
 
+    def recover_notification_handoff(
+        self,
+        event: TicketEvent | PendingNotification,
+        recover_state: Callable[[TicketEvent], int],
+    ) -> bool:
+        """Resolve a pending handoff from its readable receipts under its event-row lock."""
+        return self._set_notification_handoff(
+            event,
+            NOTIFICATION_HANDOFF_PENDING,
+            expected_states=(NOTIFICATION_HANDOFF_PENDING,),
+            worker_session_ids=None,
+            recover_state=recover_state,
+        )
+
     def _set_notification_handoff(
         self,
         event: TicketEvent | PendingNotification,
@@ -2057,6 +2071,7 @@ class SqlAlchemyProjectTicketStore:
         *,
         expected_states: tuple[int, ...] | None,
         worker_session_ids: Sequence[str] | None,
+        recover_state: Callable[[TicketEvent], int] | None = None,
     ) -> bool:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification handoff requires its workspace scope")
@@ -2072,6 +2087,8 @@ class SqlAlchemyProjectTicketStore:
                 expected_states is not None and row.notification_state not in expected_states
             ):
                 return False
+            next_state = recover_state(_event(row, self._session_ids)) if recover_state else state
+            _require_state(next_state)
             if worker_session_ids is not None:
                 if state != NOTIFICATION_HANDOFF_PENDING:
                     raise TicketStoreError("worker sessions require a pending handoff")
@@ -2085,12 +2102,12 @@ class SqlAlchemyProjectTicketStore:
                     },
                 }
             handoff = row.payload.get(HANDOFF_PAYLOAD_KEY)
-            if state == NOTIFICATION_AWAITING_WORKER and (
+            if next_state == NOTIFICATION_AWAITING_WORKER and (
                 handoff is not None and not handoff.get("pending")
             ):
                 row.notification_state = NOTIFICATION_QUEUED
             else:
-                row.notification_state = state
+                row.notification_state = next_state
             flush_envelope_rows(session)
             return True
 
