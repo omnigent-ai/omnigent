@@ -48,6 +48,7 @@ from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
 )
 from omnigent.telemetry.surface import resolve_session_surface
 from omnigent.tools.browser_agent_tools import (
@@ -62,6 +63,7 @@ _ID_MAX_CHARS = 64
 _ROLE_START_WAIT = 40.0
 ROLE_LIFECYCLE_LABEL_KEYS = (
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     CLOSED_LABEL_KEY,
     "omnigent.last_task_error_code",
@@ -99,11 +101,17 @@ async def _ready_role_session(
         )
 
     try:
-        selected = await factory.wait_identity_session_ready(started.session_id)
+        selected = await factory.wait_identity_session_ready(
+            started.session_id, label_keys=ROLE_LIFECYCLE_LABEL_KEYS
+        )
     except OmnigentError as exc:
         if exc.code == ErrorCode.CONFLICT:
             selected = (
-                await asyncio.to_thread(factory._sessions.get_conversation, started.session_id)
+                await asyncio.to_thread(
+                    factory._sessions.get_conversation,
+                    started.session_id,
+                    label_keys=ROLE_LIFECYCLE_LABEL_KEYS,
+                )
                 if factory._sessions is not None
                 else None
             )
@@ -381,7 +389,7 @@ async def _start_identity_session(
         )
         # Legacy public creates and continuations share pending-start cleanup.
         # Finish it outside the role lock because it may write the session store.
-        factory.live_identity_session(project, identity)
+        factory.live_identity_session(project, identity, label_keys=ROLE_LIFECYCLE_LABEL_KEYS)
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
@@ -511,7 +519,9 @@ async def _start_identity_session(
 
     def resolve_settings() -> tuple[IdentityStart, Agent | None] | None:
         existing = (
-            factory._sessions.get_conversation(snapshot.active_session_id)
+            factory._sessions.get_conversation(
+                snapshot.active_session_id, label_keys=ROLE_LIFECYCLE_LABEL_KEYS
+            )
             if factory._sessions is not None and snapshot.active_session_id is not None
             else None
         )
@@ -551,7 +561,9 @@ async def _start_identity_session(
             from_agent=caller.source_session_id is not None,
         )
         existing = (
-            factory._sessions.get_conversation(identity.active_session_id)
+            factory._sessions.get_conversation(
+                identity.active_session_id, label_keys=ROLE_LIFECYCLE_LABEL_KEYS
+            )
             if factory._sessions is not None and identity.active_session_id is not None
             else None
         )

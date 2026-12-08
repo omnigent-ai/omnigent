@@ -1071,7 +1071,16 @@ class FactoryRuntime:
         return self.live_identity_session(project, router, read_only=True)
 
     def live_identity_session(
-        self, project: Project, identity: ProjectIdentity, *, read_only: bool = False
+        self,
+        project: Project,
+        identity: ProjectIdentity,
+        *,
+        read_only: bool = False,
+        label_keys: tuple[str, ...] | None = (
+            PROJECT_IDENTITY_LABEL_KEY,
+            PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            CLOSED_LABEL_KEY,
+        ),
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
         deleted, archived or closed, and still in the project under its label.
@@ -1082,12 +1091,7 @@ class FactoryRuntime:
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = self._sessions.get_conversation(
-            identity.active_session_id,
-            label_keys=(
-                PROJECT_IDENTITY_LABEL_KEY,
-                PROJECT_IDENTITY_PENDING_LABEL_KEY,
-                CLOSED_LABEL_KEY,
-            ),
+            identity.active_session_id, label_keys=label_keys
         )
         if session is None:
             return None
@@ -1165,11 +1169,15 @@ class FactoryRuntime:
                 code=ErrorCode.CONFLICT,
             )
 
-    async def wait_identity_session_ready(self, session_id: str) -> Conversation:
+    async def wait_identity_session_ready(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation:
         """Wait for a cross-replica reservation to leave rollback-sensitive creation."""
         deadline = asyncio.get_running_loop().time() + 10
         while self._sessions is not None:
-            session = await asyncio.to_thread(self._sessions.get_conversation, session_id)
+            session = await asyncio.to_thread(
+                self._sessions.get_conversation, session_id, label_keys=label_keys
+            )
             if (
                 session is None
                 or session.archived

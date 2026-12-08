@@ -628,11 +628,11 @@ async def _require_archive_teardown_replica(
     host_store = getattr(request.app.state, "host_store", None)
     if host_registry is None or host_store is None:
         return
-    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id, label_keys=())
     if conv is None or conv.runner_id is None:
         return
     # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
-    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store)
+    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store, label_keys=())
     if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
     host_id = owner.host_id
@@ -4461,7 +4461,7 @@ def register_core_routes(
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store, label_keys=()
         )
         await _require_archive_teardown_replica(request, session_id, conversation_store)
         if not await _set_session_archived(

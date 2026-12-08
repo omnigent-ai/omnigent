@@ -4555,6 +4555,8 @@ async def test_factory_role_keepalive_gates(
                 "omnigent.last_task_error_runner_id",
             }
             projected: list[set[Any]] = []
+            watched = {session.id}
+            unrestricted: list[str] = []
 
             def record_labels(_connection, _cursor, statement, parameters, *_args):
                 if (
@@ -4571,6 +4573,16 @@ async def test_factory_role_keepalive_gates(
                         else value
                         for value in raw
                     }
+                    if watched & values:
+                        normalized = statement.replace('"', "").replace("`", "").lower()
+                        if not any(
+                            predicate in normalized
+                            for predicate in (
+                                "conversation_labels.key in (",
+                                "conversation_labels.key =",
+                            )
+                        ):
+                            unrestricted.append(statement)
                     if lifecycle <= values:
                         projected.append(values)
 
@@ -4583,19 +4595,39 @@ async def test_factory_role_keepalive_gates(
             try:
                 factory.wake_role_sessions(pid)
                 await keeper.run_pass()
+                assert not unrestricted, unrestricted
                 assert sum(session.id in values for values in projected) >= 1
+                retained = store.create_conversation(project_id=pid, labels=labels)
+                store.update_conversation(retained.id, archived=True)
+                store.set_labels(retained.id, {ARCHIVED_AT_LABEL_KEY: str(time.time() - 60)})
+                watched.add(retained.id)
+                factory.identities.set_active_session(pid, _role, retained.id)
+                clock = [factory._monotonic()]
+                monkeypatch.setattr(factory, "_monotonic", lambda: clock[0])
+                factory.wake_role_sessions(pid)
+                await keeper.run_pass()
+                clock[0] += 61
+                factory.wake_role_sessions(pid)
+                await keeper.run_pass()
+                assert not unrestricted, unrestricted
+                replacement = factory.identities.get_identity(pid, _role).active_session_id
+                assert replacement and replacement != retained.id
+                factory.identities.set_active_session(pid, _role, session.id)
                 projected.clear()
                 resumed = await _start(client, pid, _role)
                 assert resumed.status_code == 200, resumed.text
+                assert not unrestricted, unrestricted
                 assert sum(session.id in values for values in projected) >= 1
                 stranded = store.create_conversation(
                     project_id=pid, agent_id=NATIVE_AGENT_ID, labels=labels
                 )
+                watched.add(stranded.id)
                 app.state.permission_store.grant(ALICE, stranded.id, LEVEL_OWNER)
                 factory.identities.set_active_session(pid, _role, stranded.id)
                 projected.clear()
                 replaced = await _start(client, pid, _role)
                 assert replaced.status_code == 200, replaced.text
+                assert not unrestricted, unrestricted
                 assert sum(stranded.id in values for values in projected) >= 2
             finally:
                 sa.event.remove(sa.Engine, "before_cursor_execute", record_labels)
