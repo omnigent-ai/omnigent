@@ -36,7 +36,7 @@ class _Browser:
         self._next = 0
         self.create("about:blank")
 
-    def create(self, url: str) -> str:
+    def create(self, url: str, opener_id: str | None = None) -> str:
         self._next += 1
         target_id = f"T{os.getpid()}-{self._next}"
         self.targets[target_id] = {
@@ -45,6 +45,8 @@ class _Browser:
             "title": "",
             "url": url,
         }
+        if opener_id:
+            self.targets[target_id]["openerId"] = opener_id
         return target_id
 
     def http(self, _connection: ServerConnection, request: Request) -> Response | None:
@@ -73,7 +75,9 @@ class _Browser:
         if method == "Target.getTargets":
             return {"targetInfos": list(self.targets.values())}
         if method == "Target.createTarget":
-            return {"targetId": self.create(str(params.get("url", "about:blank")))}
+            # openerId is a test hook: it stands in for a page's window.open.
+            url = str(params.get("url", "about:blank"))
+            return {"targetId": self.create(url, params.get("openerId"))}
         if method == "Target.attachToTarget":
             return {"sessionId": f"S-{params['targetId']}"}
         if method == "Page.getFrameTree":

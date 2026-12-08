@@ -15,6 +15,7 @@ import contextlib
 import errno
 import functools
 import importlib
+import itertools
 import json
 import logging
 import os
@@ -1279,6 +1280,10 @@ def _with_model_configuration_source(
     return [{**model, "source": source} for model in models]
 
 
+# Orders runner handles by launch; see _RunnerHandle.launch_order.
+_RUNNER_LAUNCH_ORDER = itertools.count()
+
+
 @dataclass
 class _RunnerHandle:
     """A spawned runner subprocess and where its output lands.
@@ -1299,6 +1304,8 @@ class _RunnerHandle:
         or superseded launches, even after the exit watcher pops them.
     :param create_time: Process start time recorded while the runner was
         alive, used to reject a reused PID before signalling a forked runner.
+    :param launch_order: Increases with each handle, so the latest launch for
+        a session can be told from an older runner that still names it.
     """
 
     proc: subprocess.Popen[bytes] | ZygoteRunnerProc
@@ -1307,6 +1314,7 @@ class _RunnerHandle:
     connect_marker: Path | None = None
     stop_requested: bool = False
     create_time: float | None = None
+    launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
 
 @dataclass(frozen=True)
@@ -2698,15 +2706,19 @@ class HostProcess:
         await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
         if self._chrome_browser is not None:
-            # Sessions this runner served with no runner left end; their tabs go with
-            # them. A relaunch's retired runner leaves its session to the new one.
-            live_sessions = {
-                other.session_id for other in self._runners.values() if other.session_id
+            # Sessions whose current runner this was end; their tabs go with them. A
+            # session's latest launch decides, so a relaunch keeps its session's tabs.
+            launches = sorted(
+                [*self._runners.items(), (frame.runner_id, handle)],
+                key=lambda item: item[1].launch_order,
+            )
+            latest_launches = {
+                launched.session_id: launched_id
+                for launched_id, launched in launches
+                if launched.session_id
             }
             try:
-                await self._chrome_browser.close_runner_tabs(
-                    frame.runner_id, handle.session_id, live_sessions
-                )
+                await self._chrome_browser.close_runner_tabs(frame.runner_id, latest_launches)
             except Exception:
                 _logger.warning("Could not close the session's Chrome tabs", exc_info=True)
         _print_host_status(

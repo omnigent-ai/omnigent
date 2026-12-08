@@ -4993,20 +4993,32 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("other_runner_session", "still_open", "closing"),
+    ("launches", "stopped", "still_open"),
     [
-        ("conv_a", {"conv_a"}, {"tab-fork"}),
-        ("conv_fork", {"conv_fork"}, {"tab-a"}),
-        ("conv_b", set(), {"tab-a", "tab-fork"}),
+        # A relaunch's retired runner: conv_a's latest launch is runner_new.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_a")], "runner_old", {"conv_a"}),
+        # /clear continued conv_a as conv_fork on runner_old; conv_fork moved on since.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_fork")], "runner_old", {"conv_fork"}),
+        # The last runner of both stops.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_b")], "runner_old", set()),
+        # conv_a reopened on runner_new while runner_old keeps serving conv_fork,
+        # then runner_new stops: conv_a ends though runner_old's launch still names it.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_a")], "runner_new", {"conv_fork"}),
     ],
-    ids=["relaunch-retires-old-runner", "clear-successor-moved-on", "last-runner-stops"],
+    ids=[
+        "relaunch-retires-old-runner",
+        "clear-successor-moved-on",
+        "last-runner-stops",
+        "reopened-after-clear",
+    ],
 )
 async def test_handle_stop_closes_chrome_tabs_only_when_the_session_ends(
-    tmp_path: Path, other_runner_session: str, still_open: set[str], closing: set[str]
+    tmp_path: Path, launches: list[tuple[str, str]], stopped: str, still_open: set[str]
 ) -> None:
-    """Stopping a runner ends the sessions it served, launched or continued there by /clear.
+    """Stopping a runner ends the sessions it is the current runner for.
 
-    A session another runner still serves keeps its tabs, as after a relaunch.
+    That is the runner launched for a session last, else the one that last
+    showed its tabs, as after /clear continued a session on it.
     """
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.runner.chrome_browser_state import (
@@ -5020,33 +5032,33 @@ async def test_handle_stop_closes_chrome_tabs_only_when_the_session_ends(
 
     def record(state: ChromeBrowserState) -> None:
         state.tabs.update({"conv_a": ["tab-a"], "conv_fork": ["tab-fork"]})
-        # /clear continued conv_a as conv_fork on the same runner.
+        # /clear continued conv_a as conv_fork on runner_old, which showed both.
         state.session_runners.update({"conv_a": "runner_old", "conv_fork": "runner_old"})
 
     update_state(chrome.state_file, record)
     host = _make_host_process()
     host._chrome_browser = chrome
-    procs = [
-        subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(2)
-    ]
+    procs = []
     try:
-        host._runners["runner_old"] = _RunnerHandle(
-            proc=procs[0], log_path=tmp_path / "old.log", session_id="conv_a"
-        )
-        host._runners["runner_other"] = _RunnerHandle(
-            proc=procs[1], log_path=tmp_path / "other.log", session_id=other_runner_session
-        )
+        for runner_id, session_id in launches:
+            proc = subprocess.Popen(
+                ["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            procs.append(proc)
+            host._runners[runner_id] = _RunnerHandle(
+                proc=proc, log_path=tmp_path / f"{runner_id}.log", session_id=session_id
+            )
 
         result = await host._handle_stop(
-            HostStopRunnerFrame(request_id="req_stop", runner_id="runner_old")
+            HostStopRunnerFrame(request_id="req_stop", runner_id=stopped)
         )
 
         assert result.status == "stopped"
         state = read_state(chrome.state_file)
         assert set(state.tabs) == still_open
         # Chrome isn't running, so the ended sessions' tabs wait, unclaimable, for a retry.
-        assert set(state.closing_tabs) == closing
+        tab_of = {"conv_a": "tab-a", "conv_fork": "tab-fork"}
+        assert set(state.closing_tabs) == {tab_of[s] for s in tab_of.keys() - still_open}
     finally:
         for proc in procs:
             proc.kill()

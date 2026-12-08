@@ -31,6 +31,8 @@ from omnigent.runner.chrome_browser import (
     WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
     TabOwnership,
     bridge_chrome_browser_to_websocket,
+    connect_cdp,
+    resolve_browser_websocket_url,
 )
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
@@ -255,9 +257,13 @@ def command(_binary, **kwargs):
     return [sys.executable, sys.argv[2], *chrome_command("chrome", **kwargs)[1:]]
 
 async def main():
-    host = ChromeBrowserHost(Path(sys.argv[1]), binary="chrome", command_builder=command)
+    host = ChromeBrowserHost(
+        Path(sys.argv[1]), binary="chrome", command_builder=command, backoff_s=(0.1,)
+    )
     await host.start()
     assert await host.wait_until_launched(timeout=15)
+    # A slow debug sink keeps the exit thread draining while the event loop runs on.
+    crash_reporting.drain_debug_sink = lambda: time.sleep(2)
     crash_reporting.set_signal_exit_callback(host.stop_for_signal_exit)
     crash_reporting.install_host_signal_handlers()
     print(host.pid, flush=True)
@@ -266,6 +272,15 @@ async def main():
 
 asyncio.run(main())
 """
+
+
+def _chromes_on(profile_dir: Path) -> list[int]:
+    flag = f"--user-data-dir={profile_dir.resolve()}"
+    found = []
+    for process in psutil.process_iter(["cmdline", "status"]):
+        if flag in (process.info["cmdline"] or []) and process.info["status"] != "zombie":
+            found.append(process.pid)
+    return found
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
@@ -286,12 +301,15 @@ def test_a_stop_signal_to_the_host_stops_its_chrome(tmp_path: Path, signum: int)
 
         assert proc.returncode == -signum
         assert not chrome.is_running() or chrome.status() == psutil.STATUS_ZOMBIE
+        # Nor did the host start another Chrome on its profile before it died.
+        assert _chromes_on(tmp_path / "chrome-browser" / "profile") == []
     finally:
         if proc.poll() is None:
             proc.kill()
-        if chrome_pid is not None:
-            with contextlib.suppress(psutil.Error):
-                psutil.Process(chrome_pid).kill()
+        for pid in [chrome_pid, *_chromes_on(tmp_path / "chrome-browser" / "profile")]:
+            if pid is not None:
+                with contextlib.suppress(psutil.Error):
+                    psutil.Process(pid).kill()
 
 
 async def test_a_stale_profile_lock_is_cleared_before_launch(
@@ -369,7 +387,7 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
     tabs = read_state(host.state_file).tabs
     assert set(tabs) == {"session-a", "session-b"}
 
-    await host.close_runner_tabs("runner-a", "session-a", live_sessions={"session-b"})
+    await host.close_runner_tabs("runner-a", {"session-a": "runner-a", "session-b": "runner-b"})
 
     assert set(read_state(host.state_file).tabs) == {"session-b"}
     assert read_state(host.state_file).closing_tabs == []
@@ -413,17 +431,50 @@ async def test_a_closing_tab_stays_unclaimable_until_chrome_closes_it(
 
     monkeypatch.setattr(host, "_close_targets", close_after_another_session_claims)
 
-    await host.close_runner_tabs("runner-a", "session-a", live_sessions=())
+    await host.close_runner_tabs("runner-a", {"session-a": "runner-a"})
     assert claimed_meanwhile == [set()]
     assert read_state(host.state_file).closing_tabs == [tab]
 
-    await host.close_runner_tabs("runner-b", None, live_sessions=())
+    await host.close_runner_tabs("runner-b", {})
 
     assert claimed_meanwhile == [set(), set()]
     assert read_state(host.state_file).closing_tabs == []
     assert "session-b" not in read_state(host.state_file).tabs
     viewer.disconnect()
     await asyncio.wait_for(bridge, timeout=5)
+
+
+async def test_pop_ups_opened_while_nobody_watched_close_with_their_session(
+    host: ChromeBrowserHost,
+) -> None:
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    viewer = _FakeViewer()
+    bridge = await _bridge(viewer, host, "session-a")
+    await poll_until_async(lambda: viewer.of_type("state"))
+    (tab,) = read_state(host.state_file).tabs["session-a"]
+    viewer.disconnect()
+    await asyncio.wait_for(bridge, timeout=5)
+    # With no viewer attached, the tab opens a pop-up, which opens another.
+    cdp = await connect_cdp(await resolve_browser_websocket_url(host.cdp_url))
+    try:
+        pop_up = (await cdp.command("Target.createTarget", {"openerId": tab}))["targetId"]
+        nested = (await cdp.command("Target.createTarget", {"openerId": pop_up}))["targetId"]
+    finally:
+        await cdp.close()
+
+    await host.close_runner_tabs("runner-a", {"session-a": "runner-a"})
+
+    async with httpx.AsyncClient(trust_env=False) as client:
+        for target_id in (tab, pop_up, nested):
+            gone = (await client.get(f"{host.cdp_url}/json/close/{target_id}")).status_code
+            assert gone == 404, f"{target_id} should be closed"
+    other = _FakeViewer()
+    other_bridge = await _bridge(other, host, "session-b")
+    await poll_until_async(lambda: other.of_type("state"))
+    assert not {pop_up, nested} & set(read_state(host.state_file).tabs["session-b"])
+    other.disconnect()
+    await asyncio.wait_for(other_bridge, timeout=5)
 
 
 def test_host_owned_chrome_is_off_unless_turned_on(tmp_path: Path) -> None:

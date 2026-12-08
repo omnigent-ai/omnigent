@@ -24,7 +24,7 @@ import shutil
 import socket
 import sys
 import time
-from collections.abc import Callable, Collection, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -33,7 +33,11 @@ import psutil
 import yaml
 from filelock import FileLock, Timeout
 
-from omnigent.runner.chrome_browser import CHROME_BROWSER_CDP_URL_ENV
+from omnigent.runner.chrome_browser import (
+    CHROME_BROWSER_CDP_URL_ENV,
+    connect_cdp,
+    resolve_browser_websocket_url,
+)
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserState,
@@ -298,6 +302,8 @@ class ChromeBrowserHost:
         # Serializes launching and stopping the process.
         self._process_lock = asyncio.Lock()
         self._launched = asyncio.Event()
+        # The supervisor's loop, so a stop signal's thread can wake it.
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._ready_pid: int | None = None
 
     @property
@@ -378,6 +384,7 @@ class ChromeBrowserHost:
         if self._supervisor is not None:
             return
         await asyncio.to_thread(self.prepare)
+        self._loop = asyncio.get_running_loop()
         self._set_mode(ChromeBrowserMode.RUNNING)
         self._supervisor = asyncio.create_task(self._supervise(), name="chrome-browser-host")
 
@@ -404,6 +411,12 @@ class ChromeBrowserHost:
         The event loop is not running teardown then, so this neither awaits nor
         takes the process lock; it stops whichever Chrome on our profile is recorded.
         """
+        # Stopped first, so the supervisor neither restarts Chrome nor keeps a launch.
+        self._mode = ChromeBrowserMode.STOPPED
+        loop = self._loop
+        if loop is not None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._mode_changed.set)
         process = self._process
         for pid in (process.pid if process is not None else None, _read_pid(self._pid_file)):
             if pid is None:
@@ -432,33 +445,42 @@ class ChromeBrowserHost:
         if self._mode is ChromeBrowserMode.HELD_FOR_SETUP:
             self._set_mode(ChromeBrowserMode.RUNNING)
 
-    async def close_runner_tabs(
-        self, runner_id: str, session_id: str | None, live_sessions: Collection[str]
-    ) -> None:
-        """Close the tabs of the sessions a stopped runner served that no runner serves now.
+    async def close_runner_tabs(self, runner_id: str, launches: Mapping[str, str]) -> None:
+        """Close the tabs of the sessions a stopped runner was the current runner for.
 
-        Those are *session_id*, the session the runner was launched for, and any
-        session that runner last showed tabs for, such as one continued on it.
+        A session's current runner is the runner launched for it last, else the
+        runner that last showed its tabs, such as one ``/clear`` continued it on.
+        Pop-ups an ended session's tabs opened while nobody watched close too.
         Each tab stays unclaimable until Chrome confirms its close; one that
         fails stays queued and is retried on the next stop.
 
         :param runner_id: The stopped runner.
-        :param session_id: The session it was launched for, if known.
-        :param live_sessions: Sessions a running runner still serves.
+        :param launches: Session id -> the runner launched for it last, among the
+            live runners and the stopped one.
         """
+        pages = await self._list_pages()
         closing: list[str] = []
 
         def mark(state: ChromeBrowserState) -> None:
-            ended = {
-                session for session, runner in state.session_runners.items() if runner == runner_id
-            }
-            if session_id:
-                ended.add(session_id)
-            for session in ended - set(live_sessions):
+            current = {**state.session_runners, **launches}
+            for session in [s for s, runner in current.items() if runner == runner_id]:
                 state.session_runners.pop(session, None)
                 for target_id in state.tabs.pop(session, []):
                     if target_id not in state.closing_tabs:
                         state.closing_tabs.append(target_id)
+            # Unrecorded pop-ups, however deep, follow their closing opener.
+            progressed = True
+            while progressed:
+                progressed = False
+                for page in pages:
+                    target_id = str(page.get("targetId", ""))
+                    if (
+                        target_id
+                        and state.tab_owner(target_id) is None
+                        and str(page.get("openerId") or "") in state.closing_tabs
+                    ):
+                        state.closing_tabs.append(target_id)
+                        progressed = True
             closing.extend(state.closing_tabs)
 
         await asyncio.to_thread(update_state, self._state_file, mark)
@@ -470,6 +492,22 @@ class ChromeBrowserHost:
             state.closing_tabs = [tab for tab in state.closing_tabs if tab not in closed]
 
         await asyncio.to_thread(update_state, self._state_file, forget)
+
+    async def _list_pages(self) -> list[Mapping[str, object]]:
+        """Chrome's pages with their openers; empty when Chrome doesn't answer."""
+        if self._port is None:
+            return []
+        try:
+            cdp = await connect_cdp(await resolve_browser_websocket_url(self.cdp_url))
+        except Exception:  # noqa: BLE001 - without Chrome there are no pop-ups to find
+            return []
+        try:
+            targets = (await cdp.command("Target.getTargets")).get("targetInfos", [])
+        except Exception:  # noqa: BLE001
+            return []
+        finally:
+            await cdp.close()
+        return [target for target in targets if target.get("type") == "page"]
 
     async def _close_targets(self, target_ids: Sequence[str]) -> set[str]:
         """Ask Chrome to close each tab; return those it closed or no longer has."""
@@ -523,9 +561,14 @@ class ChromeBrowserHost:
             failures += 1
             _logger.info("Restarting Chrome browser in %.0fs", delay)
             await self._wait_for_mode_change(timeout=delay)
+        # Stopped, e.g. by a stop signal: a Chrome launched meanwhile goes too.
+        await self._stop_process()
 
     async def _wait_for_mode_change(self, timeout: float | None = None) -> None:
         self._mode_changed.clear()
+        # A stop signal's thread may have set the mode just before the clear.
+        if self._mode is ChromeBrowserMode.STOPPED:
+            return
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._mode_changed.wait(), timeout=timeout)
 
@@ -535,6 +578,8 @@ class ChromeBrowserHost:
         """Return Chrome's exit code, or None when the mode changed first."""
         while True:
             self._mode_changed.clear()
+            if self._mode is not ChromeBrowserMode.RUNNING:
+                return None
             exited = asyncio.ensure_future(process.wait())
             mode_changed = asyncio.ensure_future(self._mode_changed.wait())
             try:
