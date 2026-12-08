@@ -8,6 +8,8 @@ export interface ChatPresentation {
   responseExtras?: (bubbles: Bubble[]) => ReadonlyMap<string, ReactNode>;
   /** Transcript items the view leaves out, such as an assistant's background work. */
   hiddenItemIds?: ReadonlySet<string>;
+  /** Tool calls the view leaves out, by call id: streamed rows carry it before a saved id. */
+  hiddenCallIds?: ReadonlySet<string>;
 }
 
 export const AssistantPresentationContext = createContext<{

@@ -467,6 +467,8 @@ describe("tool labels", () => {
     expect([...view.hiddenItemIds].sort()).toEqual(
       [bell.id, note.id, tellCall.id, peer.id, answered.id].sort(),
     );
+    // Streamed rows carry only the call id until the saved items arrive.
+    expect([...view.hiddenCallIds]).toEqual([(tellCall as FunctionCallItem).call_id]);
     expect(view.extrasByItemId.get(toldMessage.id)?.receipts).toMatchObject([
       { direction: "from", label: "web-app Lead" },
     ]);
@@ -480,7 +482,7 @@ describe("tool labels", () => {
 
     const view = ottoTranscriptView([asked, reply, proposed, output(proposed, checked(action))]);
 
-    expect(view.extrasByItemId.get(reply.id)?.cards).toMatchObject([
+    expect(view.turns.at(-1)?.cards).toMatchObject([
       { id: proposed.id, card: { personAction: action } },
     ]);
   });
@@ -498,25 +500,31 @@ describe("tool labels", () => {
     expect(view.extrasByItemId.get(answered.id)).toBeUndefined();
   });
 
-  it("keeps the person's own turn, tool calls included, and shows cards under Otto's messages", () => {
+  it("keeps the person's own turn, tool calls included, and gives each turn its cards", () => {
     const asked = message("user", "Turn on Factory for docs.");
     const read = call("assistant_project_read", { project: "docs" });
     const reply = message("assistant", "Only you can do that.");
     const proposed = call("assistant_propose", { kind: "you_do_it", title: "Turn on Factory" });
     const nextAsk = message("user", "And the other one?");
-    const early = call("assistant_propose", { kind: "you_do_it", title: "Reply on T-12" });
-    const after = message("assistant", "Here it is.");
+    const alone = call("assistant_propose", { kind: "you_do_it", title: "Reply on T-12" });
+    const aloneOutput = output(alone, checked(null));
 
-    const view = ottoTranscriptView([asked, read, reply, proposed, nextAsk, early, after]);
+    const view = ottoTranscriptView([asked, read, reply, proposed, nextAsk, alone, aloneOutput]);
 
-    expect([...view.hiddenItemIds].sort()).toEqual([proposed.id, early.id].sort());
-    expect(view.extrasByItemId.get(reply.id)?.cards).toMatchObject([
-      { id: proposed.id, card: { title: "Turn on Factory" } },
+    expect([...view.hiddenItemIds]).toEqual([proposed.id]);
+    expect([...view.hiddenCallIds]).toEqual([proposed.call_id]);
+    expect(view.turns).toMatchObject([
+      {
+        openedBy: asked.id,
+        shown: new Set([read.id, read.call_id, reply.id]),
+        cards: [{ id: proposed.id, card: { title: "Turn on Factory" } }],
+      },
+      // A turn with only a card keeps its propose call, so the card has a row to sit under.
+      {
+        openedBy: nextAsk.id,
+        shown: new Set([alone.id, alone.call_id, aloneOutput.id]),
+        cards: [{ card: { title: "Reply on T-12" } }],
+      },
     ]);
-    // A card right after the person's message waits for Otto's next shown item.
-    expect(view.extrasByItemId.get(after.id)?.cards).toMatchObject([
-      { card: { title: "Reply on T-12" } },
-    ]);
-    expect(view.extrasByItemId.has(nextAsk.id)).toBe(false);
   });
 });

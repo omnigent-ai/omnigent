@@ -362,15 +362,25 @@ const EMPTY_STATE_BODY = "Ask a question here without affecting the main convers
  * @param childId The child conversation id, or a `pending:` placeholder.
  * @param onStart Create the fork from a pending tab's first message.
  */
-/** *blocks* without those from the items in *hidden*; the same array when none are hidden. */
+/**
+ * *blocks* without those from the items in *hidden* or the tool calls in *hiddenCalls*; the
+ * same array when none are hidden.
+ */
 export function withoutHiddenItems(
   blocks: AnyBlock[],
   hidden: ReadonlySet<string> | undefined,
+  hiddenCalls?: ReadonlySet<string>,
 ): AnyBlock[] {
-  if (!hidden || hidden.size === 0) return blocks;
-  return blocks.filter((block) => {
+  if (!hidden?.size && !hiddenCalls?.size) return blocks;
+  return blocks.flatMap((block): AnyBlock[] => {
     const id = (block as CopiedBlock).ctx?.itemId;
-    return !(typeof id === "string" && hidden.has(id));
+    if (typeof id === "string" && hidden?.has(id)) return [];
+    if (!hiddenCalls?.size) return [block];
+    if (block.type === "tool_result") return hiddenCalls.has(block.callId) ? [] : [block];
+    if (block.type !== "tool_group") return [block];
+    const executions = block.executions.filter((execution) => !hiddenCalls.has(execution.callId));
+    if (executions.length === block.executions.length) return [block];
+    return executions.length === 0 ? [] : [{ ...block, executions }];
   });
 }
 
@@ -549,15 +559,24 @@ export function SideChatPane({
   }
   const inherited = session?.sideChatParentId ? null : (boundaryRef.current.ids ?? null);
   const hiddenItemIds = presentation?.hiddenItemIds;
+  const hiddenCallIds = presentation?.hiddenCallIds;
   const visibleBlocks = useMemo(() => {
     if (awaitingRule) return [];
-    const shown = withoutHiddenItems(blocks, hiddenItemIds);
+    const shown = withoutHiddenItems(blocks, hiddenItemIds, hiddenCallIds);
     if (!filterHistory) return shown;
     return shown.filter((b) => {
       const id = (b as CopiedBlock).ctx?.itemId;
       return !(typeof id === "string" && (id.startsWith(copiedIdPrefix) || inherited?.has(id)));
     });
-  }, [blocks, hiddenItemIds, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
+  }, [
+    blocks,
+    hiddenItemIds,
+    hiddenCallIds,
+    inherited,
+    filterHistory,
+    copiedIdPrefix,
+    awaitingRule,
+  ]);
 
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
   const bubbles = useMemo<Bubble[]>(() => {

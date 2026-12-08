@@ -4,9 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { withoutHiddenItems } from "@/components/chat/SideChatPane";
 import type { AnyBlock } from "@/lib/blocks";
+import { type ConversationItem, isMessageItem } from "@/lib/conversationItems";
 import { authenticatedFetch } from "@/lib/identity";
-import type { Bubble } from "@/lib/renderItems";
-import type { OttoTranscriptView } from "./ottoChat";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { type Bubble, buildBubbles } from "@/lib/renderItems";
+import { type OttoTranscriptView, ottoTranscriptView } from "./ottoChat";
 import { ottoRowExtras } from "./ottoSessionPresentation";
 import { renderWithOtto } from "./testUtils";
 
@@ -14,7 +16,73 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
 const block = (itemId: string | null) => ({ type: "text", ctx: { itemId } }) as unknown as AnyBlock;
 const row = (stableId: string, itemIds: string[]) =>
-  ({ kind: "assistant", stableId, itemIds }) as unknown as Bubble;
+  ({ kind: "assistant", stableId, itemIds, items: [] }) as unknown as Bubble;
+
+let seq = 0;
+function said(id: string, role: "user" | "assistant", text: string, responseId: string) {
+  seq += 1;
+  return {
+    id,
+    type: "message",
+    response_id: responseId,
+    status: "completed",
+    role,
+    content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+    created_at: 1_000 + seq,
+  } as ConversationItem;
+}
+
+/** A tool call and its output, as Otto's session saves them. */
+function used(id: string, name: string, args: unknown, output: unknown, responseId: string) {
+  seq += 1;
+  const shared = { response_id: responseId, status: "completed", call_id: `toolu-${id}` };
+  return [
+    {
+      ...shared,
+      id,
+      type: "function_call",
+      name,
+      arguments: JSON.stringify(args),
+      created_at: 1_000 + seq,
+    },
+    {
+      ...shared,
+      id: `${id}-out`,
+      type: "function_call_output",
+      output: JSON.stringify(output),
+      created_at: 1_000 + seq,
+    },
+  ] as ConversationItem[];
+}
+
+const FACTORY_ON = {
+  object: "assistant.card",
+  kind: "you_do_it",
+  do: { action: "factory_on", project: { id: "p1", name: "Slack triage", board: "factory" } },
+};
+
+/** The rows as they stream in: the runner's own item ids, which the saved items don't share. */
+function streamed(items: ConversationItem[]): AnyBlock[] {
+  return itemsToBlocks(
+    items.map((item) =>
+      isMessageItem(item) && item.role === "user" ? item : { ...item, id: `runner-${item.id}` },
+    ),
+  );
+}
+
+/** Otto's rows, built the way the session chat builds them, and what each row adds. */
+function rowsOf(items: ConversationItem[], blocks: AnyBlock[]) {
+  const view = ottoTranscriptView(items);
+  const bubbles = buildBubbles(
+    withoutHiddenItems(blocks, view.hiddenItemIds, view.hiddenCallIds),
+    null,
+  ).filter((bubble) => bubble.kind === "assistant");
+  return { bubbles, extras: ottoRowExtras(bubbles, view) };
+}
+
+const showsTool = (bubble: Bubble, name: string) =>
+  bubble.kind === "assistant" &&
+  bubble.items.some((item) => item.kind === "tool" && item.execution.name === name);
 
 describe("Otto in the normal session chat", () => {
   afterEach(cleanup);
@@ -27,31 +95,92 @@ describe("Otto in the normal session chat", () => {
     expect(withoutHiddenItems(blocks, new Set())).toBe(blocks);
   });
 
+  it("shows a card under Otto's reply, outside its folded work, while streaming and after a reload", () => {
+    const items = [
+      said("asked", "user", "Can you set it up now?", "turn-1"),
+      ...used("search", "ToolSearch", { query: "select:x" }, [], "resp-1"),
+      ...used("create", "assistant_project_create", { name: "Slack triage" }, {}, "resp-1"),
+      ...used(
+        "propose",
+        "assistant_propose",
+        { kind: "you_do_it", title: "Turn on Factory for Slack triage" },
+        FACTORY_ON,
+        "resp-1",
+      ),
+      said("reply", "assistant", "Next steps are on the card above.", "resp-1"),
+    ];
+
+    for (const blocks of [streamed(items), itemsToBlocks(items)]) {
+      const { bubbles, extras } = rowsOf(items, blocks);
+
+      expect(bubbles).toHaveLength(1);
+      const [reply] = bubbles;
+      expect(showsTool(reply, "assistant_project_create")).toBe(true);
+      expect(showsTool(reply, "assistant_propose")).toBe(false);
+      expect([...extras.keys()]).toEqual([reply.kind === "assistant" && reply.stableId]);
+      renderWithOtto(<>{extras.get(reply.kind === "assistant" ? reply.stableId : "")}</>);
+      expect(screen.getByTestId("otto-card")).toHaveTextContent("Turn on Factory for Slack triage");
+      expect(screen.getByRole("button", { name: "Turn on Factory" })).toBeInTheDocument();
+      cleanup();
+    }
+  });
+
+  it("shows a card from a turn with nothing else to show on a row of its own", () => {
+    const items = [
+      said("asked", "user", "Hi", "turn-1"),
+      said("hello", "assistant", "Hello.", "resp-1"),
+      said("again", "user", "Turn Factory on.", "turn-2"),
+      ...used(
+        "alone",
+        "assistant_propose",
+        { kind: "you_do_it", title: "Turn on Factory" },
+        FACTORY_ON,
+        "resp-2",
+      ),
+    ];
+
+    for (const blocks of [streamed(items), itemsToBlocks(items)]) {
+      const { bubbles, extras } = rowsOf(items, blocks);
+
+      expect(bubbles).toHaveLength(2);
+      const cardRow = bubbles[1];
+      expect(showsTool(cardRow, "assistant_propose")).toBe(true);
+      expect([...extras.keys()]).toEqual([cardRow.kind === "assistant" && cardRow.stableId]);
+    }
+  });
+
   it("puts receipts and cards under the row that shows their item", () => {
     const view: OttoTranscriptView = {
       hiddenItemIds: new Set(),
+      hiddenCallIds: new Set(),
       extrasByItemId: new Map([
         [
           "told",
           {
             receipts: [{ id: "r1", direction: "from", label: "web-app Lead", atMs: null }],
-            cards: [
-              {
-                id: "c1",
-                card: {
-                  kind: "you_do_it",
-                  title: "Turn on Factory",
-                  fields: [],
-                  requestedBy: null,
-                  actions: [],
-                  personAction: null,
-                },
-              },
-            ],
             suggestions: [],
           },
         ],
       ]),
+      turns: [
+        {
+          openedBy: null,
+          shown: new Set(["told"]),
+          cards: [
+            {
+              id: "c1",
+              card: {
+                kind: "you_do_it",
+                title: "Turn on Factory",
+                fields: [],
+                requestedBy: null,
+                actions: [],
+                personAction: null,
+              },
+            },
+          ],
+        },
+      ],
     };
     const onOpenThread = vi.fn();
 
@@ -82,12 +211,13 @@ describe("Otto in the normal session chat", () => {
     });
     const view: OttoTranscriptView = {
       hiddenItemIds: new Set(),
+      hiddenCallIds: new Set(),
+      turns: [],
       extrasByItemId: new Map([
         [
           "told",
           {
             receipts: [],
-            cards: [],
             suggestions: [
               {
                 id: "automation_failing:t1",

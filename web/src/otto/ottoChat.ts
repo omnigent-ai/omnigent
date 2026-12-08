@@ -482,66 +482,105 @@ export function statusSummary(steps: OttoStatusStep[]): string {
   return `${steps[0].label} and ${steps.length - 1} more`;
 }
 
-/** What Otto adds under one message in the normal session chat. */
+/** What Otto adds under one told message in the normal session chat. */
 export interface OttoTranscriptExtras {
   receipts: OttoReceipt[];
-  cards: { id: string; card: OttoCard }[];
   suggestions: OttoSuggestion[];
+}
+
+/** One turn of Otto's session: the person's, or one Otto started on its own. */
+export interface OttoTurn {
+  /** The person's message that opened it; null for a background turn. */
+  openedBy: string | null;
+  /** Its shown items' ids and its shown tool calls' call ids, which streamed rows also carry. */
+  shown: Set<string>;
+  /** Otto's cards, shown under the turn's last row. */
+  cards: { id: string; card: OttoCard }[];
 }
 
 /** How Otto's session reads in the normal session chat. */
 export interface OttoTranscriptView {
   /** Items left out: background work Otto didn't tell the person, and its own speaking calls. */
   hiddenItemIds: Set<string>;
-  /** Receipts, cards and suggestions, keyed by the shown item they sit under. */
+  /** The hidden tool calls' call ids, so they stay hidden while they stream. */
+  hiddenCallIds: Set<string>;
+  /** Receipts and suggestions, keyed by the told message they sit under. */
   extrasByItemId: Map<string, OttoTranscriptExtras>;
+  turns: OttoTurn[];
 }
 
 function extrasFor(view: OttoTranscriptView, itemId: string): OttoTranscriptExtras {
   let extras = view.extrasByItemId.get(itemId);
   if (!extras) {
-    extras = { receipts: [], cards: [], suggestions: [] };
+    extras = { receipts: [], suggestions: [] };
     view.extrasByItemId.set(itemId, extras);
   }
   return extras;
 }
 
+function callIdOf(item: ConversationItem): string | null {
+  return isFunctionCallItem(item) || isFunctionCallOutputItem(item) ? item.call_id : null;
+}
+
 /**
  * Otto's session as the normal chat shows it. Background turns show only what Otto told
  * the person; `tell_person` and `assistant_propose` calls are shown as their message and
- * card instead of as tool calls. A card sits under the last shown item before it.
+ * card instead of as tool calls. A turn with nothing else to show keeps its propose calls,
+ * so its cards still have a row to sit under.
  */
 export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptView {
-  const view: OttoTranscriptView = { hiddenItemIds: new Set(), extrasByItemId: new Map() };
+  const view: OttoTranscriptView = {
+    hiddenItemIds: new Set(),
+    hiddenCallIds: new Set(),
+    extrasByItemId: new Map(),
+    turns: [],
+  };
   const told = toldTexts(items);
   const outputs = outputsByCall(items);
   const speakingCalls = new Set<string>();
+  const proposals = new Map<OttoTurn, ConversationItem[]>();
   let background = false;
-  let started = false;
-  let anchor: string | null = null;
-  const waitingCards: { id: string; card: OttoCard }[] = [];
-  const hide = (item: ConversationItem) => view.hiddenItemIds.add(item.id);
-  const show = (item: ConversationItem) => {
-    anchor = item.id;
-    if (waitingCards.length) extrasFor(view, item.id).cards.push(...waitingCards.splice(0));
+  let turn: OttoTurn | null = null;
+  const startTurn = (openedBy: string | null): OttoTurn => {
+    const next: OttoTurn = { openedBy, shown: new Set(), cards: [] };
+    view.turns.push(next);
+    return next;
+  };
+  const hide = (item: ConversationItem) => {
+    view.hiddenItemIds.add(item.id);
+    const callId = callIdOf(item);
+    if (callId) view.hiddenCallIds.add(callId);
+  };
+  const show = (into: OttoTurn, item: ConversationItem) => {
+    view.hiddenItemIds.delete(item.id);
+    into.shown.add(item.id);
+    const callId = callIdOf(item);
+    if (callId) {
+      view.hiddenCallIds.delete(callId);
+      into.shown.add(callId);
+    }
   };
 
   for (const item of items) {
     if (isMessageItem(item) && item.role === "user") {
       if (item.is_meta === true) {
-        if (!(item.user_authored === true && started && !background)) background = true;
+        // Expanded skill text stays in the person's turn; other hidden input starts Otto's own.
+        if (!(item.user_authored === true && turn !== null && !background)) {
+          background = true;
+          turn = startTurn(null);
+        }
         hide(item);
       } else if (automaticContentKind(item.content) !== null) {
         background = true;
+        turn = startTurn(null);
         hide(item);
       } else {
-        // Cards after the person's message wait for Otto's next shown item.
         background = false;
-        anchor = null;
+        turn = startTurn(item.id);
       }
-      started = true;
       continue;
     }
+    turn ??= startTurn(null);
     if (isFunctionCallItem(item)) {
       const name = baseToolName(item.name);
       if (name === TELL_PERSON_TOOL || name === PROPOSE_TOOL) {
@@ -550,9 +589,8 @@ export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptVie
         const card = name === PROPOSE_TOOL ? cardFromArguments(parseArguments(item)) : null;
         if (card) {
           card.personAction = personActionFromOutput(outputs.get(item.call_id));
-          const entry = { id: item.id, card };
-          if (anchor) extrasFor(view, anchor).cards.push(entry);
-          else waitingCards.push(entry);
+          turn.cards.push({ id: item.id, card });
+          proposals.set(turn, [...(proposals.get(turn) ?? []), item]);
         }
         continue;
       }
@@ -569,12 +607,19 @@ export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptVie
       hide(item);
       continue;
     }
-    show(item);
+    show(turn, item);
     if (isTold && isMessageItem(item)) {
       const refs = item.content.filter(isReceiptBlock);
       if (refs.length) extrasFor(view, item.id).receipts.push(...receiptsFromRefs(refs, item.id));
       const suggestions = suggestionsFromContent(item.content);
       if (suggestions.length) extrasFor(view, item.id).suggestions.push(...suggestions);
+    }
+  }
+  for (const [cardTurn, calls] of proposals) {
+    if (cardTurn.shown.size > 0) continue;
+    const callIds = new Set(calls.map((call) => callIdOf(call)));
+    for (const item of items) {
+      if (callIds.has(callIdOf(item))) show(cardTurn, item);
     }
   }
   return view;

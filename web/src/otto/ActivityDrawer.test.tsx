@@ -40,7 +40,7 @@ vi.mock("@/components/chat/FullSessionChat", () => ({
     <div data-testid="session-chat">
       {presentation
         ?.responseExtras?.([
-          { kind: "assistant", stableId: "row", itemIds: ["told"] } as unknown as Bubble,
+          { kind: "assistant", stableId: "row", itemIds: ["told"], items: [] } as unknown as Bubble,
         ])
         .get("row")}
     </div>
