@@ -402,6 +402,24 @@ def test_resolve_removes_entry_idempotently() -> None:
     assert pending_inputs.resolve("conv_a", drop) is None
     assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [keep]
 
+    # A late duplicate acknowledgement must not remove a newer attempt at the same stable id.
+    original = pending_inputs.record("conv_a", [_text_block("retry")], stable_id="a" * 32)
+    attempt = str(
+        pending_inputs.delivery_attributes_for("conv_a", original)["delivery_attempt_id"]
+    )
+    assert pending_inputs.resolve("conv_a", original) is not None
+    replacement = pending_inputs.record("conv_a", [_text_block("retry")], stable_id="a" * 32)
+    assert replacement == original
+    before = pending_inputs.snapshot_for("conv_a")
+    assert pending_inputs.resolve("conv_a", original, delivery_attempt_id=attempt) is None
+    assert pending_inputs.snapshot_for("conv_a") == before
+    current = str(
+        pending_inputs.delivery_attributes_for("conv_a", replacement)["delivery_attempt_id"]
+    )
+    assert current != attempt
+    assert pending_inputs.resolve("conv_a", replacement, delivery_attempt_id=current) is not None
+    assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [keep]
+
 
 def test_entries_are_scoped_per_conversation() -> None:
     """
