@@ -155,6 +155,11 @@ class _IdentityStart(_Arguments):
 
 
 class _ArtifactSave(_Arguments):
+    replace_id: str | None = Field(
+        default=None,
+        max_length=_ID_MAX_CHARS,
+        description="An existing artifact to update, keeping its id and URL.",
+    )
     filename: str = Field(
         min_length=1,
         max_length=files.FILENAME_MAX_CHARS,
@@ -371,6 +376,7 @@ async def _artifact_save(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         description=arguments.description,
         ticket_id=arguments.ticket_id,
         folder=arguments.folder,
+        replace_id=arguments.replace_id,
     )
     kept = ("id", "filename", "content_type", "bytes", "ticket_id", "folder")
     return {key: saved[key] for key in kept}
@@ -400,12 +406,17 @@ async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     stored = await asyncio.to_thread(
         files.stored_file, call.factory, call.caller, arguments.file_id
     )
+    content: bytes | None = None
+    if files.is_text(stored):
+        stored, content = await asyncio.to_thread(
+            files.read_file, call.factory, call.caller, stored
+        )
     found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
     if not files.is_text(stored):
         found["text"] = None
         found["note"] = "This tool returns the text of text files only."
         return _ToolText(files.fenced(found))
-    content = await asyncio.to_thread(files.file_bytes, call.factory, stored)
+    assert content is not None
     text = content.decode("utf-8", errors="replace")
     end = arguments.offset + FILE_VIEW_MAX_CHARS
     found["offset"] = arguments.offset
@@ -533,7 +544,8 @@ TOOLS: tuple[_Tool, ...] = (
         "ticket_create",
         "File a ticket; only title is needed. It starts in the first stage; labels, "
         "related tickets or a later stage need Editor. Tickets outlive sessions and "
-        "can't be deleted. Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
+        "can't be deleted. Optional external_ref is an HTTP or HTTPS URL saved as a ticket link. "
+        "Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
         TicketCreate,
         _in_thread(tickets.create_ticket),
     ),

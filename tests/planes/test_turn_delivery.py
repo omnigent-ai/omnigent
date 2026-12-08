@@ -21,6 +21,7 @@ from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.stores.conversation_store import STUCK_NOTIFIED_LABEL_KEY, DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
@@ -61,6 +62,8 @@ FIXTURE_HASHES = {
     [
         ("local", True),
         ("remote", True),
+        ("claim", True),
+        ("lost-claim", None),
         ("offline", None),
         ("stored-decode", None),
         ("other-project", False),
@@ -83,7 +86,7 @@ async def test_delivery_acceptance_grid(
         )
         if target == "archived":
             store.update_conversation(conv.id, archived=True)
-        if target == "remote":
+        if target in {"remote", "claim", "lost-claim"}:
             store.touch_runner_liveness(["plane-runner"], int(time.time()))
         if target == "stored-decode":
             # Version-skewed stored enums must not become terminal request refusals.
@@ -111,6 +114,23 @@ async def test_delivery_acceptance_grid(
             user_id=None,
             automatic="ticket_update",
         )
+        source = None
+        pin = f"{request.stable_id}:{conv.id}"
+        if target in {"claim", "lost-claim"}:
+            # Real HTTP serialization must retain both the claim fence and label projection.
+            source = store.create_conversation(project_id=PROJECT)
+            store.set_labels(
+                source.id, {STUCK_NOTIFIED_LABEL_KEY: pin if target == "claim" else "another-pin"}
+            )
+            store.set_labels(conv.id, {f"example.unrelated.{i}": "unused" for i in range(128)})
+            request = request.model_copy(
+                update={
+                    "delivery_claim": DeliveryClaim(
+                        source.id, STUCK_NOTIFIED_LABEL_KEY, pin, request.stable_id
+                    ),
+                    "label_keys": ("omnigent.closed",),
+                }
+            )
         session_id = "d" * 32 if target == "missing" else conv.id
         try:
             if form == "http":
@@ -130,7 +150,25 @@ async def test_delivery_acceptance_grid(
                 assert store.list_pending_inputs(conv.id) == []
                 return
             for _ in range(2):
-                assert await delivery.deliver(session_id, request) is expected
+                with recorded_statements(db_uri) as queries:
+                    assert await delivery.deliver(session_id, request) is expected
+                if source is not None:
+                    for sql in queries:
+                        if (
+                            sql.lstrip().upper().startswith("SELECT")
+                            and "conversation_labels" in sql
+                        ):
+                            normalized = (
+                                " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+                            )
+                            assert (
+                                "conversation_labels.key in (" in normalized
+                                or "conversation_labels.key =" in normalized
+                            ), sql
+            if source is not None:
+                assert store.get_conversation(source.id).labels[STUCK_NOTIFIED_LABEL_KEY] == (
+                    request.stable_id if target == "claim" else "another-pin"
+                )
             if form == "http":
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=internal, raise_app_exceptions=False),
