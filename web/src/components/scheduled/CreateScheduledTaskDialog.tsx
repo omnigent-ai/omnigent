@@ -2043,7 +2043,7 @@ function ScheduledTaskDialogContent({
             <DialogDescription>{FACTORY_WATCHER_SETTINGS_MESSAGE}</DialogDescription>
           </DialogHeader>
           <p className="text-sm">
-            Open the watcher from Project Settings to view its status and history.
+            Open the watcher from Connections to view its status and history.
           </p>
           <Button onClick={() => handleOpenChange(false)}>Close</Button>
         </DialogContent>

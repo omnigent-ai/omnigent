@@ -246,8 +246,9 @@ the header menu), and each place is a separate entry point.
   settings and runs. Shared project members see an explanation
   rather than private automation rows. Account links open existing personal settings,
   and verified access and confirmed ticket intake read **Not available yet**.
-  Slack opens the existing channel settings; no lifecycle controls are duplicated.
-  Factory or automation capabilities off hide the menu and make no menu requests.
+  Slack’s **Manage channel links** opens the channel controls inside Connections.
+  Factory off hides the menu. Source automation capabilities gate only source reads;
+  the owner can manage Slack links whenever Factory and beta storage are available.
   The board’s **Team** button opens the roles and role-session controls, starting
   on the Lead, whose instructions are its **Charter**. Its list runs **New team
   member** (Managers and the owner), the Lead, the roles, a **Retired** group
@@ -277,7 +278,7 @@ the header menu), and each place is a separate entry point.
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
-  channels · Beta** in Project settings to link or unlink a channel immediately.
+  channels · Beta** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;
@@ -285,7 +286,7 @@ the header menu), and each place is a separate entry point.
   Linking also creates one private continuing Slack manager automation for the channel.
   Scheduling runs on the session plane today; moving per-project Factory automation scheduling
   to the project service is planned for a later change.
-  Settings owns the watcher's desired state and offers Pause, Resume, Repair and Unlink.
+  Connections offers Pause, Resume, Repair and Unlink for the watcher’s desired state.
   Repair rebuilds the generated watcher from its binding and preserves an accepted Pause.
   Open watcher shows status and history in a read-only Automations view; the server
   refuses changes and deletion there, also for a replaced watcher awaiting cleanup.
