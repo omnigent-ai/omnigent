@@ -109,8 +109,11 @@ class _RecordingClient:
         self.headers.append(headers)
         return self._response
 
-    async def delete(self, url: str, *, timeout: object = None) -> _Resp:
+    async def delete(
+        self, url: str, *, headers: dict[str, str] | None = None, timeout: object = None
+    ) -> _Resp:
         self.calls.append(("DELETE", url, None))
+        self.headers.append(headers)
         return self._response
 
 
@@ -1031,6 +1034,15 @@ async def test_delete_by_id(task_id: str, path_id: str) -> None:
         server_client=client,
     )
     assert client.calls[0] == ("DELETE", f"/v1/scheduled-tasks/{path_id}", None)
+    assert client.headers == [None]
+    # The calling session is named, so the server can check what it may do.
+    await _execute_scheduled_task_tool(
+        "sys_scheduled_task_delete",
+        json.dumps({"scheduled_task_id": task_id}),
+        server_client=client,
+        conversation_id="conv_source",
+    )
+    assert client.headers[-1] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
 
 
 @pytest.mark.asyncio
@@ -1203,8 +1215,11 @@ class _ReminderClient(_RecordingClient):
             return self._info
         return self._session
 
-    async def delete(self, url: str, *, timeout: object = None) -> _Resp:
+    async def delete(
+        self, url: str, *, headers: dict[str, str] | None = None, timeout: object = None
+    ) -> _Resp:
         self.calls.append(("DELETE", url, None))
+        self.delete_headers = headers
         return self.delete_response
 
 
@@ -1387,6 +1402,7 @@ async def test_reminder_scheduled_for_another_time_is_deleted(next_run_at: str |
     assert "it was deleted" in out["error"]
     assert "status" not in out
     assert client.calls[-1] == ("DELETE", f"/v1/scheduled-tasks/{_TASK_ID}", None)
+    assert client.delete_headers == {ORCHESTRATION_SOURCE_HEADER: "conv_1"}
 
 
 @pytest.mark.asyncio
@@ -1402,7 +1418,9 @@ async def test_reminder_reports_a_wrong_schedule_it_could_not_delete(
         client.delete_response = _Resp(status_code=503, body={"error": "unavailable"})
     else:
 
-        async def unreachable(url: str, *, timeout: object = None) -> _Resp:
+        async def unreachable(
+            url: str, *, headers: dict[str, str] | None = None, timeout: object = None
+        ) -> _Resp:
             client.calls.append(("DELETE", url, None))
             raise httpx.ConnectError("server unreachable")
 

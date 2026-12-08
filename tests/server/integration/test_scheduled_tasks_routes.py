@@ -6651,12 +6651,14 @@ async def test_agents_cannot_reach_an_automations_permissions(
     assert _task_grantees(db_uri, task_id) == ["bob@example.com"]
 
 
-def _agent_headers(db_uri: str, **fields: Any) -> dict[str, str]:
+def _agent_headers(
+    db_uri: str, *, token: str = "scheduled-approval-token", **fields: Any
+) -> dict[str, str]:
     """Headers of an agent tool call from a session Alice owns, on its bound runner.
 
+    :param token: The runner's tunnel token.
     :param fields: Fields of the calling session, e.g. its ``labels``.
     """
-    token = "scheduled-approval-token"
     conversations = SqlAlchemyConversationStore(db_uri)
     source = conversations.create_conversation(**fields)
     SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", source.id, 4)
@@ -6791,8 +6793,13 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize("operation", ["create", "clone", "update", "run", "delete"])
+@pytest.mark.parametrize("allowed_caller", ["role", "unnamed_ordinary_runner"])
 async def test_only_a_roles_own_session_changes_automations_for_it(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, operation: str
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    operation: str,
+    allowed_caller: str,
 ) -> None:
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -6822,11 +6829,23 @@ async def test_only_a_roles_own_session_changes_automations_for_it(
         assert refused.status_code == 403, refused.text
         assert "role's own session" in refused.text
         assert role[ORCHESTRATION_SOURCE_HEADER] in refused.text
+    # A request naming no session speaks for every session on its runner, side chat included.
+    unnamed = {k: v for k, v in side_chat.items() if k != ORCHESTRATION_SOURCE_HEADER}
+    refused = await request(unnamed)
+    assert refused.status_code == 403, refused.text
+    assert "role's own session" in refused.text
     assert (await auth_client.get(url, headers=_headers())).json() == before
     listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
     assert [task["id"] for task in listed["scheduled_tasks"]] == [task_id]
     assert SqlAlchemyScheduledTaskStore(db_uri).list_pending_runs() == []
-    allowed = await request(role)
+    if allowed_caller == "role":
+        allowed = await request(role)
+    else:
+        # An older runner that names no session still works when it hosts no side chat.
+        ordinary = _agent_headers(db_uri, token="ordinary-runner-token")
+        allowed = await request(
+            {k: v for k, v in ordinary.items() if k != ORCHESTRATION_SOURCE_HEADER}
+        )
     assert allowed.status_code in (200, 202), allowed.text
 
 

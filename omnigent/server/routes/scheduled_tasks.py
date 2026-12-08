@@ -43,7 +43,6 @@ from omnigent.entities.scheduled_task import (
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
@@ -59,7 +58,7 @@ from omnigent.server.proactive_agent import (
     is_proactive_task,
     reject_proactive_agent_id,
 )
-from omnigent.server.routes._agent_origin import require_agent_origin
+from omnigent.server.routes._agent_origin import require_agent_origin, resolve_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
 from omnigent.server.routes._session_create_validation import (
@@ -1007,27 +1006,34 @@ def create_scheduled_tasks_router(
         """Refuse an agent in a side chat of a project role, or under one.
 
         Only the role's own session changes automations for it; see
-        :meth:`~omnigent.factory.runtime.FactoryRuntime.require_coordination`.
+        :meth:`~omnigent.factory.runtime.FactoryRuntime.require_coordination`. A request
+        naming no session speaks for every session its runner hosts, so it is refused
+        if any of them is such a side chat, or if they can't all be read.
         """
         factory = getattr(request.app.state, "factory", None)
-        if (
-            factory is None
-            or not factory.may_be_enabled()
-            or ORCHESTRATION_SOURCE_HEADER not in request.headers
-        ):
+        if factory is None or not factory.may_be_enabled() or not request_from_agent(request):
             return
 
         def refuse() -> None:
-            source_id = require_agent_origin(
+            origin = resolve_agent_origin(
                 request,
-                action=_AGENT_AUTOMATION_ACTION,
                 owner=owner,
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
-                required=True,
             )
-            factory.require_coordination(source_id, action)
+            if origin.missing is not None:
+                raise OmnigentError(
+                    f"{_AGENT_AUTOMATION_ACTION} require {origin.missing}",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            if origin.overflow or not origin.session_ids:
+                raise OmnigentError(
+                    f"{action} from an agent needs the session it comes from",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            for session_id in sorted(origin.session_ids):
+                factory.require_coordination(session_id, action)
 
         await asyncio.to_thread(refuse)
 

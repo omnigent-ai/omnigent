@@ -161,12 +161,14 @@ class RoleSideChatRefused(OmnigentError):
     """A side chat of a role, or a session under one, tried to act for the role.
 
     :param action: What was refused, e.g. ``"Filing tickets"``.
-    :param role_session_id: The session the side chat was forked from, which it may ask.
+    :param source_id: The session the side chat was forked from.
+    :param role_session_id: The role's own session, which it may ask, or ``None`` when no
+        session up its side-chat sources holds a role.
     """
 
-    def __init__(self, action: str, role_session_id: str) -> None:
+    def __init__(self, action: str, source_id: str, role_session_id: str | None) -> None:
         super().__init__(
-            f"{action} is for the role's own session, {role_session_id}; "
+            f"{action} is for the role's own session, {role_session_id or source_id}; "
             "a side chat of it can read and comment. Ask that session instead",
             code=ErrorCode.FORBIDDEN,
         )
@@ -1138,6 +1140,22 @@ class FactoryRuntime:
                 sessions[session_id] = self._sessions.get_conversation(session_id)
             return sessions[session_id]
 
+        def role_session(source_id: str) -> str | None:
+            """The session holding the role up *source_id*'s side-chat sources, if any."""
+            walked: set[str] = set()
+            current_id: str | None = source_id
+            while current_id and current_id not in walked:
+                walked.add(current_id)
+                current = load(current_id)
+                if current is None:
+                    return None
+                if PROJECT_IDENTITY_LABEL_KEY in current.labels:
+                    return current.id
+                current_id = current.side_chat_parent_id or current.labels.get(
+                    SIDE_CHAT_SOURCE_LABEL_KEY
+                )
+            return None
+
         def visit(current: Conversation) -> None:
             if current.id in visiting:
                 raise unavailable()
@@ -1154,7 +1172,7 @@ class FactoryRuntime:
                 if role_requires_approval(current.labels) or (
                     source is not None and role_requires_approval(source.labels)
                 ):
-                    raise RoleSideChatRefused(action, source_id)
+                    raise RoleSideChatRefused(action, source_id, role_session(source_id))
                 if source is not None:
                     visit(source)
             creator_id = current.labels.get(CREATED_BY_SESSION_LABEL_KEY)
@@ -1188,7 +1206,9 @@ class FactoryRuntime:
         try:
             self.require_coordination(source_session_id, "Messaging other sessions")
         except RoleSideChatRefused as refused:
-            if normalize_uuid(refused.role_session_id) != normalize_uuid(target_session_id):
+            if refused.role_session_id is None or normalize_uuid(
+                refused.role_session_id
+            ) != normalize_uuid(target_session_id):
                 raise
 
     def check_identity_start(
