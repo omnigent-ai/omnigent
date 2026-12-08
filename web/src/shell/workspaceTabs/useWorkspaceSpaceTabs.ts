@@ -16,6 +16,7 @@ import type { NewTabSpace } from "./newTabEntries";
 import {
   type SpaceTabsSeen,
   newTabSpaces,
+  planRefusedRepair,
   planSpaceTabsSync,
   spaceKeyOfTab,
   spaceTabKey,
@@ -83,7 +84,6 @@ export function useWorkspaceSpaceTabs({
   const selectedTab = tabs.find((tab) => tab.id === selectedTabId);
   const selectedSpaceKey = selectedTab ? spaceKeyOfTab(selectedTab) : null;
   const { mutateAsync: showSpaceInSession } = useShowSpaceInSession();
-  const queryClient = useQueryClient();
 
   // The spaces code shows its chosen space by asking for it; the tab is selected once both the
   // choice has rendered and the tab exists, which can take a render or two after the request.
@@ -121,46 +121,52 @@ export function useWorkspaceSpaceTabs({
   const closeSpace = spaceRail.close;
   const newItems = spaceRail.newItems;
   const spaceRows = useMemo(() => newTabSpaces(newItems), [newItems]);
-  // Read when a hide or show is refused, after the renders since it was asked for.
-  const latestRef = useRef({ listed: [] as string[], names: new Map<string, string>() });
-  latestRef.current = {
-    listed: listedSignature === null || listedSignature === "" ? [] : listedSignature.split("\n"),
-    // Hidden spaces are named only among the New tab page's rows.
-    names: new Map([
-      ...spaceRows.flatMap((row) =>
-        row.id === undefined ? [] : [[spaceRailKey(row.id), row.label] as const],
-      ),
-      ...spaceRail.tabs.map((tab) => [tab.key, tab.label] as const),
-    ]),
-  };
-  // A refused hide or show leaves the space as the server has it: the tab comes back, or goes.
-  const reconcileRefused = useCallback(
-    (key: string, shown: boolean) => {
-      const place = spaceTabPlace(key);
-      if (place === null) return;
-      const { listed, names } = latestRef.current;
-      const name = names.get(key) ?? "the space";
-      const hasTab = store.tabs().some((tab) => "place" in tab && spaceKeyOfTab(tab) === key);
-      if (shown) {
-        toast.error(`Couldn't show ${name} in this session`);
-        if (hasTab && !listed.includes(key)) store.removeSpaceTabs([place.id]);
-      } else {
-        toast.error(`Couldn't hide ${name} from this session`);
-        if (!hasTab && listed.includes(key))
-          void store.open(
-            { place },
-            { opener: "restore", disposition: "background", position: "end" },
-          );
-      }
+  // Hidden spaces are named only among the New tab page's rows.
+  const namesRef = useRef(new Map<string, string>());
+  namesRef.current = new Map([
+    ...spaceRows.flatMap((row) =>
+      row.id === undefined ? [] : [[spaceRailKey(row.id), row.label] as const],
+    ),
+    ...spaceRail.tabs.map((tab) => [tab.key, tab.label] as const),
+  ]);
+  // Spaces whose hide or show the server refused, by session, until that session's tabs are
+  // repaired from its list; a refusal can arrive after the viewer moved to another session.
+  const refusedRef = useRef(new Map<string, Set<string>>());
+  const [refusals, setRefusals] = useState(0);
+  const queryClient = useQueryClient();
+  const refused = useCallback(
+    (sessionId: string, key: string, message: string) => {
+      toast.error(message);
+      const keys = refusedRef.current.get(sessionId) ?? new Set<string>();
+      refusedRef.current.set(sessionId, keys.add(key));
+      setRefusals((count) => count + 1);
       invalidateSpaces(queryClient);
     },
-    [store, queryClient],
+    [queryClient],
   );
   useEffect(() => {
     if (pending || listedSignature === null) return;
     const split = (signature: string) => (signature === "" ? [] : signature.split("\n"));
     const listed = split(listedSignature);
     const tabKeys = split(tabsSignature);
+    const refusedKeys = refusedRef.current.get(conversationId);
+    if (refusedKeys !== undefined) {
+      refusedRef.current.delete(conversationId);
+      const repair = planRefusedRepair(refusedKeys, listed, tabKeys);
+      for (const key of repair.restore) {
+        const place = spaceTabPlace(key);
+        if (place === null || place.id === undefined) continue;
+        if (!store.restoreClosedSpaceTab(place.id))
+          void store.open(
+            { place },
+            { opener: "restore", disposition: "background", position: "end" },
+          );
+      }
+      const gone = repair.remove.flatMap((key) => spaceTabPlace(key)?.id ?? []);
+      if (gone.length > 0) store.removeSpaceTabs(gone);
+      // The repaired tabs are compared with the list on the next run, as the viewer's own would be.
+      if (repair.restore.length > 0 || gone.length > 0) return;
+    }
     const previous =
       seenRef.current?.conversationId === conversationId ? seenRef.current.seen : null;
     seenRef.current = { conversationId, seen: { listed, tabs: tabKeys } };
@@ -176,8 +182,11 @@ export function useWorkspaceSpaceTabs({
     });
     if (removed.length > 0) store.removeSpaceTabs(removed);
     // Closing a tab hides its space here, or cancels the New space draft's build.
-    for (const key of plan.hide)
-      closeSpace(key, { onHideFailed: () => reconcileRefused(key, false) });
+    const nameOf = (key: string) => namesRef.current.get(key) ?? "the space";
+    for (const key of plan.hide) {
+      const message = `Couldn't hide ${nameOf(key)} from this session`;
+      closeSpace(key, { onHideFailed: () => refused(conversationId, key, message) });
+    }
     for (const key of plan.show) {
       const spaceId = spaceIdFromRailKey(key);
       if (spaceId === null) setSpaceDraft(conversationId, true);
@@ -187,7 +196,9 @@ export function useWorkspaceSpaceTabs({
           sessionId: conversationId,
           shown: true,
           handlesActions: false,
-        }).catch(() => reconcileRefused(key, true));
+        }).catch(() =>
+          refused(conversationId, key, `Couldn't show ${nameOf(key)} in this session`),
+        );
     }
   }, [
     pending,
@@ -197,7 +208,8 @@ export function useWorkspaceSpaceTabs({
     store,
     closeSpace,
     showSpaceInSession,
-    reconcileRefused,
+    refused,
+    refusals,
   ]);
 
   // The viewer's own choice of a space tab is the spaces code's choice too.

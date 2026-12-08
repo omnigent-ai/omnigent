@@ -67,6 +67,7 @@ vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({ BrowserPane: () => null }));
 
 const SESSION = "conv_spaces";
+const OTHER = "conv_other";
 const BOARD = spaceFixture({ id: "board", name: "Board" });
 const REPORT = spaceFixture({ id: "report", name: "Report" });
 
@@ -127,9 +128,12 @@ const spaceTabsInStore = () =>
 beforeEach(() => {
   window.localStorage.setItem(PINNED_WORKSPACE_TABS_STORAGE_KEY, "[]");
   shown = [BOARD];
-  vi.mocked(getSessionSpaces).mockImplementation(async () => shown);
-  vi.mocked(getSessionSpaceChoices).mockImplementation(async () =>
-    [BOARD, REPORT].map((space) => ({
+  // Another session shows nothing and can show nothing.
+  vi.mocked(getSessionSpaces).mockImplementation(async (sessionId) =>
+    sessionId === SESSION ? shown : [],
+  );
+  vi.mocked(getSessionSpaceChoices).mockImplementation(async (sessionId) =>
+    (sessionId === SESSION ? [BOARD, REPORT] : []).map((space) => ({
       ...space,
       shown: shown.some((item) => item.id === space.id),
     })),
@@ -279,7 +283,7 @@ describe("space tabs in the tabs sidebar", () => {
     const refuse = () =>
       vi.mocked(linkSpaceToSession).mockRejectedValue(new Error("Request failed (500)"));
 
-    it("brings a closed tab back when its space can't be hidden", async () => {
+    it("brings a closed tab back when its space can't be hidden, with nothing left to reopen", async () => {
       renderPanel();
       fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
       refuse();
@@ -291,6 +295,50 @@ describe("space tabs in the tabs sidebar", () => {
         await within(workspaceTabs()).findByRole("tab", { name: /Board/ }),
       ).toBeInTheDocument();
       expect(spaceTabsInStore()).toHaveLength(1);
+      // The close was undone, so Reopen closed tab has no second Board tab to offer.
+      act(() => {
+        expect(workspaceTabsSession(SESSION).store.reopenClosed()).toBeNull();
+      });
+      expect(spaceTabsInStore()).toHaveLength(1);
+    });
+
+    it("repairs the session whose hide was refused after the viewer moved to another", async () => {
+      const { rerender } = renderPanel();
+      fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
+      let reject: (error: Error) => void = () => {};
+      vi.mocked(linkSpaceToSession).mockImplementation(
+        () =>
+          new Promise((_resolve, fail) => {
+            reject = fail;
+          }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
+      await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalled());
+      expect(spaceTabsInStore()).toHaveLength(0);
+
+      rerender({ conversationId: OTHER, rootSessionId: OTHER });
+      await screen.findByRole("tablist", { name: "Workspace tabs" });
+      await act(async () => reject(new Error("Request failed (500)")));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Couldn't hide Board from this session"),
+      );
+      // The other session is left as it was.
+      const otherSpaceTabs = () =>
+        workspaceTabsSession(OTHER)
+          .store.tabs()
+          .filter((tab) => "place" in tab && tab.place.kind === "space");
+      expect(otherSpaceTabs()).toHaveLength(0);
+
+      rerender({ conversationId: SESSION, rootSessionId: SESSION });
+      expect(
+        await within(workspaceTabs()).findByRole("tab", { name: /Board/ }),
+      ).toBeInTheDocument();
+      expect(spaceTabsInStore()).toHaveLength(1);
+      act(() => {
+        expect(workspaceTabsSession(SESSION).store.reopenClosed()).toBeNull();
+      });
+      expect(spaceTabsInStore()).toHaveLength(1);
+      expect(otherSpaceTabs()).toHaveLength(0);
     });
 
     it("takes back a reopened tab whose space can't be shown again", async () => {

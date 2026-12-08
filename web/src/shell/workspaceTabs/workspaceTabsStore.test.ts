@@ -1404,6 +1404,32 @@ describe("space tabs", () => {
     await store.close("S");
     expect(store.findTab(store.reopenClosed()!)?.place).toEqual({ kind: "space", id: "board" });
   });
+
+  it("puts a closed space tab back where it was, unselected, and takes it off the closed list", async () => {
+    const { store } = makeStore({ initial: initial([board, files], "F") });
+    await store.close("S");
+    expect(store.restoreClosedSpaceTab("board")).toBe(true);
+    const [restored, other] = store.tabs();
+    expect(restored).toMatchObject({ place: { kind: "space", id: "board" } });
+    expect(other.id).toBe("F");
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expectInvariant(store);
+  });
+
+  it("doesn't reopen a closed space tab whose space has a tab again", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    await store.open(
+      { place: { kind: "space", id: "board" } },
+      { opener: "restore", disposition: "background", position: "end" },
+    );
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.tabs().filter((tab) => "place" in tab && tab.place.kind === "space")).toHaveLength(
+      1,
+    );
+  });
 });
 
 describe("closing other tabs releases browser views after the tabs went", () => {

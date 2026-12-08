@@ -5,6 +5,7 @@ import { SPACE_DRAFT_KEY } from "@/spaces/ui/SpaceRailTabs";
 
 import {
   newTabSpaces,
+  planRefusedRepair,
   planSpaceTabsSync,
   spaceKeyOfTab,
   spaceTabKey,
@@ -95,6 +96,22 @@ describe("planSpaceTabsSync", () => {
       remove: [],
       hide: [],
       show: [],
+    });
+  });
+});
+
+describe("planRefusedRepair", () => {
+  it("brings back a still shown space's tab and takes away a still hidden one's", () => {
+    expect(planRefusedRepair([BOARD, REPORT], [BOARD], [REPORT])).toEqual({
+      restore: [BOARD],
+      remove: [REPORT],
+    });
+  });
+
+  it("leaves tabs that already match the list, and refusals named twice once", () => {
+    expect(planRefusedRepair([BOARD, BOARD, REPORT], [BOARD], [BOARD])).toEqual({
+      restore: [],
+      remove: [],
     });
   });
 });

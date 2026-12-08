@@ -75,6 +75,19 @@ export function planSpaceTabsSync(
   };
 }
 
+/** A refused hide or show leaves the space as the server has it: its tab comes back, or goes. */
+export function planRefusedRepair(
+  refused: Iterable<string>,
+  listed: readonly string[],
+  tabs: readonly string[],
+): { restore: string[]; remove: string[] } {
+  const keys = [...new Set(refused)];
+  return {
+    restore: keys.filter((key) => listed.includes(key) && !tabs.includes(key)),
+    remove: keys.filter((key) => !listed.includes(key) && tabs.includes(key)),
+  };
+}
+
 const NEW_SPACE_ITEM = "new-space";
 const SHOW_SPACE_ITEM_PREFIX = "show-space:";
 
