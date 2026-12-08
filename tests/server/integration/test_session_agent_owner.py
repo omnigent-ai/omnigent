@@ -11,12 +11,15 @@ later runs with the runner's authority.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -243,6 +246,73 @@ async def test_only_owner_can_change_codex_approval_mode(
     assert owner_update.json()["title"] == "Owner title"
     assert owner_update.json()["labels"]["omnigent.codex_native.approval_mode"] == "full-access"
     assert forwarded == [{"type": "codex_approval_mode_change", "approval_mode": "full-access"}]
+
+
+def _bind_owner_shell_host(
+    auth_app: FastAPI, db_uri: str, session_id: str, capabilities: list[str]
+) -> None:
+    """Bind *session_id* to an online host of ALICE's that reports zsh and bash."""
+    host_id = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        session_id, host_id=host_id, workspace="/tmp/project"
+    )
+    auth_app.state.host_registry.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="owner-host",
+            capabilities=capabilities,
+            interactive_shells=["zsh", "bash"],
+        ),
+        owner=ALICE,
+    )
+
+
+@pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["edit", "manage"])
+async def test_only_owner_is_offered_host_shells_for_agent_without_terminals(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str, level: int
+) -> None:
+    """A collaborator gets no shell on the owner's host from an agent declaring none."""
+    agent = await create_test_agent(auth_client, name="no-terminal-agent", user=ALICE)
+    session_id = agent["_session_id"]
+    _bind_owner_shell_host(auth_app, db_uri, session_id, HOST_CAPABILITIES)
+    await _share_editor(auth_client, session_id, ALICE, BOB, level)
+    path = f"/v1/sessions/{session_id}/agent"
+
+    owner_view = await auth_client.get(path, headers={"X-Forwarded-Email": ALICE})
+    assert owner_view.status_code == 200, owner_view.text
+    assert owner_view.json()["terminals"] == ["zsh", "bash"]
+    shared_view = await auth_client.get(path, headers={"X-Forwarded-Email": BOB})
+    assert shared_view.status_code == 200, shared_view.text
+    assert shared_view.json()["terminals"] == []
+    rejected = await auth_client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "zsh", "session_key": "u-shared"},
+        headers={"X-Forwarded-Email": BOB},
+    )
+    assert rejected.status_code == 400, rejected.text
+
+
+async def test_older_host_offers_owner_no_shells_for_agent_without_terminals(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str
+) -> None:
+    """A host whose runners cannot launch these shells offers none, even to the owner."""
+    agent = await create_test_agent(auth_client, name="older-host-agent", user=ALICE)
+    session_id = agent["_session_id"]
+    _bind_owner_shell_host(auth_app, db_uri, session_id, capabilities=[])
+    owner = {"X-Forwarded-Email": ALICE}
+
+    view = await auth_client.get(f"/v1/sessions/{session_id}/agent", headers=owner)
+    assert view.status_code == 200, view.text
+    assert view.json()["terminals"] == []
+    rejected = await auth_client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "zsh", "session_key": "u-owner"},
+        headers=owner,
+    )
+    assert rejected.status_code == 400, rejected.text
 
 
 async def test_shared_editor_cannot_update_bundle(auth_client: httpx.AsyncClient) -> None:

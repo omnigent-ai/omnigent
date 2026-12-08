@@ -47,6 +47,7 @@ from omnigent.harness_plugins import (
     PI_NATIVE_CODING_AGENT,
     harness_capabilities,
 )
+from omnigent.host.frames import CAP_AGENT_HOST_SHELLS
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.runner.routing import RunnerRouter
 from omnigent.server.host_registry import HostRegistry
@@ -1119,6 +1120,22 @@ def host_interactive_shells_for_request(
     return normalize_interactive_shells(host_registry.interactive_shells(host_id))
 
 
+def agent_host_shells_for_request(
+    host_id: str,
+    *,
+    host_registry: HostRegistry,
+    runner_router: RunnerRouter | None,
+) -> list[str]:
+    """Return the host shells an agent declaring no terminals may open; none on older hosts."""
+    shells = host_interactive_shells_for_request(
+        host_id, host_registry=host_registry, runner_router=runner_router
+    )
+    conn = host_registry.get(host_id)
+    if conn is None or CAP_AGENT_HOST_SHELLS not in conn.hello.capabilities:
+        return []
+    return shells
+
+
 def set_server_host_registry(host_registry: HostRegistry | None) -> None:
     """Stash the live host registry for asleep-session catalog refills.
 
@@ -1347,6 +1364,7 @@ __all__ = [
     "_session_terminal_pending_cache",
     "_session_turn_end_notifications",
     "_unbound_managed_launch_tasks",
+    "agent_host_shells_for_request",
     "get_server_host_registry",
     "get_server_runner_router",
     "host_interactive_shells_for_request",
