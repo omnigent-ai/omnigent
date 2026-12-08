@@ -2975,6 +2975,10 @@ describe("space full screen contract", () => {
       fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
       await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
       expect(sidebar()).toHaveAttribute("data-open", String(open));
+      // Clicking Full screen from the right sidebar re-enters full screen and keeps the sidebar as-is.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+      await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
     },
   );
 
@@ -3050,6 +3054,11 @@ describe("space full screen contract", () => {
       renderSession("/c/conv_abc?space=board");
 
       await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", "false");
+
+      // Exiting full screen leaves the sidebar collapsed instead of reopening it.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
       expect(sidebar()).toHaveAttribute("data-open", "false");
     });
 

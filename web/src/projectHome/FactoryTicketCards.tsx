@@ -11,7 +11,7 @@ import {
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { MessageSquareIcon } from "lucide-react";
-import { Link } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
@@ -206,6 +206,7 @@ export function TicketCard({
   dragging = false,
   desktopPresentation = false,
 }: TicketCardProps) {
+  const [searchParams] = useSearchParams();
   const statusContext = useCardStatus();
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
@@ -224,7 +225,7 @@ export function TicketCard({
     <Link
       {...linkProps}
       ref={linkRef}
-      to={projectTicketPanelSearch(ticket.id)}
+      to={projectTicketPanelSearch(ticket.id, searchParams)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-card"
       data-cancelled={cancelled ? "" : undefined}

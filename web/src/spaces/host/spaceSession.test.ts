@@ -249,6 +249,37 @@ describe("space session", () => {
     expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
   });
 
+  it("opens the space docked when fullScreen is false, for both existing and new sessions", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+
+    await openSpaceFullScreen(EDITOR, navigate, { keepSidebar: true, fullScreen: false });
+
+    expect(requestSpaceRailTab).toHaveBeenCalledWith("s_1", "space:app-1", {
+      maximize: false,
+      keepSidebar: true,
+    });
+    expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+
+    navigate.mockClear();
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: null, version: "v" })),
+      ),
+    );
+    await openSpaceFullScreen(EDITOR, navigate, { keepSidebar: true, fullScreen: false });
+
+    expect(setSpaceNewSessionTabMaximized).toHaveBeenCalledWith(false);
+    const opened = parse(navigate.mock.calls[0][0]);
+    expect(opened.pathname).toBe("/");
+    expect(opened.searchParams.get("space_start")).toBe("app-1");
+    expect(opened.searchParams.get("space")).toBeNull();
+  });
+
   it("opens the space in full screen beside New session when the space session is gone", async () => {
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>

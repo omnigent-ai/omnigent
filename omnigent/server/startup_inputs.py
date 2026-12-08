@@ -26,7 +26,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -41,6 +41,7 @@ from omnigent.server.scheduled.telemetry import (
 )
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     STARTUP_LABEL,
     ConversationNotFoundError,
@@ -66,10 +67,9 @@ _WITHDRAWN_INPUT_NOTE = (
 _FAILED_INPUT_NOTE = (
     "The message could not be delivered: the sandbox it was waiting for failed to launch."
 )
-# How long a submitted native input waits for its transcript echo before it stops
-# holding back the messages behind it. The CLI can take a message without ever
-# recording it (e.g. a slash command Claude Code answers only in its TUI), and then
-# no echo comes. Matches the in-memory pending-input TTL.
+# How long a submitted native input holds back later messages awaiting its transcript
+# echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
+# Matches the in-memory pending-input TTL and restarts while the runner reports it held.
 _RECEIPT_TIMEOUT_S = 600.0
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
@@ -608,6 +608,74 @@ class ManagedStartupInputs:
             await self._report_failure(
                 session_id, "launch_withdrawn", message, publish_status=False
             )
+
+    async def drop_unclaimed(
+        self,
+        session_id: str,
+        dropped: Callable[[ConversationItem], bool],
+        *,
+        note_id: str,
+        note: Callable[[int], str],
+    ) -> int:
+        """Discard the session's unclaimed saved inputs that *dropped* picks.
+
+        One pass over one page of the queue, which holds at most ``MAX_PENDING_INPUTS``.
+        Each input still waiting is removed by a compare-and-set from that state, so an
+        input a claim has taken is never touched. A failed input is left too: its claim
+        may have sent it before its receipt timed out. A removed input's cap entry goes
+        after it. A single transcript note, *note* of the count, says what was dropped,
+        even when a later step of the pass fails or the pass is cancelled.
+
+        :param note_id: Names the note, so a repeated pass doesn't add another.
+        :returns: How many inputs were dropped.
+        """
+        from omnigent.server.factory_turn_cap import finish_input
+
+        count = 0
+
+        async def drop(item: ConversationItem) -> None:
+            nonlocal count
+            if not await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                item.id,
+                expected="in_progress",
+                status=None,
+            ):
+                return
+            count += 1
+            options = (
+                item.data.startup_options
+                if isinstance(item.data, (MessageData, SlashCommandData))
+                else None
+            )
+            if options is not None and options.factory_level_cap is not None:
+                try:
+                    await asyncio.to_thread(finish_input, self.conversations, session_id, item.id)
+                except Exception:
+                    # The entry stays, so the session stays capped until /clear or a
+                    # restart of the Lead removes it.
+                    _logger.exception(
+                        "Could not release the cap of dropped input %s in session %s",
+                        item.id,
+                        session_id,
+                    )
+
+        try:
+            items, _ = await asyncio.to_thread(
+                self.conversations.list_pending_inputs_page, session_id, limit=MAX_PENDING_INPUTS
+            )
+            for item in items:
+                if item.status == "in_progress" and dropped(item):
+                    # Joined, so a cancellation lets a removal commit, be counted and
+                    # release its cap before it passes on.
+                    await await_joined(drop(item))
+        finally:
+            if count:
+                await await_joined(
+                    self._report_failure(session_id, note_id, note(count), publish_status=False)
+                )
+        return count
 
     async def accepts(self, conv: Conversation, app: Any) -> bool:
         """Whether a new message must wait behind the session's startup."""
@@ -1228,6 +1296,10 @@ class ManagedStartupInputs:
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+        while (
+            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+        ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
+            await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return
@@ -1298,7 +1370,10 @@ class ManagedStartupInputs:
             _publish_status,
         )
 
-        if await asyncio.to_thread(self.conversations.get_conversation, session_id) is None:
+        if (
+            await asyncio.to_thread(self.conversations.get_conversation, session_id, label_keys=())
+            is None
+        ):
             return
 
         persisted = await asyncio.to_thread(

@@ -14,11 +14,21 @@ from pathlib import Path
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 
+from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
+    COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES,
+    NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES,
+    NESTED_REPOSITORY_HANDLING_UNSPECIFIED,
+    NestedRepositoryHandling,
+)
 from omnigent.api.workspace.v1alpha1.workspace_pb2 import WorkingCopySnapshot as SnapshotMessage
 from omnigent.host.workspace_git import snapshot_store, snapshots
 from omnigent.host.workspace_git.runner import Deadline, GitError, GitRepository
 from omnigent.host.workspace_git.snapshot_capture import WorkingCopySnapshot
-from omnigent.host.workspace_git.working_copy import ComparisonBase, WorkingCopyChanges
+from omnigent.host.workspace_git.working_copy import (
+    ComparisonBase,
+    ComparisonUnavailableError,
+    WorkingCopyChanges,
+)
 
 
 def _store_view(store: GitRepository, repository: GitRepository) -> GitRepository:
@@ -29,7 +39,12 @@ def _store_view(store: GitRepository, repository: GitRepository) -> GitRepositor
 
 
 async def snapshot_changes(
-    repository: GitRepository, base: ComparisonBase, workspace: Path, deadline: Deadline
+    repository: GitRepository,
+    base: ComparisonBase,
+    workspace: Path,
+    deadline: Deadline,
+    *,
+    nested_repositories: NestedRepositoryHandling = NESTED_REPOSITORY_HANDLING_UNSPECIFIED,
 ) -> WorkingCopyChanges | None:
     """List a working-copy comparison from the snapshot, or ``None`` to list the working tree.
 
@@ -39,6 +54,8 @@ async def snapshot_changes(
     :param repository: The checkout, at the folder the request compared.
     :param base: The resolved comparison; its head is HEAD.
     :param workspace: The workspace the request reads, for the store's sandbox check.
+    :param nested_repositories: How to answer a snapshot holding an untracked repository
+        under the folder; an older client leaves it unset and gets it as one changed entry.
     """
     from omnigent.host.workspace_git.comparison import list_revision_changes
 
@@ -55,6 +72,14 @@ async def snapshot_changes(
         return None
     message = SnapshotMessage(capturing=manager.capturing(repository))
     reader, head = repository, base.head
+    if (
+        nested_repositories == NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES
+        and latest is not None
+        and current
+        and _nested_repository_under(latest, repository)
+    ):
+        # As the live listing answers: Automatic then lists each repository's changes.
+        raise ComparisonUnavailableError(COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES)
     if latest is not None and current and _usable(latest, store):
         _finished(message, latest)
         if latest.commit is not None and store is not None:
@@ -100,6 +125,11 @@ async def snapshot_reader(
     raise ConnectError(
         Code.FAILED_PRECONDITION, "That snapshot of the working copy has been replaced"
     )
+
+
+def _nested_repository_under(latest: WorkingCopySnapshot, repository: GitRepository) -> bool:
+    """Whether the snapshot holds an untracked repository inside the folder compared."""
+    return any(path.startswith(repository.prefix) for path in latest.nested_repositories)
 
 
 async def working_copy_entry(

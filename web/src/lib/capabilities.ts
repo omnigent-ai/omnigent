@@ -16,6 +16,7 @@
  */
 
 import { hostFetch } from "./host";
+import { observeServerResponse } from "./serverRestart";
 import {
   effectiveQuickPickEnabled,
   followedUiFeatureOverride,
@@ -86,6 +87,7 @@ export type FeatureKey =
   | "floating_composer"
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
+  | "chrome_browser"
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
@@ -479,6 +481,11 @@ export interface ServerInfo {
    */
   scheduled_task_run_pull_requests?: boolean;
   /**
+   * True when the Chrome browser tab's profile setup and reset routes are served;
+   * absent on older servers (off).
+   */
+  chrome_browser_profile_setup?: boolean;
+  /**
    * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
    * absent on older servers (off).
    */
@@ -791,7 +798,9 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
       // Route through the host transport (`hostFetch`) so the embed hits the
       // proxied omnigent API; standalone `hostFetch` falls back to plain
       // `fetch("/v1/info")`, preserving the original behavior.
-      const res = await hostFetch("/v1/info", undefined, { hostless: true });
+      const res = await observeServerResponse(() =>
+        hostFetch("/v1/info", undefined, { hostless: true }),
+      );
       if (res.ok) {
         const data = (await res.json()) as Partial<ServerInfo>;
         const smartRoutingEnabled = data.smart_routing_enabled === true;
@@ -912,6 +921,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           inbox_mark_all_read: data.inbox_mark_all_read === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+          chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
           scheduled_task_clone: data.scheduled_task_clone === true,
           scheduled_task_retries: data.scheduled_task_retries === true,
           scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)

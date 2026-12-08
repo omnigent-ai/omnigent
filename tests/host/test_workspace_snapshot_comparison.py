@@ -19,9 +19,14 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     CHANGE_STATUS_MODIFIED,
     COMPARISON_KIND_BRANCH_POINT,
     COMPARISON_KIND_LAST_COMMIT,
+    COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES,
+    NESTED_REPOSITORY_HANDLING_AS_GITLINK,
+    NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES,
+    NESTED_REPOSITORY_HANDLING_UNSPECIFIED,
     Comparison,
     ListBranchCommitsRequest,
     ListWorkingCopyChangesRequest,
+    NestedRepositoryHandling,
     ReadBaseFileRequest,
 )
 from omnigent.host.workspace_git import snapshot_capture, snapshot_store, snapshots, working_copy
@@ -56,13 +61,20 @@ def _no_live_listing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _changes(  # type: ignore[no-untyped-def]
-    root: Path, kind: int = COMPARISON_KIND_LAST_COMMIT, *, from_snapshot: bool = True
+    root: Path,
+    kind: int = COMPARISON_KIND_LAST_COMMIT,
+    *,
+    from_snapshot: bool = True,
+    nested_repositories: NestedRepositoryHandling = (
+        NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES
+    ),
 ):
     return await list_working_copy_changes(
         root,
         ListWorkingCopyChangesRequest(
             comparison=Comparison(kind=kind),  # type: ignore[arg-type]
             from_snapshot=from_snapshot,
+            nested_repositories=nested_repositories,
         ),
     )
 
@@ -447,3 +459,53 @@ async def test_a_checkout_under_a_path_with_a_colon_is_listed_from_its_snapshot(
 
     assert response.base.snapshot.commit
     assert sorted(file.path for file in response.files) == ["a.txt", "new.txt"]
+
+
+async def test_a_snapshot_holding_a_nested_repository_answers_as_the_live_listing_does(
+    snapshots_on: None, tmp_path: Path
+) -> None:
+    """An untracked repository inside the workspace: several repositories, live or not."""
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    _repository(root / "nested")
+
+    await _captured(root)
+    response = await _changes(root)
+    live = await _changes(root, from_snapshot=False)
+    # An older client sends no handling; one may also ask for the gitlink entry.
+    older_client = await _changes(root, nested_repositories=NESTED_REPOSITORY_HANDLING_UNSPECIFIED)
+    as_gitlink = await _changes(root, nested_repositories=NESTED_REPOSITORY_HANDLING_AS_GITLINK)
+
+    assert response.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
+    assert live.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
+    # A client that can't fall back to the runner keeps the listing it always got.
+    assert not older_client.base.HasField("unavailable")
+    assert older_client.base.snapshot.commit
+    assert [file.path for file in older_client.files] == ["a.txt", "nested"]
+    assert list(as_gitlink.files) == list(older_client.files)
+
+
+@pytest.mark.parametrize(
+    ("nested", "refused"),
+    [
+        ("nested", False),  # elsewhere in the checkout
+        ("src-old/nested", False),  # under a folder whose name starts the same
+        ("src/inner", True),  # inside the folder compared
+    ],
+)
+async def test_a_folder_answers_several_repositories_only_for_one_nested_inside_it(
+    snapshots_on: None, tmp_path: Path, nested: str, refused: bool
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "src").mkdir()
+    (root / "src" / "b.txt").write_text("new\n")
+    _repository(root / nested)
+    await _captured(root)
+
+    response = await _changes(root / "src")
+
+    if refused:
+        assert response.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
+    else:
+        assert not response.base.HasField("unavailable") and response.base.snapshot.commit
+        assert [file.path for file in response.files] == ["b.txt"]
