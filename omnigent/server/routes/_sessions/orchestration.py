@@ -489,6 +489,7 @@ from omnigent.stores.conversation_store import (
     NameAlreadyExistsError,
     SessionActivity,
     SpawnTreeUsage,
+    board_revision,
     muted_label_key,
     muted_labels,
     pinned_label_key,
@@ -1537,6 +1538,7 @@ def _build_session_list_item(
         project_id=conv.project_id,
         pull_request=pull_request,
         pull_requests_synced=pull_requests_synced,
+        board_revision=board_revision(conv),
     )
 
 
