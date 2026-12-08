@@ -23,8 +23,11 @@ export function ChatPullRequestLinkMenu({
   sessionId,
   url,
   pullRequest,
+  disabled = false,
   children,
 }: {
+  /** Keeps the menu shut, as for a link in a reply still streaming in; the link stays the same. */
+  disabled?: boolean;
   /** The chat's session; without one the link keeps the platform's menu. */
   sessionId: string | undefined;
   url: string;
@@ -42,7 +45,7 @@ export function ChatPullRequestLinkMenu({
   if (!sessionId) return children;
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild onFocus={onFocus}>
+      <ContextMenuTrigger asChild onFocus={onFocus} disabled={disabled}>
         {children}
       </ContextMenuTrigger>
       <ContextMenuContent data-testid="chat-pull-request-link-menu">

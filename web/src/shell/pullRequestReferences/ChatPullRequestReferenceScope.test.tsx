@@ -70,9 +70,11 @@ vi.mock("@/shell/pullRequestLinks/chatPullRequestLinkBehavior", async (importOri
   const actual = await importOriginal<typeof LinkBehaviorModule>();
   return {
     ...actual,
-    useChatPullRequestLinkBehavior: (sessionId: string) => {
+    useChatPullRequestLinkBehavior: (
+      ...args: Parameters<typeof actual.useChatPullRequestLinkBehavior>
+    ) => {
       host.behaviorReads += 1;
-      return actual.useChatPullRequestLinkBehavior(sessionId);
+      return actual.useChatPullRequestLinkBehavior(...args);
     },
   };
 });
@@ -114,23 +116,28 @@ const viewer = {
 
 let queryClient: QueryClient;
 
-/**
- * A session's chat, in its reference scope unless `scoped` is false; a side chat's in its own.
- * `chatText` renders it as the chat's own text, which links its PR references.
- */
-function renderChat({
-  scoped = true,
-  sideChat,
-  chatText = false,
-  chatViewer = viewer,
-}: {
+interface ChatOptions {
   scoped?: boolean;
   sideChat?: string;
   chatText?: boolean;
   chatViewer?: typeof viewer;
-} = {}) {
+  /** The reply is still streaming in. */
+  streaming?: boolean;
+}
+
+/**
+ * A session's chat, in its reference scope unless `scoped` is false; a side chat's in its own.
+ * `chatText` renders it as the chat's own text, which links its PR references.
+ */
+function chatElement({
+  scoped = true,
+  sideChat,
+  chatText = false,
+  chatViewer = viewer,
+  streaming = false,
+}: ChatOptions = {}) {
   const message = (
-    <FilePathAwareMessageResponse linkPullRequestRefs={chatText}>
+    <FilePathAwareMessageResponse linkPullRequestRefs={chatText} isStreaming={streaming}>
       {MESSAGE}
     </FilePathAwareMessageResponse>
   );
@@ -143,11 +150,15 @@ function renderChat({
   ) : (
     message
   );
-  return render(
+  return (
     <QueryClientProvider client={queryClient}>
       <FileViewerContext.Provider value={chatViewer}>{chat}</FileViewerContext.Provider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+}
+
+function renderChat(options: ChatOptions = {}) {
+  return render(chatElement(options));
 }
 
 async function answer(data: unknown) {
@@ -304,6 +315,27 @@ describe("a chat PR link's hover card", () => {
     await answer({ ...FOUND, state: "MERGED" });
     expect(host.lookups.map(({ url }) => url)).toEqual([PR_URL]);
     expect(await screen.findByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+  });
+
+  it("shows a PR it already read only once the reply around it finishes", async () => {
+    const user = userEvent.setup();
+    queryClient.setQueryData(referenceQueryKey(PR_URL, "conv_1"), {
+      kind: "found",
+      pr: FOUND,
+      readAt: Date.now(),
+    });
+    const { rerender } = renderChat({ streaming: true });
+    const link = screen.getByRole("link", { name: "the fix" });
+    expect(link).not.toHaveAttribute("data-pull-request-state");
+    await user.tab();
+    expect(screen.queryByTestId("pull-request-reference-card")).toBeNull();
+
+    rerender(chatElement());
+    expect(link).toHaveAttribute("data-pull-request-state", "open");
+    await user.tab({ shift: true });
+    await user.tab();
+    expect(await screen.findByTestId("pull-request-reference-card")).toBeInTheDocument();
+    expect(host.lookups).toHaveLength(0);
   });
 
   it("keeps the chat's PR menu on the link, before and after its status arrives", async () => {
@@ -553,6 +585,46 @@ describe("a plain click on a chat PR link", () => {
     await user.click(within(githubCard).getByTestId("pull-request-reference-open-in-sidebar"));
     shownInSidebar();
   });
+
+  it.each([
+    ["the main chat", undefined],
+    ["a side chat", "side_1"],
+  ])(
+    "keeps a link in %s inert while its reply streams, then the same focused link gets it all",
+    async (_name, sideChat) => {
+      const chatViewer = tabsViewer();
+      const { rerender } = renderChat({ chatText: true, chatViewer, sideChat, streaming: true });
+      const link = screen.getByRole("link", { name: "the fix" });
+      act(() => link.focus());
+      expect(link).not.toHaveAttribute("aria-describedby");
+      // A click opens GitHub, as a link the chat doesn't handle does.
+      click(link);
+      expect(window.open).toHaveBeenCalled();
+      expect(showPullRequests).not.toHaveBeenCalled();
+      fireEvent.contextMenu(link);
+      expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull();
+      // Nothing reads a PR whose URL may still be streaming in.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+      expect(host.lookups).toHaveLength(0);
+
+      rerender(chatElement({ chatText: true, chatViewer, sideChat }));
+      // The same element, still focused, now with the chat's PR behavior.
+      expect(screen.getByRole("link", { name: /the fix/ })).toBe(link);
+      expect(link).toHaveFocus();
+      expect(link).toHaveAccessibleDescription("Opens in the workspace sidebar");
+      click(link);
+      shownInSidebar();
+      await answer(FOUND);
+      expect(await screen.findByRole("link", { name: /the fix, Open/ })).toBe(link);
+      expect(await screen.findByTestId("pull-request-reference-card")).toBeInTheDocument();
+      fireEvent.contextMenu(link);
+      expect(await screen.findByTestId("chat-pull-request-link-menu")).toBeInTheDocument();
+    },
+  );
 
   it("opens it in the sidebar from a chat that reads no PR status", () => {
     renderChat({ scoped: false, chatText: true, chatViewer: tabsViewer() });
