@@ -91,6 +91,7 @@ def claimed_binding(
     if (
         payload.get("manager_operation") is not None
         or payload.get("manager_task_id") != task_id
+        or payload.get("created_manager_task_id") != task_id
         or payload.get("desired_state", "active") != "active"
         or not isinstance(channel, str)
     ):

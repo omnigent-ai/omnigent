@@ -66,10 +66,14 @@ def manager_mutation_problem(
     try:
         if not factory.beta_ready():
             return WATCHER_SETTINGS_MESSAGE
-        binding = factory.beta.get_doc_after_gate(target[0], BINDING_KIND, target[1])
+        binding = factory.beta.get_doc_after_gate(
+            target[0], BINDING_KIND, target[1], require_readable=True
+        )
     except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError):
         return WATCHER_SETTINGS_MESSAGE
-    if binding is None or binding.payload.get("v") != 1:
+    if binding is None:
+        return WATCHER_SETTINGS_MESSAGE if action == "run" else None
+    if binding.payload.get("v") != 1:
         return WATCHER_SETTINGS_MESSAGE
     payload = binding.payload
     current = payload.get("manager_task_id") == task.id
@@ -265,16 +269,15 @@ def _binding_problem(
 ) -> str | None:
     if payload.get("manager_task_id") != task.id:
         return "This watcher is no longer current; polling is stopped."
+    if payload.get("created_manager_task_id") != task.id:
+        return "Use Project Settings to repair this legacy Slack watcher."
     if payload.get("desired_state", "active") != "active":
         return "This Slack link is paused in Project Settings."
     if (
         task.kind != "automation"
         or task.session_mode != "continue"
         or task.project_id is not None
-        or (
-            payload.get("created_manager_task_id") == task.id
-            and payload.get("manager_configuration_fingerprint") != _retirement_fingerprint(task)
-        )
+        or payload.get("manager_configuration_fingerprint") != _retirement_fingerprint(task)
     ):
         return "Use Project Settings to repair this Slack watcher."
     problem = _manager_sharing_problem(factory, task)
@@ -291,7 +294,7 @@ def pause_unbound_manager(
     task: ScheduledTask,
     target: tuple[str, str],
 ) -> str | None:
-    """Pause an orphan before polling; serialize a refusal with link changes."""
+    """Classify a binding without writing it; guard any task pause against owner edits."""
     if not factory.enabled_for(task.user_id):
         return "Factory is disabled for this owner; this run was skipped."
     project_id, binding_id = target
@@ -309,31 +312,68 @@ def pause_unbound_manager(
         binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
 
         if binding is not None and binding.payload.get("v") == 1:
-            if binding.payload.get("manager_operation") is not None:
+            generated = (
+                binding.payload.get("manager_task_id")
+                == binding.payload.get("created_manager_task_id")
+                == task.id
+            )
+            if generated and binding.payload.get("manager_operation") is not None:
                 return "The Slack link is being changed; polling is held."
-            if _binding_problem(factory, task, binding.payload) is None:
+            problem = _binding_problem(factory, task, binding.payload)
+            if problem is None:
                 return None
-            # The healthy path costs one read. Recheck a refusal under the same
-            # lease as Repair so a stale read cannot undo a replacement.
-            with manager_operation(factory.beta, project_id, binding_id) as payload:
-                problem = _binding_problem(factory, task, payload)
-                if problem is None:
-                    return None
-                _pause_unbound_task(tasks, task, target)
-                return problem
+            # Settings already applies Pause. A stale read must not undo a newer Resume.
+            if not generated or binding.payload.get("desired_state", "active") == "active":
+
+                def recheck(current: ScheduledTask) -> None:
+                    latest = factory.beta.get_doc_after_gate(
+                        project_id, BINDING_KIND, binding_id, require_readable=True
+                    )
+                    if latest is None:
+                        return
+                    payload = latest.payload
+                    current_generated = (
+                        payload.get("manager_task_id")
+                        == payload.get("created_manager_task_id")
+                        == current.id
+                    )
+                    if payload.get("v") != 1 or (
+                        current_generated
+                        and (
+                            payload.get("manager_operation") is not None
+                            or payload.get("desired_state", "active") != "active"
+                            or _binding_problem(factory, current, payload) is None
+                        )
+                    ):
+                        raise OmnigentError(
+                            "The Slack watcher changed; retry", code=ErrorCode.CONFLICT
+                        )
+
+                try:
+                    _pause_unbound_task(tasks, task, target, recheck=recheck)
+                except OmnigentError as exc:
+                    if exc.code != ErrorCode.CONFLICT:
+                        raise
+            return problem
 
     _pause_unbound_task(tasks, task, target)
     return reason
 
 
 def _pause_unbound_task(
-    tasks: ScheduledTaskStore, task: ScheduledTask, target: tuple[str, str]
+    tasks: ScheduledTaskStore,
+    task: ScheduledTask,
+    target: tuple[str, str],
+    *,
+    recheck: Callable[[ScheduledTask], None] | None = None,
 ) -> None:
 
     def unchanged(current: ScheduledTask) -> None:
         if current.user_id != task.user_id or factory_target(current.prompt) != target:
             raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
         _require_snapshot(current, task, task.state)
+        if recheck is not None:
+            recheck(current)
 
     tasks.update(task.id, state="paused", guard=unchanged)
 
@@ -803,7 +843,8 @@ def synchronize_manager_state(
             or _usable_manager_session(factory, task) is None
         ):
             return payload
-        if task.state != state:
+        # Even an unchanged Resume must serialize with a fire-time refusal's pause.
+        if task.state != state or not prepared:
 
             def unchanged(current: ScheduledTask, expected: ScheduledTask = task) -> None:
                 if factory_target(current.prompt) != target:
@@ -927,8 +968,6 @@ def ensure_manager(
             manager_creation_pending=True,
         )
         active_payload[PENDING_MANAGER_RETIREMENT] = pending
-        if previous is not None:
-            _pause_repair_snapshot(tasks, previous, (project.id, binding_id))
         configuration = manager_configuration(project.id, binding_id, payload["channel_id"])
         prepared_session = None
         attached = False
@@ -960,6 +999,8 @@ def ensure_manager(
                 host_id=placement.host_id,
                 execution_target=placement.execution_target,
             )
+            if previous is not None:
+                _pause_repair_snapshot(tasks, previous, (project.id, binding_id))
             prepared_session = _prepare_manager_session(factory, created, (project.id, binding_id))
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]

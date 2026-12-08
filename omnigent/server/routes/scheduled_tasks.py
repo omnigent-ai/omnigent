@@ -42,10 +42,7 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.slack_manager_edits import (
-    keep_rollback_manager_paused,
-    manager_mutation_guard,
-)
+from omnigent.factory.slack_manager_edits import manager_mutation_guard
 from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
@@ -2769,7 +2766,6 @@ def create_scheduled_tasks_router(
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
-            keep_rollback_manager_paused(existing, fields, enabled=manager_guard is not None)
             # Off the event loop: a deployment's store may call out while it writes.
             updating = asyncio.ensure_future(
                 asyncio.to_thread(

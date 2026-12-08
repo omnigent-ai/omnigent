@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_settings
@@ -57,19 +57,3 @@ def manager_mutation_guard(
 
     guard(task)
     return guard
-
-
-def keep_rollback_manager_paused(
-    existing: ScheduledTask, fields: dict[str, Any], *, enabled: bool
-) -> None:
-    """A rollback edit that drops a marked continuation must not restart its polling."""
-    if enabled:
-        return
-    prompt = fields.get("prompt") if fields.get("prompt") is not None else existing.prompt
-    if factory_target(prompt) is None:
-        return
-    if (
-        fields.get("state", existing.state) != "deleted"
-        and fields.get("session_id", existing.session_id) is None
-    ):
-        fields["state"] = "paused"

@@ -1138,8 +1138,8 @@ it.each([
   expect(server.enabled).toBe(false);
 });
 
-// Binding lookups must fail closed without turning ordinary or manually owned tasks read-only.
-it.each(["generated", "unavailable", "manual", "factory-off", "opted-out", "foreign"])(
+// Generated watchers are read-only; a missing link must still permit owner cleanup.
+it.each(["generated", "unavailable", "manual", "factory-off", "opted-out", "foreign", "missing"])(
   "opens stored watcher ownership safely: %s",
   async (mode) => {
     const server = serve();
@@ -1175,16 +1175,18 @@ it.each(["generated", "unavailable", "manual", "factory-off", "opted-out", "fore
         return Promise.resolve(
           mode === "unavailable"
             ? json({ error: { code: "unavailable", message: "Binding unavailable" } }, 503)
-            : json(
-                page([
-                  {
-                    ...slackLink("2".repeat(32), "C0FACTORY", "demo"),
-                    manager_task_id: task.id,
-                    created_manager_task_id: mode === "manual" ? "someone-else" : task.id,
-                    desired_state: "active",
-                  },
-                ]),
-              ),
+            : mode === "missing"
+              ? json(page([]))
+              : json(
+                  page([
+                    {
+                      ...slackLink("2".repeat(32), "C0FACTORY", "demo"),
+                      manager_task_id: task.id,
+                      created_manager_task_id: mode === "manual" ? "someone-else" : task.id,
+                      desired_state: "active",
+                    },
+                  ]),
+                ),
         );
       }
       return factoryFetch(input, init);

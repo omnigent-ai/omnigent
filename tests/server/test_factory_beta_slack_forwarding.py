@@ -16,6 +16,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 
 from omnigent.db.enum_codecs import encode_scheduled_task_state
+from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import session_messaging
@@ -239,6 +240,7 @@ async def _private(env: Any, session: str) -> None:
         ("missing", 1),
         ("stolen", 2),
         ("lost-association", 1),
+        ("legacy-manual", 1),
         ("damaged", 1),
         ("unsupported", 1),
         ("project-deleted", 0),
@@ -292,6 +294,14 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
             slack_link.BINDING_KIND,
             env.binding,
             {"manager_task_id": None},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+    elif condition == "legacy-manual":
+        store.update_claim_metadata(
+            env.project,
+            slack_link.BINDING_KIND,
+            env.binding,
+            {"created_manager_task_id": None},
             claim_kind=slack_link.CLAIM_KIND,
         )
     elif condition in ("damaged", "unsupported"):
@@ -591,7 +601,21 @@ async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
 
 
 @pytest.mark.parametrize("persistent", [False, True])
-async def test_only_the_current_private_watcher_polls(manager: Any, persistent: bool) -> None:
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "nonprivate",
+        "resumed-private",
+        "legacy-manual",
+        "legacy-paused",
+        "legacy-held",
+        "missing-fingerprint",
+        "mismatched-fingerprint",
+    ],
+)
+async def test_only_the_current_private_watcher_polls(
+    manager: Any, persistent: bool, fault: str
+) -> None:
     """Each executor must stop a displaced watcher and retain one healthy polling control."""
     env = manager
     previous = env.tasks.get(env.task_id)
@@ -607,10 +631,64 @@ async def test_only_the_current_private_watcher_polls(manager: Any, persistent: 
     assert env.factory.slack_manager_preflight(env.tasks, previous, (env.project, env.binding))
     current = env.tasks.get(repaired.json()["manager_task_id"])
     await _private(env, current.session_id)
-    env.permissions.grant(BOB, current.session_id, LEVEL_EDIT)
-    await _fire(env, current.id, persistent=persistent, due_at=current.next_run_at)
+    if fault in {"nonprivate", "resumed-private"}:
+        env.permissions.grant(BOB, current.session_id, LEVEL_EDIT)
+    else:
+        assert env.beta.update_claim_metadata(
+            env.project,
+            slack_link.BINDING_KIND,
+            env.binding,
+            {
+                "created_manager_task_id": None,
+                "desired_state": "paused" if fault == "legacy-paused" else "active",
+                "manager_operation": {"token": "held"} if fault == "legacy-held" else None,
+            }
+            if fault in {"legacy-manual", "legacy-paused", "legacy-held"}
+            else {
+                "manager_configuration_fingerprint": None
+                if fault == "missing-fingerprint"
+                else "changed"
+            },
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+    resumed = False
+    loop = asyncio.get_running_loop()
+
+    def resume_before_pause(connection: Any) -> None:
+        nonlocal resumed
+        if (
+            fault == "resumed-private"
+            and not resumed
+            and current_query_name() == "omnigent.scheduled_task_store.update_task"
+        ):
+            resumed = True
+            assert env.permissions.revoke(BOB, current.session_id)
+            response = asyncio.run_coroutine_threadsafe(
+                env.client.post(env.route + "/resume"), loop
+            ).result(timeout=10)
+            assert response.status_code == 200, response.text
+
+    with (
+        _database_events(env, begin=resume_before_pause),
+        recorded_statements(engines=[env.beta._engine]) as statements,
+    ):
+        await _fire(env, current.id, persistent=persistent, due_at=current.next_run_at)
     assert not env.launched
-    assert env.tasks.list_runs(current.id)[0][0].status == "skipped"
+    runs, after = env.tasks.list_runs(current.id)
+    assert len(runs) == 1 and after is None
+    run = runs[0]
+    assert run.status == "skipped" and "repair" in run.error.lower()
+    assert env.tasks.get(current.id).state == (
+        "active" if fault == "resumed-private" else "paused"
+    )
+    if fault == "resumed-private":
+        assert resumed
+        return
+    assert not any(
+        "beta_factory_docs" in sql
+        and sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+        for sql in statements
+    ), statements
 
 
 async def test_manual_run_requires_an_active_current_binding(manager: Any) -> None:

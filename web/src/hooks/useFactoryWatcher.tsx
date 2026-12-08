@@ -94,7 +94,7 @@ function BindingWatcher({
   const binding = lookup.data?.find((link) => link.id === target.bindingId);
   const generated =
     binding?.manager_task_id === taskId && binding.created_manager_task_id === taskId;
-  const unresolved = lookup.isPending || lookup.isFetching || lookup.isError || !binding;
+  const unresolved = lookup.isPending || lookup.isFetching || lookup.isError;
   const value = useMemo(
     () => ({
       restricted: unresolved || generated,

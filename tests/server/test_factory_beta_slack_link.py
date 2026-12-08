@@ -455,7 +455,17 @@ def _mount_automations(app: FastAPI) -> None:
     ]
     + [
         (mode, action)
-        for mode in ("off", "ordinary-on", "ordinary-off", "opted-out", "manual", "scoped-agent")
+        for mode in (
+            "off",
+            "ordinary-on",
+            "ordinary-off",
+            "opted-out",
+            "manual",
+            "scoped-agent",
+            "missing-binding",
+            "damaged-binding",
+            "unsupported-binding",
+        )
         for action in ("edit", "delete", "run")
     ]
     + [
@@ -465,7 +475,7 @@ def _mount_automations(app: FastAPI) -> None:
     + [pytest.param("opted-out", {"state": "paused"}, id="opted-out-state-pause")],
 )
 async def test_generated_watcher_mutations_belong_to_settings(
-    make: Any, mode: str, change: Any
+    make: Any, db_uri: str, mode: str, change: Any
 ) -> None:
     """Stored ownership uses one binding read; ordinary and rollback mutations read none."""
     from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
@@ -501,6 +511,18 @@ async def test_generated_watcher_mutations_belong_to_settings(
             binding["id"],
             {"created_manager_task_id": None},
             claim_kind=slack_link.CLAIM_KIND,
+        )
+    if mode == "missing-binding":
+        assert slack_link.unlink(factory.beta, project, binding["id"], actor=ALICE)
+    elif mode in ("damaged-binding", "unsupported-binding"):
+        from tests.factory._beta_helpers import _damage
+
+        stored = factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        _damage(
+            db_uri,
+            project,
+            slack_link.BINDING_KIND,
+            {**stored.payload, "v": 2} if mode == "unsupported-binding" else None,
         )
     if mode in ("off", "ordinary-off"):
         _features(app, "-factory")
@@ -550,7 +572,9 @@ async def test_generated_watcher_mutations_belong_to_settings(
             for sql in statements
             if sql.lstrip().upper().startswith("SELECT") and "beta_factory_docs" in sql
         ]
-        guarded = mode == "generated"
+        guarded = mode in ("generated", "damaged-binding", "unsupported-binding") or (
+            mode == "missing-binding" and operation == "run"
+        )
         if mode == "scoped-agent":
             assert (response.status_code, len(reads)) == (403, 0), response.text
             assert tasks.get(task.id) == task
@@ -567,12 +591,12 @@ async def test_generated_watcher_mutations_belong_to_settings(
             if change == {"session_mode": "new"}:
                 changed = tasks.get(task.id)
                 assert changed.session_id is None
-                assert changed.state == "paused"
+                assert changed.state == "active"
         expected_reads = (
             1
-            if mode == "generated" or (mode == "manual" and operation == "run")
+            if guarded or (mode == "manual" and operation == "run")
             else 2
-            if mode == "manual"
+            if mode in ("manual", "missing-binding")
             else 0
         )
         assert len(reads) == expected_reads, reads
@@ -714,9 +738,15 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
         assert (await client.get(_links(project))).json()["data"][0][
             "manager_state"
         ] == "needs_repair"
-        assert factory.slack_manager_preflight(
-            tasks, tasks.get(original.id), (project, binding["id"])
-        )
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            assert factory.slack_manager_preflight(
+                tasks, tasks.get(original.id), (project, binding["id"])
+            )
+        assert not any(
+            "beta_factory_docs" in sql
+            and sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+            for sql in statements
+        ), statements
         assert (
             factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload == before
         )
@@ -829,7 +859,7 @@ async def test_provisioning_failure_and_manual_conversion_recover(make: Any) -> 
     pending = factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload
     assert pending["manager_pending_retirement"]["generated"] is False
     assert pending["manager_pending_retirement"]["task_id"] == manual.id
-    assert tasks.get(manual.id).state == "paused"
+    assert tasks.get(manual.id).state == "active"
     renamed = await client.patch(
         f"/v1/scheduled-tasks/{manual.id}", json={"name": "Owner's retained manual work"}
     )
