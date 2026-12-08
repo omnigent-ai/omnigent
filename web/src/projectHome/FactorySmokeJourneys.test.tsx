@@ -1,12 +1,18 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
-// Load the real setup UI before timing its interactions.
-import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
+import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
+import { SCHEDULED_TASKS_KEY, useScheduledTask } from "@/hooks/useScheduledTasks";
+import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { TaskDetailPage } from "@/pages/TaskDetailPage";
+import { TasksPage } from "@/pages/TasksPage";
+import { registeredPaletteCommands } from "@/test/paletteCommands";
+import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
@@ -34,9 +40,7 @@ import {
   stripTriggerHeader,
   type TriggerSource,
 } from "@/components/scheduled/triggerTemplates";
-import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { listScheduledTasks } from "@/lib/scheduledTasksApi";
-import { SCHEDULED_TASKS_KEY } from "@/hooks/useScheduledTasks";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareDialog } from "./FactoryShareDialog";
@@ -55,6 +59,7 @@ const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
 const TICKET = `${PROJECT}/tickets/${TICKET_ID}`;
+const LINKS = `${PROJECT}/slack/links`;
 const OWNER = "owner@example.test";
 const PERSON = "reader@example.test";
 const PR = "https://github.com/example/repo/pull/7";
@@ -137,7 +142,15 @@ const clients: QueryClient[] = [];
 let unhandled: string[] = [];
 
 /** Stateful HTTP boundary: writes change what subsequent reads and components see. */
-function serve({ enabled = true, betaAvailable = true, headerControls = false } = {}) {
+function serve({
+  enabled = true,
+  betaAvailable = true,
+  headerControls = false,
+  links = [] as SlackLink[],
+  repairFails = false,
+  routingRefusals = 0,
+} = {}) {
+  let remainingRoutingRefusals = routingRefusals;
   const state = {
     enabled,
     permissionLevel: LEVEL_MANAGE,
@@ -146,13 +159,14 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     taskCreates: [] as Record<string, unknown>[],
     taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
+    repairFails,
     ticket: newTicket(),
     stages: structuredClone(STAGES),
     events: [comment(0, "Initial report")],
     outputs: [] as { url: string }[],
     statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
-    links: [] as SlackLink[],
+    links: [...links],
     seen: -1,
     refuseEdit: false,
     editGate: null as Promise<void> | null,
@@ -161,6 +175,13 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     shareGate: null as Promise<void> | null,
     refuseShare: false,
     requests: [] as string[],
+    calls: [] as {
+      method: string;
+      path: string;
+      body: unknown;
+      sliceKey: string | null;
+      replay: string | null;
+    }[],
     ticketQueries: [] as URLSearchParams[],
   };
   const settings = () => ({
@@ -183,6 +204,15 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     const method = init?.method ?? "GET";
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
     state.requests.push(`${method} ${path}`);
+    state.calls.push({
+      method,
+      path,
+      body,
+      sliceKey: new Headers(init?.headers).get("x-databricks-omnigent-slice-key"),
+      replay: new Headers(init?.headers).get("x-omnigent-manager-setup-replay"),
+    });
+    if (method === "POST" && path.startsWith(LINKS) && remainingRoutingRefusals-- > 0)
+      return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
     if (path === "/v1/me") return json({ user_id: OWNER });
     if (path === "/v1/info") return json(INFO);
     if (path === "/v1/scheduled-tasks" && method === "POST") {
@@ -362,14 +392,44 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
           team_id: body.team_id ?? null,
           linked_by: OWNER,
           linked_at: 1,
+          manager_task_id: "watcher-task",
+          created_manager_task_id: "watcher-task",
+          desired_state: "active",
+          manager_state: "active",
         };
         state.links.push(link);
         return json(link, 201);
       }
       return json(page(state.links));
     }
-    if (path === `${PROJECT}/slack/links/channel-link` && method === "DELETE") {
-      state.links = [];
+    if (path.startsWith(`${LINKS}/`) && path.endsWith("/repair") && method === "POST") {
+      if (state.repairFails)
+        return json({ error: { code: "conflict", message: "Repair unavailable" } }, 409);
+      const id = path.slice(LINKS.length + 1, -"/repair".length);
+      state.links = state.links.map((link) =>
+        link.id === id
+          ? {
+              ...link,
+              manager_task_id: "repaired-watcher",
+              created_manager_task_id: "repaired-watcher",
+              desired_state: link.desired_state ?? "active",
+              manager_state: link.desired_state === "paused" ? "paused" : "lead_not_started",
+            }
+          : link,
+      );
+      return json(state.links.find((link) => link.id === id));
+    }
+    if (path.startsWith(`${LINKS}/`) && /\/(pause|resume)$/.test(path) && method === "POST") {
+      const parts = path.split("/");
+      const id = parts.at(-2);
+      const desired = parts.at(-1) === "pause" ? "paused" : "active";
+      state.links = state.links.map((link) =>
+        link.id === id ? { ...link, desired_state: desired, manager_state: desired } : link,
+      );
+      return json(state.links.find((link) => link.id === id));
+    }
+    if (path.startsWith(`${LINKS}/`) && method === "DELETE") {
+      state.links = state.links.filter((link) => link.id !== path.slice(LINKS.length + 1));
       return json({ deleted: true });
     }
     unhandled.push(`${method} ${path}`);
@@ -1380,6 +1440,7 @@ it.each(["standalone", "host", "host with member"])(
   },
 );
 
+// Settings must own Pause and Resume as well as linking and unlinking.
 it("parses Slack links and completes the channel lifecycle", async () => {
   const server = serve();
   await resolveIdentity();
@@ -1412,10 +1473,23 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByText("#project-updates")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "G0456EFGH", team_id: null });
+  expect(within(slack).getByRole("link", { name: "Open watcher" })).toHaveAttribute(
+    "href",
+    "/tasks/watcher-task",
+  );
+  fireEvent.click(within(slack).getByRole("button", { name: "Pause #project-updates" }));
+  await within(slack).findByText("Paused");
+  expect(server.links[0].desired_state).toBe("paused");
+  fireEvent.click(within(slack).getByRole("button", { name: "Resume #project-updates" }));
+  await within(slack).findByText("Active");
+  expect(server.links[0].desired_state).toBe("active");
+  expect(within(slack).queryByRole("button", { name: /Repair/ })).not.toBeInTheDocument();
+  expect(within(slack).queryByText("Needs repair")).not.toBeInTheDocument();
   await waitFor(() => expect(channel).toHaveValue(""));
   fireEvent.click(within(slack).getByRole("button", { name: "Unlink #project-updates" }));
   await within(slack).findByText("No Slack channels linked.");
   expect(server.links).toEqual([]);
+  expect(server.requests.some((request) => request.endsWith("/repair"))).toBe(false);
   fireEvent.change(channel, {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
@@ -1465,6 +1539,251 @@ it.each([
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
   expect(server.enabled).toBe(false);
+});
+
+// Current and retiring watchers stay read-only; unbound automations retain their editor.
+it.each([
+  ...[
+    "generated",
+    "pending",
+    "unavailable",
+    "factory-off",
+    "opted-out",
+    "foreign",
+    "missing",
+    "unbound",
+  ].map((mode) => ({ mode, automationsV2: true })),
+  { mode: "generated", automationsV2: false },
+  { mode: "pending", automationsV2: false },
+  { mode: "opted-out", automationsV2: false },
+  { mode: "missing", automationsV2: false },
+])(
+  "opens stored watcher ownership safely: $mode, automations_v2=$automationsV2",
+  async ({ mode, automationsV2 }) => {
+    const server = serve();
+    const factoryFetch = globalThis.fetch;
+    const task = {
+      ...factorySlackManager,
+      id: "factory-manager",
+      owner_user_id: OWNER,
+      created_at: 1,
+      updated_at: 2,
+      name: "Slack manager",
+      agent_id: "manager-agent",
+      timezone: "UTC",
+      session_id: "manager-session",
+      execution_target: "connected_host",
+      session_mode: mode === "pending" ? "new" : "continue",
+      state: "active",
+      workspace: null,
+      host_id: null,
+      model_override: null,
+      reasoning_effort: null,
+      permission_mode: null,
+    };
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path === "/v1/scheduled-tasks/factory-manager") return Promise.resolve(json(task));
+      if (path === "/v1/scheduled-tasks/factory-manager/runs")
+        return Promise.resolve(json({ runs: [] }));
+      if (path === `/v1/projects/${"1".repeat(32)}/slack/links`) {
+        server.requests.push(`GET ${path}`);
+        // The server hides links of another owner's or an opted-out project.
+        return Promise.resolve(
+          mode === "foreign" || mode === "opted-out"
+            ? json({ error: { code: "not_found", message: "Project not found" } }, 404)
+            : mode === "unavailable"
+              ? json({ error: { code: "unavailable", message: "Binding unavailable" } }, 503)
+              : mode === "missing"
+                ? json(page([]))
+                : json(
+                    page([
+                      {
+                        ...slackLink("2".repeat(32), "C0FACTORY", "demo"),
+                        manager_task_id:
+                          mode === "pending" || mode === "unbound" ? "replacement-task" : task.id,
+                        created_manager_task_id:
+                          mode === "pending" || mode === "unbound" ? "replacement-task" : task.id,
+                        ...(mode === "pending" ? { retiring_manager_task_id: task.id } : {}),
+                        desired_state: "active",
+                      },
+                    ]),
+                  ),
+        );
+      }
+      return factoryFetch(input, init);
+    });
+    function WatcherEditor() {
+      const { data: loadedTask } = useScheduledTask("factory-manager");
+      return (
+        loadedTask && (
+          <CreateScheduledTaskDialog open onOpenChange={() => undefined} editingTask={loadedTask} />
+        )
+      );
+    }
+    const view = mount(
+      <SidebarDataProvider>
+        <WatcherEditor />
+      </SidebarDataProvider>,
+      undefined,
+      {
+        ...CONNECTIONS_INFO,
+        features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
+      },
+    );
+    if (mode !== "factory-off" && mode !== "missing" && mode !== "unbound") {
+      await screen.findByRole("heading", { name: "Slack watcher" });
+      await waitFor(() => expect(view.client.isFetching()).toBe(0));
+      expect(screen.queryByTestId("task-name-input")).toBeNull();
+      expect(screen.queryByTestId("create-scheduled-task-submit")).toBeNull();
+    } else {
+      expect(await screen.findByTestId("task-name-input")).toHaveValue("Slack manager");
+    }
+    if (mode === "factory-off")
+      expect(
+        server.requests.filter((request) => request.includes(`/projects/${"1".repeat(32)}/`)),
+      ).toEqual([]);
+    view.unmount();
+    server.taskRows = [task];
+    const list = mount(
+      <SidebarDataProvider>
+        <Routes>
+          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/tasks/:taskId" element={<TaskDetailPage watcherOnly={!automationsV2} />} />
+        </Routes>
+      </SidebarDataProvider>,
+      "/tasks",
+      {
+        ...CONNECTIONS_INFO,
+        features: {
+          ...CONNECTIONS_INFO.features,
+          factory: mode !== "factory-off",
+          automations_v2: automationsV2,
+          quick_pick_palette: true,
+        },
+      },
+    );
+    await screen.findByTestId("scheduled-task-row");
+    await waitFor(() => expect(list.client.isFetching()).toBe(0));
+    if (
+      mode === "generated" ||
+      mode === "pending" ||
+      mode === "opted-out" ||
+      mode === "unavailable" ||
+      mode === "foreign"
+    ) {
+      fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+      expect(screen.getByTestId("task-edit")).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByTestId("task-delete")).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByTestId("task-pause-toggle")).toHaveAttribute("aria-disabled", "true");
+      if (mode === "pending") {
+        expect(screen.getByTestId("task-run-now")).toHaveAttribute("aria-disabled", "true");
+        fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        const edit = registeredPaletteCommands().find(
+          (command) => command.label === "Edit “Slack manager”…",
+        );
+        expect(edit).toBeDefined();
+        act(() => edit!.run());
+      } else {
+        fireEvent.click(screen.getByRole("menuitem", { name: "Open watcher" }));
+      }
+      await screen.findByTestId("task-detail-page");
+      expect(screen.getByTestId("task-detail-edit")).toBeDisabled();
+      expect(screen.getByTestId("task-detail-delete")).toBeDisabled();
+      expect(screen.getByTestId("task-detail-pause-toggle")).toBeDisabled();
+      if (mode === "pending") expect(screen.getByTestId("task-detail-run-now")).toBeDisabled();
+      await screen.findByText("No runs yet.");
+    } else {
+      const edit = registeredPaletteCommands().find(
+        (command) => command.label === "Edit “Slack manager”…",
+      );
+      expect(edit).toBeDefined();
+      act(() => edit!.run());
+      expect(await screen.findByTestId("task-name-input")).toHaveValue("Slack manager");
+      expect(screen.queryByTestId("task-detail-page")).toBeNull();
+    }
+    usePaletteCommandsStore.setState({ groups: {} });
+    expect(server.requests.some((request) => /^(PATCH|DELETE|POST) /.test(request))).toBe(false);
+  },
+);
+
+function slackLink(id: string, channelId: string, name: string | null): SlackLink {
+  return {
+    id,
+    channel_id: channelId,
+    team_id: "T0WORK",
+    channel_name: name,
+    linked_by: "owner@example.com",
+    linked_at: 1,
+  };
+}
+
+// A failed provision must remain repairable without losing an accepted Pause.
+it("repairs failed provisioning without losing Pause", async () => {
+  const current = {
+    ...slackLink("link_failed", "C0FAILED", "repair-failed"),
+    manager_task_id: "original-task",
+    created_manager_task_id: "original-task",
+    desired_state: "paused" as const,
+    manager_state: "needs_repair" as const,
+  };
+  const server = serve({ links: [current], repairFails: true });
+  mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
+  await screen.findByText("#repair-failed");
+  fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Repair unavailable");
+  expect(screen.getByText("#repair-failed")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Repair #repair-failed" })).toBeEnabled();
+  server.repairFails = false;
+  fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
+  await screen.findByText("Paused");
+  expect(server.links[0].desired_state).toBe("paused");
+  expect(screen.getByRole("link", { name: "Open watcher" })).toHaveAttribute(
+    "href",
+    "/tasks/repaired-watcher",
+  );
+  expect(server.calls.filter((request) => /^(PATCH|DELETE)$/.test(request.method))).toEqual([]);
+});
+
+// Link refuses a remote Lead only for clients that send the replay header; others get the
+// saved link with Needs repair. Repair refuses every client.
+describe("Slack manager replica routing", () => {
+  it.each(["link", "repair"])("retries %s once on its owner's host", async (action) => {
+    const recorded = serve({
+      routingRefusals: 1,
+      links:
+        action === "repair"
+          ? [{ ...slackLink("one", "C0FIRST", null), manager_state: "needs_repair" }]
+          : [],
+    }).calls;
+    mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
+    if (action === "repair")
+      fireEvent.click(await screen.findByRole("button", { name: "Repair C0FIRST" }));
+    else {
+      fireEvent.change(await screen.findByRole("textbox", { name: "Channel link or ID" }), {
+        target: { value: "C0FIRST" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
+    }
+    await waitFor(() => expect(recorded.filter((call) => call.method === "POST")).toHaveLength(2));
+    const posts = recorded.filter((call) => call.method === "POST");
+    expect(posts[1].sliceKey).toBe("owner-host");
+    expect(posts[1].body).toEqual(posts[0].body);
+    expect(posts.map((call) => call.replay)).toEqual(["1", "1"]);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("shows a moved-host message after the second refusal without a loop", async () => {
+    const recorded = serve({ routingRefusals: 3 }).calls;
+    mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
+    fireEvent.change(await screen.findByRole("textbox", { name: "Channel link or ID" }), {
+      target: { value: "C0FIRST" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your host just moved; try again.");
+    expect(recorded.filter((call) => call.method === "POST")).toHaveLength(2);
+  });
 });
 
 // A mixed-provider journey guards lost failure reasons and recovery through real HTTP adapters.

@@ -280,10 +280,27 @@ the header menu), and each place is a separate entry point.
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;
   archive links and raw channel IDs preserve a manually entered workspace ID.
-  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers that main flow and
-  keeps the section unmounted without Slack requests when project Factory or
-  beta storage is off. The server's ownership, channel uniqueness and route
-  gating contracts are covered by `tests/server/test_factory_beta_slack_link.py`.
+  Linking also creates one private continuing Slack manager automation for the channel.
+  Scheduling runs on the session plane today; moving per-project Factory automation scheduling
+  to the project service is planned for a later change.
+  Settings owns the watcher's desired state and offers Pause, Resume, Repair and Unlink.
+  Repair rebuilds the generated watcher from its binding and preserves an accepted Pause.
+  Open watcher shows status and history in a read-only Automations view; the server
+  refuses changes and deletion there, also for a replaced watcher awaiting cleanup.
+  Only the current active private watcher polls.
+  Sessions stay private even when new sessions are public by default. A failed Unlink
+  keeps the link and channel claim for a retry until cleanup succeeds. Repair and Unlink
+  delete only watchers the link created.
+  While the project is opted out, its watcher stays managed and inert: Automations refuses
+  edits, deletion and Run. With Factory off, the owner can edit and delete the automation
+  normally; turning Factory back on after it was deleted, or its prompt, schedule or
+  session changed, shows Needs repair.
+  Start the Lead to receive requests.
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers pasted links, the link lifecycle,
+  manager status and repair, and keeps the section unmounted without Slack requests
+  when project Factory or beta storage is off. The server's ownership, channel
+  uniqueness and route gating contracts are covered by
+  `tests/server/test_factory_beta_slack_link.py`.
   Managers, the owner included, also get **Share** in the project's ⋯ menu to
   list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode

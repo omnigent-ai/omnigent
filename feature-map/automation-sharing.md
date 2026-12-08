@@ -12,7 +12,7 @@ runs' sessions in their own Omnigent Automation folder.
 - `share-action`: Share appears on an automation's detail page and in its row's
   ⋯ and right-click menus only when the server advertises
   `scheduled_task_sharing`, the server is not single-user, and the viewer owns
-  the automation.
+  the automation. The server refuses sharing a Factory manager, even with Factory off.
 - `share-dialog`: Share opens the same dialog as session sharing, titled Share
   this automation. It lists grantees by display name, with the user or group ID
   beside a name that differs, and adds or removes one at a time. Loading and
@@ -68,7 +68,8 @@ runs' sessions in their own Omnigent Automation folder.
   copy is paused like the original.). A copy of a finite schedule with no runs
   left says so (Its schedule has no runs left.); otherwise the toast says to pause
   or delete the original so they don't both run. A refused clone shows the
-  server's reason in a toast and stays put.
+  server's reason in a toast and stays put. Factory managers cannot be cloned,
+  even with Factory off.
 - `palette-automation-list`: with `quick_pick_palette` on (off by default), the
   Automations list offers its actions in ⌘K on Your automations: New automation…,
   an Automations filter setting (All, Active, Paused) while the filter tabs show,
