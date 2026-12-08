@@ -4968,15 +4968,16 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     if phase == "native-worker-cancelled":
                         await inputs.cancel(old.id)
                     elif phase == "native-expired-bubble":
+                        await persist_echo()
+                        # Recreate the obsolete bubble before arming its recovered deadline,
+                        # so receipt setup cannot outlive the short test timeout.
+                        pending_inputs.record(old.id, body["data"]["content"], stable_id=stable_id)
                         inputs._watch_receipt(
                             old.id,
                             stable_id,
                             native_admission=True,
                             admission_position=inflight.position,
                         )
-                        await persist_echo()
-                        # Recreate an obsolete UI bubble after its durable echo has settled.
-                        pending_inputs.record(old.id, body["data"]["content"], stable_id=stable_id)
                     else:
                         await inputs._recover_session(
                             app, old.id, SimpleNamespace(host_id=old.host_id)

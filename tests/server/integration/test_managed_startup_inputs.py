@@ -2158,7 +2158,12 @@ async def test_runner_held_native_submission_waits_out_its_hold_before_failing(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch, native_admission: bool, held: bool
 ) -> None:
     """The receipt deadline waits while the runner reports the input held before handoff."""
+    import re
+
+    import sqlalchemy as sa
+
     from omnigent.server.routes._sessions.orchestration import _record_native_input_lifecycle
+    from tests._helpers.statements import recorded_statements
 
     env = startup_env
     window = 1.0
@@ -2204,16 +2209,24 @@ async def test_runner_held_native_submission_waits_out_its_hold_before_failing(
             _record_native_input_lifecycle(session_id, event)
             await asyncio.sleep(window / 10)
 
-    await send_heartbeats({**heartbeat, "input_held": held}, 2 * window)
-    if held:
-        assert not watch.done()
-        [waiting] = env.conv_store.list_pending_inputs(session_id)
-        assert waiting.status == "incomplete"
+    # Receipt expiry needs existence and host metadata, never a session's unbounded labels.
+    with recorded_statements(engines=[sa.engine.Engine]) as deadline_statements:
+        await send_heartbeats({**heartbeat, "input_held": held}, 2 * window)
+        if held:
+            assert not watch.done()
+            [waiting] = env.conv_store.list_pending_inputs(session_id)
+            assert waiting.status == "incomplete"
 
-        await send_heartbeats(heartbeat, window / 2)
-        assert not watch.done()
-        await send_heartbeats(heartbeat, window)
-    await asyncio.wait_for(watch, timeout=10)
+            await send_heartbeats(heartbeat, window / 2)
+            assert not watch.done()
+            await send_heartbeats(heartbeat, window)
+        await asyncio.wait_for(watch, timeout=10)
+    if native_admission:
+        assert all(
+            re.search(r'conversation_labels\.[`"]?key[`"]?\s+(?:in\s*\(|=)', sql.lower())
+            for sql in deadline_statements
+            if "from conversation_labels" in sql.lower()
+        )
     failed = env.conv_store.get_item(session_id, entry.id)
     assert failed is not None
     assert failed.status == "failed"

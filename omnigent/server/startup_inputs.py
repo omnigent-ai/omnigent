@@ -1579,7 +1579,9 @@ class ManagedStartupInputs:
         while True:
             await self._wait_for_receipt_deadline(session_id, pending_id)
             try:
-                conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+                conv = await asyncio.to_thread(
+                    self.conversations.get_conversation, session_id, label_keys=()
+                )
                 if conv is None:
                     pending_inputs.resolve(session_id, pending_id)
                     return
