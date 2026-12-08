@@ -7955,6 +7955,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .order_by(SqlHost.host_id)
                 .with_for_update()
             ).all()
+            # Host, then metadata, then comments: comment writers lock the metadata row
+            # before their comment rows, so deleting comments first could deadlock.
+            with query_name_scope(
+                "omnigent.conversation_store.lock_deleted_conversation_metadata"
+            ):
+                session.execute(
+                    select(SqlConversationMetadata.id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(batch_ids),
+                    )
+                    .order_by(SqlConversationMetadata.id)
+                    .with_for_update()
+                )
             session.execute(
                 delete(SqlComment).where(
                     SqlComment.workspace_id == current_workspace_id(),

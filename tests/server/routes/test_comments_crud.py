@@ -12,6 +12,7 @@ from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlComment, current_workspace_id
 from omnigent.db.utils import generate_agent_id
+from omnigent.entities.conversation import humanize_mention_markers
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -414,7 +415,10 @@ async def test_send_comments_cards_and_status_choice(
     from omnigent.server.routes.comments import COMMENT_THREAD_FENCE
 
     store = SqlAlchemyCommentStore(db_uri)
-    question = "Why not\n```\nraise\n```?"
+    # Relative and absolute attachment markers must survive the card's marker escaping.
+    question = (
+        "Why not\n```\nraise\n```? See [Attached: notes/a.md] and [Attached file: /tmp/b.png]"
+    )
     parent = store.add(session_id, "file.py", question, 0, 1, anchor_content="x = 1")
     for index in range(20):
         store.add_reply(parent.id, session_id, f"Old {index}")
@@ -434,6 +438,8 @@ async def test_send_comments_cards_and_status_choice(
         COMMENT_THREAD_FENCE,
         "```",
     ]
+    assert "[Attached" not in fenced
+    assert humanize_mention_markers(message) == message
     card = json.loads(fenced[len(COMMENT_THREAD_FENCE) : -len("```")])
     assert card["v"] == 1
     assert card["comment"] == {

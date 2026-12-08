@@ -58,6 +58,11 @@ async def test_reply_routes_permissions_and_pagination(
     assert (await auth_client.post(base, headers=reader, json={"body": "No"})).status_code == 403
     assert (await auth_client.delete(f"{base}/{reply['id']}", headers=reader)).status_code == 403
     assert (await auth_client.delete(f"{base}/{reply['id']}", headers=editor)).status_code == 403
+    edited = await auth_client.post(base, headers=editor, json={"body": "Editor answer"})
+    assert edited.status_code == 200
+    assert edited.json()["author_kind"] == "user" and edited.json()["created_by"] == EDITOR
+    editor_delete = await auth_client.delete(f"{base}/{edited.json()['id']}", headers=editor)
+    assert editor_delete.json() == {"deleted": True}
     # Store tests own the body matrix and the real cap; this checks their HTTP mapping.
     response = await auth_client.post(base, headers=owner, json={"body": "é" * 6001})
     assert response.status_code == 400 and "12,000" in response.text

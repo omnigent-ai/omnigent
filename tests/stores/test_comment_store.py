@@ -10,6 +10,7 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import uuid
 from collections.abc import Callable
@@ -1118,19 +1119,28 @@ def test_comment_writer_waits_for_a_reply_that_picked_its_timestamp(
             assert release.wait(30)
         return value
 
+    errors: list[BaseException] = []
+    mutated: list[object] = []
+
     def mutate_thread() -> None:
-        if reply_action == "add":
-            store.add_reply(replied.id, conversation, "Answer")
-        else:
-            store.delete_reply(replied.id, conversation, existing.id)
+        try:
+            if reply_action == "add":
+                mutated.append(store.add_reply(replied.id, conversation, "Answer"))
+            else:
+                mutated.append(store.delete_reply(replied.id, conversation, existing.id))
+        except BaseException as exc:
+            errors.append(exc)
 
     def concurrent_write() -> None:
-        if writer == "edit":
-            comment = store.update_comment(edited.id, conversation, body="Edited")
-        else:
-            comment = store.add(conversation, "c.py", "New question", 0, 1)
-        assert comment is not None
-        written.append(comment)
+        try:
+            if writer == "edit":
+                comment = store.update_comment(edited.id, conversation, body="Edited")
+            else:
+                comment = store.add(conversation, "c.py", "New question", 0, 1)
+            assert comment is not None
+            written.append(comment)
+        except BaseException as exc:
+            errors.append(exc)
 
     monkeypatch.setattr(module, "_advanced_comment_timestamp", pausing_timestamp)
     reply = threading.Thread(target=mutate_thread, name="reply")
@@ -1143,13 +1153,74 @@ def test_comment_writer_waits_for_a_reply_that_picked_its_timestamp(
     release.set()
     reply.join(30)
     other.join(30)
+    assert not reply.is_alive() and not other.is_alive()
+    assert errors == []
     assert blocked, f"the {writer} committed while the reply held its chosen timestamp"
+    assert len(mutated) == 1 and mutated[0] not in (None, False)
     after_reply = store.get(replied.id, conversation)
     assert after_reply is not None and len(written) == 1
     # Commit order matches timestamp order, so each commit raised MAX(updated_at).
     assert written[0].updated_at > after_reply.updated_at
     fingerprint = store.get_comments_fingerprints([conversation])[conversation]
     assert fingerprint.last_updated_at == written[0].updated_at
+
+
+def test_conversation_delete_waits_for_a_comment_writer_holding_its_lock(
+    store: SqlAlchemyCommentStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deletion locks the conversation before its comments, so it cannot deadlock a writer.
+
+    Locking comments first would hold the parent row the writer needs next while
+    waiting on the conversation row the writer already holds.
+    """
+    if store._engine.dialect.name in ("sqlite", "cloudflare_d1"):
+        pytest.skip("SQLite serializes every writer, so this needs row locking")
+    from omnigent.stores.comment_store import sqlalchemy_store as module
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.create_conversation().id
+    parent = store.add(conversation, "a.py", "Question", 0, 1)
+    locked, release = threading.Event(), threading.Event()
+    real_lock = module._lock_conversation_for_comment_timestamp
+
+    def pausing_lock(session: Any, conversation_id: str) -> None:
+        real_lock(session, conversation_id)
+        if threading.current_thread().name == "writer":
+            locked.set()
+            assert release.wait(30)
+
+    monkeypatch.setattr(module, "_lock_conversation_for_comment_timestamp", pausing_lock)
+    results: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def run(name: str, action: Callable[[], object]) -> None:
+        try:
+            results[name] = action()
+        except BaseException as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(
+        target=run,
+        args=("reply", lambda: store.add_reply(parent.id, conversation, "Answer")),
+        name="writer",
+    )
+    deleter = threading.Thread(
+        target=run,
+        args=("delete", lambda: asyncio.run(conversations.delete_conversation(conversation))),
+    )
+    writer.start()
+    assert locked.wait(30)
+    deleter.start()
+    deleter.join(1)
+    waited = deleter.is_alive()
+    release.set()
+    writer.join(30)
+    deleter.join(30)
+    assert not writer.is_alive() and not deleter.is_alive()
+    assert errors == [], errors
+    assert waited and results["reply"] is not None and results["delete"] is True
+    assert store.get(parent.id, conversation) is None
 
 
 @pytest.mark.parametrize("body", ["", " \n", "é" * 6001], ids=["empty", "blank", "oversized"])
