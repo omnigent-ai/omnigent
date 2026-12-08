@@ -22,7 +22,6 @@ const FILTERS: { value: ActivityFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "messages", label: "Messages" },
   { value: "notices", label: "Notices" },
-  { value: "actions", label: "Actions" },
 ];
 
 function isActivityFilter(value: string): value is ActivityFilter {
