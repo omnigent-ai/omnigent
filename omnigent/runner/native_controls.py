@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from omnigent.harnesses.claude_native.effort_default import EffortDefaultGuard
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
@@ -1361,12 +1360,7 @@ def build_native_controls(
         command = f"/effort {effort}"
         # ``/effort`` also saves the level as the person's default for new
         # sessions; the guard puts their saved default back once Claude writes it.
-        guard = await _begin_effort_default_guard(effort)
-        if guard is not None:
-            # Watch while typing: Claude saves as soon as the command runs.
-            task = asyncio.create_task(guard.watch(), name=f"keep-effort-default-{conv_id}")
-            _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
+        await _keep_saved_default(conv_id, effort, "effort")
         try:
             # An effort switch invalidates the prompt cache on a session with
             # history, so Claude Code asks to confirm; the chat UI cannot render
@@ -1393,20 +1387,27 @@ def build_native_controls(
             )
         return Response(status_code=204)
 
-    async def _begin_effort_default_guard(effort: str) -> EffortDefaultGuard | None:
-        """Record the person's saved Claude effort before a live switch, or ``None``."""
-        from omnigent.harnesses.claude_native.effort_default import EffortDefaultGuard
+    async def _keep_saved_default(conv_id: str, value: str, kind: str) -> None:
+        """Record the person's saved Claude default before a live switch, and watch it.
 
+        The watch starts before the command is typed, since Claude saves the choice as
+        soon as it runs. If the guard can't start, the switch goes ahead regardless.
+        """
+        from omnigent.harnesses.claude_native.effort_default import SavedDefaultGuard
+
+        guard: SavedDefaultGuard
         try:
-            guard = EffortDefaultGuard(effort)
+            guard = SavedDefaultGuard(value, kind=kind)
             await asyncio.to_thread(guard.begin)
         except (OSError, RuntimeError, ValueError):
-            # Never block the switch: at worst Claude keeps the level it saves.
+            # At worst Claude keeps the choice it saves as the default.
             _logger.warning(
-                "A Claude effort switch couldn't keep the saved default", exc_info=True
+                "A Claude %s switch couldn't keep the saved default", kind, exc_info=True
             )
-            return None
-        return guard
+            return
+        task = asyncio.create_task(guard.watch(), name=f"keep-{kind}-default-{conv_id}")
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
 
     async def _watch_late_model_dialog(
         conv_id: str,
@@ -1660,11 +1661,10 @@ def build_native_controls(
                 )
             )
 
+        # ``/model <id>`` also saves the pick (as an alias such as ``sonnet``) as the
+        # person's default for new sessions; the guard puts their saved model back.
+        await _keep_saved_default(conv_id, model_arg, "model")
         try:
-            # Accepted trade-off: ``/model <id>`` also saves the pick as the
-            # person's global default in ``~/.claude/settings.json``. Driving
-            # the interactive picker instead avoided that write but needed
-            # ~35s of fragile tmux automation, so the write stands.
             await _drive_claude_pane(
                 deadline,
                 inject_slash_command,

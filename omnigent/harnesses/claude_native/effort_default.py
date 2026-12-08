@@ -1,12 +1,17 @@
-"""Keep the user's saved Claude effort when Omnigent switches one session's effort.
+"""Keep the user's saved Claude defaults when Omnigent switches one session's effort or model.
 
-Claude Code's ``/effort <level>`` also saves the level as the user's default for new
-sessions: ``effortLevel`` in their ``settings.json``, top-level and per model under
-``modelSettings``. A live switch from Omnigent should change only its own session.
-Each switch therefore records the saved effort values before it types ``/effort``,
-and a watcher puts back any value that Claude rewrote to a level a pending switch
-asked for. A value the person sets to some other level meanwhile is kept, and later
-restores put that one back instead. Nothing else in the file is touched.
+Claude Code's ``/effort <level>`` and ``/model <id>`` also save the choice as the user's
+default for new sessions, in their ``settings.json``: ``effortLevel`` (top-level and per
+model under ``modelSettings``) and ``model``. A live switch from Omnigent should change
+only its own session. Each switch therefore records the saved values before it types its
+command, and a watcher puts back what Claude rewrote:
+
+- an effort value rewritten to a level a pending effort switch asked for;
+- the saved model, on any change while a model switch is pending, since Claude saves an
+  alias such as ``sonnet`` rather than the id that was typed.
+
+A value the person changes otherwise is kept, and later restores put that one back
+instead. Nothing else in the file is touched.
 
 Switches on one host share one record per settings file, kept under a file lock, so
 overlapping switches all restore the values from before the first of them.
@@ -32,7 +37,10 @@ from omnigent._platform import stable_user_id
 _logger = logging.getLogger(__name__)
 
 EFFORT_KEY = "effortLevel"
+MODEL_KEY = "model"
 _MODEL_SETTINGS_KEY = "modelSettings"
+EFFORT_SWITCH = "effort"
+MODEL_SWITCH = "model"
 # A switch typed into a busy pane runs when that turn ends, so the watch covers a long turn.
 WATCH_SECONDS = 20 * 60.0
 _POLL_SECONDS = 0.25
@@ -42,8 +50,10 @@ _QUIET_SECONDS = 3.0
 _RECHECK_SECONDS = 2.0
 _MISSING = object()
 
-#: Where a saved effort sits: ``("effortLevel",)`` or ``("modelSettings", model, "effortLevel")``.
+#: Where a saved value sits: ``("model",)``, ``("effortLevel",)`` or
+#: ``("modelSettings", model, "effortLevel")``.
 EffortKey = tuple[str, ...]
+_SAVED_MODEL = (MODEL_KEY,)
 
 
 def user_settings_path(env: Mapping[str, str] | None = None) -> Path:
@@ -73,13 +83,21 @@ def saved_efforts(settings: Mapping[str, Any]) -> dict[EffortKey, Any]:
     return efforts
 
 
+def saved_defaults(settings: Mapping[str, Any]) -> dict[EffortKey, Any]:
+    """Every saved value a live switch can rewrite: the efforts and the model."""
+    values = saved_efforts(settings)
+    if MODEL_KEY in settings:
+        values[_SAVED_MODEL] = settings[MODEL_KEY]
+    return values
+
+
 def _put_back(settings: dict[str, Any], key: EffortKey, value: Any) -> None:
     """Set *key* to *value* in *settings*, or remove it when *value* is ``_MISSING``."""
-    if key == (EFFORT_KEY,):
+    if len(key) == 1:
         if value is _MISSING:
-            settings.pop(EFFORT_KEY, None)
+            settings.pop(key[0], None)
         else:
-            settings[EFFORT_KEY] = value
+            settings[key[0]] = value
         return
     _, model, _ = key
     models = settings.setdefault(_MODEL_SETTINGS_KEY, {})
@@ -95,22 +113,34 @@ def _put_back(settings: dict[str, Any], key: EffortKey, value: Any) -> None:
         settings.pop(_MODEL_SETTINGS_KEY, None)
 
 
-def restore_efforts(
-    settings: dict[str, Any], baseline: Mapping[EffortKey, Any], levels: Collection[str]
+def _switch_saved(key: EffortKey, now: Any, levels: Collection[str], model_pending: bool) -> bool:
+    """Whether *now* at *key* is what a pending switch's command saved."""
+    if key == _SAVED_MODEL:
+        return model_pending
+    return isinstance(now, str) and now in levels
+
+
+def restore_defaults(
+    settings: dict[str, Any],
+    baseline: Mapping[EffortKey, Any],
+    levels: Collection[str],
+    *,
+    model_pending: bool = False,
 ) -> bool:
-    """Put back each saved effort that one of *levels* replaced since *baseline*.
+    """Put back each saved value a pending switch's command rewrote since *baseline*.
 
     :param settings: The parsed settings file, edited in place.
-    :param baseline: The saved efforts before the first pending switch.
-    :param levels: The levels pending switches asked for, e.g. ``{"high"}``.
+    :param baseline: The saved values before the first pending switch of each kind.
+    :param levels: The levels pending effort switches asked for, e.g. ``{"high"}``.
+    :param model_pending: Whether a model switch is pending.
     :returns: Whether *settings* changed.
     """
-    current = saved_efforts(settings)
+    current = saved_defaults(settings)
     changed = False
     for key in sorted(set(current) | set(baseline)):
         now = current.get(key, _MISSING)
         before = baseline.get(key, _MISSING)
-        if not isinstance(now, str) or now == before or now not in levels:
+        if now == before or not _switch_saved(key, now, levels, model_pending):
             continue
         _put_back(settings, key, before)
         changed = True
@@ -118,22 +148,27 @@ def restore_efforts(
 
 
 def adopt_own_changes(
-    baseline: dict[EffortKey, Any], current: Mapping[EffortKey, Any], levels: Collection[str]
+    baseline: dict[EffortKey, Any],
+    current: Mapping[EffortKey, Any],
+    levels: Collection[str],
+    *,
+    model_pending: bool = False,
 ) -> bool:
-    """Take into *baseline* each saved effort the person changed themselves.
+    """Take into *baseline* each saved value the person changed themselves.
 
-    A value that differs from *baseline* and isn't a level a pending switch asked for
-    wasn't saved by Claude for that switch, so it's the person's new default.
+    A value that differs from *baseline* and isn't what a pending switch saved is the
+    person's new default.
 
-    :param baseline: The saved efforts to restore, edited in place.
-    :param current: The saved efforts now, from :func:`saved_efforts`.
-    :param levels: The levels pending switches asked for, e.g. ``{"high"}``.
+    :param baseline: The saved values to restore, edited in place.
+    :param current: The saved values now, from :func:`saved_defaults`.
+    :param levels: The levels pending effort switches asked for, e.g. ``{"high"}``.
+    :param model_pending: Whether a model switch is pending.
     :returns: Whether *baseline* changed.
     """
     changed = False
     for key in set(current) | set(baseline):
         now = current.get(key, _MISSING)
-        if now == baseline.get(key, _MISSING) or (isinstance(now, str) and now in levels):
+        if now == baseline.get(key, _MISSING) or _switch_saved(key, now, levels, model_pending):
             continue
         if now is _MISSING:
             baseline.pop(key, None)
@@ -227,37 +262,69 @@ def _baseline_of(record: Mapping[str, Any]) -> dict[EffortKey, Any]:
     return {tuple(key): value for key, value in record.get("baseline", [])}
 
 
-class EffortDefaultGuard:
-    """One live effort switch's hold on the user's saved effort default.
+def _baseline_list(baseline: Mapping[EffortKey, Any]) -> list[list[Any]]:
+    return [[list(key), value] for key, value in baseline.items()]
 
-    :param level: The level the switch asks for, e.g. ``"high"``.
+
+def _pending(record: Mapping[str, Any]) -> tuple[set[str], bool]:
+    """The levels pending effort switches asked for, and whether a model switch is pending."""
+    entries = record["switches"].values()
+    levels = {
+        entry["level"] for entry in entries if entry.get("kind", EFFORT_SWITCH) == EFFORT_SWITCH
+    }
+    return levels, any(entry.get("kind") == MODEL_SWITCH for entry in entries)
+
+
+class SavedDefaultGuard:
+    """One live effort or model switch's hold on the user's saved defaults.
+
+    :param value: What the switch asks for, e.g. ``"high"`` or a model id.
     :param settings_path: The user settings file; ``None`` resolves it with
         :func:`user_settings_path`.
+    :param kind: ``"effort"`` or ``"model"``.
     """
 
-    def __init__(self, level: str, settings_path: Path | None = None) -> None:
-        self.level = level
+    def __init__(
+        self, value: str, settings_path: Path | None = None, *, kind: str = EFFORT_SWITCH
+    ) -> None:
+        if kind not in (EFFORT_SWITCH, MODEL_SWITCH):
+            raise ValueError(f"unknown switch kind {kind!r}")
+        self.value = value
+        self.kind = kind
         self.settings_path = settings_path or user_settings_path()
         self._id = uuid.uuid4().hex
         self._record_path, self._lock_path = _record_paths(self.settings_path)
 
     def begin(self) -> None:
-        """Record the saved efforts, unless an earlier pending switch already did."""
+        """Record the saved values, unless an earlier pending switch of this kind did."""
         with _locked(self._lock_path):
             now = time.time()
             record = _load_record(self._record_path, now)
-            if not record["switches"]:
+            levels, model_pending = _pending(record)
+            first_of_kind = not (model_pending if self.kind == MODEL_SWITCH else levels)
+            if first_of_kind:
                 settings = _read_settings(self.settings_path)
                 if settings is None:
                     raise ValueError(f"{self.settings_path} isn't a JSON object")
-                record["baseline"] = [
-                    [list(key), value] for key, value in saved_efforts(settings).items()
-                ]
-            record["switches"][self._id] = {"level": self.level, "until": now + WATCH_SECONDS}
+                current = saved_defaults(settings)
+                baseline = _baseline_of(record)
+                # This kind's values aren't held by any pending switch, so they're the person's.
+                for key in set(baseline) | set(current):
+                    if (key == _SAVED_MODEL) == (self.kind == MODEL_SWITCH):
+                        if key in current:
+                            baseline[key] = current[key]
+                        else:
+                            baseline.pop(key, None)
+                record["baseline"] = _baseline_list(baseline)
+            record["switches"][self._id] = {
+                "kind": self.kind,
+                "level": self.value,
+                "until": now + WATCH_SECONDS,
+            }
             self._record_path.write_text(json.dumps(record), encoding="utf-8")
 
     def settle(self) -> bool:
-        """Put back saved efforts that a pending switch's save replaced.
+        """Put back saved values that a pending switch's save replaced.
 
         :returns: Whether the settings file was rewritten.
         """
@@ -268,12 +335,14 @@ class EffortDefaultGuard:
             settings = _read_settings(self.settings_path)
             if settings is None:
                 return False
-            levels = {entry["level"] for entry in record["switches"].values()}
+            levels, model_pending = _pending(record)
             baseline = _baseline_of(record)
-            if adopt_own_changes(baseline, saved_efforts(settings), levels):
-                record["baseline"] = [[list(key), value] for key, value in baseline.items()]
+            if adopt_own_changes(
+                baseline, saved_defaults(settings), levels, model_pending=model_pending
+            ):
+                record["baseline"] = _baseline_list(baseline)
                 self._record_path.write_text(json.dumps(record), encoding="utf-8")
-            if not restore_efforts(settings, baseline, levels):
+            if not restore_defaults(settings, baseline, levels, model_pending=model_pending):
                 return False
             _write_settings(self.settings_path, settings)
             return True
@@ -297,7 +366,7 @@ class EffortDefaultGuard:
         return stat.st_mtime_ns, stat.st_size
 
     async def watch(self, *, watch_seconds: float | None = None) -> None:
-        """Undo Claude's save of this switch's level as the default, then release it."""
+        """Undo Claude's save of this switch's choice as the default, then release it."""
         deadline = time.monotonic() + (WATCH_SECONDS if watch_seconds is None else watch_seconds)
         restored_at: float | None = None
         seen: tuple[int, int] | None = None
