@@ -460,3 +460,74 @@ def test_unconfirmed_notice_scan_bounds_rows_before_filtering(db_uri, case):
             assert not any(node["Node Type"] == "Seq Scan" for node in nodes)
             assert all(node["Plan Rows"] <= cap + 1 for node in nodes)
             assert all(node["Actual Rows"] <= cap + 1 for node in nodes)
+
+
+def test_transfers_leave_only_the_bounded_pending_queue_hidden_from_history(db_uri):
+    # Repeated rollback cycles must not accumulate invisible rows before a page's LIMIT.
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_ROLLOVER_PREFIX,
+    )
+    from tests._helpers.statements import recorded_statements
+
+    store = SqlAlchemyConversationStore(db_uri)
+    source = store.create_conversation()
+    target = store.create_conversation()
+    prefix = PROJECT_IDENTITY_ROLLOVER_PREFIX
+    identity = uuid4().hex
+    store.set_labels(
+        source.id, {PROJECT_IDENTITY_LABEL_KEY: identity, prefix + "successor": target.id}
+    )
+    store.set_labels(
+        target.id, {PROJECT_IDENTITY_LABEL_KEY: identity, prefix + "predecessor": source.id}
+    )
+    for _ in range(3):
+        batch = store.append(source.id, [_input() for _ in range(MAX_PENDING_INPUTS)])
+        attempt = uuid4().hex
+        assert store.transfer_pending_inputs(source.id, target.id, attempt_id=attempt)
+        assert store.reopen_pending_inputs(source.id, attempt_id=attempt)
+        for item in batch:
+            assert store.transition_pending_input(
+                target.id, item.id, expected="in_progress", status="incomplete"
+            )
+        store.append(
+            target.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="echo",
+                    stable_id=item.id,
+                    replaces_pending_id=item.id,
+                    data=item.data,
+                )
+                for item in batch
+            ],
+        )
+    store.append(source.id, [_input() for _ in range(MAX_PENDING_INPUTS)])
+    visible = store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="answer",
+                data=MessageData(role="assistant", agent="test", content=[]),
+            )
+            for _ in range(5)
+        ],
+    )
+    with recorded_statements(db_uri) as statements:
+        page = store.list_items(source.id, limit=5)
+    assert [item.id for item in page.data] == [item.id for item in visible]
+    assert not page.has_more
+    assert len([sql for sql in statements if "FROM conversation_items" in sql]) == 1
+    with store._conv_session("test_hidden_page_budget") as session:
+        physical_rows = list(
+            session.scalars(
+                select(SqlConversationItem.id).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == source.id,
+                )
+            )
+        )
+    assert len(physical_rows) <= 5 + MAX_PENDING_INPUTS

@@ -8703,6 +8703,11 @@ async def _forward_event_to_runner(
             and persisted[0].deduplicated
             and not _stable_id_reuse_is_exact_retry(persisted[0], item)
         ):
+            if persisted[0].moved:
+                raise OmnigentError(
+                    "This input id already belongs to a different message",
+                    code=ErrorCode.CONFLICT,
+                )
             # An edited restored draft reusing a stable ID is a new message.
             replacement = _build_new_item(body, turn_id, created_by=created_by)
             persisted = await asyncio.to_thread(
@@ -8712,6 +8717,8 @@ async def _forward_event_to_runner(
 
     # Run controls wait for routing and a fresh guard before entering replayable history.
     persisted_items = await persist_input() if body.workflow_run_id is None else None
+    if persisted_items is not None and persisted_items[0].moved:
+        return persisted_items[0].id
     await _seed_missing_title_from_user_message(
         conv,
         item,
@@ -9143,6 +9150,8 @@ async def _forward_event_to_runner(
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
         persisted_items = await persist_input()
+        if persisted_items[0].moved:
+            return persisted_items[0].id
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
 
@@ -10051,7 +10060,7 @@ async def _dispatch_session_event_to_runner_impl(
                     raise
                 if admitted.deduplicated:
                     # A retry never executes a previously admitted native send again.
-                    forwarded = admitted.status == "incomplete"
+                    forwarded = not admitted.moved and admitted.status == "incomplete"
                     return _SessionEventDispatchResult(
                         item_id=admitted.id
                         if admitted.response_id != PENDING_INPUT_RESPONSE_ID

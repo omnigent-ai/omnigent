@@ -5154,6 +5154,26 @@ async def test_lead_rollover_crash_and_delivery_contract(
             assert store.get_conversation(active).host_id == placement_host
         return
     if phase in {"off", "background-off", "http", "disabled"}:
+        if phase == "off":
+            # Installing Factory's disabled hooks must not change append's SQL.
+            from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+            baseline = SqlAlchemyConversationStore(db_uri)
+            for response_id in (PENDING_INPUT_RESPONSE_ID, "ordinary"):
+                item = NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    stable_id=uuid.uuid4().hex,
+                    status="in_progress"
+                    if response_id == PENDING_INPUT_RESPONSE_ID
+                    else "completed",
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": "Off"}]),
+                )
+                with recorded_statements(db_uri) as expected:
+                    baseline.append(old.id, [item])
+                with recorded_statements(db_uri) as actual:
+                    store.append(old.id, [item.model_copy(update={"stable_id": uuid.uuid4().hex})])
+                assert actual == expected
         if phase in {"off", "background-off"}:
             # Real registration must not let capture read before the deployment gates.
             factory.start_beta_hooks()
@@ -5255,7 +5275,12 @@ async def test_lead_rollover_crash_and_delivery_contract(
         from omnigent.server.startup_inputs import session_inputs
 
         event = SessionEventInput.model_validate(_message("Durably accepted request"))
-        if phase in {"attachment", "attachment-reopened", "attachment-retried"}:
+        if phase in {
+            "attachment",
+            "attachment-reopened",
+            "attachment-retried",
+            "archive-replica-reopen",
+        }:
             attached = factory.file_store.create("context.txt", 7, "text/plain", session_id=old.id)
             factory.artifact_store.put(attached.blob_key or attached.id, b"context")
             event.data["content"].append({"type": "input_file", "file_id": attached.id})
@@ -5891,13 +5916,103 @@ async def test_lead_rollover_crash_and_delivery_contract(
         assert intervened
         assert not store.get_conversation(old.id).archived
         assert FINISHED not in store.get_conversation(active).labels
+        if phase == "archive-replica-reopen":
+            # A writes-off replica can retry hours later; the successor owns the input.
+            assert store.get_item(old.id, pending.id) is None
+            retry = event.model_copy(deep=True)
+            retry.data["stable_id"] = pending.id
+            from omnigent.db.db_models import SqlConversationItem
+
+            with store._conv_engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlConversationItem)
+                    .where(
+                        SqlConversationItem.conversation_id == active,
+                        SqlConversationItem.id == pending.id,
+                    )
+                    .values(created_at=pending.created_at - 24 * 60 * 60)
+                )
+            for submitted in (False, True):
+                saved = await session_inputs(replica).enqueue(
+                    old.id,
+                    retry,
+                    user_id=ALICE,
+                    headers=Headers(),
+                    first=False,
+                    submitted=submitted,
+                )
+                assert saved.deduplicated and saved.moved and saved.id == pending.id
+                assert not writer.transition_pending_input(
+                    old.id, pending.id, expected="in_progress", status="incomplete"
+                )
+            third = store.create_conversation()
+            store.set_labels(active, {SUCCESSOR: third.id})
+            store.set_labels(
+                third.id,
+                {
+                    PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+                    PREDECESSOR: active,
+                },
+            )
+            file_ids, input_ids = await recovered._copy_pending_files(active, third.id)
+            assert store.transfer_pending_inputs(
+                active,
+                third.id,
+                file_id_map=file_ids,
+                expected_input_ids=input_ids,
+            )
+            saved = await session_inputs(replica).enqueue(
+                old.id,
+                retry,
+                user_id=ALICE,
+                headers=Headers(),
+                first=False,
+            )
+            assert saved.deduplicated and saved.moved and saved.id == pending.id
+            assert store.get_item(active, pending.id) is None
+            assert sum(item.id == pending.id for item in store.list_pending_inputs(third.id)) == 1
+            from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
+
+            # A moved SDK retry succeeds even when the old runner refuses every send.
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(
+                        409, json={"error": "Old runner must stay idle"}
+                    )
+                ),
+                base_url="http://runner.test",
+            ) as runner:
+                assert (
+                    await _forward_event_to_runner(
+                        old.id,
+                        store.get_conversation(old.id),
+                        retry,
+                        store,
+                        runner,
+                        created_by=ALICE,
+                    )
+                    == pending.id
+                )
+            for author, change in ((BOB, "author"), (ALICE, "body"), (ALICE, "file")):
+                changed = retry.model_copy(deep=True)
+                if change == "body":
+                    changed.data["content"][0]["text"] = "Changed body"
+                elif change == "file":
+                    changed.data["content"][1]["file_id"] = uuid.uuid4().hex
+                with pytest.raises(OmnigentError) as refused:
+                    await session_inputs(replica).enqueue(
+                        old.id,
+                        changed,
+                        user_id=author,
+                        headers=Headers(),
+                        first=False,
+                    )
+                assert refused.value.code == ErrorCode.CONFLICT
+            return
         if phase == "archive-flag":
             # Reopening admission must not replay successor-owned input in cold history.
-            from omnigent.stores.conversation_store import TRANSFERRED_INPUT_RESPONSE_ID
-
-            receipt = store.get_item(old.id, pending.id)
-            assert receipt is not None and receipt.response_id == TRANSFERRED_INPUT_RESPONSE_ID
-            assert receipt.data == pending.data
+            assert store.get_item(old.id, pending.id) is None
+            assert store.get_item(active, pending.id).data == pending.data
             for order in ("asc", "desc"):
                 assert pending.id not in {
                     item.id for item in store.list_items(old.id, order=order).data

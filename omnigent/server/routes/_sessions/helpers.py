@@ -8915,6 +8915,31 @@ def _stable_id_reuse_is_exact_retry(
             f"stable_id {item.stable_id!r} already names another author's item in this session",
             code=ErrorCode.CONFLICT,
         )
+    if (
+        persisted.moved
+        and isinstance(persisted.data, MessageData)
+        and isinstance(item.data, MessageData)
+    ):
+        from omnigent.stores.conversation_store import rollover_file_id
+
+        content = [dict(block) for block in item.data.content]
+        for successor_id in persisted.moved_through:
+            for block in content:
+                file_id = block.get("file_id")
+                if isinstance(file_id, str):
+                    block["file_id"] = rollover_file_id(successor_id, file_id)
+        delivery_metadata = {
+            "startup_options": None,
+            "user_authored": False,
+            "stream_message_id": None,
+            "interrupted": False,
+        }
+        persisted = persisted.model_copy(
+            update={"data": persisted.data.model_copy(update=delivery_metadata)}
+        )
+        item = item.model_copy(
+            update={"data": item.data.model_copy(update={**delivery_metadata, "content": content})}
+        )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
     return persisted.type == item.type and persisted_payload == request_payload

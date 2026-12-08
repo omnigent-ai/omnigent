@@ -113,6 +113,7 @@ from omnigent.session_recovery import (
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
+    _ROLE_LINEAGE_MAX,
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
@@ -3654,9 +3655,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if row.id not in existing_by_id:
                     session.execute(insert(SqlConversationItem).values(**values))
                     position += 1
-                # Keep a non-executable receipt at the original id for lost-response retries.
-                row.response_id = TRANSFERRED_INPUT_RESPONSE_ID
-                row.status = encode_item_status("completed")
+                # The successor keeps the stable ID; retries follow the durable link.
+                session.delete(row)
             if attempt_id is not None:
                 _upsert_labels(
                     session,
@@ -3776,6 +3776,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             [
                                 PROJECT_IDENTITY_LABEL_KEY,
                                 PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed",
+                                PROJECT_IDENTITY_ROLLOVER_PREFIX + "successor",
                             ]
                         ),
                     )
@@ -3806,6 +3807,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> bool:
             self._lock_conversation(session, conversation_id)
+
             closed = self._pending_input_closed(session, conversation_id)
             if status in {"in_progress", "incomplete"} and closed:
                 return False
@@ -4223,6 +4225,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Idempotent-append probe: rows already stored under a stable id are
             # those items' result. Each id is a bind parameter, so probe in bounded
             # batches; the lock just taken serializes concurrent retries.
+            load_input_labels = self._input_guard_label_loader(session, conversation_id)
             stable_ids = list(
                 dict.fromkeys(item.stable_id for item in items if item.stable_id is not None)
             )
@@ -4259,6 +4262,73 @@ class SqlAlchemyConversationStore(ConversationStore):
                         for row, data in zip(existing_rows, decoded, strict=True)
                     }
                 )
+                missing = [item_id for item_id in stable_ids if item_id not in existing_by_id]
+                successor_id = (
+                    self.input_successor(load_input_labels)
+                    if missing and self.input_successor is not None
+                    else None
+                )
+                for item_id in missing:
+                    current_id = successor_id
+                    visited = {conversation_id}
+                    moved_through: list[str] = []
+                    for _ in range(_ROLE_LINEAGE_MAX):
+                        if current_id is None:
+                            break
+                        if current_id in visited:
+                            raise OmnigentError(
+                                "This role's successor chain cannot be resolved",
+                                code=ErrorCode.CONFLICT,
+                            )
+                        visited.add(current_id)
+                        moved_through.append(current_id)
+                        # One statement per hop reads both primary-key results together:
+                        # a concurrent transfer cannot hide the item and its next link.
+                        next_successor = (
+                            select(SqlConversationLabel.value)
+                            .where(
+                                SqlConversationLabel.workspace_id == workspace_id,
+                                SqlConversationLabel.conversation_id == current_id,
+                                SqlConversationLabel.key
+                                == PROJECT_IDENTITY_ROLLOVER_PREFIX + "successor",
+                            )
+                            .scalar_subquery()
+                        )
+                        found = session.execute(
+                            select(SqlConversationItem, next_successor)
+                            .select_from(SqlConversation)
+                            .outerjoin(
+                                SqlConversationItem,
+                                (SqlConversationItem.workspace_id == SqlConversation.workspace_id)
+                                & (SqlConversationItem.conversation_id == SqlConversation.id)
+                                & (SqlConversationItem.id == item_id),
+                            )
+                            .where(
+                                SqlConversation.workspace_id == workspace_id,
+                                SqlConversation.id == current_id,
+                            )
+                            .limit(1)
+                        ).first()
+                        if found is None:
+                            break
+                        row, current_id = found
+                        if row is not None:
+                            [data] = self._decode_item_data_batch([row.data])
+                            existing_by_id[item_id] = row
+                            deduped_by_id[item_id] = _to_item(row, data).model_copy(
+                                update={
+                                    "deduplicated": True,
+                                    "moved": True,
+                                    "moved_through": tuple(moved_through),
+                                }
+                            )
+                            break
+                    else:
+                        if current_id is not None:
+                            raise OmnigentError(
+                                "This role's successor chain exceeds the lookup limit",
+                                code=ErrorCode.CONFLICT,
+                            )
                 if all(item.stable_id in existing_by_id for item in items):
                     # Pure duplicate re-post: nothing inserts, so leave
                     # ``updated_at`` and the position counter untouched — a
@@ -4317,7 +4387,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         seen_stable_ids.add(item.stable_id)
                 append_rows.append((item, prepared, search))
 
-            load_input_labels = self._input_guard_label_loader(session, conversation_id)
             fresh_echo: bool | None = None
             replacements: dict[str, tuple[int, int]] = {}
             for item, prepared, _ in prepared_rows:

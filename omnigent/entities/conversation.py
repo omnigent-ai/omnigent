@@ -1088,6 +1088,9 @@ class ConversationItem(BaseModel):
     # when an idempotent append found this item already persisted under its
     # ``stable_id``, so the caller can skip a duplicate's side effects.
     deduplicated: bool = Field(default=False, exclude=True)
+    # The duplicate belongs to a successor; never dispatch or watch it on the source.
+    moved: bool = Field(default=False, exclude=True)
+    moved_through: tuple[str, ...] = Field(default=(), exclude=True)
     # Store metadata used to distinguish attempts reusing a native input ID.
     position: int | None = Field(default=None, exclude=True)
 

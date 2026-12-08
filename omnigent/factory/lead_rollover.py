@@ -809,11 +809,10 @@ class LeadRollover:
         self, old_id: str, successor_id: str
     ) -> tuple[dict[str, str], set[str]]:
         """Give moved attachments their own file rows, sharing reference-counted blobs."""
-        import uuid
-
         from sqlalchemy.exc import IntegrityError
 
         from omnigent.entities.conversation import MessageData
+        from omnigent.stores.conversation_store import rollover_file_id
 
         files = self.factory.file_store
         store = self.factory.conversation_store
@@ -836,9 +835,7 @@ class LeadRollover:
                 source = await asyncio.to_thread(files.get, file_id, session_id=old_id)
                 if source is None:
                     continue
-                copy_id = uuid.uuid5(
-                    uuid.NAMESPACE_URL, f"lead-rollover-file:{successor_id}:{file_id}"
-                ).hex
+                copy_id = rollover_file_id(successor_id, file_id)
                 if await asyncio.to_thread(files.get, copy_id, session_id=successor_id) is None:
                     try:
                         await asyncio.to_thread(

@@ -65,6 +65,7 @@ from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
+    _ROLE_LINEAGE_MAX,
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -106,7 +107,6 @@ _logger = logging.getLogger(__name__)
 
 _ROLE_FINISH_TTL = 600.0
 _ROLE_FINISH_LIMIT = 1024
-_ROLE_LINEAGE_MAX = 32
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
@@ -449,6 +449,15 @@ class FactoryRuntime:
             labels.get(PROJECT_IDENTITY_LABEL_KEY)
             and labels.get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed")
         )
+
+    def input_successor(self, load_labels: Callable[[], Mapping[str, str]]) -> str | None:
+        """Find moved inputs even after rollback reopens their predecessor's queue."""
+        if not self.may_be_enabled():
+            return None
+        labels = load_labels()
+        if not labels.get(PROJECT_IDENTITY_LABEL_KEY):
+            return None
+        return labels.get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "successor")
 
     def register_before_role_delivery(
         self, provider: Callable[[Conversation], Awaitable[bool]]

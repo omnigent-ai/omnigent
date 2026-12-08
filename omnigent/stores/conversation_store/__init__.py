@@ -4,6 +4,7 @@ import hashlib
 import logging
 import math
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,7 +34,13 @@ UNCONFIRMED_INPUT_RESPONSE_ID = "input_unconfirmed"
 TRANSFERRED_INPUT_RESPONSE_ID = "rollover_transferred"
 STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
+_ROLE_LINEAGE_MAX = 32
 UNCONFIRMED_INPUT_SCAN_CAP = MAX_PENDING_INPUTS * 4
+
+
+def rollover_file_id(successor_id: str, file_id: str) -> str:
+    """Keep attachment transfer and same-input retry comparison on the same identity."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"lead-rollover-file:{successor_id}:{file_id}").hex
 
 
 @dataclass(frozen=True)
@@ -626,6 +633,7 @@ class ConversationStore(ABC):
     pending_input_closed: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
     ordinary_input_closed: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
     fresh_input_echo: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
+    input_successor: Callable[[Callable[[], Mapping[str, str]]], str | None] | None = None
 
     def set_input_guards(
         self,
@@ -633,11 +641,13 @@ class ConversationStore(ABC):
         pending: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None,
         ordinary: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None,
         fresh_echo: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None,
+        successor: Callable[[Callable[[], Mapping[str, str]]], str | None] | None = None,
     ) -> None:
         """Install guards on the store itself, including through a forwarding proxy."""
         self.pending_input_closed = pending
         self.ordinary_input_closed = ordinary
         self.fresh_input_echo = fresh_echo
+        self.input_successor = successor
 
     def list_pending_inputs_page(
         self,
@@ -1230,7 +1240,9 @@ class ConversationStore(ABC):
         stable id, and when an item with that id already exists the stored
         item is returned in its place — flagged ``deduplicated`` — instead
         of inserting a duplicate. The existence check rides the append's
-        own transaction, so idempotency costs no extra query.
+        own transaction. With the Factory successor guard enabled, a missing
+        stable id is also looked up along its bounded successor chain. Such a
+        result is flagged ``moved`` and must not be dispatched on this session.
 
         Implementations should fold the inserted items into the
         ``LATEST_ACTIVITY_ERROR_LABEL_KEY`` label with

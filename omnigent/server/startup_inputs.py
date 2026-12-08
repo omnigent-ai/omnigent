@@ -333,9 +333,11 @@ async def deliver_turn_result(
         },
     )
     try:
-        await inputs.enqueue(
+        saved_input = await inputs.enqueue(
             conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic
         )
+        if saved_input.moved:
+            return "delivering"
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
             raise
@@ -474,6 +476,7 @@ class ManagedStartupInputs:
             if (
                 submitted
                 and saved[0].deduplicated
+                and not saved[0].moved
                 and saved[0].response_id == PENDING_INPUT_RESPONSE_ID
                 and saved[0].status == "incomplete"
             ):
@@ -485,7 +488,7 @@ class ManagedStartupInputs:
             if (
                 submitted
                 and retry_receipt.deduplicated
-                and retry_receipt.response_id != PENDING_INPUT_RESPONSE_ID
+                and (retry_receipt.moved or retry_receipt.response_id != PENDING_INPUT_RESPONSE_ID)
                 and isinstance(retry_receipt.data, MessageData)
                 and isinstance(item.data, MessageData)
             ):
@@ -499,8 +502,8 @@ class ManagedStartupInputs:
                 retry_receipt = retry_receipt.model_copy(
                     update={"data": retry_receipt.data.model_copy(update=delivery_metadata)}
                 )
-                retry_item = item.model_copy(
-                    update={"data": item.data.model_copy(update=delivery_metadata)}
+                retry_item = retry_item.model_copy(
+                    update={"data": retry_item.data.model_copy(update=delivery_metadata)}
                 )
             if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(
                 retry_receipt, retry_item
@@ -511,17 +514,22 @@ class ManagedStartupInputs:
             if factory_level_cap is not None:
                 from omnigent.server.factory_turn_cap import confirm_saved_input
 
-                await to_thread_joined(
-                    confirm_saved_input,
-                    self.conversations,
-                    session_id,
-                    input_id,
-                    factory_level_cap,
-                )
+                if saved[0].moved:
+                    await self._release_unsaved_input(session_id, input_id)
+                else:
+                    await to_thread_joined(
+                        confirm_saved_input,
+                        self.conversations,
+                        session_id,
+                        input_id,
+                        factory_level_cap,
+                    )
         except BaseException:
             if factory_level_cap is not None:
                 await self._release_unsaved_input(session_id, input_id)
             raise
+        if saved[0].moved:
+            return saved[0]
         if submitted:
             if (
                 saved[0].response_id == PENDING_INPUT_RESPONSE_ID

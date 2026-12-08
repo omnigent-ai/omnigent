@@ -3251,6 +3251,7 @@ def create_app(
             pending=app.state.factory.pending_input_closed,
             ordinary=app.state.factory_rollover.ordinary_input_closed,
             fresh_echo=app.state.factory_rollover.fresh_input_echo,
+            successor=app.state.factory.input_successor,
         )
         app.state.factory_rollover.register_delivery()
     queues = (startup_inputs, factory_inputs)
