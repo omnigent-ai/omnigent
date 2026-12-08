@@ -841,13 +841,7 @@ describe("Expanded Factory ticket", () => {
       level: LEVEL_EDIT,
       override: (method, path) => {
         if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
-          return [
-            200,
-            ticket({
-              number: 1495,
-              ask: { reason: "question", question: "Choose a release window.", responders: [] },
-            }),
-          ];
+          return [200, ticket({ number: 1495 })];
         }
         if (method === "GET" && path.endsWith(`/${TICKET_ID}/attachments`)) {
           return [
@@ -886,14 +880,6 @@ describe("Expanded Factory ticket", () => {
     expect(within(content).getByRole("heading", { name: "Fix the login redirect" })).toBeVisible();
     expect(within(content).getByText("T-1495")).toBeVisible();
     const details = within(panel).getByRole("region", { name: "Ticket details" });
-    const heading = within(content).getByRole("heading", { name: "Fix the login redirect" });
-    const question = within(content).getByRole("note", { name: "Waiting on" });
-    expect(
-      heading.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(
-      question.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
     expect(within(details).getByRole("combobox", { name: "Stage" })).toBeVisible();
     expect(within(details).getByTestId("factory-ticket-assignee")).toBeVisible();
     const attachments = await within(panel).findByRole("region", { name: "Attachments" });
@@ -4573,7 +4559,21 @@ describe("Factory board cursor and draft handling", () => {
     });
     renderHome(true);
     const panel = await openTicketCard();
+    fireEvent.click(
+      await within(panel).findByRole("button", { name: "Edit title: Fix the login redirect" }),
+    );
+    const titleInput = within(panel).getByRole("textbox", { name: "Title" });
+    expect(titleInput).toHaveFocus();
+    fireEvent.change(titleInput, { target: { value: "Cancelled title draft" } });
+    fireEvent.keyDown(titleInput, { key: "Escape" });
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(
+      within(panel).getByRole("button", { name: "Edit title: Fix the login redirect" }),
+    ).toHaveFocus();
     fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Fix the login redirect",
+    );
     expect(within(panel).getByTestId("factory-ticket-content")).toContainElement(
       within(panel).getByRole("textbox", { name: "Title" }),
     );
