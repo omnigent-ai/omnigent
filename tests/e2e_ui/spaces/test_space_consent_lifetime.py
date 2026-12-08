@@ -74,24 +74,45 @@ def _open_probe(page: Page, base: str) -> tuple[FrameLocator, Locator]:
     return frame, dialog
 
 
-def test_refusal_and_escape_ask_again_on_the_next_click(page: Page, spaces_server: str) -> None:
+def test_dont_allow_holds_for_the_page_load(page: Page, spaces_server: str) -> None:
+    frame, dialog = _open_probe(page, spaces_server)
+
+    frame.locator("#watch").click()
+    expect(dialog).to_be_visible(timeout=_UI_MS)
+    page.get_by_role("button", name="Don’t allow", exact=True).click()
+    expect(frame.locator("#consent-status")).to_contain_text("PERMISSION_DENIED", timeout=_UI_MS)
+
+    # Refused for the page load: a repeated ask is refused at once and reopens nothing.
+    frame.locator("#watch").click()
+    expect(frame.locator("#consent-status")).to_contain_text("PERMISSION_DENIED", timeout=_UI_MS)
+    expect(dialog).to_be_hidden(timeout=_UI_MS)
+
+    # A reload asks again on the same space.
+    page.reload()
+    expect(frame.locator("#watch")).to_be_visible(timeout=_UI_MS)
+    expect(frame.locator("#consent-status")).to_have_text("idle", timeout=_UI_MS)
+    frame.locator("#watch").click()
+    expect(dialog).to_be_visible(timeout=_UI_MS)
+    page.get_by_role("button", name="Allow", exact=True).click()
+    expect(frame.locator("#consent-status")).to_have_text("waiting sessions: 0", timeout=_UI_MS)
+
+
+def test_escape_and_not_now_ask_again_on_the_next_click(page: Page, spaces_server: str) -> None:
     frame, dialog = _open_probe(page, spaces_server)
     decline = page.get_by_role("button", name="Don’t allow", exact=True)
 
     frame.locator("#watch").click()
     expect(dialog).to_be_visible(timeout=_UI_MS)
-    expect(decline).to_be_focused(timeout=_UI_MS)
-    decline.click()
-    # The next click comes while the dialog is still closing: it must still take focus.
+    # Escape means "Not now", so the next click asks again.
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden(timeout=_UI_MS)
     frame.locator("#watch").click()
-    # Asking again means waiting for the viewer, not a refusal from the earlier answer.
-    expect(frame.locator("#consent-status")).to_have_text("asking…", timeout=_UI_MS)
     expect(dialog).to_be_visible(timeout=_UI_MS)
     expect(decline).to_be_focused(timeout=_UI_MS)
 
-    # Escape means "Not now", and the click after it asks again too.
-    page.keyboard.press("Escape")
-    expect(dialog).to_be_hidden(timeout=_UI_MS)
+    # The same for the close button, labelled "Not now". The next click comes while the dialog is
+    # still closing: it must still take focus.
+    page.get_by_role("button", name="Not now", exact=True).click()
     frame.locator("#watch").click()
     expect(dialog).to_be_visible(timeout=_UI_MS)
     expect(decline).to_be_focused(timeout=_UI_MS)

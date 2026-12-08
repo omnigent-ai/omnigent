@@ -11,9 +11,12 @@ import {
 import { SelectionPopupActions } from "@/components/chat/SelectionPopup";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { XIcon } from "lucide-react";
+
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -854,11 +857,13 @@ export function SpaceFrame({
     if (sessionsAccess !== null) declineSessionsAccessRef.current?.focus();
   }, [sessionsAccess]);
 
+  // "Don't allow" holds for the page load: the refused promise stays cached. Escape and the close
+  // button only dismiss the dialog ("Not now"), so the next call asks again.
   const settleSessionsAccess = useCallback(
-    (allowed: boolean) => {
+    (allowed: boolean, remembered = false) => {
       if (!allowed) {
         reportFrameError("consent_declined", "sessions_read");
-        sessionsAccessRef.current = null;
+        if (!remembered) sessionsAccessRef.current = null;
       }
       bridgeRef.current?.setConsentPending(false);
       setSessionsAccess((pending) => {
@@ -1223,7 +1228,24 @@ export function SpaceFrame({
         open={sessionsAccess !== null}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
       >
-        <DialogContent>
+        <DialogContent
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineSessionsAccessRef.current?.focus();
+          }}
+        >
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              className="absolute top-5 right-6 mobile-touch-target"
+              aria-label="Not now"
+              componentId="spaces.sessions_access.not_now"
+            >
+              <XIcon className="size-5 text-muted-foreground" />
+            </Button>
+          </DialogClose>
           <DialogHeader>
             <DialogTitle>Let this space see your sessions?</DialogTitle>
             <DialogDescription>
@@ -1240,7 +1262,7 @@ export function SpaceFrame({
               ref={declineSessionsAccessRef}
               variant="outline"
               componentId="spaces.sessions_access.decline"
-              onClick={() => settleSessionsAccess(false)}
+              onClick={() => settleSessionsAccess(false, true)}
             >
               Don’t allow
             </Button>

@@ -815,7 +815,27 @@ describe("SpaceFrame", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it("asks again on the next call after the viewer does not allow it", async () => {
+    it('keeps "Don\'t allow" for the page load: a repeated ask is refused without the dialog', async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      await waitFor(() => expect(responseFor("r1")).toMatchObject({ ok: false }));
+
+      list("r2");
+      await waitFor(() =>
+        expect(responseFor("r2")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+      expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("treats the close button as not now: the call is refused, and the next call asks again", async () => {
       vi.stubGlobal(
         "fetch",
         vi.fn(
@@ -829,12 +849,17 @@ describe("SpaceFrame", () => {
       const { list, responseFor } = connectWithSessions();
 
       list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
-      await waitFor(() => expect(responseFor("r1")).toMatchObject({ ok: false }));
+      fireEvent.click(await screen.findByRole("button", { name: "Not now" }));
+      await waitFor(() =>
+        expect(responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
 
-      // Only Allow is remembered for the page load: the next call asks, and Allow then lists.
       list("r2");
-      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
       await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
     });
 
