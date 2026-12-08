@@ -546,6 +546,45 @@ def test_link_a_pr_and_the_command_palette_open_the_link_picker(
     _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_a_row_rested_on_opens_its_changes_without_reading_them_again(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """Resting on a list row reads its Changes ahead, so opening it shows them at once."""
+    session = pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    full_screen = sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE))
+    full_screen.click()
+    expect(full_screen).to_have_attribute("aria-pressed", "true")
+
+    def changes_reads() -> list[list[str]]:
+        files = f"repos/{_REPO}/pulls/{_NUMBER}/files?per_page=100"
+        return [
+            call["args"]
+            for call in gh_calls(session.gh_binary)
+            if (call["args"][:1] == ["api"] and files in call["args"])
+            or (call["args"][:2] == ["pr", "diff"] and str(_NUMBER) in call["args"])
+        ]
+
+    assert changes_reads() == []
+    row.get_by_text(_TITLE, exact=True).hover()
+    # The row's files and patch, read through the host while the pointer rests on it.
+    poll_until(lambda: len(changes_reads()) >= 2, timeout_s=30, interval_s=0.2)
+    read_ahead = changes_reads()
+
+    row.get_by_text(_TITLE, exact=True).click()
+    changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    changes.click()
+    expect(changes).to_have_attribute("aria-selected", "true")
+    drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
+    expect(drawn_line.first).to_be_visible(timeout=5_000)
+    expect(sidebar.get_by_text("parser/split.py").first).to_be_visible()
+    # What it shows is what was read ahead: opening it asked the host for neither again.
+    assert changes_reads() == read_ahead
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_a_chat_pull_request_link_opens_its_menu(
     page: Page, pull_request_session: PullRequestSession
 ) -> None:
