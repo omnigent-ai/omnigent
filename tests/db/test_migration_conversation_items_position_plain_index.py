@@ -137,7 +137,7 @@ def test_pending_status_index_roundtrip_matches_model_and_preserves_rows(db_uri:
         )
         before = connection.execute(sa.select(table)).all()
     try:
-        for target, downgrade in (("2f989bb985f7", True), ("head", False)):
+        for target, downgrade in (("6f11a0d98172", True), ("head", False)):
             _migrate_on_one_connection(engine, target, downgrade=downgrade)
             indexes = {
                 index["name"]: index for index in sa.inspect(engine).get_indexes(table.name)
