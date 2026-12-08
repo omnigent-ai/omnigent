@@ -459,7 +459,9 @@ function isTransientIdentityStatus(status: number): boolean {
  */
 async function probeIdentity(): Promise<boolean> {
   try {
-    const res = await hostFetch("/v1/me", undefined, { hostless: true });
+    const res = await observeServerResponse(() =>
+      hostFetch("/v1/me", undefined, { hostless: true }),
+    );
     if (res.status === 401) {
       identityStatus = { kind: "signedOut" };
       // OIDC / accounts mode: server requires authentication.
@@ -603,7 +605,10 @@ export async function fetchSignedInUserId(): Promise<string | null | undefined> 
     }, SIGNED_IN_TIMEOUT_MS);
   });
   const answer = (async () => {
-    const res = await hostFetch("/v1/me", { signal: controller.signal }, { hostless: true });
+    const res = await observeServerResponse(
+      () => hostFetch("/v1/me", { signal: controller.signal }, { hostless: true }),
+      controller.signal,
+    );
     if (res.status === 401) return null;
     if (!res.ok) return undefined;
     const data = (await res.json()) as { user_id?: string | null };

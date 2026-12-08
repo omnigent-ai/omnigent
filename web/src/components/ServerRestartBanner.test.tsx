@@ -2,7 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { authenticatedFetch, isSignInExpired } from "@/lib/identity";
+import {
+  authenticatedFetch,
+  fetchSignedInUserId,
+  isSignInExpired,
+  resolveIdentity,
+} from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { queryRetryDelay } from "@/lib/queryRetry";
 import { ServerRestartBanner } from "./ServerRestartBanner";
@@ -36,11 +41,13 @@ afterEach(() => {
 it("shows sustained restart failures and refreshes cached data after recovery", async () => {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
-  let response: "before" | "unrelated" | "mixed-case-json" | "gateway" | "network" | "after" =
+  let response:
+    "before" | "unrelated" | "mixed-case-json" | "gateway" | "network" | "identity" | "after" =
     "before";
   const networkError = new TypeError("Failed to fetch");
   vi.stubGlobal("fetch", async () => {
     if (response === "network") throw networkError;
+    if (response === "identity") return Response.json({ user_id: "viewer@example.com" });
     if (response === "unrelated" || response === "mixed-case-json") {
       return new Response('{"error":{"code":"runner_unavailable","message":"Runner offline"}}', {
         status: 503,
@@ -68,6 +75,29 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
   const unrelated = await apiErrorFromResponse(await authenticatedFetch("/v1/example"));
   expect(unrelated.message).toBe("Runner offline");
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+  // Identity reads outside authenticatedFetch must also break a nonconsecutive outage streak.
+  const checkIdentityReset = async (readIdentity: () => Promise<string | null | undefined>) => {
+    response = "network";
+    await act(async () => {
+      await Promise.all(
+        Array.from({ length: 2 }, () =>
+          expect(authenticatedFetch("/v1/sessions/example/stream")).rejects.toBe(networkError),
+        ),
+      );
+    });
+    response = "identity";
+    await expect(readIdentity()).resolves.toBe("viewer@example.com");
+    response = "network";
+    await act(async () => {
+      await expect(authenticatedFetch("/v1/sessions/example/stream")).rejects.toBe(networkError);
+    });
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    response = "unrelated";
+    await authenticatedFetch("/v1/example");
+  };
+  await checkIdentityReset(resolveIdentity);
+  await checkIdentityReset(fetchSignedInUserId);
 
   // A successful sign-in probe between stream retries must break the failure streak.
   response = "network";
