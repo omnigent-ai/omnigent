@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -314,6 +315,7 @@ from omnigent.server.routes._sessions.helpers import (
     _forward_session_change_to_runner,
     _get_runner_client,
     _handle_advise_models_mcp,
+    _HostLaunchAttempt,
     _HostRunnerStopAttempt,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
@@ -5712,6 +5714,78 @@ async def _turn_may_be_running(
     return bool(page.data)
 
 
+async def _install_harness_and_relaunch(
+    refused: _HostLaunchAttempt,
+    conv: Conversation,
+    *,
+    conversation_store: ConversationStore,
+    host_store: HostStore,
+    host_registry: HostRegistry,
+    host_id: str,
+    replace_move_claim: bool,
+) -> _HostLaunchAttempt:
+    """
+    Install a managed host's missing harness CLI, then retry the refused launch once.
+
+    A sandbox image need not bake in every harness CLI, and nobody can reach the
+    sandbox to run setup on it. Returns *refused* unchanged when the harness or
+    host cannot install, and with the install failure as its error when it fails.
+    """
+    from omnigent.onboarding.harness_install import ui_install_key
+    from omnigent.server.routes.hosts import harness_setup_supported, install_harness_on_host
+
+    harness = _resolve_harness(conv)
+    host_conn = host_registry.get(host_id)
+    if (
+        harness is None
+        or ui_install_key(harness) is None
+        or host_conn is None
+        or not harness_setup_supported(host_conn)
+    ):
+        return refused
+    try:
+        result = await install_harness_on_host(
+            host_registry=host_registry,
+            host_store=host_store,
+            host_conn=host_conn,
+            harness=harness,
+        )
+    except HTTPException as exc:
+        install_error: str | None = str(exc.detail)
+    else:
+        install_error = (
+            None
+            if result.get("status") != "failed"
+            else str(result.get("error") or "unknown error")
+        )
+    if install_error is not None:
+        _logger.warning(
+            "Installing harness %s on managed host %s failed: %s",
+            harness,
+            host_id,
+            install_error,
+            extra={"session_id": conv.id},
+        )
+        return dataclasses.replace(
+            refused,
+            error=(
+                f"harness {harness!r} is not installed in the managed sandbox, "
+                f"and installing it there failed: {install_error}"
+            ),
+        )
+    # The refused attempt rotated the binding; relaunch from the row it left.
+    fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+    if fresh is None:
+        return refused
+    return await _launch_runner_on_host(
+        fresh,
+        conversation_store,
+        host_registry,
+        host_conn,
+        **({"replace_move_claim": True} if replace_move_claim else {}),
+    )
+
+
 async def _bind_and_launch_managed_runner(
     *,
     session_id: str,
@@ -5871,6 +5945,16 @@ async def _bind_and_launch_managed_runner(
                         # Only a move's launch replaces its own claim.
                         **({"replace_move_claim": True} if held_runner_id is not None else {}),
                     )
+                    if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
+                        launch_attempt = await _install_harness_and_relaunch(
+                            launch_attempt,
+                            conv,
+                            conversation_store=conversation_store,
+                            host_store=host_store,
+                            host_registry=host_registry,
+                            host_id=managed.host_id,
+                            replace_move_claim=held_runner_id is not None,
+                        )
                     runner_id = launch_attempt.runner_id
                     runner_launch_acknowledged = launch_attempt.acknowledged
                     reason = (

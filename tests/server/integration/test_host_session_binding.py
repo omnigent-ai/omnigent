@@ -4665,15 +4665,17 @@ async def test_managed_launch_stops_following_relaunched_runners_at_its_deadline
 async def test_managed_launch_fails_and_tears_down_when_harness_not_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A host that refuses the harness is a fresh sandbox that will never
-    serve this session, so it must be torn down the same as the
-    delete-during-provisioning branch already is.
+    """A host that refuses a harness it cannot install is a fresh sandbox
+    that will never serve this session, so it must be torn down the same
+    as the delete-during-provisioning branch already is.
     """
     from omnigent.server.routes import sessions as sessions_module
 
     session_id = "3f3aa440b7274531a889fa4c25f4bb1b"
     host_id = "b4e372ad19634c62966a2c56aab8cfab"
-    conv = SimpleNamespace(id=session_id, labels={}, terminal_launch_args=None)
+    conv = SimpleNamespace(
+        id=session_id, labels={}, terminal_launch_args=None, harness_override="kiro-native"
+    )
     tracker = ManagedLaunchTracker()
     tracker.begin(session_id)
     stages: list[tuple[str, str | None]] = []

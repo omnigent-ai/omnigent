@@ -197,6 +197,15 @@ def _release_tuple(version: str) -> tuple[int, int, int] | None:
     return (padded[0], padded[1], padded[2])
 
 
+def harness_setup_supported(host_conn: HostConnection) -> bool:
+    """Whether the host daemon serves the harness-setup frames (unparseable versions do).
+
+    :param host_conn: Live host connection (carries the hello).
+    """
+    release = _release_tuple(host_conn.hello.version)
+    return release is None or release >= _HARNESS_SETUP_MIN_HOST_VERSION
+
+
 def _require_harness_setup_support(host_conn: HostConnection, action: str) -> None:
     """Reject fast when the daemon predates the harness-setup frames.
 
@@ -212,10 +221,9 @@ def _require_harness_setup_support(host_conn: HostConnection, action: str) -> No
         ``"storing harness credentials"``; lands in the error detail.
     :raises HTTPException: 409 with an update-the-host hint when too old.
     """
-    hello = host_conn.hello
-    release = _release_tuple(hello.version)
-    if release is None or release >= _HARNESS_SETUP_MIN_HOST_VERSION:
+    if harness_setup_supported(host_conn):
         return
+    hello = host_conn.hello
     raise HTTPException(
         status_code=409,
         detail=(
@@ -546,6 +554,91 @@ async def _proxy_install_harness(
         # Cleanup runs on every path so a cancelled caller doesn't
         # leave an orphan in the pending dict.
         host_conn.pending_installs.pop(request_id, None)
+
+
+async def _apply_harness_snapshot(
+    host_store: HostStore,
+    host_id: str,
+    conn: HostConnection,
+    result: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Record the readiness and accounts a host reported in a harness-setup result.
+
+    :returns: The connection's updated ``(configured_harnesses, harness_accounts)``.
+    """
+    result_configured = result.get("configured_harnesses")
+    result_accounts = result.get("harness_accounts")
+    if isinstance(result_configured, dict):
+        await asyncio.to_thread(
+            host_store.update_harness_readiness,
+            host_id,
+            result_configured,
+        )
+        conn.hello.configured_harnesses = dict(result_configured)
+    if isinstance(result_accounts, dict):
+        update_harness_accounts(conn, result_accounts)
+    return conn.hello.configured_harnesses, conn.hello.harness_accounts
+
+
+async def install_harness_on_host(
+    *,
+    host_registry: HostRegistry,
+    host_store: HostStore,
+    host_conn: HostConnection,
+    harness: str,
+) -> dict[str, Any]:
+    """
+    Install a harness CLI on a connected host and record its refreshed readiness.
+
+    Concurrent installs of the same harness FAMILY coalesce onto one in-flight
+    request so a double-click (or `codex` + `codex-native`, which resolve to the
+    same npm package) can't launch two global npm installs (npm's global writes
+    aren't race-safe). Keyed on the resolved install key, not the raw spelling.
+    The map lives on the connection, so it's discarded when the host disconnects.
+
+    Cleanup is tied to the task's completion (add_done_callback), not the
+    awaiter, and every caller awaits under a shield: if a caller is cancelled
+    mid-install, the shared task keeps running to completion and stays in the
+    map, so a follow-up request coalesces onto it instead of starting a second
+    npm install.
+
+    :param host_registry: Server-side registry used to send the frame.
+    :param host_store: Persistent store receiving the refreshed readiness.
+    :param host_conn: Live host connection.
+    :param harness: The UI harness identifier to install, e.g. ``"pi"``.
+    :returns: The host's result fields (see :func:`_proxy_install_harness`).
+        Unless ``status`` is ``"failed"``, its readiness, accounts, and gateway
+        map are already applied to the connection, registry, and store.
+    :raises HTTPException: 504 on timeout, 502 on connection drop.
+    """
+    install_key = ui_install_key(harness) or harness
+    existing = host_conn.inflight_installs.get(install_key)
+    if existing is None:
+        task = asyncio.create_task(
+            _proxy_install_harness(
+                host_registry=host_registry,
+                host_conn=host_conn,
+                harness=harness,
+            )
+        )
+        host_conn.inflight_installs[install_key] = task
+        task.add_done_callback(lambda _t: host_conn.inflight_installs.pop(install_key, None))
+        existing = task
+    result = await asyncio.shield(existing)
+    if result.get("status") == "failed":
+        return result
+
+    # An install can flip gateway backing (a freshly installed CLI now
+    # resolves the workspace gateway), so take the map the host just
+    # recomputed instead of waiting for its next readiness push.
+    # Decoded through the same tolerant reader the tunnel path uses: this
+    # is a host-supplied reply body, so a non-mapping is "unknown", not a
+    # 500 out of ``dict(...)``.
+    installed_gateway = optional_str_bool_map(result, "gateway_inference")
+    if installed_gateway is not None:
+        host_registry.record_gateway_inference(host_conn.host_id, installed_gateway)
+    await _apply_harness_snapshot(host_store, host_conn.host_id, host_conn, result)
+    return result
 
 
 async def _proxy_refresh_harnesses(
@@ -1018,24 +1111,6 @@ def create_hosts_router(
         for login_id, state in list(conn.harness_logins.items()):
             if state.terminal_at is not None and state.terminal_at <= cutoff:
                 conn.harness_logins.pop(login_id, None)
-
-    async def apply_harness_snapshot(
-        host_id: str,
-        conn: HostConnection,
-        result: dict[str, Any],
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        result_configured = result.get("configured_harnesses")
-        result_accounts = result.get("harness_accounts")
-        if isinstance(result_configured, dict):
-            await asyncio.to_thread(
-                host_store.update_harness_readiness,
-                host_id,
-                result_configured,
-            )
-            conn.hello.configured_harnesses = dict(result_configured)
-        if isinstance(result_accounts, dict):
-            update_harness_accounts(conn, result_accounts)
-        return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
     @router.get("/hosts", responses={200: {"model": HostListDiskStatusResponse}})
     async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
@@ -2098,8 +2173,8 @@ def create_hosts_router(
         refreshed_gateway = optional_str_bool_map(result, "gateway_inference")
         if refreshed_gateway is not None:
             host_registry.record_gateway_inference(host.host_id, refreshed_gateway)
-        refreshed_configured, refreshed_accounts = await apply_harness_snapshot(
-            host.host_id, conn, result
+        refreshed_configured, refreshed_accounts = await _apply_harness_snapshot(
+            host_store, host.host_id, conn, result
         )
         return {
             "configured_harnesses": refreshed_configured,
@@ -2390,7 +2465,9 @@ def create_hosts_router(
         )
         if result.get("status") != "ok":
             raise HTTPException(status_code=502, detail=result.get("error") or "logout failed")
-        configured, accounts = await apply_harness_snapshot(host.host_id, conn, result)
+        configured, accounts = await _apply_harness_snapshot(
+            host_store, host.host_id, conn, result
+        )
         return {"configured_harnesses": configured, "harness_accounts": accounts}
 
     @router.post("/hosts/{host_id}/harnesses/{harness}/install")
@@ -2457,60 +2534,26 @@ def create_hosts_router(
             raise _host_absent_error(host)
         _require_harness_setup_support(conn, "UI-driven harness installs")
 
-        # Coalesce concurrent installs of the same harness FAMILY onto one
-        # in-flight request so a double-click (or `codex` + `codex-native`, which
-        # resolve to the same npm package) can't launch two global npm installs
-        # (npm's global writes aren't race-safe). Keyed on the resolved install
-        # key, not the raw spelling. The map lives on the connection, so it's
-        # discarded when the host disconnects.
-        #
-        # Cleanup is tied to the task's completion (add_done_callback), not the
-        # awaiter, and every caller awaits under a shield: if this request is
-        # cancelled (client disconnect) mid-install, the shared task keeps
-        # running to completion and stays in the map, so a follow-up request
-        # coalesces onto it instead of starting a second npm install.
-        install_key = ui_install_key(harness) or harness
-        existing = conn.inflight_installs.get(install_key)
-        if existing is None:
-            task = asyncio.create_task(
-                _proxy_install_harness(
-                    host_registry=host_registry,
-                    host_conn=conn,
-                    harness=harness,
-                )
-            )
-            conn.inflight_installs[install_key] = task
-            task.add_done_callback(lambda _t: conn.inflight_installs.pop(install_key, None))
-            existing = task
-        result = await asyncio.shield(existing)
-
+        result = await install_harness_on_host(
+            host_registry=host_registry,
+            host_store=host_store,
+            host_conn=conn,
+            harness=harness,
+        )
         if result.get("status") == "failed":
             raise HTTPException(
                 status_code=502,
                 detail=f"host install failed: {result.get('error') or 'unknown error'}",
             )
 
-        # An install can flip gateway backing (a freshly installed CLI now
-        # resolves the workspace gateway), so take the map the host just
-        # recomputed instead of waiting for its next readiness push.
-        # Decoded through the same tolerant reader the tunnel path uses: this
-        # is a host-supplied reply body, so a non-mapping is "unknown", not a
-        # 500 out of ``dict(...)``.
-        installed_gateway = optional_str_bool_map(result, "gateway_inference")
-        if installed_gateway is not None:
-            host_registry.record_gateway_inference(host.host_id, installed_gateway)
-        installed_configured, installed_accounts = await apply_harness_snapshot(
-            host.host_id, conn, result
-        )
-
         return {
             "object": "harness_install",
             "harness": harness,
-            "configured_harnesses": installed_configured,
-            "harness_accounts": installed_accounts,
+            "configured_harnesses": conn.hello.configured_harnesses,
+            "harness_accounts": conn.hello.harness_accounts,
             "version": result.get("version"),
             # Passed through as-is: ``None`` is "unknown", not "none backed".
-            "gateway_inference": installed_gateway,
+            "gateway_inference": optional_str_bool_map(result, "gateway_inference"),
         }
 
     @router.post("/hosts/{host_id}/harnesses/{harness}/credential")
@@ -2615,8 +2658,8 @@ def create_hosts_router(
         written_gateway = optional_str_bool_map(result, "gateway_inference")
         if written_gateway is not None:
             host_registry.record_gateway_inference(host.host_id, written_gateway)
-        written_configured, written_accounts = await apply_harness_snapshot(
-            host.host_id, conn, result
+        written_configured, written_accounts = await _apply_harness_snapshot(
+            host_store, host.host_id, conn, result
         )
 
         return {

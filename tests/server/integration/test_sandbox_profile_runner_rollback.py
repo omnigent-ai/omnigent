@@ -71,6 +71,11 @@ async def test_failed_runner_preserves_only_persistent_host_affinity(
 
     if failure == "profile":
         monkeypatch.setattr(env.conversations, "bind_profiled_host", failed_bind)
+    if failure == "runner":
+        monkeypatch.setattr(
+            "omnigent.server.routes.hosts.install_harness_on_host",
+            AsyncMock(return_value={"status": "failed", "error": "npm not found"}),
+        )
     monkeypatch.setattr(env.conversations, "clear_host_binding", delayed_clear)
     monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", launch_runner)
     monkeypatch.setattr(sessions_routes, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.01)
