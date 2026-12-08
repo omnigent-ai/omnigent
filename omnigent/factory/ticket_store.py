@@ -201,6 +201,10 @@ class TicketNumberCorruptionError(TicketStoreError):
     """Stored ticket-number state violates the application invariant."""
 
 
+class TicketProjectNotFoundError(TicketStoreError):
+    """The parent project disappeared before the ticket write."""
+
+
 class TicketNumberExhaustedError(TicketStoreError):
     """A project's permanent ticket-number range is exhausted."""
 
@@ -848,7 +852,7 @@ class SqlAlchemyProjectTicketStore:
         def write(session: Session) -> Ticket:
             project = _lock_project(session, project_id)
             if project is None:
-                raise TicketStoreError("project not found")
+                raise TicketProjectNotFoundError("project not found")
             stage, recorded = (
                 choose_stage(project) if choose_stage is not None else (stage_id or "", {})
             )

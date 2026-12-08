@@ -26,6 +26,7 @@ from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketSto
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import (
     SqlAlchemyProjectStore,
+    _ticket_counter_storage_exists,
     _ticket_number_schema_ready,
 )
 from tests._helpers.statements import recorded_statements
@@ -187,40 +188,67 @@ def test_delete_skips_ticket_counter_until_number_schema_is_ready(db_uri: str) -
     assert not any("project_ticket_counters" in sql for sql in statements)
 
 
-def test_factory_project_delete_detects_number_schema_lazily(
-    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project_id = _factory_project(store, "lazy-number-schema-delete")
+def test_factory_project_delete_refreshes_explicit_number_readiness(db_uri: str) -> None:
+    ready = False
+    reads: list[bool] = []
+
+    def numbers_ready() -> bool:
+        reads.append(ready)
+        return ready
+
+    store = SqlAlchemyProjectStore(db_uri, ticket_numbers_ready=numbers_ready)
+    project_id = _factory_project(store, "refreshed-number-readiness-delete")
+    assert not store.ticket_numbers_ready()
+    ready = True
     with store._engine.begin() as connection:
         connection.execute(
             sa.insert(SqlProjectTicketCounter).values(
                 workspace_id=0, project_id=project_id, last_number=7
             )
         )
-    detect = store._detect_ticket_numbers_ready
-    calls = 0
 
-    def counted_detect(
-        connection: sa.Connection | None = None,
-        *,
-        raise_on_sql_error: bool = False,
-    ) -> bool:
-        nonlocal calls
-        calls += 1
-        assert connection is not None
-        assert raise_on_sql_error
-        return detect(connection, raise_on_sql_error=raise_on_sql_error)
-
-    monkeypatch.setattr(store, "_detect_ticket_numbers_ready", counted_detect)
     assert store.delete(project_id, user_id="owner@example.test")
-    assert calls == 1
+    assert reads == [False, True]
     with store._engine.begin() as connection:
         assert (
             connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketCounter)) == 0
         )
 
 
-def test_factory_project_delete_rolls_back_on_transient_number_schema_error(
+def test_factory_project_delete_detects_number_schema_lazily(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    project_id = _factory_project(store, "lazy-number-schema-delete")
+    monkeypatch.setattr(store, "_detect_ticket_numbers_ready", lambda **_kwargs: False)
+    assert not store.ticket_numbers_ready()
+
+    writer = SqlAlchemyProjectStore(db_uri)
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectTicketCounter).values(
+                workspace_id=0, project_id=project_id, last_number=7
+            )
+        )
+    detect = store._ticket_counter_ready_for_delete
+    calls = 0
+
+    def counted_detect(connection: sa.Connection) -> bool:
+        nonlocal calls
+        calls += 1
+        assert connection is not None
+        return detect(connection)
+
+    monkeypatch.setattr(store, "_ticket_counter_ready_for_delete", counted_detect)
+    assert store.delete(project_id, user_id="owner@example.test")
+    assert calls == 1
+    with writer._engine.begin() as connection:
+        assert (
+            connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketCounter)) == 0
+        )
+
+
+def test_factory_project_delete_rolls_back_on_transient_counter_storage_error(
     store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project_id = _factory_project(store, "transient-number-schema-delete")
@@ -231,16 +259,10 @@ def test_factory_project_delete_rolls_back_on_transient_number_schema_error(
             )
         )
 
-    detect = store._detect_ticket_numbers_ready
-    now = [0.0]
+    detect = _ticket_counter_storage_exists
     calls = 0
-    monkeypatch.setattr(store, "_monotonic", lambda: now[0])
 
-    def fail_once(
-        connection: sa.Connection | None = None,
-        *,
-        raise_on_sql_error: bool = False,
-    ) -> bool:
+    def fail_once(connection: sa.Connection, *, raise_on_sql_error: bool = False) -> bool:
         nonlocal calls
         calls += 1
         assert connection is not None
@@ -249,15 +271,14 @@ def test_factory_project_delete_rolls_back_on_transient_number_schema_error(
             raise sa.exc.SQLAlchemyError("transient schema inspection failure")
         return detect(connection, raise_on_sql_error=raise_on_sql_error)
 
-    monkeypatch.setattr(store, "_detect_ticket_numbers_ready", fail_once)
+    monkeypatch.setattr(
+        "omnigent.stores.project_store.sqlalchemy_store._ticket_counter_storage_exists",
+        fail_once,
+    )
     with pytest.raises(OmnigentError) as first:
         store.delete(project_id, user_id="owner@example.test")
     assert first.value.code == ErrorCode.CONFLICT
     assert isinstance(first.value.__cause__, sa.exc.SQLAlchemyError)
-    with pytest.raises(OmnigentError) as backed_off:
-        store.delete(project_id, user_id="owner@example.test")
-    assert backed_off.value.code == ErrorCode.CONFLICT
-    assert calls == 1
     with store._engine.begin() as connection:
         assert (
             connection.scalar(
@@ -275,7 +296,6 @@ def test_factory_project_delete_rolls_back_on_transient_number_schema_error(
             )
             == 1
         )
-    now[0] = 60.0
     assert store.delete(project_id, user_id="owner@example.test")
     assert calls == 2
     with store._engine.begin() as connection:
@@ -387,9 +407,27 @@ def test_ticket_number_schema_probe_has_a_stable_query_name(store: SqlAlchemyPro
     }
 
 
+def test_ticket_counter_storage_probe_has_a_stable_query_name(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    query_names: list[str | None] = []
+
+    def capture(*_args: Any) -> None:
+        query_names.append(current_query_name())
+
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        assert _ticket_counter_storage_exists(store._engine)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+    assert query_names and set(query_names) == {
+        "omnigent.project_store.inspect_ticket_counter_storage"
+    }
+
+
 @pytest.mark.parametrize(
     ("last_number_type", "primary_key"),
-    [(sa.SmallInteger(), ("workspace_id", "project_id")), (sa.BigInteger(), ("workspace_id",))],
+    [(sa.String(32), ("workspace_id", "project_id")), (sa.BigInteger(), ("workspace_id",))],
     ids=["wrong-type", "wrong-primary-key"],
 )
 def test_ticket_number_readiness_rejects_incompatible_counter_shape(

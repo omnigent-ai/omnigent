@@ -943,7 +943,7 @@ def test_ticket_numbers_are_atomic_project_local_and_never_reused(
     recovered = _create(store, project)
     assert recovered.number == 9
 
-    highest = max(created, key=lambda ticket: ticket.number)
+    highest = recovered
     assert store.delete_ticket(project, highest.id)
     replacement = _create(store, project)
     assert replacement.number == 10
@@ -1032,7 +1032,31 @@ def test_corrupt_ticket_number_state_is_a_server_error(service: Any) -> None:
     assert factory.tickets.get_ticket(owner.project.id, filed["id"]) is not None
 
 
-def test_ticket_number_backfill_is_bounded_ordered_and_resumable(store: Any, project: str) -> None:
+def test_missing_parent_create_stays_not_found_without_partial_writes(
+    service: Any, db_uri: str
+) -> None:
+    """Preserves the create response when the authorized project disappears."""
+    factory, owner = service
+    assert SqlAlchemyProjectStore(db_uri).delete(owner.project.id, user_id=ALICE)
+
+    def counts() -> tuple[int, int, int]:
+        with factory.tickets._engine.begin() as connection:
+            return (
+                connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicket)),
+                connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketEvent)),
+                connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketCounter)),
+            )
+
+    before = counts()
+    with pytest.raises(OmnigentError) as raised:
+        tickets.create_ticket(factory, owner, title="Project disappeared")
+    assert raised.value.code == ErrorCode.NOT_FOUND
+    assert counts() == before == (0, 0, 0)
+
+
+def test_ticket_number_backfill_is_bounded_ordered_and_resumable(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Guards restart-safe legacy assignment without an unbounded NULL scan."""
     created = [_create(store, project, str(index)) for index in range(5)]
     with store._engine.begin() as connection:
@@ -1070,6 +1094,58 @@ def test_ticket_number_backfill_is_bounded_ordered_and_resumable(store: Any, pro
     ordered = sorted(created, key=lambda ticket: (ticket.created_at, ticket.id))
     assert [store.get_ticket(project, ticket.id).number for ticket in ordered] == list(range(1, 6))
     assert store.backfill_ticket_numbers(project).assigned == 0
+
+    mixed = ordered[2]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket).where(SqlProjectTicket.id == mixed.id).values(number=None)
+        )
+    mixed_progress = store.backfill_ticket_numbers(project)
+    assert (mixed_progress.scanned, mixed_progress.assigned) == (5, 1)
+    assert store.get_ticket(project, mixed.id).number == 6
+
+    rolled_back = ordered[3:]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(SqlProjectTicket.id.in_(ticket.id for ticket in rolled_back))
+            .values(number=None)
+        )
+
+    reserve = ticket_store._reserve_ticket_numbers
+    reservations = 0
+
+    def fail_after_first_update(*args: Any, **kwargs: Any) -> range:
+        nonlocal reservations
+        numbers = reserve(*args, **kwargs)
+        reservations += 1
+        if reservations == 2:
+            raise RuntimeError("injected backfill failure")
+        return numbers
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ticket_store, "_reserve_ticket_numbers", fail_after_first_update)
+        with pytest.raises(RuntimeError, match="injected backfill failure"):
+            store.backfill_ticket_numbers(project)
+    with store._engine.begin() as connection:
+        assert list(
+            connection.scalars(
+                sa.select(SqlProjectTicket.number)
+                .where(SqlProjectTicket.id.in_(ticket.id for ticket in rolled_back))
+                .order_by(SqlProjectTicket.created_at, SqlProjectTicket.id)
+            )
+        ) == [None, None]
+        assert (
+            connection.scalar(
+                sa.select(SqlProjectTicketCounter.last_number).where(
+                    SqlProjectTicketCounter.project_id == project
+                )
+            )
+            == 6
+        )
+    retry = store.backfill_ticket_numbers(project)
+    assert retry.assigned == 2
+    assert [store.get_ticket(project, ticket.id).number for ticket in rolled_back] == [7, 8]
 
 
 @pytest.mark.parametrize("field", ["title", "description"])

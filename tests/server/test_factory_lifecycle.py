@@ -166,16 +166,21 @@ async def test_factory_off_server_construction_defers_number_schema_detection(
 @pytest.mark.asyncio
 async def test_deletion_scope_shares_number_readiness_across_worker_threads(db_uri: str) -> None:
     reads: list[bool] = []
+    now = [0.0]
 
     def numbers_ready() -> bool:
-        reads.append(True)
-        return True
+        ready = bool(reads)
+        reads.append(ready)
+        return ready
 
     projects = SqlAlchemyProjectStore(db_uri, ticket_numbers_ready=numbers_ready)
+    projects._monotonic = lambda: now[0]
     with projects.project_deletion_scope():
-        assert await asyncio.to_thread(projects.ticket_numbers_ready)
-        assert await asyncio.to_thread(projects.ticket_numbers_ready)
-    assert reads == [True]
+        assert not await asyncio.to_thread(projects.ticket_numbers_ready)
+        now[0] = 60.0
+        assert not await asyncio.to_thread(projects.ticket_numbers_ready)
+    assert await asyncio.to_thread(projects.ticket_numbers_ready)
+    assert reads == [False, True]
 
 
 @pytest.mark.asyncio

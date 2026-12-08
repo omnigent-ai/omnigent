@@ -111,6 +111,7 @@ from omnigent.factory.ticket_store import (
     TicketNumberConflictError,
     TicketNumberCorruptionError,
     TicketNumberExhaustedError,
+    TicketProjectNotFoundError,
     TicketSession,
     TicketStoreError,
     parse_id,
@@ -206,6 +207,8 @@ def _store_errors(cap_hint: str = "") -> Iterator[None]:
         raise OmnigentError(
             "Ticket numbering is unavailable", code=ErrorCode.INTERNAL_ERROR
         ) from exc
+    except TicketProjectNotFoundError as exc:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND) from exc
     except TicketStoreError as exc:
         raise _invalid(str(exc)) from exc
 

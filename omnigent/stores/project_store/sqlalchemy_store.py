@@ -290,6 +290,17 @@ def _ticket_number_schema_ready_named(
         return False
 
 
+def _ticket_counter_storage_exists(bind: SchemaBind, *, raise_on_sql_error: bool = False) -> bool:
+    """Return whether final deletion must remove a ticket counter row."""
+    try:
+        with query_name_scope("omnigent.project_store.inspect_ticket_counter_storage"):
+            return sa_inspect(bind).has_table("project_ticket_counters")
+    except SQLAlchemyError:
+        if raise_on_sql_error:
+            raise
+        return False
+
+
 def encode_config(config: dict[str, Any] | None) -> str | None:
     """Pack a project's config dict into a compact JSON blob for storage.
 
@@ -544,6 +555,20 @@ class SqlAlchemyProjectStore(ProjectStore):
             raise_on_sql_error=raise_on_sql_error,
         )
 
+    def _ticket_counter_ready_for_delete(self, connection: Connection) -> bool:
+        """Check counter storage inside the destructive transaction."""
+        if self._ticket_numbers_ready is not None:
+            try:
+                return bool(self._ticket_numbers_ready())
+            except SQLAlchemyError as exc:
+                raise _ticket_number_readiness_retry_error() from exc
+        if self._ticket_numbers_ready_cache:
+            return True
+        try:
+            return _ticket_counter_storage_exists(connection, raise_on_sql_error=True)
+        except SQLAlchemyError as exc:
+            raise _ticket_number_readiness_retry_error() from exc
+
     @contextmanager
     def project_deletion_scope(self) -> Iterator[None]:
         """Share readiness decisions across the route and its worker-thread calls."""
@@ -765,11 +790,8 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return False
             factory_enabled = FACTORY_CONFIG_KEY in decode_config(row.config)
             factory_tables_ready = self.factory_tables_ready()
-            ticket_numbers_ready = (
-                self.ticket_numbers_ready(
-                    session.connection(),
-                    raise_on_sql_error=True,
-                )
+            ticket_counter_ready = (
+                self._ticket_counter_ready_for_delete(session.connection())
                 if factory_enabled and factory_tables_ready
                 else False
             )
@@ -811,7 +833,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                         SqlPreference.key == seen_key(project_id),
                     )
                 )
-            if factory_enabled and ticket_numbers_ready:
+            if factory_enabled and ticket_counter_ready:
                 session.execute(
                     delete(SqlProjectTicketCounter).where(
                         SqlProjectTicketCounter.workspace_id == current_workspace_id(),
