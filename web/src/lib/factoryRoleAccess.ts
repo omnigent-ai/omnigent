@@ -38,12 +38,11 @@ export function subscribeFactoryRoleAccess(projectId: string, changed: () => voi
   };
 }
 
-export async function readFactoryRoleResource<T>(
+export function observeFactoryRoleResource(
   projectId: string,
   resource: RoleResource,
-  read: () => Promise<T>,
   signal?: AbortSignal,
-): Promise<T> {
+) {
   const scope = accessScope();
   const generation = currentWorkspaceAuthGeneration();
   const hostGeneration = durableServerScope() === null ? getOmnigentHostGeneration() : null;
@@ -66,12 +65,10 @@ export async function readFactoryRoleResource<T>(
       for (const changed of listeners.get(projectId) ?? []) changed();
     }
   }
-  try {
-    const value = await read();
-    record(false);
-    return value;
-  } catch (error) {
-    if (error instanceof ApiError && [401, 403, 404].includes(error.status)) record(true);
-    throw error;
-  }
+  return {
+    succeeded: () => record(false),
+    failed: (error: unknown) => {
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) record(true);
+    },
+  };
 }
