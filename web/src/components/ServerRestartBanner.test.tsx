@@ -6,6 +6,9 @@ import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { queryRetryDelay } from "@/lib/queryRetry";
 import { ServerRestartBanner } from "./ServerRestartBanner";
+import { MemoryRouter } from "react-router-dom";
+import { OmnigentApp } from "@/embed";
+import { getEmbedRoot, setOmnigentHostConfig } from "@/lib/host";
 
 async function readText(path: string) {
   const response = await authenticatedFetch(path);
@@ -23,6 +26,7 @@ function CurrentData() {
 
 afterEach(() => {
   cleanup();
+  setOmnigentHostConfig({});
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -201,4 +205,30 @@ it("keeps loaded project data when a held shared read fails and retries", async 
   expect(projectReads).toBe(1);
   expect(screen.getByText("Project request 1")).toBeVisible();
   client.clear();
+});
+
+// Native embeds need both scoped styles and the app surface's stacking context.
+it("keeps the native embed restart notice inside the themed app scope", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+  const error = new TypeError("Failed to fetch");
+  const fetcher = async (input: RequestInfo | URL) => {
+    if (String(input).includes("/v1/restart-probe")) throw error;
+    return new Promise<Response>(() => {});
+  };
+  render(
+    <MemoryRouter>
+      <OmnigentApp fetcher={fetcher} isDarkMode />
+    </MemoryRouter>,
+  );
+  await act(async () => {
+    await Promise.all(
+      Array.from({ length: 3 }, () =>
+        expect(authenticatedFetch("/v1/restart-probe")).rejects.toBe(error),
+      ),
+    );
+  });
+  const notice = screen.getByText("Omnigent is restarting. Your session will resume shortly.");
+  expect(notice.closest(".omnigent-app")).not.toBeNull();
+  expect(getEmbedRoot()).toContainElement(notice);
 });

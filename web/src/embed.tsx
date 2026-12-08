@@ -231,6 +231,7 @@ function OmnigentProviders({
         className={cn(isDarkMode && "dark", "text-foreground")}
         style={{ height: "100%", width: "100%", colorScheme: isDarkMode ? "dark" : "light" }}
       >
+        <ServerRestartBanner />
         <TooltipProvider>
           <ImageLightboxProvider>
             <RoutingProvider value={routing}>
@@ -303,7 +304,6 @@ export function OmnigentApp({
       <ExtensionProvider>
         <EmbeddedProvider isDarkMode={isDarkMode}>
           <ThemeProvider embedded>
-            <ServerRestartBanner />
             <OmnigentProviders
               routing={routingApi}
               basename={basename}
