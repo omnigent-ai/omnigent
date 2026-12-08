@@ -599,6 +599,53 @@ def test_activity_add_a_comment_opens_the_pinned_comment_box(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_section_tab_shows_keyboard_focus_as_a_soft_ring_alone(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """A section tab with keyboard focus, after full screen's shortcut, shows it as a soft ring,
+    without the solid border and outline that framed it."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        # A rail wide enough for the sections to show as tabs.
+        set_rail_width(page, sidebar, 620)
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes")).filter(visible=True)
+        changes.click()
+        expect(changes).to_have_attribute("aria-selected", "true")
+        # The reader then takes the workspace full screen with its shortcut.
+        page.keyboard.press("ControlOrMeta+Shift+F")
+        expect(sidebar.get_by_role("button", name="Exit full screen")).to_be_visible()
+        expect(changes).to_be_focused()
+        # The arrow keys move between tabs, which marks the focus as the keyboard's.
+        commits = sidebar.get_by_role("tab", name=re.compile(r"^Commits")).filter(visible=True)
+        page.keyboard.press("ArrowLeft")
+        expect(commits).to_be_focused()
+        page.keyboard.press("ArrowRight")
+        expect(changes).to_be_focused()
+        expect(changes).to_have_attribute("aria-selected", "true")
+        page.screenshot(
+            path=str(tmp_path / f"section-tab-focus-{color_scheme}.png"), animations="disabled"
+        )
+        focus = changes.evaluate(
+            """tab => {
+                const style = getComputedStyle(tab);
+                return {
+                    focusVisible: tab.matches(":focus-visible"),
+                    outline: style.outlineStyle,
+                    border: style.borderTopColor,
+                    ring: style.boxShadow,
+                };
+            }"""
+        )
+        assert focus["focusVisible"], focus
+        assert focus["outline"] == "none", focus
+        assert focus["border"] == "rgba(0, 0, 0, 0)", focus
+        assert focus["ring"] != "none", focus
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def _open_listed_pull_request(
     sidebar: Locator, number: int, list_root: Locator | None = None
 ) -> None:
