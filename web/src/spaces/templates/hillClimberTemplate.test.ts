@@ -185,8 +185,7 @@ function startClimber({
   const pendingInput = {
     starts: 0,
     listener: null as
-      | ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void)
-      | null,
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     onError: null as ((error: Error) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
     report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
@@ -211,7 +210,10 @@ function startClimber({
     sessions: {
       canList: true,
       onPendingInputChange: (
-        listener: (items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void,
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
         onError: (error: Error) => void,
       ) => {
         pendingInput.starts += 1;

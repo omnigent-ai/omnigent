@@ -182,8 +182,7 @@ function startKeeper({
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
     listener: null as
-      | ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void)
-      | null,
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
     report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
       pendingInput.listener?.(
@@ -207,7 +206,10 @@ function startKeeper({
     sessions: {
       canList: true,
       onPendingInputChange: (
-        listener: (items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void,
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
       ) => {
         pendingInput.listener = listener;
         return () => undefined;

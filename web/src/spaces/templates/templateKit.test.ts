@@ -981,8 +981,7 @@ function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
     starts: 0,
     stopped: 0,
     listener: null as
-      | ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void)
-      | null,
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     onError: null as ((error: Error) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
     show: (): Promise<{ answered: boolean }> => Promise.resolve({ answered: true }),
@@ -992,7 +991,10 @@ function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
     sessions: {
       canList,
       onPendingInputChange: (
-        listener: (items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void,
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
         onError: (error: Error) => void,
       ) => {
         fake.starts += 1;
@@ -1503,9 +1505,12 @@ describe("createPendingInput settlement", () => {
     waiting: string[],
     answered: string[] = [],
   ) =>
-    sessions.listener!(waiting.map((sessionId) => ({ sessionId })), {
-      answeredSessionIds: answered,
-    });
+    sessions.listener!(
+      waiting.map((sessionId) => ({ sessionId })),
+      {
+        answeredSessionIds: answered,
+      },
+    );
   const started = () => {
     const sessions = fakeSessions();
     const pending = taskKit.createPendingInput(sessions.client, new Map(), () => {}, String);
