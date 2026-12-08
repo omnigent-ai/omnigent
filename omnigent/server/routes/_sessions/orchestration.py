@@ -5775,12 +5775,13 @@ async def _launch_managed_runner(
                 f"and installing it there failed: {install_error}"
             ),
         )
-    # The refused attempt rotated the binding; relaunch from the row it left.
-    fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
-    if fresh is None:
-        return attempt
+    # Expect the refused binding, which already replaced any move claim, so a
+    # launch that replaced it during the install is ridden rather than superseded.
     return await _launch_runner_on_host(
-        fresh, conversation_store, host_registry, host_conn, **move_claim
+        dataclasses.replace(conv, runner_id=attempt.runner_id),
+        conversation_store,
+        host_registry,
+        host_conn,
     )
 
 

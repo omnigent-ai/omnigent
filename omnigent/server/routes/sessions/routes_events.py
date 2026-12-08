@@ -293,6 +293,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _heal_subagent_runner_binding_via_parent,
     _host_launch_failure_message,
     _is_native_terminal_session,
+    _launch_managed_runner,
     _mark_dispatch_in_flight,
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
@@ -3859,12 +3860,22 @@ def register_events_routes(
                         if runner_client is not None:
                             conv = fresh_conv
                 if runner_client is None and _host_conn is not None:
-                    launch_attempt = await _launch_runner_on_host(
-                        conv,
-                        conversation_store,
-                        _host_reg,
-                        _host_conn,
-                    )
+                    if isinstance(request, StartupInputContext):
+                        # Startup inputs run on managed sandboxes, which may lack the CLI.
+                        launch_attempt = await _launch_managed_runner(
+                            conv,
+                            conversation_store,
+                            _host_reg,
+                            _host_conn,
+                            host_store=getattr(request.app.state, "host_store", None),
+                        )
+                    else:
+                        launch_attempt = await _launch_runner_on_host(
+                            conv,
+                            conversation_store,
+                            _host_reg,
+                            _host_conn,
+                        )
                     from omnigent.server.managed_hosts import is_move_claim
 
                     if is_move_claim(launch_attempt.runner_id):

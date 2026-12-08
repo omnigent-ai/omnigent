@@ -1487,18 +1487,23 @@ async def test_refused_recovery_launch_is_reported_once(
     ],
     ids=["installed", "install-failed", "host-without-setup"],
 )
+@pytest.mark.parametrize("initial_input", [None, _INPUT], ids=["no-input", "saved-input"])
 async def test_recovery_launch_installs_a_missing_installable_harness(
     startup_env: _Env,
     monkeypatch: pytest.MonkeyPatch,
     host_version: str,
     install_result: dict[str, Any],
     expected_error: str | None,
+    initial_input: dict[str, Any] | None,
 ) -> None:
-    """The host's replica installs a missing harness CLI before refusing the launch."""
+    """The host's replica installs a missing harness CLI before refusing the launch,
+    whether it starts the runner itself or to deliver a saved input."""
     env = startup_env
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
     session_id = await _create(
         env,
-        initial_input=None,
+        initial_input=initial_input,
         executor={"type": "omnigent", "config": {"harness": "pi-native"}},
     )
     host_id = uuid4().hex
@@ -1511,23 +1516,45 @@ async def test_recovery_launch_installs_a_missing_installable_harness(
         error="harness is not configured on this host",
         refusals=1,
     )
+
+    async def runner_once_launched(*_: Any, **__: Any) -> httpx.AsyncClient | None:
+        return runner if launch.await_count > 1 else None
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", runner_once_launched)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._wait_for_runner_client", runner_once_launched
+    )
     install = AsyncMock(return_value=install_result)
     monkeypatch.setattr("omnigent.server.routes.hosts.install_harness_on_host", install)
     startup = env.app.state.startup_inputs
 
-    await startup._recover_session(env.app, session_id, connection)
+    try:
+        await startup._recover_session(env.app, session_id, connection)
+        if initial_input is not None:
+            await startup._deliveries[(current_workspace_id(), session_id)]
+    finally:
+        await runner.aclose()
     supports_setup = host_version != "0.6.0"
     assert [call.kwargs["harness"] for call in install.await_args_list] == (
         ["pi-native"] if supports_setup else []
     )
     installed = supports_setup and install_result["status"] == "ok"
     assert launch.await_count == (2 if installed else 1)
+    turns = [event for event in forwarded if event.get("type") == "message"]
+    assert len(turns) == int(installed and initial_input is not None)
     items = env.conv_store.list_items(session_id).data
     if expected_error is None:
-        assert items == []
-        assert await startup._recover_session(env.app, session_id, connection) is False
-        conv = env.conv_store.get_conversation(session_id)
-        assert conv is not None and STARTUP_LABEL not in conv.labels
+        assert not [item for item in items if isinstance(item.data, ErrorData)]
+        if initial_input is None:
+            assert items == []
+            assert await startup._recover_session(env.app, session_id, connection) is False
+            conv = env.conv_store.get_conversation(session_id)
+            assert conv is not None and STARTUP_LABEL not in conv.labels
+        else:
+            assert _TEXT in json.dumps(turns[0])
+            # Submitted to the native harness; its transcript receipt settles it.
+            [submitted] = env.conv_store.list_pending_inputs(session_id)
+            assert submitted.status == "incomplete"
     else:
         [error] = items
         assert isinstance(error.data, ErrorData) and error.data.code == "startup_input_failed"
