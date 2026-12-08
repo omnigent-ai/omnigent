@@ -39,6 +39,9 @@ import {
 } from "@/lib/factoryApi";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
+import { getCliServerUrl } from "@/lib/host";
+import { ConnectHostInstructions } from "@/shell/NewChatDialog";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
@@ -1033,6 +1036,7 @@ function IdentitySessionAction({
   hasUnsavedChanges: boolean;
 }) {
   const navigate = useNavigate();
+  const [connectOpen, setConnectOpen] = useState(false);
   const { refresh } = useTeamCache(projectId);
   const start = useMutation({
     mutationFn: () => startIdentitySession(projectId, identity.id),
@@ -1042,6 +1046,10 @@ function IdentitySessionAction({
     },
   });
   const live = identity.active_session_id;
+  const needsHost =
+    start.error instanceof ApiError &&
+    start.error.code === "factory_role_agent_required" &&
+    start.error.message.startsWith("Connect a host");
   if (identity.retired) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -1077,7 +1085,20 @@ function IdentitySessionAction({
           Save changes before opening or starting this session.
         </p>
       )}
-      <InlineError error={start.error} />
+      {needsHost && (
+        <Button variant="link" className="h-auto p-0" onClick={() => setConnectOpen(true)}>
+          {`Connect a host to start the ${identity.name}`}
+        </Button>
+      )}
+      <InlineError error={needsHost ? null : start.error} />
+      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Connect a host</DialogTitle>
+          </DialogHeader>
+          <ConnectHostInstructions serverUrl={getCliServerUrl()} />
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
