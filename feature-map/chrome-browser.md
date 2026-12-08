@@ -16,6 +16,8 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 - Workspace rail: **+** > **Chrome browser**. The entry is absent when the server has the feature off.
 - Session grid: a grid cell's workspace has the same **+** > **Chrome browser** entry.
 - Reopen: the tab stays in the rail's tab strip until closed, including after a reload.
+- Panel picker: when the rail is too narrow for its tab strip, the panel picker lists **Chrome browser** among the open tabs.
+- Close: the tab's close button; desktop Close (⌘W / Ctrl+W) while the rail has focus and the Chrome browser is on screen; or a tab's right-click **Close other tabs** / **Close all tabs**.
 
 ## Driving it with the repro environment
 

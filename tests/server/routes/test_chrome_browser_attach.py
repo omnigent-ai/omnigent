@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -11,13 +12,25 @@ from starlette.websockets import WebSocketDisconnect
 
 from omnigent.runner.chrome_browser import WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED
 from omnigent.runtime import _globals, set_runner_ws_factory
-from omnigent.server._runner_ws_tunnel import RunnerUnavailableWSError, make_tunnel_ws_factory
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server._runner_ws_tunnel import (
+    RunnerUnavailableWSError,
+    WrongReplicaWSError,
+    make_tunnel_ws_factory,
+)
+from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes.chrome_browser_attach import (
     WS_CLOSE_CHROME_BROWSER_OWNER_ONLY,
     WS_CLOSE_CHROME_BROWSER_RUNNER_OFFLINE,
     create_chrome_browser_attach_router,
 )
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.terminals.ws_common import WS_CLOSE_WRONG_REPLICA
 from tests.server.routes.test_terminal_attach import (
     _FakeRunnerWSConn,
     _FakeRunnerWSFactory,
@@ -109,6 +122,40 @@ def test_no_access_or_no_sign_in_keeps_the_policy_refusal(headers: dict[str, str
 
     assert refused.value.code == 1008
     assert factory.calls == []
+
+
+def test_a_runner_on_another_replica_closes_with_the_wrong_replica_code() -> None:
+    def wrong_replica_factory(path: str) -> None:
+        raise WrongReplicaWSError("host on another replica")
+
+    set_runner_ws_factory(wrong_replica_factory)
+
+    with TestClient(_app_with_permissions()).websocket_connect(_ATTACH_PATH, headers=_OWNER) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+
+    # The pane redials once without the routing key on this code.
+    assert closed.value.code == WS_CLOSE_WRONG_REPLICA
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_the_route_is_mounted_only_with_the_feature_on(
+    runtime_init: None, db_uri: str, tmp_path: Path, enabled: bool
+) -> None:
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        feature_flags=FeatureFlags(
+            enabled_features=frozenset({Feature.CHROME_BROWSER}) if enabled else frozenset()
+        ),
+    )
+
+    paths = {getattr(route, "path", None) for route in app.routes}
+    assert ("/v1/sessions/{session_id}/resources/chrome_browser/attach" in paths) is enabled
 
 
 def test_an_offline_runner_closes_with_its_own_code() -> None:

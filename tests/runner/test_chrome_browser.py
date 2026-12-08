@@ -41,6 +41,9 @@ _HISTORY = {
 }
 
 
+_DISCONNECT = "\0disconnect"
+
+
 class _FakeChrome:
     """A DevTools transport that answers commands and lets a test emit events."""
 
@@ -87,7 +90,10 @@ class _FakeChrome:
         self._outbox.put_nowait(json.dumps(reply))
 
     async def recv(self) -> str:
-        return await self._outbox.get()
+        message = await self._outbox.get()
+        if message == _DISCONNECT:
+            raise ConnectionError("Chrome went away")
+        return message
 
     async def close(self) -> None:
         return None
@@ -104,6 +110,9 @@ class _FakeChrome:
         if in_page:
             event["sessionId"] = session_id
         self._outbox.put_nowait(json.dumps(event))
+
+    def disconnect(self) -> None:
+        self._outbox.put_nowait(_DISCONNECT)
 
     def sent(self, method: str) -> list[dict[str, Any]]:
         return [c.get("params", {}) for c in self.commands if c["method"] == method]
@@ -526,6 +535,27 @@ async def test_frames_wait_for_acknowledgement_and_the_newest_replaces_the_backl
     await _finish(viewer, task)
 
 
+async def test_a_frame_sent_after_an_ack_timeout_drops_the_older_queued_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_FRAME_ACK_TIMEOUT_S", 0.05)
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    for jpeg in (b"one", b"two", b"three"):
+        chrome.emit("Page.screencastFrame", _screencast_frame(jpeg))
+    await poll_until_async(lambda: len(viewer.frames) == 2, timeout_s=2)
+    # The acks never come, so the next frame goes out once they time out.
+    await asyncio.sleep(0.06)
+    chrome.emit("Page.screencastFrame", _screencast_frame(b"four"))
+    await poll_until_async(lambda: len(viewer.frames) == 3, timeout_s=2)
+    viewer.say(type="frame_ack", seq=4)
+    await _settle()
+
+    assert [_decode_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two", b"four"]
+    await _finish(viewer, task)
+
+
 async def test_viewer_input_and_navigation_reach_chrome() -> None:
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
@@ -669,6 +699,17 @@ async def test_confirm_dialogs_are_dismissed_and_reported() -> None:
         "The page opened a dialog (alert), which was accepted.",
     ]
     await _finish(viewer, task)
+
+
+async def test_chrome_going_away_mid_stream_ends_the_session_as_unreachable() -> None:
+    chrome = _FakeChrome()
+    _viewer, task = await _start(chrome)
+
+    chrome.disconnect()
+
+    with pytest.raises(ChromeBrowserError) as ended:
+        await asyncio.wait_for(task, timeout=2)
+    assert ended.value.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE
 
 
 async def test_closing_the_watched_page_ends_the_session() -> None:

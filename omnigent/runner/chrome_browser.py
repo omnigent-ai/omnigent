@@ -675,6 +675,8 @@ class ChromeBrowserSession:
             base64.b64decode(params.get("data", "")),
         )
         if self._frames.can_send(time.monotonic()):
+            # Anything still queued is older than this frame.
+            self._frames.waiting = None
             await self._send_frame(sequence, frame)
         else:
             self._frames.waiting = frame
