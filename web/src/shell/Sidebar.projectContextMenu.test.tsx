@@ -240,7 +240,7 @@ describe("project folder header context menu", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete project" }));
 
     expect(mocks.deleteProject.mutate).toHaveBeenCalledWith(
-      { id: PROJECT_ID, name: PROJECT_NAME },
+      { id: PROJECT_ID, name: PROJECT_NAME, stopRunning: false, deleteTickets: false },
       expect.anything(),
     );
   });
@@ -262,7 +262,7 @@ describe("project folder header context menu", () => {
       `2 sessions in ${PROJECT_NAME} have agents still working.`,
     );
     expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
-      { id: PROJECT_ID, name: PROJECT_NAME },
+      { id: PROJECT_ID, name: PROJECT_NAME, stopRunning: false, deleteTickets: false },
       expect.anything(),
     );
 
@@ -272,7 +272,7 @@ describe("project folder header context menu", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete anyway" }));
 
     expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
-      { id: PROJECT_ID, name: PROJECT_NAME, stopRunning: true },
+      { id: PROJECT_ID, name: PROJECT_NAME, stopRunning: true, deleteTickets: false },
       expect.anything(),
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -308,7 +308,7 @@ describe("project folder header context menu", () => {
 
     expect(mocks.deleteProject.mutate).toHaveBeenCalledTimes(2);
     expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
-      { id: PROJECT_ID, name: PROJECT_NAME },
+      { id: PROJECT_ID, name: PROJECT_NAME, stopRunning: false, deleteTickets: false },
       expect.anything(),
     );
   });

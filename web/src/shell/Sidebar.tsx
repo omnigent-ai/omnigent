@@ -7513,7 +7513,10 @@ export function useProjectFolderMenu(
   const deleteProject = useDeleteProject();
   // A project with tickets deletes only when it's a throwaway one, taking its tickets.
   const hasTickets = useProjectHasTickets(projectId, deleteOpen);
-  const ticketsBlockDelete = hasTickets === true && !isThrowawayProjectName(projectName);
+  // Set when a Delete click found tickets this dialog didn't show yet.
+  const [ticketsFound, setTicketsFound] = useState(false);
+  const showsTickets = hasTickets === true || ticketsFound;
+  const ticketsBlockDelete = showsTickets && !isThrowawayProjectName(projectName);
   const renameProject = useRenameProject();
   const updateConfig = useUpdateProjectConfig();
   // Fetch the full config only while the menu or rename modal is open, so we can
@@ -7550,6 +7553,7 @@ export function useProjectFolderMenu(
       openDelete: () => {
         menuOpenedDialogRef.current = true;
         setDeleteRunningCount(null);
+        setTicketsFound(false);
         setDeleteOpen(true);
       },
       onMenuOpen: () => {
@@ -7781,7 +7785,7 @@ export function useProjectFolderMenu(
                 <span className="rounded bg-muted px-1 py-0.5 font-mono text-[0.95em] break-all">
                   {projectName}
                 </span>
-                {hasTickets && (
+                {showsTickets && (
                   <>
                     {" "}
                     <span className="font-medium" data-testid="delete-project-with-tickets">
@@ -7800,8 +7804,18 @@ export function useProjectFolderMenu(
                   {projectName}
                 </span>{" "}
                 {deleteRunningCount === 1
-                  ? "has an agent still working. Deleting the project archives it, which stops its agent."
-                  : "have agents still working. Deleting the project archives them, which stops their agents."}
+                  ? "has an agent still working."
+                  : "have agents still working."}{" "}
+                Deleting the project
+                {showsTickets && (
+                  <span className="font-medium" data-testid="delete-project-running-with-tickets">
+                    {" "}
+                    and its tickets
+                  </span>
+                )}{" "}
+                {deleteRunningCount === 1
+                  ? "archives it, which stops its agent."
+                  : "archives them, which stops their agents."}
               </DialogDescription>
             )}
           </DialogHeader>
@@ -7827,13 +7841,20 @@ export function useProjectFolderMenu(
                 loading={deleteProject.isPending}
                 onClick={() => {
                   deleteProject.mutate(
-                    deleteRunningCount === null
-                      ? { id: projectId, name: projectName }
-                      : { id: projectId, name: projectName, stopRunning: true },
+                    {
+                      id: projectId,
+                      name: projectName,
+                      stopRunning: deleteRunningCount !== null,
+                      deleteTickets: showsTickets,
+                    },
                     {
                       onSuccess: (result) => {
                         if (result.status === "needs_running_confirmation") {
                           setDeleteRunningCount(result.runningCount);
+                          return;
+                        }
+                        if (result.status === "needs_tickets_confirmation") {
+                          setTicketsFound(true);
                           return;
                         }
                         setDeleteOpen(false);

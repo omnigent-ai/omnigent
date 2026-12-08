@@ -2887,7 +2887,9 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
-  | { status: "needs_running_confirmation"; runningCount: number };
+  | { status: "needs_running_confirmation"; runningCount: number }
+  /** A throwaway project has tickets the caller didn't say would go; nothing was changed. */
+  | { status: "needs_tickets_confirmation" };
 
 /**
  * Delete a project: archive AND unfile every member session, then delete the
@@ -2912,8 +2914,11 @@ export function useDeleteProject() {
       id,
       name,
       stopRunning = false,
+      deleteTickets: ticketsAcknowledged = false,
     }: Pick<ProjectSummary, "id" | "name"> & {
       stopRunning?: boolean;
+      /** The caller showed that the project's tickets are deleted with it. */
+      deleteTickets?: boolean;
     }): Promise<DeleteProjectResult> => {
       // Decided before any member is archived, so a refused delete changes nothing.
       let deleteTickets = false;
@@ -2921,6 +2926,8 @@ export function useDeleteProject() {
         const tickets = await listTickets(id, { limit: 1 });
         if (tickets.data.length > 0) {
           if (!isThrowawayProjectName(name)) throw new Error(PROJECT_WITH_TICKETS_MESSAGE);
+          // Only tickets the caller said would go are deleted.
+          if (!ticketsAcknowledged) return { status: "needs_tickets_confirmation" };
           deleteTickets = true;
         }
       }
@@ -2978,6 +2985,7 @@ export function useDeleteProject() {
     onSettled: (result) => {
       // Nothing was written while the caller is still confirming.
       if (result?.status === "needs_running_confirmation") return;
+      if (result?.status === "needs_tickets_confirmation") return;
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });

@@ -4150,13 +4150,26 @@ describe("useDeleteProject", () => {
       .mockResolvedValueOnce(mockResponse({ id: "p_1", object: "project.deleted", deleted: true }));
     const { result } = renderHook(() => useDeleteProject(), { wrapper: ticketsWrapper() });
 
-    result.current.mutate({ id: "p_1", name: "zz-demo (throwaway)" });
+    result.current.mutate({ id: "p_1", name: "zz-demo (throwaway)", deleteTickets: true });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
     expect(fetchMock.mock.calls[2][0]).toBe("/v1/sessions/conv_a");
     const [deleteUrl, deleteInit] = fetchMock.mock.calls[3] as [string, RequestInit];
     expect(deleteUrl).toBe("/v1/projects/p_1?delete_tickets=true");
     expect(deleteInit.method).toBe("DELETE");
+  });
+
+  it("deletes no tickets the caller didn't say would go", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: [{ id: "ticket", stage_id: "open" }], has_more: false }),
+    );
+    const { result } = renderHook(() => useDeleteProject(), { wrapper: ticketsWrapper() });
+
+    result.current.mutate({ id: "p_1", name: "zz-demo (throwaway)", stopRunning: true });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data).toEqual({ status: "needs_tickets_confirmation" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   function archivedConv(id: string) {

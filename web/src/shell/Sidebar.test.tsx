@@ -3233,7 +3233,7 @@ describe("Sidebar project sections", () => {
     expect(screen.getByText(/all of its sessions/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Delete project" }));
     expect(deleteProjectSpy).toHaveBeenCalledWith(
-      { id: "p_Customer X", name: "Customer X" },
+      { id: "p_Customer X", name: "Customer X", stopRunning: false, deleteTickets: false },
       expect.anything(),
     );
   });

@@ -7,6 +7,7 @@ import {
   createProject,
   deleteProject,
   getProject,
+  isThrowawayProjectName,
   listProjects,
   renameProject,
   updateProjectConfig,
@@ -146,5 +147,20 @@ describe("deleteProject", () => {
   it("throws on non-2xx", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
     await expect(deleteProject("missing")).rejects.toThrow();
+  });
+});
+
+describe("isThrowawayProjectName", () => {
+  // The server's rule: a "zz-" prefix in that case, or "throwaway" anywhere in any case.
+  it.each([
+    ["zz-a", true],
+    ["ZZ-a", false],
+    ["zza", false],
+    ["a zz-b", false],
+    ["My Throwaway", true],
+    ["throwaway", true],
+    ["Team roadmap", false],
+  ])("%s → %s", (name, expected) => {
+    expect(isThrowawayProjectName(name)).toBe(expected);
   });
 });
