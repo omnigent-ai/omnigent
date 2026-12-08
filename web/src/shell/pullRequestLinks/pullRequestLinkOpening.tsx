@@ -192,13 +192,13 @@ export function pullRequestLinkBehavior({
         openInWorkspace: () => openInWorkspace(linkHref),
       });
     },
-    cardAction: (pullRequest) => {
-      const command = opening(pullRequest)?.card;
+    cardAction: (pullRequest, linkHref) => {
+      const command = opening(pullRequest, linkHref)?.card;
       return command ? (
         <CardAction
           conversationId={conversationId}
           command={command}
-          openInWorkspace={() => openInWorkspace(pullRequest.url)}
+          openInWorkspace={() => openInWorkspace(linkHref ?? pullRequest.url)}
         />
       ) : null;
     },

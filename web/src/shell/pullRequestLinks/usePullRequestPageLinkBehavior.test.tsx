@@ -160,8 +160,9 @@ describe("a PR link in a pull request's view", () => {
   it.each([
     ["a description link", descriptionLink],
     ["a #N", shorthandLink],
-  ])("opens %s in its own sidebar tab on a plain click", (_name, link) => {
+  ])("opens %s in its own sidebar tab on a plain click, as its title says", (_name, link) => {
     renderView();
+    expect(link()).toHaveAttribute("title", `${SIDEBAR_HINT} · ${OTHER}`);
     const event = click(link());
     expect(event.defaultPrevented).toBe(true);
     expect(showPullRequests).toHaveBeenCalledWith(
@@ -180,12 +181,32 @@ describe("a PR link in a pull request's view", () => {
     );
   });
 
-  it.each([
-    ["a description link", descriptionLink],
-    ["a #N", shorthandLink],
-  ])("names %s's URL beside the hint in its title", (_name, link) => {
-    renderView();
-    expect(link()).toHaveAttribute("title", `${SIDEBAR_HINT} · ${OTHER}`);
+  it("keeps the section a link names when its card opens the PR in the sidebar", async () => {
+    window.localStorage.setItem(PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY, "github");
+    const user = userEvent.setup();
+    renderView({ body: `See [its files](${OTHER}/files).` });
+    await answerLookup(FOUND);
+    await user.hover(await screen.findByRole("link", { name: /its files, Open/ }));
+    const card = await screen.findByTestId("pull-request-reference-card");
+    await user.click(within(card).getByTestId("pull-request-reference-open-in-sidebar"));
+    expect(showPullRequests).toHaveBeenCalledWith(
+      { kind: "pull", url: `${OTHER}/files` },
+      { classic: "stay" },
+    );
+  });
+
+  it("keeps the section a link names when its card opens the PR on GitHub", async () => {
+    const user = userEvent.setup();
+    renderView({ body: `See [its files](${OTHER}/files).` });
+    await answerLookup(FOUND);
+    await user.hover(await screen.findByRole("link", { name: /its files, Open/ }));
+    const card = await screen.findByTestId("pull-request-reference-card");
+    await user.click(within(card).getByTestId("pull-request-reference-open-on-provider"));
+    expect(window.open).toHaveBeenCalledWith(
+      `${OTHER}/files`,
+      expect.anything(),
+      expect.anything(),
+    );
   });
 
   it("says so in its title and description, before and after its status arrives", async () => {

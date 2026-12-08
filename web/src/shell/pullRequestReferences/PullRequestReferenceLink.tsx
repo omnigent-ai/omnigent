@@ -52,7 +52,8 @@ export interface PullRequestReferenceLinkBehavior {
   wrapTrigger: (pullRequest: CodeHostPullRequest, trigger: ReactElement) => ReactElement;
   onClick: (pullRequest: CodeHostPullRequest, event: MouseEvent<HTMLAnchorElement>) => void;
   /** Null where it offers none, so a reference with no details either stays a plain link. */
-  cardAction: (pullRequest: CodeHostPullRequest) => ReactNode;
+  /** `linkHref` is the page the link names, such as the PR's Files, which the action keeps. */
+  cardAction: (pullRequest: CodeHostPullRequest, linkHref?: string) => ReactNode;
   /** Where a plain click opens the PR, when that isn't the link itself; else undefined. */
   clickDescription?: (pullRequest: CodeHostPullRequest) => string | undefined;
 }
@@ -486,7 +487,7 @@ function ReferenceWithBehavior({
         }}
         plain={{ title: click.title }}
         wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
-        cardAction={behavior.cardAction(pullRequest)}
+        cardAction={behavior.cardAction(pullRequest, href)}
       >
         {children}
       </PullRequestReferenceLink>

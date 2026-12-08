@@ -523,6 +523,9 @@ describe("showWorkspacePullRequests", () => {
     expect(after.tabs).toBe(3);
     expect(after.selected).toBe("b");
     expect(after.b?.place).toEqual({ kind: "pull", url: PR_B, view: "changes" });
+    // From Changes, a link to its Commits moves it on again.
+    await showWorkspacePullRequests("s1", { kind: "pull", url: `${PR_B}/commits` });
+    expect(shown().b?.place).toEqual({ kind: "pull", url: PR_B, view: "commits" });
   });
 
   it("moves the selected PR's own tab to the section a link in it names", async () => {
