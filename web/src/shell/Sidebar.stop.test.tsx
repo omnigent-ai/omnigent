@@ -1,5 +1,5 @@
 import { renderSidebar } from "@/test/sidebarTestHelpers";
-import { conversationPage } from "@/test/sidebarMockHelpers";
+import { chooseSidebarOwners, conversationPage } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -172,7 +172,7 @@ describe("sidebar Stop session item", () => {
       pointerType: "mouse",
     });
     fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    chooseSidebarOwners("shared");
     openKebab();
     const item = screen.getByTestId("stop-conversation");
     expect(item).toHaveAttribute("data-disabled");

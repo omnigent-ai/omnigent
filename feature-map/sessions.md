@@ -518,7 +518,7 @@ the header menu), and each place is a separate entry point.
 - `canvas-session-health`: an opened Canvas session receives host health and
   live updates even before it appears in the loaded sidebar pages.
 - `view-options`: the one filter menu, on the Projects header, with Grouping
-  (Default / Status / Harness / Created / Updated), Owner (Me / Others, with Only shortcuts), Archived as a separate on/off row, Ordering
+  (Default / Status / Harness / Created / Updated), Owner (Me / Others checkboxes), Archived as a separate on/off row, Ordering
   (Updated / Created / Custom) and Property visibility (Harness / Project / Updated / Environment / Repo /
   Branch) submenus, saved per device. Property visibility → Project names a row's project (its emoji, else a
   folder glyph) under the title wherever the row isn't inside that project's folder: pins,

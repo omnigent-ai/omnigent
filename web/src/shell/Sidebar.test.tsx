@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
-import { conversationPage } from "@/test/sidebarMockHelpers";
+import { chooseSidebarOwners, conversationPage } from "@/test/sidebarMockHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
 import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
@@ -351,19 +351,7 @@ function selectSessionFilter(value: "all" | "mine" | "shared" | "archived") {
   if ((archived.getAttribute("aria-checked") === "true") !== (value === "archived"))
     fireEvent.click(archived);
   openSubmenu("session-display-menu");
-  fireEvent.click(
-    screen.getByTestId(
-      `session-filter-${value === "all" || value === "archived" ? "mine" : value}`,
-    ),
-  );
-  if (value === "all" || value === "archived") {
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
-    openSubmenu("session-display-menu");
-    const others = screen.queryByTestId("session-owner-shared");
-    if (others) fireEvent.click(others);
-    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-  }
+  chooseSidebarOwners(value === "archived" ? "all" : value);
 }
 
 /** Show only sessions others shared with the viewer. */
@@ -933,8 +921,6 @@ describe("Sidebar session list", () => {
       fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
       expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
       expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
-      expect(screen.getByRole("menuitem", { name: "Only Me" })).toBeInTheDocument();
-      expect(screen.getByRole("menuitem", { name: "Only Others" })).toBeInTheDocument();
       // A local frontend can proxy a sharing backend; its normal menu must reach both owners.
       fireEvent.click(screen.getByTestId("session-owner-shared"));
       fireEvent.keyDown(document.activeElement!, { key: "Escape" });
@@ -1049,7 +1035,7 @@ describe("Sidebar session list", () => {
     });
     fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
     expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
-    expect(screen.queryByTestId("session-filter-shared")).toBeNull();
+    expect(screen.queryByTestId("session-owner-shared")).toBeNull();
   });
 
   it("drops a persisted Shared filter on a single-user server", () => {
@@ -1070,7 +1056,7 @@ describe("Sidebar session list", () => {
     });
     fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
     expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
-    expect(screen.queryByTestId("session-filter-shared")).toBeNull();
+    expect(screen.queryByTestId("session-owner-shared")).toBeNull();
   });
 
   it("shows archived sessions only under the Archived filter", () => {
@@ -2843,7 +2829,7 @@ describe("Sidebar tabs", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    expect(screen.queryByTestId("session-filter-shared")).toBeNull();
+    expect(screen.queryByTestId("session-owner-shared")).toBeNull();
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     selectSessionFilter("archived");
 

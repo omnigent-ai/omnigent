@@ -1,5 +1,6 @@
 // @vitest-environment-options {"url":"http://app.example.test/"}
 // Guards shared-project discovery, owner filtering and revocation across real sidebar hooks.
+import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -148,7 +149,7 @@ it("lists the server's shared projects only in the selected owner scope and remo
     fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
   };
   openOwners();
-  fireEvent.click(screen.getByTestId("session-filter-shared"));
+  chooseSidebarOwners("shared");
   await waitFor(() =>
     expect(screen.getByTitle(`Shared project: ${other.name}`)).toBeInTheDocument(),
   );
@@ -164,11 +165,11 @@ it("lists the server's shared projects only in the selected owner scope and remo
   expect(screen.getByTitle(`Shared project: ${other.name}`)).toBeInTheDocument();
   expect(screen.getByText(theirs.title)).toBeInTheDocument();
   openOwners();
-  fireEvent.click(screen.getByTestId("session-filter-mine"));
+  chooseSidebarOwners("mine");
   expect(screen.queryByTitle(`Shared project: ${other.name}`)).toBeNull();
   expect(screen.queryByText(theirs.title)).toBeNull();
   openOwners();
-  fireEvent.click(screen.getByTestId("session-filter-shared"));
+  chooseSidebarOwners("shared");
   const sharedLink = await screen.findByTitle(`Shared project: ${other.name}`);
   expect(sharedLink).toHaveAttribute(
     "href",

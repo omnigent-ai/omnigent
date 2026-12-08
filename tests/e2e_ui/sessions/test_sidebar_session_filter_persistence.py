@@ -199,5 +199,8 @@ def test_stored_shared_filter_remains_reachable_on_a_local_frontend(
     expect(page.get_by_test_id("session-owner-shared")).to_have_attribute(
         "aria-checked", "true", timeout=15_000
     )
-    page.get_by_test_id("session-filter-mine").click()
+    page.get_by_test_id("session-owner-mine").click()
+    page.get_by_test_id("session-owner-shared").click()
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
     expect(_row(page, session_id)).to_be_visible(timeout=30_000)

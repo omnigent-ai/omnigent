@@ -204,7 +204,7 @@ uses, because the session Share button is disabled on a local server.
   read-only with the run listed, without the session cost alice's page shows.
   In the sidebar, select both Me and Others under Owner: the run's session is in Omnigent
   Automation with alice on its row, and bob, who has no such project, sees the
-  folder anyway. Choose Only Me: the run stays in that folder, and no other
+  folder anyway. Uncheck Others under Owner: the run stays in that folder, and no other
   session alice shared lists. Fork that session as bob: the fork is bob's own
   and lists with his sessions. Remove bob from the automation: the automation
   leaves his list and its page shows not found.

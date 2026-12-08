@@ -137,15 +137,12 @@ def choose_session_filter(page: Page, value: str) -> None:
         page.keyboard.press("Escape")
         return
     page.get_by_test_id("session-display-menu").click()
-    if value == "all":
-        expect(page.get_by_test_id("session-owner-mine")).to_be_visible()
-        expect(page.get_by_test_id("session-owner-shared")).to_be_visible()
-        for owner in ("mine", "shared"):
-            option = page.get_by_test_id(f"session-owner-{owner}")
-            if option.get_attribute("aria-checked") != "true":
-                option.click()
-            expect(option).to_have_attribute("aria-checked", "true")
-        page.keyboard.press("Escape")
-        page.keyboard.press("Escape")
-    else:
-        page.get_by_test_id(f"session-filter-{value}").click()
+    for owner in ("mine", "shared"):
+        option = page.get_by_test_id(f"session-owner-{owner}")
+        expect(option).to_be_visible()
+        checked = value == "all" or value == owner
+        if (option.get_attribute("aria-checked") == "true") != checked:
+            option.click()
+        expect(option).to_have_attribute("aria-checked", str(checked).lower())
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")

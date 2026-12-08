@@ -5165,34 +5165,22 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
   const owners = multiUser ? (["mine", "shared"] as const) : (["mine"] as const);
   const selected = (owner: "mine" | "shared") =>
     (owner === "mine" || multiUser) && (value === "all" || value === owner);
-  const ownerOptions = owners.map((owner) => {
-    const label = owner === "mine" ? "Me" : "Others";
-    return (
-      <div key={owner} className="flex items-center">
-        <DropdownMenuCheckboxItem
-          className="mobile-touch-target flex-1"
-          data-testid={`session-owner-${owner}`}
-          checked={selected(owner)}
-          onSelect={(event) => event.preventDefault()}
-          onCheckedChange={(checked) => {
-            const mine = owner === "mine" ? checked : selected("mine");
-            const shared = owner === "shared" ? checked : selected("shared");
-            onChange(mine && shared ? "all" : mine ? "mine" : shared ? "shared" : "none");
-          }}
-        >
-          {label}
-        </DropdownMenuCheckboxItem>
-        <DropdownMenuItem
-          aria-label={`Only ${label}`}
-          data-testid={`session-filter-${owner}`}
-          onSelect={() => onChange(owner)}
-          className="mobile-touch-target text-muted-foreground"
-        >
-          Only
-        </DropdownMenuItem>
-      </div>
-    );
-  });
+  const ownerOptions = owners.map((owner) => (
+    <DropdownMenuCheckboxItem
+      key={owner}
+      className="mobile-touch-target"
+      data-testid={`session-owner-${owner}`}
+      checked={selected(owner)}
+      onSelect={(event) => event.preventDefault()}
+      onCheckedChange={(checked) => {
+        const mine = owner === "mine" ? checked : selected("mine");
+        const shared = owner === "shared" ? checked : selected("shared");
+        onChange(mine && shared ? "all" : mine ? "mine" : shared ? "shared" : "none");
+      }}
+    >
+      {owner === "mine" ? "Me" : "Others"}
+    </DropdownMenuCheckboxItem>
+  ));
   const ownerSummary =
     value === "all"
       ? multiUser

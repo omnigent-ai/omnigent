@@ -1,3 +1,4 @@
+import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -309,7 +310,7 @@ function openSharedTab() {
     pointerType: "mouse",
   });
   fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-  fireEvent.click(screen.getByTestId("session-filter-shared"));
+  chooseSidebarOwners("shared");
 }
 
 beforeEach(() => {
@@ -657,7 +658,7 @@ describe("rename shortcut", () => {
       pointerType: "mouse",
     });
     fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    chooseSidebarOwners("shared");
     expect(screen.getByRole("link", { name: /My Session/ })).toBeTruthy();
 
     pressRenameShortcut();
@@ -824,7 +825,7 @@ describe("double-click to rename", () => {
       pointerType: "mouse",
     });
     fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    chooseSidebarOwners("shared");
 
     fireEvent.dblClick(screen.getByRole("link", { name: /My Session/ }));
 
@@ -1014,7 +1015,7 @@ describe("quick-archive owner gate", () => {
       pointerType: "mouse",
     });
     fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    chooseSidebarOwners("shared");
 
     expect(screen.getByRole("link", { name: /My Session/ })).toBeInTheDocument();
     expect(screen.queryByTestId("quick-archive-conversation")).toBeNull();
