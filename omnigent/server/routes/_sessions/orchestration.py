@@ -15157,6 +15157,9 @@ async def _handle_mcp_tools_call(
         elicitation_id_from_state = state.get("elicitation_id")
         if not isinstance(elicitation_id_from_state, str):
             return _mcp_error_response(rpc_id, -32000, "Invalid elicitation id")
+        approval = input_responses.get(elicitation_id_from_state)
+        if isinstance(approval, dict) and approval.get("action") in ("decline", "cancel"):
+            return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
         pending = _pending_policy_ask_writes.get(elicitation_id_from_state)
         if pending is None:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
@@ -15167,7 +15170,7 @@ async def _handle_mcp_tools_call(
             return _mcp_error_response(
                 rpc_id, -32000, "Retry arguments do not match the approved request"
             )
-        approval = input_responses.get(elicitation_id_from_state) or {}
+        approval = approval or {}
         if approval.get("action") != "accept":
             return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
 
