@@ -8,6 +8,7 @@ import { FullSessionChat } from "@/components/chat/FullSessionChat";
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { Session } from "@/lib/types";
 import type * as SessionsModule from "@/lib/sessionsApi";
+import * as factoryApi from "@/lib/factoryApi";
 import * as projectsApi from "@/lib/projectsApi";
 import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
 import {
@@ -22,6 +23,7 @@ import { restoreReplyDraft } from "@/lib/replyDraft";
 import { ProjectOrchestrator } from "./ProjectOrchestrator";
 
 const fixture = vi.hoisted(() => ({
+  factoryFeature: false,
   session: {} as Session,
   conflictDraft: { text: "", files: [] } as SessionDraft,
   conflictRecovery: vi.fn(),
@@ -36,6 +38,13 @@ vi.mock("@/hooks/useConversations", () => ({
 vi.mock("@/lib/projectsApi", () => ({
   getProject: vi.fn(),
   createProject: vi.fn(),
+}));
+vi.mock("./useFactoryProject", () => ({ useFactoryFeature: () => fixture.factoryFeature }));
+vi.mock("@/lib/factoryApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof factoryApi>()),
+  getFactorySettings: vi.fn(),
+  listIdentities: vi.fn(),
+  startIdentitySession: vi.fn(),
 }));
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsModule>()),
@@ -108,6 +117,7 @@ function renderOrchestrator(element = <ProjectOrchestrator projectName="Shipping
 
 beforeEach(() => {
   vi.clearAllMocks();
+  fixture.factoryFeature = false;
   fixture.session = {
     id: "lead",
     agentId: "agent",
@@ -277,6 +287,7 @@ describe("project Orchestrator navigation", () => {
       await waitFor(() => expect(fixture.conflictRecovery).toHaveBeenCalledWith(false));
       expect(getSessionDraft("old-main")).toBeUndefined();
       expect(getSessionSlim).not.toHaveBeenCalled();
+      expect(factoryApi.listIdentities).not.toHaveBeenCalled();
     },
   );
 
@@ -328,5 +339,86 @@ describe("project Orchestrator navigation", () => {
     setSessionDraft("lead", { text: "", files: [] });
     await waitFor(() => expect(screen.getByLabelText("Session draft")).toHaveValue(""));
     expect(getSessionDraft("lead")).toBeUndefined();
+  });
+});
+
+/** Factory's identities page with its Lead bound to *sessionId*. */
+function factoryTeam(sessionId: string | null) {
+  return {
+    object: "list",
+    data: [{ id: "orchestrator", name: "Lead", active_session_id: sessionId }],
+    has_more: false,
+    router_identity_id: null,
+  } as unknown as Awaited<ReturnType<typeof factoryApi.listIdentities>>;
+}
+
+describe("a Factory project's Lead", () => {
+  beforeEach(() => {
+    fixture.factoryFeature = true;
+    vi.mocked(projectsApi.getProject).mockResolvedValue({
+      id: "project",
+      name: "Shipping",
+      main_session_id: null,
+      main_session_state: "absent",
+    });
+    vi.mocked(factoryApi.getFactorySettings).mockResolvedValue({
+      enabled: true,
+    } as Awaited<ReturnType<typeof factoryApi.getFactorySettings>>);
+    fixture.session = { ...fixture.session, id: "factory-lead" };
+  });
+
+  it("opens Factory's running Lead instead of the board's composer", async () => {
+    vi.mocked(factoryApi.listIdentities).mockResolvedValue(factoryTeam("factory-lead"));
+    renderOrchestrator(<ProjectOrchestrator projectName="Shipping" onClose={vi.fn()} />);
+    expect(await screen.findByLabelText("Existing session")).toHaveTextContent("factory-lead");
+    expect(getSessionSlim).toHaveBeenCalledWith("factory-lead");
+    expect(screen.queryByLabelText("Replacement composer")).toBeNull();
+    // Rollover replaces the board's main session, which Factory's Lead isn't.
+    expect(screen.queryByRole("button", { name: "Roll over the Lead" })).toBeNull();
+    expect(factoryApi.startIdentitySession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["has no session", null],
+    ["ended", "ended-lead"],
+  ])("starts Factory's Lead when it %s and opens its chat", async (_case, boundId) => {
+    vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+      id === "ended-lead" ? { ...fixture.session, id, archived: true } : fixture.session,
+    );
+    vi.mocked(factoryApi.listIdentities).mockResolvedValue(factoryTeam(boundId));
+    vi.mocked(factoryApi.startIdentitySession).mockImplementation(async () => {
+      vi.mocked(factoryApi.listIdentities).mockResolvedValue(factoryTeam("factory-lead"));
+      return { identity_id: "orchestrator", session_id: "factory-lead", created: true };
+    });
+    renderOrchestrator(<ProjectOrchestrator projectName="Shipping" onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Start Lead" }));
+    expect(await screen.findByLabelText("Existing session")).toHaveTextContent("factory-lead");
+    expect(factoryApi.startIdentitySession).toHaveBeenCalledExactlyOnceWith(
+      "project",
+      "orchestrator",
+    );
+    expect(screen.queryByLabelText("Replacement composer")).toBeNull();
+    expect(projectsApi.createProject).not.toHaveBeenCalled();
+  });
+
+  it("says why Factory couldn't start the Lead", async () => {
+    vi.mocked(factoryApi.listIdentities).mockResolvedValue(factoryTeam(null));
+    vi.mocked(factoryApi.startIdentitySession).mockRejectedValue(
+      new ApiError("Connect a host to start the Lead", 400, "factory_role_agent_required"),
+    );
+    renderOrchestrator(<ProjectOrchestrator projectName="Shipping" onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Start Lead" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Connect a host to start the Lead");
+    expect(screen.getByRole("button", { name: "Start Lead" })).toBeEnabled();
+  });
+
+  it("keeps the board's composer when Factory doesn't run the project", async () => {
+    vi.mocked(factoryApi.getFactorySettings).mockRejectedValue(
+      new ApiError("Not found", 404, "not_found"),
+    );
+    renderOrchestrator(<ProjectOrchestrator projectName="Shipping" onClose={vi.fn()} />);
+    expect(await screen.findByLabelText("Replacement composer")).toBeVisible();
+    expect(factoryApi.listIdentities).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Start Lead" })).toBeNull();
   });
 });

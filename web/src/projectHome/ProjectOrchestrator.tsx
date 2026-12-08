@@ -1,6 +1,6 @@
 import { OutdatedHostBanner } from "./OutdatedHostBanner";
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Maximize2Icon, MessagesSquareIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { FullSessionChat } from "@/components/chat/FullSessionChat";
 import { useAgentChatPresentation } from "@/components/chat/useAgentChatPresentation";
@@ -16,6 +16,7 @@ import {
   usesNativeSideChatFork,
 } from "@/lib/sideChat";
 import { useChatStore } from "@/store/chatStore";
+import { LEAD_IDENTITY_ID, startIdentitySession } from "@/lib/factoryApi";
 import { getSessionSlim, rolloverOrchestrator } from "@/lib/sessionsApi";
 import { showToast } from "@/components/ui/toast";
 import { mergeTaggedDrafts } from "@/lib/composerMentions";
@@ -47,8 +48,17 @@ export function ProjectOrchestrator({
 }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { projectId, sessionId, isLoading, error, canReplace, expectedMainSessionId, refresh } =
-    useProjectOrchestratorSession(projectName);
+  const {
+    projectId,
+    sessionId,
+    isLoading,
+    error,
+    canReplace,
+    canStartFactoryLead,
+    factoryLead,
+    expectedMainSessionId,
+    refresh,
+  } = useProjectOrchestratorSession(projectName);
   const ticketContext = useRef<string | null>(null);
   useEffect(() => {
     if (!sessionId || !projectId) return;
@@ -60,7 +70,9 @@ export function ProjectOrchestrator({
     if (!onClose) navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
   }, [sessionId, projectId, ticket, navigate, onClose]);
   const content =
-    canReplace && projectId ? (
+    canStartFactoryLead && projectId && !isLoading ? (
+      <StartFactoryLead projectId={projectId} onStarted={refresh} />
+    ) : canReplace && projectId ? (
       <NewChatLandingScreen
         projectName={projectName}
         projectMainSession={{ projectId, expectedMainSessionId }}
@@ -124,7 +136,7 @@ export function ProjectOrchestrator({
     >
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border/60 pr-1.5 pl-4">
         <h2 className="min-w-0 flex-1 truncate text-ui font-medium">Lead</h2>
-        {sessionId && !canReplace && (
+        {sessionId && !canReplace && !factoryLead && (
           <Button
             variant="ghost"
             size="icon-sm"
@@ -168,6 +180,33 @@ export function ProjectOrchestrator({
       </header>
       {content}
     </section>
+  );
+}
+
+/** Factory starts its own Lead, the way its Team's "Start session" does; the board can't. */
+function StartFactoryLead({
+  projectId,
+  onStarted,
+}: {
+  projectId: string;
+  onStarted: () => Promise<unknown>;
+}) {
+  const start = useMutation({
+    mutationFn: () => startIdentitySession(projectId, LEAD_IDENTITY_ID),
+    // Pending until the refresh opens the started Lead's chat.
+    onSuccess: () => onStarted(),
+  });
+  return (
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+      <p className="max-w-sm text-sm text-muted-foreground">
+        Factory runs this project&apos;s Lead with the settings in its Team. Start it to chat with
+        it here.
+      </p>
+      <Button loading={start.isPending} onClick={() => start.mutate()}>
+        Start Lead
+      </Button>
+      {start.error && <TicketError error={start.error} />}
+    </div>
   );
 }
 
