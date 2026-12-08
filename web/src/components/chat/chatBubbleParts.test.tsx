@@ -16,6 +16,7 @@ import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
 import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePreferences";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
+import { useProjects } from "@/hooks/useConversations";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { handleSessionEvent, useChatStore, type ChatState } from "@/store/chatStore";
@@ -52,6 +53,10 @@ async function ticketUpdateJourney(
   const viewer = "reader@example.com";
   let ticketReadStatus = 200;
   let historyPages = 0;
+  let finishProjects: (() => void) | undefined;
+  const projectsReady = new Promise<void>((resolve) => {
+    finishProjects = resolve;
+  });
   let finishSettings: (() => void) | undefined;
   const settingsReady = new Promise<void>((resolve) => {
     finishSettings = resolve;
@@ -66,6 +71,10 @@ async function ticketUpdateJourney(
     if (String(input).endsWith(`/projects/${projectId}/factory`)) {
       await settingsReady;
       return jsonResponse(settings);
+    }
+    if (String(input).endsWith("/v1/sessions/projects")) {
+      await projectsReady;
+      return jsonResponse([{ id: projectId, name: "Example project" }]);
     }
     if (String(input).endsWith("/v1/me")) return jsonResponse({ user_id: viewer });
     if (String(input).includes("/v1/factory/shared-projects"))
@@ -190,6 +199,37 @@ async function ticketUpdateJourney(
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
+  if (mode === "loading") {
+    // Disabled observers can inherit a sibling's fetch; ordinary chats must keep their fallback.
+    client.removeQueries({ queryKey: ["projects"], exact: true });
+    client.setQueryData(["session", "conv_retry"], { projectId, labels: {} });
+    function OtherProjectConsumer() {
+      useProjects();
+      return null;
+    }
+    const ordinaryMessages = (featureOn: boolean) => (
+      <>
+        {renderMessages(raw, 110, featureOn)}
+        <QueryClientProvider client={client}>
+          <OtherProjectConsumer />
+        </QueryClientProvider>
+      </>
+    );
+    const ordinary = render(ordinaryMessages(false));
+    await waitFor(() => expect(client.getQueryState(["projects"])?.fetchStatus).toBe("fetching"));
+    for (const featureOn of [false, true]) {
+      ordinary.rerender(ordinaryMessages(featureOn));
+      expect(screen.queryByRole("status", { name: "Loading ticket activity" })).toBeNull();
+      expect(screen.getByText(/<<<TICKET_EVENT/)).toBeVisible();
+      expect(screen.getByText("An ordinary question.")).toBeVisible();
+    }
+    await act(async () => finishProjects?.());
+    ordinary.unmount();
+    client.setQueryData(["session", "conv_retry"], {
+      projectId,
+      labels: { "omnigent.project_identity_id": "role" },
+    });
+  }
   const missingTime = { ...userBubble("live-updates", raw), createdAtS: undefined };
   const view = render(
     renderMessages(raw, 110, true, undefined, mode === "history" ? missingTime : undefined),

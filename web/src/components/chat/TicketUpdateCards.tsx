@@ -67,20 +67,25 @@ function useTicketUpdateProject(sessionId: string | null) {
     staleTime: 30_000,
     retry: false,
   });
-  const projects = useProjects({ enabled: Boolean(projectId) && settings.data?.enabled === true });
+  const projectsEnabled = Boolean(projectId) && settings.data?.enabled === true;
+  const projects = useProjects({ enabled: projectsEnabled });
   const ownName = projects.data?.find((entry) => entry.id === projectId)?.name;
+  const sharedEnabled = projectsEnabled && projects.isSuccess && !ownName;
   const shared = useQuery({
     queryKey: ["factory", projectId, "ticket-update-project-name"],
     queryFn: () => sharedProjectName(projectId!),
-    enabled:
-      Boolean(projectId) && settings.data?.enabled === true && projects.isSuccess && !ownName,
+    enabled: sharedEnabled,
     staleTime: 30_000,
     retry: false,
   });
   const projectName = ownName ?? (!shared.isError ? shared.data : null);
   return {
     loading:
-      featureOn && (sessionLoading || settings.isLoading || projects.isLoading || shared.isLoading),
+      featureOn &&
+      (sessionLoading ||
+        (Boolean(projectId) && settings.isLoading) ||
+        (projectsEnabled && projects.isLoading) ||
+        (sharedEnabled && shared.isLoading)),
     project:
       projectId && projectName && !settings.isError && settings.data?.enabled === true
         ? { projectId, projectName, settings: settings.data }
