@@ -1658,6 +1658,21 @@ class FactoryRuntime:
 
         return self._store("beta", build)
 
+    def validate_ticket_labels(self, project: Project, labels: Sequence[dict[str, str]]) -> None:
+        """Validate optional thread links at the shared ticket-write boundary."""
+        if (
+            not any(label["key"] == "slack-thread" for label in labels)
+            or not self.may_be_enabled()
+            or not self.enabled_for(project.user_id)
+            or not self.beta_ready()
+        ):
+            return
+        from omnigent.factory.beta.slack_threads import THREAD_LABEL, resolve_thread
+
+        for label in labels:
+            if label["key"] == THREAD_LABEL:
+                resolve_thread(self, project, label["value"])
+
     def mount_beta(self, app: FastAPI, *, auth_provider: AuthProvider | None) -> None:
         """Mount the beta features' routes and serve their tools. Runs no query.
 
