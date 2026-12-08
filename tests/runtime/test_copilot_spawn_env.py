@@ -244,9 +244,29 @@ def test_provider_auth_naming_databricks_provider_routes_through_gateway(tmp_pat
     (tmp_path / "config.yaml").write_text(
         yaml.safe_dump({"providers": {"dbx": {"kind": "databricks", "profile": "ws"}}})
     )
-    env = _build_copilot_spawn_env(_make_spec(auth=ProviderAuth(name="dbx")))
+    env = _build_copilot_spawn_env(
+        _make_spec(model="databricks-claude-sonnet-4-6", auth=ProviderAuth(name="dbx"))
+    )
     assert env["HARNESS_COPILOT_GATEWAY"] == "true"
     assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == "ws"
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [DatabricksAuth(profile="ws"), ProviderAuth(name="dbx"), None],
+    ids=["databricks-auth", "provider-auth", "legacy-profile"],
+)
+def test_databricks_selection_rejects_github_model_id(
+    tmp_path: Path, auth: DatabricksAuth | ProviderAuth | None
+) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"dbx": {"kind": "databricks", "profile": "ws"}}})
+    )
+    spec = _make_spec(model="claude-haiku-4.5", auth=auth)
+    if auth is None:
+        spec.executor.profile = "ws"
+    with pytest.raises(HarnessConfigurationError, match="not a Databricks"):
+        _build_copilot_spawn_env(spec)
 
 
 def test_provider_auth_naming_key_provider_is_rejected(tmp_path: Path) -> None:

@@ -2843,8 +2843,19 @@ def _configure_copilot_databricks_gateway(env: dict[str, str], provider: Provide
 
     :param env: Mutable spawn-env dict, modified in place.
     :param provider: The ``databricks``-kind provider routing this launch.
+    :raises HarnessConfigurationError: If the model is not a Databricks model id;
+        the gateway would otherwise fail the first turn with an unclear error.
     :raises OmnigentError: If no model is set and the catalog has no default.
     """
+    model = env.get("HARNESS_COPILOT_MODEL")
+    if model is not None and not is_databricks_model_id(model):
+        raise HarnessConfigurationError(
+            "Copilot is set to use Databricks, but its model is not a Databricks "
+            "serving endpoint. Set the model to a databricks-* endpoint id, or remove "
+            "the Databricks auth to use GitHub's Copilot backend.",
+            diagnostic=f"model {model!r} is not a Databricks model id; the copilot "
+            f"harness routes provider {provider.name!r} through the Databricks gateway.",
+        )
     env[_COPILOT_GATEWAY_ENV] = "true"
     # Always set: the launch env overlays the runner's, which may carry a profile.
     env[_COPILOT_DATABRICKS_PROFILE_ENV] = provider.profile or ""

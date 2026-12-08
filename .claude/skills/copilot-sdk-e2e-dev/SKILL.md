@@ -159,8 +159,9 @@ final answer lands server-side — read it over the AP API
    (catalog default) or a `databricks-*` id; a `databricks-*` model alone uses
    the default `~/.databrickscfg` profile. Gateway URLs come from the workspace
    host, the bearer from `databricks auth token`. On the gateway, use
-   `databricks-*` serving endpoint ids; GitHub catalog ids such as `gpt-5-mini`
-   stay on GitHub's backend, which can't serve a `databricks-*` id.
+   `databricks-*` serving endpoint ids: explicit Databricks auth with a GitHub
+   catalog id such as `gpt-5-mini` fails at launch, while a default provider
+   leaves that id on GitHub's backend (which can't serve `databricks-*` ids).
 5. **Use a model id from the account's catalog.** free_limited offers `auto`,
    `claude-haiku-4.5`, `gpt-5-mini`. Run `.venv/bin/python` + `client.list_models()`
    to discover the live set; an unknown id fails loud (server-side failed session).
