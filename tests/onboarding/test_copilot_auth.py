@@ -22,6 +22,7 @@ from omnigent.onboarding import copilot_auth, extra_install
 from omnigent.onboarding import secrets as secret_store
 from omnigent.onboarding.copilot_auth import (
     COPILOT_SECRET_NAME,
+    copilot_databricks_default_provider,
     copilot_github_token_configured,
     copilot_github_token_ref,
     copilot_github_token_settings,
@@ -363,3 +364,32 @@ def test_install_copilot_sdk_false_on_spawn_failure(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(extra_install.shutil, "which", lambda name: None)
     monkeypatch.setattr(copilot_auth.subprocess, "run", _boom)
     assert install_copilot_sdk() is False
+
+
+def test_databricks_default_provider_found_for_either_family() -> None:
+    config = {"providers": {"dbx": {"kind": "databricks", "profile": "ws", "default": "openai"}}}
+    entry = copilot_databricks_default_provider(config)
+    assert entry is not None and entry.name == "dbx" and entry.profile == "ws"
+
+
+def test_non_databricks_default_provider_is_ignored() -> None:
+    config = {
+        "providers": {
+            "router": {
+                "kind": "key",
+                "default": True,
+                "openai": {"api_key": "env:ROUTER_KEY", "base_url": "https://example.com"},
+            }
+        }
+    }
+    assert copilot_databricks_default_provider(config) is None
+
+
+def test_global_databricks_auth_is_a_default_provider() -> None:
+    entry = copilot_databricks_default_provider({"auth": {"type": "databricks", "profile": "ws"}})
+    assert entry is not None and entry.profile == "ws"
+
+
+def test_no_databricks_configuration_returns_none(tmp_path: Path) -> None:
+    _write_config(tmp_path, {"copilot": {"github_host": "acme.ghe.com"}})
+    assert copilot_databricks_default_provider() is None

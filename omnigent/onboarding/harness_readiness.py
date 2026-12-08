@@ -36,6 +36,7 @@ from pathlib import Path
 
 import omnigent.onboarding.kimi_auth as _kimi_auth
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+from omnigent.errors import OmnigentError
 from omnigent.harness_aliases import HARNESS_ALIASES, NATIVE_HARNESSES, canonicalize_harness
 from omnigent.harness_availability import (
     CODEX_CANONICAL_HARNESSES,
@@ -291,8 +292,12 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # resolvable — one stored by ``omnigent setup`` (the ``copilot:`` config
         # block — see :mod:`omnigent.onboarding.copilot_auth`) or inherited from
         # the environment. A bad / Copilot-less token surfaces at run time.
+        # A Databricks route also suffices: a default Databricks provider, or a
+        # local workspace a spec's Databricks auth can use, sends the session
+        # through the Unity Gateway instead of GitHub.
         from omnigent.onboarding.copilot_auth import (
             COPILOT_TOKEN_ENV_VARS,
+            copilot_databricks_default_provider,
             copilot_github_host,
             copilot_github_token_configured,
             gh_cli_github_token,
@@ -301,6 +306,13 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         if copilot_github_token_configured() or any(
             os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
         ):
+            return True
+        try:
+            if copilot_databricks_default_provider() is not None:
+                return True
+        except OmnigentError:
+            pass
+        if _databricks_workspace_configured():
             return True
         # A ``gh auth login`` session is a usable Copilot credential, so a
         # logged-in user is ready without pasting a token into setup.

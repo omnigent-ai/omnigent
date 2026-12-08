@@ -2760,6 +2760,102 @@ def _build_antigravity_spawn_env(spec: AgentSpec) -> dict[str, str]:
     return env
 
 
+# Copilot's Unity Gateway transport, read by ``omnigent/inner/copilot_harness.py``.
+_COPILOT_GATEWAY_ENV = "HARNESS_COPILOT_GATEWAY"
+_COPILOT_DATABRICKS_PROFILE_ENV = "HARNESS_COPILOT_DATABRICKS_PROFILE"
+_COPILOT_GATEWAY_HOST_ENV = "HARNESS_COPILOT_GATEWAY_HOST"
+_COPILOT_GATEWAY_BASE_URLS_ENV = "HARNESS_COPILOT_GATEWAY_BASE_URLS"
+_COPILOT_GATEWAY_AUTH_COMMAND_ENV = "HARNESS_COPILOT_GATEWAY_AUTH_COMMAND"
+_COPILOT_GATEWAY_REFRESH_ENV = "HARNESS_COPILOT_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
+
+
+def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
+    """Return the Databricks provider that should route a Copilot launch, if any.
+
+    Precedence, most explicit first:
+
+    1. ``executor.auth`` api_key → ``None`` (the key is a GitHub token).
+    2. ``executor.auth`` naming a provider → that provider; only a
+       ``databricks``-kind provider can serve Copilot.
+    3. ``executor.auth: {type: databricks}`` or a legacy ``executor.profile``.
+    4. A Copilot token stored by ``omnigent setup`` → ``None``, unless the model
+       is a Databricks model id, which GitHub's backend cannot serve.
+    5. The default Databricks provider (or global ``auth: databricks``).
+    6. A Databricks model id → the gateway with the default ``~/.databrickscfg``.
+
+    With none of these, Copilot keeps GitHub's backend and an ambient token.
+
+    :param spec: The agent spec.
+    :returns: A ``databricks``-kind provider, or ``None`` for GitHub's backend.
+    :raises HarnessConfigurationError: If ``executor.auth`` names a missing or
+        non-Databricks provider.
+    """
+    from omnigent.onboarding.copilot_auth import (
+        copilot_databricks_default_provider,
+        resolve_copilot_github_token,
+    )
+
+    auth = spec.executor.auth
+    if isinstance(auth, ApiKeyAuth):
+        return None
+    if isinstance(auth, ProviderAuth):
+        from omnigent.inference_config import load_runtime_inference_config
+
+        entry = resolve_named_provider(auth.name, load_runtime_inference_config(load_config()))
+        if entry is None:
+            raise HarnessConfigurationError(
+                "The provider named by executor.auth is not configured. "
+                "Configure it under 'providers:' in ~/.omnigent/config.yaml "
+                "or update executor.auth.name, then retry.",
+                diagnostic=f"executor.auth references provider {auth.name!r}, which is not "
+                "configured under 'providers:' in ~/.omnigent/config.yaml.",
+            )
+        if entry.kind != DATABRICKS_KIND:
+            raise HarnessConfigurationError(
+                "The Copilot harness supports Databricks providers or a GitHub token. "
+                "Select a Databricks provider, or set executor.auth to an api_key "
+                "holding a GitHub token.",
+                diagnostic=f"provider {entry.name!r} has kind {entry.kind!r}; the copilot "
+                "harness only routes through 'databricks' providers.",
+            )
+        return entry
+    if isinstance(auth, DatabricksAuth):
+        return _synthesize_databricks_provider(auth.profile or None)
+    legacy_profile = spec.executor.profile or spec.executor.config.get("profile")
+    if legacy_profile:
+        return _synthesize_databricks_provider(str(legacy_profile))
+    model = _resolve_spec_model(spec)
+    databricks_model = model is not None and is_databricks_model_id(model)
+    if not databricks_model and resolve_copilot_github_token() is not None:
+        return None
+    default = copilot_databricks_default_provider()
+    if default is not None:
+        return default
+    if databricks_model:
+        return _synthesize_databricks_provider(None)
+    return None
+
+
+def _configure_copilot_databricks_gateway(env: dict[str, str], provider: ProviderEntry) -> None:
+    """Emit Copilot's Unity Gateway env for a Databricks provider.
+
+    The harness derives the gateway host, per-surface base URLs and the
+    ``databricks auth token`` command from the provider's profile, so only the
+    profile and a model are passed here.
+
+    :param env: Mutable spawn-env dict, modified in place.
+    :param provider: The ``databricks``-kind provider routing this launch.
+    :raises OmnigentError: If no model is set and the catalog has no default.
+    """
+    env[_COPILOT_GATEWAY_ENV] = "true"
+    if provider.profile:
+        env[_COPILOT_DATABRICKS_PROFILE_ENV] = provider.profile
+    if "HARNESS_COPILOT_MODEL" not in env:
+        env["HARNESS_COPILOT_MODEL"] = _resolve_catalog_default_model(
+            "databricks", "claude", context="the Copilot Databricks gateway"
+        )
+
+
 def _build_copilot_spawn_env(
     spec: AgentSpec,
     *,
@@ -2770,22 +2866,19 @@ def _build_copilot_spawn_env(
     Build the ``HARNESS_COPILOT_*`` env-var dict the copilot harness wrap reads.
 
     Maps spec.executor fields → the ``HARNESS_COPILOT_*`` env vars defined in
-    ``omnigent/inner/copilot_harness.py``. Like the cursor / antigravity
-    builders there is NO gateway or Databricks-profile resolution: the GitHub
-    Copilot SDK talks only to GitHub's Copilot backend (a GitHub token) and has
-    no custom API base-URL override, so it never routes through the Databricks
-    Unity Gateway. That is also why copilot is intentionally absent from
-    :data:`AgentHarnessType` and the gateway/ucode dicts above.
+    ``omnigent/inner/copilot_harness.py``. Copilot talks to GitHub's Copilot
+    backend with a GitHub token, or, when a Databricks provider is selected
+    (see :func:`_copilot_databricks_provider`), to the Databricks Unity Gateway
+    through the Copilot SDK's bring-your-own-provider mode. Copilot is absent
+    from :data:`AgentHarnessType` because its gateway transport differs from the
+    single-URL transport the shared provider machinery emits.
 
-    Auth: an explicit ``executor.auth: {type: api_key, api_key: ...}`` carries
-    the GitHub token, forwarded as ``HARNESS_COPILOT_GITHUB_TOKEN`` (the copilot
-    harness passes it to the SDK as its ``github_token``). When the spec declares
-    no auth at all, a GitHub token registered once via ``omnigent setup`` (the
-    dedicated ``copilot:`` config block — see
-    :mod:`omnigent.onboarding.copilot_auth`) is used instead, so a user need not
-    export it in every shell. With neither, the harness falls back to an
-    inherited ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN`` — a
-    ``DatabricksAuth`` profile does not apply to copilot and is ignored.
+    GitHub auth: an explicit ``executor.auth: {type: api_key, api_key: ...}``
+    carries the GitHub token, forwarded as ``HARNESS_COPILOT_GITHUB_TOKEN``.
+    When the spec declares no auth, a GitHub token registered via ``omnigent
+    setup`` (the ``copilot:`` config block — see
+    :mod:`omnigent.onboarding.copilot_auth`) is used, else an inherited
+    ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN``.
 
     :param spec: The agent spec.
     :param workdir: The bundle's on-disk path, threaded as
@@ -2802,13 +2895,10 @@ def _build_copilot_spawn_env(
     # ``HARNESS_COPILOT_CWD`` in ``omnigent/inner/copilot_harness.py``.
     if cwd is not None:
         env["HARNESS_COPILOT_CWD"] = str(cwd)
-    # Auth precedence: an explicit api-key auth on the spec wins (its ``api_key``
-    # is the GitHub token); with NO spec auth at all, fall back to a token
-    # registered once via ``omnigent setup`` (the dedicated ``copilot:`` config
-    # block), else an ambient ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` /
-    # ``GITHUB_TOKEN``. A Databricks / provider auth has no copilot equivalent
-    # and never silently adopts a stored or ambient copilot token.
-    if isinstance(spec.executor.auth, ApiKeyAuth):
+    databricks_provider = _copilot_databricks_provider(spec)
+    if databricks_provider is not None:
+        _configure_copilot_databricks_gateway(env, databricks_provider)
+    elif isinstance(spec.executor.auth, ApiKeyAuth):
         env["HARNESS_COPILOT_GITHUB_TOKEN"] = spec.executor.auth.api_key
     elif spec.executor.auth is None:
         # Imported lazily — the onboarding layer pulls in the secret store /

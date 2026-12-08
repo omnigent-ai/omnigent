@@ -2,11 +2,11 @@
 Tests for ``_build_copilot_spawn_env`` in ``omnigent/runtime/workflow.py``.
 
 The spawn-env builder maps ``spec`` fields to the ``HARNESS_COPILOT_*`` env
-vars the copilot harness wrap reads at first-turn time. Like the cursor builder,
-copilot has NO Databricks-gateway path: only an explicit ``api_key`` auth maps
-to ``HARNESS_COPILOT_GITHUB_TOKEN`` (the GitHub token), a stored ``copilot:``
-block or an ambient ``GH_TOKEN`` is the no-auth fallback, and a ``DatabricksAuth``
-profile is deliberately ignored. Mirrors ``test_cursor_spawn_env.py``.
+vars the copilot harness wrap reads at first-turn time. An explicit ``api_key``
+auth maps to ``HARNESS_COPILOT_GITHUB_TOKEN`` (the GitHub token), a stored
+``copilot:`` block or an ambient ``GH_TOKEN`` is the no-auth fallback, and a
+Databricks selection (spec auth, default provider, or a Databricks model id)
+routes the session through the Unity Gateway for the provider's profile.
 
 This is a unit test — no subprocess spawn. End-to-end verification of the
 spawn-env → wrap → executor path lives in the harness e2e tests.
@@ -15,10 +15,13 @@ spawn-env → wrap → executor path lives in the harness e2e tests.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
+import omnigent.runtime.workflow as workflow_module
+from omnigent.errors import HarnessConfigurationError
 from omnigent.runtime.workflow import _build_copilot_spawn_env
 from omnigent.spec.types import (
     AgentSpec,
@@ -26,6 +29,7 @@ from omnigent.spec.types import (
     DatabricksAuth,
     ExecutorSpec,
     LLMConfig,
+    ProviderAuth,
 )
 
 
@@ -44,7 +48,7 @@ def _make_spec(
     *,
     model: str | None = "claude-haiku-4.5",
     name: str = "test-copilot",
-    auth: ApiKeyAuth | DatabricksAuth | None = None,
+    auth: ApiKeyAuth | DatabricksAuth | ProviderAuth | None = None,
 ) -> AgentSpec:
     """Build a minimal copilot :class:`AgentSpec` for the spawn-env tests."""
     config: dict[str, object] = {"harness": "copilot"}
@@ -72,9 +76,14 @@ def test_api_key_auth_maps_to_github_token() -> None:
     assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_fromspec"
 
 
-def test_databricks_auth_is_ignored() -> None:
-    # A Databricks profile has no copilot equivalent and must not produce a token.
-    env = _build_copilot_spawn_env(_make_spec(auth=DatabricksAuth(profile="oss")))
+def test_databricks_auth_routes_through_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    env = _build_copilot_spawn_env(
+        _make_spec(model="databricks-claude-sonnet-4-6", auth=DatabricksAuth(profile="oss"))
+    )
+    assert env["HARNESS_COPILOT_GATEWAY"] == "true"
+    assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == "oss"
+    assert env["HARNESS_COPILOT_MODEL"] == "databricks-claude-sonnet-4-6"
     assert "HARNESS_COPILOT_GITHUB_TOKEN" not in env
 
 
@@ -126,3 +135,98 @@ def test_no_token_anywhere_leaves_token_unset() -> None:
 def test_bundle_dir_threaded(tmp_path: Path) -> None:
     env = _build_copilot_spawn_env(_make_spec(), workdir=tmp_path)
     assert env["HARNESS_COPILOT_BUNDLE_DIR"] == str(tmp_path)
+
+
+def test_catalog_default_fills_missing_gateway_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    families: list[tuple[str, str]] = []
+
+    def _catalog_model(provider_name: str, *, family: str) -> SimpleNamespace:
+        families.append((provider_name, family))
+        return SimpleNamespace(model_id="databricks-catalog-default")
+
+    monkeypatch.setattr(workflow_module, "resolve_catalog_model", _catalog_model)
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=DatabricksAuth(profile="oss")))
+    assert env["HARNESS_COPILOT_MODEL"] == "databricks-catalog-default"
+    assert families == [("databricks", "claude")]
+
+
+def test_default_databricks_provider_routes_no_auth_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"providers": {"dbx": {"kind": "databricks", "profile": "oss", "default": True}}}
+        )
+    )
+    # An ambient token is often present for git; it must not beat the default provider.
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    env = _build_copilot_spawn_env(_make_spec(model="databricks-gpt-5-5", auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == "true"
+    assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == "oss"
+    assert env["HARNESS_COPILOT_MODEL"] == "databricks-gpt-5-5"
+    assert "HARNESS_COPILOT_GITHUB_TOKEN" not in env
+
+
+def test_stored_copilot_token_wins_over_default_databricks_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "copilot": {"github_token_ref": "env:STORED_COPILOT"},
+                "providers": {"dbx": {"kind": "databricks", "profile": "oss", "default": True}},
+            }
+        )
+    )
+    monkeypatch.setenv("STORED_COPILOT", "gho_stored")
+    env = _build_copilot_spawn_env(_make_spec(auth=None))
+    assert "HARNESS_COPILOT_GATEWAY" not in env
+    assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_stored"
+
+
+def test_databricks_model_routes_through_default_profile() -> None:
+    env = _build_copilot_spawn_env(_make_spec(model="databricks-claude-sonnet-4-6", auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == "true"
+    assert "HARNESS_COPILOT_DATABRICKS_PROFILE" not in env
+    assert env["HARNESS_COPILOT_MODEL"] == "databricks-claude-sonnet-4-6"
+
+
+def test_api_key_auth_keeps_github_backend_for_databricks_model() -> None:
+    env = _build_copilot_spawn_env(
+        _make_spec(model="databricks-claude-sonnet-4-6", auth=ApiKeyAuth(api_key="gho_fromspec"))
+    )
+    assert "HARNESS_COPILOT_GATEWAY" not in env
+    assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_fromspec"
+
+
+def test_provider_auth_naming_databricks_provider_routes_through_gateway(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"dbx": {"kind": "databricks", "profile": "ws"}}})
+    )
+    env = _build_copilot_spawn_env(_make_spec(auth=ProviderAuth(name="dbx")))
+    assert env["HARNESS_COPILOT_GATEWAY"] == "true"
+    assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == "ws"
+
+
+def test_provider_auth_naming_key_provider_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "router": {
+                        "kind": "key",
+                        "openai": {"api_key": "env:ROUTER_KEY", "base_url": "https://example.com"},
+                    }
+                }
+            }
+        )
+    )
+    with pytest.raises(
+        HarnessConfigurationError, match=r"only routes through .databricks. providers"
+    ):
+        _build_copilot_spawn_env(_make_spec(auth=ProviderAuth(name="router")))
+
+
+def test_provider_auth_naming_missing_provider_is_rejected() -> None:
+    with pytest.raises(HarnessConfigurationError, match="not configured"):
+        _build_copilot_spawn_env(_make_spec(auth=ProviderAuth(name="absent")))

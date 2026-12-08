@@ -1,12 +1,13 @@
 """GitHub Copilot token storage for ``omnigent setup`` and the runtime.
 
-Copilot is deliberately outside the anthropic/openai provider-family + gateway
-machinery (see :func:`omnigent.runtime.workflow._build_copilot_spawn_env`): the
-GitHub Copilot SDK (``github-copilot-sdk``) talks only to GitHub's Copilot
-backend, authenticated by a **GitHub token** — never the Databricks Unity Gateway.
-It therefore has no ``providers:`` family entry, but a user should still be able
-to register a Copilot token once through ``omnigent setup`` rather than
-exporting it in every shell.
+Copilot authenticates against GitHub's Copilot backend with a **GitHub token**
+by default. It can instead route through the Databricks Unity Gateway when a
+Databricks provider is selected (see
+:func:`omnigent.runtime.workflow._build_copilot_spawn_env` and
+:func:`copilot_databricks_default_provider`). The GitHub token has no
+``providers:`` family entry, but a user should still be able to register a
+Copilot token once through ``omnigent setup`` rather than exporting it in every
+shell.
 
 This module is that home. The token is stored exactly like the api-key
 providers' secrets — in the omnigent secret store (OS keychain, else a ``0600``
@@ -35,7 +36,15 @@ import subprocess
 
 from omnigent.errors import OmnigentError
 from omnigent.onboarding.extra_install import extra_install_command
-from omnigent.onboarding.provider_config import load_config, resolve_secret
+from omnigent.onboarding.provider_config import (
+    ANTHROPIC_FAMILY,
+    DATABRICKS_KIND,
+    OPENAI_FAMILY,
+    ProviderEntry,
+    get_default_provider,
+    load_config,
+    resolve_secret,
+)
 
 # The secret-store name (and thus ``keychain:<name>``) under which a Copilot
 # GitHub token is stored — stable so the setup flow and the resolver agree.
@@ -288,3 +297,30 @@ def copilot_github_token_settings(ref: str) -> dict[str, object]:
     if host is not None:
         block[_HOST_FIELD] = host
     return {COPILOT_CONFIG_KEY: block}
+
+
+def copilot_databricks_default_provider(
+    config: dict[str, object] | None = None,
+) -> ProviderEntry | None:
+    """Return the Databricks provider a Copilot session uses by default, if any.
+
+    Copilot has no provider family of its own, so it follows the Databricks
+    provider the user made the default for Claude or Codex models, or the
+    global ``auth: {type: databricks}`` block. Other default kinds (API keys,
+    subscriptions) are not Copilot credentials and are ignored.
+
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: A ``databricks``-kind provider, or ``None`` when none is the default.
+    :raises OmnigentError: If the ``providers:`` block is malformed.
+    """
+    cfg = load_config() if config is None else config
+    for family in (ANTHROPIC_FAMILY, OPENAI_FAMILY):
+        entry = get_default_provider(cfg, family)
+        if entry is not None and entry.kind == DATABRICKS_KIND:
+            return entry
+    auth = cfg.get("auth")
+    if isinstance(auth, dict) and auth.get("type") == "databricks":
+        profile = auth.get("profile")
+        if isinstance(profile, str) and profile:
+            return ProviderEntry(name="databricks", kind=DATABRICKS_KIND, profile=profile)
+    return None

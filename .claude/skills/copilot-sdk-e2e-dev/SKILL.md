@@ -97,7 +97,7 @@ the full stack is good: token, egress, bundled CLI, harness.
 |------|-----|
 | Native tools (shell/edit/read) | `--tools coding`, prompt to create→read→edit a file; confirm it actually touches disk |
 | Bridged `sys_*` / sub-agent dispatch | declare a sub-agent (harness `copilot` so auth is satisfied), prompt the parent to delegate — exercises the SDK `Tool` async-handler bridge into `_tool_executor` |
-| Model routing | run the same bundle with several `--model` values; an unknown id fails **loud**, a `databricks-*` id is dropped to auto with a warning |
+| Model routing | run the same bundle with several `--model` values; an unknown id fails **loud**; a `databricks-*` id routes through the gateway |
 | LLM-phase policy | add a guardrail that denies a keyword; confirm `PHASE_LLM_REQUEST`/`PHASE_LLM_RESPONSE` blocks it |
 | Concurrency / leaks | fire several `omni run … &` at once; then `pgrep -af "copilot/bin/copilot"` to check for orphaned bundled-CLI subprocesses |
 
@@ -123,7 +123,7 @@ local server, polls the AP API, auto-answers elicitations, and asserts the
 fan-out. Drive the brain on copilot with `--brain-harness copilot`, and **always
 pass a Copilot-catalog `--brain-model`** (`auto`, `claude-haiku-4.5`,
 `gpt-5-mini`): the driver's default `--brain-model` is a Claude id that Copilot
-(no Databricks gateway) can't route. From the agent-framework clone:
+on GitHub's backend can't serve. From the agent-framework clone:
 
 ```bash
 .venv/bin/python .claude/skills/polly-e2e-dev/polly_driver.py \
@@ -152,9 +152,13 @@ final answer lands server-side — read it over the AP API
    gh/Copilot-CLI OAuth token). Resolution precedence: spec `executor.auth`
    (api_key) > stored `copilot:` config block (`omni setup`) > ambient
    `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`. Classic `ghp_` rejected.
-4. **No Databricks gateway.** Copilot talks only to GitHub's backend, so a
-   `databricks-*` model is silently resolved to Copilot's auto-select — it will
-   *not* route through the Unity Gateway like claude-sdk/codex/pi.
+4. **Databricks gateway is opt-in.** `executor.auth: {type: databricks}`, a
+   provider auth naming a Databricks provider, a default Databricks provider
+   (with no stored Copilot token), or a `databricks-*` model routes the session
+   through the Unity Gateway via the SDK's BYOK provider, with gateway URLs
+   derived from the profile's workspace host and a `databricks auth token`
+   bearer. Otherwise Copilot talks to GitHub's backend and a `databricks-*` model
+   can't be served there.
 5. **Use a model id from the account's catalog.** free_limited offers `auto`,
    `claude-haiku-4.5`, `gpt-5-mini`. Run `.venv/bin/python` + `client.list_models()`
    to discover the live set; an unknown id fails loud (server-side failed session).
