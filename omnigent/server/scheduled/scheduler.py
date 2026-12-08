@@ -157,18 +157,17 @@ class ScheduledTaskScheduler:
             tasks = await asyncio.to_thread(self._store.list_active_all_workspaces)
             if self._startup_changes is not changed:
                 return  # stop() invalidated this load.
+            observed_at = int(self._now())
+            registered: list[_Job] = []
             for task in tasks:
                 # Route mutations already updated the timers while the read was pending.
                 if task.id in changed:
                     continue
                 try:
-                    if self._on_missed is not None and task.kind != "timer":
-                        await self._report_missed(task.workspace_id, task.id, int(self._now()))
-                        if self._startup_changes is not changed:
-                            return
-                        if task.id in changed:
-                            continue
                     self._register(task)
+                    job = self._jobs.get((task.workspace_id, task.id))
+                    if job is not None:
+                        registered.append(job)
                 except RRuleValidationError as exc:
                     _logger.warning(
                         "scheduler: skipping task %s with invalid rrule %r: %s",
@@ -178,6 +177,13 @@ class ScheduledTaskScheduler:
                     )
             self._started = True
             _logger.info("ScheduledTaskScheduler started with %d job(s)", len(self._jobs))
+            # Advisory history must not delay this or any other task's first timer.
+            if self._on_missed is not None:
+                for job in registered:
+                    if self._startup_changes is not changed:
+                        return
+                    if self._jobs.get((job.workspace_id, job.task_id)) is job:
+                        await self._report_missed(job.workspace_id, job.task_id, observed_at)
         finally:
             if self._startup_changes is changed:
                 self._startup_changes = None

@@ -2048,12 +2048,13 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
             error_code="task_unavailable",
             status="skipped",
         )
-    # Scheduling cursors and prior-run accounting are not edits to the task.
+    # Scheduling cursors and accounting timestamps do not change launch settings.
     current = replace(
         current,
         next_run_at=before_wait.next_run_at,
         last_run_at=before_wait.last_run_at,
         last_run_conversation_id=before_wait.last_run_conversation_id,
+        updated_at=before_wait.updated_at,
     )
     if current != before_wait:
         raise _CannotLaunchScheduledFire(
