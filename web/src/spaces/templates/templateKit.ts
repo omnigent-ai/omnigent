@@ -481,6 +481,23 @@ export const SPACE_INTERACTION_HELPERS = `
     return map;
   }
 
+  // Why an interrupted action stopped, in the viewer's words. Only the reasons listed here are shown;
+  // any other reason, including an inherited property name, shows no text.
+  var ACTION_REASON_TEXT = {
+    not_delivered: "Not sent",
+    not_started: "Didn't start",
+    runner_offline: "Lost its session's host",
+    session_unavailable: "Its session is gone",
+  };
+  function actionReasonText(action) {
+    if (action.status !== "interrupted" || !Object.prototype.hasOwnProperty.call(ACTION_REASON_TEXT, action.reason)) return "";
+    return ACTION_REASON_TEXT[action.reason];
+  }
+  // A finished action's status line: interrupted actions say why, in those words.
+  function actionEndedText(action) {
+    return actionReasonText(action) || "Ended: " + String(action.status || "unknown").replace(/_/g, " ");
+  }
+
   function createActionTools(options) {
     const { client, actions, tracked, recent, busy, unresolved, errs, scheduleRender, isDisabled, isProtected, blockedKey, openStatuses } = options;
     const OPEN = openStatuses;
@@ -545,7 +562,7 @@ export const SPACE_INTERACTION_HELPERS = `
         const prev = actions.get(it.id);
         // A slower watch can return an older open state after another saw completion.
         if (prev && !OPEN.includes(prev.status) && OPEN.includes(it.status)) continue;
-        if (!prev || prev.status !== it.status || prev.summary !== it.summary) changed = true;
+        if (!prev || prev.status !== it.status || prev.summary !== it.summary || prev.reason !== it.reason) changed = true;
         actions.set(it.id, it);
         const index = tracked.indexOf(it.id);
         if (index !== -1 && !OPEN.includes(it.status)) { tracked.splice(index, 1); finished = true; }
@@ -753,8 +770,15 @@ export const SPACE_TASK_HELPERS = `
       const v = t.value;
       const flashing = ui.flash && ui.flash.id === t.id && ui.flash.until > Date.now();
       const hasAsk = typeof v.ask === "string" && !!v.ask.trim();
+      const canChipAnswer =
+        !ui.demo &&
+        !!v.session_id &&
+        (pending.status !== "watching" || pending.waits(v.session_id));
+      const statusChip =
+        (canChipAnswer && pending.chip && pending.chip(t.id, v.session_id, TASK[v.status][0])) ||
+        badge(TASK[v.status][0], "warn");
       return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs(t, v.title)),
-        h("div", { class: "row" }, badge(TASK[v.status][0], "warn"), h("span", { class: "t" }, v.title)),
+        h("div", { class: "row" }, statusChip, h("span", { class: "t" }, v.title)),
         hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : h("p", { class: "sub small-text" }, typeof v.session_id === "string" && v.session_id ? "Open its session to see what it needs." : "No question was recorded for this task."),
         v.detail && (hasAsk || v.status !== "blocked") ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
         h("div", { class: "row", style: "margin-top:6px" }, answerControls(t)),
@@ -843,6 +867,21 @@ export const SPACE_TASK_HELPERS = `
         return sessions.showPendingInput(sessionId, { anchor: button }).then(() => scheduleRender(), (error) => {
           errs.set("answer:" + taskId, { message: "Could not show what it asks: " + msg(error) });
           scheduleRender();
+        });
+      },
+      chip(taskId, sessionId, label) {
+        if (!sessions || !sessions.canList || typeof sessions.pendingInputChip !== "function") return null;
+        return sessions.pendingInputChip(sessionId, {
+          label,
+          alwaysShow: true,
+          onClose: () => {
+            errs.delete("answer:" + taskId);
+            scheduleRender();
+          },
+          onError: (error) => {
+            errs.set("answer:" + taskId, { message: "Could not show what it asks: " + msg(error) });
+            scheduleRender();
+          },
         });
       },
     };

@@ -741,6 +741,7 @@ def _make_auth_token_factory(
     _allow_initial_token: bool = True,
     _allow_delegated_mint: bool = True,
     _proxy_bearer: str | None = None,
+    credential_deadline: float | None = None,
 ) -> Callable[[], str | None] | None:
     """Build a callable that mints fresh auth tokens.
 
@@ -773,6 +774,8 @@ def _make_auth_token_factory(
     - ``omnigent/host/connect.py`` for the host tunnel's WS upgrade
       headers.
 
+    :param credential_deadline: Optional monotonic deadline for policy-hook credentials.
+        Other callers retain their existing refresh and lock behavior.
     :returns: A sync callable returning a bearer token string, or
         ``None`` when no refresh mechanism is available.
     """
@@ -787,6 +790,7 @@ def _make_auth_token_factory(
     _runner_url = os.environ.get(_RUNNER_SERVER_URL_ENV_VAR)
     if (
         _runner_auth_factory is not None
+        and credential_deadline is None
         and _allow_initial_token
         and _allow_delegated_mint
         and _proxy_bearer is None
@@ -882,9 +886,17 @@ def _make_auth_token_factory(
             # grant when one exists. This is what keeps an unattended host
             # alive past session-JWT expiry — the tunnel rebuilds headers
             # through this factory on every reconnect.
-            refreshed = refresh_stored_token(resolved_server_url)
+            if credential_deadline is None:
+                refreshed = refresh_stored_token(resolved_server_url)
+            else:
+                remaining = credential_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                refreshed = refresh_stored_token(resolved_server_url, lock_timeout=remaining)
             if refreshed:
                 return refreshed
+            if credential_deadline is not None and time.monotonic() >= credential_deadline:
+                return None
             # Nothing to renew with: a near-expiry token that has NOT
             # actually lapsed still authenticates, so prefer it over
             # falling through to no credential at all.
@@ -905,6 +917,9 @@ def _make_auth_token_factory(
             return _factory
     except (ValueError, OSError, ImportError):
         pass
+
+    if credential_deadline is not None and time.monotonic() >= credential_deadline:
+        return None
 
     # Managed-sandbox fallback: no user credential resolved (no stored
     # OIDC token, no Databricks config), but a managed runner still holds

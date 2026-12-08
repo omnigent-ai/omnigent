@@ -647,6 +647,11 @@ export function CreateScheduledTaskDialog({
     () => (editingTask?.rrule ? parseRRuleToScheduleModel(editingTask.rrule) : null),
     [editingTask],
   );
+  // A new automation's default schedule runs at a random minute, so the automations that keep
+  // it don't all start together. The minute is chosen once per draft, after /v1/info settles,
+  // and replaces only the untouched default.
+  const draftScheduleRef = useRef<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
+  const draftMinuteChosenRef = useRef(false);
 
   // Seed Name/Prompt on the closed→open transition ONLY. Keying off the
   // transition (not `open` being true) means we never clobber the user's edits
@@ -659,6 +664,8 @@ export function CreateScheduledTaskDialog({
     if (open && !wasOpen.current) {
       typedSinceOpenRef.current = false;
       typeDrafts.current = {};
+      draftScheduleRef.current = DEFAULT_SCHEDULE_MODEL;
+      draftMinuteChosenRef.current = false;
       setSourceSwitch(null);
       editSourceDrafts.current = {};
       setSwitchedWorkerSettings(null);
@@ -765,6 +772,9 @@ export function CreateScheduledTaskDialog({
         setScheduleUnsupported(
           !(initialTrigger && !sourceSession) && Boolean(initialSchedule) && prefilled === null,
         );
+        // A schedule the draft opens with keeps its minute, even one this form can't show.
+        draftMinuteChosenRef.current =
+          !(initialTrigger && !sourceSession) && Boolean(initialSchedule);
         setHostId("");
         setWorkspace("");
         setBaseBranch(null);
@@ -792,6 +802,14 @@ export function CreateScheduledTaskDialog({
     lockedWorkflow,
     workflowsEnabled,
   ]);
+
+  useEffect(() => {
+    if (!open || isEdit || curationPending || draftMinuteChosenRef.current) return;
+    draftMinuteChosenRef.current = true;
+    const randomized = randomMinuteScheduleModel();
+    draftScheduleRef.current = randomized;
+    setSchedule((current) => (current === DEFAULT_SCHEDULE_MODEL ? randomized : current));
+  }, [open, isEdit, curationPending]);
 
   // A new task starts on a server sandbox when one is offered, so it doesn't
   // depend on the creator's machine being online at fire time; otherwise it pins
@@ -1690,7 +1708,7 @@ export function CreateScheduledTaskDialog({
       },
     );
     setSchedule(
-      draft?.schedule ?? (next === "schedule" ? DEFAULT_SCHEDULE_MODEL : defaultTriggerSchedule),
+      draft?.schedule ?? (next === "schedule" ? draftScheduleRef.current : defaultTriggerSchedule),
     );
     setTimezone(draft?.timezone ?? timezone);
     setSessionMode(draft?.sessionMode ?? (next === "schedule" ? "new" : "continue"));
@@ -3190,6 +3208,10 @@ const TRIGGER_SCHEDULE_MODEL: ScheduleModel = {
 };
 
 const HOURLY_SCHEDULE_MODEL: ScheduleModel = { ...DEFAULT_SCHEDULE_MODEL, preset: "hourly" };
+
+function randomMinuteScheduleModel(): ScheduleModel {
+  return { ...DEFAULT_SCHEDULE_MODEL, minute: Math.floor(Math.random() * 60) };
+}
 
 /** How an older task with no pinned host reads; the task detail page uses the same words. */
 const UNPINNED_HOST_LABEL = "Most recently active host";

@@ -1664,7 +1664,6 @@ describe("Factory project KPI definitions", () => {
     const heldValues: (() => void)[] = [];
     const initial = { ...measured, metric: "future_metric" };
     let kpis = [{ ...measured, name: "A newer definition" }];
-    let refuseReload = false;
     let deferReload = false;
     let finishReload!: (reply: Reply) => void;
     let deferRead = false;
@@ -1722,11 +1721,6 @@ describe("Factory project KPI definitions", () => {
             finishSave = resolve;
           });
         }
-        if (method === "GET" && refuseReload)
-          return [
-            503,
-            { error: { code: "unavailable", message: "Reload temporarily unavailable" } },
-          ];
         if (method === "GET" && deferReload)
           return new Promise<Reply>((resolve) => {
             finishReload = resolve;
@@ -1759,7 +1753,6 @@ describe("Factory project KPI definitions", () => {
     act(() => client.setQueryData(factoryKeys.kpis(PROJECT_ID), { revision, kpis }));
     fireEvent.click(dialog.getByRole("button", { name: "Save KPIs" }));
     await dialog.findByRole("alert");
-    refuseReload = false;
     deferReload = true;
     // Reset produces an uncached first fetch; invalidation alone would reuse it.
     holdNextValues = true;
@@ -5182,9 +5175,12 @@ describe("Factory board groups", () => {
     ).toBeInTheDocument();
     expect(within(samDone).queryByText("No tickets yet")).toBeNull();
 
+    const grouped = {
+      queryKey: [...factoryKeys.boardView(PROJECT_ID, null, {}), "group"],
+    };
+    expect(client.getQueryCache().findAll(grouped).length).toBeGreaterThan(0);
     await chooseGroup("Group: Owner", "None");
     await screen.findByTestId("factory-ticket-board");
-    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
     await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
     await chooseGroup("Group tickets into lanes", "Owner");
     const again = await laneCell("pat@example.com");
@@ -5641,9 +5637,12 @@ describe("Factory board groups", () => {
     await chooseGroup("Group tickets into lanes", "Owner");
     await waitFor(() => expect(cellRequests()).toHaveLength(1));
     // Leave the grouping and come back while its first cell read is still out.
+    const grouped = {
+      queryKey: [...factoryKeys.boardView(PROJECT_ID, null, {}), "group"],
+    };
+    expect(client.getQueryCache().findAll(grouped).length).toBeGreaterThan(0);
     await chooseGroup("Group: Owner", "None");
     await screen.findByRole("link", { name: /Fix the login redirect/ });
-    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
     await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
     await chooseGroup("Group tickets into lanes", "Owner");
     const cell = await laneCell("pat@example.com");
@@ -5753,9 +5752,12 @@ describe("Factory board groups", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load more lanes" }));
     await waitFor(() => expect(lanesRead(nextLanes)).toHaveLength(1));
     // Leave the grouping and come back while that page is still out.
+    const grouped = {
+      queryKey: [...factoryKeys.boardView(PROJECT_ID, null, {}), "group"],
+    };
+    expect(client.getQueryCache().findAll(grouped).length).toBeGreaterThan(0);
     await chooseGroup("Group: Owner", "None");
     await screen.findByTestId("factory-ticket-board");
-    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
     await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
     await chooseGroup("Group tickets into lanes", "Owner");
     await screen.findByRole("region", { name: "pat@example.com lane" });
@@ -7999,7 +8001,11 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   });
   const client = renderHome(true);
   await screen.findByText("Older server");
-  const card = (title: string) => within(screen.getByText(title, { exact: true }).closest("a")!);
+  const board = within(screen.getByTestId("factory-ticket-board"));
+  const navigation = screen.getByRole("navigation", { name: "Project views" });
+  const projectViews = within(navigation);
+  const projectHeader = within(navigation.parentElement!);
+  const card = (title: string) => within(board.getByText(title, { exact: true }).closest("a")!);
   for (const [title, _status, expected] of cases) {
     if (expected)
       expect
@@ -8015,7 +8021,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const lists = () =>
     recorded.filter(({ path }) => path.split("?")[0] === `/v1/projects/${PROJECT_ID}/tickets`)
       .length;
-  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  fireEvent.click(board.getByRole("button", { name: "Load more" }));
   await waitFor(() => expect(releasePage).toBeDefined());
   await act(async () => {
     vi.advanceTimersByTime(31_000);
@@ -8024,7 +8030,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   await act(async () => {
     releasePage!();
   });
-  await screen.findByText("Another agent ticket");
+  await board.findByText("Another agent ticket");
   const initial = lists();
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
   fireEvent(document, new Event("visibilitychange"));
@@ -8065,21 +8071,21 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
       Object.fromEntries(Object.entries(beforeBatch).map(([path, count]) => [path, count + 1])),
     ),
   );
-  fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+  fireEvent.click(projectViews.getByRole("link", { name: "Summary" }));
   const beforeCovered = lists();
   await act(async () => {
     vi.advanceTimersByTime(31_000);
     await vi.advanceTimersByTimeAsync(10);
   });
   expect(lists()).toBe(beforeCovered);
-  fireEvent.click(screen.getByRole("link", { name: "Board" }));
+  fireEvent.click(projectViews.getByRole("link", { name: "Board" }));
   await waitFor(() => expect(lists()).toBeGreaterThan(beforeCovered));
   expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
     "Linked session running",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Files" }));
+  fireEvent.click(projectHeader.getByRole("button", { name: "Files" }));
   await screen.findByRole("complementary", { name: "Files" });
-  expect(screen.getByText("Running", { exact: true })).toBeVisible();
+  expect(board.getByText("Running", { exact: true })).toBeVisible();
   const beforeFiles = perList();
   // Observe successful reads between batches, without rendering every simulated second.
   await act(async () => {
@@ -8164,8 +8170,9 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     });
     const gatedClient = renderHome(true);
     await screen.findByText("Gated running");
-    expect(screen.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
-    expect(screen.queryByRole("img", { name: "Needs you" })).toBeNull();
+    const gatedBoard = within(screen.getByTestId("factory-ticket-board"));
+    expect(gatedBoard.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
+    expect(gatedBoard.queryByRole("img", { name: "Needs you" })).toBeNull();
     expect(screen.queryByTestId("factory-card-status")).toBeNull();
     const before = factoryRequests(gated).length;
     await act(async () => {
@@ -8392,6 +8399,7 @@ describe("Rules contents", () => {
       ]);
       expect(within(rules).queryByText("Synthetic helper")).toBeNull();
       expect(within(rules).queryByText(/viewer@example.test/)).toBeNull();
+      expect(within(rules).queryByText(/second@example.test/)).toBeNull();
       rolesUnavailable = false;
       sharesUnavailable = false;
       fireEvent.click(within(rules).getByRole("button", { name: "Retry roles" }));
@@ -8399,6 +8407,7 @@ describe("Rules contents", () => {
       await Promise.all([
         within(rules).findByText("Synthetic helper"),
         within(rules).findByText(/viewer@example.test/),
+        within(rules).findByText(/second@example.test/),
       ]);
       fireEvent.click(within(rules).getByRole("button", { name: "Edit mandate" }));
       const dialog = await screen.findByRole("dialog", { name: "Mandate" });
@@ -8420,6 +8429,7 @@ describe("Rules contents", () => {
       expect(await within(rules).findByText(/Rules are unavailable/)).toBeVisible();
       expect(within(rules).queryByText(mandate)).toBeNull();
       expect(within(rules).queryByText("Synthetic helper")).toBeNull();
+      if (manager) expect(within(rules).queryByText(/second@example.test/)).toBeNull();
       if (!manager) {
         fireEvent.keyDown(await screen.findByRole("dialog", { name: "Team" }), { key: "Escape" });
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

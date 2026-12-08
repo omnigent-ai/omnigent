@@ -4,7 +4,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { factoryKeys } from "@/lib/factoryApi";
+import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
   APPROVAL_SKIPPING_MODES,
@@ -43,7 +43,7 @@ const LIVE_SESSION = "conv_live";
 const NEW_SESSION = "conv_new";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
 // Every Factory route a project home could call; none may be called while it's off.
-const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/identities\b/;
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/identities\b|\/kpis\b/;
 /** The id the fake server gives the next role a test creates. */
 const CREATED_ID = "33333333333333333333333333333333";
 const VIEWER = 1;
@@ -58,6 +58,43 @@ interface Recorded {
 }
 
 type Reply = [status: number, body: unknown];
+
+function kpi(
+  name: string,
+  value: number,
+  metric = "tickets_shipped",
+  overrides: Partial<FactoryKpiValue> = {},
+): FactoryKpiValue {
+  return {
+    name,
+    why: "Track the role's work",
+    metric,
+    target: null,
+    direction: null,
+    not_measured_reason: null,
+    value,
+    sample_size: null,
+    status: "met",
+    unavailable_reason: null,
+    by_day: [],
+    trend: null,
+    ...overrides,
+  };
+}
+
+function kpiValues(kpis: FactoryKpiValue[]): FactoryKpiValues {
+  return {
+    revision: 1,
+    first_day: 20000,
+    last_day: 20006,
+    kpis,
+    approximate: false,
+    approximation_reasons: [],
+    partial: false,
+    skipped: 0,
+    skipped_by_source: {},
+  };
+}
 
 function identity(overrides: Record<string, unknown>) {
   return {
@@ -104,9 +141,14 @@ function serve({
   reviewerIds: initialReviewerIds,
   override,
   projectConfig = {},
+  betaAvailable = false,
+  roleKpis = {},
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
+  betaAvailable?: boolean;
+  /** Each role's own KPI values, by identity id; a role left out has none. */
+  roleKpis?: Record<string, FactoryKpiValue[]>;
   optedIn?: boolean;
   level?: number;
   identities?: unknown[];
@@ -134,11 +176,35 @@ function serve({
     mandate: "Keep payments safe.",
     stages: { stages: [{ id: "open", name: "Open" }], initial_stage_id: "open" },
     permission_level: owned ? MANAGER : level,
+    beta_available: betaAvailable,
   };
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
-  async function answer(method: string, path: string, body: unknown): Promise<Reply> {
+  async function answer(
+    method: string,
+    path: string,
+    body: unknown,
+    search: URLSearchParams,
+  ): Promise<Reply> {
     const fromOverride = await override?.(method, path, body);
     if (fromOverride) return fromOverride;
+    if (betaAvailable && path === `${PROJECT}/kpis/values`) {
+      const identityId = search.get("identity_id");
+      if (identityId === null) return [200, kpiValues([])];
+      // As the server does, a role read lists every approximation and how roles are counted.
+      return [
+        200,
+        {
+          ...kpiValues(roleKpis[identityId] ?? []),
+          approximate: true,
+          approximation_reasons: [
+            "lossy_spend_collection",
+            "cached_pr_snapshot",
+            "undated_prs_excluded",
+          ],
+          role_scope: "Current assignee identity IDs and root-session role labels",
+        },
+      ];
+    }
     if (path === "/v1/sessions/projects") {
       return [200, owned ? [{ id: PROJECT_ID, name: "Payments" }] : []];
     }
@@ -244,6 +310,7 @@ function serve({
         method,
         url.pathname,
         raw === undefined ? undefined : JSON.parse(raw),
+        url.searchParams,
       );
       return new Response(JSON.stringify(reply), {
         status,
@@ -2396,5 +2463,84 @@ describe("the Team's layout", () => {
       "Choose a supported permission mode under Agent & model to save these settings.",
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+});
+
+describe("a role's KPIs in the Team", () => {
+  const kpiRequests = (recorded: Recorded[]) =>
+    recorded
+      .filter((call) => call.path.startsWith(`${PROJECT}/kpis/values`))
+      .map((call) => call.path);
+
+  it("shows the selected role's own KPI values, and none for the Lead", async () => {
+    const recorded = serve({
+      owned: true,
+      betaAvailable: true,
+      roleKpis: {
+        [DESIGNER_ID]: [
+          kpi("Layouts shipped", 4, "tickets_shipped", {
+            target: 3,
+            direction: "at_least",
+            by_day: [{ day: 20000, value: 4 }],
+            // The Summary would show this; the compact tile must not.
+            trend: {
+              first_day: 20000,
+              last_day: 20006,
+              value: 4,
+              sample_size: null,
+              status: "met",
+              by_day: [],
+            },
+          }),
+        ],
+        [REVIEWER_ID]: [kpi("Reviews done", 9)],
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    // The Team opens on the Lead, which has no role KPIs of its own.
+    expect(within(dialog).queryByRole("region", { name: /KPIs$/ })).toBeNull();
+
+    pick(dialog, "Designer");
+    const designer = await within(dialog).findByRole("region", { name: "Designer KPIs" });
+    const tile = await within(designer).findByRole("region", { name: "Layouts shipped" });
+    expect(tile).toHaveTextContent("Target: At least 3");
+    expect(tile).toHaveTextContent("Target met");
+    // The value itself, not its copy in the folded daily table.
+    expect(
+      within(tile)
+        .getAllByText("4")
+        .filter((node) => !node.closest("details")),
+    ).toHaveLength(1);
+    expect(within(tile).getByText("Daily values").closest("details")).not.toHaveAttribute("open");
+    expect(designer).not.toHaveTextContent("Reviews done");
+    // A compact tile, with only the caveats that bear on this role's measures.
+    expect(designer).not.toHaveTextContent("Selected window");
+    expect(designer).not.toHaveTextContent("Trend");
+    expect(designer).toHaveTextContent(
+      "Counts work by the role’s current assignees; past ownership isn’t reconstructed.",
+    );
+    expect(designer).not.toHaveTextContent("Spend may miss usage.");
+    expect(designer).not.toHaveTextContent("Merged PRs come from saved records.");
+    pick(dialog, "Reviewer");
+    const reviewer = await within(dialog).findByRole("region", { name: "Reviewer KPIs" });
+    expect(await within(reviewer).findByText("Reviews done")).toBeInTheDocument();
+    expect(kpiRequests(recorded)).toEqual([
+      `${PROJECT}/kpis/values?days=7&identity_id=${DESIGNER_ID}`,
+      `${PROJECT}/kpis/values?days=7&identity_id=${REVIEWER_ID}`,
+    ]);
+  });
+
+  it("shows no role KPIs, and asks for none, without beta features", async () => {
+    const recorded = serve({
+      owned: true,
+      roleKpis: { [DESIGNER_ID]: [kpi("Layouts shipped", 4)] },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("region", { name: "Designer KPIs" })).toBeNull();
+    expect(kpiRequests(recorded)).toEqual([]);
   });
 });

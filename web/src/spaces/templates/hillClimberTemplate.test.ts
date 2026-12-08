@@ -220,6 +220,20 @@ function startClimber({
         pendingInput.shown.push({ sessionId, anchor: options.anchor });
         return Promise.resolve({ answered: true });
       },
+      pendingInputChip: (
+        sessionId: string,
+        options?: { label?: string; onClose?: (r: { answered: boolean }) => void },
+      ) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.setAttribute("data-omnigent-pending-input-chip", "");
+        chip.textContent = options?.label ?? "Needs response";
+        chip.addEventListener("click", () => {
+          pendingInput.shown.push({ sessionId, anchor: chip });
+          options?.onClose?.({ answered: true });
+        });
+        return chip;
+      },
     },
     agent: {
       request: (action: string, params: unknown, options?: { idempotencyKey?: string }) => {
@@ -1977,6 +1991,15 @@ describe("hill climber template", () => {
     await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
 
     await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    // Clicking the SDK-provided Needs approval chip opens the session's answer UI directly.
+    const chip = byId("needs-t1").querySelector<HTMLButtonElement>(
+      "button[data-omnigent-pending-input-chip]",
+    );
+    expect(chip?.textContent).toBe("Needs approval");
+    chip?.click();
+    expect(pendingInput.shown).toEqual([{ sessionId: "w1", anchor: chip }]);
+    pendingInput.shown.length = 0;
+
     // Seeing which sessions wait starts on a click, where Omnigent asks the viewer.
     expect(pendingInput.starts).toBe(0);
     expect(button("Answer")).toBeUndefined();
@@ -2074,6 +2097,31 @@ describe("hill climber failed actions", () => {
     params: { climb_id: "c1" },
     requestedAt: "2026-12-02T10:00:00Z",
   };
+
+  it("says why an interrupted action stopped in words, and shows no text for other reasons", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    const interrupted = (reason: string) =>
+      page.actionWatches[0].listener({
+        status: "live",
+        items: [{ ...FAILED_EVALUATION, status: "interrupted", reason, summary: null }],
+      } as never);
+    interrupted("not_started");
+    await waitFor(() => expect(document.body.textContent).toContain("Didn't start"));
+    // The same action, only its reason changes: the page shows the new reason.
+    interrupted("runner_offline");
+    await waitFor(() => expect(document.body.textContent).toContain("Lost its session's host"));
+    expect(document.body.textContent).not.toContain("Didn't start");
+    // A reason outside the list, or an inherited property name, shows no text of its own.
+    interrupted("some_unlisted_reason");
+    await waitFor(() => expect(document.body.textContent).toContain("Ended: interrupted"));
+    expect(document.body.textContent).not.toContain("unlisted");
+    interrupted("constructor");
+    await waitFor(() => expect(document.body.textContent).not.toContain("Lost its session's host"));
+    expect(document.body.textContent).toContain("Ended: interrupted");
+    expect(document.body.textContent).not.toContain("function");
+  });
 
   it("shows a failed evaluation and offers Evaluate again, not discard, when the page did not send it", async () => {
     const page = startClimber();
