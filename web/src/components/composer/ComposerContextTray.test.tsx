@@ -44,6 +44,7 @@ function breakdownWithHistory(
     estimatesExceedMeasured: false,
     attachments: [],
     bytesPerToken: 4,
+    failedAttempt: null,
   };
 }
 

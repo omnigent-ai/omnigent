@@ -19,10 +19,10 @@ from omnigent.entities import ConversationItem, MessageData
 from omnigent.inner.native_attachments import (
     DELIVERY_KEY,
     FilesystemAttachmentPolicy,
+    attachment_is_inlined,
     framework_notice_block,
     requires_filesystem,
     resize_dimensions,
-    uses_filesystem_delivery,
 )
 from omnigent.stores import ArtifactStore, FileStore
 
@@ -737,7 +737,7 @@ def extract_text_attachments(
         # decision, so an archive stored under a text MIME still reaches the
         # filesystem. It has no scannable text, but is announced by name so a
         # policy can refuse it.
-        if uses_filesystem_delivery(file_meta.filename, file_meta.source_metadata):
+        if not attachment_is_inlined(file_meta.filename, file_meta.source_metadata):
             attachments.append(
                 {
                     "filename": file_meta.filename or "",
@@ -946,7 +946,7 @@ def _resolve_file_id_block(
     # Types requiring filesystem tools never reach a model as bytes (a native
     # harness reads them off disk instead), so inlining one here would send
     # a payload the provider can't interpret. Fail with an actionable error.
-    if uses_filesystem_delivery(file_meta.filename, file_meta.source_metadata):
+    if not attachment_is_inlined(file_meta.filename, file_meta.source_metadata):
         if defer_filesystem_files:
             # The runner sets delivery from the stored record when it fetches the file.
             return {k: v for k, v in block.items() if k != DELIVERY_KEY}, None
@@ -989,10 +989,21 @@ def _resolve_file_id_block(
         # the media type alongside the payload. The Responses API
         # rejects most non-standard text MIMEs here, so coerce
         # to a safe type — see :func:`_safe_file_data_mime`.
-        safe_type = _safe_file_data_mime(content_type)
+        safe_type = inline_file_media_type(file_meta.content_type, file_meta.filename)
         resolved["file_data"] = f"data:{safe_type};base64,{encoded}"
 
     return resolved, notice
+
+
+def inline_file_media_type(stored_type: str | None, filename: str | None) -> str:
+    """
+    The media type a stored file is inlined as in an ``input_file`` data URI.
+
+    :param stored_type: The file's stored content type, or ``None``.
+    :param filename: The stored filename, e.g. ``"report.pdf"``.
+    :returns: The data URI's media type, e.g. ``"application/pdf"``.
+    """
+    return _safe_file_data_mime(_resolve_content_type(stored_type, filename))
 
 
 def _safe_file_data_mime(content_type: str) -> str:

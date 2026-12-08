@@ -688,6 +688,164 @@ async def test_executor_policy_failure_releases_turn_for_corrected_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sends_request", [True, False])
+async def test_turn_breakdown_only_for_executors_that_send_the_request(
+    sends_request: bool,
+) -> None:
+    """A native harness types into its own CLI, so its turn gets no breakdown."""
+    import asyncio
+
+    from omnigent.inner.executor import MockExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    class _Executor(MockExecutor):
+        def sends_turn_request_to_model(self) -> bool:
+            return sends_request
+
+    executor = _Executor()
+    executor.enqueue_response("done")
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    request = CreateResponseRequest(model="test-agent", input="x" * 40, instructions="i" * 80)
+    ctx = TurnContext(
+        response_id="resp_breakdown", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+
+    await adapter.run_turn(request, ctx)
+
+    if sends_request:
+        assert ctx.context_breakdown is not None
+        assert (ctx.context_breakdown.system_tokens, ctx.context_breakdown.message_tokens) == (
+            20,
+            10,
+        )
+    else:
+        assert ctx.context_breakdown is None
+
+
+@pytest.mark.parametrize(
+    ("module", "class_name", "expected"),
+    [
+        ("omnigent.inner.claude_sdk_executor", "ClaudeSDKExecutor", True),
+        ("omnigent.inner.codex_executor", "CodexExecutor", True),
+        ("omnigent.inner.pi_executor", "PiExecutor", True),
+        ("omnigent.inner.openai_agents_sdk_executor", "OpenAIAgentsSDKExecutor", True),
+        ("omnigent.inner.executor", "Executor", False),
+    ],
+)
+def test_executors_that_build_the_model_request_report_a_breakdown(
+    module: str, class_name: str, expected: bool
+) -> None:
+    """The opt-in is per executor class; the base (and so native harnesses) stays out."""
+    import importlib
+
+    executor_class = getattr(importlib.import_module(module), class_name)
+
+    assert executor_class.sends_turn_request_to_model(object()) is expected
+
+
+@pytest.mark.parametrize(
+    ("module", "class_name", "harness"),
+    [
+        ("omnigent.inner.claude_sdk_executor", "ClaudeSDKExecutor", "claude-sdk"),
+        ("omnigent.inner.codex_executor", "CodexExecutor", "codex"),
+        ("omnigent.inner.pi_executor", "PiExecutor", "pi"),
+        ("omnigent.inner.openai_agents_sdk_executor", "OpenAIAgentsSDKExecutor", "openai-agents"),
+    ],
+)
+def test_executors_that_drop_binary_files_match_the_server_list(
+    module: str, class_name: str, harness: str
+) -> None:
+    """The runner's estimate and the server's attachment list agree on dropped files."""
+    import importlib
+
+    from omnigent.inner.native_attachments import TEXT_FILE_ONLY_HARNESSES
+
+    executor_class = getattr(importlib.import_module(module), class_name)
+
+    assert executor_class.inlines_text_files_only(object()) is (
+        harness in TEXT_FILE_ONLY_HARNESSES
+    )
+
+
+@pytest.mark.asyncio
+async def test_turn_breakdown_counts_tool_traffic_an_executor_keeps_itself() -> None:
+    """History holds the tool calls a retained session ran, never ones a fresh one was not sent."""
+    import asyncio
+
+    from omnigent.inner.executor import MockExecutor, TurnCancelled
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    class _SessionExecutor(MockExecutor):
+        """Keeps its own context like Codex or Pi; *fresh* is what it reports."""
+
+        fresh = True
+
+        def started_fresh_context(self, session_key: str) -> bool:
+            return self.fresh
+
+    def tool_round(call_id: str) -> list[dict[str, Any]]:
+        return [
+            {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": call_id, "output": "o" * 4_000},
+        ]
+
+    executor = _SessionExecutor()
+    assert not executor.replays_tool_history()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+
+    async def turn(history: list[dict[str, Any]]) -> tuple[int, int]:
+        executor.enqueue_response("ok")
+        ctx = TurnContext(
+            response_id="resp_tools", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        )
+        await adapter.run_turn(CreateResponseRequest(model="test-agent", input=history), ctx)
+        assert ctx.context_breakdown is not None
+        return ctx.context_breakdown.history_item_count, ctx.context_breakdown.history_tokens
+
+    def user(text: str) -> dict[str, Any]:
+        return {"type": "message", "role": "user", "content": text}
+
+    first = [user("run it"), *tool_round("c1"), user("and now?")]
+    # A fresh context is seeded from history without its tool traffic.
+    assert await turn(first) == (1, 2)
+
+    second = [
+        *first,
+        {"type": "message", "role": "assistant", "content": "ok"},
+        *tool_round("c2"),
+        user("again"),
+    ]
+    executor.fresh = False
+    # The retained session ran c2 itself; c1 predates it.
+    count, tokens = await turn(second)
+    assert count == 5
+    assert 1_000 < tokens < 2_000
+
+    # A restart seeds a fresh context again, without either call.
+    executor.fresh = True
+    assert (await turn(second))[0] == 3
+
+    # A context started by a turn the user stopped still holds no earlier calls.
+    third = [
+        *second,
+        {"type": "message", "role": "assistant", "content": "ok"},
+        *tool_round("c3"),
+        user("more"),
+    ]
+    executor.enqueue_events([TurnCancelled()])
+    stopped = TurnContext(
+        response_id="resp_stopped", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    await adapter.run_turn(CreateResponseRequest(model="test-agent", input=third), stopped)
+    executor.fresh = False
+    assert (await turn([*third, user("go on")]))[0] == 6
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("preserve_session", [False, True])
 @pytest.mark.parametrize("retryable", [False, True])
 async def test_executor_error_preserves_only_explicitly_reusable_sessions(
@@ -762,9 +920,8 @@ async def test_executor_error_usage_reaches_response_failed(
     conv_id = "conv_err_usage"
     client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
     events: list[_ParsedSSEEvent] = []
-    async with client.stream(
-        "POST", f"/v1/sessions/{conv_id}/events", json=_start_turn_body()
-    ) as response:
+    body = {**_start_turn_body(), "content": [{"type": "input_text", "text": "x" * 400}]}
+    async with client.stream("POST", f"/v1/sessions/{conv_id}/events", json=body) as response:
         async for event in _stream_iter(response):
             events.append(event)
 
@@ -776,7 +933,12 @@ async def test_executor_error_usage_reaches_response_failed(
     assert usage["input_tokens"] == 400
     # The failure is still a failure — the error detail must not be
     # displaced by the usage payload.
-    assert events[-1].data["response"]["error"] is not None
+    error = events[-1].data["response"]["error"]
+    assert error is not None
+    # The request the turn attempted is reported with the failure, sized from
+    # what the adapter handed the executor (400 bytes of message text).
+    assert error["context_breakdown"]["message_tokens"] == 100
+    assert usage["context_breakdown"] == error["context_breakdown"]
 
 
 @pytest.mark.parametrize(

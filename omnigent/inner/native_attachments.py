@@ -206,6 +206,36 @@ def uses_filesystem_delivery(filename: str | None, metadata: object) -> bool:
     return requires_filesystem(filename)
 
 
+# Harnesses whose model request has no file channel: an inline ``input_file``
+# reaches the model as message text when it is text, and is dropped otherwise.
+TEXT_FILE_ONLY_HARNESSES = frozenset({"codex", "pi"})
+
+
+def inline_file_is_text(media_type: str) -> bool:
+    """
+    Whether a text-file-only harness passes an inline file of this type on.
+
+    :param media_type: The ``data:`` URI's media type, e.g. ``"application/pdf"``.
+    :returns: True for ``text/*``; other files are dropped before the request.
+    """
+    return media_type.startswith("text/")
+
+
+def attachment_is_inlined(filename: str | None, metadata: object, *, native: bool = False) -> bool:
+    """
+    Whether an attachment's bytes go into the model prompt rather than a workspace file.
+
+    A native harness hands every attachment to its CLI as a file path; other
+    harnesses inline each upload unless it is delivered as a file.
+
+    :param filename: The stored filename, e.g. ``"chart.png"``.
+    :param metadata: The file's ``source_metadata`` or its content block.
+    :param native: The session runs a native (terminal) harness.
+    :returns: True when the payload is sent inline to the model.
+    """
+    return not native and not uses_filesystem_delivery(filename, metadata)
+
+
 def filesystem_attachment_capability(filenames: Iterable[str | None]) -> str:
     """
     Runtime capability needed to deliver these filesystem attachments.

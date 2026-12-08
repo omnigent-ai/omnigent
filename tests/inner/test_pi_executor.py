@@ -7208,6 +7208,45 @@ def test_settled_requested_abort_that_compacted_evicts_session() -> None:
     _run(_test())
 
 
+def test_started_fresh_context_is_true_only_for_a_process_first_prompt() -> None:
+    """A new Pi process is seeded from replayed history; later prompts reuse its context."""
+
+    async def _test() -> None:
+        executor, _rpc = _session_executor(
+            [*_plain_answer_frames("one"), *_plain_answer_frames("two")]
+        )
+        assert executor.started_fresh_context("never-started")
+
+        await _run_session_turn(executor, "first")
+        assert executor.started_fresh_context(_SESSION_KEY)
+        await _run_session_turn(executor, "second")
+        assert not executor.started_fresh_context(_SESSION_KEY)
+
+    _run(_test())
+
+
+def test_a_turn_that_fails_before_its_prompt_started_no_context() -> None:
+    """A turn that ends before Pi builds its prompt does not report the last one's fresh start."""
+
+    async def _test() -> None:
+        executor, _rpc = _session_executor(_plain_answer_frames("one"))
+        await _run_session_turn(executor, "first")
+        assert executor.started_fresh_context(_SESSION_KEY)
+
+        messages = [{"role": "user", "content": "again", "session_id": _SESSION_KEY}]
+        events = [
+            event
+            async for event in executor.run_turn(
+                messages, [], "system", ExecutorConfig(extra={"reasoning_effort": "bogus"})
+            )
+        ]
+
+        assert [type(event) for event in events] == [ExecutorError]
+        assert not executor.started_fresh_context(_SESSION_KEY)
+
+    _run(_test())
+
+
 def test_prompt_that_never_reaches_pi_keeps_interruption_marker_pending() -> None:
     """A follow-up whose prompt fails before Pi receives it leaves the marker for the next."""
 

@@ -25,6 +25,7 @@ from typing import Any
 from fastapi import Response
 
 from omnigent.debug_logging import phase_scope
+from omnigent.entities.context_breakdown import TurnContextBreakdown
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
@@ -58,6 +59,7 @@ from omnigent.native.input_diagnostics import (
     log_input_event,
 )
 from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.runtime.context_breakdown import build_turn_context_breakdown
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
@@ -233,6 +235,9 @@ class ExecutorAdapter(HarnessApp):
         self._harness_label = harness_label
         # Lazily-constructed inner executor, reused across turns for the conversation lifetime.
         self._executor: Executor | None = None
+        # Tool calls in the history an executor started its current context from; an
+        # executor that is not replayed tool history never received them.
+        self._unsent_tool_call_ids: frozenset[str] = frozenset()
         # Per-turn turn context. The stable tool/elicitation/policy bridges read this at call
         # time so MCP handlers that closure-captured the bridge on turn 1 dispatch into the
         # current turn's ctx, not turn 1's dead ctx.
@@ -296,6 +301,50 @@ class ExecutorAdapter(HarnessApp):
         config = ExecutorConfig(model=request.model_override, extra=extra)
         tools = _normalize_tool_schemas(request.tools or [])
         system_prompt = request.instructions or ""
+        reports_breakdown = executor.sends_turn_request_to_model()
+        fresh_context_pending = False
+        fresh_context_noted = False
+        if reports_breakdown:
+            ctx.context_breakdown = await asyncio.to_thread(
+                _turn_context_breakdown,
+                request.input,
+                system_prompt,
+                tools,
+                executor,
+                messages,
+                unsent_tool_call_ids=self._unsent_tool_call_ids,
+            )
+
+        def _note_fresh_context() -> bool:
+            """Record the tool calls a context this turn started was seeded without."""
+            if not reports_breakdown or executor.replays_tool_history():
+                return False
+            if not executor.started_fresh_context(self._session_key):
+                return False
+            self._unsent_tool_call_ids = _tool_call_ids(request.input)
+            return True
+
+        async def _refine_breakdown() -> None:
+            """Re-estimate from what the executor reports it actually sent."""
+            nonlocal fresh_context_noted
+            fresh_context_noted = True
+            started_fresh = _note_fresh_context()
+            if not reports_breakdown or ctx.context_breakdown is None:
+                return
+            omitted = executor.omitted_history_messages(self._session_key)
+            if not started_fresh and not omitted:
+                return
+            ctx.context_breakdown = await asyncio.to_thread(
+                _turn_context_breakdown,
+                request.input,
+                system_prompt,
+                tools,
+                executor,
+                messages,
+                omitted,
+                unsent_tool_call_ids=self._unsent_tool_call_ids,
+            )
+
         # Install stable bridges once on first use — the SDK closure-captures them from the first
         # turn; per-turn rebinding would leave later tool calls dispatching into a dead ctx.
         if getattr(executor, "_tool_executor", None) is None:
@@ -418,6 +467,9 @@ class ExecutorAdapter(HarnessApp):
                     )
 
                 response_text: str | None = None
+                # A turn that ends without a terminal event (a stop) may still have
+                # started a context; the finally below records it then.
+                fresh_context_pending = True
                 turn_events = executor.run_turn(
                     messages=messages,
                     tools=tools,
@@ -497,6 +549,9 @@ class ExecutorAdapter(HarnessApp):
 
                                 record_llm_usage(agent_span, event.usage)
                     # --- End tracing ---
+                    if isinstance(event, TurnComplete | ExecutorError):
+                        # The executor knows what it replayed only once it built its prompt.
+                        await _refine_breakdown()
                     self._translate_event(event, ctx)
                     if isinstance(event, TurnComplete):
                         log_input_event(
@@ -627,6 +682,9 @@ class ExecutorAdapter(HarnessApp):
                 agent_span = None
             raise
         finally:
+            if fresh_context_pending and not fresh_context_noted:
+                with contextlib.suppress(Exception):
+                    _note_fresh_context()
             # Cancel the injection watcher (long-polls a queue; cancellation is the only way out).
             injection_watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1812,6 +1870,61 @@ def _extract_injection_content(
     if isinstance(content, str):
         return content
     return _join_text_blocks(content) if isinstance(content, list) else ""
+
+
+def _tool_call_ids(input_value: str | list[dict[str, Any]]) -> frozenset[str]:
+    """The ``call_id`` of every tool call and output in a turn's input."""
+    if not isinstance(input_value, list):
+        return frozenset()
+    return frozenset(
+        call_id
+        for item in input_value
+        if item.get("type") in ("function_call", "function_call_output")
+        and isinstance(call_id := item.get("call_id"), str)
+    )
+
+
+def _turn_context_breakdown(
+    input_value: str | list[dict[str, Any]],
+    system_prompt: str,
+    tools: list[dict[str, Any]],
+    executor: Executor,
+    messages: list[Message],
+    omitted_history: int = 0,
+    *,
+    unsent_tool_call_ids: frozenset[str] = frozenset(),
+) -> TurnContextBreakdown | None:
+    """
+    Estimate what this turn sends the executor; ``None`` if estimation fails.
+
+    An executor that keeps its own session holds the tool calls it ran since
+    its context started, so history is sized with those, but not with the
+    ones in *unsent_tool_call_ids*, which predate that context.
+    """
+    try:
+        if not executor.replays_tool_history() and isinstance(input_value, list):
+            retained = [
+                item
+                for item in input_value
+                if item.get("type") not in ("function_call", "function_call_output")
+                or item.get("call_id") not in unsent_tool_call_ids
+            ]
+            messages = _translate_input_to_messages(
+                retained,
+                include_tool_history=True,
+                preserve_content_blocks=executor.preserves_message_content_blocks(),
+                preserve_empty_initiating_message=executor.preserves_empty_initiating_message(),
+            )
+        return build_turn_context_breakdown(
+            system_prompt=system_prompt,
+            tools=tools,
+            messages=messages,
+            omitted_history=omitted_history,
+            text_files_only=executor.inlines_text_files_only(),
+        )
+    except Exception:
+        _logger.debug("Context breakdown estimate failed", exc_info=True)
+        return None
 
 
 def _translate_input_to_messages(

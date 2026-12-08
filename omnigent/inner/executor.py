@@ -881,6 +881,38 @@ class Executor:
         """Whether the executor can pause and resume its own agent loop between turns."""
         return False
 
+    def sends_turn_request_to_model(self) -> bool:
+        """Whether a turn's instructions, tools and messages make up the model request.
+
+        Off by default: a native harness types the message into its own CLI,
+        which keeps its own context, so a breakdown of the turn would mislead.
+        """
+        return False
+
+    def inlines_text_files_only(self) -> bool:
+        """Whether an inline non-text ``input_file`` (e.g. a PDF) is dropped before the request.
+
+        Matches :data:`~omnigent.inner.native_attachments.TEXT_FILE_ONLY_HARNESSES`.
+        """
+        return False
+
+    def started_fresh_context(self, session_key: str) -> bool:  # noqa: ARG002 — default; executors that keep a session override
+        """Whether the session's last turn seeded a new model context from history.
+
+        Only asked of executors that are not replayed tool history: a fresh
+        context then holds none of the earlier tool calls. True by default, for
+        an executor that keeps nothing between turns.
+        """
+        return True
+
+    def omitted_history_messages(self, session_key: str) -> int:  # noqa: ARG002 — default; subclasses that trim override
+        """Oldest prior messages the session's model context does not hold.
+
+        Non-zero when a restarted session replayed only the newest history that
+        fit its budget, e.g. ``12``.
+        """
+        return 0
+
     def close_timeout(self) -> float:
         """Budget in seconds for background resource cleanup."""
         return 3.0
@@ -910,6 +942,9 @@ class MockExecutor(Executor):
         executor.enqueue_tool_call("sql_query", {"query": "SELECT 1"})
         executor.enqueue_response("Done.")
     """
+
+    def sends_turn_request_to_model(self) -> bool:
+        return True
 
     def __init__(self) -> None:
         self._turns: list[list[ExecutorEvent]] = []

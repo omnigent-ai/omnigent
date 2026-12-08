@@ -65,7 +65,7 @@ from omnigent.harnesses.pi_native.credentials import (
     global_pi_agent_dir,
 )
 from omnigent.inner.agent_env import clean_agent_env
-from omnigent.inner.native_attachments import parse_data_uri
+from omnigent.inner.native_attachments import inline_file_is_text, parse_data_uri
 from omnigent.inner.pi_settings import PI_CONTEXT_FILE_NAMES
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.models import model_catalog
@@ -1488,6 +1488,8 @@ class _PiSessionState:
     # so an unchanged effort costs no RPC and a changed one is applied live.
     applied_thinking: str | None = None
     _has_sent_prompt: bool = False
+    # Whether the last turn was this process's first, seeded from replayed history.
+    last_turn_was_first: bool = True
     # Set once the current prompt has been aborted; cleared once Pi accepts the next prompt.
     abort_requested: bool = False
 
@@ -1689,7 +1691,7 @@ def _split_pi_prompt(blocks: list[_JsonObject]) -> tuple[str, list[dict[str, str
             file_data = block.get("file_data") or ""
             if isinstance(file_data, str) and file_data.startswith("data:"):
                 parsed = parse_data_uri(file_data)
-                if not parsed.mime_type.startswith("text/"):
+                if not inline_file_is_text(parsed.mime_type):
                     logger.warning(
                         "Pi harness: skipping non-text input_file (%s) — Pi "
                         "cannot consume binary attachments inline.",
@@ -2400,6 +2402,16 @@ class PiExecutor(Executor):
     def supports_tool_calling(self) -> bool:
         return True
 
+    def sends_turn_request_to_model(self) -> bool:
+        return True
+
+    def inlines_text_files_only(self) -> bool:
+        return True
+
+    def started_fresh_context(self, session_key: str) -> bool:
+        state = self._session_states.get(session_key)
+        return state is None or state.last_turn_was_first
+
     def handles_tools_internally(self) -> bool:
         return True
 
@@ -3085,6 +3097,9 @@ class PiExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
+        if (existing := self._session_states.get(self._session_key(messages))) is not None:
+            # Until this turn builds its prompt, it has seeded no context.
+            existing.last_turn_was_first = False
         if self._gateway:
             try:
                 await self._get_gateway_token(before_turn=True)
@@ -3122,6 +3137,8 @@ class PiExecutor(Executor):
         # so we only send the latest user message.
         state = self._session_states.get(session_key)
         is_first_turn = state is not None and not state._has_sent_prompt
+        if state is not None:
+            state.last_turn_was_first = is_first_turn
 
         prompt = _build_pi_prompt(
             messages,

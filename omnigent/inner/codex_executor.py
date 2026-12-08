@@ -62,6 +62,7 @@ from omnigent.harnesses.codex_egress import (
     is_connection_retry,
 )
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
+from omnigent.inner.native_attachments import inline_file_is_text
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.models import model_catalog
 from omnigent.models.codex_model_vocabulary import (
@@ -2795,7 +2796,7 @@ def _to_codex_input_items(
                 try:
                     meta, b64 = file_data.split(",", 1)
                     mime = meta.split(";")[0].replace("data:", "")
-                    if not mime.startswith("text/"):
+                    if not inline_file_is_text(mime):
                         continue  # binary files (PDF, etc.) can't be inlined as text
                     text = base64.b64decode(b64).decode("utf-8", errors="replace")
                 except Exception:  # noqa: BLE001
@@ -3107,6 +3108,8 @@ class _CodexAppServerSession:
         self._starting = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self.thread_id: str | None = None
+        # Whether the last turn started a thread, seeded from replayed history.
+        self.last_turn_started_thread = True
         self.active_turn_id: str | None = None
         # Last requested override on this thread; None means its original default.
         self._applied_effort: str | None = None
@@ -4036,6 +4039,7 @@ class _CodexAppServerSession:
         native_forwarder_health.note_post_success()
 
         is_new_thread = self.thread_id is None
+        self.last_turn_started_thread = is_new_thread
         if is_new_thread:
             params: CodexParams = {
                 "approvalPolicy": "never",
@@ -5319,6 +5323,17 @@ class CodexExecutor(Executor):
     def supports_tool_calling(self) -> bool:
         return True
 
+    def sends_turn_request_to_model(self) -> bool:
+        return True
+
+    def inlines_text_files_only(self) -> bool:
+        return True
+
+    def started_fresh_context(self, session_key: str) -> bool:
+        state = self._session_states.get(session_key)
+        app_session = state.app_session if state is not None else None
+        return getattr(app_session, "last_turn_started_thread", True)
+
     def handles_tools_internally(self) -> bool:
         return True
 
@@ -5463,6 +5478,10 @@ class CodexExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
+        existing = self._session_states.get(_session_key(messages))
+        if existing is not None and existing.app_session is not None:
+            # Until this turn reaches its thread, it has started none.
+            existing.app_session.last_turn_started_thread = False
         cfg = config or ExecutorConfig()
         binary_identity = _codex_binary_identity(self._codex_path)
         if self._signer_backed and (
