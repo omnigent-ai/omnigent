@@ -699,6 +699,7 @@ async def test_filter_routes_bind_capabilities_lanes_and_counts(
     [
         "plain",
         "malformed",
+        "custom",
         "yours",
         "needs",
         "legacy",
@@ -785,6 +786,17 @@ async def test_kind_grouping_pages_counts_and_gates(
             actor=ticket_store.EventActor(user_id=ALICE),
         )
         seeds.append((ticket, "feature" if kind == "feature" else None, False))
+    if scenario == "custom":
+        rules["kinds"].append({"id": "incident", "name": "Incident"})
+        configured = await board.client.patch(
+            settings_path + "/settings", headers=AS_ALICE, json={"work_rules": rules}
+        )
+        assert configured.status_code == 200, configured.text
+        unclassified = seeds[-2][0]
+        await call(
+            "PATCH", "/" + unclassified.id, add_labels=[{"key": "kind", "value": "incident"}]
+        )
+        seeds[-2] = (store.get_ticket(board.project, unclassified.id), "incident", False)
     if scenario == "malformed":
         with store._session_immediate("seed_legacy_kind_metadata") as session:
             row = session.get(SqlProject, (0, board.project))
@@ -830,6 +842,8 @@ async def test_kind_grouping_pages_counts_and_gates(
         {"value": "feature", "label": "Enhancement"},
         {"value": "", "no_value": True},
     ]
+    if scenario == "custom":
+        expected_lanes.insert(-1, {"value": "incident", "label": "Incident"})
     assert lanes["lanes"] == expected_lanes
     action = (
         {"owner": BOB} if scenario == "yours" else {"needs": "you"} if scenario == "needs" else {}

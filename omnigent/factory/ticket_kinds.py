@@ -26,12 +26,9 @@ def is_kind_id(value: str) -> bool:
 
 
 def project_kinds(config: Mapping[str, Any]) -> frozenset[str]:
-    """Ids from kind entries (or legacy strings), with defaults when absent."""
-    settings = config.get("factory")
-    values = settings.get("kinds", DEFAULT_KINDS) if isinstance(settings, dict) else DEFAULT_KINDS
-    if not isinstance(values, (list, tuple)):
-        return frozenset()
-    identifiers = (value.get("id") if isinstance(value, Mapping) else value for value in values)
-    return frozenset(
-        value for value in identifiers if isinstance(value, str) and is_kind_id(value)
-    )
+    """Effective validated kind IDs; invalid stored rules project no kind."""
+    # The policy validator imports this module's identifier rules.
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.work_rules import project_work_rules
+
+    return frozenset(kind.id for kind in project_work_rules(factory_settings(config)).kinds)
