@@ -42,6 +42,7 @@ from omnigent.entities.project import (
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIAL_HEADER,
     token_bound_runner_id,
 )
 from omnigent.runtime import user_session_stream
@@ -58,6 +59,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.assistant_support import bind_runner
 from tests.server.helpers import build_agent_bundle
 
 ALICE = "alice@example.com"
@@ -83,6 +85,21 @@ def project_agents(db_uri: str, tmp_path: Path) -> SqlAlchemyAgentStore:
 def _as_user(user: str) -> dict[str, str]:
     """Header identifying the requesting user under header auth."""
     return {"X-Forwarded-Email": user}
+
+
+def _as_agent(db_uri: str, session_id: str) -> dict[str, str]:
+    """Headers of a current runner's request as *session_id*, which the server verifies.
+
+    The session is bound to a runner of its own, whose token and the session's credential
+    ride with the source header.
+    """
+    token = f"runner-{session_id}"
+    credential = bind_runner(SqlAlchemyConversationStore(db_uri), session_id, token)
+    return {
+        ORCHESTRATION_SOURCE_HEADER: session_id,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+        SESSION_CREDENTIAL_HEADER: credential,
+    }
 
 
 @pytest.fixture()
@@ -339,12 +356,14 @@ async def test_mandate_size_is_bounded(project_client: httpx.AsyncClient) -> Non
     assert (await project_client.get(path)).json()["mandate"] == fits
 
 
-async def test_agents_cannot_set_or_change_a_mandate(project_client: httpx.AsyncClient) -> None:
+async def test_agents_cannot_set_or_change_a_mandate(
+    project_client: httpx.AsyncClient, db_uri: str
+) -> None:
     """The sessions a mandate bounds can still rename a project, but not rewrite its mandate."""
     created = (
         await project_client.post("/v1/projects", json={"name": "P", "mandate": "Stay in docs/."})
     ).json()
-    agent = {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    agent = _as_agent(db_uri, created["main_session_id"])
     path = f"/v1/projects/{created['id']}"
     refused = await project_client.patch(path, json={"mandate": "Anything goes."}, headers=agent)
     assert refused.status_code == 403
@@ -376,13 +395,14 @@ async def test_session_snapshot_returns_the_mandate_only_on_request(
 
 async def test_agent_proposals_wait_for_the_owner_before_reaching_any_session(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """An agent can propose a mandate addition, but only the owner can apply it."""
     created = (
         await project_client.post("/v1/projects", json={"name": "P", "mandate": "Stay in docs/."})
     ).json()
     source = created["main_session_id"]
-    agent = {ORCHESTRATION_SOURCE_HEADER: source}
+    agent = _as_agent(db_uri, source)
     base = f"/v1/projects/{created['id']}/mandate/proposals"
     proposed = await project_client.post(
         base, json={"text": "  Attach a video to every change.  "}, headers=agent
@@ -419,13 +439,14 @@ async def test_agent_proposals_wait_for_the_owner_before_reaching_any_session(
 
 async def test_replacement_proposals_show_their_target_apply_on_accept_and_go_stale(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """Agents propose section and whole-text replacements; only fresh ones can be accepted."""
     mandate = "# Rules\n\n## Push\n\nAsk first.\n\n## Git\n\nTrailer."
     created = (
         await project_client.post("/v1/projects", json={"name": "P", "mandate": mandate})
     ).json()
-    agent = {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    agent = _as_agent(db_uri, created["main_session_id"])
     base = f"/v1/projects/{created['id']}/mandate/proposals"
     section = await project_client.post(
         base,
@@ -502,11 +523,12 @@ async def test_mandate_proposals_are_bounded(project_client: httpx.AsyncClient) 
 
 async def test_agents_create_and_edit_their_own_identities_but_not_the_owners(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """Agent-made identities apply at once and stay agent-editable; owner-made ones do not."""
     created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
     source = created["main_session_id"]
-    agent = {ORCHESTRATION_SOURCE_HEADER: source}
+    agent = _as_agent(db_uri, source)
     identities = f"/v1/projects/{created['id']}/identities"
     pm = await project_client.post(
         identities, json={"name": " PM ", "instructions": "You own the roadmap."}, headers=agent
@@ -587,6 +609,7 @@ async def test_only_the_owner_edits_the_leads_charter_and_only_the_lead_reads_it
 
 async def test_the_owner_routes_events_to_a_persona_and_can_remove_the_lead(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """Routing defaults to the Lead, follows the owner's choice, then the first persona."""
     created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
@@ -595,7 +618,7 @@ async def test_the_owner_routes_events_to_a_persona_and_can_remove_the_lead(
     assert created["router"] == lead
     pm = (await project_client.post(f"{project}/identities", json={"name": "PM"})).json()
     qa = (await project_client.post(f"{project}/identities", json={"name": "QA"})).json()
-    agent = {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    agent = _as_agent(db_uri, created["main_session_id"])
     refused = await project_client.put(
         f"{project}/routing", json={"router_identity_id": qa["id"]}, headers=agent
     )
@@ -628,7 +651,7 @@ async def test_the_owner_routes_events_to_a_persona_and_can_remove_the_lead(
         patched = await project_client.patch(
             f"{project}/tickets/{ticket['id']}",
             json=kind,
-            headers={ORCHESTRATION_SOURCE_HEADER: session_id},
+            headers=_as_agent(db_uri, session_id),
         )
         assert patched.status_code == status, (session_id, patched.text)
     # The router's own comment is for the owner and isn't routed back to it.
@@ -636,7 +659,7 @@ async def test_the_owner_routes_events_to_a_persona_and_can_remove_the_lead(
         posted = await project_client.post(
             f"{project}/tickets/{ticket['id']}/comments",
             json={"text": f"note from {session_id[:8]}"},
-            headers={ORCHESTRATION_SOURCE_HEADER: session_id},
+            headers=_as_agent(db_uri, session_id),
         )
         assert posted.status_code == 201, posted.text
     comments = (
@@ -667,10 +690,11 @@ async def test_the_owner_routes_events_to_a_persona_and_can_remove_the_lead(
 
 async def test_agents_open_an_identitys_one_session_but_cannot_edit_it(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """Delegating to an owner-made identity reuses the session it started with."""
     created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
-    agent = {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    agent = _as_agent(db_uri, created["main_session_id"])
     identities = f"/v1/projects/{created['id']}/identities"
     pm = (
         await project_client.post(identities, json={"name": "PM", "instructions": "Plan."})
@@ -947,7 +971,10 @@ async def test_a_comment_ccing_a_persona_reaches_only_that_personas_session(
 
 
 async def test_review_routes_worker_and_reviewer_and_binds_approval_to_a_commit(
-    project_client: httpx.AsyncClient, project_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
 ) -> None:
     """Entering Review hands off to the Reviewer; comments route both ways; approval is gated."""
     from omnigent.server.routes import project_tickets
@@ -979,8 +1006,8 @@ async def test_review_routes_worker_and_reviewer_and_binds_approval_to_a_commit(
     worker = (
         await project_client.post(identities, json={"name": "Builder", "instructions": "b"})
     ).json()["active_session_id"]
-    as_reviewer = {ORCHESTRATION_SOURCE_HEADER: reviewer}
-    as_worker = {ORCHESTRATION_SOURCE_HEADER: worker}
+    as_reviewer = _as_agent(db_uri, reviewer)
+    as_worker = _as_agent(db_uri, worker)
     tickets = f"/v1/projects/{created['id']}/tickets"
     stages = (await project_client.get(f"{tickets}/stages")).json()["stages"]
     review_stage = {"id": "code_review", "name": "Code review"}
@@ -1134,6 +1161,7 @@ async def test_review_routing_follows_the_projects_own_review_stage(
     monkeypatch: pytest.MonkeyPatch,
     review_stage: dict[str, str],
     pick: str | None,
+    db_uri: str,
 ) -> None:
     """A review stage with any ID hands tickets to the Reviewer, and comments relay both ways."""
     settle = _capture_deliveries(project_app, monkeypatch)
@@ -1161,7 +1189,7 @@ async def test_review_routing_follows_the_projects_own_review_stage(
     assert staged.json()["pinned_review_stage_id"] == pick
     ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
     path = f"{tickets}/{ticket['id']}"
-    as_worker = {ORCHESTRATION_SOURCE_HEADER: worker}
+    as_worker = _as_agent(db_uri, worker)
     await project_client.post(f"{path}/sessions", json={"session_id": worker}, headers=as_worker)
     head = "a" * 40
 
@@ -1176,7 +1204,7 @@ async def test_review_routing_follows_the_projects_own_review_stage(
     await project_client.post(
         f"{path}/comments",
         json={"text": "blocking: off-by-one"},
-        headers={ORCHESTRATION_SOURCE_HEADER: reviewer},
+        headers=_as_agent(db_uri, reviewer),
     )
     [(session, to_worker)] = await settle()
     assert session == worker and "off-by-one" in to_worker
@@ -1186,7 +1214,10 @@ async def test_review_routing_follows_the_projects_own_review_stage(
 
 
 async def test_the_reviewers_comment_reaches_the_assignee_when_no_worker_is_linked(
-    project_client: httpx.AsyncClient, project_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
 ) -> None:
     """A role that filed its own ticket gets the verdict; a linked worker still comes first."""
     settle = _capture_deliveries(project_app, monkeypatch)
@@ -1203,8 +1234,8 @@ async def test_the_reviewers_comment_reaches_the_assignee_when_no_worker_is_link
         f"{tickets}/stages", json={"stages": [*stages[:2], review_stage, *stages[2:]]}
     )
     assert staged.status_code == 200, staged.text
-    as_builder = {ORCHESTRATION_SOURCE_HEADER: sessions["Builder"]}
-    as_reviewer = {ORCHESTRATION_SOURCE_HEADER: sessions["Reviewer"]}
+    as_builder = _as_agent(db_uri, sessions["Builder"])
+    as_reviewer = _as_agent(db_uri, sessions["Reviewer"])
     filed = await project_client.post(
         tickets,
         json={"title": "Fix it", "labels": [{"key": "assignee", "value": "builder"}]},
@@ -1230,7 +1261,7 @@ async def test_the_reviewers_comment_reaches_the_assignee_when_no_worker_is_link
     linked = await project_client.post(
         f"{path}/sessions",
         json={"session_id": sessions["Helper"]},
-        headers={ORCHESTRATION_SOURCE_HEADER: sessions["Helper"]},
+        headers=_as_agent(db_uri, sessions["Helper"]),
     )
     assert linked.status_code in (200, 201), linked.text
     await project_client.post(f"{path}/comments", json={"text": "Approved"}, headers=as_reviewer)
@@ -1286,7 +1317,7 @@ async def test_a_persons_copy_of_the_lead_or_a_role_never_takes_comments_meant_f
     posted = await project_client.post(
         f"{path}/comments",
         json={"text": "Here's the plan."},
-        headers={ORCHESTRATION_SOURCE_HEADER: copy.id},
+        headers=_as_agent(db_uri, copy.id),
     )
     assert posted.status_code == 201, posted.text
     await settle()
@@ -1329,7 +1360,7 @@ async def test_a_comment_passes_over_a_session_that_is_no_role_and_not_linked(
     posted = await project_client.post(
         f"{path}/comments",
         json={"text": "A thought."},
-        headers={ORCHESTRATION_SOURCE_HEADER: passerby.id},
+        headers=_as_agent(db_uri, passerby.id),
     )
     assert posted.status_code == 201, posted.text
     await settle()
@@ -1361,7 +1392,7 @@ async def test_a_copy_that_asked_the_open_question_still_gets_the_answer(
             "labels": [{"key": "needs-human", "value": "Which option?"}],
             "comment": "Which option should I take?",
         },
-        headers={ORCHESTRATION_SOURCE_HEADER: copy.id},
+        headers=_as_agent(db_uri, copy.id),
     )
     assert asked.status_code == 200, asked.text
     await settle()
@@ -1374,7 +1405,10 @@ async def test_a_copy_that_asked_the_open_question_still_gets_the_answer(
 
 
 async def test_a_board_without_a_review_stage_says_so_until_one_is_picked(
-    project_client: httpx.AsyncClient, project_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
 ) -> None:
     """No stage reads as review: nothing is handed off, and the pick saves, keeps and clears."""
     settle = _capture_deliveries(project_app, monkeypatch)
@@ -1394,7 +1428,7 @@ async def test_a_board_without_a_review_stage_says_so_until_one_is_picked(
     assert (await project_client.put(stages, json={"stages": board})).status_code == 200
     assert (await project_client.get(stages)).json()["review_stage_id"] is None
     ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
-    as_worker = {ORCHESTRATION_SOURCE_HEADER: worker}
+    as_worker = _as_agent(db_uri, worker)
     moved = await project_client.patch(
         f"{tickets}/{ticket['id']}", json={"stage_id": "qa"}, headers=as_worker
     )
@@ -2266,6 +2300,7 @@ async def test_side_chats_of_the_lead_and_a_persona_carry_the_role_but_not_hold_
 
 async def test_the_server_refuses_coordination_from_a_role_side_chat(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """A side chat of the Lead or a persona gets 403 on coordination writes; reads still work."""
     created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
@@ -2275,14 +2310,14 @@ async def test_the_server_refuses_coordination_from_a_role_side_chat(
             f"{project}/identities", json={"name": "PM", "instructions": "Plan."}
         )
     ).json()
-    lead = {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    lead = _as_agent(db_uri, created["main_session_id"])
     ticket = await project_client.post(f"{project}/tickets", json={"title": "T"}, headers=lead)
     assert ticket.status_code == 201, ticket.text
     ticket_path = f"{project}/tickets/{ticket.json()['id']}"
     for source in (created["main_session_id"], pm["active_session_id"]):
         fork = await project_client.post(f"/v1/sessions/{source}/fork", json={"side_chat": True})
         assert fork.status_code == 201, fork.text
-        side = {ORCHESTRATION_SOURCE_HEADER: fork.json()["id"]}
+        side = _as_agent(db_uri, fork.json()["id"])
         for method, path, body in (
             ("POST", f"{project}/tickets", {"title": "Mine"}),
             ("PATCH", ticket_path, {"stage_id": "done"}),
@@ -2433,6 +2468,7 @@ async def test_only_the_owner_lists_the_reviewer_personas(
 
 async def test_a_listed_second_reviewer_persona_sets_and_clears_approved(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """The owner's reviewer list lets a second persona approve; everyone else stays refused."""
     created = (await project_client.post("/v1/projects", json={"name": "Two reviewers"})).json()
@@ -2450,7 +2486,7 @@ async def test_a_listed_second_reviewer_persona_sets_and_clears_approved(
     builder = await persona("Builder")
 
     def as_session(identity: dict[str, Any]) -> dict[str, str]:
-        return {ORCHESTRATION_SOURCE_HEADER: identity["active_session_id"]}
+        return _as_agent(db_uri, identity["active_session_id"])
 
     ticket = (await project_client.post(f"{path}/tickets", json={"title": "Change"})).json()
     ticket_path = f"{path}/tickets/{ticket['id']}"
@@ -2487,6 +2523,7 @@ async def test_a_listed_second_reviewer_persona_sets_and_clears_approved(
 
 async def test_a_listed_reviewers_own_comment_keeps_its_approval_and_it_may_set_kind(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """A listed reviewer citing another commit keeps its approval; a worker's comment clears it."""
     created = (await project_client.post("/v1/projects", json={"name": "Cited SHAs"})).json()
@@ -2506,7 +2543,7 @@ async def test_a_listed_reviewers_own_comment_keeps_its_approval_and_it_may_set_
     assert (await project_client.patch(path, json={"config": listed})).status_code == 200
 
     def as_session(identity: dict[str, Any]) -> dict[str, str]:
-        return {ORCHESTRATION_SOURCE_HEADER: identity["active_session_id"]}
+        return _as_agent(db_uri, identity["active_session_id"])
 
     ticket = (await project_client.post(f"{path}/tickets", json={"title": "Change"})).json()
     ticket_path = f"{path}/tickets/{ticket['id']}"
