@@ -211,11 +211,21 @@ class WSChannelState:
         the new generation.
     :param inbound_queue: Channel inbound items; see
         :data:`WSInboundItem`.
+    :param max_queue_size: Bound on ``inbound_queue`` when set;
+        ``None`` keeps the historical unbounded queue. When the
+        bound is hit the channel is marked ``overflowed`` and its
+        consumer closes the forward instead of silently dropping
+        bytes.
+    :param overflowed: Set when an inbound frame arrived while
+        ``inbound_queue`` was full; the consumer must close the
+        channel promptly.
     """
 
     loop: asyncio.AbstractEventLoop
     session: RunnerSession
     inbound_queue: asyncio.Queue[WSInboundItem] = field(default_factory=asyncio.Queue)
+    max_queue_size: int | None = None
+    overflowed: bool = False
 
 
 @dataclass
@@ -703,6 +713,7 @@ class TunnelRegistry:
         ch_id: str,
         *,
         session: RunnerSession | None = None,
+        max_queue_size: int | None = None,
     ) -> WSChannelState:
         """Allocate a per-channel state for a tunneled WS attach.
 
@@ -713,6 +724,11 @@ class TunnelRegistry:
             session for ``runner_id`` is this object — guards
             against the runner reconnecting between callsite
             decisions.
+        :param max_queue_size: Bound on the channel's inbound
+            queue when set; ``None`` keeps the unbounded queue.
+            A full bounded queue marks the channel overflowed so
+            its consumer closes the forward rather than silently
+            dropping bytes.
         :returns: A fresh :class:`WSChannelState` registered on the
             session.
         :raises KeyError: If the runner is offline or ``session``
@@ -726,7 +742,12 @@ class TunnelRegistry:
                 raise KeyError(runner_id)
             if ch_id in current.ws_channels:
                 raise ValueError(f"ws ch_id {ch_id!r} already open on runner {runner_id!r}")
-            state = WSChannelState(loop=loop, session=current)
+            state = WSChannelState(
+                loop=loop,
+                session=current,
+                inbound_queue=asyncio.Queue(maxsize=max_queue_size or 0),
+                max_queue_size=max_queue_size,
+            )
             current.ws_channels[ch_id] = state
             return state
 
@@ -795,9 +816,22 @@ class TunnelRegistry:
                 )
                 return False
 
-        return _call_channel_soon_threadsafe(
-            channel, lambda: channel.inbound_queue.put_nowait(item)
-        )
+        def _deliver() -> None:
+            # A full bounded queue marks the channel overflowed
+            # instead of dropping the frame: the consumer closes
+            # the forward on its next read, so a burst can fill
+            # memory no further and no bytes vanish silently.
+            try:
+                channel.inbound_queue.put_nowait(item)
+            except asyncio.QueueFull:
+                channel.overflowed = True
+                _logger.warning(
+                    "ws-channel %s inbound queue full; closing forward",
+                    frame.ch_id,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+
+        return _call_channel_soon_threadsafe(channel, _deliver)
 
     async def send_text(
         self, session: RunnerSession, data: str, *, app_ping_ts: int | None = None
