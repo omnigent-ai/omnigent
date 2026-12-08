@@ -54,6 +54,7 @@ from omnigent.factory.ticket_store import (
     NOTIFICATION_HANDOFF_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
+    NOTIFICATION_ROUTER_PENDING,
     NOTIFICATION_SKIPPED,
     EventActor,
     TicketEvent,
@@ -1108,7 +1109,18 @@ async def test_event_cap_provenance_is_private_and_does_not_route_notifications(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "recovery",
-    ["startup", "idle", "lost-session-batch", "router-inflight", "router-legacy-inflight"],
+    [
+        "startup",
+        "idle",
+        "lost-session-batch",
+        "router-inflight",
+        "router-writer-off",
+        "router-legacy-inflight",
+        "worker-expired",
+        "worker-expired-inflight",
+        "worker-expires-during-delivery",
+        "router-window",
+    ],
 )
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
@@ -1121,14 +1133,28 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     from omnigent.server.startup_inputs import ManagedStartupInputs
 
     monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(notifications, "POLL_SECONDS", 0.01)
     project = board.project()
     lead = board.lead(project)
     legacy_inflight = recovery == "router-legacy-inflight"
-    router_inflight = recovery in ("router-inflight", "router-legacy-inflight")
+    router_inflight = recovery in (
+        "router-inflight",
+        "router-writer-off",
+        "router-legacy-inflight",
+    )
+    worker_inflight = recovery in ("worker-expired-inflight", "worker-expires-during-delivery")
+    extra_worker = board.role(project, "Tester").active_session_id if worker_inflight else None
     if legacy_inflight:
         monkeypatch.setattr(ticket_store, "now_epoch", lambda: 1_800_000_000)
         board.worker._clock = lambda: 1_800_000_000
-    responder = lead if router_inflight else board.session(project)
+    responder = (
+        board.role(project, "Builder").active_session_id
+        if worker_inflight
+        else lead
+        if router_inflight
+        else board.session(project)
+    )
+    assert responder is not None
     ticket = (
         tickets.create_ticket(
             board.factory, board.person(project), title="Mixed-version creation"
@@ -1146,7 +1172,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     attempts: list[str] = []
     duplicate_inputs: list[bool] = []
 
-    async def save_router_input(session: Any, text: str, options: dict[str, Any]) -> None:
+    async def save_input(session: Any, text: str, options: dict[str, Any]) -> None:
         saved = await inputs.enqueue(
             session.id,
             SessionEventInput(
@@ -1166,25 +1192,52 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     async def remote(session: Any, text: str, **options: Any) -> bool | None:
         if session.id == responder:
+            if (
+                recovery
+                in (
+                    "worker-expired",
+                    "worker-expired-inflight",
+                    "worker-expires-during-delivery",
+                    "router-window",
+                )
+                and not attempts
+            ):
+                await save_input(session, text, options)
+                return True
             if router_inflight:
-                await save_router_input(session, text, options)
+                await save_input(session, text, options)
                 claimed.set()
                 await asyncio.Future()
+            return None
+        if worker_inflight and session.id == extra_worker:
+            claimed.set()
+            await allow_recovery.wait()
+            if recovery == "worker-expires-during-delivery":
+                return None
+            await save_input(session, text, options)
+            return True
+        if recovery == "router-window":
             return None
         return await board.sent(session, text, **options)
 
     async def local(session: Any, text: str, **options: Any) -> bool:
         if router_inflight:
-            await save_router_input(session, text, options)
+            await save_input(session, text, options)
         accepted = await other.sent(session, text, **options)
         delivered.set()
         return accepted
 
     writer = FactoryNotifications(
-        board.factory, remote, clock=board.worker._clock, batch_writes_enabled=lambda: True
+        board.factory,
+        remote,
+        clock=board.worker._clock,
+        batch_writes_enabled=lambda: recovery != "router-writer-off",
     )
     receiver = FactoryNotifications(
-        other.factory, local, clock=board.worker._clock, batch_writes_enabled=lambda: True
+        other.factory,
+        local,
+        clock=board.worker._clock,
+        batch_writes_enabled=lambda: recovery not in ("router-inflight", "router-writer-off"),
     )
     original_pass = receiver.run_pass
 
@@ -1197,6 +1250,112 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     monkeypatch.setattr(receiver, "run_pass", scan)
     try:
+        if recovery in (
+            "worker-expired",
+            "worker-expired-inflight",
+            "worker-expires-during-delivery",
+            "router-window",
+        ):
+            # Accepted handoffs must survive expiry and a full page of unrelated router claims.
+            board.comment(
+                project,
+                ticket,
+                "@Builder @Tester please continue" if worker_inflight else "Please continue",
+            )
+            original_settle = board.factory.tickets.set_notification_state
+
+            def crash_settlement(event: Any, state: int, **options: Any) -> bool:
+                if state == NOTIFICATION_AWAITING_WORKER:
+                    raise SQLAlchemyError("Settlement interrupted after input acceptance")
+                return original_settle(event, state, **options)
+
+            if worker_inflight:
+                if recovery == "worker-expires-during-delivery":
+                    pending = board.factory.tickets.first_event(project.id, ticket, "comment")
+                    assert pending is not None and extra_worker is not None
+                    assert board.factory.tickets.set_notification_state(
+                        pending,
+                        NOTIFICATION_HANDOFF_PENDING,
+                        expected=NOTIFICATION_PENDING,
+                        worker_session_ids=[responder, extra_worker],
+                    )
+                writer_task = asyncio.create_task(writer.run_pass())
+                await asyncio.wait_for(claimed.wait(), 2)
+            else:
+                with monkeypatch.context() as fault:
+                    fault.setattr(
+                        board.factory.tickets, "set_notification_state", crash_settlement
+                    )
+                    with pytest.raises(SQLAlchemyError):
+                        await writer.run_pass()
+            pending = board.factory.tickets.first_event(project.id, ticket, "comment")
+            assert pending is not None
+            assert pending.notification_state == NOTIFICATION_HANDOFF_PENDING
+            [saved] = other.conversations.list_pending_inputs(responder)
+            assert saved.id == notifications.delivery_id(pending, responder)
+            if recovery in (
+                "worker-expired",
+                "worker-expired-inflight",
+                "worker-expires-during-delivery",
+            ):
+                receiver._clock = lambda: (
+                    pending.created_at + notifications.PENDING_MAX_AGE_SECONDS
+                )
+                if recovery == "worker-expires-during-delivery":
+                    writer._clock = receiver._clock
+                    allow_recovery.set()
+                    assert writer_task is not None
+                    await asyncio.wait_for(writer_task, 2)
+                    assert other.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+                await original_pass()
+                assert other.sent.to() == []
+                assert other.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
+            else:
+                for number in range(ticket_store.EVENT_PAGE_MAX):
+                    board.comment(project, ticket, f"@Lead update {number}")
+                await writer.run_pass()
+                claimed_routers: list[ticket_store.PendingNotification] = []
+                cursor = None
+                while True:
+                    page = other.factory.tickets.pending_notifications(
+                        [NOTIFICATION_ROUTER_PENDING], after=cursor
+                    )
+                    claimed_routers.extend(page.items)
+                    cursor = page.next_cursor
+                    if cursor is None:
+                        break
+                assert len(claimed_routers) == ticket_store.EVENT_PAGE_MAX
+                assert all(event.ticket_id == ticket for event in claimed_routers)
+            assert other.factory.tickets.awaiting_worker(project.id, ticket, session_id=responder)
+            if recovery == "worker-expired-inflight":
+                allow_recovery.set()
+                assert writer_task is not None
+                await asyncio.wait_for(writer_task, 2)
+                assert extra_worker is not None
+                assert other.factory.tickets.awaiting_worker(
+                    project.id, ticket, session_id=extra_worker
+                )
+                late_reply = other.comment(
+                    project, ticket, "My part is complete.", by=extra_worker
+                )
+                assert late_reply["payload"]["audience"] == "human"
+            reply = other.comment(project, ticket, "The work is complete.", by=responder)
+            assert reply["payload"]["audience"] == "human"
+            recovered = other.factory.tickets.notification_event(pending)
+            assert recovered is not None
+            assert recovered.payload[ticket_store.HANDOFF_PAYLOAD_KEY] == {
+                "pending": [extra_worker] if recovery == "worker-expires-during-delivery" else [],
+                "answered": [extra_worker, responder]
+                if recovery == "worker-expired-inflight"
+                else [responder],
+            }
+            assert not other.factory.tickets.awaiting_worker(
+                project.id, ticket, session_id=responder
+            )
+            stored = other.factory.tickets.get_ticket(project.id, ticket)
+            assert stored is not None and stored.latest_update == "The work is complete."
+            assert len(other.conversations.list_pending_inputs(responder)) == 1
+            return
         if recovery not in ("startup", "router-legacy-inflight"):
             receiver.start(turn_end_enabled=lambda: True)
             await asyncio.wait_for(scanned.wait(), 2)
@@ -1230,7 +1389,11 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         else:
             assert await writer.run_pass()
         assert board.states(project, ticket) == [
-            NOTIFICATION_PENDING if legacy_inflight else NOTIFICATION_HANDOFF_PENDING
+            NOTIFICATION_PENDING
+            if legacy_inflight or recovery == "router-writer-off"
+            else NOTIFICATION_ROUTER_PENDING
+            if router_inflight
+            else NOTIFICATION_HANDOFF_PENDING
         ]
         assert board.sent.turns == []
         if recovery == "lost-session-batch":

@@ -555,9 +555,9 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.factory.ticket_store import (
         NOTIFICATION_BATCH_PENDING,
-        NOTIFICATION_HANDOFF_PENDING,
         NOTIFICATION_PENDING,
         NOTIFICATION_QUEUED,
+        NOTIFICATION_ROUTER_PENDING,
         EventActor,
         notification_batch,
     )
@@ -694,7 +694,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         # An unanswered router delivery retains its retryable claim, excluding a new pair.
         assert (
             factory.tickets.notification_event(through_interface).notification_state
-            == NOTIFICATION_HANDOFF_PENDING
+            == NOTIFICATION_ROUTER_PENDING
         )
         outcome[0] = True
         retry_interface = FactoryNotifications(

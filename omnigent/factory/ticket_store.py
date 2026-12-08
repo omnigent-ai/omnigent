@@ -102,6 +102,7 @@ NOTIFICATION_HANDOFF_PENDING = 6
 NOTIFICATION_DIGEST_PENDING = 7
 NOTIFICATION_BATCH_PENDING = 8
 NOTIFICATION_SINGLETON_PENDING = 9
+NOTIFICATION_ROUTER_PENDING = 10
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
 #: Where an event's payload stores its actor's level cap (see :attr:`EventActor.level_cap`).
 #: Only the store reads and writes it, so no reader of an event's payload sees it.
@@ -123,6 +124,7 @@ NOTIFICATION_STATES = frozenset(
         NOTIFICATION_DIGEST_PENDING,
         NOTIFICATION_BATCH_PENDING,
         NOTIFICATION_SINGLETON_PENDING,
+        NOTIFICATION_ROUTER_PENDING,
     }
 )
 

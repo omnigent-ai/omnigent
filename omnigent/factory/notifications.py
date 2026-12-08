@@ -74,6 +74,7 @@ from omnigent.factory.responder import (
 )
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
+    HANDOFF_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_BATCH_PENDING,
     NOTIFICATION_DIGEST,
@@ -81,6 +82,7 @@ from omnigent.factory.ticket_store import (
     NOTIFICATION_HANDOFF_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
+    NOTIFICATION_ROUTER_PENDING,
     NOTIFICATION_SINGLETON_PENDING,
     NOTIFICATION_SKIPPED,
     NotificationBatch,
@@ -118,8 +120,13 @@ DIGEST_STATES = (
     NOTIFICATION_BATCH_PENDING,
     NOTIFICATION_SINGLETON_PENDING,
 )
+_IMMEDIATE_STATES = (
+    NOTIFICATION_PENDING,
+    NOTIFICATION_HANDOFF_PENDING,
+    NOTIFICATION_ROUTER_PENDING,
+)
 _LANES = (
-    (NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
+    _IMMEDIATE_STATES,
     DIGEST_STATES,
     (NOTIFICATION_DIGEST,),
 )
@@ -376,7 +383,10 @@ class FactoryNotifications:
     async def _expire_unopened(self, events: Sequence[PendingNotification]) -> bool:
         again = False
         for event in events:
-            if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+            if (
+                self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS
+                and event.notification_state != NOTIFICATION_HANDOFF_PENDING
+            ):
                 await self._settle_all([event], NOTIFICATION_SKIPPED)
                 _logger.warning("Expired unopened ticket activity (%d events)", 1)
             else:
@@ -443,8 +453,6 @@ class FactoryNotifications:
                 except Exception:
                     _logger.exception("Could not deliver ticket event %s", event.id)
                     state = None
-                if state is None and self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
-                    state = NOTIFICATION_SKIPPED
                 if state is None:
                     again = True
                 else:
@@ -472,8 +480,8 @@ class FactoryNotifications:
                 self._runtime.tickets.set_notification_state,
                 event,
                 state,
-                expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING)
-                if event.notification_state in (NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING)
+                expected=_IMMEDIATE_STATES
+                if state != NOTIFICATION_SKIPPED and event.notification_state in _IMMEDIATE_STATES
                 else event.notification_state,
             )
 
@@ -740,7 +748,7 @@ class FactoryNotifications:
     async def _event(self, project: Project, event: TicketEvent) -> int | None:
         """Deliver *event*; its new state, or ``None`` while nobody could take it."""
         if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
-            return NOTIFICATION_SKIPPED
+            return await self._expired_handoff(project, event)
         if event.kind in ("created", "comment"):
             coalesced, _ = await self._coalesce_creation(project, event)
             if coalesced:
@@ -762,18 +770,17 @@ class FactoryNotifications:
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             if event.kind == "comment" and event.actor.session_id is None and tier:
                 # Claim router comments too, so a concurrent pair cannot also own them.
-                handoff_started = await asyncio.to_thread(
-                    self._runtime.tickets.set_notification_state,
-                    event,
-                    NOTIFICATION_HANDOFF_PENDING,
-                    expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
-                    worker_session_ids=[
-                        delivery.session.id for delivery in tier if delivery.worker
-                    ]
-                    or None,
-                )
-                if not handoff_started:
-                    return None
+                workers = [delivery.session.id for delivery in tier if delivery.worker]
+                if workers or await asyncio.to_thread(self._batch_writes_enabled):
+                    handoff_started = await asyncio.to_thread(
+                        self._runtime.tickets.set_notification_state,
+                        event,
+                        NOTIFICATION_HANDOFF_PENDING if workers else NOTIFICATION_ROUTER_PENDING,
+                        expected=_IMMEDIATE_STATES,
+                        worker_session_ids=workers or None,
+                    )
+                    if not handoff_started:
+                        return None
             taken: list[_Delivery] = []
             pending = False
             for delivery in tier:
@@ -799,6 +806,26 @@ class FactoryNotifications:
                 worker = person and any(delivery.worker for delivery in taken)
                 return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
         return None
+
+    async def _expired_handoff(self, project: Project, event: TicketEvent) -> int:
+        if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
+            return NOTIFICATION_SKIPPED
+        handoff = event.payload.get(HANDOFF_PAYLOAD_KEY, {})
+        try:
+            for session_id in handoff.get("pending", []):
+                if await asyncio.to_thread(
+                    self._runtime.notification_input_saved,
+                    project,
+                    session_id,
+                    delivery_id(event, session_id),
+                ):
+                    return NOTIFICATION_AWAITING_WORKER
+        except EnvelopeWorkspaceError:
+            raise
+        except (SQLAlchemyError, ValueError, EnvelopeDecodeError, EnvelopeCipherUnavailableError):
+            _logger.warning("Expired handoff receipt unavailable for event %s", event.id)
+            return NOTIFICATION_HANDOFF_PENDING
+        return NOTIFICATION_QUEUED if handoff.get("answered") else NOTIFICATION_SKIPPED
 
     async def _coalesce_creation(
         self, project: Project, event: TicketEvent
@@ -830,7 +857,8 @@ class FactoryNotifications:
         if comment.notification_state != NOTIFICATION_PENDING:
             return (
                 event.kind == "comment"
-                and comment.notification_state != NOTIFICATION_HANDOFF_PENDING,
+                and comment.notification_state
+                not in (NOTIFICATION_HANDOFF_PENDING, NOTIFICATION_ROUTER_PENDING),
                 first_comment,
             )
         if created.notification_state not in (NOTIFICATION_PENDING, NOTIFICATION_DIGEST_PENDING):
@@ -891,8 +919,8 @@ class FactoryNotifications:
             standalone = await asyncio.to_thread(
                 self._runtime.tickets.set_notification_state,
                 comment_event,
-                NOTIFICATION_HANDOFF_PENDING,
-                expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
+                NOTIFICATION_ROUTER_PENDING,
+                expected=(NOTIFICATION_PENDING, NOTIFICATION_ROUTER_PENDING),
             )
             # A committed pair keeps ownership if it beat the standalone claim.
             return not standalone, first_comment
