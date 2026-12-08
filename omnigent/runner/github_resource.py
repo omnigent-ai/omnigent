@@ -366,8 +366,8 @@ def _owner_repo_from_pr_url(url: str | None) -> str | None:
 # Every PR row asks for the host's accounts on each poll, and ``gh auth status`` checks each
 # signed-in host over the network. One listing serves every read for this long.
 _ACCOUNTS_FRESH_SECONDS = 30.0
-# A check that gave no answer (timed out, or a rate-limited ``gh``) keeps the last listing or
-# sign-in gh confirmed for this long, rather than reading as signed out.
+# A check that gave no answer (timed out, or a rate-limited ``gh``) keeps the last listing gh
+# answered for this long, rather than reading as signed out.
 _ACCOUNTS_LAST_GOOD_SECONDS = 600.0
 # The caches' own clock, so a test stepping ``time.monotonic`` for a deadline doesn't age them.
 _accounts_clock = time.monotonic
@@ -398,8 +398,6 @@ _accounts_refreshed = _NO_ACCOUNTS
 # When the last refresh finished, answered or not: one that gave no answer isn't retried
 # until the freshness window has passed again, so a rate-limited gh isn't asked on every read.
 _accounts_refreshed_at: float | None = None
-# When ``gh`` last confirmed a login on each host that its listing leaves out.
-_hosts_confirmed_at: dict[str, float] = {}
 
 
 @dataclass
@@ -459,14 +457,13 @@ def _reporting_accounts_check(
 
 
 def _forget_gh_accounts() -> None:
-    """Drop the cached listing and host sign-ins, so the next read asks ``gh``; for tests."""
+    """Drop the cached listing, so the next read asks ``gh``; for tests."""
     global _accounts_listed, _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
     with _accounts_lock:
         _accounts_listed = None
         _accounts_refreshes = 0
         _accounts_refreshed = _NO_ACCOUNTS
         _accounts_refreshed_at = None
-        _hosts_confirmed_at.clear()
 
 
 def _cached_accounts(max_age: float) -> _AccountsAnswer | None:
@@ -551,23 +548,23 @@ _NO_ANSWER_TEXT = ("rate limit", "timed out", "timeout trying", "i/o timeout", "
 _SIGNED_OUT_TEXT = "not logged in"
 
 
-def _known_account_names(*names: str | None) -> list[str]:
-    """*names* and every host and login the cache knows, longest first."""
+def _known_account_names() -> list[str]:
+    """Every host and login the cached listing names, longest first."""
     with _accounts_lock:
         listed = _accounts_listed
-        known = {*names, *_hosts_confirmed_at}
+    known: set[str | None] = set()
     if listed is not None:
         for account in listed[2]:
             known.update((account.get("host"), account.get("login")))
     return sorted((name.lower() for name in known if name), key=len, reverse=True)
 
 
-def _gh_gave_no_answer(rc: int | None, err: str, *, host: str | None = None) -> bool:
+def _gh_gave_no_answer(rc: int | None, err: str) -> bool:
     """Whether a ``gh`` sign-in check said nothing about the sign-in.
 
     By exit status first: 0 is always an answer, and ``None`` (it timed out, or the deadline
-    was spent) never is. Any other exit is no answer only when its stderr, with the host it
-    named and every host and login known taken out, has gh's, GitHub's or a wrapper's own
+    was spent) never is. Any other exit is no answer only when its stderr, with every host
+    and login the cache knows taken out, has gh's, GitHub's or a wrapper's own
     rate-limit or timeout wording. Anything else, such as "not logged in", is an answer.
     """
     if rc == 0:
@@ -575,7 +572,7 @@ def _gh_gave_no_answer(rc: int | None, err: str, *, host: str | None = None) -> 
     if rc is None:
         return True
     text = err.lower()
-    for name in _known_account_names(host):
+    for name in _known_account_names():
         text = text.replace(name, " ")
     if _SIGNED_OUT_TEXT in text:
         return False
