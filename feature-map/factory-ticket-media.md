@@ -37,8 +37,8 @@ Videos also open from the project's Files view using its existing file viewer.
 From the project's Board, select a completed ticket's card to open its panel.
 When the board groups end stages in a folded **Finished** strip, open that strip
 first. Alternatively, open the direct link,
-`/projects/<project-name>?ticket=<ticket-id>`. Board search results, related-ticket
-links and ticket links in Files also open the same panel. For a completed ticket,
+`/projects/<project-name>?ticket=<ticket-id>`. Toolbar search results (beside the board's
+filters), related-ticket links and ticket links in Files also open the same panel. For a completed ticket,
 each entry point shows the latest final update directly below the description.
 It includes the full Markdown, timestamp and authenticated project
 images or videos. File links use the author's readable session, falling back to

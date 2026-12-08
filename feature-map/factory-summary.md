@@ -15,8 +15,9 @@ the ticket-board prototype's Summary styles using the app's theme colors.
   Summary tab.
   View switches retain an open ticket and role chat. Summary can read beside a
   desktop ticket; its reads pause when an open panel covers it on a phone.
-  Entering a ticket query in Summary opens Board search, preserving the query,
-  remembered Summary section and unrelated URL parameters.
+  Entering a ticket query in Summary opens Board search, whose box sits in the board
+  toolbar beside the filters. The query, remembered Summary section and unrelated URL
+  parameters are preserved.
 - `lazy-reads`: Only the selected Summary section starts reads; hidden insights
   stop polling. Files covering Summary on a phone also pauses its reads without
   losing section controls. Factory and beta availability still gate the entire view.
@@ -53,6 +54,8 @@ the ticket-board prototype's Summary styles using the app's theme colors.
   by default; choose Highlights, Spend breakdown, Insights or Pull requests in Summary sections.
 - Open a project URL with `tab=summary` and optional `section=kpis`,
   `section=highlights`, `section=spend`, `section=insights` or `section=prs`. Unknown sections fall back to KPIs.
+- On desktop, choose Summary and type in **Search tickets**, in the board toolbar
+  beside the filters, to open matching Board results.
 - On a phone, choose Summary, tap the search button (labeled **Search tickets**),
   and enter a query to open matching Board results. Returning to Summary keeps
   its remembered section.
@@ -64,8 +67,8 @@ Preconditions: A Factory-enabled server and a project with beta availability;
 Viewers can read, while Editors can explicitly rebuild recorded PR lists and spend allocations.
 
 - Navigation and direct entry: `web/src/projectHome/FactoryTicketBoard.test.tsx`
-  covers lazy section reads, retained window/details, URL state, Viewer/Editor
-  controls, insight polling/refusal and feature gates.
+  covers lazy section reads, retained window/details, URL state, toolbar search beside
+  the filters, Viewer/Editor controls, insight polling/refusal and feature gates.
 - Highlights and spend breakdown: `web/src/projectHome/FactoryProjectHighlights.test.tsx`
   covers shared windows, actual UTC dates, daily missing values, shared-observer
   refusals, bounded pages and manual-build permissions and 403 refusals.

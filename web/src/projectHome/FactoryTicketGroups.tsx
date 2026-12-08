@@ -17,7 +17,7 @@ import {
   ChevronsRightLeftIcon,
   Rows3Icon,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -137,12 +137,7 @@ export function TicketGroupMenu({
     <DropdownMenu>
       <DropdownMenuTrigger
         aria-label={group ? `Group: ${GROUP_LABELS[group]}` : "Group tickets into lanes"}
-        className={cn(
-          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium whitespace-nowrap ring-1 transition-colors ring-inset focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-          group
-            ? "bg-accent text-foreground ring-foreground/30"
-            : "text-muted-foreground ring-border hover:bg-accent hover:text-foreground",
-        )}
+        className={buttonVariants({ variant: "ghost", size: "sm" })}
       >
         <Rows3Icon className="size-3.5" aria-hidden />
         {group ? `Group: ${GROUP_LABELS[group]}` : "Group"}

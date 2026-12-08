@@ -9,8 +9,8 @@ identity/share pages; edits remain in the existing dialogs.
 - `navigation`: `tab=rules` selects Rules. `rules_section=tools` selects Project
   tools; absent/unknown values select Overview. This key is independent of Summary's
   `section`. View and section links push normal browser history.
-  Header ticket search leaves Rules for Board, removes `tab`, and keeps the other
-  URL parameters, including an open ticket and chat.
+  Ticket search (the board toolbar's, or a phone's header search) leaves Rules for
+  Board, removes `tab`, and keeps the other URL parameters, including an open ticket and chat.
 - `mounted-state`: Board and Summary stay mounted; Rules contents mount on the first
   Rules visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
@@ -46,7 +46,8 @@ identity/share pages; edits remain in the existing dialogs.
 Open an enabled Factory project and select Rules. Read Overview or open Project
 tools. An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
-Use the header ticket search to return to matching tickets on Board.
+Use the ticket search beside the board's filters to return to matching tickets on
+Board. Phones open the same search from the header.
 
 ## Driving it with the repro environment
 

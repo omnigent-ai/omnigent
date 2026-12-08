@@ -127,10 +127,9 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
   const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
-  const [searchParams] = useSearchParams();
-  const replaceSearchParams = useReplaceSearchParams();
-  let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
-  if (pending || error) searchLabel = "Search project";
+  const searchReturnsToBoard = useSearchReturnsToBoard();
+  // Factory's desktop search sits in the board toolbar. Nothing shows until the board is known.
+  const showSearch = !pending && !error && (projectId === null || isMobile);
   let createAction = null;
   if (projectId !== null && canEdit) {
     createAction = (
@@ -148,22 +147,14 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   }
   return (
     <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
-      <ProjectBoardSearch
-        label={searchLabel}
-        factory={projectId !== null}
-        onQueryChange={(query) => {
-          if (
-            projectId !== null &&
-            query.trim() !== "" &&
-            ["summary", "rules"].includes(searchParams.get("tab") ?? "")
-          ) {
-            const next = new URLSearchParams(searchParams);
-            next.delete("tab");
-            replaceSearchParams(next);
-          }
-        }}
-        mobileProjectId={projectId ?? undefined}
-      />
+      {showSearch && (
+        <ProjectBoardSearch
+          label={projectId !== null ? "Search tickets" : "Filter sessions"}
+          factory={projectId !== null}
+          onQueryChange={projectId !== null ? searchReturnsToBoard : undefined}
+          mobileProjectId={projectId ?? undefined}
+        />
+      )}
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </div>
@@ -457,7 +448,26 @@ function ProjectHomeActionsMenu({
   );
 }
 
-/** Filters the board; Factory phones open the same field from their search button. */
+/** Typing a ticket search leaves Summary or Rules for Board, where its results show. */
+export function useSearchReturnsToBoard(): (query: string) => void {
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  return useCallback(
+    (query: string) => {
+      if (query.trim() === "" || !["summary", "rules"].includes(searchParams.get("tab") ?? ""))
+        return;
+      const next = new URLSearchParams(searchParams);
+      next.delete("tab");
+      replaceSearchParams(next);
+    },
+    [searchParams, replaceSearchParams],
+  );
+}
+
+/**
+ * Filters the board. Factory's desktop field sits in the board toolbar; phones open
+ * the same field from the header's search button.
+ */
 export function ProjectBoardSearch({
   label = "Filter sessions",
   factory = false,
@@ -465,7 +475,7 @@ export function ProjectBoardSearch({
   mobileProjectId,
 }: {
   label?: string;
-  /** Factory's primary board search gets the room available beside its create action. */
+  /** Factory's search, whose field takes the compact chip style of the board toolbar. */
   factory?: boolean;
   onQueryChange?: (query: string) => void;
   mobileProjectId?: string;
@@ -475,7 +485,7 @@ export function ProjectBoardSearch({
   const setQuery = useProjectBoardSearchStore((state) => state.setQuery);
   const inputRef = useRef<HTMLInputElement>(null);
   const field = (
-    <div className={cn("relative", isMobile ? "w-full" : factory ? "w-72 lg:w-96" : "w-56")}>
+    <div className={cn("relative", isMobile ? "w-full" : factory ? "w-52 shrink-0" : "w-56")}>
       <SearchIcon
         aria-hidden
         className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -492,7 +502,10 @@ export function ProjectBoardSearch({
         placeholder={`${label}…`}
         aria-label={label}
         data-testid="project-board-search"
-        className="pr-8 pl-8 [&::-webkit-search-cancel-button]:appearance-none"
+        className={cn(
+          "pr-8 pl-8 [&::-webkit-search-cancel-button]:appearance-none",
+          factory && "h-7 rounded-full text-[13px]",
+        )}
       />
       {query && (
         <Button

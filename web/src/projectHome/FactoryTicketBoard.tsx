@@ -78,6 +78,7 @@ import {
   availableProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
+import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -85,7 +86,11 @@ import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
 import { ProjectFilesView } from "./ProjectFilesView";
-import { useProjectComposerStore } from "./ProjectHomeHeader";
+import {
+  ProjectBoardSearch,
+  useProjectComposerStore,
+  useSearchReturnsToBoard,
+} from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
   BOARD_PADDING_PX,
@@ -110,6 +115,10 @@ import {
 import { useFinishedFold } from "./useFinishedFold";
 
 const SEARCH_DEBOUNCE_MS = 250;
+// Filter chips: the chosen view takes the brand accent; Yours narrows it, so stays neutral.
+const CHIP_CLASS =
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium whitespace-nowrap ring-1 ring-inset transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50";
+const CHIP_OFF_CLASS = "text-foreground ring-border hover:bg-accent hover:text-foreground";
 
 /** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
 export interface LanePage {
@@ -731,6 +740,7 @@ export function FactoryTicketBoard({
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const searchReturnsToBoard = useSearchReturnsToBoard();
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
   const [yours, setYours] = useState(false);
   const ownerSupported = groupings.includes("owner");
@@ -849,14 +859,23 @@ export function FactoryTicketBoard({
       {viewNavigation}
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
       {!summaryOpen && !rulesOpen && actionsAvailable && (
-        <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
+        <div
+          role="group"
+          aria-label="Filter tickets"
+          className="flex flex-wrap items-center gap-1.5"
+        >
           {(["you", "input"] as const).map((needs) => (
-            <Button
+            <button
               key={needs}
-              size="sm"
-              variant={actions.needs === needs ? "secondary" : "ghost"}
+              type="button"
               aria-pressed={actions.needs === needs}
               disabled={needs === "you" && viewerId === null}
+              className={cn(
+                CHIP_CLASS,
+                actions.needs === needs
+                  ? "bg-brand-accent/10 text-foreground ring-brand-accent/35"
+                  : CHIP_OFF_CLASS,
+              )}
               onClick={() =>
                 setChosenActions((current) => ({
                   ...current,
@@ -865,20 +884,29 @@ export function FactoryTicketBoard({
               }
             >
               {needs === "you" ? "Needs you" : "Needs input"}
-            </Button>
+            </button>
           ))}
           {ownerSupported && (
-            <Button
-              size="sm"
-              variant={yours ? "secondary" : "ghost"}
+            <button
+              type="button"
               aria-pressed={yours}
               disabled={viewerId === null}
+              className={cn(
+                CHIP_CLASS,
+                "pl-1",
+                yours ? "bg-accent text-foreground ring-foreground/30" : CHIP_OFF_CLASS,
+              )}
               onClick={() => setYours((current) => !current)}
             >
+              {viewerId !== null && <FactoryAvatar name={viewerId} />}
               Yours
-            </Button>
+            </button>
           )}
         </div>
+      )}
+      {/* Phones search from the header; the filters stay shown while searching. */}
+      {!phone && (
+        <ProjectBoardSearch label="Search tickets" factory onQueryChange={searchReturnsToBoard} />
       )}
       {!summaryOpen && !rulesOpen && searchTerm === "" && groupings.length > 0 && (
         <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />

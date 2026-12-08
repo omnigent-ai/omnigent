@@ -30,6 +30,7 @@ import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
 import { FactoryProjectGate } from "./FactoryTicketBoard";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
+import { useProjectBoardSearchStore } from "./ProjectHomeHeader";
 import { clearFactoryDraftsForTests } from "./factoryTicketDrafts";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
@@ -348,22 +349,19 @@ function TicketView() {
 }
 
 function BoardView() {
-  const [query, setQuery] = useState("");
+  // The project page passes the store's query, which the board toolbar's search box sets.
+  const searchQuery = useProjectBoardSearchStore((state) => state.query);
   const [editing, setEditing] = useState(false);
   const location = useLocation();
   return (
     <>
-      <label>
-        Search board
-        <input value={query} onChange={(event) => setQuery(event.target.value)} />
-      </label>
       <button type="button" onClick={() => setEditing(true)}>
         Edit stages
       </button>
       {editing && <FactoryStagesDialog projectId={PROJECT_ID} onClose={() => setEditing(false)} />}
       <FactoryProjectGate
         projectName="Payments"
-        searchQuery={query}
+        searchQuery={searchQuery}
         sessionsBoard={<p>Sessions</p>}
       />
       <output aria-label="Current route">{location.search}</output>
@@ -411,6 +409,7 @@ afterEach(() => {
   setOmnigentHostConfig({});
   clients.splice(0).forEach((client) => client.clear());
   clearFactoryDraftsForTests();
+  useProjectBoardSearchStore.setState({ query: "" });
   localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
   vi.unstubAllGlobals();
   expect(unhandled).toEqual([]);
@@ -615,7 +614,7 @@ it("searches the board, opens a result and saves a stage name", async () => {
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await screen.findByText("Queued");
   expect(server.stages[0].name).toBe("Queued");
-  fireEvent.change(screen.getByRole("textbox", { name: "Search board" }), {
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
     target: { value: "login" },
   });
   const results = await screen.findByRole("region", { name: "Ticket search results" });

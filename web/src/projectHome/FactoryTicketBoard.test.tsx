@@ -951,6 +951,7 @@ describe("Factory project home gate", () => {
       const recorded = serve({ owned: true, level: LEVEL_MANAGE, betaAvailable: true });
       renderHome(false, entry);
       expect(screen.getByTestId("sessions-board")).toBeVisible();
+      expect(screen.getByRole("searchbox", { name: "Filter sessions" })).toBeVisible();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(31_000);
       });
@@ -4818,6 +4819,148 @@ describe("Factory project tools", () => {
   });
 });
 
+describe("Factory board toolbar search", () => {
+  /** Answers every search with the board's one ticket, so a result shows the query went out. */
+  function answerSearch(method: string, path: string): Reply | undefined {
+    if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets/search`) return undefined;
+    return [
+      200,
+      { data: [{ ...ticket(), match: { field: "title", snippet: "" } }], next_cursor: null },
+    ];
+  }
+
+  function searchRequests(recorded: Recorded[]): string[] {
+    return recorded.map(({ path }) => path).filter((path) => path.includes("/tickets/search?"));
+  }
+
+  async function advance(milliseconds: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(milliseconds);
+    });
+  }
+
+  it("searches once typing settles, and Clear restores the lanes and focus", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const recorded = serve({ owned: true, level: LEVEL_EDIT, override: answerSearch });
+    renderHome(true);
+    // No search box until the board has loaded.
+    expect(screen.queryByRole("searchbox", { name: "Search tickets" })).toBeNull();
+    const search = await screen.findByRole("searchbox", { name: "Search tickets" });
+    await screen.findByRole("region", { name: "Open" });
+    fireEvent.change(search, { target: { value: "login redirect" } });
+    await advance(249);
+    expect(searchRequests(recorded)).toEqual([]);
+    await advance(1);
+    const results = await screen.findByRole("region", { name: "Ticket search results" });
+    expect(
+      await within(results).findByRole("link", { name: /Fix the login redirect/ }),
+    ).toBeVisible();
+    expect(searchRequests(recorded)).toHaveLength(1);
+    expect(searchRequests(recorded)[0]).toContain("q=login+redirect");
+
+    // Escape leaves the query in place; only Clear empties it.
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(search).toHaveValue("login redirect");
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+    await advance(250);
+    expect(screen.queryByRole("region", { name: "Ticket search results" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Open" })).toBeInTheDocument();
+  });
+
+  // Filters stay on during search, and the search request carries them.
+  it("toggles the filters exclusively, keeps them on during search, and narrows the request by them", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    identity.owner = "owner@example.com";
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        ticket_filters: true,
+        ticket_filter_groups: ["owner"],
+        ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+      }),
+      override: answerSearch,
+    });
+    renderHome(true);
+    await screen.findByRole("region", { name: "Open" });
+    const pressed = (name: string) =>
+      screen.getByRole("button", { name }).getAttribute("aria-pressed");
+
+    // The two view chips are exclusive; choosing the shown one again clears it.
+    fireEvent.click(screen.getByRole("button", { name: "Needs you" }));
+    expect(pressed("Needs you")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Needs input" }));
+    expect(pressed("Needs you")).toBe("false");
+    expect(pressed("Needs input")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Needs input" }));
+    expect(pressed("Needs input")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "Needs you" }));
+
+    // Yours narrows the view by the viewer, and carries their initials.
+    fireEvent.click(screen.getByRole("button", { name: "Yours" }));
+    expect(pressed("Yours")).toBe("true");
+    expect(
+      within(screen.getByRole("button", { name: "Yours" })).getByTestId("factory-avatar"),
+    ).toHaveTextContent("O");
+    // Filters stay out of the URL.
+    expect(screen.getByTestId("location").textContent).not.toMatch(/needs|owner/);
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
+      target: { value: "login redirect" },
+    });
+    await advance(250);
+    await screen.findByRole("region", { name: "Ticket search results" });
+    expect(pressed("Needs you")).toBe("true");
+    expect(pressed("Yours")).toBe("true");
+    const latest = searchRequests(recorded).at(-1) ?? "";
+    expect(latest).toContain("needs=you");
+    expect(latest).toContain("owner=owner%40example.com");
+  });
+
+  it("shows no filter chips without action filters, and keeps the search box", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_EDIT, override: answerSearch });
+    renderHome(true);
+    await screen.findByRole("region", { name: "Open" });
+    expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
+    expect(screen.getByRole("searchbox", { name: "Search tickets" })).toBeInTheDocument();
+    expect(recorded.filter(({ path }) => /[?&](needs|owner)=/.test(path))).toEqual([]);
+  });
+
+  it.each(["summary", "rules"] as const)(
+    "leaves %s for Board when a toolbar search starts, keeping other URL state",
+    async (tab) => {
+      serve({ owned: true, level: LEVEL_MANAGE, betaAvailable: true, override: answerSearch });
+      renderHome(true, `/projects/Payments?tab=${tab}&folder=notes`, { factoryAvailable: true });
+      const search = await screen.findByRole("searchbox", { name: "Search tickets" });
+      fireEvent.change(search, { target: { value: "login" } });
+      expect(await screen.findByRole("region", { name: "Ticket search results" })).toBeVisible();
+      expect(screen.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
+      expect(search).toHaveValue("login");
+      const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
+      expect(Object.fromEntries(location.searchParams)).toEqual({ folder: "notes" });
+    },
+  );
+
+  it("keeps search off the phone toolbar, and opens it from the header's search button", async () => {
+    viewport.phone = true;
+    try {
+      serve({ owned: true, level: LEVEL_EDIT, override: answerSearch });
+      renderHome(true, undefined, { factoryAvailable: true, title: true });
+      await screen.findByTestId("factory-ticket-board");
+      expect(screen.queryByRole("searchbox", { name: "Search tickets" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Search tickets" }));
+      fireEvent.change(await screen.findByRole("searchbox", { name: "Search tickets" }), {
+        target: { value: "login" },
+      });
+      expect(await screen.findByRole("region", { name: "Ticket search results" })).toBeVisible();
+    } finally {
+      viewport.phone = false;
+    }
+  });
+});
+
 describe("Factory board background refresh", () => {
   it.each([
     { resource: "settings", owned: true },
@@ -5753,6 +5896,8 @@ describe("Factory board groups", () => {
         </QueryClientProvider>,
       );
       await screen.findByRole("link", { name: /Fix the login redirect/ });
+      // Search doesn't depend on the filters, so it stays while they're hidden.
+      expect(screen.getByRole("searchbox", { name: "Search tickets" })).toBeInTheDocument();
       if (pending) {
         expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
         expect(recorded.filter(({ path }) => /[?&](needs|owner)=/.test(path))).toEqual([]);

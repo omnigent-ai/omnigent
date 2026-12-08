@@ -690,7 +690,8 @@ the header menu), and each place is a separate entry point.
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Select a ticket card to open
-  `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  `?ticket=<ticket-id>`, search tickets in the board toolbar (on a phone, from the
+  header's search button), or choose **New ticket**.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day

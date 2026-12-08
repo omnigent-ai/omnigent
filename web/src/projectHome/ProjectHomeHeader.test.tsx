@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   projects: [{ id: "project-1", name: "Payments" }] as { id: string | null; name: string }[],
   factoryFeature: false,
   realFactoryProject: false,
+  factoryProjectId: null as string | null,
   owner: true,
   canCreateSession: true,
   pending: false,
@@ -53,7 +54,7 @@ vi.mock("./useFactoryProject", async (importOriginal) => {
         ? actual.useFactoryProject(projectName)
         : {
             owner: mocks.owner,
-            projectId: null,
+            projectId: mocks.factoryProjectId,
             canEdit: false,
             permissionLevel: null,
             canCreateSession: mocks.canCreateSession,
@@ -108,6 +109,7 @@ beforeEach(() => {
   mocks.projects = [{ id: "project-1", name: "Payments" }];
   mocks.factoryFeature = false;
   mocks.realFactoryProject = false;
+  mocks.factoryProjectId = null;
   mocks.owner = true;
   mocks.canCreateSession = true;
   mocks.pending = false;
@@ -398,7 +400,7 @@ describe("ProjectNewSessionButton", () => {
   });
 });
 
-it("keeps search focus and text when server capabilities finish loading", async () => {
+it("shows a session board's search only once the project resolves", () => {
   mocks.realFactoryProject = true;
   const client = new QueryClient();
   function Header({ loading }: { loading: boolean }) {
@@ -419,16 +421,65 @@ it("keeps search focus and text when server capabilities finish loading", async 
   expect(screen.getByRole("status", { name: "Checking project access" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Project actions for Payments" })).toBeNull();
-  const search = screen.getByRole("searchbox", { name: "Search project" });
-  search.focus();
-  fireEvent.change(search, { target: { value: "draft filter" } });
+  expect(screen.queryByRole("searchbox")).toBeNull();
   view.rerender(<Header loading={false} />);
   expect(screen.getByRole("button", { name: "Project settings" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Project actions for Payments" })).toBeInTheDocument();
   expect(screen.queryByRole("status", { name: "Checking project access" })).toBeNull();
-  expect(screen.getByRole("searchbox", { name: "Filter sessions" })).toBe(search);
-  expect(search).toHaveFocus();
-  expect(search).toHaveValue("draft filter");
+  expect(screen.getByRole("searchbox", { name: "Filter sessions" })).toBeInTheDocument();
+});
+
+describe("ProjectHomeHeaderActions search", () => {
+  function renderActions(entry = "/projects/Payments") {
+    return render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+          <MemoryRouter initialEntries={[entry]}>
+            <TooltipProvider>
+              <ProjectHomeHeaderActions projectName="Payments" />
+              <LocationProbe />
+            </TooltipProvider>
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("leaves a Factory project's desktop search to the board toolbar", () => {
+    mocks.factoryProjectId = "project-1";
+    const { container } = renderActions();
+    expect(container.querySelector("[data-factory-project-header]")).not.toBeNull();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Search tickets" })).toBeNull();
+  });
+
+  it("keeps a Factory project's search button on phones, with the field in its popover", async () => {
+    mocks.isMobile = true;
+    mocks.factoryProjectId = "project-1";
+    renderActions();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Search tickets" }));
+    expect(await screen.findByRole("searchbox", { name: "Search tickets" })).toBeInTheDocument();
+  });
+
+  it("switches a phone's Summary to Board when a ticket search starts", async () => {
+    mocks.isMobile = true;
+    mocks.factoryProjectId = "project-1";
+    renderActions("/projects/Payments?tab=summary&section=prs");
+    fireEvent.click(screen.getByRole("button", { name: "Search tickets" }));
+    fireEvent.change(await screen.findByRole("searchbox", { name: "Search tickets" }), {
+      target: { value: "login" },
+    });
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments\?section=prs$/);
+  });
+
+  it("keeps a session board's tab when its filter changes", () => {
+    renderActions("/projects/Payments?tab=rules");
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter sessions" }), {
+      target: { value: "login" },
+    });
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments\?tab=rules$/);
+  });
 });
 
 describe("the project's ⌘K commands", () => {
