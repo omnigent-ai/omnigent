@@ -360,7 +360,7 @@ describe("useSendCommentsToAgent", () => {
   }
 
   it.each([true, false])(
-    "requests cards only on capable servers (%s), for Ask agent and Address All",
+    "passes the Open flag without changing Address All defaults (cards: %s)",
     async (cards) => {
       fetchMock.mockResolvedValue(
         mockResponse({ formatted_message: "context", sent_comment_ids: ["c1"] }),
@@ -380,20 +380,6 @@ describe("useSendCommentsToAgent", () => {
       );
     },
   );
-
-  it("passes the Open flag without changing Address All defaults", async () => {
-    fetchMock.mockResolvedValue(
-      mockResponse({ formatted_message: "context", sent_comment_ids: ["c1"] }),
-    );
-    const { result } = renderSend(new QueryClient());
-    await result.current.mutateAsync({ comment_ids: ["c1"], mark_addressed: false });
-    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({
-      comment_ids: ["c1"],
-      mark_addressed: false,
-    });
-    await result.current.mutateAsync({ comment_ids: ["c1", "c2"] });
-    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ comment_ids: ["c1", "c2"] });
-  });
 
   it("POSTs the comment ids to the send endpoint", async () => {
     fetchMock.mockResolvedValueOnce(

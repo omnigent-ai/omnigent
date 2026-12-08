@@ -874,12 +874,12 @@ function FileViewerBody({
 
   // Apply the linked comment (from ?comment= URL param) once per lifecycle.
   // Waits for fileQuery.data so classifyAndRemapComments has run with real content,
-  // ensuring activeSelection uses remapped indices that match open comments.
+  // ensuring activeSelection uses remapped indices for open comments.
   useEffect(() => {
     if (linkedCommentAppliedRef.current) return;
     const commentId = initialCommentIdRef.current;
     if (!commentId || fileQuery.data === undefined) return;
-    const comment = openComments.find((c) => c.id === commentId);
+    const comment = [...openComments, ...addressedComments].find((c) => c.id === commentId);
     if (!comment) return;
     linkedCommentAppliedRef.current = true;
     commentsInitializedRef.current = true;
@@ -890,7 +890,7 @@ function FileViewerBody({
       anchor_content: comment.anchor_content ?? "",
       comment_id: comment.id,
     });
-  }, [openComments]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [openComments, addressedComments]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);

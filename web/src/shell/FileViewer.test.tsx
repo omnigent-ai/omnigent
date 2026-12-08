@@ -115,14 +115,17 @@ vi.mock("./CommentsPanel", () => ({
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
-      {[...(comments ?? []), ...(addressedComments ?? [])].map((c: { id: string }) => (
-        <button
-          key={c.id}
-          type="button"
-          aria-label={`comment ${c.id}`}
-          onClick={() => onClickComment?.(c)}
-        />
-      ))}
+      {[...(comments ?? []), ...(addressedComments ?? [])].map(
+        (c: { id: string; status: string }) => (
+          <button
+            key={c.id}
+            type="button"
+            aria-label={`comment ${c.id}`}
+            data-status={c.status}
+            onClick={() => onClickComment?.(c)}
+          />
+        ),
+      )}
       <button type="button" aria-label="address all comments" onClick={onAddressAll} />
     </div>
   ),
@@ -1323,17 +1326,21 @@ describe("FileViewer URL sync — diff param", () => {
 });
 
 describe("FileViewer URL sync — comment param", () => {
-  it("opens the comments panel when ?comment= matches a loaded comment", () => {
-    const comment = makeComment("c1");
-    useCommentsMock.mockReturnValue(makeCommentsQuery([comment]));
+  it.each(["draft", "addressed"] as const)(
+    "opens the comments panel when ?comment= matches a loaded comment (%s)",
+    (status) => {
+      const comment = makeComment("c1", status);
+      useCommentsMock.mockReturnValue(makeCommentsQuery([comment]));
 
-    renderViewer({ open: true, path: "file1.py", initialSearch: "comment=c1" });
+      renderViewer({ open: true, path: "file1.py", initialSearch: "comment=c1" });
 
-    // Panel must open because the linked comment was found and applied.
-    // Failure: linkedCommentAppliedRef logic did not run, or commentsQuery.data
-    // was not available when the effect fired.
-    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
-  });
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+      expect(screen.getByRole("button", { name: "comment c1" })).toHaveAttribute(
+        "data-status",
+        status,
+      );
+    },
+  );
 
   it("opens the comments panel for a linked comment it's given, with no ?comment= in the URL", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1"), makeComment("c2")]));

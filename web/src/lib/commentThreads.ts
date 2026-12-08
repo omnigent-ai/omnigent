@@ -92,17 +92,17 @@ export function commentThreadEnvelopes(text: string) {
   const envelopes: { start: number; end: number; thread: CommentThreadSnapshot }[] = [];
   let open: { start: number; contentStart: number; delimiter: string; language: string } | null =
     null;
-  const fences = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/gm;
+  const fences = /^ {0,3}((?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})([^\r\n]*)\r?$/gm;
   for (const match of text.matchAll(fences)) {
-    const delimiter = match[1]!;
-    const language = match[2]!.trim();
+    const delimiter = match[2]!;
+    const language = match[3]!.trim();
     if (!open) {
       if (delimiter[0] === "`" && language.includes("`")) continue;
       open = {
         start: match.index,
         contentStart: match.index + match[0].length + 1,
         delimiter,
-        language,
+        language: match[1] ? "" : language,
       };
     } else if (
       language === "" &&

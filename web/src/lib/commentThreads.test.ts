@@ -115,6 +115,14 @@ describe("commentThreadEnvelopes", () => {
   it("leaves nested examples and invalid envelopes to ordinary Markdown", () => {
     const fence = commentThreadFence();
     expect(commentThreadEnvelopes(`\`\`\`\`text\n${fence}\n\`\`\`\``)).toEqual([]);
+    expect(
+      commentThreadEnvelopes(
+        `- \`\`\`\`text\n${fence
+          .split("\n")
+          .map((line) => `  ${line}`)
+          .join("\n")}\n  \`\`\`\``,
+      ),
+    ).toEqual([]);
     expect(commentThreadEnvelopes("```omnigent-comment-thread\n{}\n```")).toEqual([]);
   });
 });
