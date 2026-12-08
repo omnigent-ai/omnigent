@@ -40,16 +40,24 @@ export function FactoryRelatedTickets({
   const stageName = (stageId: string) =>
     stages.find((stage) => stage.id === stageId)?.name ?? stageId;
   return (
-    <section aria-label="Related tickets" className="flex flex-col gap-1.5">
-      <h3 className="text-sm font-medium text-muted-foreground">Related tickets</h3>
-      <ul className="flex flex-col gap-1 text-sm">
+    <section
+      aria-label="Related tickets"
+      className="flex flex-col gap-1.5 group-data-[columns=2]/ticket:gap-3"
+    >
+      <h3 className="text-sm font-medium text-muted-foreground group-data-[columns=2]/ticket:text-base group-data-[columns=2]/ticket:font-semibold group-data-[columns=2]/ticket:text-foreground">
+        Related tickets
+      </h3>
+      <ul className="flex flex-col gap-1 text-sm group-data-[columns=2]/ticket:divide-y group-data-[columns=2]/ticket:gap-0 group-data-[columns=2]/ticket:rounded-lg group-data-[columns=2]/ticket:border">
         {tickets.map((ticket) => (
           <li key={ticket.id}>
             <Link
               to={projectTicketPanelSearch(ticket.id, search)}
-              className="flex min-w-0 items-center gap-2 rounded-md py-0.5 underline-offset-2 hover:underline"
+              className="flex min-w-0 items-center gap-2 rounded-md py-0.5 underline-offset-2 hover:underline group-data-[columns=2]/ticket:p-3"
             >
-              <span className="min-w-0 flex-1 truncate" title={ticket.title}>
+              <span
+                className="min-w-0 flex-1 truncate group-data-[columns=2]/ticket:whitespace-normal"
+                title={ticket.title}
+              >
                 {ticket.title}
               </span>
               <Badge variant="outline" className="shrink-0">

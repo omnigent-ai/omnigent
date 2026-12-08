@@ -821,13 +821,56 @@ describe("Expanded Factory ticket", () => {
     let panelWidth = 899;
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => panelWidth);
     const pullRequestsPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/pull-requests`;
+    const attachmentFile = {
+      id: "layout-notes",
+      filename: "layout-notes.txt",
+      title: "Layout notes",
+      description: "",
+      kind: "upload",
+      content_type: "text/plain",
+      bytes: 12,
+      created_at: 0,
+      ticket_id: TICKET_ID,
+      folder: "",
+      user_id: null,
+      session_id: null,
+      url: `/v1/projects/${PROJECT_ID}/files/layout-notes/content`,
+    };
     serve({
       owned: true,
       level: LEVEL_EDIT,
       override: (method, path) => {
         if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
-          return [200, ticket({ number: 1495 })];
+          return [
+            200,
+            ticket({
+              number: 1495,
+              ask: { reason: "question", question: "Choose a release window.", responders: [] },
+            }),
+          ];
         }
+        if (method === "GET" && path.endsWith(`/${TICKET_ID}/attachments`)) {
+          return [
+            200,
+            {
+              data: [
+                {
+                  event_id: "layout-output",
+                  position: 1,
+                  output: { type: "file", file_id: attachmentFile.id },
+                  file: attachmentFile,
+                },
+              ],
+              next_cursor: null,
+            },
+          ];
+        }
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/files/layout-notes`)
+          return [200, attachmentFile];
+        if (method === "GET" && path.endsWith("/layout-notes/comments"))
+          return [200, { data: [], next_cursor: null }];
+        if (method === "GET" && path === attachmentFile.url)
+          return [200, new Response("Review notes", { headers: { "Content-Type": "text/plain" } })];
         if (method === "GET" && path === pullRequestsPath) {
           return [200, { object: "list", data: [], next_cursor: null }];
         }
@@ -843,8 +886,21 @@ describe("Expanded Factory ticket", () => {
     expect(within(content).getByRole("heading", { name: "Fix the login redirect" })).toBeVisible();
     expect(within(content).getByText("T-1495")).toBeVisible();
     const details = within(panel).getByRole("region", { name: "Ticket details" });
+    const heading = within(content).getByRole("heading", { name: "Fix the login redirect" });
+    const question = within(content).getByRole("note", { name: "Waiting on" });
+    expect(
+      heading.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      question.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(within(details).getByRole("combobox", { name: "Stage" })).toBeVisible();
     expect(within(details).getByTestId("factory-ticket-assignee")).toBeVisible();
+    const attachments = await within(panel).findByRole("region", { name: "Attachments" });
+    const descriptionSection = editDescription.closest("section")!;
+    expect(
+      descriptionSection.compareDocumentPosition(attachments) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     fireEvent.click(editDescription);
     const title = within(panel).getByRole("textbox", { name: "Title" });
     const description = within(panel).getByRole("textbox", { name: "Description" });
@@ -909,6 +965,36 @@ describe("Expanded Factory ticket", () => {
     expect(within(panel).getByTestId("factory-ticket-content")).toBe(content);
     expect(content).toContainElement(title);
     expect(properties).toContainElement(details);
+    const expandedAttachments = within(properties).getByRole("region", { name: "Attachments" });
+    expect(expandedAttachments).toBe(attachments);
+    expect(
+      pullRequests.compareDocumentPosition(expandedAttachments) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expectPullRequestDraft();
+    const attachmentButton = within(expandedAttachments).getByRole("button", {
+      name: /Layout notes/,
+    });
+    fireEvent.click(attachmentButton);
+    const fileDialog = await screen.findByRole("dialog", { name: "Layout notes" });
+    expect(await within(fileDialog).findByText("Review notes")).toBeVisible();
+    const fileComment = within(fileDialog).getByRole("textbox", { name: "File comment" });
+    fireEvent.change(fileComment, { target: { value: "Keep attachment review draft" } });
+    await resizePanel(899);
+    expect(screen.getByRole("dialog", { name: "Layout notes" })).toBe(fileDialog);
+    expect(fileComment).toHaveValue("Keep attachment review draft");
+    await resizePanel(900);
+    expect(screen.getByRole("dialog", { name: "Layout notes" })).toBe(fileDialog);
+    expect(fileComment).toHaveValue("Keep attachment review draft");
+    fireEvent.click(within(fileDialog).getByRole("button", { name: "Close" }));
+    act(() => attachmentButton.focus());
+    await resizePanel(899);
+    expect(attachmentButton).toHaveFocus();
+    await resizePanel(900);
+    expect(attachmentButton).toHaveFocus();
+    act(() => {
+      pullRequestUrl.focus();
+      pullRequestUrl.setSelectionRange(8, 26);
+    });
     expect(within(content).getByText("T-1495")).toBeVisible();
     expectPullRequestDraft();
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
@@ -932,9 +1018,19 @@ describe("Expanded Factory ticket", () => {
       expect(within(panel).queryByRole("complementary", { name: "Ticket properties" })).toBeNull(),
     );
     expectPullRequestDraft();
+    const narrowAttachments = within(panel).getByRole("region", { name: "Attachments" });
+    expect(
+      descriptionSection.compareDocumentPosition(narrowAttachments) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     fireEvent.click(within(panel).getByRole("button", { name: "Restore ticket panel" }));
     expect(screen.getByTestId("factory-ticket-board")).toBe(board);
     expectPullRequestDraft();
+    expect(
+      descriptionSection.compareDocumentPosition(
+        within(panel).getByRole("region", { name: "Attachments" }),
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(board.scrollLeft).toBe(123);
     expect(aside).toHaveStyle({ width: `${initialWidth + 20}px` });
     expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
