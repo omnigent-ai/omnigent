@@ -31,7 +31,7 @@ type Source = (typeof SOURCES)[number];
 interface ConnectionsProps {
   projectId: string;
   projectName: string;
-  initialStage: { id: string; name: string };
+  initialStage?: { id: string; name: string };
   owner: boolean;
   slackAvailable?: boolean;
   compact?: boolean;
@@ -49,6 +49,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const [source, setSource] = useState<Source | null>(null);
   const preset =
     source &&
+    props.initialStage &&
     factoryIntakePreset(
       source,
       { id: props.projectId, name: props.projectName },
@@ -132,6 +133,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
 
 function OwnerConnections({
   projectId,
+  initialStage,
   onSetup,
   onOpenSlackSettings,
   slackAvailable,
@@ -214,7 +216,13 @@ function OwnerConnections({
               <p className="text-muted-foreground">No automations configured.</p>
             )}
             <div className="flex flex-wrap items-center gap-3">
-              <Button variant="outline" size="sm" onClick={() => onSetup(provider)}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!initialStage}
+                title={initialStage ? undefined : "Add a project stage before setting up intake."}
+                onClick={() => onSetup(provider)}
+              >
                 Set up automation
               </Button>
               {accountPath && (
