@@ -438,7 +438,7 @@ export function ChromeBrowserPane({
           failedAttempts = 0;
           setStatus("live");
           setViewOnly(message.readOnly);
-          setProfile({ status: "ready" });
+          // The profile was reset on connect; the runner may have reported it before ready.
           sendViewport();
           liveRef.current = !message.readOnly;
           if (message.readOnly) fallBackFromLink();

@@ -560,6 +560,23 @@ describe("ChromeBrowserPane", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
+  // The runner reports the page's profile with its first state, before it says ready.
+  it.each([
+    [{ status: "needs_setup" }, "This browser needs to be signed in to open this page."],
+    [{ status: "setup_failed", message: "Setup timed out." }, "Setup timed out."],
+  ])("keeps a %o profile sent before ready", async (profile, text) => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    await act(async () => {
+      socket().receiveJson(STATE);
+      socket().receiveJson({ type: "profile", ...profile });
+      socket().receiveJson({ type: "ready", read_only: false });
+    });
+
+    expect(screen.getByRole("region", { name: "Browser sign-in" })).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(text);
+  });
+
   it("puts the card away for this page on Not now, and shows it again on another", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
