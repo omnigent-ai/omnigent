@@ -13,6 +13,7 @@ const TWO_COLUMN_MIN_WIDTH_PX = 900;
 export function FactoryTicketLayout({
   title,
   titleContent,
+  heading,
   boardHref,
   expanded,
   onExpandedChange,
@@ -25,6 +26,8 @@ export function FactoryTicketLayout({
 }: {
   title: string;
   titleContent?: ReactNode;
+  /** The editable body heading stays mounted before the ticket properties. */
+  heading?: ReactNode;
   /** Header buttons before expand and close, such as copying the ticket's link. */
   actions?: ReactNode;
   boardHref: string;
@@ -61,8 +64,9 @@ export function FactoryTicketLayout({
       aria-label={title}
       tabIndex={-1}
       data-testid="factory-ticket-panel"
+      data-columns={twoColumns ? "2" : "1"}
       className={cn(
-        "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background outline-none",
+        "group/ticket flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background outline-none",
         !phone && "rounded-[16px] border",
       )}
     >
@@ -131,35 +135,44 @@ export function FactoryTicketLayout({
           className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
         >
           <div
+            data-testid="factory-ticket-content"
             className={cn(
-              "mx-auto grid w-full items-start",
+              "mx-auto w-full items-start",
               twoColumns
-                ? "grid-cols-[minmax(0,1fr)_20rem]"
-                : "max-w-[72ch] grid-cols-1 gap-y-5 p-4",
+                ? "grid grid-cols-[minmax(0,1fr)_20rem] grid-rows-[auto_1fr]"
+                : "flex max-w-[72ch] flex-col gap-5 p-4",
             )}
           >
+            {heading && (
+              <div
+                className={cn(
+                  "w-full min-w-0",
+                  twoColumns && "col-start-1 row-start-1 mx-auto max-w-[80ch] px-6 pt-6 pb-5",
+                )}
+              >
+                {heading}
+              </div>
+            )}
             <div
               hidden={!hasProperties}
               role={twoColumns ? "complementary" : undefined}
               aria-label={twoColumns ? "Ticket properties" : undefined}
               className={cn(
-                "min-w-0 space-y-5",
+                "w-full min-w-0",
+                !hasProperties ? "hidden" : "flex flex-col gap-5",
                 twoColumns
-                  ? "sticky top-0 col-start-2 row-start-1 max-h-[100cqh] self-start overflow-y-auto overscroll-contain p-4"
-                  : "col-start-1 row-start-1",
+                  ? "sticky top-0 col-start-2 row-start-1 row-span-2 max-h-[100cqh] self-start overflow-y-auto overscroll-contain border-l p-4"
+                  : "",
               )}
             >
               {properties}
             </div>
             <div
-              data-testid="factory-ticket-content"
               className={cn(
-                "mx-auto flex w-full min-w-0 flex-col gap-5",
+                "mx-auto w-full min-w-0",
                 twoColumns
-                  ? "col-start-1 row-start-1 max-w-[80ch] p-4"
-                  : hasProperties
-                    ? "col-start-1 row-start-2 max-w-[72ch]"
-                    : "col-start-1 row-start-1 max-w-[72ch]",
+                  ? "col-start-1 row-start-2 flex max-w-[80ch] flex-col gap-5 px-6 pb-6"
+                  : "flex max-w-[72ch] flex-col gap-5",
               )}
             >
               {children(twoColumns)}

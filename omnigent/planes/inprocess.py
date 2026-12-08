@@ -52,6 +52,47 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
 
 
+def _dropped_note(count: int) -> str:
+    if count == 1:
+        return "A queued Slack request wasn't sent: its Slack link was removed."
+    return f"{count} queued Slack requests weren't sent: their Slack link was removed."
+
+
+async def withdraw_link_forwards(
+    inputs: ManagedStartupInputs, session_id: str, project_id: str, binding_id: str
+) -> int | None:
+    """Drop *session_id*'s unclaimed forwards through a removed link; ``None`` when the
+    session isn't in *project_id* in the current workspace.
+
+    Only a validated forward is saved with a cap, which clients can't set, so an input
+    is dropped only when it has one and its text begins as a forward through this link.
+    """
+    from omnigent.entities import ConversationItem, MessageData
+    from omnigent.factory.session_messaging import came_through_link
+
+    conv = await asyncio.to_thread(
+        inputs.conversations.get_conversation, session_id, label_keys=()
+    )
+    if conv is None or conv.project_id != project_id:
+        return None
+
+    def forwarded(item: ConversationItem) -> bool:
+        data = item.data
+        if (
+            not isinstance(data, MessageData)
+            or data.startup_options is None
+            or data.startup_options.factory_level_cap is None
+            or not data.content
+        ):
+            return False
+        text = data.content[0].get("text")
+        return isinstance(text, str) and came_through_link(text, project_id, binding_id)
+
+    return await inputs.drop_unclaimed(
+        session_id, forwarded, note_id=f"slack_unlinked_{binding_id}", note=_dropped_note
+    )
+
+
 class InProcessTurnDelivery:
     """Resolve and deliver a turn on the session side of the interface."""
 
@@ -78,6 +119,14 @@ class InProcessTurnDelivery:
             label_keys=request.label_keys,
             delivery_claim=request.delivery_claim,
         )
+
+    async def withdraw_forwards(
+        self, session_id: str, workspace_id: int, project_id: str, binding_id: str
+    ) -> int:
+        if self._inputs is None or workspace_id != current_workspace_id():
+            return 0
+        dropped = await withdraw_link_forwards(self._inputs, session_id, project_id, binding_id)
+        return dropped or 0
 
 
 class InProcessSessionEvents:

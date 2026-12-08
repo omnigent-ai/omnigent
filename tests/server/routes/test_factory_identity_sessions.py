@@ -27,7 +27,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-from omnigent.planes.api import RoleSessionRequest
+from omnigent.planes.api import PLANE_API_VERSION, RoleSessionRequest
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpRoleSessions
 from omnigent.runner.identity import (
@@ -1364,7 +1364,7 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
                 )
                 assert response.status_code == 200, response.text
                 assert {**response.json(), "session_id": "<allocated>"} == reply
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+                assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
                 retried = await client.create(body)
                 assert retried.session_id == response.json()["session_id"] and retried.joined
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
