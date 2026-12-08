@@ -139,6 +139,8 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     STARTUP_LABEL,
+    STUCK_LABEL_KEY,
+    STUCK_NOTIFIED_LABEL_KEY,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -5257,6 +5259,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         _write_session_recovery(
                             ap_sess, conversation_id, replace(recovery, phase="stopped")
                         )
+                if archived:
+                    self._clear_stuck_tool_call_labels(conversation_id, session=ap_sess)
                 row.archived = archived
                 ap_changed = True
             if label_updates:
@@ -5600,6 +5604,37 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "clear_runner_liveness", write)
 
+    def _clear_stuck_tool_call_labels(
+        self, conversation_id: str, *, session: Session | None = None
+    ) -> None:
+        """Best-effort cleanup; a stale label is inert after the stored status changes."""
+
+        def clear(transaction: Session) -> None:
+            transaction.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_((STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY)),
+                )
+            )
+
+        try:
+            if session is not None:
+                # A failed cleanup must not abort the surrounding archive transaction.
+                with session.begin_nested():
+                    clear(session)
+            else:
+                run_write_transaction(
+                    self._conv_session_immediate,
+                    "clear_stuck_tool_call_labels",
+                    clear,
+                    max_retries=0,
+                )
+        except Exception:
+            _logger.warning(
+                "Could not clear stuck-call labels for %s", conversation_id, exc_info=True
+            )
+
     def set_session_live_status(self, conversation_id: str, status: str) -> None:
         """
         Persist the relay-observed turn status for one session.
@@ -5625,6 +5660,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._session_immediate, "set_session_live_status", write)
+        if status != "running":
+            self._clear_stuck_tool_call_labels(conversation_id)
 
     def settle_intentionally_stopped_session(self, conversation_id: str, runner_id: str) -> bool:
         """Settle stop intent without overwriting a replacement runner or failure."""
@@ -5654,9 +5691,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return result.rowcount == 1
 
-        return run_write_transaction(
+        settled = run_write_transaction(
             self._session_immediate, "settle_intentionally_stopped_session", write
         )
+        if settled:
+            self._clear_stuck_tool_call_labels(conversation_id)
+        return settled
 
     def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
         """Settle a stale running row with one conditional update."""
@@ -5686,7 +5726,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return result.rowcount == 1
 
-        return run_write_transaction(self._session_immediate, "settle_orphaned_live_status", write)
+        settled = run_write_transaction(
+            self._session_immediate, "settle_orphaned_live_status", write
+        )
+        if settled:
+            self._clear_stuck_tool_call_labels(conversation_id)
+        return settled
 
     def set_pending_elicitation_count(self, conversation_id: str, count: int) -> None:
         """

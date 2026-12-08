@@ -7,15 +7,12 @@ import contextlib
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 from bisect import bisect_right
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from omnigent.entities import ConversationItem
 from omnigent.factory.background import background_scope
@@ -29,12 +26,12 @@ from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
-from omnigent.process_logging import data_dir
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
     ConversationStore,
+    stuck_tool_call_labels_are_valid,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
@@ -90,7 +87,6 @@ class StuckToolCallCheck:
         delivery: TurnDelivery,
         *,
         running_sessions: Callable[[], list[tuple[int, str]]],
-        state_path: Path | None = None,
         owner_scope: Callable[[str | None], AbstractContextManager[object]] = lambda _: (
             nullcontext()
         ),
@@ -102,9 +98,7 @@ class StuckToolCallCheck:
         self._owner_scope = owner_scope or (lambda _: nullcontext())
         self._clock = clock
         self._running_sessions = running_sessions
-        self._state_path = state_path or data_dir() / "reliability" / "stuck-sessions.json"
         self._labelled: set[tuple[int, str]] = set()
-        self._loaded = False
         self._cursor: tuple[int, str] | None = None
         self._task: asyncio.Task[None] | None = None
 
@@ -128,9 +122,6 @@ class StuckToolCallCheck:
     async def check_once(self) -> None:
         if not self._factory.background_enabled():
             return
-        if not self._loaded:
-            self._labelled = await asyncio.to_thread(self._load)
-            self._loaded = True
         running = set(self._running_sessions())
         candidates = sorted(running | self._labelled)
         offset = bisect_right(candidates, self._cursor) if self._cursor is not None else 0
@@ -156,42 +147,10 @@ class StuckToolCallCheck:
         if not remaining:
             self._cursor = None
 
-    def _load(self) -> set[tuple[int, str]]:
-        """Recover labelled IDs so a stopped session still clears after a restart."""
-        try:
-            stored = json.loads(self._state_path.read_text())
-            return {
-                (workspace, session_id)
-                for workspace, session_id in stored
-                if isinstance(workspace, int) and isinstance(session_id, str)
-            }
-        except (OSError, ValueError, TypeError):
-            return set()
-
-    def _save(self) -> None:
-        self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile("w", dir=self._state_path.parent, delete=False) as temporary:
-            json.dump(sorted(self._labelled), temporary)
-        os.replace(temporary.name, self._state_path)
-
-    async def _remember(self, workspace_id: int, session_id: str) -> None:
-        if (workspace_id, session_id) not in self._labelled:
-            self._labelled.add((workspace_id, session_id))
-            try:
-                await asyncio.to_thread(self._save)
-            except OSError:
-                self._labelled.discard((workspace_id, session_id))
-                raise
-
     async def _clear(self, workspace_id: int, session_id: str) -> None:
         for key in (STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY):
             await asyncio.to_thread(self._conversations.delete_label, session_id, key)
-        await self._forget(workspace_id, session_id)
-
-    async def _forget(self, workspace_id: int, session_id: str) -> None:
-        if (workspace_id, session_id) in self._labelled:
-            self._labelled.discard((workspace_id, session_id))
-            await asyncio.to_thread(self._save)
+        self._labelled.discard((workspace_id, session_id))
 
     @staticmethod
     def _receipt(workspace_id: int, session_id: str, item_id: str) -> str:
@@ -211,6 +170,11 @@ class StuckToolCallCheck:
         if conv is None:
             await self._clear(workspace_id, session_id)
             return
+        if not stuck_tool_call_labels_are_valid(conv):
+            if STUCK_LABEL_KEY in conv.labels or STUCK_NOTIFIED_LABEL_KEY in conv.labels:
+                await self._clear(workspace_id, session_id)
+            self._labelled.discard((workspace_id, session_id))
+            return
         if not local_running:
             page = await asyncio.to_thread(store.list_items, session_id, limit=1, order="desc")
             item = page.data[0] if page.data else None
@@ -221,15 +185,10 @@ class StuckToolCallCheck:
                 and receipt.split(":", 1)[0] != self._receipt(workspace_id, session_id, item.id)
             )
             # A handoff removes local ownership while the persisted turn keeps running.
-            if (
-                conv.archived
-                or conv.project_id is None
-                or conv.live_status in {"idle", "failed"}
-                or progressed
-            ):
+            if conv.project_id is None or progressed:
                 await self._clear(workspace_id, session_id)
             else:
-                await self._forget(workspace_id, session_id)
+                self._labelled.discard((workspace_id, session_id))
             return
         project = (
             await asyncio.to_thread(self._factory.project, conv.project_id, refresh_gate=False)
@@ -255,11 +214,11 @@ class StuckToolCallCheck:
             receipt = self._receipt(workspace_id, session_id, item.id)
             notified = conv.labels.get(STUCK_NOTIFIED_LABEL_KEY)
             if notified == receipt:
-                await self._remember(workspace_id, session_id)
+                self._labelled.add((workspace_id, session_id))
                 return
             minutes = int((self._clock() - call.opened_at) // 60)
             reason = f"tool call: {call.name} `{call.preview}`, {minutes} min"[:256]
-            await self._remember(workspace_id, session_id)
+            self._labelled.add((workspace_id, session_id))
             await asyncio.to_thread(store.set_labels, session_id, {STUCK_LABEL_KEY: reason})
             settings = factory_settings(project.config)
             retired = retired_identities(settings)
