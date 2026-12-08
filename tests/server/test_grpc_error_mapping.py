@@ -115,6 +115,7 @@ async def test_permission_denied_maps_to_403(
     assert record.attributes["code"] == error["code"]
     assert record.attributes["http_status"] == "403"
     assert record.attributes["error_category"] == ErrorCategory.UPSTREAM.value
+    assert record.attributes["request_id"] == response.headers["X-Request-Id"]
 
 
 @pytest.mark.parametrize("implementation", ["vendored", "grpcio"])
@@ -168,6 +169,7 @@ async def test_unavailable_backing_store_maps_to_retryable_503(
     assert record.attributes["code"] == error["code"]
     assert record.attributes["http_status"] == "503"
     assert record.attributes["error_category"] == ErrorCategory.UPSTREAM.value
+    assert record.attributes["request_id"] == response.headers["X-Request-Id"]
 
 
 async def test_other_rpc_errors_remain_500(

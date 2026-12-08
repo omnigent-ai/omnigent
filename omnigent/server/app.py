@@ -954,11 +954,14 @@ def _error_audit_extra(
     )
 
 
-def _coded_error_response(request: Request, exc: OmnigentError) -> JSONResponse:
+def _coded_error_response(
+    request: Request, exc: OmnigentError, headers: dict[str, str] | None = None
+) -> JSONResponse:
     """Answer *exc*'s coded JSON error without logging it.
 
     :param request: The failed request; a wrong-replica body reads its key.
     :param exc: The application error.
+    :param headers: Extra response headers, e.g. ``X-Request-Id``.
     :returns: A JSON response with the error code and message.
     """
     # Stamp attribution onto the per-request audit-envelope row (table-only,
@@ -976,7 +979,7 @@ def _coded_error_response(request: Request, exc: OmnigentError) -> JSONResponse:
         if isinstance(exc, WrongReplicaError)
         else {"code": exc.code, "message": exc.message}
     )
-    return JSONResponse(status_code=exc.http_status, content={"error": error})
+    return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
 
 
 def _upstream_rpc_failure(
@@ -4075,6 +4078,9 @@ def create_app(
         :param exc: The unhandled exception.
         :returns: A 500 JSON response with ``internal_error`` code.
         """
+        request_id = getattr(request.state, "audit_request_id", None)
+        # This handler runs outside the request middleware that would add the header.
+        headers = {"X-Request-Id": request_id} if isinstance(request_id, str) else None
         upstream = _upstream_rpc_failure(request, exc)
         if upstream is not None:
             # An expected backing-service outcome, not our fault: book it once as
@@ -4095,7 +4101,7 @@ def create_app(
                     error_type=type(exc).__name__,
                 ),
             )
-            return _coded_error_response(request, error)
+            return _coded_error_response(request, error, headers)
         # UNKNOWN, not SERVER: an uncaught exception has no code that confirms the
         # fault is ours. Booking it as server would inflate our fault rate; the
         # exception type is logged as a signature to rank for promotion to a real
@@ -4114,10 +4120,9 @@ def create_app(
                 error_type=type(exc).__name__,
             ),
         )
-        request_id = getattr(request.state, "audit_request_id", None)
         return JSONResponse(
             status_code=500,
-            headers={"X-Request-Id": request_id} if isinstance(request_id, str) else None,
+            headers=headers,
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,
