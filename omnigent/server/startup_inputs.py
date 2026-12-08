@@ -50,6 +50,7 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
+from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
 # Terminal startup state of a launch withdrawn before it ran (a refused or
@@ -943,10 +944,13 @@ class ManagedStartupInputs:
         session_id = key[1]
         task = asyncio.current_task()
         assert task is not None
-        delay = 0.25
+        attempts = 0
+        input_id: str | None = None
         try:
             while True:
                 wake.clear()
+                delay: float | None = None
+                base_seconds = 0.25
                 try:
                     conv = await asyncio.to_thread(
                         self.conversations.get_conversation, session_id, label_keys=label_keys
@@ -973,19 +977,25 @@ class ManagedStartupInputs:
                         if not await self.has_undelivered(session_id) and not wake.is_set():
                             return
                         continue
+                    if head.id != input_id:
+                        input_id = head.id
+                        attempts = 0
                     if head.status == "in_progress" and (wait := self._closed_retry_wait(key)):
                         delay = wait
                     elif head.status == "in_progress" and key not in self._deliveries:
                         await self._deliver(app, session_id, head, label_keys=label_keys)
-                        delay = self._closed_retry_wait(key) or 0.25
+                        delay = self._closed_retry_wait(key) or None
                     else:
                         # Submitted and waiting for its receipt, or being delivered.
                         if head.status == "incomplete":
                             self._watch_receipt(session_id, head.id)
-                        delay = min(delay * 2, 5.0)
+                        base_seconds = 0.5
                 except Exception:
                     _logger.exception("Unable to deliver saved inputs for session %s", session_id)
-                    delay = 5.0
+                    base_seconds = 5.0
+                attempts += 1
+                if delay is None:
+                    delay = retry_delay(attempts, base_seconds=base_seconds, max_seconds=30.0)
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=delay)
         finally:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 import uuid
 from collections.abc import Iterator
@@ -225,6 +226,78 @@ def board(db_uri: str) -> Iterator[_Board]:
         yield board
     finally:
         board.factory.close()
+
+
+@pytest.mark.parametrize(
+    "base_seconds,max_seconds", [(0.25, 30.0), (0.5, 30.0), (5.0, 30.0), (30.0, 300.0)]
+)
+def test_delivery_retry_delay_grid(base_seconds: float, max_seconds: float) -> None:
+    # This grid guards against synchronized retries and overflow after long outages.
+    samples: dict[int, set[float]] = {attempt: set() for attempt in range(1, 20)}
+    for seed in range(32):
+        rng = random.Random(seed)
+        previous = 0.0
+        for attempts in [*range(1, 20), 10**9]:
+            delay = notifications.retry_delay(
+                attempts, base_seconds=base_seconds, max_seconds=max_seconds, rng=rng
+            )
+            assert 0 < delay <= max_seconds
+            if attempts == 1:
+                assert delay == base_seconds
+            elif base_seconds * 2 ** min(attempts - 1, 20) < max_seconds:
+                assert delay >= previous
+            else:
+                assert delay >= 0.8 * max_seconds
+            if attempts in samples:
+                samples[attempts].add(delay)
+            previous = delay
+    assert all(len(values) == 32 for attempts, values in samples.items() if attempts > 1)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_digest_recipient_backs_off_until_original_expiry(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A real outbox journey catches retries that bypass the delay or accidentally extend expiry.
+    clock = [1_800_000_001.0]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    ticket = board.ticket(project)
+    events = [
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=ticket_store.EventActor(OWNER),
+            payload={"title": title},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        for title in ("First update", "Second update")
+    ]
+    batch = board.factory.tickets.reserve_notification_batch(
+        events, session_id=uuid.uuid4().hex, text=ticket_batch_turn(events)
+    )
+    assert batch is not None
+    started_at = clock[0]
+    attempts = 0
+    for elapsed in range(0, 3601, 30):
+        clock[0] = started_at + elapsed
+        before = board.worker._retry_at.get(batch.input_id)
+        await board.worker.run_pass()
+        attempts += board.worker._retry_at.get(batch.input_id) != before
+    old_attempts = 3600 // 30 + 1
+    assert 2 < attempts < old_attempts // 3
+    assert all(
+        board.factory.tickets.notification_event(event).notification_state
+        == ticket_store.NOTIFICATION_BATCH_PENDING
+        for event in events
+    )
+    assert board.sent.turns == []
+    clock[0] = started_at + notifications.NO_ROUTER_MAX_AGE_SECONDS
+    await board.worker.run_pass()
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED] * 2
+    assert not board.worker._retry_at
 
 
 @pytest.mark.parametrize("count, escaped", [(1, True)], ids=["escaped-boundary"])
@@ -2040,11 +2113,11 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         ticket_store.NOTIFICATION_BATCH_PENDING,
     ]
     (input_id,) = board.worker._retry_at
-    assert board.worker._retry_at[input_id] == clock[0] + notifications.RETRY_SECONDS
+    assert board.worker._retry_at[input_id] == (1, clock[0] + notifications.RETRY_SECONDS)
     board.sent.refused.clear()
     await board.worker.run_pass()
     assert board.sent.turns == []
-    assert board.worker._retry_at[input_id] == clock[0] + notifications.RETRY_SECONDS
+    assert board.worker._retry_at[input_id] == (1, clock[0] + notifications.RETRY_SECONDS)
     clock[0] += notifications.RETRY_SECONDS
     await board.worker.run_pass()
     assert board.sent.to() == [router]
