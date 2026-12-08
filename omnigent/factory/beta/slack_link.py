@@ -147,6 +147,9 @@ def _link_json(
             else {}
         ),
     }
+    pending = payload.get("manager_pending_retirement")
+    if isinstance(pending, dict) and isinstance(pending.get("task_id"), str):
+        result["retiring_manager_task_id"] = pending["task_id"]
     if now is not None and payload.get("manager_operation") is not None:
         result["manager_state"] = "needs_repair"
         result["manager_reason"] = (

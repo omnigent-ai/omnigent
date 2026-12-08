@@ -541,6 +541,7 @@ export const factoryKeys = {
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
   manager_task_id?: string;
+  retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
   desired_state?: "active" | "paused";
   manager_operation_pending?: boolean;

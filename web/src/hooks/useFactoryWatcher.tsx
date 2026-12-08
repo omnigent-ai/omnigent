@@ -56,7 +56,7 @@ export async function isRestrictedFactoryWatcher(task: ScheduledTask): Promise<b
   const binding = (await watcherLinks(target.projectId)).find(
     (link) => link.id === target.bindingId,
   );
-  return binding?.manager_task_id === task.id;
+  return binding?.manager_task_id === task.id || binding?.retiring_manager_task_id === task.id;
 }
 
 function BindingWatcher({
@@ -75,17 +75,19 @@ function BindingWatcher({
   });
   const binding = lookup.data?.find((link) => link.id === target.bindingId);
   const current = binding?.manager_task_id === taskId;
+  const retiring = binding?.retiring_manager_task_id === taskId;
   const unresolved = lookup.isPending || lookup.isFetching || lookup.isError;
   const value = useMemo(
     () => ({
-      restricted: unresolved || current,
+      restricted: unresolved || current || retiring,
       canRun:
         !unresolved &&
+        !retiring &&
         current &&
         (binding?.desired_state ?? "active") === "active" &&
         binding?.manager_operation_pending !== true,
     }),
-    [unresolved, current, binding],
+    [unresolved, current, retiring, binding],
   );
   return <WatcherContext.Provider value={value}>{children}</WatcherContext.Provider>;
 }

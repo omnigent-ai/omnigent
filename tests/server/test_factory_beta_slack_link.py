@@ -785,6 +785,64 @@ async def test_pause_wins_while_repair_prepares_a_replacement(
 
 
 @pytest.mark.asyncio
+async def test_resume_after_repair_convergence_is_applied_after_lease_release(make: Any) -> None:
+    """A Resume accepted after Repair's last state snapshot must not strand a paused watcher."""
+    import threading
+
+    from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, open_envelope
+
+    app, client, project, binding, _ = await _manager(make)
+    path = f"{_links(project)}/{binding['id']}"
+    assert (await client.post(path + "/pause")).status_code == 200
+    engine = app.state.factory.beta._engine
+    reached, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def observe_audit(
+        conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, *_: Any
+    ) -> None:
+        if "INSERT INTO beta_factory_events" not in sql:
+            return
+        for row in context.compiled_parameters:
+            event = open_envelope(row["payload"], domain=FACTORY_ENVELOPE_DOMAIN)
+            if event.get("action") == "manager_created":
+                conn.info["hold_repair_release"] = True
+
+    def after_commit(_connection: Any, connection_record: Any) -> None:
+        if connection_record.info.pop("hold_repair_release", False):
+            # The audit commits after convergence, but before Repair releases its marker.
+            loop.call_soon_threadsafe(reached.set)
+            assert release.wait(30), "Resume did not finish while Repair held its marker"
+
+    sa.event.listen(engine.pool, "checkin", after_commit)
+    try:
+        with _sql_hook(engine, observe_audit):
+            repairing = asyncio.create_task(client.post(path + "/repair"))
+            try:
+                await asyncio.wait_for(reached.wait(), 30)
+                current = app.state.factory.beta.get_doc(
+                    project, slack_link.BINDING_KIND, binding["id"]
+                )
+                task_id = current.payload["manager_task_id"]
+                assert current.payload["manager_operation"] is not None
+                assert app.state.scheduled_task_store.get(task_id).state == "paused"
+                resumed = await client.post(path + "/resume")
+                assert resumed.status_code == 200, resumed.text
+                assert resumed.json()["desired_state"] == "active"
+                assert app.state.scheduled_task_store.get(task_id).state == "paused"
+            finally:
+                release.set()
+                repaired = await repairing
+    finally:
+        sa.event.remove(engine.pool, "checkin", after_commit)
+    assert repaired.status_code == 200, repaired.text
+    current = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+    assert current.payload["manager_operation"] is None
+    assert current.payload["desired_state"] == "active"
+    assert app.state.scheduled_task_store.get(task_id).state == "active"
+
+
+@pytest.mark.asyncio
 async def test_provisioning_failure_and_interrupted_repair_recover(make: Any) -> None:
     """A committed link and a displaced watcher's retirement survive failures before a
     replacement is created; the displaced watcher stays managed until it is retired."""
@@ -806,6 +864,8 @@ async def test_provisioning_failure_and_interrupted_repair_recover(make: Any) ->
             await client.post(path + "/repair")
     pending = factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload
     assert pending["manager_pending_retirement"] == {"v": 1, "task_id": displaced.id}
+    listed = (await client.get(_links(project))).json()["data"][0]
+    assert listed["retiring_manager_task_id"] == displaced.id
     for refused in (
         await client.patch(f"/v1/scheduled-tasks/{displaced.id}", json={"name": "Edited"}),
         await client.delete(f"/v1/scheduled-tasks/{displaced.id}"),
@@ -820,6 +880,7 @@ async def test_provisioning_failure_and_interrupted_repair_recover(make: Any) ->
     assert tasks.get(displaced.id) is None
     payload = factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload
     assert payload["manager_pending_retirement"] is None
+    assert "retiring_manager_task_id" not in recovered.json()
     assert (await client.delete(path)).status_code == 200
     assert _claim(app) is None and tasks.get(current.id) is None
 

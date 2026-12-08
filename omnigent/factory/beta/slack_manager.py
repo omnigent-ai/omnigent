@@ -936,7 +936,7 @@ def ensure_manager(
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]
             )
-            current = synchronize_manager_state(
+            synchronize_manager_state(
                 factory, project.id, binding_id, owner=project.user_id, prepared=True
             )
             _require_repair_operation(
@@ -950,7 +950,6 @@ def ensure_manager(
                 binding_id=binding_id,
                 manager_task_id=task_id,
             )
-            return _link_json(binding_id, current)
         except Exception:
             # Keep the new reference and retirement checkpoint for Repair or Unlink to recover.
             if created is not None:
@@ -962,6 +961,10 @@ def ensure_manager(
         finally:
             if prepared_session is not None and not attached:
                 prepared_session.discard()
+    # Resume may accept a new desired state after preparation's last snapshot.
+    # Once the marker is released, either this handoff or Resume applies it.
+    current = synchronize_manager_state(factory, project.id, binding_id, owner=project.user_id)
+    return _link_json(binding_id, current)
 
 
 def _require_owner(task: ScheduledTask, owner: str | None) -> None:

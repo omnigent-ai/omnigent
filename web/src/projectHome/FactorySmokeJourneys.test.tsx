@@ -1218,13 +1218,20 @@ it.each([
   expect(server.enabled).toBe(false);
 });
 
-// Generated watchers are read-only, also while opted out; a missing link still permits cleanup.
+// Current and retiring watchers stay read-only; unbound automations retain their editor.
 it.each([
-  ...["generated", "unavailable", "factory-off", "opted-out", "foreign", "missing"].map((mode) => ({
-    mode,
-    automationsV2: true,
-  })),
+  ...[
+    "generated",
+    "pending",
+    "unavailable",
+    "factory-off",
+    "opted-out",
+    "foreign",
+    "missing",
+    "unbound",
+  ].map((mode) => ({ mode, automationsV2: true })),
   { mode: "generated", automationsV2: false },
+  { mode: "pending", automationsV2: false },
   { mode: "opted-out", automationsV2: false },
   { mode: "missing", automationsV2: false },
 ])(
@@ -1243,6 +1250,7 @@ it.each([
       timezone: "UTC",
       session_id: "manager-session",
       execution_target: "connected_host",
+      session_mode: mode === "pending" ? "new" : "continue",
       state: "active",
       workspace: null,
       host_id: null,
@@ -1269,8 +1277,11 @@ it.each([
                     page([
                       {
                         ...slackLink("2".repeat(32), "C0FACTORY", "demo"),
-                        manager_task_id: task.id,
-                        created_manager_task_id: task.id,
+                        manager_task_id:
+                          mode === "pending" || mode === "unbound" ? "replacement-task" : task.id,
+                        created_manager_task_id:
+                          mode === "pending" || mode === "unbound" ? "replacement-task" : task.id,
+                        ...(mode === "pending" ? { retiring_manager_task_id: task.id } : {}),
                         desired_state: "active",
                       },
                     ]),
@@ -1297,7 +1308,7 @@ it.each([
         features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
       },
     );
-    if (mode !== "factory-off" && mode !== "missing") {
+    if (mode !== "factory-off" && mode !== "missing" && mode !== "unbound") {
       await screen.findByRole("heading", { name: "Slack watcher" });
       await waitFor(() => expect(view.client.isFetching()).toBe(0));
       expect(screen.queryByTestId("task-name-input")).toBeNull();
@@ -1333,17 +1344,32 @@ it.each([
     await waitFor(() => expect(list.client.isFetching()).toBe(0));
     if (
       mode === "generated" ||
+      mode === "pending" ||
       mode === "opted-out" ||
       mode === "unavailable" ||
       mode === "foreign"
     ) {
       fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
       expect(screen.getByTestId("task-edit")).toHaveAttribute("aria-disabled", "true");
-      fireEvent.click(screen.getByRole("menuitem", { name: "Open watcher" }));
+      expect(screen.getByTestId("task-delete")).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByTestId("task-pause-toggle")).toHaveAttribute("aria-disabled", "true");
+      if (mode === "pending") {
+        expect(screen.getByTestId("task-run-now")).toHaveAttribute("aria-disabled", "true");
+        fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        const edit = registeredPaletteCommands().find(
+          (command) => command.label === "Edit “Slack manager”…",
+        );
+        expect(edit).toBeDefined();
+        act(() => edit!.run());
+      } else {
+        fireEvent.click(screen.getByRole("menuitem", { name: "Open watcher" }));
+      }
       await screen.findByTestId("task-detail-page");
       expect(screen.getByTestId("task-detail-edit")).toBeDisabled();
       expect(screen.getByTestId("task-detail-delete")).toBeDisabled();
       expect(screen.getByTestId("task-detail-pause-toggle")).toBeDisabled();
+      if (mode === "pending") expect(screen.getByTestId("task-detail-run-now")).toBeDisabled();
       await screen.findByText("No runs yet.");
     } else {
       const edit = registeredPaletteCommands().find(
