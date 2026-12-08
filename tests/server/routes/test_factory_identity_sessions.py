@@ -1866,9 +1866,11 @@ async def test_http_role_create_preserves_revoked_account_authority(
         assert reply.session_id and not reply.joined
 
 
-@pytest.mark.parametrize("routing", ["keyed", "unkeyed", "changed"])
+@pytest.mark.parametrize(
+    "routing", ["keyed", "unkeyed", "changed", "public-keyed", "public-unkeyed"]
+)
 async def test_http_role_create_routes_to_the_saved_host(
-    client_for: Any, db_uri: str, routing: str
+    client_for: Any, db_uri: str, routing: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Separate replica registries expose loss of structured host-affinity recovery.
     from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
@@ -1882,6 +1884,30 @@ async def test_http_role_create_routes_to_the_saved_host(
     ]
     keys: list[str | None] = []
     async with _alice_host(right._transport.app, db_uri) as (host_id, _worktrees):
+        if routing.startswith("public-"):
+            # The public start discovers its host after ingress, before any session exists.
+            from omnigent.server.routes import _host_launch
+
+            monkeypatch.setattr(_host_launch, "_host_sharded", True)
+            keyed = routing == "public-keyed"
+            headers = HEADERS if keyed else {**HEADERS, OMNIGENT_SLICE_KEY_HEADER: host_id}
+            refusal = await _start(left, project_id, identity_id, headers)
+            assert refusal.status_code == 400, refusal.text
+            error = refusal.json()["error"]
+            assert error["code"] == ErrorCode.WRONG_REPLICA
+            assert error["slice_key_header"] == OMNIGENT_SLICE_KEY_HEADER
+            assert error["slice_key"] == (host_id if keyed else None)
+            replay_headers = dict(HEADERS)
+            if error["slice_key"] is not None:
+                replay_headers[error["slice_key_header"]] = error["slice_key"]
+            started = await _start(right, project_id, identity_id, replay_headers)
+            assert started.status_code == 200, started.text
+            assert started.json()["created"] is True
+            session = SqlAlchemyConversationStore(db_uri).get_conversation(
+                started.json()["session_id"]
+            )
+            assert session and session.host_id == host_id
+            return
 
         class RoutedPlane(httpx.AsyncBaseTransport):
             async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -4308,6 +4334,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "revoked-owner",
         "crash-backoff",
         "crash-interleaving",
+        "archive-labels",
         "host-scan",
         "foreign-host",
         "host-rotation",
@@ -4395,6 +4422,42 @@ async def test_factory_role_keepalive_gates(
             resumed = await _start(client, pid, _role)
             assert resumed.status_code == 200, resumed.text
             assert resumed.json() == {**started.json(), "created": False}
+            return
+        if gate == "archive-labels":
+            # Per-user label fan-out must not expand a conditional archive's locked read.
+            from omnigent.stores.conversation_store import (
+                ARCHIVED_AT_LABEL_KEY,
+                muted_label_key,
+                pinned_label_key,
+            )
+
+            labels = {PROJECT_IDENTITY_LABEL_KEY: _role}
+            labels.update(
+                {
+                    key: "1"
+                    for index in range(64)
+                    for key in (
+                        pinned_label_key(f"viewer-{index}"),
+                        muted_label_key(f"viewer-{index}"),
+                    )
+                }
+            )
+            store = factory.conversation_store
+            session = store.create_conversation(project_id=pid, labels=labels)
+            with recorded_statements(db_uri) as queries:
+                archived = store.archive_conversation_if_runner(
+                    session.id, expected_runner=session
+                )
+            assert archived and archived.archived
+            assert set(archived.labels) == {PROJECT_IDENTITY_LABEL_KEY, ARCHIVED_AT_LABEL_KEY}
+            reads = [
+                query
+                for query in queries
+                if query.lstrip().upper().startswith("SELECT") and "conversation_labels" in query
+            ]
+            assert reads and all(" IN (" in query for query in reads)
+            persisted = store.get_conversation(session.id)
+            assert all(persisted.labels[key] == value for key, value in labels.items())
             return
         if gate == "foreign-host":
             # A foreign host must be rejected before its readiness can affect the response.

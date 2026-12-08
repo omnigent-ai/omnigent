@@ -1036,6 +1036,66 @@ describe("OSS host routing", () => {
   });
 });
 
+// HTTP-boundary grid: discovered placement must recover without changing generic hostless routing.
+it.each([
+  { mode: "oss", route: "keyed" },
+  { mode: "workspace", route: "keyed" },
+  { mode: "workspace", route: "keyless" },
+  { mode: "workspace", route: "discovered-keyless" },
+  { mode: "oss", route: "still-wrong" },
+  { mode: "oss", route: "unrelated" },
+  { mode: "oss", route: "caller-keyed" },
+])("routes a discovered Factory host across replicas ($mode, $route)", async ({ mode, route }) => {
+  vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+  vi.stubEnv("VITE_DATABRICKS_WORKSPACE", mode === "workspace" ? "true" : "false");
+  const host = "12345678123456781234567812345678";
+  const keyless = route === "keyless";
+  if (keyless) {
+    const { resolveModalHost } = await import("./sessionHost");
+    resolveModalHost([host]);
+  }
+  const keys: (string | null)[] = [];
+  const url =
+    route === "unrelated" ? "/v1/projects" : "/v1/projects/project/identities/orchestrator/session";
+  fetchMock.mockImplementation(async (sentUrl, init: RequestInit) => {
+    expect(sentUrl).toBe(url);
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeUndefined();
+    const key = new Headers(init.headers).get("X-Databricks-Omnigent-Slice-Key");
+    keys.push(key);
+    // The ingress reaches a second replica; only that replica has this host's tunnel.
+    const onHostReplica = keyless || route === "discovered-keyless" ? key === null : key === host;
+    return onHostReplica && route !== "still-wrong"
+      ? Response.json({ session_id: "new-role-session", created: true })
+      : Response.json(
+          {
+            error: {
+              code: "wrong_replica",
+              slice_key_header: "X-Databricks-Omnigent-Slice-Key",
+              slice_key: keyless || (route === "discovered-keyless" && key === host) ? null : host,
+            },
+          },
+          { status: 400 },
+        );
+  });
+  const { authenticatedFetch } = await import("./identity");
+  const response = await authenticatedFetch(url, {
+    method: "POST",
+    ...(route === "caller-keyed" && { headers: { "X-Databricks-Omnigent-Slice-Key": "caller" } }),
+  });
+  const retry = !["unrelated", "caller-keyed"].includes(route);
+  expect(response.status).toBe(
+    ["keyed", "keyless", "discovered-keyless"].includes(route) ? 200 : 400,
+  );
+  expect(keys).toEqual(
+    route === "discovered-keyless"
+      ? [CLIENT_KEY, host, null]
+      : retry
+        ? [keyless ? host : CLIENT_KEY, keyless ? null : host]
+        : [route === "caller-keyed" ? "caller" : CLIENT_KEY],
+  );
+});
+
 describe("getCurrentAuthorId", () => {
   it("returns a resolved real identity for self-attribution", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ user_id: "alice@example.com" }));
