@@ -2728,7 +2728,13 @@ describe("Sidebar sections", () => {
     fireEvent.click(parent);
     expect(screen.queryByText("conv_nested")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Expand session family" }));
+    const expand = screen.getByRole("button", { name: "Expand session family" });
+    fireEvent.focus(expand);
+    expect(
+      await screen.findByRole("tooltip", { name: "Show 1 nested session" }),
+    ).toBeInTheDocument();
+    fireEvent.blur(expand);
+    fireEvent.click(expand);
     expect(screen.getByText("conv_nested")).toBeInTheDocument();
   });
 
