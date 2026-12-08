@@ -8493,6 +8493,7 @@ describe("Rules contents", () => {
       expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Unsent Rules draft");
       // Rules opens sharing itself; the board's toolbar has no Share button to click.
       expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+      select("Ownership & access");
       fireEvent.click(within(rules).getByRole("button", { name: "Edit access" }));
       await screen.findByTestId("factory-share-dialog");
       // Losing Manager closes it, and getting Manager back doesn't reopen it.
