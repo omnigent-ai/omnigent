@@ -203,7 +203,7 @@ import {
   openPullRequestAttach,
   usePullRequestAttachStore,
 } from "@/store/pullRequestAttach";
-import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import { useFileViewPreference, writeFileViewPreference } from "@/lib/fileViewPreferences";
 import { type PullRequestTimingMark, usePullRequestTiming } from "@/hooks/usePullRequestTiming";
 import { isElectronShell, isMacElectronShell } from "@/lib/nativeBridge";
 import {
@@ -3184,22 +3184,19 @@ export function PullRequestPanelDetails({
   );
 
   const themeType = useResolvedThemeMode();
-  // Diff layout is the app-global FileViewer preference (unified/split); seed
-  // from the persisted value and write toggles back so the choice carries over.
-  const [diffStyle, setDiffStyle] = useState<"unified" | "split">(() =>
-    !mobile && readFileViewPreferences().diffLayout === "split" ? "split" : "unified",
-  );
+  // Diff layout is the app-global FileViewer preference (unified/split), followed live so a
+  // change in any review or window shows here too; a phone starts inline whatever was saved.
+  const savedDiffStyle = useFileViewPreference("diffLayout");
+  const [mobileDiffStyle, setMobileDiffStyle] = useState<"unified" | "split">("unified");
+  const diffStyle = mobile ? mobileDiffStyle : savedDiffStyle;
   const changeDiffStyle = useCallback((next: "unified" | "split") => {
-    setDiffStyle(next);
-    writeFileViewPreferences({ ...readFileViewPreferences(), diffLayout: next });
+    setMobileDiffStyle(next);
+    writeFileViewPreference("diffLayout", next);
   }, []);
-  const toggleDiffStyle = useCallback(() => {
-    setDiffStyle((prev) => {
-      const next = prev === "split" ? "unified" : "split";
-      writeFileViewPreferences({ ...readFileViewPreferences(), diffLayout: next });
-      return next;
-    });
-  }, []);
+  const toggleDiffStyle = useCallback(
+    () => changeDiffStyle(diffStyle === "split" ? "unified" : "split"),
+    [changeDiffStyle, diffStyle],
+  );
 
   const files = useMemo<PullRequestChangedFile[]>(() => changes.data?.data ?? [], [changes.data]);
   // The sidebar groups the flat file list into a compacted folder tree (the

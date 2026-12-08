@@ -806,8 +806,12 @@ def test_changes_compare_branches_and_tags_through_the_workspace_api(
 
     expect_first("feature_first.txt", "feature_last.txt")
     sidebar.get_by_role("button", name="Diff options").click()
-    page.get_by_role("menuitemradio", name="By size, largest first").click()
-    expect(page.get_by_role("menu", name="Diff options")).to_have_count(0)
+    panel = page.get_by_role("dialog", name="Diff options")
+    panel.get_by_role("radio", name="By size, largest first").click()
+    # The panel stays open to show the choice, and Escape closes it.
+    expect(panel.get_by_role("radio", name="By size, largest first")).to_be_checked()
+    page.keyboard.press("Escape")
+    expect(panel).to_have_count(0)
     expect_first("feature_last.txt", "feature_first.txt")
     page.reload()
     open_right_rail(page)
