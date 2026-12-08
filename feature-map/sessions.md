@@ -682,8 +682,13 @@ the header menu), and each place is a separate entry point.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
-  name must identify exactly one shared project. Select a ticket card to open
-  `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  name must identify exactly one shared project. Shared sidebar links include
+  `?projectId=<project-id>` so projects with the same name open the selected
+  shared project rather than an owned namesake. Ticket links preserve that id.
+  Shared boards remain accessible when personal session boards are disabled;
+  the server still checks access to the selected project on every request.
+  Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
+  header, or choose **New ticket**.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day

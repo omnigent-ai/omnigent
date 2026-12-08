@@ -1055,6 +1055,8 @@ function SidebarImpl({
     (show: boolean) => {
       if (selectionMode) exitSelectionMode();
       setShowArchived(show);
+      // Preserve the resolved owner before changing the legacy migration input.
+      writeSidebarOwnerFilter(ownerFilter);
       writeSessionFilter(show ? "archived" : ownerFilter === "none" ? "mine" : ownerFilter);
     },
     [selectionMode, exitSelectionMode, ownerFilter],

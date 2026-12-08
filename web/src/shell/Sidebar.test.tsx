@@ -933,10 +933,27 @@ describe("Sidebar session list", () => {
   });
 
   it("keeps the picked filter across a remount", () => {
+    localStorage.clear();
     mockConversations([
       conv("conv_mine", "Claude Code"),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
     ]);
+    renderSidebar();
+
+    // A direct Archived toggle must preserve the implicit Me default on reload;
+    // selecting an owner first masks this migration bug, which escaped review.
+    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+    fireEvent.click(screen.getByTestId("session-filter-archived"));
+    cleanup();
+    renderSidebar();
+    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+    expect(screen.getByTestId("session-filter-archived")).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
+
+    cleanup();
+    localStorage.clear();
     renderSidebar();
 
     // Pick a non-default slice (default is "mine") so the remount below proves

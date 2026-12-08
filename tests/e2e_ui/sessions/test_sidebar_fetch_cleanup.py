@@ -16,6 +16,8 @@ def choose_all_owners(page: Page) -> None:
     """The palette retains the all-owner view on a loopback-only test server."""
     run_palette_command(page, "sidebar owner", "Sidebar: Owner")
     page.get_by_role("dialog").get_by_role("option", name="Me and Others", exact=True).click()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
 
 
 def test_scope_requests_and_bounded_automatic_pagination(
