@@ -807,6 +807,20 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
     )
 
 
+async def _restore_retention_archive(
+    conversation_store: ConversationStore, session_id: str
+) -> None:
+    try:
+        await asyncio.to_thread(conversation_store.restore_retention_archive, session_id)
+    except Exception as exc:  # noqa: BLE001 — restoration must not fail a saved task
+        _logger.warning(
+            "Could not restore retention archive for session %s: %s: %s",
+            session_id,
+            type(exc).__name__,
+            exc,
+        )
+
+
 def create_scheduled_tasks_router(
     store: ScheduledTaskStore,
     *,
@@ -1864,9 +1878,7 @@ def create_scheduled_tasks_router(
                     ) from exc
                 raise
         if task.session_id is not None:
-            await asyncio.shield(
-                asyncio.to_thread(conversation_store.restore_retention_archive, task.session_id)
-            )
+            await asyncio.shield(_restore_retention_archive(conversation_store, task.session_id))
         if source_copy is not None:
             from omnigent.server.routes._sessions.helpers import _announce_session_added
 
@@ -2805,7 +2817,7 @@ def create_scheduled_tasks_router(
             raise
         if updated.session_id is not None:
             await asyncio.shield(
-                asyncio.to_thread(conversation_store.restore_retention_archive, updated.session_id)
+                _restore_retention_archive(conversation_store, updated.session_id)
             )
         scheduler = _scheduler(request)
         if scheduler is not None and not getattr(

@@ -45,6 +45,12 @@ class _RunCursor:
     kept: set[str] = field(default_factory=set)
 
 
+@dataclass
+class _CandidateFailures:
+    count: int = 0
+    first_error: str = ""
+
+
 def archivable(conv: Conversation | None, now: float) -> bool:
     """Whether a scheduler-created session is idle and quiet enough for a pin check."""
     return (
@@ -84,22 +90,31 @@ class SessionRetention:
         targets = await asyncio.to_thread(
             self._scheduled_tasks.list_retention_targets, after=self._after_task, limit=TASK_PAGE
         )
-        for workspace_id, task_id in targets:
-            self._after_task = (workspace_id, task_id)
-            try:
-                with workspace_scope(workspace_id):
-                    task = await asyncio.to_thread(self._scheduled_tasks.get, task_id)
-                    if task is None or task.kind != "automation":
-                        continue
-                    async with self._owner(task):
-                        await self._sweep_task(task, now, result)
-            except Exception:
-                _logger.exception("Session retention deferred for automation %s", task_id)
-            if len(result.archived) >= ARCHIVE_MAX:
-                return result
-        if len(targets) < TASK_PAGE:
-            self._after_task = None
-        return result
+        failures = _CandidateFailures()
+        try:
+            for workspace_id, task_id in targets:
+                self._after_task = (workspace_id, task_id)
+                try:
+                    with workspace_scope(workspace_id):
+                        task = await asyncio.to_thread(self._scheduled_tasks.get, task_id)
+                        if task is None or task.kind != "automation":
+                            continue
+                        async with self._owner(task):
+                            await self._sweep_task(task, now, result, failures)
+                except Exception:
+                    _logger.exception("Session retention deferred for automation %s", task_id)
+                if len(result.archived) >= ARCHIVE_MAX:
+                    return result
+            if len(targets) < TASK_PAGE:
+                self._after_task = None
+            return result
+        finally:
+            if failures.count:
+                _logger.warning(
+                    "Session retention deferred for %d candidates; first failure: %s",
+                    failures.count,
+                    failures.first_error,
+                )
 
     @contextlib.asynccontextmanager
     async def _owner(self, task: ScheduledTask) -> AsyncIterator[None]:
@@ -110,7 +125,9 @@ class SessionRetention:
             stack.enter_context(host_owner_scope(task.user_id, task.account_generation))
             yield
 
-    async def _sweep_task(self, task: ScheduledTask, now: float, result: SweepResult) -> None:
+    async def _sweep_task(
+        self, task: ScheduledTask, now: float, result: SweepResult, failures: _CandidateFailures
+    ) -> None:
         cursor = self._runs.setdefault(task.id, _RunCursor())
         newest, newest_after = await asyncio.to_thread(
             self._scheduled_tasks.list_runs, task.id, limit=RUN_PAGE
@@ -145,8 +162,10 @@ class SessionRetention:
                 try:
                     if await self._archive_candidate(task, session_id, now):
                         result.archived.append(session_id)
-                except Exception:
-                    _logger.exception("Session retention deferred for session %s", session_id)
+                except Exception as exc:  # noqa: BLE001 — one store failure must not stop a pass
+                    if not failures.count:
+                        failures.first_error = f"{type(exc).__name__}: {exc}"
+                    failures.count += 1
                 if len(result.archived) >= ARCHIVE_MAX:
                     return
             cursor.after = after

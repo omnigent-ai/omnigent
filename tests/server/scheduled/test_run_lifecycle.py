@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -647,6 +648,78 @@ async def test_task_update_preserves_a_retention_archived_target(setup, timing, 
         assert tasks.get(task.id).session_id == target.id
     if timing == "during_save":
         assert interleaved
+
+
+# A store that lacks id mapping for the new methods must not break task saves or flood the log.
+async def test_deployment_store_without_retention_id_mapping(setup, db_uri, monkeypatch, caplog):
+    from omnigent.server.session_retention import for_app
+
+    class DeploymentStoreWithoutRetentionIdMapping(SqlAlchemyConversationStore):
+        """A deployment store without retention-method overrides for its own session id type."""
+
+        def has_pins(self, conversation_id: str) -> bool:
+            raise ValueError("deployment session id is not a base UUID")
+
+        def restore_retention_archive(self, conversation_id: str) -> bool:
+            raise ValueError("deployment session id is not a base UUID")
+
+    app, conversations, tasks, agent_id = setup
+    deployment_store = DeploymentStoreWithoutRetentionIdMapping(db_uri)
+    stores = dict(app.state.retention_test_stores, conversation_store=deployment_store)
+    app = create_app(**stores, scheduled_task_store=tasks)
+    now = int(time.time())
+    clock = _Clock(now - 10000)
+    monkeypatch.setattr(time, "time", clock.now)
+    task = tasks.create(uuid.uuid4().hex, "hourly", "Work", "FREQ=HOURLY", None, agent_id, "UTC")
+    target = conversations.create_conversation(agent_id=agent_id)
+    assert conversations.archive_if_unchanged(target)
+    candidates = []
+    for offset in range(9):
+        candidate = conversations.create_conversation(
+            agent_id=agent_id, labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run"}
+        )
+        candidates.append(candidate.id)
+        tasks.create_run(
+            uuid.uuid4().hex,
+            task.id,
+            "succeeded",
+            now - 10000 + offset,
+            conversation_id=candidate.id,
+        )
+    clock.value = now
+    caplog.set_level(logging.WARNING)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{task.id}",
+                json={"session_id": target.id, "session_mode": "continue"},
+            )
+        restore_logs = [
+            record for record in caplog.records if record.name.endswith("routes.scheduled_tasks")
+        ]
+        caplog.clear()
+        result = await for_app(app, deployment_store).sweep(now=now)
+        sweep_logs = [
+            record for record in caplog.records if record.name.endswith("session_retention")
+        ]
+    finally:
+        app.state.factory.close()
+    assert (response.status_code, len(sweep_logs)) == (200, 1)
+    assert tasks.get(task.id).session_id == target.id
+    assert conversations.get_conversation(target.id).archived
+    assert not result.archived
+    assert all(
+        not conversations.get_conversation(session_id).archived for session_id in candidates
+    )
+    assert len(restore_logs) == 1
+    for record in restore_logs + sweep_logs:
+        assert record.levelno == logging.WARNING
+        assert record.exc_info is None
+        assert "ValueError: deployment session id is not a base UUID" in record.getMessage()
+    assert "4 candidates; first failure: ValueError:" in sweep_logs[0].getMessage()
 
 
 # A live foreign host must not strand either replica's run-page cursor.
