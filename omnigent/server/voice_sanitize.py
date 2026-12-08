@@ -55,6 +55,18 @@ _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 _EMPHASIS_RE = re.compile(r"(\*\*|__|\*|~~)")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_VOICE_CONTEXT_DELIMITER_RE = re.compile(
+    r"<\s*/?\s*(?:omnigent_session_brief|coding_agent_output|"
+    r"untrusted_coding_agent_output|operator_style_preferences)\b[^>]*>"
+    r"|\[(?:system\s+notice|omnigent_event)\]",
+    re.IGNORECASE,
+)
+_OPAQUE_TOKEN_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])"
+)
+_HEX_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
+_SENTENCE_END_RE = re.compile(r"[.!?](?:\s|$)")
+_SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
 def _omit_markdown_blocks(text: str) -> str:
@@ -134,3 +146,92 @@ def sanitize_text_for_speech(text: str) -> str:
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
     cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned)
     return cleaned.strip()
+
+
+def _is_high_entropy_token(token: str) -> bool:
+    """Return whether a 32+ char token looks like an opaque secret, hash, or base64 blob."""
+    if len(token) < 32:
+        return False
+    if _HEX_TOKEN_RE.fullmatch(token):
+        return True
+    has_lower = any("a" <= ch <= "z" for ch in token)
+    has_upper = any("A" <= ch <= "Z" for ch in token)
+    has_digit = any("0" <= ch <= "9" for ch in token)
+    if (has_lower or has_upper) and has_digit:
+        return True
+    has_b64_sym = any(ch in "+/=" for ch in token)
+    if (
+        has_lower
+        and has_upper
+        and (has_b64_sym or sum(1 for ch in token if "A" <= ch <= "Z") >= 4)
+    ):
+        return True
+    return False
+
+
+def _strip_pattern_repeatedly(pattern: re.Pattern[str], text: str) -> str:
+    cleaned = text
+    while True:
+        updated = pattern.sub("", cleaned)
+        if updated == cleaned:
+            return updated
+        cleaned = updated
+
+
+def _truncate_cleanly(text: str, max_chars: int) -> str:
+    """Truncate *text* within *max_chars* on a sentence or word boundary when possible."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    min_sentence_cut = max(1, max_chars // 2)
+    last_sentence_end: int | None = None
+    for match in _SENTENCE_END_RE.finditer(text[: max_chars + 1]):
+        end_pos = match.start() + 1
+        if min_sentence_cut <= end_pos <= max_chars:
+            last_sentence_end = end_pos
+    if last_sentence_end is not None:
+        return text[:last_sentence_end].strip()
+
+    if max_chars == 1:
+        return text[:1]
+    budget = max_chars - 1
+    trimmed = text[:budget]
+    last_space = max(trimmed.rfind(" "), trimmed.rfind("\n"))
+    if last_space >= max(1, budget // 3):
+        candidate = trimmed[:last_space].rstrip(" ,;:-")
+        if candidate:
+            return f"{candidate}…"
+    return f"{trimmed.rstrip()}…"
+
+
+def sanitize_for_voice_context(text: str, *, max_chars: int = 400) -> str:
+    """Sanitize untrusted session text for bounded Live Voice context injection.
+
+    Applies speech sanitization and log secret redaction, strips spotlight/control
+    delimiter spoofs, redacts 32+ char high-entropy opaque tokens, and truncates
+    cleanly at a sentence or word boundary within *max_chars*.
+    """
+    if not text or max_chars <= 0:
+        return ""
+    cleaned = sanitize_text_for_speech(text)
+    cleaned = _strip_pattern_repeatedly(_VOICE_CONTEXT_DELIMITER_RE, cleaned)
+    cleaned = _OPAQUE_TOKEN_CANDIDATE_RE.sub(
+        lambda m: "[redacted]" if _is_high_entropy_token(m.group(0)) else m.group(0),
+        cleaned,
+    )
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
+    cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned).strip()
+    return _truncate_cleanly(cleaned, max_chars)
+
+
+def wrap_untrusted_voice_data(tag: str, body: str) -> str:
+    """Wrap *body* in ``<{tag}>...</{tag}>`` after stripping any matching tags inside *body*."""
+    safe_tag = _SAFE_TAG_RE.sub("", tag).strip()
+    if not safe_tag:
+        raise ValueError("Spotlight tag must contain at least one safe identifier character.")
+    tag_re = re.compile(rf"<\s*/?\s*{re.escape(safe_tag)}\b[^>]*>", re.IGNORECASE)
+    cleaned_body = _strip_pattern_repeatedly(tag_re, body).strip()
+    if not cleaned_body:
+        return f"<{safe_tag}></{safe_tag}>"
+    return f"<{safe_tag}>\n{cleaned_body}\n</{safe_tag}>"

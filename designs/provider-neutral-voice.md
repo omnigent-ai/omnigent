@@ -284,6 +284,65 @@ Implemented live resource bounds:
 Future providers that proxy audio through the server must preserve the same
 privacy and resource boundaries.
 
+### Live context curation and floor control (Phase 1)
+
+The coding session store remains the system of record; Live Voice never runs a
+second LLM supervisor or mirrors raw transcripts into the voice vendor. Static
+`session.update` instructions and tool definitions stay stable after connect to
+preserve prompt-prefix caching and keep untrusted session text out of system
+instruction authority.
+
+- **Context policy (`voice.live_context_mode` / `OMNIGENT_VOICE_LIVE_CONTEXT_MODE`)**:
+  Defaults to `"sanitized"`, which projects a bounded, sanitized session brief
+  (≤1,200 characters total: title ≤80, last operator request ≤200, latest
+  assistant summary ≤400, pending approval count, and up to 3 tool-name
+  breadcrumbs) wrapped in escaped `<omnigent_session_brief>` delimiters with
+  `data_only=true; do_not_read_aloud_unless_asked`. Reasoning (`Thinking:`) and
+  raw assistant notes are never exported in activity breadcrumbs, delimiter
+  spoofs are stripped, and 32+ character high-entropy tokens are redacted.
+  Setting `"metadata_only"` restricts briefs, status reads, and announcements
+  to structural fields only (`status`, `decisions_pending`, `recent_tools`,
+  `last_outcome`) with zero session prose.
+- **Connect-time hydration and attach-time observation**: Immediately after
+  sideband attachment (before returning the WebRTC answer), Omnigent fetches
+  the brief within a 2-second timeout and injects it silently as a `system`
+  message (`conversation.item.create`, no `response.create`). The
+  `session_stream` observer starts at attach time and watches terminal
+  `response.*` outcomes, `response.elicitation_request` /
+  `response.elicitation_resolved`, and material `session.status` transitions.
+- **Bounded floor-aware announcer**: Silent context updates are separated from
+  spoken floor seizure. Proactive announcements track `user_speaking`,
+  `response_active`, `output_audio_active`, and a 0.6-second post-speech grace
+  pause, with a bounded queue (max 8 items), 1.5-second same-category
+  coalescing, and 10-second minimum spoken cadence (bypassed for high-priority
+  approval notices). Resolved elicitations are withdrawn before the floor
+  opens, raw approval prompt text is never spoken, active-response collisions
+  (`conversation_already_has_active_response`) re-queue once for the next
+  `response.done`, and every proactive `response.create` sets
+  `tool_choice: "none"` and `metadata.omnigent_origin: "notification"`.
+  Receipts expose `already_announced` to prevent duplicate narration.
+- **Session compaction and VAD options**: OpenAI Realtime sessions enable
+  chunked server-side compaction via
+  `truncation: {"type": "retention_ratio", "retention_ratio": 0.8}` by default
+  (configurable via `voice.providers.openai.live_truncation_retention_ratio` in
+  `[0.1, 1.0]`, or `null` to disable). Turn detection defaults to `server_vad`
+  with opt-in `semantic_vad` and `live_vad_eagerness`
+  (`voice.providers.openai.live_turn_detection` /
+  `OMNIGENT_VOICE_OPENAI_LIVE_TURN_DETECTION`,
+  `voice.providers.openai.live_vad_eagerness` /
+  `OMNIGENT_VOICE_OPENAI_LIVE_VAD_EAGERNESS`).
+- **Fail-closed auto-dispatch taint gate**: When `auto_dispatch` is active,
+  `submit_user_turn` requires a known clean `response_id`. Calls with a missing
+  `response_id`, a response carrying `omnigent_origin` metadata, or a response
+  chain tainted by `get_session_status` / `get_turn_status` output in
+  `"sanitized"` mode fail closed to `pending_confirmation` instead of
+  dispatching automatically.
+- **Phase 2 roadmap (deferred)**: Live-wire probes for mid-session
+  `role: "system"` acceptance and sideband `output_audio_buffer` /
+  `response_id` delivery, operator-captured single-use auto-dispatch tokens,
+  measured `semantic_vad` latency A/B benchmarks, and multi-provider
+  `ConversationProvider` context adapters.
+
 For STT use the current 16 kHz client format where possible; adapter
 resamples to the vendor's declared format when necessary. Preserve order,
 timestamps and final flush semantics. Use bounded buffering, backpressure,
