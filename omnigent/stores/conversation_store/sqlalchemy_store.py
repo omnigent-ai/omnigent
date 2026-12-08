@@ -2110,7 +2110,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         return run_write_transaction(self._session_immediate, "set_session_todos", write)
 
     def _lock_session_family(self, session: Session, family_id: str) -> SqlPreference:
-        """Keep the family lock after its original session is deleted."""
+        """Keep the family lock after the member naming it is deleted."""
         # ponytail: one retained lock per family; reclaim only with
         # coordinated deletion and admission across split databases.
         from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -2223,6 +2223,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         pin_key = pinned_label_key(user_id)
         family_pin_key = family_pinned_label_key(user_id)
 
+        def clear_departing_pins(labels_session: Session, leaving_ids: list[str]) -> None:
+            if leaving_ids:
+                labels_session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(leaving_ids),
+                        SqlConversationLabel.key == family_pin_key,
+                    )
+                )
+
         def copy_labels(
             labels_session: Session,
             member_ids: list[str],
@@ -2240,14 +2250,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationLabel.key == family_pin_key,
                     )
                 )
-            if leaving_ids:
-                labels_session.execute(
-                    delete(SqlConversationLabel).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(leaving_ids),
-                        SqlConversationLabel.key == family_pin_key,
-                    )
-                )
+            clear_departing_pins(labels_session, leaving_ids)
             source_labels = _fetch_labels(
                 labels_session, label_source_id, keys=(PROJECT_LABEL_KEY, pin_key, family_pin_key)
             )
@@ -2277,7 +2280,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 for member_id in member_ids:
                     _upsert_prepared_labels(labels_session, member_id, updates, now_epoch())
 
-        def write(session: Session) -> list[str]:
+        def write(session: Session) -> None:
             leaving: list[str] = []
             lock_ids = {family_id}
             if move_existing:
@@ -2334,6 +2337,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 overflow = len(set(members) | {source_id, session_id}) - MAX_SESSION_FAMILY_MEMBERS
                 if overflow > 0:
+                    # Keep the member naming the family: it is the representative's first choice.
+                    # The live source must also stay available for this admission.
                     leaving = _oldest_archived(
                         labels_session,
                         [member for member in members if member not in (family_id, source_id)],
@@ -2341,6 +2346,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                     if len(leaving) < overflow:
                         raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+                    if self._conv_engine is not self._engine:
+                        # The pin commit precedes detachment; a retry can safely clear it again.
+                        clear_departing_pins(labels_session, leaving)
                     _leave_family(session, family_id, leaving)
                     _logger.info(
                         "Session family %s: %d archived member(s) left it to admit %s",
@@ -2362,13 +2370,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             target_meta.project_id = source_meta.project_id
             source_meta.family_id = family_id
             target_meta.family_id = family_id
-            return leaving
 
-        leaving = run_write_transaction(
-            self._session_immediate, "create_sibling_membership", write
-        )
+        run_write_transaction(self._session_immediate, "create_sibling_membership", write)
         if self._conv_engine is not self._engine:
-            # Commit membership before moving pins in a separate database.
+            # Copy the admitted member's labels after membership commits in the other database.
             def finish_labels(session: Session) -> None:
                 family_lock = self._lock_session_family(session, family_id)
                 source_meta = session.get(
@@ -2384,7 +2389,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     copy_labels(
                         labels_session,
                         members if initialize_labels else [session_id],
-                        leaving_ids=leaving,
+                        leaving_ids=[],
                         label_source_id=family_id
                         if initialize_labels and family_id in members
                         else source_id,

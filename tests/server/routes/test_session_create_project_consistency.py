@@ -118,7 +118,7 @@ async def test_full_session_family_reuses_archived_workers(
     db_uri: str,
     archived_workers: bool,
 ) -> None:
-    # Cross-request ordering and archive readability regressions are easy to miss in a diff.
+    # Admission spans concurrent requests; detached workers must remain readable in the archive.
     import asyncio
 
     from omnigent.stores.conversation_store import (
