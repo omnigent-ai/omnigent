@@ -25,7 +25,7 @@ import {
 import { MarkdownComposer } from "@/markdownEditor/MarkdownComposer";
 import { usePullRequestAttachmentsAvailability } from "@/pullRequestPage/PullRequestAttachmentsAvailability";
 import { usePullRequestImagePage } from "@/pullRequestPage/PullRequestPageImage";
-import { useCommentBoxOpenRequests } from "@/lib/commentBoxOpenRequests";
+import { useCommentBoxOpenRequests, useOneOpenCommentBox } from "@/lib/commentBoxOpenRequests";
 import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
 import { createLastFocusedScope } from "@/hooks/lastFocusedScope";
 import {
@@ -56,6 +56,7 @@ export function PullRequestCommentComposer({
   prState,
   writesBlocked = false,
   provider = GITHUB_COPY,
+  placement = "footer",
 }: {
   conversationId: string;
   prUrl: string;
@@ -70,7 +71,13 @@ export function PullRequestCommentComposer({
   writesBlocked?: boolean;
   /** The PR's provider, as the panel names it. */
   provider?: CommentWritesProvider;
+  /**
+   * Where the box shows: the footer below the page, or in Activity's timeline, which shares
+   * the footer's draft and leaves Close and reopen, ⌘K and Quote reply to it.
+   */
+  placement?: CommentBoxPlacement;
 }) {
+  const footer = placement === "footer";
   const { draft, setBody, post, postWithOutcome, markdown, boxName } =
     usePullRequestCommentComposer(conversationId, prUrl, undefined, { onPosted });
   const recovery = useCommentWritesRecovery({ blocked: writesBlocked, provider });
@@ -89,15 +96,19 @@ export function PullRequestCommentComposer({
       provider={provider}
       markdown={markdown}
       boxName={boxName}
-      paletteActive={active}
-      stateAction={stateAction}
+      placement={placement}
+      paletteActive={footer && active}
+      stateAction={footer ? stateAction : undefined}
       postBlocked={!!recovery?.blocksPosting}
       writesNotice={
-        recovery && <PullRequestCommentWritesNotice recovery={recovery} prUrl={prUrl} />
+        footer && recovery && <PullRequestCommentWritesNotice recovery={recovery} prUrl={prUrl} />
       }
     />
   );
 }
+
+/** Where the new page's own comment box shows. */
+export type CommentBoxPlacement = "footer" | "timeline";
 
 /** Who posts, named by the PR's provider: an Azure DevOps PR has no GitHub account. */
 function commentAuthor(account: string | null, provider: CommentWritesProvider): string {
@@ -137,6 +148,7 @@ export function PullRequestCommentForm({
   local = false,
   destinationControl,
   onCancel,
+  placement = "footer",
 }: {
   draft: PullRequestCommentDraft;
   setBody: (body: string) => void;
@@ -168,6 +180,8 @@ export function PullRequestCommentForm({
   destinationControl?: ReactNode;
   /** Closes a new conversation's box, as its Cancel button does. */
   onCancel?: () => void;
+  /** The new page's own box: in the footer, which answers Quote reply, or in the timeline. */
+  placement?: CommentBoxPlacement;
 }) {
   const [tab, setTab] = useState("write");
   const formRef = useRef<HTMLFormElement>(null);
@@ -236,7 +250,7 @@ export function PullRequestCommentForm({
     setFocusRequest((request) => request + 1);
   };
   // Quote reply: open on Write with the caret after the quote. A copy the page hides stays put.
-  useCommentBoxOpenRequests(boxName, () => {
+  useCommentBoxOpenRequests(placement === "footer" ? boxName : undefined, () => {
     if (formRef.current?.checkVisibility?.() === false) return;
     setTab("write");
     expand();
@@ -298,6 +312,12 @@ export function PullRequestCommentForm({
     if (foldingBox) focusRowOnFold.current = true;
     else formRef.current?.focus();
   };
+  // The footer and the timeline show one draft; opening either folds the other, focus untouched.
+  useOneOpenCommentBox(foldingBox ? boxName : undefined, expanded && !collapsed, () => {
+    if (draft.pending || chainRunning) return;
+    setExpanded(false);
+    setTab("write");
+  });
   // A reply folds and keeps its draft; a new conversation's box closes, as its Cancel does.
   const cancelAction = folds ? collapse : onCancel;
   const hasCancel = !!cancelAction;
@@ -411,13 +431,15 @@ export function PullRequestCommentForm({
       data-comment-reply-row={inline ? "thread" : "conversation"}
       tabIndex={compactReply ? -1 : undefined}
       className={
-        foldingBox
-          ? "pull-request-comment-surface flex max-h-[60%] min-w-0 shrink-0 flex-col gap-2 px-4 pt-2 pb-3"
-          : collapsed
-            ? "pull-request-comment-surface min-w-0 border-t p-2"
-            : inline
-              ? "pull-request-comment-surface flex max-h-96 min-w-0 flex-col gap-2 border-t p-3"
-              : "pull-request-comment-surface flex max-h-[60%] shrink-0 flex-col gap-2 border-t p-3"
+        foldingBox && placement === "timeline"
+          ? "pull-request-comment-surface activity-comment-box flex min-w-0 flex-col gap-2"
+          : foldingBox
+            ? "pull-request-comment-surface flex max-h-[60%] min-w-0 shrink-0 flex-col gap-2 px-4 pt-2 pb-3"
+            : collapsed
+              ? "pull-request-comment-surface min-w-0 border-t p-2"
+              : inline
+                ? "pull-request-comment-surface flex max-h-96 min-w-0 flex-col gap-2 border-t p-3"
+                : "pull-request-comment-surface flex max-h-[60%] shrink-0 flex-col gap-2 border-t p-3"
       }
       onSubmit={(event) => {
         event.preventDefault();

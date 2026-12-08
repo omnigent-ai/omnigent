@@ -17,6 +17,11 @@ answer, how a pending review is finished or discarded, and the commit history.
   **Checking this repository** until the machine can reach GitHub. After the
   pull request has loaded, the page keeps showing it, with the notice **Can’t
   reach this session’s machine right now. Showing what was loaded before.**
+- `activity-comment-box`: Activity opens with a comment box of its own, where a
+  new comment will show: under its toolbar newest first, after the timeline
+  oldest first. The box pinned below Overview stays too. Both write the same
+  draft, and opening one folds the other to the draft's first line. Quote reply,
+  ⌘K's **Add a comment** and Close or reopen with a comment use the pinned box.
 - `comment-recovery`: A comment box, in Overview's Activity or on a line in
   Changes, whose review was started but whose comment wasn't added, says
   **Your review was started, but this comment wasn’t added.** Its **Add to review** button sends the comment again. If the review

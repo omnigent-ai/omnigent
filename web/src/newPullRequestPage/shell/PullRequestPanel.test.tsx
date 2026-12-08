@@ -656,6 +656,12 @@ function sessionSnapshot(id: string, permissionLevel: number | null): Session {
  * The ⌘K group a mounted panel part registered under `source`. Each part scopes its
  * source to its own instance, so this finds the one registration beginning with it.
  */
+/** The footer's folded comment box, after Activity's own box for the same draft. */
+async function footerCommentRow(): Promise<HTMLElement> {
+  const rows = await screen.findAllByRole("button", { name: "Add a comment…" });
+  return rows.at(-1)!;
+}
+
 function paletteGroup(source: string) {
   const groups = usePaletteCommandsStore.getState().groups;
   // A pane in a palette scope registers its source after the scope's namespace and `::`.
@@ -2097,7 +2103,7 @@ describe("PullRequestPanel", () => {
 
     /** Open the new page's Overview comment box, which shares the description's uploads. */
     async function openCommentBox() {
-      fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+      fireEvent.click(await footerCommentRow());
       await screen.findByRole("textbox", { name: "New PR comment" });
     }
 
@@ -3982,7 +3988,8 @@ describe("on the new pull request page", () => {
       container: HTMLElement = document.body,
     ): Promise<HTMLTextAreaElement> {
       // The box starts folded to one line; open it the way a person would.
-      const folded = within(container).queryByRole("button", { name: "Add a comment…" });
+      // The footer's box, after Activity's own box for the same draft.
+      const folded = within(container).queryAllByRole("button", { name: "Add a comment…" }).at(-1);
       if (folded) fireEvent.click(folded);
       return (await within(container).findByRole("textbox", {
         name: "New PR comment",
@@ -4096,6 +4103,52 @@ describe("on the new pull request page", () => {
         expect(within(activity()).getByText(text)).toBeVisible();
       },
     );
+
+    /** Activity's own comment box: its folded row, or its form once open. */
+    const activityCommentBox = () =>
+      within(activity()).getByRole("button", { name: "Add a comment…" }).closest("form")!;
+
+    it("offers a comment box at the top of Activity too, where a new comment will show", () => {
+      renderPanel();
+
+      const box = activityCommentBox();
+      const list = screen.getByRole("list", { name: "Activity" });
+      // Newest first, a new comment shows first, under the box.
+      expect(box.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      // The footer keeps its own box, outside the contents that scroll.
+      const overview = screen.getByRole("tabpanel", { name: "Overview" });
+      const rows = within(overview).getAllByRole("button", { name: "Add a comment…" });
+      expect(rows).toHaveLength(2);
+      expect(overview.firstElementChild!.contains(rows[1]!)).toBe(false);
+    });
+
+    it("puts Activity's comment box after the timeline once Oldest First is chosen", () => {
+      commentsOrderPreference.write("oldest");
+      renderPanel();
+
+      const box = activityCommentBox();
+      const list = screen.getByRole("list", { name: "Activity" });
+      expect(box.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    });
+
+    it("shares one draft between Activity's box and the footer's, with one open at a time", async () => {
+      renderPanel();
+
+      fireEvent.click(within(activity()).getByRole("button", { name: "Add a comment…" }));
+      const top = (await within(activity()).findByRole("textbox", {
+        name: "New PR comment",
+      })) as HTMLTextAreaElement;
+      typeAtEnd(top, "Ship it once CI passes");
+
+      // Opening the footer folds Activity's box to the draft's first line, and keeps the text.
+      fireEvent.click(await footerCommentRow());
+      const footer = await screen.findByRole("textbox", { name: "New PR comment" });
+      expect(footer).toHaveValue("Ship it once CI passes");
+      expect(within(activity()).queryByRole("textbox", { name: "New PR comment" })).toBeNull();
+      expect(
+        within(activity()).getByRole("button", { name: "Ship it once CI passes" }),
+      ).toBeVisible();
+    });
 
     it("pins the comment box under the Overview, outside the contents that scroll", async () => {
       renderPanel();
@@ -4504,7 +4557,7 @@ describe("on the new pull request page", () => {
       );
       expect(notice.closest("[role=status]")).toBeVisible();
       expect(screen.getByRole("link", { name: "Open on GitHub" })).toHaveAttribute("href", PR);
-      expect(screen.queryByRole("button", { name: "Add a comment…" })).toBeNull();
+      expect(screen.queryAllByRole("button", { name: "Add a comment…" })).toEqual([]);
     });
   });
 
@@ -4519,7 +4572,7 @@ describe("on the new pull request page", () => {
     };
     renderPanel();
     // The new page writes comments in the Markdown composer, under its Overview.
-    fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+    fireEvent.click(await footerCommentRow());
     const box = await screen.findByRole("textbox", { name: "New PR comment" });
     fireEvent.change(box, { target: { value: "Looks good once CI passes" } });
 

@@ -4200,6 +4200,19 @@ export function PullRequestPanelDetails({
       provider={copy}
     />
   );
+  // Activity's own box, beside the footer's: the same draft, one of them open at a time.
+  const activityCommentBox = canEdit && data.selected_pr_url && (
+    <PullRequestCommentComposer
+      key={`${conversationId}:${data.selected_pr_url}`}
+      conversationId={conversationId}
+      prUrl={data.selected_pr_url}
+      account={commentControls.account}
+      onPosted={onCommentPosted}
+      writesBlocked={!canPostComment}
+      provider={copy}
+      placement="timeline"
+    />
+  );
   // A push opens its commit on Commits, where this PR shows them.
   const openCommit = showCommitsTab
     ? (sha: string) => {
@@ -4235,6 +4248,7 @@ export function PullRequestPanelDetails({
         openCommit={openCommit}
         revealRequest={activityReveal.request}
         onRevealSettled={activityReveal.settle}
+        commentBox={activityCommentBox}
       />
     </>
   );

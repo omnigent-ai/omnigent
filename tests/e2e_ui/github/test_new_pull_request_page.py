@@ -7,9 +7,10 @@ marks it ready through the host, and the list's Link a PR button and ⌘K open t
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
 purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
-whose name it copies, and a conversation comment's time links to the comment. A PR opened
-from the list shows full width, and the list shows beside it only once shown in that tab,
-which keeps it. A PR link in the chat opens a menu that shows the
+whose name it copies, a conversation comment's time links to the comment, and its Activity
+offers a comment box beside the footer's. A PR opened from the list shows full width, and the
+list shows beside it only once shown in that tab, which keeps it. A PR link in the chat opens a
+menu that shows the
 PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
 rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
@@ -564,6 +565,43 @@ def test_a_conversation_comments_time_links_to_the_comment(
         with page.expect_popup() as popup:
             link.click()
         assert popup.value.url == _COMMENT_URL
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_activity_offers_a_comment_box_beside_the_footers(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """Activity opens with a comment box of its own; it and the footer's share one draft."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        activity = overview.get_by_role("region", name="Activity")
+        expect(activity).to_be_visible(timeout=60_000)
+        rows = overview.get_by_role("button", name="Add a comment…")
+        expect(rows).to_have_count(2)
+        activity.scroll_into_view_if_needed()
+        page.screenshot(path=str(tmp_path / f"activity-comment-box-{color_scheme}.png"))
+
+        activity.get_by_role("button", name="Add a comment…").click()
+        box = activity.get_by_role("textbox", name="New PR comment")
+        expect(box).to_be_focused()
+        page.keyboard.type("Ship it once CI passes")
+        page.screenshot(path=str(tmp_path / f"activity-comment-box-open-{color_scheme}.png"))
+
+        # The footer's folded row already shows the shared draft; it opens on it, and
+        # Activity's box folds to the draft's first line.
+        footer_row = overview.get_by_role("button", name="Ship it once CI passes")
+        expect(footer_row).to_have_count(1)
+        footer_row.click()
+        expect(overview.get_by_role("textbox", name="New PR comment")).to_have_value(
+            "Ship it once CI passes"
+        )
+        expect(overview.get_by_role("textbox", name="New PR comment")).to_have_count(1)
+        expect(activity.get_by_role("button", name="Ship it once CI passes")).to_be_visible()
+        expect(activity.get_by_role("textbox", name="New PR comment")).to_have_count(0)
         _assert_no_gh_call_failed(session.gh_binary)
 
 

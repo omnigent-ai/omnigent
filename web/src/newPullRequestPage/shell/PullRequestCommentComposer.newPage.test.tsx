@@ -9,14 +9,19 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { usePullRequestCommentComposer } from "@/newPullRequestPage/hooks/usePullRequests";
-import { requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
+import {
+  commentDraftKey,
+  usePullRequestCommentComposer,
+} from "@/newPullRequestPage/hooks/usePullRequests";
+import { commentBoxName, requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
+import { draftOwner } from "@/lib/workspaceDraftOwner";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   type PullRequestAttachmentsAvailability,
@@ -273,6 +278,34 @@ describe("the folded comment box on the new page", () => {
     );
     return { ...view, Wrapper };
   }
+
+  it("leaves Quote reply, ⌘K and Close or reopen to the footer's box, not Activity's", () => {
+    stubFetch();
+    const Wrapper = wrapper();
+    render(
+      <>
+        <section aria-label="Activity">
+          <PullRequestCommentComposer
+            conversationId="conv_1"
+            prUrl={PR_URL}
+            account="@dev"
+            placement="timeline"
+          />
+        </section>
+        <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
+      </>,
+      { wrapper: Wrapper },
+    );
+    const activityBox = screen.getByRole("region", { name: "Activity" });
+    // Only the footer's box offers ⌘K's Add a comment.
+    expect(paletteLabels().filter((label) => label === "Add a comment")).toHaveLength(1);
+    // Quote reply opens the footer's box.
+    act(() => {
+      requestCommentBoxOpen(commentBoxName(commentDraftKey(draftOwner(), "conv_1", PR_URL)));
+    });
+    expect(within(activityBox).queryByRole("textbox", { name: "New PR comment" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "New PR comment" })).toBeVisible();
+  });
 
   it("starts as one row, and opening it puts the caret in the composer", () => {
     stubFetch();
