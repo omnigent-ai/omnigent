@@ -666,7 +666,7 @@ export function useSpaceRailTabState(
       // session they belong to. A space the viewer can't read is refused, and the session shows.
       // Showing keeps the space's action session where it is. A later navigation or tab
       // choice supersedes this request.
-      rememberSpaceFullScreen(urlSpace, true);
+      if (!mobile) rememberSpaceFullScreen(urlSpace, true);
       requestSpaceRailTab(conversationId, key, { maximize: true, keepSidebar });
       const request = useSpaceRailRequest.getState().requested;
       urlRequestRef.current = request;
@@ -686,7 +686,7 @@ export function useSpaceRailTabState(
       return;
     }
     if (fullScreenSpaceId === urlSpace) return;
-    rememberSpaceFullScreen(urlSpace, true);
+    if (!mobile) rememberSpaceFullScreen(urlSpace, true);
     requestSpaceRailTab(conversationId, key, { maximize: true, keepSidebar });
   }, [
     urlSpace,
@@ -694,6 +694,7 @@ export function useSpaceRailTabState(
     conversationId,
     fullScreenSpaceId,
     keepSidebar,
+    mobile,
     loading,
     enabled,
     tabKeys,

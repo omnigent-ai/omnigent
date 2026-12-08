@@ -9,11 +9,13 @@ import {
   exitSpaceRailFullScreen,
   noteSpaceFrameConnected,
   noteSpaceStartFailed,
+  rememberSpaceFullScreen,
   requestSpaceCreateSessionMenu,
   requestSpaceRailTab,
   beginSpaceOpening,
   resetSpaceRailRequests,
   setFullScreenSpace,
+  spaceOpensFullScreen,
   useSpaceRailRequest,
   spaceCoversConversation,
 } from "@/lib/spaceRailTabs";
@@ -674,6 +676,15 @@ describe("space tabs in a session's side panel", () => {
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
     expect(drawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("opens a phone ?space= URL without overwriting a remembered desktop docked mode", async () => {
+    rememberSpaceFullScreen("1", false);
+    renderWithSpaces(<Rail conversationId="conv_1" mobile />, { path: "/c/conv_1?space=1" });
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Board")).toBeInTheDocument();
+    expect(spaceOpensFullScreen("1")).toBe(false);
   });
 
   it("reports a space page view once per opening of the phone drawer, and none while it is closed", async () => {
