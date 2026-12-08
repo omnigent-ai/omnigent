@@ -479,13 +479,19 @@ describe("workspace_sidebar_v2", () => {
     expect(await screen.findAllByTestId("file-action-host")).toHaveLength(1);
   });
 
-  it("keeps the classic sidebar, which has space tabs, when the server has spaces too", async () => {
+  it("shows the tabs sidebar, which has space tabs, when the server has spaces too", async () => {
     setViewport(DESKTOP);
     const info = withFlag(true);
     renderShell({ ...info, features: { ...info.features, spaces: true } });
 
-    expect(await screen.findByRole("tab", { name: /^Files$/ })).toBeInTheDocument();
-    expect(screen.queryByTestId("tabs-host")).toBeNull();
+    expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /^Files$/ })).toBeNull();
+    // A space opened from the sidebar fills the window and leaves the sidebar as it is.
+    expect(tabs.host).toMatchObject({
+      sidebarOpen: expect.any(Boolean),
+      onMaximizeKeepingSidebar: expect.any(Function),
+      onOpenSidebar: expect.any(Function),
+    });
   });
 
   it("keeps the shell when the file action host throws", async () => {

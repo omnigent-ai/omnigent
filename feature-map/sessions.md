@@ -90,8 +90,7 @@ the header menu), and each place is a separate entry point.
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
   The QuickPick palette (`quick_pick_palette`) always lists them; the default
-  palette lists them where `workspace_sidebar_v2` shows feature commands (with the
-  `spaces` feature on, sessions keep the classic sidebar, so it doesn't). They're
+  palette lists them where `workspace_sidebar_v2` shows feature commands. They're
   offered to the session's owner, as the header menu is; one that can't run
   stays listed with the reason, and a dialog such as Rename opens with focus in
   it. With `quick_pick_palette`, **Go to Session…** turns the open palette into
@@ -159,7 +158,7 @@ the header menu), and each place is a separate entry point.
   workspace tab** for the selected tab. It closes the tab as Close does and shows
   a New tab in its spot; **Reopen closed tab** brings the tab back at its old
   index, as after any close, with the New tab beside it. Pinned tabs, tabs bound
-  to a shell, web page, side chat or agent, New tabs, and every tab of a sidebar
+  to a shell, web page, side chat, agent or space, New tabs, and every tab of a sidebar
   that holds as many tabs as it can have no menu row; ⌘K shows them disabled with
   why (`web/src/shell/workspaceCommands/model.test.ts`,
   `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
@@ -662,10 +661,11 @@ the header menu), and each place is a separate entry point.
   offers **Resume** to adopt it locally without controlling the original; a
   finished queue offers **Resume queue** to continue work.
   `web/src/spaces/templates/bugBurndownTemplate.test.ts` covers these controls.
-  With spaces on,
-  sessions keep this side panel even when
-  `workspace_sidebar_v2` is on, because space tabs and full screen live only in
-  it. A space's toolbar renames it in place from its name, and has **Comments**
+  With `workspace_sidebar_v2` on (desktop, not a touch client), each space shown
+  beside the session is a tab of the tabs sidebar: a space link, a pinned space or
+  a request opens or selects its tab and fills the window as here, closing the tab
+  hides the space from the session, and the New tab page lists **Space** (New
+  space) and the spaces the session can show. A space's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session; below the `md`
   breakpoint the comments stack under the space, with a **Close comments** control
   that returns focus to **Comments**), **Share** (only where
@@ -1318,7 +1318,7 @@ from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
 see none of these. On mobile,
 side chats open in a drawer; the header's **Conversation actions → Side
-chats** reopens it. With `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a touch client), side chats open as
+chats** reopens it. With `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a touch client), side chats open as
 tabs in the workspace sidebar, and **Side chats** shows the session's side chat
 tab, or a New tab to start one. A generic hosted parent can start a new side chat
 after stopping; this relaunches the parent and both use one runner. Sending to
@@ -2138,7 +2138,10 @@ its discoverability.
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar collapses). The templates' own buttons send
+  copied link in a new tab (sidebar collapses). With
+  `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
+  tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
+  `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send
   actions to the space's session the same way: Data story's **Find stories in my
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
