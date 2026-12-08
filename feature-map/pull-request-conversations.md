@@ -78,8 +78,9 @@ together in Comments.
   chat's own session. A GitHub Enterprise link gets the menu only where the
   session already has a PR on that host. While its reply is still streaming in,
   a PR link stays as it was written: a click opens GitHub, and it has no menu,
-  card, status or lookup. It gets them as the same element once the reply
-  finishes, so a link focused meanwhile keeps its focus.
+  ⌘K actions, card, status or lookup. It gets them as the same element once the
+  reply finishes, so a link focused meanwhile keeps its focus and ⌘K then acts
+  on it.
 - `chat-link-card`: With `pull_requests_v2`, where the session's host can look
   PRs up, a GitHub PR link in chat, a side chat's included, takes the PR's state
   color and icon once it's read, and hovering or focusing it opens a card with

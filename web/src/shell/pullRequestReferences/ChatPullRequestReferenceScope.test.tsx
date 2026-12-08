@@ -91,6 +91,7 @@ import { FileViewerContext } from "@/shell/FileViewerContext";
 import { PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY } from "@/lib/pullRequestOpenDestination";
 import { referenceQueryKey } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 
+import { focusedPullRequestLinkStore } from "@/shell/pullRequestLinks/linkRequests";
 import { ChatPullRequestReferenceScope } from "./ChatPullRequestReferenceScope";
 
 const PR_URL = "https://github.com/acme/app/pull/12";
@@ -603,18 +604,20 @@ describe("a plain click on a chat PR link", () => {
       expect(showPullRequests).not.toHaveBeenCalled();
       fireEvent.contextMenu(link);
       expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull();
-      // Nothing reads a PR whose URL may still be streaming in.
-      await act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 50);
-        });
-      });
+      // ⌘K offers no actions for it either.
+      expect(focusedPullRequestLinkStore.getState().target).toBeNull();
+      // Nothing reads a PR whose URL may still be streaming in, though the link is near the
+      // viewport: no reference query is even enabled.
+      await act(async () => {});
       expect(host.lookups).toHaveLength(0);
+      expect(queryClient.isFetching()).toBe(0);
 
       rerender(chatElement({ chatText: true, chatViewer, sideChat }));
       // The same element, still focused, now with the chat's PR behavior.
       expect(screen.getByRole("link", { name: /the fix/ })).toBe(link);
       expect(link).toHaveFocus();
+      // ⌘K acts on it now, with no new focus event.
+      expect(focusedPullRequestLinkStore.getState().target).toMatchObject({ url: PR_URL });
       expect(link).toHaveAccessibleDescription("Opens in the workspace sidebar");
       click(link);
       shownInSidebar();
