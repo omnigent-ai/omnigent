@@ -40,7 +40,11 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
-import { projectHomePath, projectToolSearch } from "./projectHomeNavigation";
+import {
+  PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
+  projectHomePath,
+  projectToolSearch,
+} from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
@@ -256,7 +260,7 @@ function ProjectHomeActionsMenu({
   const [sharing, setSharing] = useState<string | null>(null);
   if (sharing !== null && sharing !== shareProjectId) setSharing(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
-  const opening = useRef<"stages" | "mandate" | "share" | null>(null);
+  const opening = useRef<"stages" | "mandate" | "share" | "tool" | null>(null);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -308,6 +312,7 @@ function ProjectHomeActionsMenu({
             size="icon-sm"
             aria-label={`Project actions for ${projectName}`}
             data-testid="project-home-actions"
+            {...{ [PROJECT_ACTIONS_TRIGGER_ATTRIBUTE]: "" }}
             className={buttonClass}
           >
             <MoreHorizontalIcon className={iconClass} />
@@ -329,6 +334,8 @@ function ProjectHomeActionsMenu({
             }
             event.preventDefault();
             opening.current = null;
+            // An opened tool keeps the focus it took rather than returning it here.
+            if (dialog === "tool") return;
             if (dialog === "stages") setEditingStages(stagesProjectId);
             else if (dialog === "mandate") setEditingMandate(mandateProjectId);
             else setSharing(shareProjectId);
@@ -343,6 +350,7 @@ function ProjectHomeActionsMenu({
                 onSelect={() => {
                   // Files hides behind the composer, as it does behind a ticket.
                   useProjectComposerStore.getState().setOpen(false);
+                  opening.current = "tool";
                   replaceSearchParams(projectToolSearch(searchParams, "files"));
                 }}
               >
@@ -351,7 +359,10 @@ function ProjectHomeActionsMenu({
               </DropdownMenuItem>
               <DropdownMenuItem
                 className={itemClass}
-                onSelect={() => replaceSearchParams(projectToolSearch(searchParams, "team"))}
+                onSelect={() => {
+                  opening.current = "tool";
+                  replaceSearchParams(projectToolSearch(searchParams, "team"));
+                }}
               >
                 <UsersIcon className="size-3.5" />
                 Team

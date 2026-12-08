@@ -4590,6 +4590,8 @@ describe("Factory project tools", () => {
     expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
     const teamPanel = await screen.findByRole("tabpanel", { name: "Team" });
     expect(team).toHaveAttribute("aria-controls", teamPanel.id);
+    // Opened here, the panel's heading takes focus.
+    expect(within(teamPanel).getByRole("heading", { name: "Team" })).toHaveFocus();
     expect(teamPanel).not.toHaveAttribute("data-escape-owner");
     expect(files).toHaveAttribute("aria-selected", "false");
     expect(screen.getByTestId("location")).toHaveTextContent("tool=team");
@@ -4746,6 +4748,8 @@ describe("Factory project tools", () => {
     renderHome(true, "/projects/Payments?tool=team");
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     const members = await within(panel).findByRole("list", { name: "Team members" });
+    // A page loaded with Team open leaves focus where it was.
+    expect(within(panel).getByRole("heading", { name: "Team" })).not.toHaveFocus();
     expect(within(members).getAllByRole("listitem")).toHaveLength(3);
     expect(within(members).getByRole("link", { name: "Lead" })).toHaveAttribute(
       "href",
@@ -4789,7 +4793,8 @@ describe("Factory project tools", () => {
       dialogs: null,
     } as unknown as ReturnType<typeof useProjectFolderMenu>);
     try {
-      serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+      // A Manager also has Share in the menu, which opening a tool must not open.
+      serve({ owned: true, level: LEVEL_MANAGE, override: serveRoster() });
       renderHome(true, undefined, { factoryAvailable: true });
       const board = await screen.findByTestId("factory-ticket-board");
       expect(screen.queryByRole("tablist", { name: "Project tools" })).toBeNull();
@@ -4804,14 +4809,20 @@ describe("Factory project tools", () => {
       fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
       expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
       expect(board.closest("[hidden]")).toBeNull();
+      // With no rail tab, focus returns to the project menu.
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
 
       openProjectMenu();
       fireEvent.click(await screen.findByRole("menuitem", { name: "Team" }));
       const team = await screen.findByRole("tabpanel", { name: "Team" });
       expect(team).toHaveClass("fixed", "inset-0");
       expect(screen.getByTestId("location")).toHaveTextContent("tool=team");
+      expect(within(team).getByRole("heading", { name: "Team" })).toHaveFocus();
+      // The menu opened a tool, not one of its own dialogs.
+      expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
       fireEvent.click(within(team).getByRole("button", { name: "Close team" }));
       expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
     } finally {
       viewport.phone = false;
     }

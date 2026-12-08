@@ -41,6 +41,9 @@ export function projectTicketChatSearch(
 /** The Factory project home's query parameter naming its open tool: Files or Team. */
 export const PROJECT_TOOL_PARAM = "tool";
 
+/** Marks the project's ⋯ menu trigger, where focus returns when a phone closes a tool. */
+export const PROJECT_ACTIONS_TRIGGER_ATTRIBUTE = "data-project-actions-trigger";
+
 /**
  * *search* with *tool* open. Files also closes the ticket and chat, since Files hides while
  * a ticket is open; the other tools share the board with a ticket.
