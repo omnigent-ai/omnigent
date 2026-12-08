@@ -32,7 +32,7 @@ import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { canManageShares } from "@/lib/factoryApi";
+import { canManageShares, type FactoryStage } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
@@ -148,8 +148,16 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const { projectId, pending, error, canEdit, canCreateSession, owner, betaAvailable } =
-    useFactoryProject(projectName);
+  const {
+    projectId,
+    pending,
+    error,
+    canEdit,
+    canCreateSession,
+    owner,
+    betaAvailable,
+    initialStage,
+  } = useFactoryProject(projectName);
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
@@ -177,6 +185,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
           projectName={projectName}
           owner={owner}
           betaAvailable={betaAvailable === true}
+          initialStage={initialStage!}
           compact={isMobile}
         />
       )}
@@ -191,12 +200,14 @@ function FactoryHeaderConnections({
   projectName,
   owner,
   betaAvailable,
+  initialStage,
   compact,
 }: {
   projectId: string;
   projectName: string;
   owner: boolean;
   betaAvailable: boolean;
+  initialStage: FactoryStage;
   compact: boolean;
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -207,6 +218,7 @@ function FactoryHeaderConnections({
         projectId={projectId}
         projectName={projectName}
         owner={owner}
+        initialStage={initialStage}
         slackAvailable={betaAvailable}
         compact={compact}
         onOpenSlackSettings={() => setSettingsOpen(true)}
