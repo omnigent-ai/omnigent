@@ -6169,6 +6169,25 @@ def test_build_runner_env_passthrough_extends_forwarded_set() -> None:
     assert "UNLISTED_SECRET" not in env
 
 
+def test_build_runner_env_forwards_omp_executable_and_env_denylist() -> None:
+    """A daemon-spawned runner resolves the same OMP binary and denylist as the CLI."""
+    env = _build_runner_env(
+        {
+            "PATH": "/usr/bin",
+            "OMNIGENT_OMP_PATH": "/opt/omp/bin/omp",
+            "OMNIGENT_OMP_ENV_UNSET": "EXAMPLE_TOKEN",
+        },
+        server_url="http://server",
+        runner_id="runner_abc",
+        binding_token="tok",
+        workspace="/ws",
+        parent_pid=42,
+    )
+
+    assert env["OMNIGENT_OMP_PATH"] == "/opt/omp/bin/omp"
+    assert env["OMNIGENT_OMP_ENV_UNSET"] == "EXAMPLE_TOKEN"
+
+
 def test_build_runner_env_session_env_bypasses_allowlist_and_overrides_daemon_values() -> None:
     """Forwarded values bypass the allowlist and replace the daemon's own copies."""
     env = _build_runner_env(

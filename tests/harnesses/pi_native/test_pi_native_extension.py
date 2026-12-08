@@ -5106,3 +5106,86 @@ const originalError = "API key auth failed for provider omnigent: " +
 """
     )
     _run_extension_script(node, _extension_path(), script)
+
+
+def test_unreadable_inbox_message_is_reported_and_consumed(tmp_path: Path) -> None:
+    """A corrupt inbox file surfaces an error item instead of being retried silently forever."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the pi-native extension e2e test")
+
+    extension_path = (
+        Path(__file__).resolve().parents[3]
+        / "omnigent"
+        / "resources"
+        / "pi_native"
+        / "omnigent_pi_native_extension.js"
+    )
+    script = r"""
+const assert = require("assert").strict;
+const fs = require("fs");
+const path = require("path");
+
+const [extensionPath, tmpDir] = process.argv.slice(1);
+const inboxDir = path.join(tmpDir, "inbox");
+const payloadPath = path.join(inboxDir, "000-corrupt.json");
+const configPath = path.join(tmpDir, "config.json");
+fs.mkdirSync(inboxDir, { recursive: true });
+fs.writeFileSync(payloadPath, "{not json");
+fs.writeFileSync(
+  configPath,
+  JSON.stringify({ serverUrl: "http://omnigent.test", sessionId: "session-1", inboxDir }),
+);
+process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
+
+const postedEvents = [];
+global.fetch = async (_url, request) => {
+  postedEvents.push(JSON.parse(request.body));
+  return { ok: true };
+};
+let pollInbox = null;
+global.setInterval = (fn) => {
+  pollInbox = fn;
+  return {};
+};
+const handlers = {};
+const pi = {
+  registerCommand() {},
+  on(eventName, handler) {
+    handlers[eventName] = handler;
+  },
+  sendUserMessage() {
+    throw new Error("a corrupt file must never be delivered");
+  },
+};
+require(extensionPath)(pi);
+
+(async () => {
+  await handlers.session_start({}, {
+    sessionManager: { getSessionId: () => "native-session-1" },
+    ui: { setTitle() {}, setStatus() {}, notify() {} },
+  });
+  for (let attempt = 0; attempt < 4; attempt += 1) await pollInbox();
+  assert.equal(fs.existsSync(payloadPath), true, "retries below the cap keep the file");
+  await pollInbox();
+  assert.equal(fs.existsSync(payloadPath), false);
+  const note = postedEvents.find(
+    (event) => event.data?.item_data?.code === "pi_inbox_message_unreadable",
+  );
+  assert.ok(note, JSON.stringify(postedEvents));
+  assert.equal(note.data.item_type, "error");
+  assert.match(note.data.item_data.message, /000-corrupt\.json/);
+})().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(extension_path), str(tmp_path)],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr

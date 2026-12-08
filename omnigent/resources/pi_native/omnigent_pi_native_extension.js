@@ -1582,9 +1582,35 @@ function startInboxPoller(
       let payload;
       try {
         payload = JSON.parse(fs.readFileSync(fullPath, "utf8"));
-      } catch (_err) {
+      } catch (err) {
+        // Inbox files are written atomically, so a file that keeps failing is corrupt:
+        // report it and consume it rather than retrying it silently forever.
+        const attempts = (deliverAttempts.get(fullPath) ?? 0) + 1;
+        if (attempts < MAX_DELIVER_ATTEMPTS) {
+          deliverAttempts.set(fullPath, attempts);
+          continue;
+        }
+        deliverAttempts.delete(fullPath);
+        postEvent(config, {
+          type: "external_conversation_item",
+          data: {
+            response_id: `pi-inbox-unreadable-${Date.now()}`,
+            item_type: "error",
+            item_data: {
+              source: "execution",
+              code: "pi_inbox_message_unreadable",
+              message:
+                `Omnigent: a queued message (${file}) could not be read for ` +
+                `${displayName} and was dropped: ${err?.message ?? err}`,
+            },
+          },
+        });
+        try {
+          fs.unlinkSync(fullPath);
+        } catch (_err) {}
         continue;
       }
+      deliverAttempts.delete(fullPath);
       // Dedup only on a real string id; seen.has(undefined) would drop every
       // later id-less payload.
       const id = typeof payload?.id === "string" ? payload.id : null;
