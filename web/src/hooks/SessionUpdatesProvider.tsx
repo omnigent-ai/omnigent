@@ -32,6 +32,7 @@ import {
   isSessionArchiving,
   isSessionDeleting,
   markRecentlyCreated,
+  withLabelWrite,
   withMoveTombstone,
 } from "@/hooks/useConversations";
 import { muteReadMarker, onMuteRecheck, reconcileMuteLabel } from "@/lib/sessionMute";
@@ -114,7 +115,9 @@ function applyItemsToCache(
       item.id,
       nullsToUndefined(
         reconcileMuteLabel(
-          withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          withMoveTombstone(
+            withLabelWrite(isSessionArchiving(item.id) ? { ...item, archived: true } : item, true),
+          ),
           readMarker,
         ),
       ),
