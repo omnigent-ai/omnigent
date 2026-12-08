@@ -468,17 +468,25 @@ async def test_connect_requests_accounts_only_when_enabled_and_supported(
 
 
 @pytest.mark.parametrize(
-    ("capabilities", "expects_settings"),
-    [([CAP_CHROME_PROFILE_SETUP], True), ([], False)],
-    ids=["current-host", "older-host"],
+    ("capabilities", "has_setting", "expects_settings"),
+    [
+        ([CAP_CHROME_PROFILE_SETUP], True, True),
+        ([], True, False),
+        ([CAP_CHROME_PROFILE_SETUP], False, False),
+    ],
+    ids=["current-host", "older-host", "no-server-setting"],
 )
 async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
-    db_uri: str, capabilities: list[str], expects_settings: bool
+    db_uri: str, capabilities: list[str], has_setting: bool, expects_settings: bool
 ) -> None:
-    """An older host gets no settings frame, so it keeps its previous behaviour."""
-    setting = ChromeBrowserProfileSetup(
-        setup_start_url="https://sso.example.com/start",
-        needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
+    """An older host, or a server without a setting, sends no frame; hosts keep their own."""
+    setting = (
+        ChromeBrowserProfileSetup(
+            setup_start_url="https://sso.example.com/start",
+            needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
+        )
+        if has_setting
+        else None
     )
     app, registry, _host_store, _conversations = _build_host_api_app(
         db_uri, chrome_profile_setup=setting

@@ -17,7 +17,6 @@ from omnigent.runner.chrome_browser_profile import (
     ProfileStatus,
     configured_profile_setup,
     parse_profile_setup,
-    profile_setup_to_json,
     profile_status,
 )
 from omnigent.runner.chrome_browser_state import (
@@ -68,7 +67,7 @@ def test_first_setup_patterns_apply_only_until_setup_has_completed() -> None:
 
 
 def test_setting_round_trips_through_its_environment_variable() -> None:
-    environ = {CHROME_BROWSER_PROFILE_SETUP_ENV: profile_setup_to_json(_SETTING)}
+    environ = {CHROME_BROWSER_PROFILE_SETUP_ENV: _SETTING.model_dump_json()}
 
     assert configured_profile_setup(environ) == _SETTING
 
@@ -95,6 +94,7 @@ def test_an_empty_or_missing_setting_turns_the_feature_off(raw: str | None) -> N
                 "needs_setup_patterns": ["(" * 1000 + ")" * 1000],
             }
         ),
+        "[" * 10000 + "0" + "]" * 10000,
     ],
     ids=[
         "bad-json",
@@ -104,6 +104,7 @@ def test_an_empty_or_missing_setting_turns_the_feature_off(raw: str | None) -> N
         "bad-done-regex",
         "regex-overflow",
         "regex-too-deep",
+        "json-too-deep",
     ],
 )
 def test_an_invalid_setting_turns_the_feature_off_with_one_warning(
@@ -161,7 +162,7 @@ def test_unknown_setting_keys_are_logged_once_without_values(
     # Kept when passed on (server frame and runner env), so a newer runner still sees it.
     assert setting is not None
     assert setting.model_dump(mode="json")["needs_setup_pattern"] == ["https://x/.*"]
-    assert json.loads(profile_setup_to_json(setting))["needs_setup_pattern"] == ["https://x/.*"]
+    assert json.loads(setting.model_dump_json())["needs_setup_pattern"] == ["https://x/.*"]
 
 
 @pytest.mark.parametrize(

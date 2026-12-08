@@ -110,7 +110,8 @@ def parse_profile_setup(raw: str | None) -> ChromeBrowserProfileSetup | None:
         return None
     try:
         payload = json.loads(raw)
-    except ValueError:
+    # Deeply nested JSON raises RecursionError rather than a ValueError.
+    except (ValueError, RecursionError):
         _logger.warning("Ignoring the Chrome browser profile setup setting: it isn't valid JSON")
         return None
     if payload is None or payload == {}:
@@ -140,11 +141,6 @@ def configured_profile_setup(
     return parse_profile_setup(
         (environ if environ is not None else os.environ).get(CHROME_BROWSER_PROFILE_SETUP_ENV)
     )
-
-
-def profile_setup_to_json(setting: ChromeBrowserProfileSetup) -> str:
-    """Serialize *setting* for :data:`CHROME_BROWSER_PROFILE_SETUP_ENV`."""
-    return setting.model_dump_json()
 
 
 class ProfileStateReader:
