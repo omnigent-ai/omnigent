@@ -519,6 +519,90 @@ export async function dismissIdentityProposal(projectId: string, proposalId: str
   return (await res.json()) as { id: string; identity_id: string; accepted: boolean };
 }
 
+/** One role a setup proposal would hire. */
+export interface SetupRole {
+  name: string;
+  summary: string;
+  instructions: string;
+  scope: { owns: string[]; excludes: string[] } | null;
+}
+
+/** The Lead's proposed project setup, waiting for the owner to apply or dismiss it. */
+export interface SetupProposal {
+  id: string;
+  reason: string;
+  roles: SetupRole[];
+  description: string | null;
+  mandate: string | null;
+  stages: { stages: { id: string; name: string; is_complete?: boolean }[] } | null;
+  /** Parts whose current text changed since the Lead proposed them; they can't be applied. */
+  stale: ("description" | "mandate" | "stages")[];
+  created_at: number;
+  proposed_by: { user_id: string | null; session_id: string | null };
+}
+
+/** Which parts the owner applies, and their edits to proposed personas, by role name. */
+export interface ApplySetupInput {
+  description?: boolean;
+  mandate?: boolean;
+  stages?: boolean;
+  roles?: string[];
+  instructions?: Record<string, string>;
+}
+
+/** What happened to one part or role when the owner applied a setup. */
+export interface SetupApplyResult {
+  item: "description" | "mandate" | "stages" | "role";
+  name?: string;
+  status: "applied" | "skipped" | "stale" | "failed";
+  detail?: string;
+  identity_id?: string;
+}
+
+function setupProposalsPath(projectId: string): string {
+  return `/v1/projects/${encodeURIComponent(projectId)}/setup/proposals`;
+}
+
+/** The project's pending setup proposal, or `null` when it has none. */
+export async function getSetupProposal(projectId: string): Promise<SetupProposal | null> {
+  const res = await authenticatedFetch(setupProposalsPath(projectId));
+  if (!res.ok) throw new Error(await readError(res));
+  return ((await res.json()) as { data: SetupProposal[] }).data[0] ?? null;
+}
+
+/** Apply the chosen parts of a pending setup (the owner only, in person). */
+export async function applySetupProposal(
+  projectId: string,
+  proposalId: string,
+  input: ApplySetupInput,
+) {
+  const res = await authenticatedFetch(
+    `${setupProposalsPath(projectId)}/${encodeURIComponent(proposalId)}/apply`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as {
+    id: string;
+    results: SetupApplyResult[];
+    applied: number;
+    failed: number;
+  };
+}
+
+/** Drop a pending setup without changing anything (the owner only). */
+export async function dismissSetupProposal(projectId: string, proposalId: string) {
+  const res = await authenticatedFetch(
+    `${setupProposalsPath(projectId)}/${encodeURIComponent(proposalId)}`,
+    { method: "DELETE" },
+  );
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as { id: string; dismissed: boolean };
+}
+
 /** Lifecycle of an identity's active session; `busy` means a turn is in flight. */
 export type ProjectIdentitySessionState =
   "absent" | "missing" | "archived" | "idle" | "busy" | "active" | "unavailable";
