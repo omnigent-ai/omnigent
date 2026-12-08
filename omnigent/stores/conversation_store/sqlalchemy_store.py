@@ -8058,7 +8058,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 
-        notify_deleted = run_delete_hooks and bool(getattr(self, "_delete_hooks", ()))
+        notify_deleted = run_delete_hooks and bool(self._active_delete_hooks())
 
         def delete_ap(
             ap_sess: Session,

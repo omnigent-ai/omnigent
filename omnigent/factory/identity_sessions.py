@@ -36,6 +36,7 @@ from omnigent.planes.api import (
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import factory_enabled
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
@@ -185,6 +186,8 @@ async def start_identity_session(
         ``NOT_FOUND`` without the identity; ``INVALID_INPUT`` for a retired identity
         or settings the session can't start with.
     """
+    if not factory_enabled(request.app.state.feature_flags):
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     # Only the project's user and their own agents: a Manager's agents act as that Manager,
     # and a capped session works for someone else.
     if not caller.is_owner:
@@ -388,7 +391,15 @@ async def start_identity_session(
         role_sessions = request.app.state.role_sessions
         pending = asyncio.create_task(role_sessions.create(create_request))
 
+        def recovery_enabled() -> bool:
+            if request.app.state.factory_enabled_for(create_request.user_id):
+                return True
+            _record_kept_role_session()
+            return False
+
         async def finish_pending() -> None:
+            if not recovery_enabled():
+                return
             remote = isinstance(role_sessions, HttpRoleSessions)
             while True:
                 try:
@@ -398,13 +409,19 @@ async def start_identity_session(
                     if not remote or exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                         raise
                     # Retry only this key; an HTTP reply can no longer prove private creation.
+                    if not recovery_enabled():
+                        return
                     await asyncio.sleep(1)
+                    if not recovery_enabled():
+                        return
                     try:
                         ready = await role_sessions.create(create_request)
                         break
                     except OmnigentError as retry:
                         if retry.code != ErrorCode.RUNNER_UNAVAILABLE:
                             raise
+            if not recovery_enabled():
+                return
             if remote:
                 ready = ready.model_copy(update={"joined": True})
             await _adopt_role_session(
@@ -432,7 +449,7 @@ async def start_identity_session(
                 authority.generation if authority else None,
                 create_request.start_key,
             )
-            if not factory.finish_role_start(key, finish_pending):
+            if not factory.finish_role_start(key, finish_pending, owner_id=create_request.user_id):
                 pending.cancel()
             if isinstance(exc, asyncio.CancelledError):
                 raise
@@ -452,7 +469,11 @@ async def start_identity_session(
 
 
 def create_identity_session_router(access: FactoryAccess) -> APIRouter:
-    router = APIRouter(include_in_schema=False)
+    async def require_factory_enabled(request: Request) -> None:
+        if not factory_enabled(request.app.state.feature_flags):
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+
+    router = APIRouter(include_in_schema=False, dependencies=[Depends(require_factory_enabled)])
     # The start checks the project's owner itself, by id rather than by level.
     owner = Annotated[FactoryCaller, Depends(gate(access))]
 

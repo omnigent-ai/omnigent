@@ -3228,6 +3228,9 @@ def create_app(
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
             register_session_delete_hook=plane != "project",
+            role_deletion_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
+            ),
             authenticated=auth_provider is not None,
             project_store=project_store,
             session_ids=lambda: (
@@ -5291,9 +5294,9 @@ def create_app(
     # Each beta route answers 404 while Factory is off for the caller or the project.
     if app.state.factory is not None:
         app.state.factory.mount_beta(app, auth_provider=auth_provider)
-    # Beta retention (the purge and the deleted-project sweep) has no caller to scope a
-    # flag read to, so it asks this zero-argument gate instead. It defaults to the
-    # deployment-wide factory setting; deployments can replace it.
+    # Factory retention and role-deletion cleanup use this query-free
+    # gate. It defaults to the deployment-wide Factory setting; deployments can
+    # replace it when background work needs its own flag scope.
     app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
     # Whether beta storage is ready, asked by every beta path on top of the caller's flag
     # and the project's opt-in. Always, by default; deployments can replace it, for

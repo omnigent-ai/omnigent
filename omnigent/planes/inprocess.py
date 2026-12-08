@@ -22,6 +22,7 @@ from omnigent.planes.api import (
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
+from omnigent.server.feature_flags import deployment_gate_enabled
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 from omnigent.stores import ConversationStore
@@ -293,6 +294,12 @@ class InProcessRoleSessions:
             self._starts.clear()
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
+        if not deployment_gate_enabled(
+            lambda: self._app.state.factory_enabled_for(request.user_id), "factory"
+        ):
+            raise OmnigentError(
+                "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
         if request.authority is not None:
             with account_authority_scope(request.authority.user_id, request.authority.generation):
                 return await self._join(request)
@@ -334,6 +341,11 @@ class InProcessRoleSessions:
             _logger.debug("Keeping shared role session %s", session_id)
             return
         request = found[1].request
+        if not deployment_gate_enabled(
+            lambda: self._app.state.factory_enabled_for(request.user_id), "factory"
+        ):
+            _record_kept_role_session()
+            return
         session = await asyncio.to_thread(self._conversations.get_conversation, session_id)
         if (
             session is None

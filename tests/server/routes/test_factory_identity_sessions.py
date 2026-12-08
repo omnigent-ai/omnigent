@@ -448,6 +448,8 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
             "deadline-expired",
             "deadline-limit",
             "deadline-shutdown",
+            "deadline-flag-off",
+            "deadline-owner-enabled",
             "live",
             "deleted",
             "deleted-store",
@@ -633,6 +635,23 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 async with asyncio.timeout(10):
                     while not worktrees:
                         await asyncio.sleep(0)
+                if state == "deadline-owner-enabled":
+
+                    class OwnerFlags(FeatureFlags):
+                        def enabled(self, feature: Feature) -> bool:
+                            return (
+                                False if feature is Feature.FACTORY else super().enabled(feature)
+                            )
+
+                        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                            return (
+                                user_id == ALICE
+                                if feature is Feature.FACTORY
+                                else super().enabled_for(feature, user_id)
+                            )
+
+                    app.state.feature_flags = OwnerFlags()
+                    app.state.factory_background_gate = False
                 if state == "deadline-adopt" and form == "inprocess":
                     await asyncio.wait({pending}, timeout=0.4)
                     assert not pending.done(), "A connected in-process caller must keep waiting"
@@ -696,12 +715,15 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     assert not store.list_conversations(limit=10, include_archived=True).data
                     return
                 finishers = list(app.state.factory._role_finishers.values())
+                if state == "deadline-flag-off":
+                    assert finishers
+                    app.state.feature_flags = FeatureFlags()
                 release.set()
                 await asyncio.wait_for(asyncio.gather(*finishers), 5)
 
                 def resolved():
                     rows = store.list_conversations(limit=10, include_archived=True).data
-                    if state in {"deadline-expired", "deadline-limit"}:
+                    if state in {"deadline-expired", "deadline-limit", "deadline-flag-off"}:
                         return (
                             len(rows) == 1
                             and PROJECT_IDENTITY_PENDING_LABEL_KEY not in rows[0].labels
@@ -720,7 +742,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 await poll_until_async(resolved, timeout_s=5)
                 rows = store.list_conversations(limit=10, include_archived=True).data
                 bound = identities.get_identity(project_id, identity_id).active_session_id
-                if state in {"deadline-expired", "deadline-limit"}:
+                if state in {"deadline-expired", "deadline-limit", "deadline-flag-off"}:
                     assert len(rows) == 1 and bound is None and not rows[0].archived
                 elif winner is not None:
                     assert bound == winner.id and not store.get_conversation(winner.id).archived
@@ -3776,3 +3798,141 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         )
         assert session is not None
         assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
+
+
+@pytest.mark.parametrize(
+    "path", ["public", "direct", "receiver", "discard", "internal", "finisher", "delete"]
+)
+@pytest.mark.parametrize("flag_state", ["off", "may-be-enabled"])
+async def test_role_start_flag_off_grid(client_for, db_uri, monkeypatch, path, flag_state):
+    # Real stores and live gate changes catch hidden deletion reads and detached create tasks.
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.identity_sessions import start_identity_session
+
+    client = client_for("" if flag_state == "off" else "factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = app.state.factory
+    project = factory.project(project_id)
+    store = factory.conversation_store
+    session = store.create_conversation(
+        project_id=project_id, labels={PROJECT_IDENTITY_LABEL_KEY: identity_id}
+    )
+    assert factory.identities.set_active_session(
+        project_id, identity_id, session.id, expected=None
+    )
+    # Pin the original deletion SQL with no registered hook, including a role-labelled session.
+    baseline = SqlAlchemyConversationStore(db_uri)
+    original = baseline.create_conversation(
+        project_id=project_id, labels={PROJECT_IDENTITY_LABEL_KEY: identity_id}
+    )
+    with recorded_statements(db_uri) as original_sql:
+        assert await baseline.delete_conversation(original.id)
+
+    class ScopedOffFlags(FeatureFlags):
+        def may_be_enabled(self, feature):
+            return feature is Feature.FACTORY
+
+    app.state.feature_flags = (
+        ScopedOffFlags() if flag_state == "may-be-enabled" else FeatureFlags()
+    )
+    body = RoleSessionRequest(
+        workspace_id=current_workspace_id(),
+        project_id=project_id,
+        identity_id=identity_id,
+        user_id=ALICE,
+        start_key="gate-off",
+        title="Role",
+        fields={"agent_id": PROJECT_AGENT_ID},
+    )
+    if path == "discard":
+        off_flags = app.state.feature_flags
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        candidate = await app.state.role_session_create.create(body)
+        app.state.feature_flags = off_flags
+    tasks = []
+    timers = []
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    previous_at = loop.call_at
+    package_dir = Path(__file__).resolve().parents[3] / "omnigent"
+
+    def record_task(loop, coro, **kwargs):
+        code = getattr(coro, "cr_code", None)
+        if code is not None and (
+            Path(code.co_filename).resolve().is_relative_to(package_dir)
+            or code.co_qualname == "to_thread"
+        ):
+            tasks.append(code.co_qualname)
+        return (
+            previous_factory(loop, coro, **kwargs)
+            if previous_factory
+            else asyncio.Task(coro, loop=loop, **kwargs)
+        )
+
+    def record_timer(when, callback, *args, **kwargs):
+        timers.append(when)
+        return previous_at(when, callback, *args, **kwargs)
+
+    loop.set_task_factory(record_task)
+    try:
+        with monkeypatch.context() as patch, recorded_statements(db_uri) as statements:
+            patch.setattr(loop, "call_at", record_timer)
+            if path == "public":
+                response = await client.post(
+                    f"/v1/projects/{project_id}/identities/{identity_id}/session",
+                    headers=HEADERS,
+                )
+                assert response.status_code == 404, response.text
+            elif path == "direct":
+                with pytest.raises(OmnigentError) as error:
+                    await start_identity_session(
+                        Request({"type": "http", "app": app, "headers": []}),
+                        factory,
+                        FactoryCaller(ALICE, project, LEVEL_MANAGE),
+                        identity_id,
+                    )
+                assert error.value.code == ErrorCode.NOT_FOUND
+            elif path == "receiver":
+                with pytest.raises(OmnigentError) as error:
+                    await app.state.role_session_create.create(body)
+                assert error.value.code == ErrorCode.RUNNER_UNAVAILABLE
+            elif path == "discard":
+                await app.state.role_session_create.discard(candidate.session_id)
+            elif path == "internal":
+                internal = create_session_plane_app(app, auth=SharedTokenAuth("gate-token"))
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+                ) as plane_client:
+                    response = await plane_client.post(
+                        "/internal/v1/role-sessions",
+                        json=body.model_dump(),
+                        headers={"X-Omnigent-Plane-Token": "gate-token"},
+                    )
+                assert response.status_code == 503, response.text
+            elif path == "finisher":
+                assert not factory.finish_role_start(
+                    (project_id, identity_id), lambda: asyncio.sleep(0), owner_id=ALICE
+                )
+            else:
+                assert await store.delete_conversation(session.id)
+        assert statements == (original_sql if path == "delete" else [])
+        assert tasks == []
+        assert timers == []
+    finally:
+        loop.set_task_factory(previous_factory)
+    assert factory.identities.get_identity(project_id, identity_id).active_session_id == session.id
+    if path == "discard":
+        assert not store.get_conversation(candidate.session_id).archived
+    if path == "delete":
+        # Turning Factory on must activate a hook even if the app started with it off.
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        replacement = store.create_conversation(
+            project_id=project_id, labels={PROJECT_IDENTITY_LABEL_KEY: identity_id}
+        )
+        assert factory.identities.set_active_session(
+            project_id, identity_id, replacement.id, expected=session.id
+        )
+        assert await store.delete_conversation(replacement.id)
+        assert factory.identities.get_identity(project_id, identity_id).active_session_id is None

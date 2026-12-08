@@ -26,7 +26,7 @@ from omnigent.planes.api import (
     WithdrawForwardsReply,
     WithdrawForwardsRequest,
 )
-from omnigent.server.feature_flags import factory_may_be_enabled
+from omnigent.server.feature_flags import deployment_gate_enabled, factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
 
 _logger = logging.getLogger(__name__)
@@ -180,7 +180,9 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 body.authority.generation if body.authority else None,
             ),
         ):
-            if not factory_may_be_enabled(session_app.state.feature_flags):
+            if not deployment_gate_enabled(
+                lambda: session_app.state.factory_enabled_for(body.user_id), "factory"
+            ):
                 return _error(503, "retry", "Role session creation is unavailable")
             try:
                 return await session_app.state.role_session_create.create(body)

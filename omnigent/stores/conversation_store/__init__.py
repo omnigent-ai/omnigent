@@ -736,7 +736,9 @@ class ConversationStore(ABC):
         self.conversation_storage_location = conversation_storage_location
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
-        self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
+        self._delete_hooks: list[
+            tuple[Callable[[Sequence[DeletedConversation]], None], Callable[[], bool] | None]
+        ] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
         """Whether a database id emitted to delete hooks exists again.
@@ -746,25 +748,36 @@ class ConversationStore(ABC):
         return self.get_conversation(conversation_id) is not None
 
     def on_delete(
-        self, callback: Callable[[Sequence[DeletedConversation]], None]
+        self,
+        callback: Callable[[Sequence[DeletedConversation]], None],
+        *,
+        enabled: Callable[[], bool] | None = None,
     ) -> Callable[[], None]:
-        """Register a best-effort hook after committed subtree deletion."""
+        """Register a hook whose query-free gate runs before deletion captures labels."""
         if not hasattr(self, "_delete_hooks"):
             self._delete_hooks = []
-        self._delete_hooks.append(callback)
+        hook = (callback, enabled)
+        self._delete_hooks.append(hook)
 
         def unregister() -> None:
-            if callback in self._delete_hooks:
-                self._delete_hooks.remove(callback)
+            if hook in self._delete_hooks:
+                self._delete_hooks.remove(hook)
 
         return unregister
+
+    def _active_delete_hooks(self) -> tuple[Callable[[Sequence[DeletedConversation]], None], ...]:
+        return tuple(
+            callback
+            for callback, enabled in tuple(getattr(self, "_delete_hooks", ()))
+            if enabled is None or enabled()
+        )
 
     def _notify_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
         from omnigent.db.utils import _shared_read_sessions
 
         token = _shared_read_sessions.set(None)
         try:
-            for callback in tuple(getattr(self, "_delete_hooks", ())):
+            for callback in self._active_delete_hooks():
                 try:
                     callback(conversations)
                 except Exception:

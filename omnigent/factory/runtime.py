@@ -283,6 +283,7 @@ class FactoryRuntime:
     :param sql_grants_ready: Whether deletion may clean up SQL grants and member markers.
         None follows factory_tables_ready.
     :param register_session_delete_hook: Register where this process owns session deletes.
+    :param role_deletion_enabled: Query-free live gate for deletion label capture and cleanup.
     """
 
     def __init__(
@@ -310,6 +311,7 @@ class FactoryRuntime:
         sql_grants_ready: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
+        role_deletion_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self._storage_location = storage_location
         self._tables_ready = factory_tables_ready or (lambda: True)
@@ -373,18 +375,26 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._role_finishers_closed = False
+        self._role_deletion_enabled = role_deletion_enabled or (lambda: False)
         self._unregister_delete = (
-            conversation_store.on_delete(self._sessions_deleted)
-            if register_session_delete_hook
-            and conversation_store is not None
-            and self.may_be_enabled()
+            conversation_store.on_delete(
+                self._sessions_deleted, enabled=self._role_deletion_enabled
+            )
+            if register_session_delete_hook and conversation_store is not None
             else None
         )
 
     def finish_role_start(
-        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+        self,
+        key: tuple[Any, ...],
+        finish: Callable[[], Awaitable[None]],
+        *,
+        owner_id: str | None,
     ) -> bool:
         """Own one late adoption per scoped start key for at most the join window."""
+        if not self._enabled_for(owner_id):
+            _record_kept_role_session()
+            return False
         with self._lock:
             if key in self._role_finishers:
                 return False
@@ -423,7 +433,7 @@ class FactoryRuntime:
 
     def _sessions_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
         """Release role bindings held by deleted sessions."""
-        if not self.may_be_enabled() or not self.tables_ready():
+        if not self._role_deletion_enabled() or not self.tables_ready():
             return
         codec = self._session_ids()
         active_projects: dict[str, bool] = {}
