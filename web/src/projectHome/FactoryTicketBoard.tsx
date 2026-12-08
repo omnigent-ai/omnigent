@@ -63,7 +63,6 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { FactoryShareDialog } from "./FactoryShareDialog";
-import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
@@ -80,7 +79,12 @@ import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
 import { ProjectFilesView } from "./ProjectFilesView";
-import { useProjectComposerStore } from "./ProjectHomeHeader";
+import {
+  FactoryEditStagesButton,
+  ProjectBoardSearch,
+  useProjectTicketSearchNavigation,
+  useProjectComposerStore,
+} from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
   BOARD_PADDING_PX,
@@ -446,7 +450,7 @@ function FactoryProjectHome({
               selectedTicketId={ticketId}
               scrollPaused={boardHidden}
               betaViews={
-                settings.data.beta_available === true ? (
+                phone && settings.data.beta_available === true ? (
                   <FactoryProjectSpend projectId={projectId} />
                 ) : null
               }
@@ -539,16 +543,7 @@ function FactoryProjectHome({
                   Files
                 </Button>
               }
-              connectionsButton={
-                <FactoryConnectionsMenu
-                  key={projectId}
-                  projectId={projectId}
-                  projectName={projectName}
-                  owner={owner}
-                  slackAvailable={settings.data.beta_available === true}
-                  onOpenSlackSettings={() => setRulesDialog("settings")}
-                />
-              }
+              connectionsButton={null}
               overlayClearance={overlayClearance}
             />
           </TicketCardRelationsProvider>
@@ -734,6 +729,7 @@ export function FactoryTicketBoard({
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const onSearchChange = useProjectTicketSearchNavigation();
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
   const [yours, setYours] = useState(false);
   const ownerSupported = groupings.includes("owner");
@@ -848,14 +844,38 @@ export function FactoryTicketBoard({
     />
   ) : undefined;
   const toolbar = (
-    <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
+    <div
+      role="region"
+      aria-label="Board controls"
+      className="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-3"
+    >
       {viewNavigation}
+      <ProjectBoardSearch
+        compact
+        factory
+        label="Search tickets"
+        mobileProjectId={projectId}
+        onQueryChange={onSearchChange}
+      />
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
       {!summaryOpen && !rulesOpen && actionsAvailable && (
         <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
+          <Button
+            size="sm"
+            className="rounded-full"
+            variant={!actions.needs && !yoursActive ? "secondary" : "ghost"}
+            aria-pressed={!actions.needs && !yoursActive}
+            onClick={() => {
+              setChosenActions({});
+              setYours(false);
+            }}
+          >
+            All tickets
+          </Button>
           {(["you", "input"] as const).map((needs) => (
             <Button
               key={needs}
+              className="rounded-full"
               size="sm"
               variant={actions.needs === needs ? "secondary" : "ghost"}
               aria-pressed={actions.needs === needs}
@@ -873,8 +893,9 @@ export function FactoryTicketBoard({
           {ownerSupported && (
             <Button
               size="sm"
-              variant={yours ? "secondary" : "ghost"}
-              aria-pressed={yours}
+              className="rounded-full"
+              variant={yoursActive ? "secondary" : "ghost"}
+              aria-pressed={yoursActive}
               disabled={viewerId === null}
               onClick={() => setYours((current) => !current)}
             >
@@ -883,8 +904,13 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {!summaryOpen && !rulesOpen && searchTerm === "" && groupings.length > 0 && (
-        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+      {!summaryOpen && !rulesOpen && (
+        <div className="order-last ml-auto flex items-center gap-2">
+          {canEdit && <FactoryEditStagesButton projectName={projectName} />}
+          {searchTerm === "" && groupings.length > 0 && (
+            <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+          )}
+        </div>
       )}
       {teamButton}
       {filesButton}

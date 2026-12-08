@@ -13,7 +13,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import { ProjectLandingIcon } from "@/components/ProjectIconPicker";
 import { useProjectHomePaletteCommands } from "@/projectHome/useProjectHomePaletteCommands";
@@ -45,6 +45,9 @@ import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
+import { FactoryProjectSpend } from "./FactoryProjectSpend";
+import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
+import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { teamAccess } from "./FactoryTeamDialog";
 
 interface ProjectComposerState {
@@ -76,7 +79,7 @@ interface ProjectBoardSearchState {
   setQuery: (query: string) => void;
 }
 
-/** The project home's card filter; the header's search box and the page share it. */
+/** The project's search controls and board share the same ticket or session filter. */
 export const useProjectBoardSearchStore = create<ProjectBoardSearchState>((set) => ({
   query: "",
   setQuery: (query) => set({ query }),
@@ -99,23 +102,22 @@ export function useProjectHomeConfig(projectName: string, enabled = true) {
   return { projectId, projectName: project?.name ?? projectName, config, projectsLoading };
 }
 
-/**
- * The project home's header title: its editable icon tile and name, with the
- * project actions beside it. Phones have no room for it, so they keep the name
- * for screen readers only; their actions sit in the header's right-hand group.
- */
+/** The project icon and name, with the desktop actions kept mounted beside them. */
 export function ProjectHomeTitle({ projectName: routeName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
   const { projectId, projectName, config, projectsLoading } = useProjectHomeConfig(routeName);
   const factoryFeature = useFactoryFeature();
   const serverInfo = useServerInfo();
-  const { owner } = useFactoryProject(projectName);
+  const { owner, projectId: factoryProjectId, betaAvailable } = useFactoryProject(projectName);
   const [searchParams] = useSearchParams();
   const canEditIcon =
     (serverInfo !== "loading" && !factoryFeature && !searchParams.has(PROJECT_ID_PARAM)) || owner;
   if (isMobile) return <h1 className="sr-only">{projectName}</h1>;
   return (
-    <div className="flex min-w-0 items-center gap-3">
+    <div
+      data-factory-project-title={factoryProjectId !== null ? "" : undefined}
+      className={cn("flex min-w-0 items-center gap-3", factoryProjectId !== null && "flex-1")}
+    >
       <ProjectLandingIcon
         projectId={projectId}
         projectName={projectName}
@@ -128,7 +130,17 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
         small
       />
       <h1 className="min-w-0 truncate text-xl font-medium text-foreground">{projectName}</h1>
-      <ProjectHomeActions projectName={projectName} />
+      <div
+        className={cn(
+          "flex shrink-0 items-center gap-2",
+          factoryProjectId !== null && "ml-auto pl-3",
+        )}
+      >
+        {factoryProjectId !== null && betaAvailable && (
+          <FactoryProjectSpend projectId={factoryProjectId} />
+        )}
+        <ProjectHomeActions projectName={projectName} />
+      </div>
     </div>
   );
 }
@@ -136,9 +148,8 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
-  const [searchParams] = useSearchParams();
-  const replaceSearchParams = useReplaceSearchParams();
+  const { projectId, pending, error, canEdit, canCreateSession, owner, betaAvailable } =
+    useFactoryProject(projectName);
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
@@ -158,25 +169,76 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   }
   return (
     <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
-      <ProjectBoardSearch
-        label={searchLabel}
-        factory={projectId !== null}
-        onQueryChange={(query) => {
-          if (
-            projectId !== null &&
-            query.trim() !== "" &&
-            ["summary", "rules"].includes(searchParams.get("tab") ?? "")
-          ) {
-            const next = new URLSearchParams(searchParams);
-            next.delete("tab");
-            replaceSearchParams(next);
-          }
-        }}
-        mobileProjectId={projectId ?? undefined}
-      />
+      {projectId === null && <ProjectBoardSearch label={searchLabel} />}
+      {projectId !== null && (
+        <FactoryHeaderConnections
+          key={`connections-${projectId}`}
+          projectId={projectId}
+          projectName={projectName}
+          owner={owner}
+          betaAvailable={betaAvailable === true}
+          compact={isMobile}
+        />
+      )}
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </div>
+  );
+}
+
+function FactoryHeaderConnections({
+  projectId,
+  projectName,
+  owner,
+  betaAvailable,
+  compact,
+}: {
+  projectId: string;
+  projectName: string;
+  owner: boolean;
+  betaAvailable: boolean;
+  compact: boolean;
+}) {
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  if (settingsOpen && (!owner || !betaAvailable)) setSettingsOpen(false);
+  return (
+    <>
+      <FactoryConnectionsMenu
+        projectId={projectId}
+        projectName={projectName}
+        owner={owner}
+        slackAvailable={betaAvailable}
+        compact={compact}
+        onOpenSlackSettings={() => setSettingsOpen(true)}
+      />
+      {settingsOpen && owner && betaAvailable && (
+        <ProjectSettingsDialog
+          open
+          projectId={projectId}
+          projectName={projectName}
+          onOpenChange={setSettingsOpen}
+        />
+      )}
+    </>
+  );
+}
+
+/** The board row opens the same stage editor and permission gates as the project menu. */
+export function FactoryEditStagesButton({ projectName }: { projectName: string }) {
+  const { projectId, canEdit, owner } = useFactoryProject(projectName);
+  const [editing, setEditing] = useState<string | null>(null);
+  if (editing !== null && (editing !== projectId || !canEdit)) setEditing(null);
+  if (projectId === null || !canEdit) return null;
+  return (
+    <>
+      <Button size="sm" variant="ghost" onClick={() => setEditing(projectId)}>
+        <Columns3Icon className="size-3.5" />
+        Edit stages
+      </Button>
+      {editing !== null && editing === projectId && (
+        <FactoryStagesDialog projectId={editing} owner={owner} onClose={() => setEditing(null)} />
+      )}
+    </>
   );
 }
 
@@ -448,25 +510,61 @@ function ProjectHomeActionsMenu({
   );
 }
 
+/** Searching a Factory project returns from Summary or Rules to its ticket results. */
+export function useProjectTicketSearchNavigation() {
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  return (query: string) => {
+    if (query.trim() !== "" && ["summary", "rules"].includes(searchParams.get("tab") ?? "")) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("tab");
+      replaceSearchParams(next);
+    }
+  };
+}
+
+// Only an immediate replacement may inherit the removed field's focus.
+let transferProjectSearchFocus = false;
+
 /** Filters the board; Factory phones open the same field from their search button. */
 export function ProjectBoardSearch({
   label = "Filter sessions",
   factory = false,
   onQueryChange,
   mobileProjectId,
+  compact = false,
 }: {
   label?: string;
   /** Factory's primary board search gets the room available beside its create action. */
   factory?: boolean;
   onQueryChange?: (query: string) => void;
   mobileProjectId?: string;
+  compact?: boolean;
 }) {
   const isMobile = useIsMobileViewport();
   const query = useProjectBoardSearchStore((state) => state.query);
   const setQuery = useProjectBoardSearchStore((state) => state.setQuery);
   const inputRef = useRef<HTMLInputElement>(null);
+  // Settings can move the search from the header to the board, even before any typing.
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (transferProjectSearchFocus && document.activeElement === document.body) input?.focus();
+    transferProjectSearchFocus = false;
+    return () => {
+      if (input !== document.activeElement) return;
+      transferProjectSearchFocus = true;
+      queueMicrotask(() => {
+        transferProjectSearchFocus = false;
+      });
+    };
+  }, []);
   const field = (
-    <div className={cn("relative", isMobile ? "w-full" : factory ? "w-72 lg:w-96" : "w-56")}>
+    <div
+      className={cn(
+        "relative",
+        isMobile ? "w-full" : compact ? "w-40" : factory ? "w-72 lg:w-96" : "w-56",
+      )}
+    >
       <SearchIcon
         aria-hidden
         className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -483,7 +581,10 @@ export function ProjectBoardSearch({
         placeholder={`${label}…`}
         aria-label={label}
         data-testid="project-board-search"
-        className="pr-8 pl-8 [&::-webkit-search-cancel-button]:appearance-none"
+        className={cn(
+          "pl-8 [&::-webkit-search-cancel-button]:appearance-none",
+          compact && !query ? "pr-2" : "pr-8",
+        )}
       />
       {query && (
         <Button
