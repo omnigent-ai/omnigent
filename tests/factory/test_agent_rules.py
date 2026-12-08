@@ -214,7 +214,7 @@ def test_a_nested_side_chat_may_message_only_the_role_it_came_from(root_holds_ro
         sessions[name].labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source
         sessions[name].labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
     conversations = Mock(spec=ConversationStore)
-    conversations.get_conversation.side_effect = sessions.get
+    conversations.get_conversation.side_effect = lambda session_id, **_: sessions.get(session_id)
     runtime = FactoryRuntime(
         "sqlite://",
         enabled_for=lambda owner: True,
@@ -294,7 +294,7 @@ def test_role_coordination_checks_bounded_creation_provenance(
     elif lineage == "foreign-creator":
         owners["ordinary"] = "other-owner"
     conversations = Mock(spec=ConversationStore)
-    conversations.get_conversation.side_effect = sessions.get
+    conversations.get_conversation.side_effect = lambda session_id, **_: sessions.get(session_id)
     runtime = FactoryRuntime(
         "sqlite://",
         enabled_for=lambda owner: True,

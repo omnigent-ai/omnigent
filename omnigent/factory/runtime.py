@@ -108,6 +108,13 @@ _logger = logging.getLogger(__name__)
 _ROLE_FINISH_TTL = 600.0
 _ROLE_FINISH_LIMIT = 1024
 _ROLE_LINEAGE_MAX = 32
+# The labels a role-lineage walk reads from each session it loads.
+_ROLE_LINEAGE_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+)
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
@@ -1138,7 +1145,9 @@ class FactoryRuntime:
                 if len(sessions) >= _ROLE_LINEAGE_MAX:
                     raise unavailable()
                 assert self._sessions is not None
-                sessions[session_id] = self._sessions.get_conversation(session_id)
+                sessions[session_id] = self._sessions.get_conversation(
+                    session_id, label_keys=_ROLE_LINEAGE_LABEL_KEYS
+                )
             return sessions[session_id]
 
         def role_session(source_id: str) -> str | None:
