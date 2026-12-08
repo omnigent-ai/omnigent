@@ -4964,6 +4964,30 @@ describe("Factory project tools", () => {
     expect(ticketPanel).not.toHaveAttribute("inert");
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
     await waitFor(() => expect(activity()).not.toEqual([]));
+    // Opening Team again covers the ticket, but a ticket opened after Team closes it instead,
+    // from New ticket or a card.
+    const toolInUrl = () =>
+      new URL(screen.getByTestId("location").textContent!, "https://example.test").searchParams.get(
+        "tool",
+      );
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await screen.findByRole("tabpanel", { name: "Team" });
+    await waitFor(() => expect(ticketPanel).not.toBeVisible());
+    fireEvent.click(screen.getByRole("button", { name: /New ticket/ }));
+    await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull());
+    expect(toolInUrl()).toBeNull();
+    expect(screen.getByRole("region", { name: "New ticket" })).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await screen.findByRole("tabpanel", { name: "Team" });
+    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull());
+    expect(toolInUrl()).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    const openedPanel = screen.getByRole("complementary", { name: "Ticket" });
+    expect(openedPanel).toBeVisible();
+    expect(openedPanel).not.toHaveAttribute("inert");
     // An expanded ticket already hides the board, so it stays beside Team on the same row.
     fireEvent.click(
       within(screen.getByTestId("factory-ticket-panel")).getByRole("button", {
@@ -4972,8 +4996,8 @@ describe("Factory project tools", () => {
     );
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
-    expect(ticketPanel).toBeVisible();
-    expect(ticketPanel).not.toHaveAttribute("inert");
+    expect(openedPanel).toBeVisible();
+    expect(openedPanel).not.toHaveAttribute("inert");
   });
 
   it("lists the Lead and active roles, links each to its session, and opens the Team dialog from Edit team", async () => {

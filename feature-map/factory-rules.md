@@ -39,7 +39,7 @@ identity/share pages; edits remain in the existing dialogs.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
   owner-only here. Rules opens Share and Team from the board’s own state
-  (`rulesDialog` and `teamOpen`), and the header’s ⋯ menu also opens Share.
+  (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
   Rules hosts the existing Stages, project settings and dedicated Mandate
   dialogs; the header also opens the Mandate dialog. Work-rule editing and
   effective-policy explanations are unavailable.
