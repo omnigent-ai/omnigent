@@ -120,6 +120,7 @@ from omnigent.server.schemas import (
     UpdateProjectShareRequest,
 )
 from omnigent.server.session_orchestration import require_named_source_private
+from omnigent.server.slack_responder import channel_is_members_only
 from omnigent.server.stale_runner_refresh import TextChange, recycle_stale_sessions_soon
 from omnigent.server.usage_events import record_usage_event
 from omnigent.stores.agent_store import AgentStore
@@ -1642,25 +1643,51 @@ def create_projects_router(
                 )
             target = await _owned_project(calling, user_id)
             await _require_setup_proposer(request, target)
-            await _refuse_wider_audience(target, source)
+            await _refuse_wider_audience(request, target, source)
         return await _team_pack(source, user_id)
 
-    async def _refuse_wider_audience(target: Project, source: Project) -> None:
-        """Refuse when someone the calling project is shared with can't see the source.
+    async def _refuse_wider_audience(request: Request, target: Project, source: Project) -> None:
+        """Refuse when anyone who can read the Lead's work here can't see the source.
 
-        Members can talk to the Lead, so whatever it reads lands where they can read it.
+        What the Lead reads lands in its transcript and replies: project members, people the
+        Lead session (or its root) is shared with directly, a public share, or a Slack channel
+        open to outsiders could all read it.
         """
+        refused = OmnigentError(
+            f"{source.name} isn't shared with everyone who can read this project's Lead, so "
+            "its team can't be read here; the owner can import it from the Team dialog",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+        async def sees_source(user_id: str) -> bool:
+            found = await asyncio.to_thread(project_store.get, source.id, user_id=user_id)
+            return found is not None
+
         shares = await asyncio.to_thread(
             project_store.list_shares, target.id, user_id=target.user_id
         )
-        for share in shares:
-            visible = await asyncio.to_thread(project_store.get, source.id, user_id=share.user_id)
-            if visible is None:
-                raise OmnigentError(
-                    f"{source.name} isn't shared with everyone on this project, so its team "
-                    "can't be read here; the owner can import it from the Team dialog",
-                    code=ErrorCode.FORBIDDEN,
+        readers = {share.user_id for share in shares}
+        calling = normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+        if permission_store is not None and conversation_store is not None and calling:
+            session = await asyncio.to_thread(conversation_store.get_conversation, calling)
+            sessions = {calling}
+            if session is not None and session.root_conversation_id:
+                sessions.add(session.root_conversation_id)
+            for session_id in sessions:
+                grants, _ = await asyncio.to_thread(
+                    permission_store.list_direct_for_session, session_id, limit=500
                 )
+                readers.update(grant.user_id for grant in grants)
+        readers.discard(target.user_id)
+        if RESERVED_USER_PUBLIC in readers:
+            raise refused
+        for reader in readers:
+            if not await sees_source(reader):
+                raise refused
+        links = getattr(request.app.state, "project_slack_store", None)
+        binding = await asyncio.to_thread(links.get, target.id) if links is not None else None
+        if binding is not None and not channel_is_members_only(target):
+            raise refused
 
     @router.post("/projects/{project_id}/setup/proposals/import")
     async def import_setup(

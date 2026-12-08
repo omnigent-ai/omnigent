@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SLACK_RESPONDER_LABEL_KEY,
@@ -378,3 +378,51 @@ async def test_an_explicit_role_list_skips_roles_the_team_has_and_never_notifies
     assert applied.status_code == 200, applied.text
     # The owner made this proposal, so there is no proposing session to tell.
     assert delivered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["carol@example.com", RESERVED_USER_PUBLIC])
+async def test_the_lead_cant_read_a_team_for_someone_its_session_is_shared_with(
+    multi_user_client: httpx.AsyncClient, db_uri: str, reader: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    as_lead = _lead_headers(db_uri, target)
+    # Not a project member, but the Lead session itself is shared with them (or with anyone).
+    SqlAlchemyPermissionStore(db_uri).grant(reader, target["main_session_id"], LEVEL_READ)
+    refused = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert refused.status_code == 403 and "isn't shared with everyone" in refused.text
+    if reader == RESERVED_USER_PUBLIC:
+        return
+    shared = await client.post(
+        f"{source['path']}/shares", json={"user_id": reader, "role": "member"}, headers=OWNER
+    )
+    assert shared.status_code == 200, shared.text
+    allowed = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert allowed.status_code == 200, allowed.text
+
+
+@pytest.mark.asyncio
+async def test_the_lead_cant_read_a_team_into_a_slack_channel_open_to_outsiders(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    as_lead = _lead_headers(db_uri, target)
+
+    class Links:
+        def get(self, project_id):  # type: ignore[no-untyped-def]
+            return object() if project_id == target["id"] else None
+
+    monkeypatch.setattr(multi_user_app.state, "project_slack_store", Links(), raising=False)
+    store = SqlAlchemyProjectStore(db_uri)
+    # The channel's members-only setting lives in Slack settings; set it on the record here.
+    store.update(target["id"], user_id=ALICE, config={"slack_members_only": False})
+    refused = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert refused.status_code == 403, refused.text
+    # A members-only channel reaches only people who are already on the project.
+    store.update(target["id"], user_id=ALICE, config={"slack_members_only": True})
+    allowed = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert allowed.status_code == 200, allowed.text

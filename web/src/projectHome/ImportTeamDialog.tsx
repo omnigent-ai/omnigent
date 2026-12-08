@@ -264,6 +264,7 @@ export function ImportTeamDialog({
           {pack.data && (
             <ul className="flex list-disc flex-col gap-1 pl-5 text-xs text-muted-foreground">
               <li>Importing replaces any setup the Lead proposed that is waiting for review.</li>
+              <li>Anyone you share this project with later will also see the copied text.</li>
               {shared && (
                 <li data-testid="import-shared-warning">
                   This project is shared, so its members will see the copied text.
