@@ -2308,10 +2308,8 @@ def register_events_routes(
             _refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if _refreshed is not None:
                 wake_conv = _refreshed
-            # Bring the session (and any terminal + transcript forwarder) up
-            # before the control is sent, mirroring the message-dispatch path.
-            # Recovery is suppressed so the wake itself never starts a turn
-            # that the control (e.g. a claude-sdk /compact turn) would race.
+            # Bring the session up before the control, like a message wake;
+            # no recovery turn, so nothing races a claude-sdk /compact turn.
             await _ensure_runner_session_initialized(
                 session_id,
                 wake_conv,
@@ -2667,16 +2665,9 @@ def register_events_routes(
             )
             return {"queued": False, "elicitation_id": elicit_id}
         if body.type == _COMPACT_TYPE:
-            # Unified control dispatch (designs/CLAUDE_NATIVE.md
-            # "Control events dispatch on the runner"): forward /compact
-            # to the bound runner first, regardless of harness. The
-            # runner dispatches by harness — native harnesses inject
-            # /compact into the vendor TUI, and claude-sdk accepts it as a
-            # /compact turn; both return 200 when handled or 5xx on
-            # failure. Other SDK harnesses return 204 (unsupported).
-            # TUI budget, not the 5s default: the claude-native handler
-            # drives a delivery-verified slash-command inject, and a timeout
-            # here would surface as an error mid-TUI-compact.
+            # The runner compacts (designs/CLAUDE_NATIVE.md): native harnesses and
+            # claude-sdk answer 200 or 5xx, other SDK harnesses 204 (unsupported).
+            # TUI budget: a timeout here would report an error mid-TUI-compact.
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,

@@ -2006,6 +2006,8 @@ async def test_stopped_host_session_message_relaunches_runner(
         (200, 202, '{"queued":false}'),
         # The woken runner could not compact: not ready, so reconnect and retry.
         (204, 503, "Reconnect the session"),
+        # The retry misses at the transport layer: also not ready.
+        (None, 503, "Reconnect the session"),
         (503, 500, "Compaction failed: runner returned 503"),
     ],
 )
@@ -2016,11 +2018,11 @@ async def test_compact_wakes_asleep_runner_then_forwards(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     harness: str,
-    compact_status: int,
+    compact_status: int | None,
     expected_status: int,
     expected_body: str,
 ) -> None:
-    """``/compact`` on a session whose runner is asleep relaunches it, then compacts.
+    """``/compact`` on a session whose runner is asleep relaunches it, then forwards.
 
     Only the runner can compact a claude-sdk or native session, so the server
     must wake it on the still-online host (like a message), forward the
@@ -2041,8 +2043,24 @@ async def test_compact_wakes_asleep_runner_then_forwards(
             return httpx.Response(200, json={})
         body = json.loads(request.content or b"{}")
         runner_posts.append((request.url.path, body))
-        return httpx.Response(compact_status if body.get("type") == "compact" else 200, json={})
+        if body.get("type") != "compact":
+            return httpx.Response(200, json={})
+        if compact_status is None:
+            raise httpx.ConnectError("tunnel dropped", request=request)
+        return httpx.Response(compact_status, json={})
 
+    real_forward = sessions_module._forward_session_change_to_runner
+    compact_forwards: list[object] = []
+
+    async def counting_forward(
+        sid: str, router: object, event: dict[str, Any], **kwargs: Any
+    ) -> object:
+        result = await real_forward(sid, router, event, **kwargs)
+        if event.get("type") == "compact":
+            compact_forwards.append(result)
+        return result
+
+    monkeypatch.setattr(sessions_module, "_forward_session_change_to_runner", counting_forward)
     store = SqlAlchemyConversationStore(db_uri)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(accept), base_url="http://runner"
@@ -2071,6 +2089,12 @@ async def test_compact_wakes_asleep_runner_then_forwards(
 
     assert response.status_code == expected_status, response.text
     assert expected_body in response.text
+    if expected_status == 503:
+        assert response.json()["error"]["code"] == "runner_unavailable"
+    # One miss while asleep, then exactly one retry on the woken runner.
+    assert len(compact_forwards) == 2
+    assert compact_forwards[0] is None
+    assert (compact_forwards[1] is None) == (compact_status is None)
     assert store.get_conversation(session_id).runner_id == new_runner_id
     events_path = f"/v1/sessions/{session_id}/events"
     assert [body for path, body in runner_posts if path == events_path] == [{"type": "compact"}]
