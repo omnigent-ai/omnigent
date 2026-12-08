@@ -2699,14 +2699,26 @@ describe("Sidebar sections", () => {
     );
   });
 
-  it("opens a family parent without toggling it; only its icon button toggles", () => {
+  it("aligns family titles with plain rows and explains the collapse control", async () => {
     const family = { id: "family", representative_id: "conv_parent", pinned: false };
     mockConversations([
       conv("conv_parent", "Claude Code", { updated_at: 2, family }),
       conv("conv_nested", "Claude Code", { updated_at: 1, family }),
+      conv("conv_plain", "Claude Code", { updated_at: 0 }),
     ]);
     renderSidebar();
     const parent = screen.getByRole("link", { name: /conv_parent/ });
+    const plain = screen.getByRole("link", { name: /conv_plain/ });
+    // Guards same-level title alignment and keyboard access to the nested-session control.
+    expect(parent).toHaveClass("pl-8");
+    expect(plain).toHaveClass("pl-8");
+    const collapse = screen.getByRole("button", { name: "Collapse session family" });
+    fireEvent.focus(collapse);
+    expect(
+      await screen.findByRole("tooltip", { name: "Hide 1 nested session" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("tooltip")).toHaveLength(1);
+    fireEvent.blur(collapse);
 
     fireEvent.click(parent);
     expect(screen.getByText("conv_nested")).toBeInTheDocument();

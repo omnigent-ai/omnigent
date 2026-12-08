@@ -7076,24 +7076,36 @@ function ConversationRowImpl({
   const rowLink = (
     <div className="relative">
       {familyExpanded !== undefined && (
-        <button
-          type="button"
-          aria-label={familyExpanded ? "Collapse session family" : "Expand session family"}
-          aria-expanded={familyExpanded}
-          onClick={onToggleFamily}
-          className={cn(
-            "absolute top-1/2 left-2 z-10 -translate-y-1/2 rounded p-0.5",
-            !selectionMode && isActive
-              ? "text-[var(--sidebar-active-foreground)]"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {familyExpanded ? (
-            <ListChevronsDownUpIcon aria-hidden className="size-3.5" />
-          ) : (
-            <ListChevronsUpDownIcon aria-hidden className="size-3.5" />
-          )}
-        </button>
+        <Tooltip disableHoverableContent>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label={familyExpanded ? "Collapse session family" : "Expand session family"}
+              aria-expanded={familyExpanded}
+              onClick={onToggleFamily}
+              onFocus={(event) => event.stopPropagation()}
+              onPointerMove={(event) => event.stopPropagation()}
+              className={cn(
+                "absolute top-1/2 left-2 z-10 -translate-y-1/2 rounded p-0.5",
+                !selectionMode && isActive
+                  ? "text-[var(--sidebar-active-foreground)]"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {familyExpanded ? (
+                <ListChevronsDownUpIcon aria-hidden className="size-3.5" />
+              ) : (
+                <ListChevronsUpDownIcon aria-hidden className="size-3.5" />
+              )}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {familyExpanded ? "Hide" : "Show"}{" "}
+            {familyNestedCount
+              ? `${familyNestedCount} nested session${familyNestedCount === 1 ? "" : "s"}`
+              : "nested sessions"}
+          </TooltipContent>
+        </Tooltip>
       )}
       <Link
         to={rowHref}
@@ -7117,8 +7129,8 @@ function ConversationRowImpl({
           "w-full",
           // Touch reaches the row menu by long press.
           "mobile-touch-target",
-          // Aligns the parent title with its nested rows' titles (ml-6 + px-2).
-          familyExpanded !== undefined && "pl-8",
+          // Reserve the family toggle's space so titles at the same level align.
+          "pl-8",
           // Mobile drops the pin + kebab (see the trailing controls below), so it
           // reserves only what the badge needs — the same width desktop uses at
           // rest, before hover reveals the controls.
