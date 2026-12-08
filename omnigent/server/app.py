@@ -2521,11 +2521,13 @@ def create_app(
         :param app_inst: The FastAPI app, used to attach
             per-AP state via ``app_inst.state.*``.
         """
-        # Size both FastAPI sync work and asyncio.to_thread work to the same limit.
+        # Limit FastAPI sync work independently of asyncio's default executor.
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
-        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=200))
+        # Executor sizing is startup-only; replacing a live pool leaves its active work running.
+        if app_inst.state.feature_flags.enabled(Feature.SERVING_CAPACITY):
+            asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=200))
 
         if plane != "all":
             logging.getLogger(__name__).info("Starting server plane: %s", plane)
@@ -3602,8 +3604,12 @@ def create_app(
     app.state.server_metrics_otel = server_metrics_otel
     from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
 
-    if single_flight_enabled():
-        app.add_middleware(PollSingleFlightMiddleware)
+    app.add_middleware(
+        PollSingleFlightMiddleware,
+        enabled=lambda: (
+            app.state.feature_flags.enabled(Feature.SERVING_CAPACITY) and single_flight_enabled()
+        ),
+    )
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the
