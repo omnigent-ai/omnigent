@@ -23,7 +23,12 @@ _logger = logging.getLogger(__name__)
 
 MAX_OUTSTANDING_INPUTS = 6
 CAS_ATTEMPTS = 8
-_ENTRY_KEY = r"(?:[0-9a-f]{32}|@[0-9a-f]{32})"
+# An input's id, a candidate end's marker ("@") or an input still being saved ("+").
+_ENTRY_KEY = r"[+@]?[0-9a-f]{32}"
+#: Prefixes an enqueue's reservation while its input is being saved. Once the input is
+#: saved, the enqueue or the claim that sends it replaces the entry with the input's own
+#: id, so a failed enqueue's cleanup can't remove the cap of a saved or sent input.
+_SAVING = "+"
 REMEDY = (
     "This session is capped by an earlier Slack request. "
     "Starting the Lead again clears it. /clear also works once the Slack request has finished."
@@ -100,11 +105,16 @@ def effective_level_cap(
     return min(caps) if caps else None
 
 
+def reserve_unsaved_input(
+    store: ConversationStore, session_id: str, input_id: str, cap: int
+) -> None:
+    """Reserve before saving the input, so the session is capped and the slot is held."""
+    _reserve(store, session_id, _SAVING + input_id, cap)
+
+
 def reserve_input(store: ConversationStore, session_id: str, input_id: str, cap: int) -> None:
-    """Reserve before saving the input, so no queue worker can start it uncapped."""
-    if type(cap) is not int or cap not in (LEVEL_READ, LEVEL_EDIT):
-        raise _refusal()
-    _change_entry(store, session_id, input_id, cap)
+    """Reserve under the input's own id before it is sent, replacing its enqueue's entry."""
+    _reserve(store, session_id, input_id, cap)
 
 
 def finish_input(store: ConversationStore, session_id: str, input_id: str) -> None:
@@ -112,19 +122,110 @@ def finish_input(store: ConversationStore, session_id: str, input_id: str) -> No
     _change_entry(store, session_id, input_id, None)
 
 
-def _change_entry(
-    store: ConversationStore, session_id: str, input_id: str, cap: int | None
+def confirm_saved_input(
+    store: ConversationStore, session_id: str, input_id: str, cap: int
 ) -> None:
-    if not re.fullmatch(_ENTRY_KEY if cap is None else r"[0-9a-f]{32}", input_id):
+    """Hold a just-saved input's cap under its own id, or withdraw the input unsent.
+
+    The input's id replaces its tentative entry, and a full set never drops an input's
+    id. The write also fails the compare-and-set of any full set's drop decided while the
+    input wasn't saved yet, so that drop looks again. If a drop already removed the
+    entry, it is written again; if that fails, the input is withdrawn and refused, so its
+    sender retries on a later poll. An input a claim already took is left to that claim,
+    which reserves before it sends, so an input that has already ended isn't capped again.
+    """
+
+    def unsent() -> bool:
+        item = store.get_item(session_id, input_id)
+        return (
+            item is not None
+            and item.response_id == PENDING_INPUT_RESPONSE_ID
+            and item.status == "in_progress"
+        )
+
+    try:
+        _reserve(store, session_id, input_id, cap, only_if=unsent)
+    except Exception:
+        if store.transition_pending_input(
+            session_id, input_id, expected="in_progress", status=None
+        ):
+            raise
+
+
+def release_unsaved_input(store: ConversationStore, session_id: str, input_id: str) -> None:
+    """Remove a failed enqueue's reservation unless its queued, capped input was saved.
+
+    An enqueue reserves before it saves the input. If the save failed or was cancelled,
+    no terminal event will remove the reservation. Left in place, it would keep the
+    session capped and hold one of its slots for good. A save that committed although its
+    caller saw an error leaves a queued, capped input, so its reservation stays. An input
+    that was already sent is unaffected: its claim replaced this entry with its own id.
+    """
+    if not _queued_with_cap(store, session_id, input_id):
+        _change_entry(store, session_id, _SAVING + input_id, None)
+
+
+def _queued_with_cap(store: ConversationStore, session_id: str, input_id: str) -> bool:
+    item = store.get_item(session_id, input_id)
+    return (
+        item is not None
+        and item.response_id == PENDING_INPUT_RESPONSE_ID
+        and getattr(getattr(item.data, "startup_options", None), "factory_level_cap", None)
+        is not None
+    )
+
+
+def _reserve(
+    store: ConversationStore,
+    session_id: str,
+    key: str,
+    cap: int,
+    *,
+    only_if: Callable[[], bool] | None = None,
+) -> None:
+    if type(cap) is not int or cap not in (LEVEL_READ, LEVEL_EDIT):
         raise _refusal()
+    _change_entry(store, session_id, key, cap, only_if=only_if)
+
+
+def _change_entry(
+    store: ConversationStore,
+    session_id: str,
+    key: str,
+    cap: int | None,
+    *,
+    only_if: Callable[[], bool] | None = None,
+) -> None:
+    """Change *key*'s entry by compare-and-set, re-checking *only_if* on every attempt.
+
+    A claim or an end that runs between the check and the write changes the label, so
+    the write fails and the check runs again on the new state.
+    """
+    if not re.fullmatch(_ENTRY_KEY if cap is None else r"\+?[0-9a-f]{32}", key):
+        raise _refusal()
+    # An input's own id also covers its enqueue's entry, which its claim replaces.
+    saving = None if key.startswith(("@", _SAVING)) else _SAVING + key
 
     def change(current: dict[str, int]) -> None:
+        if only_if is not None and not only_if():
+            return
+        caps = [current.pop(saving)] if saving is not None and saving in current else []
         if cap is None:
-            current.pop(input_id, None)
-        else:
-            if input_id not in current and len(current) >= MAX_OUTSTANDING_INPUTS:
+            current.pop(key, None)
+            return
+        if key not in current and len(current) >= MAX_OUTSTANDING_INPUTS:
+            # A full set may hold the entries of enqueues that failed before their input
+            # was saved. Drop those: an input saved later reserves again when claimed.
+            for stale in [
+                other
+                for other in current
+                if other.startswith(_SAVING)
+                and not _queued_with_cap(store, session_id, other[len(_SAVING) :])
+            ]:
+                del current[stale]
+            if len(current) >= MAX_OUTSTANDING_INPUTS:
                 raise _full()
-            current[input_id] = min(current.get(input_id, cap), cap)
+        current[key] = min([*caps, current.get(key, cap), cap])
 
     _update_entries(store, session_id, change, reserve=cap is not None)
 
@@ -141,7 +242,9 @@ def collapse_inputs(
         raise _refusal()
 
     def change(current: dict[str, int]) -> None:
-        caps = [current.pop(value) for value in set(input_ids) if value in current]
+        # An input's own id also covers its enqueue's entry, as in ``finish_input``.
+        keys = {*input_ids, *(_SAVING + value for value in input_ids if value[0] != "@")}
+        caps = [current.pop(key) for key in keys if key in current]
         if caps:
             current[marker] = min([*caps, current.get(marker, LEVEL_EDIT)])
 
@@ -210,7 +313,7 @@ def close_for_continuation(store: ConversationStore, session_id: str, token: str
         )
         finished, outstanding = set(), set()
         for key in entries(written):
-            item = None if key.startswith("@") else store.get_item(session_id, key)
+            item = None if key.startswith("@") else store.get_item(session_id, key.lstrip("+"))
             if item is None or item.response_id != PENDING_INPUT_RESPONSE_ID:
                 finished.add(key)
             else:

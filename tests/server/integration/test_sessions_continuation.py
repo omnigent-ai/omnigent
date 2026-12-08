@@ -1319,3 +1319,26 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a
     assert not await late.claim(store, old_id)
     assert store.get_item(old_id, late_id).status == "in_progress"
     assert forwarded_caps(old_id) == {late_id: LEVEL_EDIT}
+    # A session keeps its forwarded cap labels when the switch is turned off, and a native
+    # /clear copies them. They are dropped rather than refusing every later /clear.
+    store.set_labels(
+        new_id,
+        {
+            FORWARDED_INPUT_CAP_LABEL: json.dumps({"@" + "a" * 32: LEVEL_EDIT}),
+            FORWARDED_INPUTS_CLOSED_LABEL: "b" * 32,
+        },
+    )
+    _app.state.factory_forwarded_caps_enabled = lambda: False
+    switched_off = (await client.get(f"/v1/sessions/{new_id}")).json()
+    assert FORWARDED_INPUT_CAP_LABEL in switched_off["labels"]
+    cleared = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            switched_off, agent_id=switched_off["agent_id"], labels=dict(switched_off["labels"])
+        ),
+        headers=headers,
+    )
+    assert cleared.is_success, cleared.text
+    assert not store.get_labels(
+        cleared.json()["id"], (FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL)
+    )

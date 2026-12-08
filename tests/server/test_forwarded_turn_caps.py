@@ -11,7 +11,7 @@ import pytest
 from starlette.datastructures import Headers
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.factory_turn_cap import (
     MAX_OUTSTANDING_INPUTS,
@@ -261,6 +261,357 @@ async def test_unsavable_cap_refuses_before_the_input_is_saved(capped_input, mon
     assert store.list_pending_inputs(sid) == []
 
 
+def _forwarded_caps_app() -> SimpleNamespace:
+    return SimpleNamespace(
+        state=SimpleNamespace(
+            factory=SimpleNamespace(may_be_enabled=lambda: True, enabled_for=lambda _owner: True),
+            factory_forwarded_caps_enabled=lambda: True,
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "cancelled-reservation",
+        "failed-insert",
+        "lost-commit",
+        "late-commit",
+        "sent-before-cleanup",
+    ],
+)
+async def test_a_failed_enqueue_keeps_a_reservation_only_for_a_saved_input(
+    capped_input, monkeypatch, failure
+):
+    """A reservation whose input was never saved would cap the session and hold a slot for
+    good, since no terminal event can remove it. A saved input stays capped, even when it
+    was sent, and its queue row replaced, before the failed enqueue cleans up."""
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+
+    store, sid = capped_input
+    inputs = ManagedStartupInputs(store, None)
+    app = _forwarded_caps_app()
+    loop = asyncio.get_running_loop()
+    reserve_input(store, sid, "c" * 32, LEVEL_READ)
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Investigate."}]},
+    )
+    replace, append = store.replace_label_if, store.append
+    late: list[tuple] = []
+    sent: list[str] = []
+
+    def outstanding() -> dict[str, int]:
+        return entries(
+            store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+        )
+
+    async def fail_once() -> None:
+        entered, resume = threading.Event(), threading.Event()
+
+        def paused_reservation(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                resume.wait(5)
+            return replace(*args, **kwargs)
+
+        def failing_append(session_id, items):
+            if failure == "late-commit":
+                late.append((session_id, items))
+            if failure in ("lost-commit", "sent-before-cleanup"):
+                append(session_id, items)
+            if failure == "sent-before-cleanup":
+                # A queue worker sends the input, and its native receipt replaces the
+                # queue row under another id, before this enqueue reports its error.
+                [item] = items
+                sent.append(item.stable_id)
+                context = StartupInputContext(
+                    app, Headers(), None, item.stable_id, factory_level_cap=LEVEL_EDIT
+                )
+                claim = asyncio.run_coroutine_threadsafe(context.claim(store, sid), loop)
+                assert claim.result(5)
+                append(
+                    sid,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="turn_" + "d" * 32,
+                            data=MessageData(
+                                role="user",
+                                content=[{"type": "input_text", "text": "Investigate."}],
+                            ),
+                            stable_id="d" * 32,
+                            replaces_pending_id=item.stable_id,
+                        )
+                    ],
+                )
+            raise RuntimeError("The database connection was lost")
+
+        if failure == "cancelled-reservation":
+            monkeypatch.setattr(store, "replace_label_if", paused_reservation)
+            enqueue = asyncio.create_task(
+                inputs.enqueue(
+                    sid,
+                    event,
+                    user_id=None,
+                    headers=Headers(),
+                    first=False,
+                    factory_level_cap=LEVEL_EDIT,
+                )
+            )
+            assert await asyncio.to_thread(entered.wait, 5)
+            enqueue.cancel()
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await enqueue
+        else:
+            monkeypatch.setattr(store, "append", failing_append)
+            with pytest.raises(RuntimeError, match="connection was lost"):
+                await inputs.enqueue(
+                    sid,
+                    event,
+                    user_id=None,
+                    headers=Headers(),
+                    first=False,
+                    factory_level_cap=LEVEL_EDIT,
+                )
+        monkeypatch.setattr(store, "replace_label_if", replace)
+        monkeypatch.setattr(store, "append", append)
+
+    await fail_once()
+    if failure == "lost-commit":
+        # The save committed although the enqueue saw it fail: the input stays capped.
+        [saved] = store.list_pending_inputs(sid)
+        assert outstanding() == {"c" * 32: LEVEL_READ, "+" + saved.id: LEVEL_EDIT}
+        return
+    if failure == "sent-before-cleanup":
+        assert store.list_pending_inputs(sid) == []
+        assert store.get_item(sid, sent[0]) is None
+        assert outstanding() == {"c" * 32: LEVEL_READ, sent[0]: LEVEL_EDIT}
+        return
+    assert store.list_pending_inputs(sid) == []
+    assert outstanding() == {"c" * 32: LEVEL_READ}
+    if failure == "late-commit":
+        # The save becomes visible only after the cleanup. Its claim reserves the cap
+        # again before the input is sent.
+        [(session_id, items)] = late
+        [saved] = append(session_id, items)
+        context = StartupInputContext(app, Headers(), None, saved.id, factory_level_cap=LEVEL_EDIT)
+        assert await context.claim(store, sid)
+        assert outstanding() == {"c" * 32: LEVEL_READ, saved.id: LEVEL_EDIT}
+        return
+    # Retries come with fresh ids, so unsaved inputs must not use up the set's slots.
+    for _ in range(MAX_OUTSTANDING_INPUTS):
+        await fail_once()
+    saved = await inputs.enqueue(
+        sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
+    )
+    assert outstanding() == {"c" * 32: LEVEL_READ, saved.id: LEVEL_EDIT}
+
+
+@pytest.mark.asyncio
+async def test_a_full_set_drops_the_entries_of_inputs_never_saved(capped_input):
+    """Entries left by enqueues that died before saving their input must not hold the set
+    full for good. An enqueue's entry still counts toward the cap like any other."""
+    store, sid = capped_input
+    assert (
+        effective_level_cap(
+            {FORWARDED_INPUT_CAP_LABEL: json.dumps({"+" + "d" * 32: 1})}, forwarded=True
+        )
+        == 1
+    )
+    inputs = ManagedStartupInputs(store, None)
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Investigate."}]},
+    )
+
+    async def enqueue():
+        return await inputs.enqueue(
+            sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
+        )
+
+    queued = await enqueue()
+    # The queued input keeps a tentative entry, as after a save whose result was lost.
+    unsaved = {"+" + f"{n:032x}": LEVEL_EDIT for n in range(MAX_OUTSTANDING_INPUTS - 2)}
+    store.set_labels(
+        sid,
+        {
+            FORWARDED_INPUT_CAP_LABEL: json.dumps(
+                {"c" * 32: LEVEL_READ, "+" + queued.id: LEVEL_EDIT, **unsaved}
+            )
+        },
+    )
+    later = await enqueue()
+    written = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    assert entries(written) == {
+        "c" * 32: LEVEL_READ,
+        "+" + queued.id: LEVEL_EDIT,
+        later.id: LEVEL_EDIT,
+    }
+    # An input's own end also removes its enqueue's entry, if no claim replaced it.
+    finish_input(store, sid, queued.id)
+    written = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    assert entries(written) == {"c" * 32: LEVEL_READ, later.id: LEVEL_EDIT}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room", [False, True], ids=["still-full", "slot-freed"])
+async def test_an_input_whose_entry_was_dropped_while_saving_is_reserved_or_refused(
+    capped_input, monkeypatch, room
+):
+    """A full set drops the entry of an input whose save is still running, as if it had
+    failed. That input must not be accepted without an entry: its claim would then fail it
+    as undelivered, instead of its sender retrying."""
+    store, sid = capped_input
+    inputs = ManagedStartupInputs(store, None)
+    loop = asyncio.get_running_loop()
+
+    def event(text: str) -> SessionEventInput:
+        return SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+        )
+
+    async def enqueue(text: str):
+        return await inputs.enqueue(
+            sid,
+            event(text),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            factory_level_cap=LEVEL_EDIT,
+        )
+
+    earlier = [await enqueue(f"Request {n}") for n in range(MAX_OUTSTANDING_INPUTS - 1)]
+    append = store.append
+
+    def saving_while_another_forward_arrives(session_id, items):
+        monkeypatch.setattr(store, "append", append)
+        # This input isn't saved yet, so the other forward's full set drops its entry.
+        asyncio.run_coroutine_threadsafe(enqueue("Another request"), loop).result(5)
+        if room:
+            finish_input(store, sid, earlier[0].id)
+        return append(session_id, items)
+
+    monkeypatch.setattr(store, "append", saving_while_another_forward_arrives)
+    held = entries(store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL])
+    if room:
+        saved = await enqueue("Saving request")
+        written = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+        assert saved.id in entries(written)
+        return
+    with pytest.raises(OmnigentError) as refused:
+        await enqueue("Saving request")
+    assert refused.value.code == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+    assert "Saving request" not in json.dumps(
+        [item.data.model_dump() for item in store.list_pending_inputs(sid)]
+    )
+    assert len(held) == MAX_OUTSTANDING_INPUTS - 1
+
+
+@pytest.mark.asyncio
+async def test_a_drop_decided_before_an_input_was_saved_cannot_remove_its_entry(
+    capped_input, monkeypatch
+):
+    """Another forward's full set can find this input unsaved and then write its drop after
+    the input is saved. The saved input must keep its entry, and the other forward must
+    be refused for a later poll."""
+    store, sid = capped_input
+    inputs = ManagedStartupInputs(store, None)
+
+    def event(text: str) -> SessionEventInput:
+        return SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+        )
+
+    async def enqueue(text: str):
+        return await inputs.enqueue(
+            sid,
+            event(text),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            factory_level_cap=LEVEL_EDIT,
+        )
+
+    for n in range(MAX_OUTSTANDING_INPUTS - 1):
+        await enqueue(f"Request {n}")
+    saving, save = threading.Event(), threading.Event()
+    looked, write = threading.Event(), threading.Event()
+    append, get_item = store.append, store.get_item
+    input_id: list[str] = []
+
+    def paused_append(session_id, items):
+        input_id.append(items[0].stable_id)
+        saving.set()
+        save.wait(5)
+        return append(session_id, items)
+
+    def paused_lookup(session_id, item_id):
+        found = get_item(session_id, item_id)
+        if input_id and item_id == input_id[0] and not looked.is_set():
+            looked.set()
+            write.wait(5)
+        return found
+
+    monkeypatch.setattr(store, "append", paused_append)
+    first = asyncio.create_task(enqueue("Saving request"))
+    assert await asyncio.to_thread(saving.wait, 5)
+    monkeypatch.setattr(store, "append", append)
+    monkeypatch.setattr(store, "get_item", paused_lookup)
+    other = asyncio.create_task(enqueue("Another request"))
+    # The other forward has found this input unsaved and is about to write its drop.
+    assert await asyncio.to_thread(looked.wait, 5)
+    save.set()
+    saved = await first
+    write.set()
+    with pytest.raises(OmnigentError) as refused:
+        await other
+    assert refused.value.code == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+    written = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    assert entries(written)[saved.id] == LEVEL_EDIT
+    assert len(store.list_pending_inputs(sid)) == MAX_OUTSTANDING_INPUTS
+
+
+@pytest.mark.asyncio
+async def test_an_input_that_ends_before_its_enqueue_returns_is_not_capped_again(
+    capped_input, monkeypatch
+):
+    """A save can return after a queue worker has already sent the input and seen it end.
+    Writing its entry then would cap the session for good, since no end is left to come."""
+    store, sid = capped_input
+    inputs = ManagedStartupInputs(store, None)
+    app = _forwarded_caps_app()
+    loop = asyncio.get_running_loop()
+    append = store.append
+
+    def slow_return(session_id, items):
+        saved = append(session_id, items)
+        [item] = items
+        context = StartupInputContext(
+            app, Headers(), None, item.stable_id, factory_level_cap=LEVEL_EDIT
+        )
+        assert asyncio.run_coroutine_threadsafe(context.claim(store, sid), loop).result(5)
+        assert store.transition_pending_input(
+            sid, item.stable_id, expected="incomplete", status=None
+        )
+        finish_input(store, sid, item.stable_id)
+        return saved
+
+    monkeypatch.setattr(store, "append", slow_return)
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Investigate."}]},
+    )
+    await inputs.enqueue(
+        sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
+    )
+    assert FORWARDED_INPUT_CAP_LABEL not in store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))
+
+
 @pytest.mark.asyncio
 async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     capped_input, db_uri
@@ -388,6 +739,12 @@ async def test_a_cancelled_close_still_records_what_reopens_the_queue(capped_inp
     assert store.get_labels(sid, (FORWARDED_INPUTS_CLOSED_LABEL,))
     await release_request_closure(request, store)
     assert not store.get_labels(sid, (FORWARDED_INPUTS_CLOSED_LABEL,))
+    # Cleanup holding an old closure's value leaves a later request's closure in place.
+    later = SimpleNamespace(state=SimpleNamespace())
+    await close_request_for_continuation(later, store, sid)
+    request.state.factory_inputs_closure = (sid, "0" * 32)
+    await release_request_closure(request, store)
+    assert store.get_labels(sid, (FORWARDED_INPUTS_CLOSED_LABEL,))
 
 
 @pytest.mark.parametrize("session_cap", [None, LEVEL_READ])

@@ -417,18 +417,38 @@ class ManagedStartupInputs:
                 )
             }
         )
-        if factory_level_cap is not None:
-            from omnigent.server.factory_turn_cap import reserve_input
+        try:
+            if factory_level_cap is not None:
+                from omnigent.server.factory_turn_cap import reserve_unsaved_input
 
-            await to_thread_joined(
-                reserve_input, self.conversations, session_id, input_id, factory_level_cap
-            )
-        # Joined, so a create undone after a cancellation deletes this input too.
-        saved = await to_thread_joined(self.conversations.append, session_id, [item])
-        if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
-            raise OmnigentError(
-                "This input id already belongs to a different message", code=ErrorCode.CONFLICT
-            )
+                await to_thread_joined(
+                    reserve_unsaved_input,
+                    self.conversations,
+                    session_id,
+                    input_id,
+                    factory_level_cap,
+                )
+            # Joined, so a create undone after a cancellation deletes this input too.
+            saved = await to_thread_joined(self.conversations.append, session_id, [item])
+            if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
+                raise OmnigentError(
+                    "This input id already belongs to a different message",
+                    code=ErrorCode.CONFLICT,
+                )
+            if factory_level_cap is not None:
+                from omnigent.server.factory_turn_cap import confirm_saved_input
+
+                await to_thread_joined(
+                    confirm_saved_input,
+                    self.conversations,
+                    session_id,
+                    input_id,
+                    factory_level_cap,
+                )
+        except BaseException:
+            if factory_level_cap is not None:
+                await self._release_unsaved_input(session_id, input_id)
+            raise
         if first:
             await to_thread_joined(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
@@ -459,6 +479,20 @@ class ManagedStartupInputs:
                     self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
                 )
         return saved[0]
+
+    async def _release_unsaved_input(self, session_id: str, input_id: str) -> None:
+        """Remove an enqueue's reservation unless its input was saved, even if cancelled."""
+        from omnigent.server.factory_turn_cap import release_unsaved_input
+
+        try:
+            await to_thread_joined(release_unsaved_input, self.conversations, session_id, input_id)
+        except Exception:
+            # The enqueue's own error matters more; the reservation stays, which is logged.
+            _logger.exception(
+                "Could not release the cap reserved for unsaved input %s in session %s",
+                input_id,
+                session_id,
+            )
 
     async def record_launch_failure(
         self,

@@ -145,6 +145,11 @@ async def test_only_an_armed_real_codex_boundary_notifies_its_observer(
         await forwarder._post_turn_status_edge(Mock(), session_id="session", edge=edge)
         assert observer.called is real_end
         assert all("native_turn_ended" not in call.kwargs for call in posted.call_args_list)
+        # An end the server didn't receive is no evidence the input ended.
+        observer.reset_mock()
+        posted.return_value = False
+        await forwarder._post_turn_status_edge(Mock(), session_id="session", edge=edge)
+        assert not observer.called
     finally:
         disarm("session")
 
