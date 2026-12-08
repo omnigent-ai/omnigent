@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from omnigent.stores.artifact_store import ArtifactStore
+
+_REPLACE_MAX_ATTEMPTS = 6
+_REPLACE_BASE_DELAY_S = 0.01
 
 
 class LocalArtifactStore(ArtifactStore):
@@ -40,6 +45,17 @@ class LocalArtifactStore(ArtifactStore):
         super().__init__(storage_location)
         self._root = Path(storage_location)
         self._root.mkdir(parents=True, exist_ok=True)
+        self._resolved_root = self._root.resolve()
+        self._locks_guard = threading.Lock()
+        self._key_locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
 
     def _resolve(self, key: str) -> Path:
         """
@@ -63,11 +79,20 @@ class LocalArtifactStore(ArtifactStore):
         ):
             raise ValueError(f"invalid artifact key: {key!r}")
 
-        # Join validated parts with OS-native separator
-        resolved = (self._root / Path(*parts)).resolve()
-        if not resolved.is_relative_to(self._root.resolve()):
+        # Resolve parent directory rather than the leaf file directly so
+        # concurrent os.replace() calls on Windows cannot cause Path.resolve()
+        # on the leaf to return a transient non-canonical path spelling.
+        parent = (
+            (self._root / Path(*parts[:-1])).resolve()
+            if len(parts) > 1
+            else self._resolved_root
+        )
+        if not parent.is_relative_to(self._resolved_root):
             raise ValueError(f"artifact key escapes root directory: {key!r}")
-        return resolved
+        target = parent / parts[-1]
+        if target.is_symlink() and not target.resolve().is_relative_to(self._resolved_root):
+            raise ValueError(f"artifact key escapes root directory: {key!r}")
+        return target
 
     # ── ArtifactStore interface ──────────────────────────────
 
@@ -89,13 +114,21 @@ class LocalArtifactStore(ArtifactStore):
         """
         path = self._resolve(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            tmp_path.write_bytes(data)
-            os.replace(tmp_path, path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        with self._lock_for(key):
+            tmp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                tmp_path.write_bytes(data)
+                for attempt in range(_REPLACE_MAX_ATTEMPTS):
+                    try:
+                        os.replace(tmp_path, path)
+                        break
+                    except PermissionError:
+                        if attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                            raise
+                        time.sleep(_REPLACE_BASE_DELAY_S * (2**attempt))
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
     def get(self, key: str) -> bytes:
         """
