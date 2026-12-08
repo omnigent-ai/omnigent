@@ -150,7 +150,7 @@ def test_a_credential_binds_its_session_runner_and_epoch() -> None:
     assert derive_session_credential(b"j" * 32, **base) != credential
 
 
-def test_the_secret_stays_in_memory_unless_configured(
+def test_the_secret_outlives_a_restart_in_the_data_dir_unless_configured(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.delenv(SESSION_CREDENTIAL_SECRET_ENV_VAR, raising=False)
@@ -161,7 +161,27 @@ def test_the_secret_stays_in_memory_unless_configured(
 
     assert len(secret) == 32
     assert session_credential_secret() is secret
-    assert os.listdir(tmp_path) == []
+    key_file = tmp_path / session_credentials.SESSION_CREDENTIAL_KEY_FILE
+    assert os.listdir(tmp_path) == [key_file.name]
+    assert key_file.stat().st_mode & 0o777 == 0o600
+    # A new server process reads the same key back.
+    monkeypatch.setattr(session_credentials, "_process_secret", None)
+    assert session_credential_secret() == secret
+
+
+def test_a_data_dir_that_cant_hold_the_key_falls_back_to_memory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("")
+    monkeypatch.delenv(SESSION_CREDENTIAL_SECRET_ENV_VAR, raising=False)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(blocked))
+    monkeypatch.setattr(session_credentials, "_process_secret", None)
+
+    secret = session_credential_secret()
+
+    assert len(secret) == 32
+    assert session_credential_secret() is secret
 
     monkeypatch.setenv(SESSION_CREDENTIAL_SECRET_ENV_VAR, "ab" * 32)
     assert session_credential_secret() == bytes.fromhex("ab" * 32)

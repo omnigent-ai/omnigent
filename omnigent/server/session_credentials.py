@@ -3,7 +3,7 @@
 A runner token speaks for every session bound to that runner, so one session's agent could
 otherwise claim to be another session on the same runner. Each session's credential is an
 HMAC of the session, the runner it is bound to and the binding's epoch, keyed by a server
-secret. So:
+secret that outlives a restart (see :func:`session_credential_secret`). So:
 
 - every replica with the same secret derives the same value, and re-sending session-init
   re-delivers it unchanged;
@@ -28,6 +28,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import threading
@@ -46,6 +47,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runner.transports.ws_tunnel.frames import SESSION_CREDENTIALS_CAPABILITY
 from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
+from omnigent.util.secret_file import load_or_create_secret
 from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
@@ -53,6 +55,8 @@ if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore, SessionCredentialState
 
 SESSION_CREDENTIAL_SECRET_ENV_VAR = "OMNIGENT_SESSION_CREDENTIAL_SECRET"
+# The data directory's key file when the variable above isn't set.
+SESSION_CREDENTIAL_KEY_FILE = "session-credential.key"
 _SECRET_MIN_BYTES = 32
 _DERIVATION_LABEL = "omnigent-session-credential/v1"
 # Labels read to decide whether a session's identity needs a credential.
@@ -66,6 +70,7 @@ _AGENT_MARKER_HEADERS = (
 # The envelope field session-init carries the credential in.
 SESSION_CREDENTIAL_ENVELOPE_FIELD = "session_credential"
 
+_logger = logging.getLogger(__name__)
 _secret_lock = threading.Lock()
 _process_secret: bytes | None = None
 
@@ -74,9 +79,11 @@ def session_credential_secret() -> bytes:
     """Return the key every credential is derived from.
 
     ``OMNIGENT_SESSION_CREDENTIAL_SECRET`` (hex) wins, and every replica of a deployment
-    must set the same value. Otherwise a random key is made once per server process and
-    kept only in memory, so a restart changes every credential; runners get the new ones
-    when they reconnect and their sessions are initialized again.
+    must set the same value. Otherwise the key is kept in the data directory
+    (:data:`SESSION_CREDENTIAL_KEY_FILE`, readable only by the server's user), so a runner
+    that outlives a server restart keeps proving its sessions. An idle session is only
+    initialized again on its next use, so a new key would leave its runner refused until
+    then. Only when the data directory can't be written is the key made in memory.
 
     :raises ValueError: The configured secret isn't hex or is shorter than 32 bytes.
     """
@@ -89,8 +96,28 @@ def session_credential_secret() -> bytes:
     global _process_secret
     with _secret_lock:
         if _process_secret is None:
-            _process_secret = secrets.token_bytes(_SECRET_MIN_BYTES)
+            _process_secret = _stored_secret()
         return _process_secret
+
+
+def _stored_secret() -> bytes:
+    """The data directory's credential key, or a fresh in-memory one if it can't be kept."""
+    from omnigent.process_logging import data_dir
+
+    path = data_dir() / SESSION_CREDENTIAL_KEY_FILE
+    try:
+        secret = load_or_create_secret(path, size=_SECRET_MIN_BYTES)
+    except OSError:
+        _logger.warning(
+            "Can't keep the session credential key in %s; a restart will change every "
+            "session's credential",
+            path,
+            exc_info=True,
+        )
+        return secrets.token_bytes(_SECRET_MIN_BYTES)
+    if len(secret) < _SECRET_MIN_BYTES:
+        raise ValueError(f"{path} must hold at least 32 bytes")
+    return secret
 
 
 def derive_session_credential(

@@ -21,11 +21,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import os
 import re
-import secrets
 from pathlib import Path
 from typing import Any
+
+from omnigent.util.secret_file import load_or_create_secret
 
 #: Runner hello capability: the runner carries project-text edits into running sessions.
 CAP_PROJECT_INSTRUCTION_REFRESH = "project_instruction_refresh"
@@ -55,21 +55,7 @@ _LEADING_OMNIGENT_BLOCK = re.compile(
 
 
 def _secret(data_dir: Path) -> bytes:
-    path = data_dir / _KEY_FILE
-    try:
-        return bytes.fromhex(path.read_text(encoding="ascii").strip())
-    except (OSError, ValueError):
-        pass
-    data_dir.mkdir(parents=True, exist_ok=True)
-    key = secrets.token_hex(32)
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        # Another process created it first; use theirs.
-        return bytes.fromhex(path.read_text(encoding="ascii").strip())
-    with os.fdopen(descriptor, "w", encoding="ascii") as handle:
-        handle.write(key)
-    return bytes.fromhex(key)
+    return load_or_create_secret(data_dir / _KEY_FILE)
 
 
 def session_nonce(session_id: str, data_dir: Path | None = None) -> str:

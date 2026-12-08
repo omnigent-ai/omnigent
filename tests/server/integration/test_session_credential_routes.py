@@ -199,6 +199,34 @@ async def test_a_route_acting_as_otto_refuses_another_sessions_credential(
     assert own.status_code != 403 or "credential" not in own.text, own.text
 
 
+@pytest.mark.parametrize("route", ["mcp", "policy evaluate"])
+async def test_a_runners_session_credential_survives_a_server_restart(
+    auth_client: Any, shared: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """A runner that outlives a server restart keeps the credential it was sent.
+
+    An idle session's re-initialization waits for its next use, so nothing would bring the
+    runner a new credential; the key stays the same instead, and its calls keep working.
+    """
+    from omnigent.server import session_credentials
+
+    path, body = _SESSION_ROUTES[route]
+    url = f"/v1/sessions/{shared.otto}{path}"
+    headers = _headers(shared, token=True, credential="otto")
+    before = await auth_client.post(url, headers=headers, json=body)
+
+    monkeypatch.setattr(session_credentials, "_process_secret", None)  # a server restart
+    after = await auth_client.post(url, headers=headers, json=body)
+    stranger = await auth_client.post(
+        url, headers=_headers(shared, token=True, credential="worker"), json=body
+    )
+
+    assert before.status_code != 403, before.text
+    assert after.status_code == before.status_code, after.text
+    # The credential is still the session's own: another session's stays refused.
+    assert stranger.status_code == 403, stranger.text
+
+
 @pytest.mark.parametrize("attempt", list(_ATTEMPTS))
 async def test_only_ottos_runner_writes_its_runner_owned_labels(
     auth_client: Any, shared: SimpleNamespace, attempt: str
