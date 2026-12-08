@@ -16,7 +16,7 @@ from typing import Any, Final
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from omnigent.errors import WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import (
     CAP_CHROME_PROFILE_SETUP_FLOW,
     HostChromeProfileResetFrame,
@@ -26,7 +26,7 @@ from omnigent.host.frames import (
 )
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
-from omnigent.server.routes._auth_helpers import require_access, require_user
+from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes.hosts import proxy_host_rpc
 from omnigent.stores import ConversationStore
@@ -90,6 +90,18 @@ def create_chrome_browser_setup_router(
             user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
         )
         conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        # Owner access includes admins; the session's real owner must ask.
+        if conversation is not None and not await asyncio.to_thread(
+            is_session_owner,
+            user_id,
+            conversation,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            raise OmnigentError(
+                "Only the session's owner can set up its host's Chrome browser",
+                code=ErrorCode.FORBIDDEN,
+            )
         host_id = None
         if conversation is not None:
             from omnigent.runner.routing import routing_host_id

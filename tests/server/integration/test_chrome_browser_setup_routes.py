@@ -45,14 +45,20 @@ _ADMIN = {"x-test-user": "admin@example.com"}
 
 
 class _HostOwnerAuth:
-    """Authenticates every host tunnel as the session's owner."""
+    """Authenticates every host tunnel as *user_id*."""
+
+    def __init__(self, user_id: str) -> None:
+        self._user_id = user_id
 
     def get_user_id(self, _request: object) -> str:
-        return _OWNER["x-test-user"]
+        return self._user_id
 
 
 def _app(
-    db_uri: str, *, routes_registry: HostRegistry | None = None
+    db_uri: str,
+    *,
+    routes_registry: HostRegistry | None = None,
+    host_owner: str = _OWNER["x-test-user"],
 ) -> tuple[FastAPI, HostRegistry, str]:
     """The tunnel and setup routes; *routes_registry* puts the routes on another replica."""
     registry = HostRegistry()
@@ -61,7 +67,8 @@ def _app(
     hosts = HostStore(db_uri)
     app = FastAPI()
     app.include_router(
-        create_host_tunnel_router(registry, hosts, auth_provider=_HostOwnerAuth()), prefix="/v1"
+        create_host_tunnel_router(registry, hosts, auth_provider=_HostOwnerAuth(host_owner)),
+        prefix="/v1",
     )
     app.include_router(
         create_chrome_browser_setup_router(
@@ -245,3 +252,20 @@ async def test_a_host_on_another_replica_is_re_addressed_only_when_sharded(
         assert (response.status_code, response.json()) == (400, {"code": "wrong_replica"})
     else:
         assert (response.status_code, response.json()["status"]) == (409, "offline")
+
+
+async def test_an_admin_who_owns_the_host_still_needs_to_own_the_session(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri, host_owner=_ADMIN["x-test-user"])
+    _host = await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+    base = f"/v1/sessions/{session_id}/resources/chrome_browser"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get(f"{base}/setup", headers=_ADMIN)).status_code == 403
+        for path in ("setup", "setup/cancel", "reset"):
+            assert (await client.post(f"{base}/{path}", headers=_ADMIN)).status_code == 403
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    assert not conn.pending_chrome_profile_setup_starts
+    assert not conn.pending_chrome_profile_setup_statuses
+    assert not conn.pending_chrome_profile_resets
