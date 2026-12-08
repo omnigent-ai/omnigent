@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import keyring.errors
@@ -46,6 +47,13 @@ def test_secrets_file_created_0600_even_under_permissive_umask() -> None:
     assert mode == 0o600, f"expected 0600, got {oct(mode)}"
 
 
+def test_concurrent_saves_preserve_every_credential() -> None:
+    names = [f"provider-{index}" for index in range(8)]
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        list(pool.map(secrets.store_secret, names, names))
+    assert [secrets.load_secret(name) for name in names] == names
+
+
 def test_delete_secret_removes_it() -> None:
     secrets.store_secret("openrouter", "sk-or-value")
     secrets.delete_secret("openrouter")
@@ -54,7 +62,7 @@ def test_delete_secret_removes_it() -> None:
 
 @pytest.mark.parametrize(
     "error_type",
-    [keyring.errors.NoKeyringError, keyring.errors.KeyringLocked, keyring.errors.KeyringError],
+    [keyring.errors.KeyringLocked, keyring.errors.KeyringError],
 )
 def test_keyring_failure_without_fallback_reports_access_error(
     monkeypatch: pytest.MonkeyPatch,
@@ -150,4 +158,107 @@ def test_working_keyring_does_not_read_corrupt_fallback(
     monkeypatch.setattr(keyring, "get_password", lambda service, username: "test-keyring-key")
     (tmp_path / "secrets.json").write_text("invalid JSON")
 
+    monkeypatch.setattr(keyring, "set_password", lambda *args: None)
+    monkeypatch.setattr(keyring, "delete_password", lambda *args: None)
+    secrets.store_secret("cursor", "test-key")
+    secrets.delete_secret("cursor")
     assert resolve_secret("keychain:openrouter") == "test-keyring-key"
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_confirmed_delete_attempts_both_backends(
+    monkeypatch: pytest.MonkeyPatch, locked: bool
+) -> None:
+    name = "example"
+    secrets.store_secret(name, "fallback")
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+    keychain = {name: "replacement"}
+
+    def remove(service: str, key: str) -> None:
+        if locked:
+            raise keyring.errors.KeyringLocked("private details")
+        del keychain[key]
+
+    monkeypatch.setattr(keyring, "delete_password", remove)
+    if locked:
+        with pytest.raises(OmnigentError):
+            secrets.delete_secret(name, require_keyring_confirmation=True)
+    else:
+        secrets.delete_secret(name, require_keyring_confirmation=True)
+        assert name not in keychain
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    assert secrets.load_secret(name) is None
+
+
+def test_legacy_keyring_deletion_does_not_reactivate_file_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.voice import load_voice_config
+
+    secrets.store_secret("cursor", "superseded-key")
+    secrets.store_secret("voice_openai_api_key", "file-voice-key")
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+    keychain: dict[str, str] = {}
+    monkeypatch.setattr(keyring, "get_password", lambda service, name: keychain.get(name))
+    monkeypatch.setattr(
+        keyring, "set_password", lambda service, name, key: keychain.update({name: key})
+    )
+    monkeypatch.setattr(keyring, "delete_password", lambda service, name: keychain.pop(name))
+    secrets.store_secret("cursor", "current-key")
+    assert secrets.load_secret("cursor") == "current-key"
+    secrets.delete_secret("cursor")
+    assert secrets.load_secret("cursor") is None
+    provider = load_voice_config().openai
+    assert provider and provider.resolve_api_key() == "file-voice-key"
+
+
+def test_file_secret_removal_without_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    secrets.store_secret("cursor", "file-key")
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+
+    def unavailable(*args: object) -> None:
+        raise keyring.errors.NoKeyringError()
+
+    monkeypatch.setattr(keyring, "delete_password", unavailable)
+    secrets.delete_secret("cursor")
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    assert secrets.load_secret("cursor") is None
+
+
+def test_voice_without_keyring_uses_file_then_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.server.voice import (
+        delete_voice_credential,
+        load_voice_config,
+        store_voice_credential,
+    )
+
+    def absent(*args: object) -> None:
+        raise keyring.errors.NoKeyringError()
+
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+    for method in ("get_password", "set_password", "delete_password"):
+        monkeypatch.setattr(keyring, method, absent)
+    monkeypatch.setenv("OMNIGENT_VOICE_OPENAI_API_KEY", "environment-key")
+    provider = load_voice_config().openai
+    assert provider and provider.resolve_api_key() == "environment-key"
+    store_voice_credential("openai", "file-credential")
+    assert provider.resolve_api_key() == "file-credential"
+    delete_voice_credential("openai")
+    assert provider.resolve_api_key() == "environment-key"
+
+
+def test_locked_keyring_cannot_shadow_a_successful_voice_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.voice import store_voice_credential
+
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+
+    def locked(*args: object) -> None:
+        raise keyring.errors.KeyringLocked()
+
+    monkeypatch.setattr(keyring, "set_password", locked)
+    with pytest.raises(OmnigentError):
+        store_voice_credential("openai", "replacement")
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    assert secrets.load_secret("voice_openai_api_key") is None

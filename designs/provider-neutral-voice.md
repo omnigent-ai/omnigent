@@ -1,6 +1,6 @@
 # Provider-neutral voice interfaces
 
-Status: proposed for review; no runtime behavior changes in this PR.
+Status: Slices 1 and 2 implement dictation and read-aloud. The conversation modes remain proposals.
 Date: 2026-12-08
 
 ## Problem and intent
@@ -40,33 +40,15 @@ workspace, session policy or task lifecycle.
 
 ## Existing seams and compatibility
 
-The starting point is [server dictation](server-dictation.md):
-
-- `omnigent/server/dictation.py`: `DictationEngine`,
-  `DictationStreamHandle`, `DictationUpdate`, `register_engine`. The
-  synchronous handle consumes 16 kHz mono signed PCM, produces revisable
-  partials and one finalized utterance per update, flushes on finish, and
-  closes without flush on disconnect. Availability probes are lazy.
-- `omnigent/server/routes/dictation.py`: authenticated
-  `/v1/dictation/stream` WebSocket, concurrency bounds and existing
-  ready/partial/final/stopped/error events.
-- `web/src/lib/dictation.ts`: audio capture and transport, including the
-  final worklet flush. `web/src/components/ComposerMicButton.tsx` selects
-  browser or server recognition using `dictation_available`.
-- Existing session APIs and UI are the only path for agent interaction.
-  Confirm the current session send/stream, cancel and authorization contracts
-  against the pinned checkout before coding; do not add a parallel message store.
-
-Retain the existing wire protocol for existing clients. Do not create a second
-STT registry. Cloud recognizers have independently arriving network events,
-multiple final segments and potentially different sample rates; a synchronous
-feed-and-return abstraction alone cannot represent every provider. First
-spike a bounded adapter to the current handle with independent receive and
-ordered buffering, comparing it against an additive async stream interface.
-If the former delays results or drops final segments when audio is paused,
-introduce an internal async event stream with a legacy local-engine adapter
-and preserve the external protocol. No unbounded queues, blocking I/O on the
-event loop or forced one-request-per-audio-chunk scheme.
+The main server registers OpenAI and ElevenLabs alongside the synchronous
+engines in the [server dictation registry](server-dictation.md#engine--omnigentserverdictationpy).
+Both cloud adapters run in the server process. An asynchronous handle receives
+transcript events independently of audio writes, so a final segment can arrive
+while the speaker pauses. OpenAI's adapter resamples the client's 16 kHz
+mono PCM audio to 24 kHz across chunk boundaries. ElevenLabs Scribe accepts
+the 16 kHz stream directly. Both use the existing client WebSocket protocol.
+Keep event queues bounded and blocking I/O off the event loop. Agent messages
+continue to use the session API and its access checks.
 
 ## Interaction modes
 
@@ -175,39 +157,44 @@ private service. No automatic substitution of paid or external providers.
 
 ### Configuration and capability discovery
 
-Keep `OMNIGENT_DICTATION_ENGINE` and existing server configuration compatible.
-An additive server-controlled profile may define independent roles, model
-settings, voice, language, optional allowlisted keyterms and budget/timeout
-policy. Illustrative only:
+In server YAML, a named profile can supply a transcription role, a synthesis
+role, or both. For example, the following profile offers OpenAI dictation and
+ElevenLabs playback. Set `voice.default_profile` to a profile ID to change
+the initial selection. The example keeps the built-in `local` default.
 
 ```yaml
 voice:
   enabled: true
   profiles:
-    local:
-      transcription: { provider: sherpa }
-      synthesis: { provider: browser }
-    cloud-dictation:
-      transcription: { provider: openai, model: gpt-live-transcribe }
+    cloud:
+      transcription: { provider: openai }
       synthesis: { provider: elevenlabs }
-    live:
-      conversation: { provider: openai-live, model: gpt-live-1.1 }
-  default_profile: local
 ```
 
-Resolve server-held credentials from existing approved configuration or a
-secret store (e.g. environment references `OPENAI_API_KEY`,
-`ELEVENLABS_API_KEY`). Never serialize secrets into configuration returned
-to clients or Vite environment variables. User selection may only choose
-server-authorized profiles. Scope profiles and session authorization to the
-existing identity/workspace boundary; never inherit credentials from another
-user or agent account. Expose additive sanitized capabilities (prefer
-extending existing server info or a scoped capabilities endpoint), including
-availability, data destination, voice/model choices and unavailable reasons.
-Missing credentials or access fail closed with actionable UI. Availability
-does not guarantee a provider account has access; verify at connect time.
-Cloud audio and transcript transfer requires explicit opt-in. No fallback
-from local to external or between paid providers without consent.
+Supply an OpenAI Platform API key or an ElevenLabs API key with access to the
+selected model. For credits linked to ChatGPT Pro, use a key from the linked
+Platform organization. On a single-user server, the operator can save, replace
+or remove a write-only key under **Settings → Voice → Server providers**.
+Omnigent uses its OS keychain or its owner-only (`0600`) `secrets.json`
+fallback. On a shared server, supply keys in the server environment (`OPENAI_API_KEY` or
+`ELEVENLABS_API_KEY`) or set `voice.providers.<provider>.api_key_ref` to a
+secret reference. A configured reference takes precedence over a saved key,
+and a saved key takes precedence over the environment. Keep raw keys out of
+client configuration. Voice requests use server credentials and the caller's
+workspace and identity.
+
+Shared servers allow cloud selections through named profiles by default.
+Set `voice.allow_cloud: true` to also allow custom cloud selections, or
+`voice.allow_cloud: false` to block both. Setting `OMNIGENT_VOICE_ALLOW_CLOUD=0`
+also blocks both. Each caller must opt in before starting a cloud request.
+The server does not switch to another paid provider on failure.
+
+`GET /v1/voice/capabilities` reports the profiles, data destinations, models,
+voices and unavailability reasons. A ready cloud provider has a credential.
+The provider checks model access when used. Use `GET /v1/settings/voice` to
+read the caller's non-secret preferences and `PUT` on the same path to update
+them. `POST /v1/voice/tts` streams audio for an authenticated caller. For request schemas,
+including the write-only credential routes, see the [OpenAPI specification](../openapi.json).
 
 ### Transport and normalized events
 
@@ -304,8 +291,8 @@ Never claim a task was dispatched until the backend confirms it.
 
 ## Delivery and acceptance
 
-This is a spec, not an implementation. Each slice should be an independently
-reviewable PR with explicit evidence and a rollback/disable path.
+Each slice has independent acceptance criteria and needs verification evidence
+and a rollback or disable path.
 
 | Slice | Scope and exit criteria |
 | --- | --- |
@@ -372,22 +359,13 @@ Provider protocol references:
 [ElevenAgents WebSocket](https://elevenlabs.io/docs/eleven-agents/libraries/web-sockets),
 [ElevenAgents client tools](https://elevenlabs.io/docs/eleven-agents/customization/tools/client-tools).
 
-## Decisions to resolve before implementation
+## Open decisions
 
-- Is an additive async STT stream necessary? Spike against both provider
-  protocols and preserve wire compatibility; choose the smallest reliable
-  seam, then document the decision.
 - Confirm provider access, models, latency/cost/retention and account
   entitlements with actual project keys. No subscription assumption in code.
-- Choose a config storage/access model consistent with existing server and
-  workspace policy. Confirm UI placement and mobile background limitations.
+- Confirm mobile background limitations before adding conversation controls.
 - Verify current session event APIs and idempotency support before choosing
   persistence strategy. Native realtime providers have distinct delegation
   capabilities; do not claim interoperability until conformance is proven.
 - Decide whether to contribute generic voice components upstream in small PRs.
   Keep deployment-specific orchestration adapters outside the generic core.
-
-Review this proposal against the upstream conversation issue and the existing
-dictation design before approving implementation. The initial release should
-be useful with dictation alone, yet never require a redesign to add the
-live conversation mode.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from sqlalchemy import LargeBinary, select, type_coerce
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -67,3 +68,17 @@ def insert_preference_row_if_missing(
     else:
         stmt = pg_insert(SqlPreference).values(**values).on_conflict_do_nothing()
     session.execute(stmt)
+
+
+def lock_preference_value(session: Session, *, user_id: str, key: str, initial: str) -> bytes:
+    """Lock a preference and return its stored bytes, initializing a missing row."""
+    insert_preference_row_if_missing(session, user_id=user_id, key=key, value=initial)
+    return session.execute(
+        select(type_coerce(SqlPreference.value, LargeBinary))
+        .where(
+            SqlPreference.workspace_id == current_workspace_id(),
+            SqlPreference.user_id == user_id,
+            SqlPreference.key == key,
+        )
+        .with_for_update()
+    ).scalar_one()

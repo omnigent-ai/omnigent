@@ -1,0 +1,393 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as HostModule from "@/lib/host";
+import { SettingsVoiceSection } from "./SettingsVoiceSection";
+import {
+  DEFAULT_VOICE_PREFERENCES,
+  readVoicePreferences,
+  resetVoicePreferencesCache,
+} from "@/lib/voicePreferences";
+
+const mocks = vi.hoisted(() => ({
+  hostFetch: vi.fn(),
+  serverInfo: {
+    dictation_available: false,
+    voice: {
+      enabled: true,
+      allow_cloud: true,
+      custom_cloud_allowed: true,
+      default_profile: "local",
+      default_dictation_engine: "sherpa",
+      profiles: [
+        {
+          id: "local",
+          label: "Local / Browser (Default)",
+          transcription: { provider: "auto" },
+          synthesis: { provider: "browser" },
+        },
+      ],
+      transcription_providers: [
+        {
+          id: "browser",
+          label: "Browser Web Speech",
+          roles: ["transcription"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "Browser speech service",
+          streaming: true,
+          models: [],
+          default_model: null,
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+        {
+          id: "sherpa",
+          label: "Local Server (Sherpa)",
+          roles: ["transcription"],
+          available: false,
+          unavailable_reason: "models_missing",
+          external_data: false,
+          data_destination: "Local Omnigent server",
+          streaming: true,
+          models: [],
+          default_model: null,
+          voices: [],
+          default_voice: null,
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+        {
+          id: "openai",
+          label: "OpenAI Realtime Transcription",
+          roles: ["transcription"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI API",
+          streaming: true,
+          models: ["gpt-live-transcribe", "gpt-4o-transcribe"],
+          default_model: "gpt-live-transcribe",
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: true,
+          supports_speed: false,
+          credential_source: "env" as const,
+          can_manage_credentials: true,
+        },
+        {
+          id: "elevenlabs",
+          label: "ElevenLabs Scribe Realtime",
+          roles: ["transcription"],
+          available: false,
+          unavailable_reason: "api_key_missing",
+          external_data: true,
+          data_destination: "ElevenLabs API",
+          streaming: true,
+          models: ["scribe_v3_live"],
+          default_model: "scribe_v3_live",
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: true,
+          supports_speed: false,
+          credential_source: "none" as const,
+          can_manage_credentials: true,
+        },
+      ],
+      synthesis_providers: [
+        {
+          id: "browser",
+          label: "Browser Speech Synthesis",
+          roles: ["synthesis"],
+          available: true,
+          unavailable_reason: null,
+          external_data: false,
+          data_destination: "Local browser",
+          streaming: false,
+          models: [],
+          default_model: null,
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: false,
+          supports_speed: true,
+        },
+        {
+          id: "openai",
+          label: "OpenAI Text-to-Speech",
+          roles: ["synthesis"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI API",
+          streaming: true,
+          models: ["gpt-realtime-2.1-mini"],
+          default_model: "gpt-realtime-2.1-mini",
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: true,
+        },
+        {
+          id: "elevenlabs",
+          label: "ElevenLabs Streaming TTS",
+          roles: ["synthesis"],
+          available: false,
+          unavailable_reason: "api_key_missing",
+          external_data: true,
+          data_destination: "ElevenLabs API",
+          streaming: true,
+          models: ["eleven_flash_v2_5"],
+          default_model: "eleven_flash_v2_5",
+          voices: [{ id: "EXAVITQu4vr4xnSDxMaL", label: "Sarah" }],
+          default_voice: "EXAVITQu4vr4xnSDxMaL",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: true,
+        },
+      ],
+    },
+  },
+}));
+
+vi.mock("@/lib/CapabilitiesContext", () => ({
+  useServerInfo: () => mocks.serverInfo,
+}));
+
+vi.mock("@/lib/host", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostModule>()),
+  hostFetch: mocks.hostFetch,
+}));
+
+describe("SettingsVoiceSection", () => {
+  beforeEach(() => {
+    window.localStorage?.clear?.();
+    resetVoicePreferencesCache();
+    mocks.hostFetch.mockReset();
+    let settings = { ...DEFAULT_VOICE_PREFERENCES, stt_profile: "custom", stt_provider: "openai" };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      if (path === "/v1/settings/voice" && init?.method === "PUT") {
+        settings = { ...settings, ...JSON.parse(String(init.body)) };
+        return { ok: true, json: async () => settings };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => settings };
+      }
+      return { ok: false, status: 404 };
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("displays server provider readiness and saves cloud opt-in and keyterms", async () => {
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("voice-provider-status-openai")).toHaveTextContent("Ready");
+    expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent(
+      "Set ELEVENLABS_API_KEY on the server",
+    );
+
+    const optInSwitch = screen.getByTestId("voice-cloud-opt-in-switch");
+    fireEvent.click(optInSwitch);
+
+    const keytermsInput = screen.getByTestId("voice-stt-keyterms-input");
+    fireEvent.change(keytermsInput, { target: { value: "Omnigent, Keel, pytest" } });
+    fireEvent.blur(keytermsInput);
+
+    await waitFor(() => {
+      const saved = readVoicePreferences();
+      expect(saved.cloud_opt_in).toBe(true);
+      expect(saved.stt_keyterms).toEqual(["Omnigent", "Keel", "pytest"]);
+    });
+    const updates = mocks.hostFetch.mock.calls.filter(
+      ([path, init]) => path === "/v1/settings/voice" && init?.method === "PUT",
+    );
+    expect(updates.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+      { cloud_opt_in: true },
+      { stt_keyterms: ["Omnigent", "Keel", "pytest"] },
+    ]);
+  });
+
+  it("uses current profile values until each role explicitly switches to Custom", async () => {
+    const profile = {
+      id: "approved",
+      label: "Approved",
+      transcription: { provider: "sherpa" },
+      synthesis: { provider: "openai", voice: "coral", speed: 1.15 },
+    };
+    let saved = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: profile.id,
+      tts_profile: profile.id,
+      tts_speed: 0.75,
+      tts_voice: "outdated",
+      stt_provider: "sherpa",
+      tts_provider: "openai",
+    };
+    const caps = { ...mocks.serverInfo.voice, profiles: [profile] };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") return Response.json(caps);
+      if (init?.method === "PUT") saved = { ...saved, ...JSON.parse(String(init.body)) };
+      return Response.json(saved);
+    });
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    const voice = await screen.findByTestId("voice-tts-voice-select");
+    expect(voice).toHaveTextContent("Coral");
+    expect(voice).toBeDisabled();
+    expect(screen.queryByTestId("voice-stt-language-input")).toBeNull();
+    expect(screen.queryByTestId("voice-stt-keyterms-input")).toBeNull();
+    const speed = screen.getByTestId("voice-tts-speed-select");
+    expect(speed).toHaveTextContent("1.15");
+    expect(speed).toBeDisabled();
+    fireEvent.click(screen.getByTestId("voice-tts-custom"));
+    await waitFor(() => expect(saved.tts_profile).toBe("custom"));
+    expect(speed).toBeEnabled();
+    expect(saved).toMatchObject({ stt_profile: "approved", tts_speed: 1.15, tts_voice: "coral" });
+  });
+
+  it("applies single-role presets independently", async () => {
+    const profiles = [
+      { id: "mic", label: "Dictation preset", transcription: { provider: "sherpa" } },
+      { id: "reader", label: "Speech preset", synthesis: { provider: "openai" } },
+    ];
+    let saved = { ...DEFAULT_VOICE_PREFERENCES };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities")
+        return Response.json({ ...mocks.serverInfo.voice, profiles });
+      if (init?.method === "PUT") saved = { ...saved, ...JSON.parse(String(init.body)) };
+      return Response.json(saved);
+    });
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    for (const profile of profiles) {
+      // oxlint-disable-next-line no-await-in-loop -- Each selection uses the same control.
+      const select = await screen.findByTestId("voice-profile-select");
+      fireEvent.keyDown(select, { key: "Enter" });
+      // oxlint-disable-next-line no-await-in-loop -- Wait for the open menu.
+      fireEvent.click(await screen.findByRole("option", { name: profile.label }));
+      // oxlint-disable-next-line no-await-in-loop -- Finish saving before the next selection.
+      await waitFor(() => expect([saved.stt_profile, saved.tts_profile]).toContain(profile.id));
+    }
+    expect(saved).toMatchObject({
+      stt_profile: "mic",
+      stt_provider: "sherpa",
+      tts_profile: "reader",
+      tts_provider: "openai",
+    });
+  });
+
+  it("lets the operator delete a stored key while a configured key takes precedence", async () => {
+    const caps = {
+      ...mocks.serverInfo.voice,
+      transcription_providers: mocks.serverInfo.voice.transcription_providers.map((provider) =>
+        provider.id === "openai"
+          ? { ...provider, credential_source: "config", has_stored_credential: true }
+          : provider,
+      ),
+    };
+    mocks.hostFetch.mockImplementation(async (path: string) =>
+      Response.json(path === "/v1/voice/capabilities" ? caps : DEFAULT_VOICE_PREFERENCES),
+    );
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("voice-api-key-configure-openai")).toBeDisabled();
+    expect(screen.getByTestId("voice-api-key-remove-openai")).toBeEnabled();
+  });
+
+  it("saves and removes a write-only provider API key in Settings without reload", async () => {
+    const withElevenLabsReady = {
+      ...mocks.serverInfo.voice,
+      transcription_providers: mocks.serverInfo.voice.transcription_providers.map((p) =>
+        p.id === "elevenlabs"
+          ? {
+              ...p,
+              available: true,
+              unavailable_reason: null,
+              credential_source: "keychain" as const,
+              has_stored_credential: true,
+            }
+          : p,
+      ),
+      synthesis_providers: mocks.serverInfo.voice.synthesis_providers.map((p) =>
+        p.id === "elevenlabs"
+          ? {
+              ...p,
+              available: true,
+              unavailable_reason: null,
+              credential_source: "keychain" as const,
+              has_stored_credential: true,
+            }
+          : p,
+      ),
+    };
+
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/providers/elevenlabs/credential" && init?.method === "PUT") {
+        return { ok: true, json: async () => withElevenLabsReady };
+      }
+      if (path === "/v1/voice/providers/elevenlabs/credential" && init?.method === "DELETE") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByTestId("voice-api-key-configure-elevenlabs"));
+    fireEvent.change(screen.getByTestId("voice-api-key-input-elevenlabs"), {
+      target: { value: "sk_elevenlabs_secret_123456" },
+    });
+    fireEvent.click(screen.getByTestId("voice-api-key-save-elevenlabs"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent("Ready");
+      expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent(
+        "Saved in server secret store",
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("voice-api-key-remove-elevenlabs"));
+    await waitFor(() => {
+      expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent(
+        "Unavailable",
+      );
+    });
+  });
+});
