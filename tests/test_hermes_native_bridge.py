@@ -561,6 +561,19 @@ def test_write_policy_hook_config_copies_user_files(tmp_path, monkeypatch, reuse
     assert session_plugin.read_text() == "name: example-provider\nkind: model-provider\n"
 
 
+def test_write_policy_hook_config_keeps_populated_session_plugins(tmp_path, monkeypatch) -> None:
+    bridge_dir = tmp_path / "bridge"
+    session_plugin = bridge_dir / "hermes_home" / "plugins" / "session-only" / "plugin.yaml"
+    session_plugin.parent.mkdir(parents=True)
+    session_plugin.write_text("kind: model-provider\n")
+    (tmp_path / ".hermes" / "plugins" / "example-provider").mkdir(parents=True)
+    monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
+
+    hermes_home = b.write_policy_hook_config(bridge_dir, "http://localhost:6767", "s1")
+    assert not (hermes_home / "plugins").is_symlink()
+    assert session_plugin.read_text() == "kind: model-provider\n"
+
+
 def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> None:
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
