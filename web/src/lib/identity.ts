@@ -15,6 +15,7 @@
  * into a login redirect.
  */
 
+import { observeServerResponse } from "./serverRestart";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
 import { getCachedServerInfo } from "./capabilities";
@@ -458,7 +459,9 @@ function isTransientIdentityStatus(status: number): boolean {
  */
 async function probeIdentity(): Promise<boolean> {
   try {
-    const res = await hostFetch("/v1/me", undefined, { hostless: true });
+    const res = await observeServerResponse(() =>
+      hostFetch("/v1/me", undefined, { hostless: true }),
+    );
     if (res.status === 401) {
       identityStatus = { kind: "signedOut" };
       // OIDC / accounts mode: server requires authentication.
@@ -602,7 +605,10 @@ export async function fetchSignedInUserId(): Promise<string | null | undefined> 
     }, SIGNED_IN_TIMEOUT_MS);
   });
   const answer = (async () => {
-    const res = await hostFetch("/v1/me", { signal: controller.signal }, { hostless: true });
+    const res = await observeServerResponse(
+      () => hostFetch("/v1/me", { signal: controller.signal }, { hostless: true }),
+      controller.signal,
+    );
     if (res.status === 401) return null;
     if (!res.ok) return undefined;
     const data = (await res.json()) as { user_id?: string | null };
@@ -687,6 +693,13 @@ export interface AuthenticatedRequestInit extends RequestInit {
 }
 
 export async function authenticatedFetch(
+  input: RequestInfo | URL,
+  options?: AuthenticatedRequestInit,
+): Promise<Response> {
+  return observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
+}
+
+async function fetchWithIdentity(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
@@ -931,10 +944,14 @@ const SIGN_IN_PROBE_PATH = "/v1/me";
  */
 export async function isSignInExpired(signal?: AbortSignal): Promise<boolean> {
   try {
-    const res = await hostFetch(
-      SIGN_IN_PROBE_PATH,
-      { redirect: "manual", cache: "no-store", signal },
-      { hostless: true },
+    const res = await observeServerResponse(
+      () =>
+        hostFetch(
+          SIGN_IN_PROBE_PATH,
+          { redirect: "manual", cache: "no-store", signal },
+          { hostless: true },
+        ),
+      signal,
     );
     return res.type === "opaqueredirect" || res.status === 401 || res.status === 403;
   } catch {
