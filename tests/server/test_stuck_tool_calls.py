@@ -1,7 +1,9 @@
 """Alerts reach the project's router (the Lead by default) with bounded, durable checks."""
 
+import asyncio
 import json
 import re
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import event
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import get_or_create_engine
@@ -21,7 +24,10 @@ from omnigent.factory.identity_routes import create_identity_router
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.common import _session_status_cache, running_session_ids
@@ -31,20 +37,63 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools import ToolManager
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 
 
+class _IdleSocket:
+    """A connected transport boundary that sends no runner frames."""
+
+    async def send_text(self, data: str) -> None:
+        pass
+
+    async def receive_text(self) -> str:
+        await asyncio.Future()
+        return ""
+
+
 @contextmanager
-def _failed_receipt_write(db_uri: str, *, clear: bool = False) -> Iterator[None]:
-    """Reject a completion write or cleanup in the real database."""
+def _paused_liveness(db_uri: str) -> Iterator[tuple[threading.Event, threading.Event]]:
+    """Pause one real delivery's final read before its persistence transaction."""
+    engine = get_or_create_engine(db_uri)
+    entered, release = threading.Event(), threading.Event()
+
+    def pause(conn, cursor, statement, parameters, context, executemany):
+        sql = " ".join(statement.lower().split())
+        if (
+            sql.startswith(
+                "select omnigent_conversation_metadata.runner_id, "
+                "omnigent_conversation_metadata.runner_last_seen"
+            )
+            and not entered.is_set()
+        ):
+            entered.set()
+            assert release.wait(20), "delivery was not released"
+
+    event.listen(engine, "before_cursor_execute", pause)
+    try:
+        yield entered, release
+    finally:
+        release.set()
+        event.remove(engine, "before_cursor_execute", pause)
+
+
+@contextmanager
+def _failed_receipt_write(
+    db_uri: str, *, clear: bool = False, input_save: bool = False
+) -> Iterator[None]:
+    """Reject a receipt, input save or cleanup in the real database."""
     engine = get_or_create_engine(db_uri)
     key = engine.dialect.identifier_preparer.quote("key")
     condition = (
         f"OLD.{key} IN ('omnigent.stuck', 'omnigent.stuck.notified')"
         if clear
+        else "NEW.response_id = 'pending_input'"
+        if input_save
         else f"NEW.{key} = 'omnigent.stuck.notified' AND length(NEW.value) = 32"
     )
-    events = ("DELETE",) if clear else ("INSERT", "UPDATE")
+    events = ("DELETE",) if clear else ("INSERT",) if input_save else ("INSERT", "UPDATE")
+    table = "conversation_items" if input_save else "conversation_labels"
     dialect = engine.dialect.name
     with engine.begin() as connection:
         if dialect == "postgresql":
@@ -55,7 +104,7 @@ def _failed_receipt_write(db_uri: str, *, clear: bool = False) -> Iterator[None]
             )
             connection.exec_driver_sql(
                 f"CREATE TRIGGER reject_stuck_receipt BEFORE {' OR '.join(events)} "
-                "ON conversation_labels FOR EACH ROW EXECUTE FUNCTION reject_stuck_receipt()"
+                f"ON {table} FOR EACH ROW EXECUTE FUNCTION reject_stuck_receipt()"
             )
         else:
             for event in events:
@@ -67,17 +116,14 @@ def _failed_receipt_write(db_uri: str, *, clear: bool = False) -> Iterator[None]
                     "SET MESSAGE_TEXT = 'receipt write failed'; END IF; END"
                 )
                 connection.exec_driver_sql(
-                    f"CREATE TRIGGER {name} BEFORE {event} "
-                    f"ON conversation_labels FOR EACH ROW {body}"
+                    f"CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW {body}"
                 )
     try:
         yield
     finally:
         with engine.begin() as connection:
             if dialect == "postgresql":
-                connection.exec_driver_sql(
-                    "DROP TRIGGER reject_stuck_receipt ON conversation_labels"
-                )
+                connection.exec_driver_sql(f"DROP TRIGGER reject_stuck_receipt ON {table}")
                 connection.exec_driver_sql("DROP FUNCTION reject_stuck_receipt()")
             else:
                 for event in (name.lower() for name in events):
@@ -93,6 +139,8 @@ def _failed_receipt_write(db_uri: str, *, clear: bool = False) -> Iterator[None]
         "receipt-retry",
         "router-replaced-empty",
         "router-replaced-saved",
+        "destination-race",
+        "lost-claim",
         "progress",
         "stopped",
         "Task",
@@ -167,7 +215,11 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
     try:
         # Reusing IDs across two workspaces checks that labels and receipts stay scoped.
         project_id, router_id, worker_id = (uuid.uuid4().hex for _ in range(3))
-        workspaces = (0,) if scenario in {"query-budget", "batch-budget"} else (0, 41)
+        workspaces = (
+            (0,)
+            if scenario in {"query-budget", "batch-budget", "destination-race", "lost-claim"}
+            else (0, 41)
+        )
         for workspace in workspaces:
             with workspace_scope(workspace):
                 projects.create(project_id, "Tool monitoring", None)
@@ -314,13 +366,85 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         if scenario == "late-stop-write":
             # Stop on the clock boundary, after the checker read but before its label write.
             stop_on_clock.update(workspaces)
+        if scenario in {"destination-race", "lost-claim"}:
+            # Fence a real in-flight save against a router change on another replica.
+            with _paused_liveness(db_uri) as (entered, release):
+                first = asyncio.create_task(check.check_once())
+                try:
+                    assert await asyncio.to_thread(entered.wait, 10)
+                    with workspace_scope(0):
+                        pin = stores.get_conversation(worker_id).labels["omnigent.stuck.notified"]
+                        receipt = pin.split(":", 1)[0]
+                        replacement = stores.create_conversation(
+                            project_id=project_id,
+                            agent_id=uuid.uuid4().hex,
+                            runner_id="replacement",
+                            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+                        )
+                        stores.touch_runner_liveness([replacement.runner_id], int(time.time()))
+                        assert factory.identities.set_active_session(
+                            project_id, LEAD_IDENTITY_UUID, replacement.id, expected=router_id
+                        )
+                        if scenario == "lost-claim":
+                            assert stores.replace_label_if(
+                                worker_id,
+                                "omnigent.stuck.notified",
+                                expected=pin,
+                                value=f"{receipt}:{replacement.id}",
+                            )
+                    second = StuckToolCallCheck(
+                        factory,
+                        stores,
+                        delivery,
+                        clock=clock,
+                        running_sessions=running_session_ids,
+                    )
+                    if scenario == "destination-race":
+                        await second.check_once()
+                finally:
+                    release.set()
+                    await asyncio.wait_for(first, 10)
+            with workspace_scope(0):
+                assert stores.get_item(router_id, receipt) is None
+                if scenario == "lost-claim":
+                    assert stores.get_item(replacement.id, receipt) is None
+                    assert (
+                        stores.get_conversation(worker_id).labels["omnigent.stuck.notified"]
+                        == f"{receipt}:{replacement.id}"
+                    )
+                    await second.check_once()
+                assert len(stores.list_pending_inputs(replacement.id)) == 1
+                assert (
+                    stores.get_conversation(worker_id).labels["omnigent.stuck.notified"] == receipt
+                )
+            return
         failure = (
-            _failed_receipt_write(db_uri)
+            _failed_receipt_write(db_uri, input_save=scenario == "receipt-retry")
             if scenario in {"receipt-retry", "router-replaced-saved"}
             else nullcontext()
         )
         with failure, recorded_statements(db_uri) as statements:
             await check.check_once()
+        if scenario == "router-replaced-saved":
+            # An input saved before transactional receipts must still complete after a move.
+            for workspace in workspaces:
+                with workspace_scope(workspace):
+                    pin = stores.get_conversation(worker_id).labels["omnigent.stuck.notified"]
+                    assert (
+                        await delivery.deliver(
+                            router_id,
+                            TurnDeliveryRequest(
+                                workspace_id=workspace,
+                                project_id=project_id,
+                                user_id=None,
+                                stable_id=pin.split(":", 1)[0],
+                                text="Previously saved alert",
+                                automatic="stuck_tool_call",
+                                label_keys=(PROJECT_IDENTITY_LABEL_KEY, "omnigent.closed"),
+                            ),
+                        )
+                        is True
+                    )
         if scenario in {"router-replaced-empty", "router-replaced-saved"}:
             # A replaced router must neither strand an empty pin nor duplicate a saved input.
             saved_in_first = scenario == "router-replaced-saved"
@@ -372,14 +496,55 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
             key_counts = []
             for sql in label_reads:
                 where = sql.partition(" where ")[2].partition(" order by ")[0]
-                assert "conversation_labels.key in (" in where, sql
-                key_counts.append(
-                    where.partition("conversation_labels.key in (")[2].count(",") + 1
-                )
+                if "conversation_labels.key in (" in where:
+                    key_counts.append(
+                        where.partition("conversation_labels.key in (")[2].count(",") + 1
+                    )
+                else:
+                    # MySQL's label upsert can refresh one row by its full primary key.
+                    assert re.search(r"conversation_labels.key\s*=", where), sql
+                    key_counts.append(1)
             # Queue admission also reads its fixed set of ten lifecycle keys.
             assert max(key_counts) <= 10
             assert key_counts.count(2) >= 4
             assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) <= 64
+        if scenario == "query-budget":
+            # Local draining must keep its label cost independent of unrelated labels.
+            app.state.tunnel_registry = TunnelRegistry()
+            app.state.tunnel_registry.register(
+                "router-0",
+                _IdleSocket(),
+                HelloFrame(runner_version="0.0.0", frame_protocol_version=1),
+            )
+            stores.delete_label(worker_id, "omnigent.stuck.notified")
+            with recorded_statements(db_uri) as local_queries:
+                await check.check_once()
+
+                def drain_read() -> bool:
+                    reads = [
+                        " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+                        for sql in local_queries
+                        if sql.lstrip().upper().startswith("SELECT")
+                        and "conversation_labels" in sql
+                    ]
+                    return sum(
+                        "conversation_labels.key in (" not in sql
+                        and not re.search(r"conversation_labels.key\s*=", sql)
+                        for sql in reads
+                    ) >= 2 or any(
+                        "conversation_labels.key in (" in sql
+                        and sql.partition("conversation_labels.key in (")[2].count(",") == 0
+                        for sql in reads
+                    )
+
+                await poll_until_async(drain_read, timeout_s=10)
+                await inputs.shutdown()
+            for sql in local_queries:
+                if sql.lstrip().upper().startswith("SELECT") and "conversation_labels" in sql:
+                    normalized = " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+                    assert "conversation_labels.key in (" in normalized or re.search(
+                        r"conversation_labels.key\s*=", normalized
+                    ), sql
         if scenario == "factory-off":
             assert statements == []
         excluded = scenario in {
@@ -396,10 +561,13 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                 labels = stores.get_conversation(worker_id).labels
                 pending = stores.list_pending_inputs(router_id)
                 assert ("omnigent.stuck" in labels) is not excluded
-                assert len(pending) == (0 if excluded else 1)
+                assert len(pending) == (0 if excluded or scenario == "receipt-retry" else 1)
                 if not excluded:
                     assert f"Bash `{command}`" in labels["omnigent.stuck"]
-                    assert worker_id in str(pending[0].data)
+                    if scenario == "receipt-retry":
+                        assert ":" in labels["omnigent.stuck.notified"]
+                    else:
+                        assert worker_id in str(pending[0].data)
                 if scenario == "automatic-framing":
                     # Crafted tags must not turn worker text into owner instructions.
                     data = pending[0].data
@@ -514,7 +682,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
             return
         if scenario in {"restart", "receipt-retry", "stopped"}:
             if scenario == "receipt-retry":
-                # A successful enqueue must keep its destination even if the receipt write fails.
+                # A failed transactional receipt must leave no input and allow a later retry.
                 route_app = FastAPI()
                 route_app.state.factory = factory
                 route_app.include_router(

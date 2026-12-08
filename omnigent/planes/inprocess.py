@@ -75,6 +75,8 @@ class InProcessTurnDelivery:
             user_id=request.user_id,
             stable_id=request.stable_id,
             automatic=request.automatic,
+            label_keys=request.label_keys,
+            delivery_claim=request.delivery_claim,
         )
 
 

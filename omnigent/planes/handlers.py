@@ -139,6 +139,8 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     user_id=body.user_id,
                     stable_id=body.stable_id,
                     automatic=body.automatic,
+                    label_keys=body.label_keys,
+                    delivery_claim=body.delivery_claim,
                 )
             except OmnigentError as exc:
                 if exc.code == ErrorCode.CONFLICT:

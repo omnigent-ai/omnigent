@@ -148,6 +148,7 @@ from omnigent.stores.conversation_store import (
     CreatedSession,
     DailyCostState,
     DeletedConversation,
+    DeliveryClaim,
     LoopSessionSupersededError,
     ProfileHostBinding,
     SessionActivity,
@@ -3598,6 +3599,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         items: list[NewConversationItem],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -3613,6 +3616,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
+        if delivery_claim is not None and (
+            len(items) != 1 or items[0].stable_id != delivery_claim.completed
+        ):
+            raise ValueError("A delivery claim requires its single stable input")
         now = now_epoch()
 
         # Encode every item payload up front, in one batch, BEFORE opening the
@@ -3699,6 +3706,24 @@ class SqlAlchemyConversationStore(ConversationStore):
             # On PostgreSQL this is a row-level FOR UPDATE lock; on
             # SQLite the database-level lock already serializes.
             self._lock_conversation(session, conversation_id)
+            if delivery_claim is not None:
+                # Lock order: destination conversation, then worker receipt label.
+                # Re-pinning locks only the label; it never locks the destination.
+                changed = cast(
+                    "CursorResult[Any]",
+                    session.execute(
+                        update(SqlConversationLabel)
+                        .where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == delivery_claim.conversation_id,
+                            SqlConversationLabel.key == delivery_claim.label_key,
+                            SqlConversationLabel.value == delivery_claim.expected,
+                        )
+                        .values(value=delivery_claim.completed, updated_at=now_epoch())
+                    ),
+                )
+                if changed.rowcount == 0:
+                    raise OmnigentError("Delivery claim changed", code=ErrorCode.CONFLICT)
 
             # Idempotent-append probe: rows already stored under a stable id are
             # those items' result. Each id is a bind parameter, so probe in bounded

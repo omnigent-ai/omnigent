@@ -26,6 +26,17 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True)
+class DeliveryClaim:
+    """Complete a pinned receipt atomically with its destination input."""
+
+    conversation_id: str
+    label_key: str
+    expected: str
+    completed: str
+
+
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
@@ -1140,6 +1151,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         items: list[NewConversationItem],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1160,6 +1173,9 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
+        :param delivery_claim: When provided, conditionally complete this receipt in
+            the same transaction as the input save. A lost claim raises CONFLICT
+            without saving anything. None preserves the ordinary append behavior.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """

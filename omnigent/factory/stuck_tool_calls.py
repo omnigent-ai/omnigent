@@ -31,6 +31,7 @@ from omnigent.stores.conversation_store import (
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
     ConversationStore,
+    DeliveryClaim,
     stuck_tool_call_labels_are_valid,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
@@ -273,7 +274,8 @@ class StuckToolCallCheck:
                 or router.archived
                 or is_session_closed(router.labels, router.title)
                 or parse_id(router.project_id) != parse_id(project.id)
-                or self._factory.owner_of_session(router) != project.user_id
+                or await asyncio.to_thread(self._factory.owner_of_session, router)
+                != project.user_id
                 or router.id == session_id
                 or router.labels.get(PROJECT_IDENTITY_LABEL_KEY) != router_role.id
             ):
@@ -309,6 +311,9 @@ class StuckToolCallCheck:
                     stable_id=receipt,
                     text=text,
                     automatic="stuck_tool_call",
+                    delivery_claim=DeliveryClaim(
+                        session_id, STUCK_NOTIFIED_LABEL_KEY, decision, receipt
+                    ),
                     label_keys=(PROJECT_IDENTITY_LABEL_KEY, CLOSED_LABEL_KEY),
                 ),
             )

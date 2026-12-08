@@ -75,6 +75,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import Host, HostStore
@@ -6771,7 +6772,13 @@ async def test_recreated_sandbox_records_and_publishes_workspace_reset_notice(
                 terminal_launch_args=None,
             )
 
-        def append(self, session_id: str, items: list[object]) -> list[object]:
+        def append(
+            self,
+            session_id: str,
+            items: list[object],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[object]:
             assert session_id == "conv_1"
             appended.extend(items)
             return items
