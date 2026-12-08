@@ -3139,8 +3139,6 @@ def create_app(
         # A deployment setting, read on each call so it can be set after create_app.
         cap_project_levels=lambda: getattr(app.state, "factory_cap_project_levels", True),
     )
-    if project_store is not None:
-        project_store.set_access_provider(app.state.project_access_provider)
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -3208,6 +3206,11 @@ def create_app(
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
+    if project_store is not None:
+        project_store.set_access_provider(
+            app.state.project_access_provider,
+            factory_enabled_for=factory_enabled_for,
+        )
     # The forwarded cap switch is read with no user, neither a named owner nor the current
     # request's, so saving, enforcing and clearing a cap all get the same switch answer.
     # Factory's own opt-in is still checked per owner. A failed read raises: requests are

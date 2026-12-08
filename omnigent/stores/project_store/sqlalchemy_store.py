@@ -29,6 +29,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import deployment_gate_enabled
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 
@@ -177,7 +178,8 @@ class SqlAlchemyProjectStore(ProjectStore):
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///chat.db"``.
         :param access_provider: Cleans up grants during deletion; defaults to SQL shares.
-            Server registration replaces this with its registered provider.
+            Server registration replaces this and supplies the live owner gate.
+            Transactional provider cleanup is disabled until that registration.
         :param factory_tables_ready: Whether deletion may touch Factory tables, read
             on each delete. None always permits them.
         :param sql_grants_ready: Whether historical SQL grants and member markers
@@ -186,6 +188,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         """
         super().__init__(storage_location)
         self._access_provider = access_provider
+        self._factory_enabled_for: Callable[[str | None], bool] = lambda _owner: False
         self._factory_tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready
         self._deletion_readiness: ContextVar[tuple[bool, bool] | None] = ContextVar(
@@ -202,8 +205,14 @@ class SqlAlchemyProjectStore(ProjectStore):
             immediate=True,
         )
 
-    def set_access_provider(self, provider: ProjectAccessProvider) -> None:
+    def set_access_provider(
+        self,
+        provider: ProjectAccessProvider,
+        *,
+        factory_enabled_for: Callable[[str | None], bool] | None = None,
+    ) -> None:
         self._access_provider = provider
+        self._factory_enabled_for = factory_enabled_for or (lambda _owner: False)
 
     def factory_tables_ready(self) -> bool:
         """Return the current readiness, or this deletion's saved decision."""
@@ -458,7 +467,13 @@ class SqlAlchemyProjectStore(ProjectStore):
                     and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
                 ):
                     return None
-                cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
+                cleanup = (
+                    getattr(self._access_provider, "cleanup_project_grants", None)
+                    if deployment_gate_enabled(
+                        lambda: self._factory_enabled_for(row.user_id), "factory"
+                    )
+                    else None
+                )
                 if cleanup is not None and not cleanup(project_entity(row), session=session):
                     # Commit this batch before asking the caller to retry deletion.
                     return None

@@ -63,9 +63,14 @@ class ProjectStore(ABC):
         """Allow stores with a readiness gate to snapshot it for a project deletion."""
         yield
 
-    def set_access_provider(self, provider: ProjectAccessProvider) -> None:
-        """Bind the server's provider for stores that clean up grants during deletion."""
-        del provider
+    def set_access_provider(
+        self,
+        provider: ProjectAccessProvider,
+        *,
+        factory_enabled_for: Callable[[str | None], bool] | None = None,
+    ) -> None:
+        """Bind the provider and its live owner-scoped gate for transactional cleanup."""
+        del provider, factory_enabled_for
 
     @abstractmethod
     def create(

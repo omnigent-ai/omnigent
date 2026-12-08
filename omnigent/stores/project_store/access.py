@@ -169,6 +169,8 @@ class ProjectGrantCleanup(Protocol):
         Return True when finished. False commits the batch and asks the caller to
         retry deletion. This hook must tolerate transaction retries; external
         side effects belong in the provider's ``on_project_deleted`` after the commit.
+        The hook runs only while Factory is enabled for the project's owner;
+        ``on_project_deleted`` remains available for cleanup when Factory is off.
         """
         ...
 
