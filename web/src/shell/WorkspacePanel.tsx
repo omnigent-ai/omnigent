@@ -1584,7 +1584,7 @@ function WorkspacePanelImpl({
         sideChats.open(childId);
       }
     }
-    onRightRailTabChange("sidechat");
+    if (!sideChatToOpen.startedInTab) onRightRailTabChange("sidechat");
     clearSideChatToOpen();
   }, [sideChatToOpen, conversationId, sideChats, onRightRailTabChange, clearSideChatToOpen]);
   // "New side chat" opens an EMPTY tab; the fork isn't created until the first

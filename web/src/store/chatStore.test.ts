@@ -4047,6 +4047,25 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(after.status).not.toBe("streaming");
       // armed, so the fork's session.created moves the user into it
       expect(after.awaitingSideChatFor).toBe("conv_codex_side");
+      expect(after.awaitingSideChatInTab).toBe(false);
+    });
+
+    it("marks a /side from a draft tab until the user leaves the parent", async () => {
+      seedSession("conv_codex_tab", []);
+      seedSession("conv_codex_away", []);
+      await useChatStore.getState().switchTo("conv_codex_tab");
+      useChatStore.setState({ sessionHarness: "codex-native", awaitingSideChatFor: null });
+
+      await useChatStore
+        .getState()
+        .send("/side why", "agent_xyz", undefined, { fromSideChatTab: true });
+      expect(useChatStore.getState().awaitingSideChatInTab).toBe(true);
+
+      await useChatStore.getState().switchTo("conv_codex_away");
+      expect(conversationRegistry.peek("conv_codex_tab")?.getState()).toMatchObject({
+        awaitingSideChatFor: "conv_codex_tab",
+        awaitingSideChatInTab: false,
+      });
     });
 
     it("disarms the latch when the /side send is refused", async () => {
@@ -4160,6 +4179,29 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         parentId: "conv_race",
       });
       expect(parent.get().awaitingSideChatFor).toBeNull();
+    });
+
+    it("marks the side chat as started in its tab when its /side came from one", () => {
+      const parent = bindConversationForTest("conv_tab_fork", {
+        awaitingSideChatFor: "conv_tab_fork",
+        awaitingSideChatInTab: true,
+      });
+      useChatStore.setState({ sideChatToOpen: null });
+
+      handleSessionEvent({
+        type: "session_created",
+        conversationId: "conv_tab_fork",
+        childSessionId: "conv_side",
+        agentId: "ag_xyz",
+        parentSessionId: "conv_tab_fork",
+      } as SessionCreatedEvent);
+
+      expect(useChatStore.getState().sideChatToOpen).toEqual({
+        childId: "conv_side",
+        parentId: "conv_tab_fork",
+        startedInTab: true,
+      });
+      expect(parent.get().awaitingSideChatInTab).toBe(false);
     });
 
     it("is a no-op (sub-agent rendering is future work — R8)", () => {

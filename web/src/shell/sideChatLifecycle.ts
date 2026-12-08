@@ -65,6 +65,7 @@ export function startSideChat({
       .getState()
       .send(SIDE_CHAT_COMMAND_PREFIX + text, parentAgentId, undefined, {
         pinnedConversationId: conversationId,
+        fromSideChatTab: true,
         onError: (message) => {
           sendFailed = true;
           awaitingDrafts.current = awaitingDrafts.current.filter((id) => id !== draftKey);

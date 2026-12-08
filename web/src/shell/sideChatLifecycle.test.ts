@@ -104,6 +104,7 @@ describe("startSideChat on a native fork", () => {
 
     expect(send).toHaveBeenCalledWith("/side What changed?", "agent_parent", undefined, {
       pinnedConversationId: "conv_parent",
+      fromSideChatTab: true,
       onError: expect.any(Function),
     });
     expect(awaitingDrafts.current).toEqual(["pending:zero", "pending:one"]);
