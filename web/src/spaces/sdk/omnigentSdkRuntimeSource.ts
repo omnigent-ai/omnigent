@@ -1164,12 +1164,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (item && item.kind === 'question') return 'Needs answer';
     return fallback;
   }
+  function chipButtonOf(entry) {
+    return entry.buttonRef ? entry.buttonRef.deref() || null : entry.button;
+  }
+  function dropPendingInputChip(entry) {
+    pendingInputChips.delete(entry);
+    if (entry.unsubscribe) {
+      entry.unsubscribe();
+      entry.unsubscribe = null;
+    }
+  }
   function syncPendingInputChip(entry, items) {
-    if (entry.button.isConnected) {
-      entry.seenConnected = true;
-    } else if (entry.seenConnected) {
-      pendingInputChips.delete(entry);
-      if (entry.unsubscribe) entry.unsubscribe();
+    var button = chipButtonOf(entry);
+    if (!button) {
+      dropPendingInputChip(entry);
+      return;
+    }
+    if (button.isConnected) {
+      entry.settled = true;
+    } else if (entry.settled) {
+      dropPendingInputChip(entry);
       return;
     }
     var match = null;
@@ -1181,18 +1195,23 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         }
       }
     }
-    entry.labelNode.textContent = pendingInputLabelFor(match, entry.fallbackLabel);
+    var labelNode = button.lastChild;
+    if (labelNode) {
+      labelNode.textContent = pendingInputLabelFor(match, entry.fallbackLabel);
+    }
     if (!entry.alwaysShow) {
-      entry.button.hidden = match === null;
+      button.hidden = match === null;
     }
   }
   function pruneDisconnectedChips() {
     Array.from(pendingInputChips).forEach(function (entry) {
-      if (entry.button.isConnected) {
-        entry.seenConnected = true;
-      } else if (entry.seenConnected) {
-        pendingInputChips.delete(entry);
-        if (entry.unsubscribe) entry.unsubscribe();
+      var button = chipButtonOf(entry);
+      if (!button) {
+        dropPendingInputChip(entry);
+      } else if (button.isConnected) {
+        entry.settled = true;
+      } else if (entry.settled) {
+        dropPendingInputChip(entry);
       }
     });
   }
@@ -1228,13 +1247,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       button.hidden = !alwaysShow;
       return button;
     }
+    var useWeakRef = typeof WeakRef === 'function';
     var entry = {
       sessionId: sessionId,
       fallbackLabel: fallbackLabel,
       alwaysShow: alwaysShow,
-      button: button,
-      labelNode: labelNode,
-      seenConnected: false,
+      buttonRef: useWeakRef ? new WeakRef(button) : null,
+      button: useWeakRef ? null : button,
+      settled: false,
       unsubscribe: null,
     };
     var opening = false;
@@ -1261,6 +1281,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (!alwaysShow) {
       entry.unsubscribe = onPendingInputChange(function () {}, typeof options.onError === 'function' ? options.onError : undefined);
     }
+    // After the caller's synchronous mount turn, any unmounted or removed chip can be pruned.
+    Promise.resolve().then(function () {
+      entry.settled = true;
+      if (pendingInputChips.has(entry)) {
+        var current = chipButtonOf(entry);
+        if (!current || !current.isConnected) dropPendingInputChip(entry);
+      }
+    });
     return button;
   }
 

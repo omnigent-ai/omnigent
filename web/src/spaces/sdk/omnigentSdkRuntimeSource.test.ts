@@ -2016,6 +2016,38 @@ describe("omnigent SDK pending input", () => {
     chip.remove();
   });
 
+  it("pendingInputChip prunes chips removed before any pending-state scan", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+
+    // Mount and remove an alwaysShow chip before any second chip or pending-input event arrives.
+    const detached = client.sessions.pendingInputChip("s1", {
+      label: "Needs response",
+      alwaysShow: true,
+    });
+    doc.body.appendChild(detached);
+    detached.remove();
+    // Yield past the mount-settlement microtask, then create a live chip and deliver an update.
+    await Promise.resolve();
+    const live = client.sessions.pendingInputChip("s1", {
+      label: "Needs response",
+      alwaysShow: true,
+    });
+    doc.body.appendChild(live);
+
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInput",
+      items: [{ sessionId: "s1", kind: "question", count: 1, since: 30 }],
+    });
+    await vi.waitFor(() => expect(live.textContent).toBe("Needs answer"));
+    // The detached chip was pruned and no longer receives updates.
+    expect(detached.textContent).toBe("Needs response");
+    live.remove();
+  });
+
   it("pendingInputChip disables itself in preview or without sessions.read capability", async () => {
     const doc = document.implementation.createHTMLDocument("space");
     const runtime = loadRuntime({ document: doc });
@@ -2032,6 +2064,23 @@ describe("omnigent SDK pending input", () => {
     expect(chip.hidden).toBe(false);
     chip.click();
     expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+
+    // Preview mode also disables the chip even when sessions.read is granted.
+    const previewDoc = document.implementation.createHTMLDocument("preview");
+    const previewRuntime = loadRuntime({ document: previewDoc });
+    const { hostPort: previewPort, client: previewClient } = await connected(previewRuntime, {
+      ...SESSIONS_CONTEXT,
+      preview: true,
+    });
+    const previewSentBefore = previewPort.peer?.posted.length ?? 0;
+    const previewChip = previewClient.sessions.pendingInputChip("s1", {
+      label: "Needs approval",
+      alwaysShow: true,
+    });
+    expect(previewChip.disabled).toBe(true);
+    expect(previewChip.hidden).toBe(false);
+    previewChip.click();
+    expect(requestsOn(previewPort, previewSentBefore)).toEqual([]);
   });
 });
 
