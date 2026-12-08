@@ -113,6 +113,9 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     });
     find = vi.fn();
     clearFind = vi.fn();
+    findAnchor = vi.fn(() => null);
+    restoreFind = vi.fn(() => false);
+    onScreenWrite = vi.fn(() => () => {});
     onFindResults = vi.fn((listener: (results: { index: number; count: number }) => void) => {
       const instance = terminalSessionMock.instances.find((entry) => entry.find === this.find);
       if (instance) instance.findResults = listener;

@@ -25,7 +25,12 @@ import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
-import { TERMINAL_FIND_LIMIT, type TerminalFindResults } from "./terminalFind";
+import {
+  bufferTextAt,
+  TERMINAL_FIND_LIMIT,
+  type TerminalFindAnchor,
+  type TerminalFindResults,
+} from "./terminalFind";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
 
 const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
@@ -1043,6 +1048,31 @@ export class TerminalSession implements DraftTerminal {
     if (this.disposed) return;
     if (direction === "next") this.search.findNext(query, options);
     else this.search.findPrevious(query, options);
+  }
+
+  /** Where the selected match is and what it says, so another attach can select it again. */
+  findAnchor(): TerminalFindAnchor | null {
+    if (this.disposed) return null;
+    const position = this.term.getSelectionPosition();
+    const text = this.term.getSelection();
+    if (!position || !text) return null;
+    return { row: position.start.y, col: position.start.x, text };
+  }
+
+  /**
+   * Select `anchor`'s match and search `query` from it, highlighting every match, when this
+   * attach's scrollback has the same text in the same place. Returns false, changing nothing,
+   * when it doesn't (yet).
+   */
+  restoreFind(query: string, options: ISearchOptions, anchor: TerminalFindAnchor): boolean {
+    if (this.disposed) return false;
+    const buffer = this.term.buffer.active;
+    const { row, col, text } = anchor;
+    if (row >= buffer.length || bufferTextAt(buffer, row, col, text.length) !== text) return false;
+    this.term.select(col, row, text.length);
+    this.search.clearDecorations();
+    this.search.findPrevious(query, options);
+    return true;
   }
 
   /** Remove find's highlights; the selected match stays selected. */

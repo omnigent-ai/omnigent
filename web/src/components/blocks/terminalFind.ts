@@ -2,6 +2,7 @@
 // and the match colors. The search itself is xterm's search addon, run by TerminalSession.
 
 import type { ISearchOptions } from "@xterm/addon-search";
+import type { IBuffer } from "@xterm/xterm";
 import type { FindOptions } from "@/components/FindBar";
 import { isHexColor, mixHexColors } from "@/lib/customTheme";
 import { getStyleRoot } from "@/lib/host";
@@ -14,6 +15,29 @@ export interface TerminalFindResults {
   /** Zero-based, or -1 when the selected match is past the counted ones. */
   index: number;
   count: number;
+}
+
+/** Where the selected match starts in the scrollback, and its text. */
+export interface TerminalFindAnchor {
+  row: number;
+  col: number;
+  text: string;
+}
+
+/** The `length` characters of `buffer` from `row` and `col`, following soft wraps onto later rows. */
+export function bufferTextAt(
+  buffer: Pick<IBuffer, "getLine" | "length">,
+  row: number,
+  col: number,
+  length: number,
+): string {
+  let text = buffer.getLine(row)?.translateToString(false, col) ?? "";
+  for (let next = row + 1; text.length < length && next < buffer.length; next += 1) {
+    const line = buffer.getLine(next);
+    if (!line?.isWrapped) break;
+    text += line.translateToString(false);
+  }
+  return text.slice(0, length);
 }
 
 /** Match backgrounds: every match dim, the selected one strong, as the app's other finds paint. */

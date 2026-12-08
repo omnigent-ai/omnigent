@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_FIND_OPTIONS } from "@/components/FindBar";
 import {
+  bufferTextAt,
   isSearchableQuery,
   readFindHighlight,
   TERMINAL_FIND_LIMIT,
@@ -87,5 +88,37 @@ describe("terminalSearchOptions", () => {
         activeMatchColorOverviewRuler: "#222222",
       },
     });
+  });
+});
+
+describe("bufferTextAt", () => {
+  // Rows as xterm stores them; a wrapped row continues the one before it.
+  function buffer(rows: { text: string; wrapped?: boolean }[]) {
+    return {
+      length: rows.length,
+      getLine: (row: number) => {
+        const line = rows[row];
+        if (!line) return undefined;
+        return {
+          isWrapped: line.wrapped === true,
+          translateToString: (_trim?: boolean, start = 0) => line.text.slice(start),
+        } as unknown as ReturnType<Parameters<typeof bufferTextAt>[0]["getLine"]>;
+      },
+    };
+  }
+
+  it("reads the text at a place in one row", () => {
+    expect(bufferTextAt(buffer([{ text: "one" }, { text: "build two" }]), 1, 0, 5)).toBe("build");
+    expect(bufferTextAt(buffer([{ text: "a build" }]), 0, 2, 5)).toBe("build");
+  });
+
+  it("follows a match onto the soft-wrapped rows after it, but not past a real line break", () => {
+    const rows = buffer([{ text: "xxbui" }, { text: "ld", wrapped: true }, { text: "next" }]);
+    expect(bufferTextAt(rows, 0, 2, 5)).toBe("build");
+    expect(bufferTextAt(buffer([{ text: "xxbui" }, { text: "ld" }]), 0, 2, 5)).toBe("bui");
+  });
+
+  it("is empty past the end of the buffer", () => {
+    expect(bufferTextAt(buffer([{ text: "one" }]), 4, 0, 3)).toBe("");
   });
 });
