@@ -538,13 +538,13 @@ describe("InboxPage approval items", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Stub Accept" }));
 
+    // Optimistic: responded before the POST settles. Clearing the draft re-renders the page
+    // (bulk decline watches drafts), so the stub's refetched snapshot can replace it right after.
+    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "responded");
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith("sess_1", "eli_1", { action: "accept" }),
     );
-    await waitFor(() =>
-      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "responded"),
-    );
-    expect(getAskUserQuestionDraft("eli_1", draftSignature)).toBeUndefined();
+    await waitFor(() => expect(getAskUserQuestionDraft("eli_1", draftSignature)).toBeUndefined());
   });
 
   it("keeps an answered approval of an unseen idle session out of the unread list", async () => {
@@ -1734,8 +1734,15 @@ describe("InboxPage bulk actions", () => {
   });
 
   // Two prompts, a Done and an Error session, a comment and an automation failure.
-  function renderBulkInbox(conversationOverrides: Record<string, unknown> = {}) {
-    const approvalRow = conversation({ id: "sess_approval", title: "Approval Session" });
+  function renderBulkInbox(
+    conversationOverrides: Record<string, unknown> = {},
+    approvalRowOverrides: Record<string, unknown> = {},
+  ) {
+    const approvalRow = conversation({
+      id: "sess_approval",
+      title: "Approval Session",
+      ...approvalRowOverrides,
+    });
     const doneRow = unreadConversation({ id: "sess_done", title: "Done Session" });
     const errorRow = unreadConversation({
       id: "sess_error",
@@ -1883,6 +1890,15 @@ describe("InboxPage bulk actions", () => {
       action: "decline",
     });
     expect(getAskUserQuestionDraft("eli_1", draftSignature)).toEqual(unsentDraft);
+  });
+
+  it("leaves prompts of a session shared read-only out of bulk decline", async () => {
+    renderBulkInbox({}, { permission_level: 1 });
+    await screen.findAllByTestId("inbox-item");
+
+    openBulkMenu();
+    expect(await screen.findByRole("menuitem", { name: /Mark done as read/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Decline/ })).toBeNull();
   });
 
   it("says bulk actions cover loaded items only while more are unloaded", async () => {
