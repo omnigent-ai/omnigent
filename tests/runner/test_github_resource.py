@@ -1704,10 +1704,10 @@ def test_list_accounts_falls_back_on_old_gh(monkeypatch: pytest.MonkeyPatch) -> 
 class _ScriptedAuthGh:
     """A ``gh`` whose account checks answer in turn, then keep answering the last."""
 
-    def __init__(self, *listings: tuple[int, str]) -> None:
+    def __init__(self, *listings: tuple[int | None, str, str]) -> None:
         self.listings = list(listings)
         self.calls: list[list[str]] = []
-        self.host_check = (0, "")
+        self.host_check: tuple[int | None, str, str] = (0, "", "")
 
     def __call__(
         self, argv: Sequence[str], *, cwd: str, token: str | None = None
@@ -1717,26 +1717,27 @@ class _ScriptedAuthGh:
         if list(argv[:2]) != ["auth", "status"]:
             return (1, "", "")
         if "-h" in argv:
-            return (*self.host_check, "")
+            return self.host_check
         if "--json" not in argv:
             return (1, "", "")
-        listing = self.listings.pop(0) if len(self.listings) > 1 else self.listings[0]
-        return (*listing, "")
+        return self.listings.pop(0) if len(self.listings) > 1 else self.listings[0]
 
     def account_checks(self) -> int:
         return sum(1 for call in self.calls if call[:2] == ["auth", "status"])
 
 
-def _listing(*logins: str, host: str = "github.com") -> tuple[int, str]:
+def _listing(*logins: str, host: str = "github.com") -> tuple[int, str, str]:
     entries = [
         {"login": login, "active": i == 0, "state": "success", "host": host}
         for i, login in enumerate(logins)
     ]
-    return 0, json.dumps({"hosts": {host: entries}} if entries else {"hosts": {}})
+    return 0, json.dumps({"hosts": {host: entries}} if entries else {"hosts": {}}), ""
 
 
 # A rate-limited or timed-out gh: a failed exit with no answer on stdout.
-_NO_ANSWER = (75, "")
+_NO_ANSWER = (75, "", "[command_timer] Rate limit reached for gh auth; retry in 1sec.")
+# gh's answer once the host is signed out, as after ``gh auth logout -h <host>``.
+_SIGNED_OUT = (1, "", "You are not logged into any accounts on github.example.com\n")
 
 
 @pytest.fixture
@@ -1811,7 +1812,7 @@ def test_a_listed_account_keeps_only_its_login_host_and_state(
             ]
         }
     }
-    monkeypatch.setattr(github_resource, "_gh", _ScriptedAuthGh((0, json.dumps(listing))))
+    monkeypatch.setattr(github_resource, "_gh", _ScriptedAuthGh((0, json.dumps(listing), "")))
 
     github_resource._list_accounts("/root")
 
@@ -1842,6 +1843,65 @@ def test_a_host_gh_just_confirmed_isnt_asked_again_or_lost_to_one_failed_check(
     assert github_resource._gh_signed_in_to_host("/root", host) is False
 
 
+def test_a_host_gh_reports_signed_out_is_refused_at_once(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"))
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    host = "github.example.com"
+    assert github_resource._gh_signed_in_to_host("/root", host) is True
+
+    gh.host_check = _SIGNED_OUT
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    assert github_resource._gh_signed_in_to_host("/root", host) is False
+
+    # The answer dropped the confirmation: a later check that says nothing can't bring it back.
+    gh.host_check = _NO_ANSWER
+    assert github_resource._gh_signed_in_to_host("/root", host) is False
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        _NO_ANSWER,
+        (None, "", "timed out"),
+        (1, "", "API rate limit exceeded for user ID 1."),
+        (1, "", "X Timeout trying to log in to github.com account octo (keyring)\n"),
+    ],
+    ids=["rate-limited-shim", "timed-out", "github-rate-limit", "gh-timeout"],
+)
+def test_a_listing_that_gives_no_answer_keeps_the_last_one_and_one_that_fails_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts_clock: list[float],
+    check: tuple[int | None, str, str],
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), check)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    assert [a["login"] for a in github_resource._list_accounts("/root")[1]] == ["octo"]
+
+    # A failure that is an answer, such as a broken gh, never takes the last listing.
+    gh.listings = [(1, "", "gh: unknown error\n")]
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    assert github_resource._list_accounts("/root") == (False, [])
+
+
+def test_the_sandbox_merge_guard_reads_the_active_login_now(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    gh = _ScriptedAuthGh(_listing("octo"), _listing("hubot"), _NO_ANSWER)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+
+    # The cached listing still names octo, but gh's active account is now hubot.
+    assert github_resource._active_login("/root", "github.com") == "hubot"
+    # A listing with no answer names no one, so the guard refuses.
+    assert github_resource._active_login("/root", "github.com") is None
+
+
 def test_a_confirmation_that_expires_during_a_failed_check_signs_the_host_out(
     monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
 ) -> None:
@@ -1857,7 +1917,7 @@ def test_a_confirmation_that_expires_during_a_failed_check_signs_the_host_out(
         if "-h" in argv:
             # The check starts a second before the confirmation expires and ends after.
             accounts_clock[0] += 2
-            return (*_NO_ANSWER, "")
+            return _NO_ANSWER
         return gh(argv, cwd=cwd, token=token)
 
     monkeypatch.setattr(github_resource, "_gh", check_outlasting_the_confirmation)
@@ -1898,7 +1958,7 @@ class _HeldAuthGh:
             first = len(self.calls) == 1
         if first:
             assert self.release.wait(budget(10))
-        return (*_NO_ANSWER, "")
+        return _NO_ANSWER
 
 
 def test_reads_waiting_on_a_failed_refresh_share_its_outcome(

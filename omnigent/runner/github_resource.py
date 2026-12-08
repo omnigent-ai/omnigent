@@ -439,9 +439,24 @@ def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
         _accounts_refresh_lock.release()
 
 
-def _read_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
-    global _accounts_listed
-    _, out, _ = _gh(["auth", "status", "--json", "hosts"], cwd=root)
+# What gh, GitHub or a rate-limiting wrapper print when a check couldn't reach an answer.
+_NO_ANSWER_TEXT = ("rate limit", "timeout", "timed out")
+
+
+def _gh_gave_no_answer(rc: int | None, out: str, err: str) -> bool:
+    """Whether a ``gh`` check said nothing about the sign-in: it never finished, timed out, or
+    was rate limited. Any other failure, such as "not logged in", is an answer."""
+    text = f"{out}\n{err}".lower()
+    return rc is None or any(marker in text for marker in _NO_ANSWER_TEXT)
+
+
+def _listed_accounts(root: str) -> tuple[list[dict[str, Any]] | None, bool]:
+    """``gh``'s accounts from ``gh auth status --json hosts``, read now, never cached.
+
+    :returns: The accounts, or ``None`` when ``gh`` gave no listing; and whether that was
+        because the check gave no answer (see :func:`_gh_gave_no_answer`).
+    """
+    rc, out, err = _gh(["auth", "status", "--json", "hosts"], cwd=root)
     try:
         data = json.loads(out)
     except ValueError:
@@ -463,11 +478,20 @@ def _read_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
                         "host": entry.get("host") or host,
                     }
                 )
+        return accounts, False
+    return None, _gh_gave_no_answer(rc, out, err)
+
+
+def _read_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
+    global _accounts_listed
+    accounts, no_answer = _listed_accounts(root)
+    if accounts is not None:
         authenticated = any(a.get("state") == "success" for a in accounts)
         with _accounts_lock:
             _accounts_listed = (_accounts_clock(), authenticated, [dict(a) for a in accounts])
         return authenticated, accounts
-    if (last_good := _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)) is not None:
+    # Only a check that said nothing keeps the last listing; any other failure is an answer.
+    if no_answer and (last_good := _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)) is not None:
         return last_good
     # Older gh (no --json hosts): fall back to the plain status exit code.
     rc, _, _ = _gh(["auth", "status"], cwd=root)
@@ -2499,8 +2523,11 @@ def _merge_error(stderr: str, *, action: str) -> str:
 
 
 def _active_login(root: str, host: str) -> str | None:
-    """``gh``'s active account on ``host``, or ``None`` when there is none."""
-    _, accounts = _list_accounts(root)
+    """``gh``'s active account on ``host`` now, or ``None`` when there is none or ``gh`` gave
+    no listing. Read uncached: a guard on who a write runs as can't take an older answer."""
+    accounts, _ = _listed_accounts(root)
+    if accounts is None:
+        return None
     return next(
         (a.get("login") for a in accounts if a.get("host") == host and a.get("active")), None
     )
