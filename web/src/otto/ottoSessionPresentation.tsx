@@ -16,6 +16,7 @@ import {
   TELL_ORIGIN,
   ottoTranscriptView,
 } from "./ottoChat";
+import { OttoPermissionPicker } from "./OttoPermissionPicker";
 import { OttoSuggestionControls } from "./OttoSuggestionControls";
 
 type AssistantRow = Extract<Bubble, { kind: "assistant" }>;
@@ -160,6 +161,7 @@ export function useOttoPresentation({
       hiddenCallIds: view.hiddenCallIds,
       hidesBlock,
       responseExtras: (bubbles) => ottoRowExtras(bubbles, view, onOpenThread, sessionId),
+      permissionPicker: <OttoPermissionPicker />,
     }),
     [greeting, view, hidesBlock, onOpenThread, sessionId],
   );

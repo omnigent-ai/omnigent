@@ -27,11 +27,13 @@ import {
   getOttoRules,
   listNeedsYou,
   getOttoNotificationPrefs,
+  getOttoPermissionMode,
   listOttoItems,
   listOttoPrompts,
   markOttoSeen,
   openOtto,
   saveOttoNotificationPrefs,
+  saveOttoPermissionMode,
   runOttoPersonAction,
   sendToOtto,
   setNeedsYouDismissed,
@@ -39,6 +41,7 @@ import {
   snoozeSuggestion,
   snoozeUntil,
   updateOttoRule,
+  type OttoPermissionMode,
 } from "./ottoApi";
 import type { OttoPersonAction } from "./ottoChat";
 import { type OttoNotificationPrefs, applyNotificationPrefsPatch } from "./ottoNotifications";
@@ -52,6 +55,7 @@ export const OTTO_QUERY_KEYS = {
   prompts: (sessionId: string) => ["otto", "prompts", sessionId] as const,
   activity: (filter: ActivityFilter) => ["otto", "activity", filter] as const,
   notificationPrefs: ["otto", "notification-prefs"] as const,
+  permissionMode: ["otto", "permission-mode"] as const,
   rules: ["otto", "rules"] as const,
 };
 
@@ -273,6 +277,35 @@ export function useSaveOttoNotificationPrefs() {
       return { previous };
     },
     onError: (_error, _patch, context) => {
+      if (context?.previous) queryClient.setQueryData(key, context.previous);
+    },
+    onSuccess: (saved) => queryClient.setQueryData(key, saved),
+  });
+}
+
+/** The permission mode the person picked for Otto's own session. */
+export function useOttoPermissionMode() {
+  const enabled = useOttoEnabled();
+  return useQuery({
+    queryKey: OTTO_QUERY_KEYS.permissionMode,
+    queryFn: getOttoPermissionMode,
+    enabled,
+  });
+}
+
+/** Saves the person's pick, showing it straight away and putting the old one back if it fails. */
+export function useSaveOttoPermissionMode() {
+  const queryClient = useQueryClient();
+  const key = OTTO_QUERY_KEYS.permissionMode;
+  return useMutation({
+    mutationFn: saveOttoPermissionMode,
+    onMutate: async (mode) => {
+      await queryClient.cancelQueries({ queryKey: key });
+      const previous = queryClient.getQueryData<OttoPermissionMode>(key);
+      queryClient.setQueryData(key, mode);
+      return { previous };
+    },
+    onError: (_error, _mode, context) => {
       if (context?.previous) queryClient.setQueryData(key, context.previous);
     },
     onSuccess: (saved) => queryClient.setQueryData(key, saved),

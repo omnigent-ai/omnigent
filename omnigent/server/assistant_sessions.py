@@ -13,10 +13,16 @@ from typing import Any, Protocol
 
 from omnigent.db.utils import builtin_agent_id
 from omnigent.entities.conversation import Conversation
+from omnigent.server.assistant_settings import ASSISTANT_DEFAULT_PERMISSION_MODE
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, canonical_grantee_id
 from omnigent.server.permissions import session_owner_id
 from omnigent.stores.assistant_profile_store import AssistantProfileStore
-from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY, ConversationStore
+from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
+    ASSISTANT_PERMISSION_MODE_LABEL_KEY,
+    ConversationStore,
+    assistant_permission_mode_label,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 # The built-in agent every Otto session runs. Hidden from the agent picker.
@@ -134,9 +140,25 @@ class ProfileAssistantSessions:
         )
 
 
-def set_assistant_label(conversations: ConversationStore, session_id: str, owner: str) -> None:
-    """Write Otto's server-owned label on *session_id*. Every label write goes through here."""
-    conversations.set_labels(session_id, {ASSISTANT_LABEL_KEY: owner}, server_owned=True)
+def set_assistant_label(
+    conversations: ConversationStore,
+    session_id: str,
+    owner: str,
+    *,
+    permission_mode: str = ASSISTANT_DEFAULT_PERMISSION_MODE,
+) -> None:
+    """Write Otto's server-owned labels on *session_id*: who it works for and the mode its
+    owner picked. Every label write goes through here."""
+    conversations.set_labels(
+        session_id,
+        {
+            ASSISTANT_LABEL_KEY: owner,
+            ASSISTANT_PERMISSION_MODE_LABEL_KEY: assistant_permission_mode_label(
+                permission_mode, session_id
+            ),
+        },
+        server_owned=True,
+    )
 
 
 def assistant_sessions(app: Any) -> AssistantSessions:

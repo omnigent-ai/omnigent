@@ -308,6 +308,37 @@ export async function saveOttoNotificationPrefs(
   return notificationPrefsFromWire(await readJson<Partial<OttoNotificationPrefsWire>>(res));
 }
 
+/** How Otto's own session asks: as today, or, the person's choice, routine changes go ahead. */
+export type OttoPermissionMode = "default" | "auto";
+
+export const OTTO_PERMISSION_MODE_OPTIONS: readonly { value: OttoPermissionMode; label: string }[] =
+  [
+    { value: "default", label: "Ask" },
+    { value: "auto", label: "Auto" },
+  ];
+
+function permissionModeFromWire(body: { mode?: unknown }): OttoPermissionMode {
+  return body.mode === "auto" ? "auto" : "default";
+}
+
+/** `GET /v1/assistant/permission-mode`. */
+export async function getOttoPermissionMode(): Promise<OttoPermissionMode> {
+  const res = await authenticatedFetch("/v1/assistant/permission-mode");
+  return permissionModeFromWire(await readJson<{ mode?: unknown }>(res));
+}
+
+/** `PATCH /v1/assistant/permission-mode`: only the person can change it, never Otto. */
+export async function saveOttoPermissionMode(
+  mode: OttoPermissionMode,
+): Promise<OttoPermissionMode> {
+  const res = await authenticatedFetch("/v1/assistant/permission-mode", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode }),
+  });
+  return permissionModeFromWire(await readJson<{ mode?: unknown }>(res));
+}
+
 /** The "Ask first" cards waiting on the person in Otto's session. */
 export async function listOttoPrompts(sessionId: string): Promise<OttoPrompt[]> {
   return ottoPromptsFromPending((await getSessionSlim(sessionId)).pendingElicitations ?? []);

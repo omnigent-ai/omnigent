@@ -23,6 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.assistant_sessions import ASSISTANT_AGENT_ID, set_assistant_label
+from omnigent.server.assistant_settings import assistant_permission_mode
 from omnigent.server.routes._session_create_validation import _authorize_host_for_workspace
 from omnigent.server.routes._workspace_validation import _ask_host_stat
 from omnigent.stores.assistant_profile_store import AssistantProfileStore
@@ -106,9 +107,18 @@ async def _create_and_bind(
             "Sessions can't be created on this server", code=ErrorCode.INTERNAL_ERROR
         )
 
+    settings = await asyncio.to_thread(profiles.get_settings, owner)
+
     async def label_session(session_id: str) -> None:
         # Server-owned, so it is written before launch and never taken from the client.
-        await asyncio.to_thread(set_assistant_label, conversations, session_id, owner)
+        await asyncio.to_thread(
+            lambda: set_assistant_label(
+                conversations,
+                session_id,
+                owner,
+                permission_mode=assistant_permission_mode(settings),
+            )
+        )
 
     payload = {"agent_id": ASSISTANT_AGENT_ID, "title": ASSISTANT_SESSION_TITLE, **runtime}
     try:

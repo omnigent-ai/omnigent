@@ -23,6 +23,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 
 NOTIFICATIONS_KEY = "notifications"
+# How Otto's own session asks: "default" asks as today; "auto" is the owner's choice that
+# Otto's routine changes, such as creating automations, go ahead as in a session they started.
+PERMISSION_MODE_KEY = "permission_mode"
+ASSISTANT_PERMISSION_MODES = ("default", "auto")
+ASSISTANT_DEFAULT_PERMISSION_MODE = "default"
+ASSISTANT_AUTO_PERMISSION_MODE = "auto"
 FLAGS_KEY = "flags"
 SNOOZES_KEY = "snoozes"
 DISMISSALS_KEY = "dismissals"
@@ -444,3 +450,26 @@ def suggestion_states_of(settings: Mapping[str, Any], now: int) -> dict[str, dic
             if entry["until"] > now:
                 states[key] = {"state": "snoozed", "until": entry["until"], "at": entry.get("at")}
     return states
+
+
+def assistant_permission_mode(settings: Mapping[str, Any]) -> str:
+    """The permission mode the owner picked for Otto, ``"default"`` until they pick one."""
+    mode = settings.get(PERMISSION_MODE_KEY)
+    return mode if mode in ASSISTANT_PERMISSION_MODES else ASSISTANT_DEFAULT_PERMISSION_MODE
+
+
+def validate_permission_mode(body: object) -> str:
+    """The mode in ``{"mode": ...}``, one of :data:`ASSISTANT_PERMISSION_MODES`.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for any other body.
+    """
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"mode"}
+        or body["mode"] not in (ASSISTANT_PERMISSION_MODES)
+    ):
+        raise OmnigentError(
+            f'Send {{"mode": ...}} with one of {", ".join(ASSISTANT_PERMISSION_MODES)}',
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return str(body["mode"])

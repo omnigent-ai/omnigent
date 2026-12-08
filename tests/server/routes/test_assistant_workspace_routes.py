@@ -47,6 +47,10 @@ from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import _assistant_authority
 from omnigent.server.routes._assistant_authority import assistant_feature_gate
 from omnigent.stores.assistant_mail_store import AssistantMailStore
+from omnigent.stores.conversation_store import (
+    ASSISTANT_PERMISSION_MODE_LABEL_KEY,
+    assistant_permission_mode_label,
+)
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
@@ -1054,3 +1058,75 @@ async def test_otto_cannot_write_or_read_the_persons_rules(
     )
 
     assert response.status_code == 403, response.text
+
+
+# Otto's permission mode: the person's pick, written on Otto's own session
+
+PERMISSION_MODE_PATH = "/v1/assistant/permission-mode"
+
+
+def _otto_mode_is(workspace: Workspace, mode: str) -> bool:
+    """Whether Otto's session carries *mode* as the person's pick, naming that session."""
+    otto = workspace.app.state.test_conversations.get_conversation(workspace.otto)
+    assert otto is not None
+    label = (otto.labels or {}).get(ASSISTANT_PERMISSION_MODE_LABEL_KEY)
+    return label == assistant_permission_mode_label(mode, workspace.otto)
+
+
+async def test_the_person_picks_ottos_permission_mode_for_its_own_session(
+    workspace: Workspace,
+) -> None:
+    started = await workspace.client.get(PERMISSION_MODE_PATH, headers=_as(ALICE))
+    assert started.json() == {"mode": "default"}
+    assert _otto_mode_is(workspace, "default")
+
+    picked = await workspace.client.patch(
+        PERMISSION_MODE_PATH, json={"mode": "auto"}, headers=_as(ALICE)
+    )
+
+    assert picked.status_code == 200, picked.text
+    assert picked.json() == {"mode": "auto"}
+    assert (await workspace.client.get(PERMISSION_MODE_PATH, headers=_as(ALICE))).json() == {
+        "mode": "auto"
+    }
+    assert _otto_mode_is(workspace, "auto")
+
+    back = await workspace.client.patch(
+        PERMISSION_MODE_PATH, json={"mode": "default"}, headers=_as(ALICE)
+    )
+    assert back.status_code == 200, back.text
+    assert _otto_mode_is(workspace, "default")
+
+
+@pytest.mark.parametrize("caller", ["otto", "other"])
+async def test_no_agent_changes_ottos_permission_mode_otto_included(
+    workspace: Workspace, caller: str
+) -> None:
+    source = workspace.otto if caller == "otto" else workspace.other
+
+    refused = await workspace.client.patch(
+        PERMISSION_MODE_PATH, json={"mode": "auto"}, headers=_as(ALICE, source)
+    )
+    # Otto's own notifications tool doesn't take the mode either.
+    smuggled = await workspace.client.patch(
+        AGENT_NOTIFICATIONS_PATH, json={"permission_mode": "auto"}, headers=_as(ALICE, source)
+    )
+
+    assert refused.status_code == 403, refused.text
+    assert smuggled.status_code != 200, smuggled.text
+    assert (await workspace.client.get(PERMISSION_MODE_PATH, headers=_as(ALICE))).json() == {
+        "mode": "default"
+    }
+    assert _otto_mode_is(workspace, "default")
+
+
+@pytest.mark.parametrize(
+    "body", [{"mode": "bypassPermissions"}, {"mode": "auto", "extra": 1}, {}, ["auto"]]
+)
+async def test_a_permission_mode_otto_doesnt_offer_is_refused(
+    workspace: Workspace, body: object
+) -> None:
+    response = await workspace.client.patch(PERMISSION_MODE_PATH, json=body, headers=_as(ALICE))
+
+    assert response.status_code in (400, 422), response.text
+    assert _otto_mode_is(workspace, "default")

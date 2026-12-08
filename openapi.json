@@ -26114,6 +26114,76 @@
         ]
       }
     },
+    "/v1/assistant/permission-mode": {
+      "get": {
+        "description": "The permission mode the person picked for Otto's own session.",
+        "operationId": "read_permission_mode_v1_assistant_permission_mode_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Read Permission Mode V1 Assistant Permission Mode Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Permission Mode",
+        "tags": [
+          "assistant"
+        ]
+      },
+      "patch": {
+        "description": "Pick how Otto's own session asks. Only the person may; Otto and other agents can't.\n\n`auto` lets Otto's routine changes, such as creating an automation, go ahead as in a\nsession the person started in a mode that doesn't ask. Its sub-agents and the sessions\nit starts keep asking.",
+        "operationId": "patch_permission_mode_v1_assistant_permission_mode_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Patch Permission Mode V1 Assistant Permission Mode Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Permission Mode",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/reminders": {
       "get": {
         "description": "The caller's open reminders, soonest first: upcoming ones, or due ones.",

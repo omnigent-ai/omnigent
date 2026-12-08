@@ -23,10 +23,14 @@ from omnigent.server.routes._sessions.common import (
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
+    ASSISTANT_PERMISSION_MODE_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    assistant_permission_mode_label,
 )
 
 _logger = logging.getLogger(__name__)
@@ -323,7 +327,8 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     A session a person started may when its harness doesn't ask a person either: in a
     mode that skips approval, in an automatic mode, where the harness's own reviewer
     decides (Claude Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or
-    in a harness with no tool approval of its own, such as Pi. A session that another
+    in a harness with no tool approval of its own, such as Pi. A person's Otto may too
+    once its owner puts it in ``auto``. A session that another
     session or an automation started keeps the review, since the agent that started it
     picked its mode. The mode comes from the launch settings, which only the owner or
     runner set, and where a confirmed switch is pinned. A reported mode, which editors
@@ -342,8 +347,12 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
             SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         )
     )
+    if started_by_an_agent:
+        return False
+    if _owner_picked_assistant_auto_mode(session):
+        return True
     harness = canonicalize_harness(harness)
-    if started_by_an_agent or harness is None:
+    if harness is None:
         return False
     if harness in _HARNESSES_WITHOUT_APPROVAL:
         return True
@@ -353,6 +362,20 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     return (
         mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+    )
+
+
+def _owner_picked_assistant_auto_mode(session: Conversation) -> bool:
+    """Whether *session* is a person's Otto that its owner put in ``auto``.
+
+    The server writes that choice on Otto's own session, naming it, so a copy on a fork or a
+    side chat never counts. Its sub-agents and the sessions it starts are agent-started.
+    """
+    labels = session.labels or {}
+    if not labels.get(ASSISTANT_LABEL_KEY) or labels.get(SIDE_CHAT_LABEL_KEY):
+        return False
+    return labels.get(ASSISTANT_PERMISSION_MODE_LABEL_KEY) == assistant_permission_mode_label(
+        "auto", session.id
     )
 
 

@@ -49,11 +49,15 @@ from omnigent.spec.types import (
     PhaseSelector,
 )
 from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
+    ASSISTANT_PERMISSION_MODE_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
     SPAWN_TREE_READ_CAP,
+    assistant_permission_mode_label,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -270,6 +274,59 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
         "__ask_on_add_policy",
         "__ask_on_scheduled_task_change",
     ]
+
+
+@pytest.mark.parametrize(
+    ("case", "reviewed"),
+    [
+        ("auto", False),
+        ("default", True),
+        ("label_names_another_session", True),
+        ("side_chat", True),
+        ("sub_agent", True),
+        ("started_by_otto", True),
+    ],
+)
+def test_otto_in_the_auto_mode_its_owner_picked_skips_the_scheduled_task_review(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    case: str,
+    reviewed: bool,
+) -> None:
+    """Only Otto's own session, with ``auto`` written for that session, gets the check.
+
+    Otto runs an SDK harness with no launch mode, so the owner's pick is the only way in. A
+    copied label, a side chat, Otto's sub-agents and the sessions it starts keep the review.
+    """
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: otto\n")
+    otto = conversation_store.create_conversation(harness_override="claude-sdk")
+    labels: dict[str, str] = {ASSISTANT_LABEL_KEY: "alice@example.com"}
+    session = otto
+    if case == "sub_agent":
+        session = conversation_store.create_conversation(
+            parent_conversation_id=otto.id, harness_override="claude-sdk"
+        )
+    elif case == "started_by_otto":
+        session = conversation_store.create_conversation(
+            harness_override="claude-sdk", labels={CREATED_BY_SESSION_LABEL_KEY: otto.id}
+        )
+    elif case == "side_chat":
+        labels[SIDE_CHAT_LABEL_KEY] = "1"
+    named = otto.id if case == "label_names_another_session" else session.id
+    mode = "default" if case == "default" else "auto"
+    if case == "label_names_another_session":
+        session = conversation_store.create_conversation(harness_override="claude-sdk")
+    labels[ASSISTANT_PERMISSION_MODE_LABEL_KEY] = assistant_permission_mode_label(mode, named)
+    conversation_store.set_labels(session.id, labels, server_owned=True)
+
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=session.id,
+        conversation_store=conversation_store,
+    )
+
+    scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
 
 
 def test_build_with_empty_guardrails_block(

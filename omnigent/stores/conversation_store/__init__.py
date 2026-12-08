@@ -158,6 +158,17 @@ SLACK_RESPONDER_ROLE_LABEL_KEY = "omnigent.slack_responder.role"
 # Otto's identity: the one hidden session each person has. Only server provisioning
 # sets it; a client can never create, PATCH or upsert it.
 ASSISTANT_LABEL_KEY = "omnigent.assistant"
+# The permission mode Otto's owner picked for that session, server-owned like Otto's label.
+ASSISTANT_PERMISSION_MODE_LABEL_KEY = "omnigent.assistant.permission_mode"
+
+
+def assistant_permission_mode_label(mode: str, session_id: str) -> str:
+    """The value of :data:`ASSISTANT_PERMISSION_MODE_LABEL_KEY` on Otto's session *session_id*.
+
+    It names the session, so a copy on a fork or side chat never reads as that session's mode.
+    """
+    return f"{mode}@{session_id}"
+
 
 # Every ``omnigent.*`` label key is server-owned unless it is listed here. Clients set
 # these on create and PATCH (the web app, the CLI and the runner's own writes), and

@@ -13,6 +13,8 @@ export interface ChatPresentation {
   hiddenCallIds?: ReadonlySet<string>;
   /** Other blocks the view leaves out, such as an assistant's background work as it streams. */
   hidesBlock?: (block: AnyBlock) => boolean;
+  /** The composer's permission picker in place of the session's own, such as an assistant's. */
+  permissionPicker?: ReactNode;
 }
 
 export const AssistantPresentationContext = createContext<{

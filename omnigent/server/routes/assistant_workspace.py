@@ -49,8 +49,11 @@ from omnigent.server.assistant_rules import (
     rules_view,
     set_suggestion_state,
 )
+from omnigent.server.assistant_sessions import set_assistant_label
 from omnigent.server.assistant_settings import (
     NOTIFICATIONS_KEY,
+    PERMISSION_MODE_KEY,
+    assistant_permission_mode,
     flag_id,
     flags_of,
     merge_notifications,
@@ -59,6 +62,7 @@ from omnigent.server.assistant_settings import (
     validate_flag_body,
     validate_item_id,
     validate_notifications,
+    validate_permission_mode,
     validate_rule_body,
     validate_rule_edit,
     validate_rule_id,
@@ -144,6 +148,39 @@ def create_assistant_workspace_router(
         return await set_notifications(
             request, owner, body, surface=resolve_client_surface(request.headers)
         )
+
+    @router.get("/assistant/permission-mode")
+    async def read_permission_mode(request: Request) -> dict[str, str]:
+        """The permission mode the person picked for Otto's own session."""
+        _, owner = person_owner(request, auth_provider)
+        settings = await asyncio.to_thread(profiles.get_settings, owner)
+        return {"mode": assistant_permission_mode(settings)}
+
+    @router.patch("/assistant/permission-mode")
+    async def patch_permission_mode(
+        request: Request, body: Annotated[Any, Body()]
+    ) -> dict[str, str]:
+        """Pick how Otto's own session asks. Only the person may; Otto and other agents can't.
+
+        ``auto`` lets Otto's routine changes, such as creating an automation, go ahead as in a
+        session the person started in a mode that doesn't ask. Its sub-agents and the sessions
+        it starts keep asking.
+        """
+        _, owner = person_owner(request, auth_provider)
+        mode = validate_permission_mode(body)
+
+        def change(settings: dict[str, Any]) -> dict[str, Any]:
+            return {**settings, PERMISSION_MODE_KEY: mode}
+
+        await asyncio.to_thread(profiles.update_settings, owner, change)
+        profile = await asyncio.to_thread(profiles.get, owner)
+        if profile is not None and profile.session_id is not None:
+            await asyncio.to_thread(
+                lambda: set_assistant_label(
+                    conversations, profile.session_id, owner, permission_mode=mode
+                )
+            )
+        return {"mode": mode}
 
     @router.post("/assistant/needs-you/{item_id:path}/snooze")
     async def snooze(

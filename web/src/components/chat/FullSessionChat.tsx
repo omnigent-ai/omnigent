@@ -132,7 +132,9 @@ function SessionChatPane({
               readOnly={pane.readOnly || hostReadOnly}
               launch={state.sandboxStatus}
             />
-            <SessionPermissionPicker permission={permission} />
+            {pane.presentation?.permissionPicker ?? (
+              <SessionPermissionPicker permission={permission} />
+            )}
           </>
         ),
         trailing: session && (
