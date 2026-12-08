@@ -1282,6 +1282,21 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   }
 
   /**
+   * Take away the tabs of spaces no longer shown beside the session (`undefined` is the New
+   * space draft), landing as a close would. Like an ended shell's, they can't be reopened.
+   */
+  function removeSpaceTabs(spaceIds: readonly (string | undefined)[]) {
+    let removed = false;
+    for (const tab of knownTabs()) {
+      if (tab.binding?.kind === "space" && spaceIds.includes(tab.binding.id)) {
+        removeTab(tab.id, false);
+        removed = true;
+      }
+    }
+    if (removed) commit();
+  }
+
+  /**
    * Take in the session's shell list. A shell missing from a loaded list has ended
    * if it was seen before or saved from a previous run; its tab goes as if closed.
    * A shell that is still starting stays "Connecting…" until it first appears.
@@ -1481,6 +1496,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     reorder,
     resourceState,
     shellWaits,
+    removeSpaceTabs: (spaceIds: readonly (string | undefined)[]) =>
+      transact(() => removeSpaceTabs(spaceIds)),
     setTerminalInventory: (inventory: TerminalInventory) =>
       transact(() => setTerminalInventory(inventory)),
     completeDraftChat,

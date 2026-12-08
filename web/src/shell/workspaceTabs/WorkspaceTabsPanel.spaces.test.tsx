@@ -1,0 +1,273 @@
+// The spaces shown beside a session as tabs of its tabs sidebar, with spaces on: the tabs follow
+// the session's spaces, requests and links select them and fill the window, and closing one
+// hides its space from the session.
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
+import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  requestSpaceRailTab,
+  resetSpaceRailRequests,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
+import { PINNED_WORKSPACE_TABS_STORAGE_KEY } from "@/lib/workspaceTabPreferences";
+import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+import {
+  getSessionSpaceChoices,
+  getSessionSpaces,
+  getSpaceShelf,
+  linkSpaceToSession,
+} from "@/spaces/api/spaceApi";
+import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
+import { resetSpaceDrafts } from "@/spaces/ui/spaceDrafts";
+import { renderWithSpaces, spaceFixture } from "@/spaces/ui/testUtils";
+import type * as UseTerminalsModule from "@/hooks/useTerminals";
+
+import { WorkspaceTabsPanel, type WorkspaceTabsPanelProps } from "./WorkspaceTabsPanel";
+import { resetWorkspaceTabsSessionsForTests, workspaceTabsSession } from "./workspaceTabsSessions";
+
+vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SpaceApiModule>()),
+  getSessionSpaces: vi.fn(),
+  getSessionSpaceChoices: vi.fn(),
+  getSpaceShelf: vi.fn(),
+  linkSpaceToSession: vi.fn(),
+}));
+// The space itself has its own tests; here it names itself and puts its controls where the
+// sidebar tells it.
+vi.mock("@/spaces/ui/SpaceView", () => ({
+  SpaceView: ({
+    space,
+    renderToolbar,
+    toolbarTarget,
+  }: {
+    space: { name: string };
+    renderToolbar: (commentsButton: ReactNode) => ReactNode;
+    toolbarTarget: HTMLElement | null;
+  }) => {
+    const controls = <div data-testid="space-controls">{renderToolbar(null)}</div>;
+    return (
+      <>
+        {toolbarTarget ? createPortal(controls, toolbarTarget) : controls}
+        <p>shows {space.name}</p>
+      </>
+    );
+  },
+}));
+vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseTerminalsModule>()),
+  useTerminals: vi.fn(() => ({ terminals: [], isLoading: false, error: null })),
+}));
+vi.mock("@/components/BrowserPane/BrowserPane", () => ({ BrowserPane: () => null }));
+
+const SESSION = "conv_spaces";
+const BOARD = spaceFixture({ id: "board", name: "Board" });
+const REPORT = spaceFixture({ id: "report", name: "Report" });
+
+let shown: SpaceApiModule.Space[] = [];
+
+function panelProps(overrides: Partial<WorkspaceTabsPanelProps> = {}): WorkspaceTabsPanelProps {
+  return {
+    conversationId: SESSION,
+    width: 360,
+    handleProps: { tabIndex: 0 },
+    showFilesPanel: true,
+    showGithubTab: false,
+    showBrowserTab: false,
+    changedCount: 0,
+    changedFiles: [],
+    subagentsWorking: 0,
+    agentCount: 0,
+    rootSessionId: SESSION,
+    terminalKeys: [],
+    openTerminalTab: vi.fn(),
+    confirmCloseShell: vi.fn(async () => true),
+    confirmCloseShells: vi.fn(async () => true),
+    endShell: vi.fn(async () => true),
+    maximized: false,
+    onToggleMaximized: vi.fn(),
+    permissionLevel: 3,
+    filesPanelSort: "alpha",
+    onSortChange: vi.fn(),
+    filesPanelShowHidden: false,
+    onShowHiddenChange: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderPanel(overrides: Partial<WorkspaceTabsPanelProps> = {}) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const props = panelProps(overrides);
+  const view = renderWithSpaces(<WorkspaceTabsPanel {...props} />, {
+    queryClient,
+    path: `/c/${SESSION}`,
+  });
+  return {
+    props,
+    queryClient,
+    rerender: (next: Partial<WorkspaceTabsPanelProps>) =>
+      view.rerender(<WorkspaceTabsPanel {...props} {...next} />),
+  };
+}
+
+const workspaceTabs = () => screen.getByRole("tablist", { name: "Workspace tabs" });
+const spaceTabsInStore = () =>
+  workspaceTabsSession(SESSION)
+    .store.tabs()
+    .filter((tab) => "place" in tab && tab.place.kind === "space");
+
+beforeEach(() => {
+  window.localStorage.setItem(PINNED_WORKSPACE_TABS_STORAGE_KEY, "[]");
+  shown = [BOARD];
+  vi.mocked(getSessionSpaces).mockImplementation(async () => shown);
+  vi.mocked(getSessionSpaceChoices).mockImplementation(async () =>
+    [BOARD, REPORT].map((space) => ({
+      ...space,
+      shown: shown.some((item) => item.id === space.id),
+    })),
+  );
+  vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [] } as never);
+  vi.mocked(linkSpaceToSession).mockImplementation(async (spaceId, _sessionId, show) => {
+    shown = show
+      ? [
+          ...shown.filter((space) => space.id !== spaceId),
+          [BOARD, REPORT].find((space) => space.id === spaceId)!,
+        ]
+      : shown.filter((space) => space.id !== spaceId);
+    return shown;
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+  resetWorkspaceTabsSessionsForTests();
+  resetSpaceRailRequests();
+  resetSpaceTabOrders();
+  resetSpaceDrafts();
+  window.localStorage.clear();
+});
+
+describe("space tabs in the tabs sidebar", () => {
+  it("shows each space shown beside the session as a tab named for it", async () => {
+    renderPanel();
+    expect(await within(workspaceTabs()).findByRole("tab", { name: /Board/ })).toBeInTheDocument();
+    expect(spaceTabsInStore()).toHaveLength(1);
+  });
+
+  it("selects a requested space's tab and fills the window, leaving the left sidebar", async () => {
+    const onMaximizeKeepingSidebar = vi.fn();
+    const { rerender, props } = renderPanel({ onMaximizeKeepingSidebar });
+    await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+
+    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true, keepSidebar: true }));
+    await waitFor(() =>
+      expect(within(workspaceTabs()).getByRole("tab", { name: /Board/ })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    await waitFor(() => expect(onMaximizeKeepingSidebar).toHaveBeenCalled());
+
+    // Full screen: the strip becomes the space's bar, with its controls and Open session.
+    rerender({ maximized: true, sidebarOpen: false, onOpenSidebar: vi.fn() });
+    const slot = await screen.findByTestId("space-toolbar-slot");
+    expect(within(slot).getByTestId("space-controls")).toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: "Workspace tabs" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Open sidebar" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(`/c/${SESSION}?space=board`),
+    );
+    expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("board");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open session" }));
+    expect(props.onToggleMaximized).toHaveBeenCalled();
+  });
+
+  it("opens a space named in the URL full screen, as a link or reload does", async () => {
+    const onToggleMaximized = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithSpaces(<WorkspaceTabsPanel {...panelProps({ onToggleMaximized })} />, {
+      queryClient,
+      path: `/c/${SESSION}?space=board`,
+    });
+    await waitFor(() =>
+      expect(within(workspaceTabs()).getByRole("tab", { name: /Board/ })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    await waitFor(() => expect(onToggleMaximized).toHaveBeenCalled());
+  });
+
+  it("hides a space from the session when its tab closes", async () => {
+    renderPanel();
+    const tab = await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+    fireEvent.click(tab);
+    fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("board", SESSION, false, expect.anything()),
+    );
+    expect(spaceTabsInStore()).toHaveLength(0);
+  });
+
+  it("removes the tab of a space hidden from the session elsewhere", async () => {
+    const { queryClient } = renderPanel();
+    await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+    shown = [];
+    await act(() => queryClient.invalidateQueries());
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+    expect(linkSpaceToSession).not.toHaveBeenCalled();
+  });
+
+  it("drops a saved tab whose space the session no longer shows, and keeps one it does", async () => {
+    const { store } = workspaceTabsSession(SESSION);
+    await store.open({ place: { kind: "space", id: "report" } }, { opener: "user" });
+    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
+    renderPanel();
+    await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+    await waitFor(() =>
+      expect(spaceTabsInStore().map((tab) => "place" in tab && tab.place)).toEqual([
+        { kind: "space", id: "board" },
+      ]),
+    );
+    expect(linkSpaceToSession).not.toHaveBeenCalled();
+  });
+
+  it("offers New space and the session's spaces on the New tab page", async () => {
+    shown = [];
+    renderPanel();
+    const newSpace = await screen.findByRole("option", { name: /^Space/ });
+    // Hidden spaces show again from their row.
+    fireEvent.click(await screen.findByRole("option", { name: /^Report/ }));
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("report", SESSION, true, {
+        handlesActions: false,
+      }),
+    );
+    expect(within(workspaceTabs()).getByRole("tab", { name: /Report/ })).toBeInTheDocument();
+    expect(newSpace).toBeDefined();
+  });
+
+  it("opens New space as its own tab from the New tab page, after another space showed", async () => {
+    renderPanel();
+    fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
+    expect(await screen.findByText("shows Board")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^Space/ }));
+    const draft = await within(workspaceTabs()).findByRole("tab", { name: /New space/ });
+    await waitFor(() => expect(draft).toHaveAttribute("aria-selected", "true"));
+    // Still selected once the draft is listed and its show request has settled.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+    expect(draft).toHaveAttribute("aria-selected", "true");
+    expect(linkSpaceToSession).not.toHaveBeenCalled();
+  });
+});

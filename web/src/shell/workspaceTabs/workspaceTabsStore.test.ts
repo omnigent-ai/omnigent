@@ -1362,6 +1362,50 @@ describe("restored resources", () => {
   });
 });
 
+describe("space tabs", () => {
+  const board: WorkspaceTab = {
+    id: "S",
+    place: { kind: "space", id: "board" },
+    binding: { kind: "space", id: "board" },
+    openedBy: "restore",
+  };
+  const draft: WorkspaceTab = {
+    id: "D",
+    place: { kind: "space" },
+    binding: { kind: "space" },
+    openedBy: "user",
+  };
+
+  it("removes the tabs of spaces no longer shown, landing as a close, and can't reopen them", () => {
+    const { store } = makeStore({ initial: initial([files, board, draft], "S") });
+    store.removeSpaceTabs(["board", undefined]);
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F"]);
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.reopenClosed()).toBeNull();
+    expectInvariant(store);
+  });
+
+  it("opens a space in its own bound tab, which another place can't take over", async () => {
+    const { store } = makeStore();
+    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
+    const tab = store.selectedTab()!;
+    expect(tab).toMatchObject({ binding: { kind: "space", id: "board" } });
+    // The same space reuses its tab; a file opened over it gets its own.
+    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
+    expect(
+      store.tabs().filter((other) => "place" in other && other.place.kind === "space"),
+    ).toHaveLength(1);
+    await store.open({ place: file("a.ts") }, { opener: "user", disposition: "current" });
+    expect(store.findTab(tab.id)?.place).toEqual({ kind: "space", id: "board" });
+  });
+
+  it("reopens a space tab the viewer closed", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    expect(store.findTab(store.reopenClosed()!)?.place).toEqual({ kind: "space", id: "board" });
+  });
+});
+
 describe("closing other tabs releases browser views after the tabs went", () => {
   const web: WorkspaceTab = {
     id: "W",

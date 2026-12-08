@@ -90,8 +90,7 @@ the header menu), and each place is a separate entry point.
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
   The QuickPick palette (`quick_pick_palette`) always lists them; the default
-  palette lists them where `workspace_sidebar_v2` shows feature commands (with the
-  `spaces` feature on, sessions keep the classic sidebar, so it doesn't). They're
+  palette lists them where `workspace_sidebar_v2` shows feature commands. They're
   offered to the session's owner, as the header menu is; one that can't run
   stays listed with the reason, and a dialog such as Rename opens with focus in
   it. With `quick_pick_palette`, **Go to Session…** turns the open palette into
@@ -659,10 +658,11 @@ the header menu), and each place is a separate entry point.
   offers **Resume** to adopt it locally without controlling the original; a
   finished queue offers **Resume queue** to continue work.
   `web/src/spaces/templates/bugBurndownTemplate.test.ts` covers these controls.
-  With spaces on,
-  sessions keep this side panel even when
-  `workspace_sidebar_v2` is on, because space tabs and full screen live only in
-  it. A space's toolbar renames it in place from its name, and has **Comments**
+  With `workspace_sidebar_v2` on (desktop, not a touch client), each space shown
+  beside the session is a tab of the tabs sidebar: a space link, a pinned space or
+  a request opens or selects its tab and fills the window as here, closing the tab
+  hides the space from the session, and the New tab page lists **Space** (New
+  space) and the spaces the session can show. A space's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session; below the `md`
   breakpoint the comments stack under the space, with a **Close comments** control
   that returns focus to **Comments**), **Share** (only where
@@ -1315,7 +1315,7 @@ from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
 see none of these. On mobile,
 side chats open in a drawer; the header's **Conversation actions → Side
-chats** reopens it. With `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a touch client), side chats open as
+chats** reopens it. With `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a touch client), side chats open as
 tabs in the workspace sidebar, and **Side chats** shows the session's side chat
 tab, or a New tab to start one. A generic hosted parent can start a new side chat
 after stopping; this relaunches the parent and both use one runner. Sending to
