@@ -13,13 +13,13 @@ from __future__ import annotations
 import threading
 import uuid
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 from sqlalchemy import event
-from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlComment, workspace_scope
-from omnigent.entities.comment import CommentsFingerprint
+from omnigent.db.db_models import workspace_scope
+from omnigent.entities.comment import Comment, CommentsFingerprint
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 
 
@@ -1052,12 +1052,20 @@ def test_reply_pagination_cap_and_fingerprint(
         assert len(set(seen)) == len(seen) == 9, seen
 
 
-def test_comment_edit_waits_for_a_reply_that_picked_its_timestamp(
-    store: SqlAlchemyCommentStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("reply_action", "writer"),
+    [("add", "edit"), ("add", "create"), ("delete", "create")],
+)
+def test_comment_writer_waits_for_a_reply_that_picked_its_timestamp(
+    store: SqlAlchemyCommentStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    reply_action: str,
+    writer: str,
 ) -> None:
-    """An edit on another thread cannot commit under a reply that already chose a timestamp.
+    """A writer on another thread cannot commit under a reply that already chose a timestamp.
 
-    Otherwise the edit lands a higher timestamp first and the reply's later commit
+    Otherwise it lands a higher timestamp first and the reply's later commit
     leaves the conversation fingerprint unchanged.
     """
     if store._engine.dialect.name in ("sqlite", "cloudflare_d1"):
@@ -1068,39 +1076,51 @@ def test_comment_edit_waits_for_a_reply_that_picked_its_timestamp(
     conversation = SqlAlchemyConversationStore(db_uri).create_conversation().id
     replied = store.add(conversation, "a.py", "Question", 0, 1)
     edited = store.add(conversation, "b.py", "Other", 0, 1)
+    existing = store.add_reply(replied.id, conversation, "Earlier answer")
+    assert existing is not None
     chosen, release = threading.Event(), threading.Event()
     real_timestamp = module._advanced_comment_timestamp
+    written: list[Comment] = []
 
-    def pausing_timestamp(session: Session, parent: SqlComment, **kwargs: int | None) -> int:
-        value = real_timestamp(session, parent, **kwargs)
+    def pausing_timestamp(*args: Any, **kwargs: Any) -> int:
+        value = real_timestamp(*args, **kwargs)
         if threading.current_thread().name == "reply":
             chosen.set()
             assert release.wait(30)
         return value
 
+    def mutate_thread() -> None:
+        if reply_action == "add":
+            store.add_reply(replied.id, conversation, "Answer")
+        else:
+            store.delete_reply(replied.id, conversation, existing.id)
+
+    def concurrent_write() -> None:
+        if writer == "edit":
+            comment = store.update_comment(edited.id, conversation, body="Edited")
+        else:
+            comment = store.add(conversation, "c.py", "New question", 0, 1)
+        assert comment is not None
+        written.append(comment)
+
     monkeypatch.setattr(module, "_advanced_comment_timestamp", pausing_timestamp)
-    reply = threading.Thread(
-        target=lambda: store.add_reply(replied.id, conversation, "Answer"), name="reply"
-    )
-    edit = threading.Thread(
-        target=lambda: store.update_comment(edited.id, conversation, body="Edited")
-    )
+    reply = threading.Thread(target=mutate_thread, name="reply")
+    other = threading.Thread(target=concurrent_write)
     reply.start()
     assert chosen.wait(30)
-    edit.start()
-    edit.join(1)
-    blocked = edit.is_alive()
+    other.start()
+    other.join(1)
+    blocked = other.is_alive()
     release.set()
     reply.join(30)
-    edit.join(30)
-    assert blocked, "the edit committed while the reply held its chosen timestamp"
+    other.join(30)
+    assert blocked, f"the {writer} committed while the reply held its chosen timestamp"
     after_reply = store.get(replied.id, conversation)
-    after_edit = store.get(edited.id, conversation)
-    assert after_reply is not None and after_edit is not None
+    assert after_reply is not None and len(written) == 1
     # Commit order matches timestamp order, so each commit raised MAX(updated_at).
-    assert after_edit.updated_at > after_reply.updated_at
+    assert written[0].updated_at > after_reply.updated_at
     fingerprint = store.get_comments_fingerprints([conversation])[conversation]
-    assert fingerprint.last_updated_at == after_edit.updated_at
+    assert fingerprint.last_updated_at == written[0].updated_at
 
 
 @pytest.mark.parametrize("body", ["", " \n", "é" * 6001], ids=["empty", "blank", "oversized"])
@@ -1134,11 +1154,33 @@ def test_reply_author_attribution_is_validated(
     assert store.get(parent.id, parent.conversation_id).reply_count == 0
 
 
-def test_reply_scoping_and_cleanup(store: SqlAlchemyCommentStore) -> None:
+def test_reply_scoping_and_cleanup(
+    store: SqlAlchemyCommentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Comment and bounded conversation cleanup leave other tenants intact."""
     conversation_id = "2" * 32
     first = store.add(conversation_id, "a.py", "First", 0, 1)
     second = store.add(conversation_id, "b.py", "Second", 0, 1)
+    # A parent delete removes its thread in bounded pages within one transaction.
+    paged = store.add(conversation_id, "p.py", "Paged", 0, 1)
+    for index in range(5):
+        store.add_reply(paged.id, conversation_id, f"Paged {index}")
+    monkeypatch.setattr(
+        "omnigent.stores.comment_store.sqlalchemy_store.REPLY_CLEANUP_PAGE_SIZE", 2
+    )
+    deleted_per_statement: list[int] = []
+
+    def record_reply_deletes(conn: object, cursor: Any, statement: str, *args: object) -> None:
+        if statement.lstrip().upper().startswith("DELETE FROM COMMENT_REPLIES"):
+            deleted_per_statement.append(cursor.rowcount)
+
+    event.listen(store._engine, "after_cursor_execute", record_reply_deletes)
+    try:
+        assert store.delete(paged.id, conversation_id) is not None
+    finally:
+        event.remove(store._engine, "after_cursor_execute", record_reply_deletes)
+    assert deleted_per_statement == [2, 2, 1]
+    assert store.list_replies(paged.id, conversation_id) == ([], None)
     reply = store.add_reply(first.id, conversation_id, "Answer", author_kind="agent")
     assert reply is not None and reply.author_kind == "agent" and reply.created_by is None
     assert store.get_reply(first.id, "3" * 32, reply.id) is None

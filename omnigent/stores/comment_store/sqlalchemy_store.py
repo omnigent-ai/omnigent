@@ -98,7 +98,13 @@ def add_comment_in_session(
     created_by: str | None,
     serialized_anchor: str | None,
 ) -> Comment:
-    """Insert a comment using the caller's managed transaction."""
+    """Insert a comment using the caller's managed transaction.
+
+    Its timestamp lands above every comment in the conversation, so the
+    fingerprint changes even under a concurrent reply writer.
+    """
+    _lock_conversation_for_comment_timestamp(session, conversation_id)
+    created_us = _advanced_comment_timestamp(session, conversation_id, now=created_us)
     row = SqlComment(
         id=comment_id,
         conversation_id=conversation_id,
@@ -144,14 +150,22 @@ def update_comment_in_session(
     if body is not None:
         row.body = body
     if updated_at is not None:
-        row.updated_at = _advanced_comment_timestamp(session, row, now=updated_at)
+        row.updated_at = _advanced_comment_timestamp(
+            session, conversation_id, after=row.updated_at, now=updated_at
+        )
     return _to_entity(row)
 
 
-def _lock_conversation_for_comment_timestamp(session: Session, conversation_id: str) -> None:
-    """Serialize a conversation's comment timestamp writers; take before any comment lock.
+# Replies a parent delete removes per statement; one page covers the 200-reply cap.
+REPLY_CLEANUP_PAGE_SIZE = 200
 
-    SQLite already serializes through BEGIN IMMEDIATE, so FOR UPDATE matters elsewhere.
+
+def _lock_conversation_for_comment_timestamp(session: Session, conversation_id: str) -> None:
+    """Serialize a conversation's comment writers; take it before any comment or reply lock.
+
+    Every write to comments or comment_replies takes this lock first, and every
+    timestamp it sets comes from :func:`_advanced_comment_timestamp`. SQLite
+    already serializes through BEGIN IMMEDIATE, so FOR UPDATE matters elsewhere.
     """
     with query_name_scope("omnigent.comment_store.lock_conversation_for_comment_timestamp"):
         session.execute(
@@ -165,27 +179,28 @@ def _lock_conversation_for_comment_timestamp(session: Session, conversation_id: 
 
 
 def _advanced_comment_timestamp(
-    session: Session, parent: SqlComment, *, now: int | None = None
+    session: Session, conversation_id: str, *, after: int | None = None, now: int | None = None
 ) -> int:
     """A timestamp above every comment in the conversation, so the fingerprint moves.
 
-    Call it under :func:`_lock_conversation_for_comment_timestamp`. ``now`` is the
-    caller's clock reading, read here when omitted.
-
-    The fingerprint is the conversation's MAX(updated_at); one seek on
+    Call it under :func:`_lock_conversation_for_comment_timestamp`. ``after`` is the
+    row's current timestamp, and ``now`` the caller's clock reading, read here when
+    omitted. The fingerprint is the conversation's MAX(updated_at); one seek on
     ix_comments_conversation_updated reads it.
     """
     with query_name_scope("omnigent.comment_store.select_newest_conversation_comment"):
         newest = session.execute(
             select(SqlComment.updated_at)
             .where(
-                SqlComment.workspace_id == parent.workspace_id,
-                SqlComment.conversation_id == parent.conversation_id,
+                SqlComment.workspace_id == current_workspace_id(),
+                SqlComment.conversation_id == conversation_id,
             )
             .order_by(SqlComment.updated_at.desc(), SqlComment.id.desc())
             .limit(1)
-        ).scalar_one()
-    return max(now_epoch_us() if now is None else now, parent.updated_at + 1, newest + 1)
+        ).scalar_one_or_none()
+    floors = [now_epoch_us() if now is None else now]
+    floors += [value + 1 for value in (after, newest) if value is not None]
+    return max(floors)
 
 
 class SqlAlchemyCommentStore(CommentStore):
@@ -336,6 +351,7 @@ class SqlAlchemyCommentStore(CommentStore):
         """Delete a single comment by id, scoped to a conversation. See base class for contract."""
 
         def write(session: Session) -> Comment | None:
+            _lock_conversation_for_comment_timestamp(session, conversation_id)
             row = session.get(
                 SqlComment,
                 (current_workspace_id(), conversation_id, comment_id),
@@ -344,9 +360,7 @@ class SqlAlchemyCommentStore(CommentStore):
             if row is None:
                 return None
             entity = _to_entity(row)
-            session.execute(
-                delete(SqlCommentReply).where(*self._thread_scope(comment_id, conversation_id))
-            )
+            self._delete_thread(session, comment_id, conversation_id)
             session.delete(row)
             return entity
 
@@ -418,6 +432,25 @@ class SqlAlchemyCommentStore(CommentStore):
             SqlCommentReply.comment_id == comment_id,
         )
 
+    def _delete_thread(self, session: Session, comment_id: str, conversation_id: str) -> None:
+        """Delete a locked parent's replies in pages of complete keys from the thread index."""
+        scope = self._thread_scope(comment_id, conversation_id)
+        while True:
+            page = list(
+                session.execute(
+                    select(SqlCommentReply.id)
+                    .where(*scope)
+                    .order_by(SqlCommentReply.created_at, SqlCommentReply.id)
+                    .limit(REPLY_CLEANUP_PAGE_SIZE)
+                ).scalars()
+            )
+            if page:
+                session.execute(
+                    delete(SqlCommentReply).where(*scope, SqlCommentReply.id.in_(page))
+                )
+            if len(page) < REPLY_CLEANUP_PAGE_SIZE:
+                return
+
     def add_reply(
         self,
         comment_id: str,
@@ -448,7 +481,9 @@ class SqlAlchemyCommentStore(CommentStore):
                 raise CommentReplyLimitError(
                     f"A comment can have at most {MAX_REPLIES_PER_COMMENT} replies"
                 )
-            created_at = _advanced_comment_timestamp(session, parent)
+            created_at = _advanced_comment_timestamp(
+                session, conversation_id, after=parent.updated_at
+            )
             row = SqlCommentReply(
                 workspace_id=current_workspace_id(),
                 conversation_id=conversation_id,
@@ -572,7 +607,9 @@ class SqlAlchemyCommentStore(CommentStore):
                 ).first()
                 parent.last_reply_author_kind = latest.author_kind if latest else None
                 parent.last_reply_created_at = latest.created_at if latest else None
-            parent.updated_at = _advanced_comment_timestamp(session, parent)
+            parent.updated_at = _advanced_comment_timestamp(
+                session, conversation_id, after=parent.updated_at
+            )
             return True
 
         return run_write_transaction(self._session_immediate, "delete_reply", write)
