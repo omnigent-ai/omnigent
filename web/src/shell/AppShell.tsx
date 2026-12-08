@@ -77,7 +77,6 @@ import { useHistoryNavigation } from "@/hooks/useHistoryNavigation";
 import { useNewSessionHotkey } from "@/hooks/useNewSessionHotkey";
 import { useNewShellHotkey } from "@/hooks/useNewShellHotkey";
 import { useSettingsHotkey } from "@/hooks/useSettingsHotkey";
-import { useIsEmbedded } from "@/lib/embedded";
 import { AgentInfoContent, agentHasInfo } from "@/components/AgentInfo";
 import { useIdleNotifications } from "@/hooks/useIdleNotifications";
 import { useSeedReadState } from "@/hooks/useUnseenConversations";
@@ -2447,7 +2446,6 @@ function AppShellImpl() {
   }, []);
   // ⌘K's Go to Session…: the open palette continues as the session switcher.
   const handleGoToSession = useCallback(() => setSessionSearch(true), []);
-  const isEmbedded = useIsEmbedded();
   useCommandPaletteHotkey(
     () => {
       setSessionSearch(false);
@@ -4243,7 +4241,6 @@ function AppShellImpl() {
             </Dialog>
           )}
           <AppShellOverlays
-            isEmbedded={isEmbedded}
             serverInfo={serverInfo}
             sessionSearch={sessionSearch}
             commandPaletteOpen={commandPaletteOpen}

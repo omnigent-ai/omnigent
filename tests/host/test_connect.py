@@ -50,6 +50,10 @@ from omnigent.host.frames import (
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeProfileResetFrame,
+    HostChromeProfileSetupFrame,
+    HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusFrame,
     HostCloneRepositoryFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
@@ -1259,6 +1263,99 @@ def _relayed_launch_frame(body: dict[str, str], request_id: str) -> HostLaunchRu
     )
     assert isinstance(frame, HostLaunchRunnerFrame)
     return frame
+
+
+_HOST_PROFILE_SETUP = '{"setup_start_url": "https://host.example.com/start"}'
+_SERVER_PROFILE_SETUP = {"setup_start_url": "https://server.example.com/start"}
+
+
+async def test_chrome_profile_frames_are_unavailable_without_host_owned_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that doesn't own its Chrome answers setup and reset as unavailable."""
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", _HOST_PROFILE_SETUP)
+    host = _make_host_process()
+    assert host._current_chrome_profile_setup() is not None
+    await host._dispatch_host_frame(  # type: ignore[arg-type]
+        None, HostChromeProfileSetupSettingsFrame(profile_setup=_SERVER_PROFILE_SETUP)
+    )
+    setting = host._current_chrome_profile_setup()
+    assert setting is not None and setting.setup_start_url == "https://server.example.com/start"
+
+    started = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupFrame(request_id="r1", setup_id="s1", session_id="conv_1")
+    )
+    reset = await host._handle_chrome_profile_frame(
+        HostChromeProfileResetFrame(request_id="r2", session_id="conv_1")
+    )
+    status = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupStatusFrame(request_id="r3")
+    )
+
+    assert (status.request_id, status.status) == ("r3", "unavailable")
+    assert (started.request_id, started.status) == ("r1", "unavailable")
+    assert (reset.request_id, reset.status) == ("r2", "unavailable")
+    assert started.error and "--chrome-browser" in started.error
+
+
+@pytest.mark.parametrize(
+    ("host_value", "server_value", "reconnect", "expected"),
+    [
+        (_HOST_PROFILE_SETUP, None, False, _HOST_PROFILE_SETUP),
+        (None, _SERVER_PROFILE_SETUP, False, json.dumps(_SERVER_PROFILE_SETUP)),
+        (_HOST_PROFILE_SETUP, _SERVER_PROFILE_SETUP, False, json.dumps(_SERVER_PROFILE_SETUP)),
+        (None, None, False, None),
+        # A server reached on the next connection that sends nothing doesn't inherit it.
+        (_HOST_PROFILE_SETUP, _SERVER_PROFILE_SETUP, True, _HOST_PROFILE_SETUP),
+    ],
+    ids=["host-only", "server-only", "server-wins", "neither", "reconnect-clears-server"],
+)
+async def test_launch_passes_the_chrome_profile_setup_with_the_server_value_winning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_value: str | None,
+    server_value: dict[str, object] | None,
+    reconnect: bool,
+    expected: str | None,
+) -> None:
+    """Runners get this connection's server setting when it sent one, else the host's own."""
+    if host_value is None:
+        monkeypatch.delenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", host_value)
+    host = _make_host_process()
+    host._auth_token_factory = lambda: "host-bootstrap-bearer"
+    host._auth_token_factory_resolved = True
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    if server_value is not None:
+        await host._dispatch_host_frame(  # type: ignore[arg-type]
+            None, HostChromeProfileSetupSettingsFrame(profile_setup=server_value)
+        )
+    if reconnect:
+        with pytest.raises(ConnectionError, match="test disconnect"):
+            await host._serve_frames(_FakeTunnel())  # type: ignore[arg-type]
+    spawned_env: dict[str, str] = {}
+    original_popen = subprocess.Popen
+
+    def _fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        spawned_env.update(kwargs["env"])  # type: ignore[arg-type]
+        return original_popen(
+            ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+    try:
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
+            result = await host._handle_launch(
+                HostLaunchRunnerFrame(
+                    request_id="req_profile", binding_token="tok_profile", workspace=str(workspace)
+                )
+            )
+        assert result.status == "launched", result.error
+    finally:
+        _cleanup_host(host)
+
+    assert spawned_env.get("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP") == expected
 
 
 @_FORWARDS_SESSION_ENV
@@ -4992,6 +5089,80 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
     assert "runner_aaa" not in host._runners
 
 
+@pytest.mark.parametrize(
+    ("launches", "stopped", "still_open"),
+    [
+        # A relaunch's retired runner: conv_a's latest launch is runner_new.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_a")], "runner_old", {"conv_a"}),
+        # /clear continued conv_a as conv_fork on runner_old; conv_fork moved on since.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_fork")], "runner_old", {"conv_fork"}),
+        # The last runner of both stops.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_b")], "runner_old", set()),
+        # conv_a reopened on runner_new while runner_old keeps serving conv_fork,
+        # then runner_new stops: conv_a ends though runner_old's launch still names it.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_a")], "runner_new", {"conv_fork"}),
+    ],
+    ids=[
+        "relaunch-retires-old-runner",
+        "clear-successor-moved-on",
+        "last-runner-stops",
+        "reopened-after-clear",
+    ],
+)
+async def test_handle_stop_closes_chrome_tabs_only_when_the_session_ends(
+    tmp_path: Path, launches: list[tuple[str, str]], stopped: str, still_open: set[str]
+) -> None:
+    """Stopping a runner ends the sessions it is the current runner for.
+
+    That is the runner launched for a session last, else the one that last
+    showed its tabs, as after /clear continued a session on it.
+    """
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost
+    from omnigent.runner.chrome_browser_state import (
+        ChromeBrowserState,
+        read_state,
+        update_state,
+    )
+
+    chrome = ChromeBrowserHost(tmp_path, binary="chrome")
+    chrome.prepare()
+
+    def record(state: ChromeBrowserState) -> None:
+        state.tabs.update({"conv_a": ["tab-a"], "conv_fork": ["tab-fork"]})
+        # /clear continued conv_a as conv_fork on runner_old, which showed both.
+        state.session_runners.update({"conv_a": "runner_old", "conv_fork": "runner_old"})
+
+    update_state(chrome.state_file, record)
+    host = _make_host_process()
+    host._chrome_browser = chrome
+    procs = []
+    try:
+        for runner_id, session_id in launches:
+            proc = subprocess.Popen(
+                ["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            procs.append(proc)
+            host._runners[runner_id] = _RunnerHandle(
+                proc=proc, log_path=tmp_path / f"{runner_id}.log", session_id=session_id
+            )
+
+        result = await host._handle_stop(
+            HostStopRunnerFrame(request_id="req_stop", runner_id=stopped)
+        )
+
+        assert result.status == "stopped"
+        state = read_state(chrome.state_file)
+        assert set(state.tabs) == still_open
+        # Chrome isn't running, so the ended sessions' tabs wait, unclaimable, for a retry.
+        tab_of = {"conv_a": "tab-a", "conv_fork": "tab-fork"}
+        assert set(state.closing_tabs) == {tab_of[s] for s in tab_of.keys() - still_open}
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+        await chrome.stop()
+
+
 async def test_handle_stop_unknown_runner() -> None:
     """
     Verify that _handle_stop returns status='failed' for an
@@ -5253,6 +5424,30 @@ def test_reap_orphans_never_steals_tracked_runner_exit_code(tmp_path: Path) -> N
     assert runner.poll() == 42, "reaper corrupted the tracked runner's exit code"
 
     runner.wait()
+
+
+@pytest.mark.parametrize("owner", ["_chrome_browser", "_chrome_profile_setup"])
+def test_reap_orphans_never_steals_the_host_owned_chrome_exit_code(owner: str) -> None:
+    """The headless Chrome's supervisor and the setup window read their Chrome's exit code."""
+
+    class _Chrome:
+        child_pid: int | None = None
+
+    host = _make_host_process()
+    chrome = subprocess.Popen(["python3", "-c", "import sys; sys.exit(42)"])
+    chrome_owner = _Chrome()
+    chrome_owner.child_pid = chrome.pid
+    setattr(host, owner, chrome_owner)
+    import psutil
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and psutil.Process(chrome.pid).status() != "zombie":
+        host._reap_orphans_once()
+        time.sleep(0.05)
+    # Chrome has exited and is reapable; the reaper must still leave it.
+    host._reap_orphans_once()
+
+    assert chrome.wait(timeout=5) == 42
 
 
 def test_reaper_does_not_steal_host_owned_subprocess_exit_code(tmp_path: Path) -> None:
@@ -5703,6 +5898,7 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND": "credential-helper --format raw",
         "OMNIGENT_MCP_AUTH_STATUS_FILE": "/srv/omnigent/mcp-auth-status.json",
         "OMNIGENT_CHROME_BROWSER_CDP_URL": "http://127.0.0.1:9222",
+        "OMNIGENT_CHROME_BROWSER_STATE_FILE": "/srv/omnigent/chrome-browser/state.json",
     }
 
     env = _build_runner_env(
@@ -5753,6 +5949,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     assert env["OMNIGENT_MCP_AUTH_STATUS_FILE"] == "/srv/omnigent/mcp-auth-status.json"
     # The runner's Chrome browser bridge attaches to this loopback DevTools address.
     assert env["OMNIGENT_CHROME_BROWSER_CDP_URL"] == "http://127.0.0.1:9222"
+    # ...and records which session owns which tab in the host's state file.
+    assert env["OMNIGENT_CHROME_BROWSER_STATE_FILE"] == "/srv/omnigent/chrome-browser/state.json"
     # KUBECONFIG is a filesystem path (not a secret) — kubectl, helm, k9s
     # need it to resolve the user's cluster contexts and namespaces.
     assert env["KUBECONFIG"] == "/home/alice/.kube/config"
