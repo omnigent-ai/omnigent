@@ -1,4 +1,15 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useSendCommentsToAgent } from "@/hooks/useComments";
+import { CommentThreadDraftProvider } from "@/hooks/CommentThreadDraftContext";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isMacPlatform } from "@/lib/hotkeys";
@@ -8,6 +19,8 @@ import type { ConversationState } from "@/store/chatStore";
 import { CommentThread } from "./CommentThread";
 
 const mocks = vi.hoisted(() => ({
+  dispatch: vi.fn(),
+  format: vi.fn(),
   add: vi.fn(),
   remove: vi.fn(),
   send: vi.fn(),
@@ -48,7 +61,13 @@ vi.mock("@/hooks/useConversationEntryState", () => ({
   useConversationEntryValue: (_id: string, select: (state: typeof mocks.turn) => unknown) =>
     select(mocks.turn),
 }));
-vi.mock("@/lib/identity", () => ({ getCurrentAuthorId: () => "viewer@example.com" }));
+vi.mock("@/lib/identity", () => ({
+  getCurrentAuthorId: () => "viewer@example.com",
+  authenticatedFetch: (...args: unknown[]) => mocks.format(...args),
+}));
+vi.mock("@/store/chatStore", () => ({
+  useChatStore: { getState: () => ({ send: mocks.dispatch }) },
+}));
 const comment = {
   id: "comment",
   conversation_id: "session",
@@ -236,6 +255,14 @@ it.each([0, 4])(
     expect(screen.getByRole("textbox")).toHaveFocus();
     await user.keyboard("Continue typing");
     expect(screen.getByRole("textbox")).toHaveValue("Continue typing");
+    view.rerender(panel({ selected: false }));
+    const header = document.createElement("button");
+    document.body.append(header);
+    header.textContent = "Comment header";
+    header.onclick = () => view.rerender(panel());
+    await user.click(header);
+    expect(header).toHaveFocus();
+    header.remove();
   },
 );
 
@@ -285,7 +312,28 @@ it("ignores shared sender pending state on a different card", () => {
 });
 
 it("reports Ask agent send failures without reposting the saved reply", async () => {
-  mocks.send.mockRejectedValue(new Error("Agent unavailable"));
+  mocks.turn = {
+    status: "streaming",
+    sessionStatus: "running",
+    activeResponse: {
+      responseId: "unrelated",
+      state: "streaming",
+    } as ConversationState["activeResponse"],
+  };
+  mocks.format.mockResolvedValue({
+    ok: true,
+    json: async () => ({ formatted_message: "Ask", sent_comment_ids: [comment.id] }),
+  });
+  mocks.dispatch.mockImplementation(async (_text, _agent, _files, options) => {
+    options.onError("Agent unavailable");
+  });
+  const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+  const { result } = renderHook(() => useSendCommentsToAgent("session", "agent"), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  mocks.send.mockImplementation((payload) => result.current.mutateAsync(payload));
   render(panel());
   const input = screen.getByRole("textbox");
   fireEvent.focus(input);
@@ -297,6 +345,7 @@ it("reports Ask agent send failures without reposting the saved reply", async ()
   expect(mocks.add).toHaveBeenCalledOnce();
   expect(input).toHaveValue("");
   expect(input).toHaveFocus();
+  expect(screen.queryByText("Agent is replying…")).toBeNull();
 });
 
 it.each([true, false])("restores composer focus after delete (success=%s)", async (success) => {
@@ -330,7 +379,7 @@ it("focuses the first revealed reply and resets disclosure while retaining draft
 });
 
 it.each(["success", "save failure", "send failure"])(
-  "retains submission ownership across deselect/reselect (%s)",
+  "retains submission ownership across card unmount/remount (%s)",
   async (outcome) => {
     let resolve!: (value: object) => void;
     let reject!: (error: Error) => void;
@@ -341,24 +390,27 @@ it.each(["success", "save failure", "send failure"])(
     if (outcome === "send failure") mocks.send.mockReturnValue(deferred);
     else mocks.add.mockReturnValue(deferred);
     const user = userEvent.setup();
-    const view = render(panel());
+    const parent = (visible = true) => (
+      <CommentThreadDraftProvider>{visible ? panel() : null}</CommentThreadDraftProvider>
+    );
+    const view = render(parent());
     await user.type(screen.getByRole("textbox"), "Original draft");
     await user.click(screen.getByText("Ask agent"));
     if (outcome === "send failure") await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
-    view.rerender(panel({ selected: false }));
-    view.rerender(panel());
+    view.rerender(parent(false));
+    view.rerender(parent());
     const input = screen.getByRole("textbox");
     expect(input).toHaveAttribute("readonly");
     await user.click(input);
     expect(screen.getByRole("button", { name: "Reply" })).toBeDisabled();
     await user.keyboard(isMacPlatform() ? "{Meta>}{Enter}{/Meta}" : "{Control>}{Enter}{/Control}");
     expect(mocks.add).toHaveBeenCalledOnce();
-    view.rerender(panel({ selected: false }));
+    view.rerender(parent(false));
     await act(async () => {
       if (outcome === "success") resolve({});
       else reject(new Error("Unavailable"));
     });
-    view.rerender(panel());
+    view.rerender(parent());
     expect(screen.getByRole("textbox")).not.toHaveAttribute("readonly");
     if (outcome === "success") expect(screen.getByRole("textbox")).toHaveValue("");
     else

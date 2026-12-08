@@ -252,11 +252,17 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
       };
     },
     onSuccess: async (data) => {
-      if (gridEnabled)
-        await useChatStore
-          .getState()
-          .send(data.formatted_message, agentId, undefined, { pinnedConversationId: sessionId });
-      else await useChatStore.getState().send(data.formatted_message, agentId);
+      let deliveryError: string | undefined;
+      await useChatStore.getState().send(data.formatted_message, agentId, undefined, {
+        ...(gridEnabled ? { pinnedConversationId: sessionId } : {}),
+        onError: (message) => {
+          deliveryError = message;
+        },
+        onDenied: () => {
+          deliveryError = "Message delivery denied by policy.";
+        },
+      });
+      if (deliveryError !== undefined) throw new Error(deliveryError);
       void queryClient.invalidateQueries({
         queryKey: ["comments", sessionId],
       });

@@ -400,9 +400,30 @@ describe("useSendCommentsToAgent", () => {
     if (gridEnabled)
       expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1", undefined, {
         pinnedConversationId: "conv_1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       });
-    else expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1");
+    else
+      expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1", undefined, {
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
+      });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
+  });
+
+  it.each(["error", "denied"])("rejects resolved dispatches that report %s", async (failure) => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ formatted_message: "msg", sent_comment_ids: ["c1"] }),
+    );
+    sendMock.mockImplementation(async (_text, _agent, _files, options) => {
+      if (failure === "error") options.onError("Agent unavailable");
+      else options.onDenied();
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const { result } = renderSend(queryClient);
+    await expect(result.current.mutateAsync({ comment_ids: ["c1"] })).rejects.toThrow(
+      failure === "error" ? "Agent unavailable" : "Message delivery denied by policy.",
+    );
   });
 
   it("throws on non-2xx and never dispatches to the agent", async () => {

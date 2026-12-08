@@ -340,5 +340,5 @@ viewers can read threads.
 
 Coverage: `web/src/hooks/useCommentReplies.test.tsx`,
 `web/src/shell/CommentThread.test.tsx`, and
-`web/src/shell/CommentsPanel.replies.test.tsx` cover API pagination, invalidation,
+`web/src/shell/CommentsPanel.test.tsx` cover API pagination, invalidation,
 send paths, ownership, read-only access, IME input, and capability compatibility.

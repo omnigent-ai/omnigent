@@ -116,6 +116,7 @@ import {
   useDeleteComment,
   useUpdateComment,
 } from "@/hooks/useComments";
+import { CommentThreadDraftProvider } from "@/hooks/CommentThreadDraftContext";
 import { CommentSenderProvider, useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useChatStore } from "@/store/chatStore";
@@ -477,7 +478,9 @@ export function FileViewer(props: FileViewerProps) {
       sessionId={props.conversationId}
       agentId={props.agentId === undefined ? agentId : props.agentId}
     >
-      <FileViewerBody {...props} />
+      <CommentThreadDraftProvider key={props.conversationId}>
+        <FileViewerBody {...props} />
+      </CommentThreadDraftProvider>
     </CommentSenderProvider>
   );
 }
