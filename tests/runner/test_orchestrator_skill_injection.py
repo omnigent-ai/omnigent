@@ -24,6 +24,8 @@ from omnigent.runner.native.orchestration import (
 )
 
 SKILL_NAME = "build-omnigent"
+# Framework skills for agents with the project tools.
+PROJECT_SKILLS = ("orchestrator", "project-setup")
 
 
 def test_skill_source_lives_in_the_installed_package() -> None:
@@ -84,9 +86,13 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
     assert (with_journal / "skills" / "workflow" / "SKILL.md").is_file() is workflows_enabled
     assert (with_journal / "skills" / "save-workflow" / "SKILL.md").is_file() is workflows_enabled
     assert sorted(p.name for p in (with_journal / "skills").iterdir()) == sorted(
-        [SKILL_NAME, "orchestrator", *(["save-workflow", "workflow"] if workflows_enabled else [])]
+        [
+            SKILL_NAME,
+            *PROJECT_SKILLS,
+            *(["save-workflow", "workflow"] if workflows_enabled else []),
+        ]
     )
-    assert {p.name for p in (without / "skills").iterdir()} == {SKILL_NAME, "orchestrator"}
+    assert {p.name for p in (without / "skills").iterdir()} == {SKILL_NAME, *PROJECT_SKILLS}
 
     disabled_spec = (
         None
@@ -98,7 +104,7 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
     _ensure_orchestrator_skills_in_bundle(
         with_journal, disabled_spec, workflows_enabled=disabled_by != "server"
     )
-    expected = {SKILL_NAME} if disabled_spec is None else {SKILL_NAME, "orchestrator"}
+    expected = {SKILL_NAME} if disabled_spec is None else {SKILL_NAME, *PROJECT_SKILLS}
     assert {p.name for p in (with_journal / "skills").iterdir()} == expected
     user_skill = with_journal / "skills" / "workflow" / "SKILL.md"
     user_skill.parent.mkdir()
@@ -125,10 +131,13 @@ def test_orchestrator_skill_is_available_without_workflows_and_respects_project_
     sources = codex_skill_sources(tmp_path, tmp_path / "fake-home").linked
     assert "orchestrator" in select_codex_skill_dirs("all", sources)
 
+    assert "project-setup" in select_codex_skill_dirs("all", sources)
+
     _ensure_orchestrator_skills_in_bundle(
         tmp_path, AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(projects=False))
     )
     assert not (tmp_path / "skills" / "orchestrator").exists()
+    assert not (tmp_path / "skills" / "project-setup").exists()
 
 
 def test_orchestrator_skill_staffs_workstreams_with_reused_specialist_identities():
@@ -149,6 +158,8 @@ def test_orchestrator_skill_staffs_workstreams_with_reused_specialist_identities
         "Match by responsibility",
         "`sys_project_identity_create`",
         "repository conventions",
+        "never restates project-wide rules",
+        "`sys_project_mandate_propose`",
         "`existing: true`",
         "`instructions_differ`",
         "`assignee: <name>`",
@@ -163,3 +174,59 @@ def test_orchestrator_skill_staffs_workstreams_with_reused_specialist_identities
     ):
         assert required in section, required
     assert "specialist identity first" in skill
+
+
+def _flat(text: str) -> str:
+    """The text with line breaks and indentation collapsed to single spaces."""
+    return " ".join(text.split())
+
+
+def test_lead_loads_the_project_setup_skill_for_setup_and_multi_role_requests():
+    from omnigent.runner.project_orchestrator import PROJECT_ORCHESTRATOR_INSTRUCTION
+
+    source = Path(omnigent.__file__).resolve().parent / "resources" / "skills"
+    orchestrator = (source / "orchestrator" / "SKILL.md").read_text()
+    for text in (PROJECT_ORCHESTRATOR_INSTRUCTION, orchestrator):
+        flat = _flat(text)
+        assert "two or more roles at once" in flat
+        assert "project-setup" in flat
+        assert "before anything is created" in flat or "before creating anything" in flat
+
+
+def test_project_setup_skill_interviews_in_chat_and_creates_only_after_go():
+    source = Path(omnigent.__file__).resolve().parent / "resources" / "skills"
+    skill = (source / "project-setup" / "SKILL.md").read_text()
+    assert skill.startswith("---\nname: project-setup\ndescription: ")
+    flat = _flat(skill)
+    for required in (
+        # The Lead may not open blocking prompts, so the interview stays in chat.
+        "**Plain chat only.**",
+        "`AskUserQuestion`",
+        "At most two rounds of at most three questions",
+        "a default in brackets",
+        # Nothing is created until the person confirms the whole plan.
+        "**Nothing before go.**",
+        "`sys_project_identity_create`",
+        "`sys_project_mandate_propose`",
+        "`sys_ticket_stages_update`",
+        "`sys_project_update`",
+        "Reply **go** to create this",
+        "is not a go",
+        # Personas stay short and leave project-wide rules to the mandate.
+        "Never copy mandate rules into personas",
+        "Follow the project mandate",
+        # The server matches these roles by exact name.
+        "named exactly `Reviewer`",
+        "exactly `Merger`",
+        "`existing: true`",
+    ):
+        assert required in flat, required
+    for question in (
+        "**Goal:**",
+        "**Code and limits:**",
+        "**Kinds of work:**",
+        "**Flow:**",
+        "**Sign-off:**",
+        "**Evidence:**",
+    ):
+        assert question in flat, question

@@ -79,25 +79,29 @@ async def test_framework_skills_load_only_when_server_and_tool_group_enable_them
 
 
 @pytest.mark.parametrize("projects", [True, False])
-def test_orchestrator_skill_loads_without_workflows(tmp_path, isolated_home, projects):
+@pytest.mark.parametrize(
+    ("name", "heading"),
+    [("orchestrator", "# Orchestrate the project"), ("project-setup", "# Set up the project")],
+)
+def test_project_skills_load_without_workflows(tmp_path, isolated_home, projects, name, heading):
     spec = AgentSpec(
         spec_version=1, skills_filter="none", tool_groups=ToolGroupsConfig(projects=projects)
     )
     loaded = _execute_skill_tool(
         "load_skill",
-        {"name": "orchestrator"},
+        {"name": name},
         agent_spec=spec,
         runner_workspace=tmp_path,
     )
     if projects:
-        assert "# Orchestrate the project" in loaded
+        assert heading in loaded
         read = _execute_skill_tool(
             "read_skill_file",
-            {"skill_name": "orchestrator", "path": "SKILL.md"},
+            {"skill_name": name, "path": "SKILL.md"},
             agent_spec=spec,
             runner_workspace=tmp_path,
         )
-        assert "# Orchestrate the project" in read
+        assert heading in read
     else:
         assert "not found" in loaded
 

@@ -245,6 +245,11 @@ this. Message the router as `lead` (or `orchestrator`) with `sys_session_message
   text. It takes effect at once and appears in the project's Team dialog; tell
   the user what you created, then open its session with
   `sys_project_identity_session`. `Lead` and `Orchestrator` are reserved.
+- A request to set up or staff the project ("set up this project", "hire a
+  team for …"), or for two or more roles at once, is a setup request: load and
+  follow the **project-setup** skill. It interviews the person in chat and
+  confirms the whole roster, mandate, stages and description with them before
+  creating anything. A single role the person names needs no interview.
 - `sys_project_identity_update` renames or rewrites only identities an agent
   created. Identities the owner created are theirs to edit, and only the owner
   deletes identities.
@@ -272,18 +277,21 @@ reviews by the Reviewer: never create a persona or a ticket for those (see
    schedule), or the owner asked for the role by name. For one-off design or
    investigation, use a helper session instead. When you do create one, use
    `sys_project_identity_create` with a role name
-   (`MCP Engineer`, not `Agent Bricks MCP task`) and a complete second-person
-   persona covering:
+   (`MCP Engineer`, not `Agent Bricks MCP task`) and a short second-person
+   persona (about 1,500 bytes at most) covering:
    - its responsibility and what it owns and doesn't;
-   - the project's goals and constraints, from the mandate and description;
-   - the repository conventions it must follow (branch and worktree rules, tests,
-     commit rules);
+   - practices specific to the role, such as screenshots for UI work;
    - how it works with the board, the Reviewer and you;
    - that it keeps to each assignment's scope and approval gates.
 
-   Keep ticket-specific details out of the persona; they belong in the
-   assignment. If the result says `existing: true`, reuse that identity. When
-   `instructions_differ` is true, update the persona only if it is
+   Every session already loads the mandate, so the persona points to it ("Follow
+   the project mandate") and never restates project-wide rules such as the
+   repository conventions (branch, worktree, test and commit rules), approvals or
+   evidence. When a rule the role needs is missing from the mandate, propose it
+   there with `sys_project_mandate_propose`, and put it in the assignment until
+   the owner accepts it. Keep ticket-specific details out of the persona; they
+   belong in the assignment. If the result says `existing: true`, reuse that
+   identity. When `instructions_differ` is true, update the persona only if it is
    agent-created and yours is better; otherwise put the difference in the
    assignment.
 4. **Assign and delegate.** Set `assignee: <name>` on the ticket (preserve

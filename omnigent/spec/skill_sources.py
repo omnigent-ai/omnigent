@@ -284,6 +284,7 @@ _FRAMEWORK_SKILL_GROUPS = {
     "workflow": "journal",
     "save-workflow": "journal",
     "orchestrator": "projects",
+    "project-setup": "projects",
 }
 
 

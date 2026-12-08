@@ -117,16 +117,16 @@ def test_session_catalog_ends_with_the_framework_workflow_skills(tmp_path: Path)
         current = replace(frame, workflows_enabled=enabled)
         catalog = discovery.discover(current, tmp_path)
         expected = (
-            ["bundled", "orchestrator", "save-workflow", "workflow"]
+            ["bundled", "orchestrator", "project-setup", "save-workflow", "workflow"]
             if enabled
-            else ["bundled", "orchestrator"]
+            else ["bundled", "orchestrator", "project-setup"]
         )
         assert [skill["name"] for skill in catalog] == expected
         if enabled:
-            assert catalog[2]["description"].startswith(
+            assert catalog[3]["description"].startswith(
                 "Design, revise, or save a reusable workflow"
             )
-            assert catalog[3]["description"].startswith("Run a multi-step workflow")
+            assert catalog[4]["description"].startswith("Run a multi-step workflow")
         resolved = resolve_session_skills(
             spec,
             (tmp_path,),
