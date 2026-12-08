@@ -202,26 +202,13 @@ def test_a_side_chat_of_a_helper_under_a_role_side_chat_may_message_the_role() -
 @pytest.mark.parametrize("root_holds_role", [True, False])
 def test_a_nested_side_chat_may_message_only_the_role_it_came_from(root_holds_role: bool) -> None:
     """Forks inherit the approval label, so the target is the role up the chain."""
-    sessions = {
-        name: Conversation(
-            id=name, root_conversation_id=name, created_at=0, updated_at=0, project_id="project"
-        )
-        for name in ("role", "side", "nested", "other")
-    }
+    sessions = _sessions("role", "side", "nested", "other")
     if root_holds_role:
         sessions["role"].labels[PROJECT_IDENTITY_LABEL_KEY] = "identity"
     for name, source in (("side", "role"), ("nested", "side")):
         sessions[name].labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source
         sessions[name].labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
-    conversations = Mock(spec=ConversationStore)
-    conversations.get_conversation.side_effect = lambda session_id, **_: sessions.get(session_id)
-    runtime = FactoryRuntime(
-        "sqlite://",
-        enabled_for=lambda owner: True,
-        access_provider=DefaultProjectAccessProvider(),
-        conversation_store=conversations,
-        session_owner=lambda session: "owner",
-    )
+    runtime = _message_runtime(sessions)
     for target in ("side", "other") if root_holds_role else ("role", "side", "other"):
         with pytest.raises(OmnigentError, match="role's own session") as refused:
             runtime.require_message_target("nested", target)

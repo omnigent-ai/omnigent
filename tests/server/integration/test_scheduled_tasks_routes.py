@@ -6877,17 +6877,19 @@ async def test_a_worker_whose_creator_is_gone_keeps_its_automations_outside_a_ro
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize("factory_on", [False, True])
 @pytest.mark.parametrize("runner", ["crowded", "allow_listed"])
-@pytest.mark.parametrize("continued", ["ordinary", "role_side_chat"])
+@pytest.mark.parametrize("continued", ["ordinary", "role_session"])
 async def test_an_older_runner_naming_no_session_deletes_where_factory_is_off(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
     factory_on: bool,
     runner: str,
     continued: str,
 ) -> None:
-    """An older runner whose sessions can't all be listed still deletes an automation that
-    continues a session it hosts, checked as that session; elsewhere Factory changes nothing."""
+    """An older runner whose sessions can't all be listed can't say which one is asking,
+    and a role's side chat shares its role session's runner, so with Factory on no session
+    it hosts is assumed. Without Factory, nothing changes."""
     from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
     from omnigent.stores.conversation_store import (
         PROJECT_IDENTITY_LABEL_KEY,
@@ -6895,18 +6897,28 @@ async def test_an_older_runner_naming_no_session_deletes_where_factory_is_off(
     )
 
     token = "older-runner-token"
-    role = _agent_headers(db_uri, labels={PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex})
     target = _agent_headers(
         db_uri,
         token=token,
         **(
-            {
-                "side_chat_parent_id": role[ORCHESTRATION_SOURCE_HEADER],
-                "labels": {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
-            }
-            if continued == "role_side_chat"
+            {"labels": {PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex}}
+            if continued == "role_session"
             else {}
         ),
+    )
+    # A role's side chat on the same runner, which the request might come from.
+    role = (
+        target
+        if continued == "role_session"
+        else _agent_headers(
+            db_uri, token=token, labels={PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex}
+        )
+    )
+    _agent_headers(
+        db_uri,
+        token=token,
+        side_chat_parent_id=role[ORCHESTRATION_SOURCE_HEADER],
+        labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
     )
     if runner == "crowded":
         for _ in range(MAX_RUNNER_SESSIONS):
@@ -6926,12 +6938,24 @@ async def test_an_older_runner_naming_no_session_deletes_where_factory_is_off(
     auth_app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": f"{'' if factory_on else '-'}factory,automations_v2"}
     )
-    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task.id}", headers=unnamed)
-    if factory_on and continued == "role_side_chat":
-        assert deleted.status_code == 403, deleted.text
-        assert "Update the runner" in deleted.text
-    else:
-        assert deleted.status_code == 200, deleted.text
+    if not factory_on:
+
+        def unexpected(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("without Factory the guard reads nothing")
+
+        # The check runs no query, not even resolving the caller.
+        monkeypatch.setattr(scheduled_tasks_routes, "resolve_agent_origin", unexpected)
+    for operation in ("run", "delete"):
+        response = await auth_client.request(
+            "POST" if operation == "run" else "DELETE",
+            f"/v1/scheduled-tasks/{task.id}" + ("/run" if operation == "run" else ""),
+            headers=unnamed,
+        )
+        if factory_on:
+            assert response.status_code == 403, (operation, response.text)
+            assert "Update the runner" in response.text
+        else:
+            assert response.status_code in (200, 202), (operation, response.text)
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
