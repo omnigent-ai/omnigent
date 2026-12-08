@@ -18,6 +18,7 @@ each group, watched projects come first (none are watched yet), then the longest
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -350,6 +351,35 @@ def _otto_card_title(params: Mapping[str, Any], conversation: Any) -> str | None
     return title if isinstance(title, str) and title else None
 
 
+#: The built-in policy that asks before an agent creates or changes an automation.
+SCHEDULED_TASK_POLICY = "__ask_on_scheduled_task_change"
+_NEW_AUTOMATION = re.compile(r"Agent wants to create scheduled task (['\"])(.+?)\1\.")
+
+
+def _otto_prompt_href(elicitation_id: str) -> str:
+    """/otto, scrolled to the prompt waiting in Otto's own chat."""
+    return f"/otto#prompt-{quote(elicitation_id, safe='')}"
+
+
+def _approval_title(params: Mapping[str, Any]) -> str:
+    """What the person approves, in plain words: no policy's internal name, one line."""
+    message = str(params.get("message") or params.get("content_preview") or "a tool call")
+    names = [params.get("policy_name"), *(params.get("policy_names") or [])]
+    if SCHEDULED_TASK_POLICY in names and "Agent wants to" in message:
+        created = _NEW_AUTOMATION.search(message)
+        if created:
+            return f"Approve a new automation: {_clip(created.group(2), TITLE_MAX_CHARS - 27)}"
+        if "Agent wants to set a reminder" in message:
+            return "Approve a reminder"
+        return "Approve a change to an automation"
+    line = message.strip().splitlines()[0] if message.strip() else "a tool call"
+    for name in names:
+        if isinstance(name, str) and name and line.startswith(f"{name}: "):
+            line = line[len(name) + 2 :]
+            break
+    return f"Approve: {_clip(line.replace('**', ''), TITLE_MAX_CHARS - 9)}"
+
+
 def _params(event: Mapping[str, Any]) -> Mapping[str, Any]:
     params = event.get("params")
     return params if isinstance(params, dict) else {}
@@ -433,7 +463,7 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
                     title=f"Reply to {session_label or 'a session'}",
                     where=_where(project.name if project else None, session_label),
                     waiting_since=raised_at,
-                    href="/otto"
+                    href=_otto_prompt_href(elicitation_id)
                     if _is_otto_session(conversation)
                     else f"/c/{quote(holder, safe='')}",
                     project=project_ref,
@@ -444,12 +474,11 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
         confirm_title = _otto_card_title(params, conversation)
         if confirm_title is not None:
             title = f"Confirm: {_clip(confirm_title, TITLE_MAX_CHARS - 9)}"
-            href = "/otto"
+            href = _otto_prompt_href(elicitation_id)
         else:
-            message = params.get("message") or params.get("content_preview") or "a tool call"
-            title = f"Approve: {_clip(str(message).replace('**', ''), TITLE_MAX_CHARS - 9)}"
+            title = _approval_title(params)
             href = (
-                "/otto"
+                _otto_prompt_href(elicitation_id)
                 if _is_otto_session(conversation)
                 else f"/approve/{quote(holder, safe='')}/{quote(elicitation_id, safe='')}"
             )

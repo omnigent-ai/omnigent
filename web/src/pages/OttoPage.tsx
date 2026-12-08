@@ -26,6 +26,8 @@ import {
 } from "@/otto/ottoQueries";
 import { toOttoChatEntries } from "@/otto/ottoChat";
 import { useOttoPresentation } from "@/otto/ottoSessionPresentation";
+import { promptIdFromHash, useOttoPromptFocus } from "@/otto/useOttoPromptFocus";
+import { useLocation } from "@/lib/routing";
 
 export const OTTO_OFFLINE_TITLE = "Otto can't reach its computer.";
 
@@ -75,6 +77,13 @@ export function OttoPage() {
   const send = useSendToOtto(sessionId);
   const isMobile = useIsMobileViewport();
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [chat, setChat] = useState<HTMLDivElement | null>(null);
+  useOttoPromptFocus(chat);
+  const location = useLocation();
+  // A Review link from the phone's Needs-you sheet closes it, so the prompt shows.
+  useEffect(() => {
+    if (promptIdFromHash(location.hash) !== null) setSheetOpen(false);
+  }, [location.hash, location.key]);
   const [activity, setActivity] = useState<{ open: boolean; counterpart: string | null }>({
     open: false,
     counterpart: null,
@@ -196,7 +205,7 @@ export function OttoPage() {
             </p>
           )}
         </div>
-        <div className="flex min-h-0 flex-1 flex-col" data-testid="otto-chat">
+        <div ref={setChat} className="flex min-h-0 flex-1 flex-col" data-testid="otto-chat">
           {sessionId === null ? (
             <OttoChatHeader working={working}>{greeting}</OttoChatHeader>
           ) : (

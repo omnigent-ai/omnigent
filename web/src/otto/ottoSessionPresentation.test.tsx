@@ -9,7 +9,7 @@ import { authenticatedFetch } from "@/lib/identity";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { type Bubble, buildBubbles } from "@/lib/renderItems";
 import { type OttoTranscriptView, ottoTranscriptView } from "./ottoChat";
-import { ottoRowExtras } from "./ottoSessionPresentation";
+import { ottoHidesBlock, ottoRowExtras } from "./ottoSessionPresentation";
 import { renderWithOtto } from "./testUtils";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
@@ -85,6 +85,35 @@ const showsTool = (bubble: Bubble, name: string) =>
   bubble.items.some((item) => item.kind === "tool" && item.execution.name === name);
 
 describe("Otto in the normal session chat", () => {
+  it("keeps an approval prompt from a background turn in view, while hiding the turn", () => {
+    const items = [
+      {
+        ...said("bell", "user", "You have new mail.", "turn-bg"),
+        is_meta: true,
+      } as ConversationItem,
+      ...used(
+        "create",
+        "sys_scheduled_task_create",
+        { name: "Slack mentions intake" },
+        {},
+        "resp-bg",
+      ),
+    ];
+    const view = ottoTranscriptView(items);
+    const prompt = {
+      type: "elicitation",
+      ctx: { itemId: null, responseId: "resp-bg" },
+      elicitationId: "elicit-1",
+    } as unknown as AnyBlock;
+    const blocks = [...itemsToBlocks(items), prompt];
+
+    const shown = withoutHiddenItems(blocks, view.hiddenItemIds, view.hiddenCallIds).filter(
+      (shownBlock) => !ottoHidesBlock(view, ["resp-bg"])(shownBlock),
+    );
+
+    expect(shown).toEqual([prompt]);
+  });
+
   afterEach(cleanup);
 
   it("leaves out the hidden items' blocks and keeps the rest", () => {

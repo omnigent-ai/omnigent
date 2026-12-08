@@ -347,7 +347,7 @@ async def test_an_otto_card_prompt_asks_the_person_to_confirm_on_otto(
     alice = await _needs_you(client, ALICE)
 
     confirms = [item for item in alice["items"] if item["title"] == "Confirm: File ticket"]
-    assert [item["href"] for item in confirms] == ["/otto"]
+    assert [item["href"] for item in confirms] == ["/otto#prompt-elicit_confirm_otto"]
     assert confirms[0]["refs"] == {"session_id": otto, "elicitation_id": "elicit_confirm_otto"}
     assert f"/approve/{ordinary}/elicit_approve_card" in {
         item["href"] for item in alice["items"] if item["kind"] == "approval"
@@ -376,10 +376,55 @@ async def test_a_prompt_in_otto_links_to_otto_and_others_keep_their_page(
 
     hrefs = {item["refs"]["elicitation_id"]: item["href"] for item in alice["items"]}
     assert hrefs == {
-        "elicit_shell_otto": "/otto",
-        "elicit_question_otto": "/otto",
+        "elicit_shell_otto": "/otto#prompt-elicit_shell_otto",
+        "elicit_question_otto": "/otto#prompt-elicit_question_otto",
         "elicit_shell_ordinary": f"/approve/{ordinary}/elicit_shell_ordinary",
         "elicit_question_ordinary": f"/c/{ordinary}",
+    }
+
+
+async def test_an_automation_approval_reads_plainly_without_the_policy_name(
+    server: Any, db_uri: str
+) -> None:
+    _, client = server
+    otto = _session(db_uri, ALICE, "Otto")
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        otto, {ASSISTANT_LABEL_KEY: "1"}, server_owned=True
+    )
+    ordinary = _session(db_uri, ALICE, "Nightly sync")
+    for session_id, elicitation_id, message in (
+        (
+            otto,
+            "elicit_new_task",
+            "__ask_on_scheduled_task_change: Agent wants to create scheduled task "
+            "'Slack mentions intake'.\nTask permission setting: agent default\nApprove?",
+        ),
+        (
+            ordinary,
+            "elicit_own_policy",
+            "ask_on_deploys: Agent wants to deploy the docs site.\nApprove?",
+        ),
+    ):
+        pending_elicitations.record_publish(
+            session_id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": elicitation_id,
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": message,
+                    "policy_name": message.split(":", 1)[0],
+                },
+            },
+        )
+
+    alice = await _needs_you(client, ALICE)
+
+    titles = {item["refs"]["elicitation_id"]: item["title"] for item in alice["items"]}
+    assert titles == {
+        "elicit_new_task": "Approve a new automation: Slack mentions intake",
+        "elicit_own_policy": "Approve: Agent wants to deploy the docs site.",
     }
 
 

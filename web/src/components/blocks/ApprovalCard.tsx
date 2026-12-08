@@ -774,6 +774,7 @@ export function ApprovalCard({
       <Alert
         data-testid="approval-card"
         data-state={nativeDelivery.state}
+        data-elicitation-id={elicitationId}
         className={cn("flex flex-col gap-2", className)}
       >
         <AlertTitle className="flex items-center gap-2 text-ui">
@@ -928,6 +929,7 @@ export function ApprovalCard({
       <Alert
         data-testid="approval-card"
         data-state="responded"
+        data-elicitation-id={elicitationId}
         className={cn("flex flex-col gap-1 border-muted", className)}
       >
         <AlertTitle className="flex items-center gap-2 text-ui">
@@ -1008,6 +1010,7 @@ export function ApprovalCard({
     <Alert
       data-testid="approval-card"
       data-state="pending"
+      data-elicitation-id={elicitationId}
       className={cn("flex flex-col gap-2 py-3 px-4", className)}
     >
       <AlertTitle className="flex items-center gap-2 text-ui">
