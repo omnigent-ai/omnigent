@@ -62,6 +62,7 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { FactoryShareDialog } from "./FactoryShareDialog";
+import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
@@ -569,6 +570,16 @@ function FactoryProjectHome({
                   />
                 ) : null
               }
+              connectionsButton={
+                <FactoryConnectionsMenu
+                  key={projectId}
+                  projectId={projectId}
+                  projectName={projectName}
+                  owner={owner}
+                  slackAvailable={settings.data.beta_available === true}
+                  onOpenSlackSettings={() => setRulesDialog("settings")}
+                />
+              }
               overlayClearance={overlayClearance}
             />
           </TicketCardRelationsProvider>
@@ -696,6 +707,7 @@ function FactoryProjectHome({
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
+  connectionsButton,
   betaViews,
   viewNavigation,
   summaryOpen,
@@ -722,6 +734,7 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
+  connectionsButton?: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -911,6 +924,7 @@ export function FactoryTicketBoard({
       {!summaryOpen && !rulesOpen && searchTerm === "" && groupings.length > 0 && (
         <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
       )}
+      {connectionsButton}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">

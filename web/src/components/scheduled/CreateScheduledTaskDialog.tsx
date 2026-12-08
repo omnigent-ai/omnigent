@@ -256,9 +256,11 @@ function SettingsGroupHeading({ children }: { children: ReactNode }) {
 export function CreateScheduledTaskDialog({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   initialName,
   initialPrompt,
   initialTrigger = null,
+  initialProject,
   initialTemplateId,
   initialSchedule,
   sessionLink = "",
@@ -269,11 +271,15 @@ export function CreateScheduledTaskDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The opener chooses where keyboard focus returns on close. */
+  onCloseAutoFocus?: (event: Event) => void;
   /** Seed values applied when opening from a template card. */
   initialName?: string;
   initialPrompt?: string;
   /** Open on a Jira/Slack/GitHub/Linear trigger template instead of a plain prompt. */
   initialTrigger?: TriggerSource | null;
+  /** The owning project selected by a project-scoped setup entry point. */
+  initialProject?: { id: string; name: string };
   initialTemplateId?: AutomationTemplateId;
   /** RRULE a new automation starts from, for example from a space's link. */
   initialSchedule?: string;
@@ -780,8 +786,8 @@ export function CreateScheduledTaskDialog({
         setBaseBranch(null);
         setNotifications(true);
         setSandboxMode(false);
-        setProjectChoice(null);
-        setPickedProjectId(null);
+        setProjectChoice(initialProject?.name ?? null);
+        setPickedProjectId(initialProject?.id ?? null);
         setMcpServices([]);
       }
       setError(null);
@@ -792,6 +798,7 @@ export function CreateScheduledTaskDialog({
     initialName,
     initialPrompt,
     initialTrigger,
+    initialProject,
     initialSchedule,
     defaultTriggerSchedule,
     editingTask,
@@ -1987,6 +1994,7 @@ export function CreateScheduledTaskDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
+        onCloseAutoFocus={onCloseAutoFocus}
         className="flex max-h-[90vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px]"
         data-testid="create-scheduled-task-dialog"
         onOpenAutoFocus={(event) => {

@@ -237,6 +237,15 @@ the header menu), and each place is a separate entry point.
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
+  **Connections** opens a menu over the owner's Jira, Linear, GitHub and PagerDuty
+  automations for this project. It reads the existing automation list only while
+  open, keeps cached rows after a failed refresh, and shows task state separately
+  from the last run. Setup opens the existing template with this project selected;
+  existing rows open settings and runs. Shared project members see an explanation
+  rather than private automation rows. Account links open existing personal settings,
+  and verified access and confirmed ticket intake read **Not available yet**.
+  Slack opens the existing channel settings; no lifecycle controls are duplicated.
+  Factory or automation capabilities off hide the menu and make no menu requests.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles, each opening its session; a role with none says
   **No session**. **Edit team** opens the roles and role-session controls,

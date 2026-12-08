@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { waitFor } from "@testing-library/react";
 
@@ -537,6 +537,103 @@ describe("startSpaceBridge", () => {
 
     await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
     expect(callRpc).not.toHaveBeenCalled();
+  });
+
+  describe("the viewer's decision on letting the space see their sessions", () => {
+    const SESSIONS_READ_CONTEXT = {
+      ...CONTEXT,
+      capabilities: ["data.read" as const, "sessions.read" as const],
+    };
+    // Answers only when the bridge aborts the call, as the viewer's list read would at its deadline.
+    const neverAnswers = (_request: unknown, signal: AbortSignal) =>
+      new Promise<never>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    const sessionRequest = (id: string, method: string, deadlineMs: number) => ({
+      v: 1,
+      kind: "request",
+      id,
+      method,
+      params: method === "sessions.v1.list" ? { limit: 5 } : {},
+      deadlineMs,
+    });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("holds a session call's deadline while the decision is open, then runs it from a full deadline", async () => {
+      const listSessions = vi.fn(neverAnswers);
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, listSessions });
+      port.fromFrame(sessionRequest("r1", "sessions.v1.list", 1_000));
+
+      bridge.setConsentPending(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(port.responseFor("r1")).toBeUndefined();
+
+      bridge.setConsentPending(false);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(port.responseFor("r1")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("holds a session call that starts while the decision is open", async () => {
+      const listSessions = vi.fn(neverAnswers);
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, listSessions });
+      bridge.setConsentPending(true);
+      port.fromFrame(sessionRequest("r1", "sessions.v1.list", 1_000));
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(port.responseFor("r1")).toBeUndefined();
+      bridge.setConsentPending(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("keeps a data call's deadline running while the decision is open", async () => {
+      const callRpc = vi.fn<CallRpc>((_method, _params, signal) => neverAnswers(undefined, signal));
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, callRpc });
+      bridge.setConsentPending(true);
+      port.fromFrame({
+        ...request("r1", "data.v1.get", { collection: "cards", id: "c1" }),
+        deadlineMs: 1_000,
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("tells the frame when the decision opens and when it is made, once each", () => {
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT });
+      const consentEvents = () =>
+        port.posted.filter(
+          (message) =>
+            typeof message === "object" &&
+            message !== null &&
+            (message as { event?: string }).event === "sessions.consent",
+        );
+
+      bridge.setConsentPending(true);
+      bridge.setConsentPending(true);
+      bridge.setConsentPending(false);
+      expect(consentEvents()).toEqual([
+        { v: 1, kind: "event", event: "sessions.consent", pending: true },
+        { v: 1, kind: "event", event: "sessions.consent", pending: false },
+      ]);
+    });
   });
 
   describe("navigation", () => {
