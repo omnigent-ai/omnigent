@@ -266,6 +266,99 @@ it("keeps loaded project data when a held shared read fails and retries", async 
   client.clear();
 });
 
+// Host fetchers and body cancellation can ignore abort; neither may stop recovery forever.
+it("times out an embedded health probe that ignores abort", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  const error = new TypeError("Failed to fetch");
+  const probeSignals: AbortSignal[] = [];
+  let finishFirstProbe!: (response: Response) => void;
+  let finishBodyCancel!: () => void;
+  let finishCurrentProbe!: (response: Response) => void;
+  let dataAvailable = true;
+  let dataReads = 0;
+  setOmnigentHostConfig({
+    fetcher: async (path, init) => {
+      if (path === "/health") {
+        probeSignals.push(init!.signal!);
+        if (probeSignals.length === 1) {
+          return new Promise<Response>((resolve) => {
+            finishFirstProbe = resolve;
+          });
+        }
+        if (probeSignals.length === 2) {
+          return new Response(
+            new ReadableStream({
+              cancel: () =>
+                new Promise<void>((resolve) => {
+                  finishBodyCancel = resolve;
+                }),
+            }),
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          finishCurrentProbe = resolve;
+        });
+      }
+      if (path === "/v1/example") {
+        dataReads += 1;
+        if (dataAvailable) return new Response("Current data");
+      }
+      throw error;
+    },
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <ServerRestartBanner />
+      <CurrentData />
+    </QueryClientProvider>,
+  );
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(screen.getByText("Current data")).toBeVisible();
+  await act(async () => {
+    await Promise.all(
+      Array.from({ length: 3 }, () =>
+        expect(authenticatedFetch("/v1/restart-probe")).rejects.toBe(error),
+      ),
+    );
+    dataAvailable = false;
+    await client.refetchQueries();
+  });
+  expect(screen.getByRole("status")).toHaveTextContent("Omnigent is restarting");
+  const readsBeforeRecovery = dataReads;
+  dataAvailable = true;
+
+  await act(() => vi.advanceTimersByTimeAsync(2_000));
+  expect(probeSignals).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(4_999));
+  expect(probeSignals[0].aborted).toBe(false);
+  expect(probeSignals).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(probeSignals[0].aborted).toBe(true);
+  await act(() => vi.advanceTimersByTimeAsync(4_000));
+  expect(probeSignals).toHaveLength(2);
+
+  await act(async () => finishFirstProbe(new Response("Late healthy response")));
+  expect(screen.getByRole("status")).toBeVisible();
+  expect(dataReads).toBe(readsBeforeRecovery);
+  // The second probe has headers, but its body cancellation stalls past the same deadline.
+  await act(() => vi.advanceTimersByTimeAsync(5_000));
+  expect(probeSignals[1].aborted).toBe(true);
+  await act(() => vi.advanceTimersByTimeAsync(8_000));
+  expect(probeSignals).toHaveLength(3);
+  await act(async () => finishBodyCancel());
+  expect(screen.getByRole("status")).toBeVisible();
+  expect(dataReads).toBe(readsBeforeRecovery);
+
+  await act(async () => finishCurrentProbe(new Response("Healthy")));
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  expect(dataReads).toBe(readsBeforeRecovery + 1);
+  expect(screen.getByText("Current data")).toBeVisible();
+  client.clear();
+});
+
 // Native embeds need both scoped styles and the app surface's stacking context.
 it("keeps the native embed restart notice inside the themed app scope", async () => {
   vi.useFakeTimers();

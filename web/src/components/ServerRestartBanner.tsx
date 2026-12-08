@@ -40,14 +40,26 @@ export function ServerRestartBanner() {
       timer = setTimeout(() => void check(), queryRetryDelay(attempts, null));
     };
     const check = async () => {
-      controller = new AbortController();
-      const timeout = setTimeout(() => controller?.abort(), 5_000);
+      const probeController = new AbortController();
+      controller = probeController;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<false>((resolve) => {
+        timeout = setTimeout(() => {
+          resolve(false);
+          probeController.abort();
+        }, 5_000);
+      });
       let back = false;
       try {
-        // No session parameters: this existing liveness check does no database reads.
-        const response = await authenticatedFetch("/health", { signal: controller.signal });
-        back = response.ok;
-        await response.body?.cancel();
+        const probe = async () => {
+          // No session parameters: this existing liveness check does no database reads.
+          const response = await authenticatedFetch("/health", { signal: probeController.signal });
+          if (probeController.signal.aborted) return false;
+          await response.body?.cancel();
+          return response.ok;
+        };
+        // Host fetchers and body cancellation need not settle when aborted.
+        back = await Promise.race([probe(), deadline]);
       } catch {
         // A dropped or stalled probe waits for the next backoff interval.
       } finally {
