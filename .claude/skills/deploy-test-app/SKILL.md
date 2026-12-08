@@ -29,6 +29,34 @@ Each deploy stages into a fresh
 (the two newest are kept) and records what went live in `last-deploy.json`
 in that directory. A full deploy takes 4–6 minutes, mostly the web UI build.
 
+## Test-app host (check or restart)
+
+A persistent host for the test app runs in tmux session `omni-test-app`
+(`tmux attach -t omni-test-app`; detach with Ctrl-b d) and follows
+`daniellok/kanban-team-ux` (details below).
+
+On each merge, within about a minute it redeploys the app from the new tip,
+waits for `verify` to pass, then restarts the host on that commit; a sync takes
+about two minutes. If the deploy fails, the host stays on the last good commit
+and the sync is retried after 15 minutes. A failed, rate-limited or hung fetch
+is logged and retried on the next poll without touching the host.
+
+Log: `~/.cache/omnigent-test-app-deploys/daniel-omni-test-app/watch/watch.log`
+(one line per event, with UTC time and SHA). To check, stop or restart it:
+
+```bash
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-status   # synced SHA, host online?
+tail -n 20 ~/.cache/omnigent-test-app-deploys/daniel-omni-test-app/watch/watch.log
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-stop     # stops watcher + host
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-start    # run from any checkout
+```
+
+Restart = `watch-stop` then `watch-start`. A merged change to these scripts
+needs no restart; the watcher reloads itself after syncing it.
+
+Don't deploy by hand while it runs unless you mean to: its next sync puts the
+app back on the branch tip.
+
 ## What it targets (pinned in the script)
 
 | Thing | Value |
@@ -118,12 +146,59 @@ app's bundle path, own resources attached, authenticated `GET /health`,
 and `project_ticket_stages` all true, `/` serving the SPA and its `/assets/`
 files, and `GET /v1/projects`.
 
-These are HTTP checks only. This repo's `CLAUDE.md` forbids browser
-verification (screenshots, Playwright) unless the owner explicitly asks for
-it in the current task, so don't add one on your own.
+These are HTTP checks only. The project mandate's Evidence rule (which
+overrides the repo's `CLAUDE.md` here) wants screenshots or a short demo of
+each UX change recorded on the deployed test app, saved on its ticket.
 
 The app URL is printed by `verify` and by
 `databricks apps get daniel-omni-test-app --profile ai-oss-ecosystem-integration-testing`.
+
+## Persistent host that tracks the integration branch
+
+Runner-side changes (agent instructions, bundled skills, harness code) only
+take effect on a host running that code. A watcher in tmux session
+`omni-test-app` keeps one host for the test app on the latest commit of
+`origin/daniellok/kanban-team-ux`, and redeploys the app to match:
+
+```bash
+# One-time: a dedicated, detached worktree with its own .venv
+git -C ~/omnigent-worktrees/kanban-team-ux worktree add --detach \
+    ~/omnigent-worktrees/kanban-team-ux-host origin/daniellok/kanban-team-ux
+(cd ~/omnigent-worktrees/kanban-team-ux-host && OMNIGENT_SKIP_WEB_UI=true uv sync --extra all \
+    && git checkout -- uv.lock)
+
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-start
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-status
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-stop
+tmux attach -t omni-test-app        # watch it live; detach with Ctrl-b d
+```
+
+What the watcher does:
+
+- Runs `OMNIGENT_WRAPPER_BYPASS=1 uv run --no-sync omni host --server <app URL>/`
+  from `~/omnigent-worktrees/kanban-team-ux-host`, like the owner's other hosts:
+  regular `~/.omnigent` state, so it signs in with the existing workspace
+  grant and adds only a per-server auth entry. It never runs `omni login`, so
+  the default server isn't changed; it logs an `ALERT` if the default server or
+  another server's auth entry changes.
+- Every 60 s fetches the branch. On a new commit it deploys the app from that
+  commit (`deploy --ref`, under the deploy lock, including `verify`), then
+  stops the host, checks the worktree out at the commit, runs `uv sync`, and
+  starts the host. The host keeps running the old code until the new app
+  build passes `verify`. A failed sync is logged and retried after 15 minutes.
+- Restarts the host if it exits, with backoff up to 5 minutes.
+- Logs each event with a UTC timestamp and SHA to
+  `~/.cache/omnigent-test-app-deploys/daniel-omni-test-app/watch/watch.log`;
+  each deploy's output goes to `watch/sync-logs/`.
+- Runs from a copy of these scripts in `watch/bin`, so moving the worktree
+  never changes its code mid-run. After a sync that changes these scripts, it
+  checks that the new copy loads, stops the host and restarts itself on it.
+
+Guards: the session must be `omni-test-app` (the owner's `omni`, `omni-app`
+and `omni-app-2` are refused), the worktree must be the dedicated detached
+one, the server is the app URL the pinned workspace reports, and the host's
+environment drops `OMNIGENT_*` and `CLAUDE*` variables inherited from an
+agent session; `watch-start` also runs it with the tmux server's environment. Never run `omni host enable` for it.
 
 ## First-time setup
 

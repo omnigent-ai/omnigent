@@ -353,6 +353,12 @@ from omnigent.version import VERSION
 
 # Harnesses whose sessions offer ``/rewind``.
 _REWIND_HARNESSES = frozenset({"claude-sdk", "claude-native"})
+
+#: The Lead's first message in a new project; the web's welcome card offers the same setup.
+PROJECT_LEAD_GREETING = (
+    "Hi, I'm this project's Lead. I can set up your team: I'll ask a few questions and show "
+    "you the plan before hiring anyone. Or just tell me what you'd like to work on."
+)
 # What a project member can't choose for a side chat of the owner's Lead or role: it runs
 # on the owner's host as the owner's session, with the source's agent and launch settings.
 _MEMBER_SIDE_CHAT_FIXED_FIELDS = frozenset(
@@ -1775,7 +1781,7 @@ def register_core_routes(
                         content=[
                             {
                                 "type": "output_text",
-                                "text": "Hello, what would you like to work on?",
+                                "text": PROJECT_LEAD_GREETING,
                             }
                         ],
                     ),

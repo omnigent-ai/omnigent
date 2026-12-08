@@ -9,7 +9,7 @@ import { useSessionAgent } from "@/hooks/useAgents";
 import type { Session } from "@/lib/types";
 import type * as SessionsModule from "@/lib/sessionsApi";
 import * as projectsApi from "@/lib/projectsApi";
-import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
+import { ApiError, getSessionSlim, sendUserMessage } from "@/lib/sessionsApi";
 import {
   clearSessionDrafts,
   getSessionDraft,
@@ -41,6 +41,12 @@ vi.mock("@/lib/projectsApi", () => ({
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsModule>()),
   getSessionSlim: vi.fn(),
+  sendUserMessage: vi.fn(async () => ({ queued: false })),
+}));
+const team = vi.hoisted(() => ({ data: undefined as { builtin: boolean }[] | undefined }));
+vi.mock("./useProjectIdentities", () => ({
+  projectIdentitiesKey: (projectId: string | null) => ["project-identities", projectId],
+  useProjectIdentities: () => ({ data: team.data }),
 }));
 vi.mock("@/hooks/useAgents", () => ({
   useSessionAgent: vi.fn(() => ({
@@ -135,25 +141,82 @@ beforeEach(() => {
   vi.mocked(getSessionSlim).mockImplementation(async () => fixture.session);
 });
 afterEach(() => {
+  team.data = undefined;
   cleanup();
   clients.splice(0).forEach((client) => client.clear());
   clearSessionDrafts();
 });
 
 describe("project Orchestrator navigation", () => {
-  it("offers ways to start an empty Lead chat, including setting up the project", async () => {
+  async function renderLeadIntro(fresh = true) {
     renderOrchestrator(<ProjectOrchestrator projectName="Shipping" onClose={vi.fn()} />);
     expect(await screen.findByLabelText("Existing session")).toHaveTextContent("lead");
     const presentation = vi.mocked(FullSessionChat).mock.calls.at(-1)?.[0].presentation;
-    const { unmount } = render(<div>{presentation?.header?.(true)}</div>);
-    const starters = screen.getByRole("group", { name: "Ways to start with the Lead" });
+    render(
+      <QueryClientProvider client={clients.at(-1)!}>
+        <MemoryRouter>
+          <div>{presentation?.header?.(fresh)}</div>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("welcomes the owner of a Lead-only team with setup first", async () => {
+    team.data = [{ builtin: true }];
+    await renderLeadIntro();
+    const card = await screen.findByTestId("lead-welcome-card");
+    expect(card).toHaveTextContent("Set up this project's team");
+    expect(card).toHaveTextContent("show you the plan before hiring anyone");
+    const others = within(card).getByRole("group", { name: "Other ways to start with the Lead" });
+    expect(
+      within(others)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Hire a team for…"]);
+    fireEvent.click(within(card).getByRole("button", { name: "Set up the team" }));
+    await waitFor(() =>
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead", LEAD_SETUP_REQUEST),
+    );
+  });
+
+  it.each([
+    ["the team has roles", () => (team.data = [{ builtin: true }, { builtin: false }])],
+    [
+      "the viewer isn't the owner",
+      () => {
+        team.data = [{ builtin: true }];
+        vi.mocked(projectsApi.getProject).mockResolvedValue({
+          id: "project",
+          name: "Shipping",
+          main_session_id: "lead",
+          main_session_state: "active",
+          shared: true,
+        });
+      },
+    ],
+  ])("keeps the plain starters when %s", async (_case, arrange) => {
+    arrange();
+    await renderLeadIntro();
+    expect(
+      await screen.findByRole("group", { name: "Ways to start with the Lead" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("lead-welcome-card")).toBeNull();
+  });
+
+  it("drops the welcome once the person has written", async () => {
+    team.data = [{ builtin: true }];
+    await renderLeadIntro(false);
+    expect(screen.queryByTestId("lead-welcome-card")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Ways to start with the Lead" })).toBeNull();
+  });
+
+  it("offers ways to start an empty Lead chat, including setting up the project", async () => {
+    await renderLeadIntro();
+    const starters = await screen.findByRole("group", { name: "Ways to start with the Lead" });
     fireEvent.click(within(starters).getByRole("button", { name: "Set up this project" }));
     expect(getSessionDraft("lead")?.text).toBe(LEAD_SETUP_REQUEST);
     fireEvent.click(within(starters).getByRole("button", { name: "Hire a team for…" }));
     expect(getSessionDraft("lead")?.text).toBe("Hire a team for ");
-    unmount();
-    render(<div>{presentation?.header?.(false)}</div>);
-    expect(screen.queryByRole("group", { name: "Ways to start with the Lead" })).toBeNull();
   });
 
   it("uses the saved session and shared composer in a closable panel with a full-session link", async () => {

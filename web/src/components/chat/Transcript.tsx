@@ -18,6 +18,7 @@ import { hasCommandModifier } from "@/lib/hotkeys";
 import { isSystemUserContent, parseSystemMessage } from "@/lib/systemMessage";
 import { isTerminalCommandInput, isTextBlock } from "@/lib/blocks";
 import {
+  awaitingFirstMessage,
   type Bubble,
   type BubbleCache,
   buildBubbles,
@@ -456,7 +457,7 @@ function TranscriptImpl({
               "pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top)-0.75rem)]",
           )}
         >
-          {presentation?.header?.(display.bubbles.length === 0)}
+          {presentation?.header?.(awaitingFirstMessage(display.bubbles))}
         </div>
       )}
       {/* Wrapper div gives us a ref to scope the SelectionPopup to the

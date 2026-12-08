@@ -2058,3 +2058,11 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
   }
   return false;
 }
+
+/**
+ * Whether the person hasn't written yet. A new project Lead's transcript opens with a
+ * seeded greeting, so it counts as fresh until the first user message.
+ */
+export function awaitingFirstMessage(bubbles: readonly Bubble[]): boolean {
+  return !bubbles.some((bubble) => bubble.kind === "user");
+}

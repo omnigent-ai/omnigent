@@ -35,6 +35,7 @@ from omnigent.server.project_status_cache import project_status_cache
 from omnigent.server.project_ticket_notifications import ProjectTicketNotifications
 from omnigent.server.routes import project_tickets as ticket_routes
 from omnigent.server.routes.sessions import routes_core
+from omnigent.server.routes.sessions.routes_core import PROJECT_LEAD_GREETING
 from omnigent.server.sharing_settings import DefaultPublicSessions
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
@@ -99,9 +100,10 @@ async def test_project_creation_has_one_normal_main_session(project_client, db_u
     assert greeting["type"] == "message"
     assert greeting["status"] == "completed"
     assert greeting["data"]["role"] == "assistant"
-    assert greeting["data"]["content"] == [
-        {"type": "output_text", "text": "Hello, what would you like to work on?"}
-    ]
+    assert greeting["data"]["content"] == [{"type": "output_text", "text": PROJECT_LEAD_GREETING}]
+    # The greeting offers the setup the Lead chat's welcome card leads with.
+    assert "set up your team" in PROJECT_LEAD_GREETING
+    assert "show you the plan before hiring anyone" in PROJECT_LEAD_GREETING
     stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert stored.kind == "default"
     # The Lead starts in its harness's auto mode, named so the host's settings can't skip
@@ -313,9 +315,7 @@ async def test_existing_project_initializes_main_through_ordinary_sessions(
     session = (await project_client.get(f"/v1/sessions/{session_id}")).json()
     assert session["title"] == "Lead"
     assert len(session["items"]) == 1
-    assert session["items"][0]["data"]["content"][0]["text"] == (
-        "Hello, what would you like to work on?"
-    )
+    assert session["items"][0]["data"]["content"][0]["text"] == (PROJECT_LEAD_GREETING)
     assert len(SqlAlchemyConversationStore(db_uri).list_conversations().data) == 1
 
 

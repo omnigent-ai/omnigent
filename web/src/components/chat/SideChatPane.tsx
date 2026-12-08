@@ -20,6 +20,7 @@ import { getCurrentAuthorId } from "@/lib/identity";
 import { cn } from "@/lib/utils";
 import { foldBackgroundTurns } from "@/lib/backgroundTurns";
 import {
+  awaitingFirstMessage,
   type Bubble,
   type BubbleCache,
   buildBubbles,
@@ -595,6 +596,8 @@ export function SideChatPane({
     !showsBackgroundTasks;
   const showsList =
     !loadFailed && !(fullSession && loadingConversation && bubbles.length === 0) && !isEmpty;
+  // A new project Lead opens with a seeded greeting, so ways to start stay until the person writes.
+  const awaitingFirst = !loadFailed && !loadingConversation && awaitingFirstMessage(bubbles);
   // A reply's markdown can grow after the render that changed it (streaming
   // updates commit in a transition), so follow the list's size too.
   useEffect(() => {
@@ -646,7 +649,7 @@ export function SideChatPane({
               className="shrink-0"
               style={transcriptTopInset ? { paddingTop: transcriptTopInset } : undefined}
             >
-              {presentation.header(isEmpty)}
+              {presentation.header(awaitingFirst)}
             </div>
           )}
           <div ref={setTranscriptContainer} className="relative flex min-h-0 flex-1 flex-col">
