@@ -67,7 +67,7 @@ async def manager(make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_p
     # Parallel privacy cases must never write another test's or the developer's policy.
     assert resolve_default_public_sessions_path().resolve().is_relative_to(tmp_path.resolve())
     write_default_public_sessions_override(DefaultPublicSessions.OFF)
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app, client, project, _ = await make("factory,two_plane", opted_in=True, people=True)
     factory = app.state.factory
     conversations = factory.conversation_store
     router = factory.live_router_session(factory.project(project)).id
@@ -373,7 +373,11 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
     assert project is not None
     state.scheduled_task_dispatch_enabled = True
     state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "-factory" if scope == "deployment" else "factory"}
+        {
+            "OMNIGENT_FEATURES": "two_plane,-factory"
+            if scope == "deployment"
+            else "factory,two_plane"
+        }
     )
     state.factory_beta_ready = scope != "not-ready"
     if scope == "project":
@@ -437,7 +441,7 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
         else:
             assert env.launched[-1][0] == task_id and not _beta_reads(statements)
             env.launched.clear()
-    state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory,two_plane"})
     state.factory_beta_ready = True
     SqlAlchemyFactorySettingsStore(env.db_uri).update(
         env.project, actor_user_id=ALICE, changes={"enabled": True}
@@ -1015,7 +1019,7 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
 
     env = manager
     env.app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "factory,factory_forwarded_turn_caps"}
+        {"OMNIGENT_FEATURES": "factory,two_plane,factory_forwarded_turn_caps"}
     )
     _with_tools(env.client, env.db_uri)
     ticket = await env.client.post(
@@ -1056,3 +1060,38 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
         assert refused.status_code == 403, refused.text
     finally:
         await runner.aclose()
+
+
+@pytest.mark.parametrize("gate", ["factory", "two_plane"])
+@pytest.mark.parametrize("source_kind", ["marked", "legacy", "ordinary", "missing-task"])
+async def test_closed_forwarding_gates_keep_legacy_manager_restrictions(
+    manager: Any, gate: str, source_kind: str
+) -> None:
+    # Unmarked managers and ordinary scheduled sessions need the same bounded task read.
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.session_orchestration import peer_message_context
+
+    env = manager
+    if source_kind == "marked":
+        env.conversations.set_labels(env.source, {TARGET_LABEL: f"{env.project}:{env.binding}"})
+    else:
+        env.conversations.delete_label(env.source, TARGET_LABEL)
+        if source_kind == "ordinary":
+            env.tasks.update(env.task_id, prompt="Ordinary scheduled work")
+        elif source_kind == "missing-task":
+            env.conversations.set_labels(env.source, {ORIGIN_LABEL: uuid.uuid4().hex})
+    source = env.conversations.get_conversation(env.source)
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "two_plane,-factory" if gate == "factory" else "factory"}
+    )
+    with recorded_statements(engines=[get_or_create_engine(env.db_uri), env.beta._engine]) as sql:
+        if source_kind in {"marked", "legacy"}:
+            with pytest.raises(OmnigentError) as error:
+                peer_message_context(env.app.state, source, env.router)
+            assert error.value.code == ErrorCode.FORBIDDEN
+        else:
+            assert peer_message_context(env.app.state, source, env.router) is None
+    queries = [statement for statement in sql if statement.lstrip().upper().startswith("SELECT")]
+    assert len(queries) == int(source_kind != "marked")
+    assert all("scheduled_tasks" in statement for statement in queries)
+    assert not _beta_reads(sql)

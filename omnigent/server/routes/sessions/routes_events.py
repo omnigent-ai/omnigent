@@ -127,6 +127,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
+from omnigent.server.feature_flags import two_plane_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
@@ -1252,6 +1253,8 @@ def register_events_routes(
 
         manager_alias = session_id in SESSION_MESSAGE_ROUTER_ALIASES
         if manager_alias:
+            if not two_plane_enabled(request.app.state.feature_flags):
+                raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)
             if isinstance(body, list) or body.type != "session_message":
                 raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)
             from omnigent.server.session_orchestration import resolve_manager_router_alias

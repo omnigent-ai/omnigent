@@ -2978,6 +2978,7 @@ def test_server_command_keeps_explicit_port_bound_through_startup(
     fail_startup: bool,
 ) -> None:
     """No competing listener can take the port during app initialization."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "two_plane")
     import socket
 
     import uvicorn
@@ -8567,3 +8568,41 @@ def test_runner_online_map_keys_status_by_runner_host(
 
     assert result == {"runner_a": True, "runner_b": True, "runner_c": True}
     assert seen == {"runner_a": "host_1", "runner_b": "host_2", "runner_c": None}
+
+
+@pytest.mark.parametrize("path", ["bind", "handoff", "adopt"])
+def test_listener_gate_is_read_at_each_launch(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Real sockets and child arguments expose early listening and leaked descriptor handoffs.
+    import socket
+
+    from omnigent.cli import _bind_server_listener
+    from omnigent.server_listener import spawn_server_process
+
+    for enabled in (False, True):
+        monkeypatch.setenv("OMNIGENT_FEATURES", "two_plane" if enabled else "")
+        if path == "bind":
+            with _bind_server_listener("127.0.0.1", 0) as listener:
+                assert (
+                    bool(listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)) is enabled
+                )
+        elif path == "handoff":
+            with socket.create_server(("127.0.0.1", 0)) as listener:
+                descriptor = listener.fileno()
+                child = spawn_server_process(
+                    [sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))"],
+                    listener=listener,
+                    stdout=subprocess.PIPE,
+                )
+                output, _ = child.communicate(timeout=5)
+                assert child.returncode == 0
+                import json
+
+                assert json.loads(output) == (["--listen-fd", str(descriptor)] if enabled else [])
+        else:
+            result = CliRunner().invoke(cli, ["server", "--listen-fd", "-1"])
+            assert result.exit_code == 2
+            assert (
+                "Invalid inherited server listener descriptor"
+                if enabled
+                else "Inherited listeners require the two_plane feature"
+            ) in result.output

@@ -139,6 +139,7 @@ def _failed_receipt_write(
     "scenario",
     [
         "alert",
+        "local-gate-off",
         "restart",
         "receipt-retry",
         "router-replaced-empty",
@@ -198,9 +199,18 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
     app = SimpleNamespace(
         state=SimpleNamespace(
             host_sharded=True,
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
+            feature_flags=resolve_feature_flags(
+                {
+                    "OMNIGENT_FEATURES": "factory"
+                    if scenario == "local-gate-off"
+                    else "factory,two_plane"
+                }
+            ),
         )
     )
+    if scenario == "local-gate-off":
+        # ID-only callers still deliver locally when remote delivery is disabled.
+        app.state.tunnel_registry = {f"router-{workspace}": object() for workspace in (0, 41)}
     delivery = InProcessTurnDelivery(app, inputs)
     now = [0.0]
     replacements = {}

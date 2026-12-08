@@ -28,7 +28,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
-from omnigent.server.feature_flags import factory_may_be_enabled
+from omnigent.server.feature_flags import factory_may_be_enabled, two_plane_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -312,6 +312,7 @@ async def deliver_turn_result(
         if not (
             getattr(app.state, "host_sharded", False)
             and flags is not None
+            and two_plane_enabled(flags)
             and factory_may_be_enabled(flags)
         ):
             return None

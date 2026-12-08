@@ -87,6 +87,7 @@ from omnigent.process_logging import (
     process_log_dir_reference,
 )
 from omnigent.remote_launch import REMOTE_LAUNCH_MESSAGE
+from omnigent.server.feature_flags import resolve_feature_flags, two_plane_enabled
 from omnigent.session_host import set_session_host
 from omnigent.spec import load as load_spec
 from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
@@ -2430,7 +2431,7 @@ def _chat_local(
         all_skills = _merge_host_skills(agent_spec, spec_path)
         with (
             socket.create_server(("127.0.0.1", 0))
-            if os.name == "posix"
+            if os.name == "posix" and two_plane_enabled(resolve_feature_flags())
             else contextlib.nullcontext()
         ) as listener:
             port = int(listener.getsockname()[1]) if listener is not None else _find_free_port()
@@ -2504,7 +2505,7 @@ def _run_local_headless_prompt(
         agent_name = _extract_agent_name(spec_path)
         with (
             socket.create_server(("127.0.0.1", 0))
-            if os.name == "posix"
+            if os.name == "posix" and two_plane_enabled(resolve_feature_flags())
             else contextlib.nullcontext()
         ) as listener:
             port = int(listener.getsockname()[1]) if listener is not None else _find_free_port()

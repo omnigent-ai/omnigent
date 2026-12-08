@@ -48,9 +48,12 @@ def test_hosts_advertise_long_session_messages():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias", ["lead", "orchestrator"])
 @pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
 async def test_message_alias_is_resolved_by_server_and_preserves_unsupported_result(
-    alias, registered
+    alias, registered, enabled, monkeypatch
 ):
+    # Closed aliases must never send a request; the same path works once enabled.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "two_plane" if enabled else "")
     requests = []
     invalid = "Provide a valid session_id (UUID or numeric managed ID)"
 
@@ -71,6 +74,10 @@ async def test_message_alias_is_resolved_by_server_and_preserves_unsupported_res
                 conversation_id="manager",
             )
         )
+    if not enabled:
+        assert requests == []
+        assert result == {"error": invalid, "delivery": "refused"}
+        return
     assert [str(request.url) for request in requests] == [
         f"http://server/v1/sessions/{alias}/events"
     ]
@@ -82,14 +89,18 @@ async def test_message_alias_is_resolved_by_server_and_preserves_unsupported_res
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias", ["lead", "orchestrator"])
-async def test_alias_routing_refusal_retries_without_caching_a_destination(alias):
+async def test_alias_routing_refusal_retries_without_caching_a_destination(alias, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_FEATURES", "two_plane")
     from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 
     requests = []
+    close_gate_on_refusal = False
 
     def respond(request):
         requests.append((str(request.url), request.headers.get(OMNIGENT_SLICE_KEY_HEADER)))
         if len(requests) % 2:
+            if close_gate_on_refusal:
+                monkeypatch.setenv("OMNIGENT_FEATURES", "")
             return httpx.Response(
                 400, json={"error": {"code": "wrong_replica", "slice_key": "router-host"}}
             )
@@ -99,6 +110,13 @@ async def test_alias_routing_refusal_retries_without_caching_a_destination(alias
         transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
         base_url="http://server",
     ) as client:
+        # The same transport leaves a closed-gate refusal alone, then retries once enabled.
+        monkeypatch.setenv("OMNIGENT_FEATURES", "")
+        response = await client.post(f"/v1/sessions/{alias}/events", json={})
+        assert response.status_code == 400
+        assert requests == [(f"http://server/v1/sessions/{alias}/events", None)]
+        requests.clear()
+        monkeypatch.setenv("OMNIGENT_FEATURES", "two_plane")
         for _ in range(2):
             result = json.loads(
                 await execute_tool(
@@ -109,10 +127,15 @@ async def test_alias_routing_refusal_retries_without_caching_a_destination(alias
                 )
             )
             assert result == {"queued": True}
-    assert requests == [
-        (f"http://server/v1/sessions/{alias}/events", key)
-        for key in (None, "router-host", None, "router-host")
-    ]
+        assert requests == [
+            (f"http://server/v1/sessions/{alias}/events", key)
+            for key in (None, "router-host", None, "router-host")
+        ]
+        requests.clear()
+        close_gate_on_refusal = True
+        response = await client.post(f"/v1/sessions/{alias}/events", json={})
+        assert response.status_code == 400
+        assert requests == [(f"http://server/v1/sessions/{alias}/events", None)]
 
 
 def test_create_schema_exposes_project_name_and_permission_mode():

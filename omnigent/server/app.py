@@ -134,6 +134,7 @@ from omnigent.server.feature_flags import (
     FeatureFlags,
     deployment_gate_enabled,
     factory_enabled,
+    factory_may_be_enabled,
     harness_install_enabled,
     resolve_feature_flags,
     two_plane_enabled,
@@ -3020,7 +3021,7 @@ def create_app(
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
-    from omnigent.server.startup_inputs import ManagedStartupInputs
+    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
@@ -3059,6 +3060,18 @@ def create_app(
             # A saved turn records only its user, whose own level the tools then use.
             _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
             return False
+        if not factory_may_be_enabled(app.state.feature_flags):
+            return False
+        if not two_plane_enabled(app.state.feature_flags):
+            return await deliver_turn(
+                app,
+                factory_inputs,
+                session,
+                text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+            )
         delivery: TurnDelivery = app.state.turn_delivery
         return await delivery.deliver(
             session.id,

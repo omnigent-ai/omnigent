@@ -22,6 +22,7 @@ from omnigent.planes.api import (
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
+from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 from omnigent.stores import ConversationStore
@@ -103,6 +104,8 @@ class InProcessTurnDelivery:
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
+            return False
+        if not factory_may_be_enabled(self._app.state.feature_flags):
             return False
         conv = await asyncio.to_thread(
             self._inputs.conversations.get_conversation, session_id, label_keys=request.label_keys

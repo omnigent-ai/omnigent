@@ -927,3 +927,68 @@ async def test_a_cancelled_withdrawal_still_reports_each_committed_removal(
             if dialect != "sqlite":
                 engine.dispose()
             await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["delivery", "peer", "alias"])
+async def test_two_plane_off_boundaries_keep_the_legacy_budget(
+    db_uri: str, tmp_path: Path, path: str
+) -> None:
+    # A real-store grid catches extra reads without dropping ID-only local callers.
+    import asyncio
+
+    from fastapi import Request
+
+    from omnigent.server.session_orchestration import (
+        peer_message_context,
+        resolve_manager_router_alias,
+    )
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    app = _app(db_uri, tmp_path, "factory")
+    inputs = app.state.session_inputs
+    store = app.state.factory.conversation_store
+    source = store.create_conversation(
+        project_id=PROJECT,
+        labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "b" * 32},
+    )
+    request = TurnDeliveryRequest(
+        workspace_id=current_workspace_id(),
+        project_id=PROJECT,
+        stable_id="c" * 32,
+        text="Closed plane",
+        user_id=None,
+    )
+    with recorded_statements(db_uri) as identity_statements:
+        store.get_conversation(source.id)
+    identity_queries = [
+        sql for sql in identity_statements if sql.lstrip().upper().startswith("SELECT")
+    ]
+    loop = asyncio.get_running_loop()
+    before = (len(asyncio.all_tasks()), len(getattr(loop, "_scheduled", ())))
+    try:
+        with recorded_statements(db_uri) as statements:
+            if path == "delivery":
+                assert (
+                    await InProcessTurnDelivery(app, inputs).deliver(source.id, request) is False
+                )
+            elif path == "peer":
+                assert peer_message_context(app.state, source, "d" * 32) is None
+            else:
+                context = Request({"type": "http", "app": app, "headers": []})
+                with pytest.raises(OmnigentError) as error:
+                    resolve_manager_router_alias(context, None, store, None)
+                assert error.value.code == ErrorCode.INVALID_INPUT
+        if path == "delivery":
+            queries = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+            assert queries == identity_queries
+        else:
+            assert statements == []
+        assert before == (len(asyncio.all_tasks()), len(getattr(loop, "_scheduled", ())))
+        if path == "delivery":
+            app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY, Feature.TWO_PLANE}))
+            with recorded_statements(db_uri) as enabled_statements:
+                await InProcessTurnDelivery(app, inputs).deliver(source.id, request)
+            assert any("conversations" in sql for sql in enabled_statements)
+    finally:
+        app.state.factory.close()

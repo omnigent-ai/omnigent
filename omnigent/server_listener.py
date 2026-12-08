@@ -11,13 +11,15 @@ from typing import Any
 
 import click
 
+from omnigent.server.feature_flags import resolve_feature_flags, two_plane_enabled
+
 
 def spawn_server_process(
     argv: Sequence[str], *, listener: socket.socket | None = None, **kwargs: Any
 ) -> subprocess.Popen[bytes]:
     """Spawn a server, optionally handing it a listener the caller still owns."""
-    if os.name != "posix" or listener is None:
-        # Windows keeps the existing pick-then-bind behavior.
+    if os.name != "posix" or listener is None or not two_plane_enabled(resolve_feature_flags()):
+        # Disabled handoffs and Windows keep the existing pick-then-bind behavior.
         if listener is not None:
             listener.close()
         return subprocess.Popen(argv, **kwargs)

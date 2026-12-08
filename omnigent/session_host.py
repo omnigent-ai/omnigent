@@ -14,6 +14,7 @@ from omnigent.cli_auth import (
     databricks_request_headers,
 )
 from omnigent.factory.slack_manager_routing import route_manager_setup
+from omnigent.server.feature_flags import resolve_feature_flags, two_plane_enabled
 from omnigent.util.uuid import uuid_to_bytes
 
 # Local httpx metadata naming the host a request was addressed to; never sent as a header.
@@ -256,15 +257,24 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
             return await self._send(request)
         session_id = _session_key(route)
         if session_id is None:
-            if request.method == "POST" and unquote(route) in (
-                "/lead/events",
-                "/orchestrator/events",
+            if (
+                request.method == "POST"
+                and unquote(route)
+                in (
+                    "/lead/events",
+                    "/orchestrator/events",
+                )
+                and two_plane_enabled(resolve_feature_flags())
             ):
                 # The server resolves each manager alias. Retry only an explicit
                 # routing refusal, and never cache an alias across projects.
                 response = await self._send(request)
                 refusal = await _wrong_replica_refusal(response)
-                if refusal is not None and "slice_key" in refusal:
+                if (
+                    refusal is not None
+                    and "slice_key" in refusal
+                    and two_plane_enabled(resolve_feature_flags())
+                ):
                     named = refusal["slice_key"]
                     if isinstance(named, str) or named is None:
                         await response.aclose()

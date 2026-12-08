@@ -13,7 +13,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, two_plane_enabled
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
 from omnigent.server.sharing_settings import peer_session_messaging_enabled
@@ -305,6 +305,7 @@ def peer_message_context(
         source,
         target_id,
         input_available=input_available,
+        forwarding_enabled=two_plane_enabled(state.feature_flags),
     )
 
 
@@ -317,6 +318,8 @@ def resolve_manager_router_alias(
     """Resolve the messaging alias only for a verified, associated private manager."""
     from omnigent.factory.session_messaging import forwarding_destination
 
+    if not two_plane_enabled(request.app.state.feature_flags):
+        raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)
     if not peer_session_messaging_enabled(request.app.state.feature_flags):
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
     source = require_orchestration_source(request, user_id, conversations, permissions)

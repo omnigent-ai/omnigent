@@ -588,7 +588,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
 
     monkeypatch.setattr(FactoryNotifications, "_run", idle)
     app = _app(db_uri, tmp_path, "")
-    app.state.feature_flags = OwnerFlags()
+    app.state.feature_flags = OwnerFlags(frozenset({Feature.TWO_PLANE}))
     app.state.factory_background_gate = True
     async with app.router.lifespan_context(app):
         await asyncio.sleep(0)
@@ -653,7 +653,9 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             "notification_batch" not in event.payload
             for event in factory.tickets.list_events(project_id, ticket.id).items
         )
-        app.state.feature_flags = OwnerFlags(frozenset({Feature.FACTORY_DIGEST_WRITES}))
+        app.state.feature_flags = OwnerFlags(
+            frozenset({Feature.FACTORY_DIGEST_WRITES, Feature.TWO_PLANE})
+        )
         await worker.run_pass()
         mention_handoff, creation_digest = delivered
         assert mention_handoff[:2] == (session.id, None)

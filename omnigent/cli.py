@@ -130,6 +130,7 @@ from omnigent.process_logging import (
     env_truthy,
     process_log_dir_reference,
 )
+from omnigent.server.feature_flags import resolve_feature_flags, two_plane_enabled
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.server_url import ServerUrl, format_host_port
 from omnigent.util.server_url import org_id_from_url as _org_id_from_url
@@ -4750,7 +4751,9 @@ def _adopt_cli_runner_process(proc: subprocess.Popen[bytes]) -> None:
 @contextlib.contextmanager
 def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     """
-    Bind and listen before app startup, retaining the socket until the server exits.
+    Bind before app startup, retaining the socket until the server exits.
+
+    With two_plane enabled, also listen immediately to reserve the port exclusively.
 
     Mirrors uvicorn's TCP bind shape closely enough for CLI preflight:
     IPv6 is selected when the host contains ``":"``, and
@@ -4768,7 +4771,8 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
         try:
             listener.bind((host, port))
             # Match uvicorn's default backlog while making the port exclusive during startup.
-            listener.listen(2048)
+            if two_plane_enabled(resolve_feature_flags()):
+                listener.listen(2048)
         except OSError as exc:
             reason = exc.strerror or str(exc)
             raise click.ClickException(
@@ -5009,6 +5013,8 @@ def server(
 
     listener = None
     if listen_fd is not None and (two_process or not background):
+        if not two_plane_enabled(resolve_feature_flags()):
+            raise click.UsageError("Inherited listeners require the two_plane feature")
         from omnigent.server_listener import inherited_server_listener
 
         listener = ctx.with_resource(inherited_server_listener(listen_fd))
@@ -5278,7 +5284,7 @@ def server(
     space_location = _space_location(cfg, config_path)
     # With spaces off the store does no cleanup and touches nothing until a deleted account
     # notes its spaces' cleanup, which waits until spaces are on again.
-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+    from omnigent.server.feature_flags import Feature
 
     space_store = LocalSpaceStore(
         space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)

@@ -172,7 +172,9 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             hosts = HostStore(db_uri)
             elsewhere.state.host_store = hosts
             elsewhere.state.host_sharded = True
-            elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+            elsewhere.state.feature_flags = FeatureFlags(
+                frozenset({Feature.FACTORY, Feature.TWO_PLANE})
+            )
             # Nothing live still leaves the turn with its caller.
             assert (
                 await deliver_turn(
@@ -196,18 +198,29 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                 "runner_last_seen" in sql or "hosts" in sql for sql in single_server_statements
             )
             elsewhere.state.host_sharded = True
-            elsewhere.state.feature_flags = FeatureFlags()
-            with recorded_statements(db_uri) as off_statements:
-                assert (
-                    await deliver_turn(
-                        elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+            # Each closed gate retains only the old stable-id read, with no remote wake.
+            for enabled in (
+                frozenset(),
+                frozenset({Feature.FACTORY}),
+                frozenset({Feature.TWO_PLANE}),
+            ):
+                elsewhere.state.feature_flags = FeatureFlags(enabled)
+                with recorded_statements(db_uri) as off_statements:
+                    assert (
+                        await deliver_turn(
+                            elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                        )
+                        is None
                     )
-                    is None
-                )
-            # Flag off keeps the existing saved-input lookup, without liveness reads.
-            assert not any("runner_last_seen" in sql or "hosts" in sql for sql in off_statements)
-            assert conversations.get_item(session.id, "9" * 32) is None
-            elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+                queries = [
+                    sql for sql in off_statements if sql.lstrip().upper().startswith("SELECT")
+                ]
+                assert len(queries) == 1 and "conversation_items" in queries[0]
+                assert not inputs._drains
+                assert conversations.get_item(session.id, "9" * 32) is None
+            elsewhere.state.feature_flags = FeatureFlags(
+                frozenset({Feature.FACTORY, Feature.TWO_PLANE})
+            )
             for _ in range(2):
                 assert await deliver_turn(
                     elsewhere,
