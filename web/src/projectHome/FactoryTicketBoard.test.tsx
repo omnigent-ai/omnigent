@@ -8559,6 +8559,10 @@ describe("Rules contents", () => {
       setLevel(LEVEL_MANAGE);
       expect(await within(rules).findByRole("button", { name: "Edit access" })).toBeVisible();
       expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
+      await Promise.all([
+        within(rules).findByText("Synthetic helper"),
+        within(rules).findByText(/second@example.test/),
+      ]);
     }
     if ("denial" in row || (manager && editing)) {
       refused = true;
