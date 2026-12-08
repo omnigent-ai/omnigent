@@ -32188,7 +32188,7 @@
         ]
       },
       "put": {
-        "description": "Share a space with a user or group at Can view, Can edit or Can manage.\n\nReplaces an existing grant, or keeps a higher one with `ensure_minimum`.\nAuto-creates the grantee user if they don't exist yet.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent, the sharing policy, a server that cannot share spaces or a caller who cannot manage it; 400 for an empty or over-long ID, the owner, `__public__` or the local user.",
+        "description": "Share a space with a user or group at Can view, Can edit or Can manage.\n\nReplaces an existing grant, or keeps a higher one with `ensure_minimum`.\nAuto-creates the grantee user if they don't exist yet.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent, the sharing policy, a server that cannot share spaces (including while the `space_sharing` feature is off) or a caller who cannot manage it; 400 for an empty or over-long ID, the owner, `__public__` or the local user.",
         "operationId": "grant_space_permission_v1_spaces__space_id__permissions_put",
         "parameters": [
           {
