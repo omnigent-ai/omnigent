@@ -26,9 +26,18 @@ def is_kind_id(value: str) -> bool:
 
 
 def project_kinds(config: Mapping[str, Any]) -> frozenset[str]:
-    """Effective validated kind IDs; invalid stored rules project no kind."""
+    """Validated rule kinds, or the exact legacy allowlist when rules are absent."""
     # The policy validator imports this module's identifier rules.
     from omnigent.factory.project_settings import factory_settings
     from omnigent.factory.work_rules import project_work_rules
 
-    return frozenset(kind.id for kind in project_work_rules(factory_settings(config)).kinds)
+    settings = factory_settings(config)
+    if "work_rules" in settings:
+        return frozenset(kind.id for kind in project_work_rules(settings).kinds)
+    values = settings.get("kinds", DEFAULT_KINDS)
+    if not isinstance(values, (list, tuple)):
+        return frozenset()
+    identifiers = (value.get("id") if isinstance(value, Mapping) else value for value in values)
+    return frozenset(
+        value for value in identifiers if isinstance(value, str) and is_kind_id(value)
+    )

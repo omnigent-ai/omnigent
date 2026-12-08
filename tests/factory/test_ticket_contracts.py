@@ -511,6 +511,7 @@ def test_singleton_recipient_on_retry(
         ("bug", None, "bug"),
         ("private prose", None, None),
         ("private prose", ["private prose"], None),
+        ("bug", ["private prose"], None),
         ("Bug", None, None),
         (" bug ", None, None),
         ("a" * 65, None, None),
