@@ -22,6 +22,8 @@ from omnigent.terminals.file_staging import (
     check_staging_anchor,
     staging_area_for,
 )
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 
 KEY = "omnigent-terminal-ab12cd"
 _BWRAP = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
@@ -664,9 +666,10 @@ async def test_the_sweeper_sweeps_at_start_and_keeps_going(
             TerminalRegistry(), data_dir=anchor, interval_s=0.01
         )
     )
-    while len(sweeps) < 2:
-        await asyncio.sleep(0.01)
-    task.cancel()
+    try:
+        await poll_until_async(lambda: len(sweeps) >= 2, timeout_s=budget(5), interval_s=0.01)
+    finally:
+        task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 

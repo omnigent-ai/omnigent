@@ -276,18 +276,6 @@ async def test_requires_a_length(runner: list[httpx.Request]) -> None:
     assert runner == []
 
 
-@pytest.mark.asyncio
-async def test_refuses_a_declared_length_over_the_cap(runner: list[httpx.Request]) -> None:
-    resp = await _post(
-        _app(),
-        _never_read(),
-        headers={**_headers(), "Content-Length": str(TERMINAL_FILE_MAX_BYTES + 1)},
-    )
-
-    assert resp.status_code == 413
-    assert runner == []
-
-
 _TEN_MIB = 10 * 1024 * 1024
 
 
@@ -315,21 +303,23 @@ async def test_takes_a_file_of_exactly_ten_mib_and_refuses_one_byte_more(
 
 
 @pytest.mark.asyncio
-async def test_a_text_file_gets_the_composers_smaller_text_cap(
+async def test_a_type_the_composer_caps_lower_keeps_its_lower_cap(
     runner: list[httpx.Request],
 ) -> None:
     from omnigent.runtime.content_resolver import attachment_upload_limit
 
-    text_cap = attachment_upload_limit("text/plain")
-    assert text_cap is not None and text_cap <= TERMINAL_FILE_MAX_BYTES
+    svg_cap = attachment_upload_limit("image/svg+xml")
+    # Under the terminal's own cap, so only the type's cap can refuse this one.
+    assert svg_cap is not None and svg_cap + 1 < TERMINAL_FILE_MAX_BYTES
 
     resp = await _post(
         _app(),
         _never_read(),
-        headers={**_headers("notes.txt"), "Content-Length": str(text_cap + 1)},
+        headers={**_headers("drawing.svg"), "Content-Length": str(svg_cap + 1)},
     )
 
     assert resp.status_code == 413
+    assert runner == []
 
 
 @pytest.mark.asyncio
@@ -514,6 +504,8 @@ async def test_a_data_dir_staging_would_refuse_is_refused_at_the_probe(
     # Refused before the body, as the write would be; nothing is staged.
     assert resp.status_code == 409
     assert resp.json()["detail"]["code"] == "unsafe_anchor"
+    # It says what to fix, without naming any path.
+    assert "writable only by you" in resp.json()["detail"]["message"]
     assert [request.method for request in runner] == ["GET"]
     assert not (data_dir / STAGING_DIRNAME).exists()
 
@@ -600,7 +592,7 @@ async def tunnel(
 
 
 @pytest.mark.asyncio
-async def test_a_file_at_the_cap_crosses_the_real_tunnel_framing_under_300_mb(
+async def test_a_file_at_the_cap_crosses_the_real_tunnel_framing_in_about_six_copies(
     tunnel: _TunnelSocket,
 ) -> None:
     content = b"\x89PNG" + b"x" * (TERMINAL_FILE_MAX_BYTES - 4)
@@ -626,8 +618,9 @@ async def test_a_file_at_the_cap_crosses_the_real_tunnel_framing_under_300_mb(
     assert probe < 64 * 1024
     assert sent < RUNNER_TUNNEL_MAX_MESSAGE_BYTES
     assert sent - math.ceil(len(content) / 3) * 4 < 64 * 1024
-    # The buffer, its base64 body, and the frame JSON with its escaped copy: ~290 MB at the cap.
-    assert peak - baseline < 300 * 1024 * 1024, peak - baseline
+    # About six copies at the peak: the body and its bytes, then the base64, the frame JSON
+    # and its escaped copy, a third larger each. About 61 MB at the cap.
+    assert peak - baseline < 7 * len(content), peak - baseline
 
 
 class _UnroutableRouter:
