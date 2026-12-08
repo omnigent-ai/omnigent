@@ -16,21 +16,6 @@ def _luminance(rgb: str) -> float:
     return 0.2126 * red + 0.7152 * green + 0.0722 * blue
 
 
-def _canvas_background(page: Page) -> str:
-    """The color the document paints wherever the boot splash is not drawn yet."""
-    styles = page.evaluate(
-        """() => ({
-          html: getComputedStyle(document.documentElement).backgroundColor,
-          body: getComputedStyle(document.body).backgroundColor,
-          scheme: getComputedStyle(document.documentElement).colorScheme,
-        })"""
-    )
-    for color in (styles["html"], styles["body"]):
-        if color not in ("transparent", "rgba(0, 0, 0, 0)"):
-            return color
-    return "rgb(0, 0, 0)" if "dark" in styles["scheme"] else "rgb(255, 255, 255)"
-
-
 def test_dark_mode_page_background_is_dark_before_the_app_script_runs(
     page: Page, browser_contract: BrowserContract
 ) -> None:
@@ -42,5 +27,9 @@ def test_dark_mode_page_background_is_dark_before_the_app_script_runs(
     expect(page.locator("#boot-loading")).to_be_visible()
     assert not page.evaluate("() => document.documentElement.classList.contains('dark')")
 
-    background = _canvas_background(page)
-    assert _luminance(background) <= 128, f"pre-script page background is light: {background}"
+    html, body, splash = page.evaluate(
+        """() => [document.documentElement, document.body, document.getElementById('boot-loading')]
+          .map(element => getComputedStyle(element).backgroundColor)"""
+    )
+    assert _luminance(splash) <= 128, f"boot splash background is light: {splash}"
+    assert html == body == splash, f"pre-script html {html} and body {body} differ from the splash"
