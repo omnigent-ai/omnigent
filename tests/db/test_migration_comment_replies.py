@@ -1,5 +1,7 @@
 """Reply schema bounds apply to migrations and metadata-created databases."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ from alembic.operations import Operations
 from alembic.runtime.migration import HeadMaintainer, MigrationContext
 from sqlalchemy.exc import IntegrityError
 
+from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.db_models import SqlComment, SqlCommentReply
 from omnigent.db.envelope import EnvelopedText, seal_text
 from omnigent.db.utils import (
@@ -194,10 +197,19 @@ _SUMMARY = {
 }
 
 
+@contextmanager
+def _schema_change(engine: sa.Engine) -> Iterator[tuple[Operations, sa.Connection]]:
+    """One committed schema-change transaction, SERIALIZABLE on CockroachDB as it requires."""
+    with engine.connect() as connection:
+        if engine.dialect.name == "cockroachdb":
+            _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+        yield Operations(MigrationContext.configure(connection)), connection
+        connection.commit()
+
+
 def _remove_reply_schema(engine: sa.Engine, *, keep_summary: bool) -> None:
     """Model a database without this revision's objects, or with only its summary columns."""
-    with engine.begin() as connection:
-        operations = Operations(MigrationContext.configure(connection))
+    with _schema_change(engine) as (operations, connection):
         if sa.inspect(connection).has_table("comment_replies"):
             operations.drop_table("comment_replies")
         if keep_summary:
@@ -214,7 +226,7 @@ def _remove_reply_schema(engine: sa.Engine, *, keep_summary: bool) -> None:
                 batch.drop_column(column)
 
 
-@pytest.mark.parametrize("case", ["fresh", "partial", "downgrade"])
+@pytest.mark.parametrize("case", ["fresh", "partial", "index", "downgrade"])
 def test_retry_after_failed_version_stamp(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -247,6 +259,13 @@ def test_retry_after_failed_version_stamp(
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
             _remove_reply_schema(engine, keep_summary=True)
             assert not sa.inspect(engine).has_table("comment_replies")
+        elif case == "index":
+            # The table committed but one index did not: upgrade creates only that index.
+            _migrate_on_one_connection(engine, _REVISION)
+            _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+            with _schema_change(engine) as (operations, _connection):
+                operations.drop_index("ix_comment_replies_author", table_name="comment_replies")
+            assert not sa.inspect(engine).has_index("comment_replies", "ix_comment_replies_author")
         else:
             assert _reply_schema_present(engine) is downgrading
 
