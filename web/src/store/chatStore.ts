@@ -1149,10 +1149,7 @@ export interface ConversationState {
    * background sub-agent spawn must never yank anyone.
    */
   awaitingSideChatFor: string | null;
-  /**
-   * The armed `/side` came from its own draft tab and the user has not left the
-   * parent since; its child's `sideChatToOpen` is then marked `startedInTab`.
-   */
+  /** The armed `/side` came from a draft tab and the user has stayed on the parent since. */
   awaitingSideChatInTab: boolean;
   /**
    * The active session's sub-agent head name (e.g. `"gpt"`), or null for a
