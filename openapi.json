@@ -3053,6 +3053,73 @@
         "title": "DailyCost",
         "type": "object"
       },
+      "DiskStatus": {
+        "properties": {
+          "checked_at": {
+            "format": "double",
+            "title": "Checked At",
+            "type": "number"
+          },
+          "level": {
+            "enum": [
+              "normal",
+              "low",
+              "critical"
+            ],
+            "title": "Level",
+            "type": "string"
+          },
+          "volumes": {
+            "items": {
+              "$ref": "#/components/schemas/DiskVolumeStatus"
+            },
+            "title": "Volumes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "level",
+          "checked_at",
+          "volumes"
+        ],
+        "title": "DiskStatus",
+        "type": "object"
+      },
+      "DiskVolumeStatus": {
+        "properties": {
+          "free_bytes": {
+            "format": "int64",
+            "title": "Free Bytes",
+            "type": "integer"
+          },
+          "level": {
+            "enum": [
+              "normal",
+              "low",
+              "critical"
+            ],
+            "title": "Level",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "total_bytes": {
+            "format": "int64",
+            "title": "Total Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "free_bytes",
+          "total_bytes",
+          "level"
+        ],
+        "title": "DiskVolumeStatus",
+        "type": "object"
+      },
       "ElicitationRequestEvent": {
         "description": "Synchronous request for a decision from upstream.\n\nEmitted by Omnigent (or, under the new contract, by a harness)\nwhen the LLM / a tool / a policy needs a verdict before\nproceeding. The consumer replies via\n`POST /v1/sessions/{session_id}/events` with\n`type == \"approval\"` and\n`omnigent.server.schemas.ElicitationResult` fields in\n`data`. This preserves MCP request/reply correlation by id\nwithout threading elicitations through PATCH.\n\nWire shape matches the existing emit at\n`omnigent/runtime/policies/approval.py:175`.",
         "properties": {
@@ -4381,6 +4448,37 @@
           "type"
         ],
         "title": "HeartbeatEvent",
+        "type": "object"
+      },
+      "HostDiskStatusResponse": {
+        "additionalProperties": true,
+        "description": "Host details with an optional, advisory disk report.",
+        "properties": {
+          "disk_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DiskStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "HostDiskStatusResponse",
+        "type": "object"
+      },
+      "HostListDiskStatusResponse": {
+        "properties": {
+          "hosts": {
+            "items": {
+              "$ref": "#/components/schemas/HostDiskStatusResponse"
+            },
+            "title": "Hosts",
+            "type": "array"
+          }
+        },
+        "title": "HostListDiskStatusResponse",
         "type": "object"
       },
       "HostModelOptionsResponse": {
@@ -19159,6 +19257,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "$ref": "#/components/schemas/HostListDiskStatusResponse",
                   "additionalProperties": {
                     "items": {
                       "additionalProperties": true,
@@ -19217,6 +19316,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "$ref": "#/components/schemas/HostDiskStatusResponse",
                   "additionalProperties": true,
                   "title": "Response Get Host V1 Hosts  Host Id  Get",
                   "type": "object"

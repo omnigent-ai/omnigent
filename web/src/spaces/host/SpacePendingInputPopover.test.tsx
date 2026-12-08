@@ -358,6 +358,28 @@ describe("SpacePendingInputPopover", () => {
     }
   });
 
+  it("says an answer wasn't sent when the viewer is offline, and resends it on Retry", async () => {
+    vi.mocked(sessionsApi.approve).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
+    await waitUntilArmed();
+
+    press(approveButton);
+    expect(await screen.findByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. You're offline.",
+    );
+
+    // The notice changes the popover, so Retry is pressed once it has armed again.
+    await waitUntilArmed();
+    press(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(sessionsApi.approve).mock.calls[1]).toEqual([
+      "sess_1",
+      "eli_1",
+      expect.objectContaining({ action: "accept" }),
+    ]);
+  });
+
   it("lets a keyboard press through: focus reaches its controls only by the viewer's own action", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     // It takes focus itself, outside the cards: Enter there answers nothing.

@@ -607,6 +607,62 @@ describe("startSpaceBridge", () => {
       expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { opened: true } });
     });
 
+    it("opens an external https URL", () => {
+      const openPage = vi.fn((_request: SpacePageRequest) => true);
+      const { port } = start({ openPage });
+
+      port.fromFrame(
+        request("r1", "navigation.v1.openUrl", {
+          url: "https://example.com/issues/123?tab=all#top",
+        }),
+      );
+
+      expect(openPage).toHaveBeenCalledWith({
+        kind: "openUrl",
+        url: "https://example.com/issues/123?tab=all#top",
+      });
+      expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { opened: true } });
+    });
+
+    it.each([
+      "http://example.com/plain",
+      "javascript:alert(1)",
+      "data:text/html,hello",
+      "blob:https://example.com/1234",
+      "file:///etc/passwd",
+      "/relative/path",
+      "example.com/no-scheme",
+      "https://user:pass@example.com/secret",
+      "https://user@example.com/secret",
+      "https://example.com/bad\nline",
+      "\nhttps://example.com/leading-newline",
+      "https://example.com/trailing-tab\t",
+      `https://example.com/${"a".repeat(SPACE_LIMITS.maxExternalUrlLength)}`,
+      "",
+    ])("refuses non-https, relative, or credentialed URL %j", (url) => {
+      const openPage = vi.fn((_request: SpacePageRequest) => true);
+      const { port } = start({ openPage });
+
+      port.fromFrame(request("r1", "navigation.v1.openUrl", { url }));
+
+      expect(openPage).not.toHaveBeenCalled();
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      });
+    });
+
+    it("refuses navigation.v1.openUrl when navigation is off (preview mode)", () => {
+      const { port } = start({ openPage: undefined });
+
+      port.fromFrame(request("r1", "navigation.v1.openUrl", { url: "https://example.com/docs" }));
+
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
+    });
+
     it.each([
       [
         "navigation.v1.newSession",

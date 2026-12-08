@@ -116,7 +116,10 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
         plane: str = "all",
+        authenticated: bool = True,
     ) -> httpx.AsyncClient:
+        """A server with *features*. Without *authenticated*, it has no sign-in, like a
+        local server for one person."""
         artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
         agents = SqlAlchemyAgentStore(db_uri)
         for agent_id, (name, executor) in AGENT_SPECS.items():
@@ -134,10 +137,12 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             conversation_store=conversations or SqlAlchemyConversationStore(db_uri),
             artifact_store=artifacts,
             agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-            permission_store=permissions or SqlAlchemyPermissionStore(db_uri),
+            permission_store=(
+                (permissions or SqlAlchemyPermissionStore(db_uri)) if authenticated else None
+            ),
             project_store=SqlAlchemyProjectStore(db_uri),
             host_store=HostStore(db_uri),
-            auth_provider=UnifiedAuthProvider(source="header"),
+            auth_provider=UnifiedAuthProvider(source="header") if authenticated else None,
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
         )

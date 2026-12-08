@@ -191,8 +191,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
   harness as text. A claude-sdk `/clear` continues in a new, empty session on
-  the same machine and the view follows it. States: loading, error/retry,
-  unavailable while disconnected, and an incomplete catalog.
+  the same machine and the view follows it. With forwarded turn caps on, a
+  native `/clear` is refused while a forwarded Slack request is still queued
+  in the session, and a `/clear` whose new session couldn't be created leaves
+  the old session able to take capped requests and `/clear` again. States:
+  loading, error/retry, unavailable while disconnected, and an incomplete
+  catalog.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they
@@ -341,17 +345,19 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   token total, a stacked bar with one theme-coloured segment per row that has a
   figure (free space is the empty track), and a legend row per category with
   its swatch and value; rows without a figure show their state ("Not measured")
-  instead. Escape and the "—" control close it and return focus to the ring; a
-  click outside closes it. The landing page's ring is a plain tooltip. The
+  instead. Escape from the tray, ring, or composer and the "—" control close
+  it and return focus to the ring; a click outside closes it. The landing page's
+  ring is a plain tooltip. The
   server resolves every row against the last turn's reported usage it reads in
   the same request, and the tray only renders them: the total and Free
   space are measured; the system prompt, attachments and conversation history
   are size-based estimates; Other is the measured
-  total minus those estimates (tool schemas, harness-added content, the last
-  reply) and says so when the estimates exceed the total. The system prompt
-  follows how the harness receives instructions: no figure and "Not delivered
-  by this harness" where it has no channel for them. Tool definitions list the
-  agent's MCP servers and tool counts without a size. The per-file attachment
+  total minus those estimates (tool schemas, harness-added content, and other
+  unmeasured rows) and says so when the estimates exceed the total. The system
+  prompt follows how the harness receives instructions: no figure and "Not
+  delivered by this harness" where it has no channel for them. Tool definitions
+  list the agent's MCP servers and tool counts when its configuration is available.
+  The per-file attachment
   list is folded behind a "Show N attachments" toggle. Each attachment shows its
   size and whether it was sent inline (with an estimate, or "Size only" for
   PDFs and other binary files), saved to the workspace, or not delivered (file

@@ -162,6 +162,21 @@ export interface OmnigentSessionListPage {
   nextCursor: string | null;
 }
 
+export interface OmnigentPendingInputChipOptions {
+  /** Label shown when live pending state has not reported a kind for this session. Default: "Needs response". */
+  label?: string;
+  /**
+   * Keep the chip visible without subscribing to live pending state (clicking asks Omnigent for
+   * access and opens the answer popover; the chip keeps `label` unless a live listener is active).
+   * Default: false.
+   */
+  alwaysShow?: boolean;
+  /** Called when clicking the chip fails to open the answer UI (for example permission denied). */
+  onError?: (error: OmnigentError) => void;
+  /** Called when the answer UI opened from the chip closes. */
+  onClose?: (result: { answered: boolean }) => void;
+}
+
 export interface OmnigentSessions {
   /** False until the host grants `sessions.read` for this revision; calls then fail with `UNSUPPORTED`. */
   readonly canList: boolean;
@@ -192,6 +207,15 @@ export interface OmnigentSessions {
     sessionId: string,
     options: { anchor: Element } & OmnigentCallOptions,
   ) => Promise<{ answered: boolean }>;
+  /**
+   * Returns a host-styled clickable chip for a session waiting on the viewer. Clicking it opens
+   * Omnigent's answer UI beside the chip. When `alwaysShow` is false (default), it follows live
+   * pending state and hides itself whenever the session is not waiting.
+   */
+  pendingInputChip: (
+    sessionId: string,
+    options?: OmnigentPendingInputChipOptions,
+  ) => HTMLButtonElement;
 }
 
 /** Opens Omnigent pages in a new tab. Each call must follow a click inside the app. */
@@ -229,6 +253,11 @@ export interface OmnigentNavigation {
     params: { name: string; prompt: string; schedule?: string; display?: "tab" | "page" },
     options?: OmnigentCallOptions,
   ) => Promise<{ opened: true }>;
+  /**
+   * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
+   * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
+   */
+  openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
 }
 
 /**

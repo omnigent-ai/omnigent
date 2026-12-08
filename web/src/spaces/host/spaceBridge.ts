@@ -66,6 +66,10 @@ export type SpacePageRequest =
       prompt: string;
       schedule?: string;
       display: "tab" | "page";
+    }
+  | {
+      kind: "openUrl";
+      url: string;
     };
 
 export interface StartSpaceBridgeOptions {
@@ -427,6 +431,31 @@ export function toPageRequest(
     }
     return { kind: "newAutomation", name, prompt, schedule, display };
   }
+  if (method === "navigation.v1.openUrl") {
+    requireKeys(params, ["url"]);
+    const input = requireString(params, "url", SPACE_LIMITS.maxExternalUrlLength);
+    const hasControl = Array.from(input).some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 0x20 || code === 0x7f;
+    });
+    const raw = input.trim();
+    if (raw === "" || hasControl) {
+      throw new BridgeError("INVALID_ARGUMENT", "url must be a valid https URL");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new BridgeError("INVALID_ARGUMENT", "url must be a valid absolute https URL");
+    }
+    if (parsed.protocol !== "https:") {
+      throw new BridgeError("INVALID_ARGUMENT", "Only https URLs can be opened");
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new BridgeError("INVALID_ARGUMENT", "URLs with embedded credentials are not allowed");
+    }
+    return { kind: "openUrl", url: parsed.href };
+  }
   requireKeys(params, ["sessionId"], ["display"]);
   const sessionId = requireString(params, "sessionId", 128);
   if (!SESSION_ID.test(sessionId)) {
@@ -537,6 +566,7 @@ export function toRpcParams(
     case "navigation.v1.newSession":
     case "navigation.v1.openSession":
     case "navigation.v1.newAutomation":
+    case "navigation.v1.openUrl":
     case "agent.v1.request":
     case "agent.v1.progress":
     case "ui.v1.selection":
@@ -611,6 +641,7 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
     case "navigation.v1.newSession":
     case "navigation.v1.openSession":
     case "navigation.v1.newAutomation":
+    case "navigation.v1.openUrl":
     case "agent.v1.request":
     case "agent.v1.progress":
     case "ui.v1.selection":
