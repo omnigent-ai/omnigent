@@ -139,6 +139,7 @@ export function ProjectSettingsDialog({
   // the fetched config arrives); local until saved.
   const [hostId, setHostId] = useState<string>(NONE);
   const [workspace, setWorkspace] = useState("");
+  const [workspaceHostId, setWorkspaceHostId] = useState<string | null>(null);
   // Worktree default for the project. The toggle seeds from the project's
   // stored value when set, else from the user-global "always use a worktree"
   // default (Settings › Git). On save it stays "inherit" (stores nothing) while
@@ -170,6 +171,11 @@ export function ProjectSettingsDialog({
     },
     [projectId],
   );
+  const storedFactoryEnabled =
+    (stored as (ProjectConfig & { factory?: { enabled?: unknown } }) | undefined)?.factory
+      ?.enabled === true;
+  const factoryEnabled =
+    factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled;
 
   // The agent picker and the host Select portal their dropdowns OUTSIDE
   // DialogContent, so their dismiss (pick an option / click the body while
@@ -215,6 +221,7 @@ export function ProjectSettingsDialog({
     const c: ProjectConfig = projectConfigWithLaunch(stored ?? {}, launch);
     setHostId(c.host_type === "managed" ? SANDBOX_HOST_CHOICE : (c.host_id ?? NONE));
     setWorkspace(c.workspace ?? "");
+    setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
     setBaseBranch(c.base_branch ?? "");
     setAgentId(c.agent_id ?? null);
@@ -286,10 +293,18 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.effort;
 
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
+    const workspaceChangedHosts =
+      factoryEnabled &&
+      runtimeChanged &&
+      config.workspace !== undefined &&
+      workspaceHostId !== config.host_id;
+    const runtimeConfig = workspaceChangedHosts ? { ...config, workspace: undefined } : config;
     const issue =
-      factoryStatus?.projectId === projectId && factoryStatus.enabled && runtimeChanged
-        ? factoryRuntimeConfigIssue(config)
-        : null;
+      factoryEnabled && runtimeChanged ? factoryRuntimeConfigIssue(runtimeConfig) : null;
+    if (workspaceChangedHosts) {
+      setWorkspace("");
+      setWorkspaceHostId(null);
+    }
     setRuntimeIssue(issue);
     if (issue) return;
 
@@ -451,7 +466,10 @@ export function ProjectSettingsDialog({
             <Select
               value={hostId}
               onValueChange={(nextHostId) => {
-                if (nextHostId !== hostId) setWorkspace("");
+                if (nextHostId !== hostId && factoryEnabled) {
+                  setWorkspace("");
+                  setWorkspaceHostId(null);
+                }
                 setHostId(nextHostId);
                 setPlacementChanged(true);
                 setRuntimeIssue(null);
@@ -539,6 +557,7 @@ export function ProjectSettingsDialog({
                   initialPath={workspace}
                   onConfirm={(path) => {
                     setWorkspace(path);
+                    setWorkspaceHostId(hostId);
                     setPlacementChanged(true);
                     setRuntimeIssue(null);
                   }}
@@ -555,6 +574,7 @@ export function ProjectSettingsDialog({
                 value={workspace}
                 onChange={(e) => {
                   setWorkspace(e.target.value);
+                  setWorkspaceHostId(hostId);
                   setPlacementChanged(true);
                   setRuntimeIssue(null);
                 }}

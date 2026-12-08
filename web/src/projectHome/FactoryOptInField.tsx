@@ -11,7 +11,18 @@ import {
 } from "@/lib/factoryApi";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { factoryRuntimeConfigIssue } from "@/lib/factoryRuntimeConfig";
+import {
+  factoryRuntimeConfigIssue,
+  type FactoryRuntimeConfigIssue,
+} from "@/lib/factoryRuntimeConfig";
+
+const ENABLE_RUNTIME_GUIDANCE: Record<FactoryRuntimeConfigIssue["code"], string> = {
+  host: "Choose and save a host in project settings before turning on Factory.",
+  workspace_missing:
+    "Choose and save a working directory on the selected host before turning on Factory.",
+  workspace_relative:
+    "Choose and save an absolute working directory in project settings before turning on Factory.",
+};
 
 /** The shared owner-only control; creation saves the choice after the project exists. */
 export function FactoryOptInControl({
@@ -108,6 +119,13 @@ function OwnerFactorySwitch({
     if (settings.data !== undefined) onEnabledChange?.(enabled);
   }, [enabled, onEnabledChange, settings.data]);
   useEffect(() => onPendingChange?.(toggle.isPending), [onPendingChange, toggle.isPending]);
+  useEffect(
+    () => () => {
+      onEnabledChange?.(false);
+      onPendingChange?.(false);
+    },
+    [onEnabledChange, onPendingChange],
+  );
   const changeEnabled = (next: boolean) => {
     setRuntimeError(null);
     if (next) {
@@ -121,13 +139,7 @@ function OwnerFactorySwitch({
       }
       const issue = factoryRuntimeConfigIssue(projectConfig.data ?? {});
       if (issue) {
-        setRuntimeError(
-          issue.field === "host"
-            ? "Choose and save a host in project settings before turning on Factory."
-            : issue.message.includes("absolute")
-              ? "Choose and save an absolute working directory in project settings before turning on Factory."
-              : "Choose and save a working directory on the selected host before turning on Factory.",
-        );
+        setRuntimeError(ENABLE_RUNTIME_GUIDANCE[issue.code]);
         return;
       }
     }

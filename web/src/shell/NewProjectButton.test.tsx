@@ -956,6 +956,7 @@ describe("Factory during project creation", () => {
       expect(await screen.findByRole("alert")).toHaveTextContent(
         "The project was created, but Factory setup could not be confirmed.",
       );
+      expect(screen.getByRole("alert")).not.toHaveTextContent("Unavailable");
       expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
       expect(screen.getByPlaceholderText("Project name…")).toBeDisabled();
       expect(mocks.onCreated).not.toHaveBeenCalled();
@@ -967,6 +968,18 @@ describe("Factory during project creation", () => {
       expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
     },
   );
+
+  it("shows known Factory runtime guidance without exposing other setup errors", async () => {
+    mocks.setFactoryEnabled.mockRejectedValueOnce(
+      new Error("workspace must be an absolute path starting with /"),
+    );
+    offerFactory();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Choose an absolute working directory on the selected host.",
+    );
+  });
 
   it.each(["unchanged", "cleared"])(
     "keeps the dialog open while creating a project that will opt in (%s draft)",
@@ -1130,6 +1143,16 @@ describe("Factory during project creation", () => {
     );
     expect(mocks.createProject).not.toHaveBeenCalled();
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+  });
+
+  it("does not expose an unrelated project error that mentions a host path", () => {
+    mocks.projectError = new Error("Internal host path /private/service-state");
+    renderButton();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The project couldn’t be created. Try again.",
+    );
+    expect(screen.getByRole("alert")).not.toHaveTextContent("/private/service-state");
   });
 
   it("asks for a directory when the visible default host was not reselected", () => {

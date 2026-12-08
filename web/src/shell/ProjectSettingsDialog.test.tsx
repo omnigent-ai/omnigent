@@ -1,22 +1,38 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
-import { getProject, updateProjectConfig, createProject } from "@/lib/projectsApi";
+import {
+  getProject,
+  updateProjectConfig,
+  createProject,
+  type ProjectConfig,
+} from "@/lib/projectsApi";
 import {
   readProjectLaunchDefaults,
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
-const { factoryEnabledMock } = vi.hoisted(() => ({ factoryEnabledMock: { value: false } }));
+const { factoryEnabledMock } = vi.hoisted(() => ({
+  factoryEnabledMock: {
+    value: false as boolean | null,
+    report: null as ((enabled: boolean) => void) | null,
+  },
+}));
 
 vi.mock("@/projectHome/FactoryOptInField", async () => {
   const { createElement, useEffect } = await import("react");
   return {
     FactoryOptInField: ({ onEnabledChange }: { onEnabledChange?: (enabled: boolean) => void }) => {
-      useEffect(() => onEnabledChange?.(factoryEnabledMock.value), [onEnabledChange]);
+      useEffect(() => {
+        factoryEnabledMock.report = onEnabledChange ?? null;
+        if (factoryEnabledMock.value !== null) onEnabledChange?.(factoryEnabledMock.value);
+        return () => {
+          if (factoryEnabledMock.report === onEnabledChange) factoryEnabledMock.report = null;
+        };
+      }, [onEnabledChange]);
       return createElement("div", { "data-testid": "factory-opt-in" });
     },
   };
@@ -96,8 +112,17 @@ function renderDialog(projectId: string | null = "p_1") {
   );
 }
 
+function chooseHost(name: string) {
+  fireEvent.pointerDown(screen.getByTestId("project-settings-host"), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  fireEvent.click(screen.getByRole("option", { name }));
+}
+
 beforeEach(() => {
   factoryEnabledMock.value = false;
+  factoryEnabledMock.report = null;
   getProjectMock.mockReset();
   updateMock.mockReset();
   createMock.mockReset();
@@ -361,11 +386,7 @@ describe("ProjectSettingsDialog", () => {
     renderDialog();
     await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
 
-    fireEvent.pointerDown(screen.getByTestId("project-settings-host"), {
-      button: 0,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+    chooseHost("Desktop");
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
     expect(screen.getByRole("alert")).toHaveTextContent(
@@ -373,6 +394,83 @@ describe("ProjectSettingsDialog", () => {
     );
     expect(screen.queryByText("/old-host/repo")).toBeNull();
     expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { route: "another host", hosts: ["Desktop"], expectedHost: "h2" },
+    { route: "another host and back", hosts: ["Desktop", "Laptop"], expectedHost: "h1" },
+  ])("preserves an ordinary project's workspace after selecting $route", async (scenario) => {
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/repo" },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/repo")).toBeInTheDocument());
+
+    for (const host of scenario.hosts) chooseHost(host);
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", {
+        host_id: scenario.expectedHost,
+        workspace: "/repo",
+      }),
+    );
+  });
+
+  it("uses saved Factory state while the opt-in request is unavailable", async () => {
+    factoryEnabledMock.value = null;
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: {
+        factory: { enabled: true },
+        host_id: "h1",
+        workspace: "/old-host/repo",
+      } as ProjectConfig,
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+
+    chooseHost("Desktop");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Choose a working directory on the selected host.",
+    );
+    expect(screen.queryByText("/old-host/repo")).toBeNull();
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it("requires a directory for the selected host when Factory is enabled before Save", async () => {
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/old-host/repo" },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+
+    chooseHost("Desktop");
+    expect(screen.getByText("/old-host/repo")).toBeInTheDocument();
+    act(() => factoryEnabledMock.report?.(true));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Choose a working directory on the selected host.",
+    );
+    expect(updateMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText("Browse…"));
+    fireEvent.click(screen.getByText("pick dir"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", {
+        host_id: "h2",
+        workspace: "/picked/dir",
+      }),
+    );
   });
 
   it("blocks Save (does not clear defaults) when the config load fails", async () => {

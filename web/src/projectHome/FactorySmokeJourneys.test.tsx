@@ -567,6 +567,26 @@ it("keeps disabling Factory available for an incomplete legacy project", async (
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+it("clears settings state when the Factory control unmounts", async () => {
+  serve({ enabled: true, config: { host_id: "host-1", workspace: "/work/repo" } });
+  await resolveIdentity();
+  const onEnabledChange = vi.fn();
+  const onPendingChange = vi.fn();
+  const view = mount(
+    <FactoryOptInField
+      projectId={PROJECT_ID}
+      onEnabledChange={onEnabledChange}
+      onPendingChange={onPendingChange}
+    />,
+  );
+
+  await waitFor(() => expect(onEnabledChange).toHaveBeenCalledWith(true));
+  view.unmount();
+
+  expect(onEnabledChange).toHaveBeenLastCalledWith(false);
+  expect(onPendingChange).toHaveBeenLastCalledWith(false);
+});
+
 beforeEach(() => {
   unhandled = [];
   sessionStorage.clear();

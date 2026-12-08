@@ -44,6 +44,7 @@ import {
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { setFactoryEnabled } from "@/lib/factoryApi";
 import {
+  factoryRuntimeConfigErrorMessage,
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
@@ -149,14 +150,8 @@ function friendlyProjectError(error: unknown): string {
   ) {
     return "The project couldn’t be created. Check your connection and try again.";
   }
-  if (
-    message.includes("host") ||
-    message.includes("workspace") ||
-    message.includes("working directory") ||
-    message.includes("path")
-  ) {
-    return originalMessage;
-  }
+  const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
+  if (runtimeGuidance) return runtimeGuidance;
   return "The project couldn’t be created. Try again.";
 }
 
@@ -349,7 +344,8 @@ export const NewProjectButton = memo(function NewProjectButton({
       finishCreation(project);
     } catch (error) {
       if (submission !== submissionGeneration.current) return;
-      const detail = error instanceof Error && error.message ? ` ${error.message}` : "";
+      const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
+      const detail = runtimeGuidance ? ` ${runtimeGuidance}` : "";
       setSubmitError(
         `The project was created, but Factory setup could not be confirmed.${detail} Retry, or close this dialog and edit the created project's settings.`,
       );
