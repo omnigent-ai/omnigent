@@ -5033,6 +5033,7 @@ class HostProcess:
                 str(params["session_id"]),
                 str(params["url"]),
                 str(params.get("action", "attach")),
+                reply=cast("str | None", params.get("reply")),
             )
         if op == "github_labels_update":
             return pr_resource.update_pr_labels(
