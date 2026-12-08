@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import types
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -51,6 +52,21 @@ from omnigent.inner.executor import (
 from omnigent.onboarding import copilot_auth
 from omnigent.runtime.harnesses._executor_adapter import _bridge_one_dispatch
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
+
+
+@pytest.fixture(autouse=True)
+def _empty_copilot_cli_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point the Copilot CLI config at an empty dir so a real ``copilot login`` is ignored."""
+    home = tmp_path / "copilot-home"
+    home.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(home))
+    return home
+
+
+def _write_copilot_login(home: Path, host: str = "https://github.com") -> None:
+    user = {"host": host, "login": "someone"}
+    body = {"lastLoggedInUser": user, "loggedInUsers": [user]}
+    (home / "config.json").write_text("// managed by the CLI\n" + json.dumps(body), "utf-8")
 
 
 def _user(content: str, session_id: str = "conv1") -> Message:
@@ -386,6 +402,67 @@ def test_gh_cli_token_requested_for_configured_host(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(copilot_auth, "gh_cli_github_token", _fake)
     assert _ambient_github_token() == "gho_ghe"
     assert seen == ["acme.ghe.com"]
+
+
+@pytest.mark.parametrize(
+    ("logged_in", "env_token", "expected"),
+    [
+        # Token env vars, then the `copilot login` session, then the gh CLI token.
+        (True, None, None),
+        (False, None, "gho_gh_cli"),
+        (True, "gho_env", "gho_env"),
+    ],
+)
+def test_ambient_github_token_prefers_copilot_login_over_gh_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    _empty_copilot_cli_home: Path,
+    logged_in: bool,
+    env_token: str | None,
+    expected: str | None,
+) -> None:
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(copilot_auth, "gh_cli_github_token", lambda host=None: "gho_gh_cli")
+    if logged_in:
+        _write_copilot_login(_empty_copilot_cli_home)
+    if env_token:
+        monkeypatch.setenv("GH_TOKEN", env_token)
+    assert _ambient_github_token() == expected
+
+
+def test_copilot_login_for_another_host_keeps_the_gh_cli_token(
+    monkeypatch: pytest.MonkeyPatch, _empty_copilot_cli_home: Path
+) -> None:
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(copilot_auth, "gh_cli_github_token", lambda host=None: "gho_gh_cli")
+    _write_copilot_login(_empty_copilot_cli_home, host="https://acme.ghe.com")
+    assert _ambient_github_token() == "gho_gh_cli"
+    assert _ambient_github_token("acme.ghe.com") is None
+
+
+async def test_start_failure_without_credentials_suggests_copilot_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(copilot_auth, "gh_cli_github_token", lambda host=None: None)
+    _install_fake_copilot(monkeypatch, [[]], start_exc=RuntimeError("not authenticated"))
+    events = [e async for e in CopilotExecutor().run_turn([_user("hi")], [], "")]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert errors and copilot_auth.COPILOT_LOGIN_HINT in errors[0].message
+    assert "not authenticated" in errors[0].message
+
+
+async def test_start_failure_with_a_token_keeps_the_original_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_copilot(monkeypatch, [[]], start_exc=RuntimeError("boom"))
+    events = [
+        e async for e in CopilotExecutor(github_token="gho_x").run_turn([_user("hi")], [], "")
+    ]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert errors and "copilot login" not in errors[0].message
 
 
 def test_host_env_var_spelling_matches_onboarding() -> None:

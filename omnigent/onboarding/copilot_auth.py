@@ -31,7 +31,11 @@ accepted by Copilot.
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import subprocess
+from pathlib import Path
+from typing import Any
 
 from omnigent.errors import OmnigentError
 from omnigent.onboarding.extra_install import extra_install_command
@@ -50,6 +54,12 @@ _HOST_FIELD = "github_host"
 # The Copilot CLI's own GHE hostname override (``copilot help environment``). It
 # wins over ``GH_HOST``, so setting only this leaves a user's ``gh`` host alone.
 COPILOT_HOST_ENV_VAR = "COPILOT_GH_HOST"
+
+# Shown when a token-less Copilot session cannot start and no CLI login exists.
+COPILOT_LOGIN_HINT = (
+    "Run `copilot login` on this host, or set a GitHub token "
+    "(COPILOT_GITHUB_TOKEN / GH_TOKEN, or `omnigent setup`)."
+)
 
 # Ambient GitHub-token env vars, in the precedence the Copilot CLI/SDK honors.
 COPILOT_TOKEN_ENV_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
@@ -83,6 +93,46 @@ def gh_cli_github_token(host: str | None = None) -> str | None:
         return None
     token = completed.stdout.strip()
     return token if completed.returncode == 0 and token else None
+
+
+def _copilot_cli_config() -> dict[str, Any]:
+    """Return the Copilot CLI's ``config.json`` (empty when missing or malformed)."""
+    home = os.environ.get("COPILOT_HOME")
+    path = (Path(home) if home else Path.home() / ".copilot") / "config.json"
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return {}
+    # The CLI writes ``//`` comment lines above the JSON body.
+    body = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _bare_host(host: object) -> str:
+    text = host.strip() if isinstance(host, str) else ""
+    return text.removeprefix("https://").removeprefix("http://").rstrip("/").lower()
+
+
+def copilot_cli_login_present(host: str | None = None) -> bool:
+    """Return whether ``copilot login`` has recorded a user for *host*.
+
+    Only login and host labels are read from the CLI config; the token itself
+    lives in the OS credential store and is never touched.
+
+    :param host: GitHub hostname to match; ``None`` means ``github.com``.
+    """
+    config = _copilot_cli_config()
+    logged_in = config.get("loggedInUsers")
+    users = [config.get("lastLoggedInUser"), *(logged_in if isinstance(logged_in, list) else [])]
+    wanted = _bare_host(host) if host else "github.com"
+    return any(
+        isinstance(user, dict) and user.get("login") and _bare_host(user.get("host")) == wanted
+        for user in users
+    )
 
 
 def looks_like_github_copilot_token(value: str) -> bool:
