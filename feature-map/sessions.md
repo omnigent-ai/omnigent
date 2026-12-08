@@ -185,8 +185,12 @@ the header menu), and each place is a separate entry point.
   place of session Kanban. In **Team**, **Connect a host to start the Lead**
   opens host connection instructions, and **Choose an agent for the Lead**
   opens the role's agent settings when its connected host has no eligible agent.
-  Existing Factory opt-in also starts eligible Manager-created roles on the owner’s connected hosts, shows **Starting session…**, and replaces crashed or archived sessions; archive replacement respects the roughly 9 s Undo grace, and failures back off.
-  Failed replacements show the same guidance even while an archived session remains bound
+  Factory starts and recovers authorized roles on the owner's connected hosts and
+  shows **Starting session…**. The owner's Start authorizes a role for automatic
+  recovery; enabling Factory authorizes the Lead. Existing roles need one owner
+  Start. A person's archive pauses automatic recovery until the next authorized
+  Start, and failures back off.
+  Failed replacements show the same guidance after Open fails, even while an archived session remains bound
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
   With beta availability, **Summary → KPIs** lets
   Viewers read project values, server target results and daily values for the

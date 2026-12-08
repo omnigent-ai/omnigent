@@ -1412,13 +1412,17 @@ describe("the Factory Team", () => {
           {
             ...DESIGNER,
             active_session_id: binding,
-            session_start: {
-              state: "waiting",
-              error: {
-                code: "factory_role_agent_required",
-                message: "Connect a host to start the Designer",
-              },
-            },
+            ...(binding
+              ? {
+                  session_start: {
+                    state: "waiting" as const,
+                    error: {
+                      code: "factory_role_agent_required",
+                      message: "Connect a host to start the Designer",
+                    },
+                  },
+                }
+              : {}),
           },
         ],
         override: (method, path) => {

@@ -213,13 +213,18 @@ class FactoryRoleKeepalive:
                 )
             if owner_page is not None and self.runtime._project_store is not None:
                 (workspace, owner_id), after_id = owner_page
-                with background_scope(workspace):
-                    projects, more = await asyncio.to_thread(
-                        self.runtime._project_store.list_page,
-                        user_id=owner_id,
-                        limit=1,
-                        after_id=after_id,
-                    )
+                try:
+                    with background_scope(workspace):
+                        projects, more = await asyncio.to_thread(
+                            self.runtime._project_store.list_page,
+                            user_id=owner_id,
+                            limit=1,
+                            after_id=after_id,
+                        )
+                except Exception:
+                    with self._lock:
+                        self._owner_wakes.setdefault((workspace, owner_id), after_id)
+                    raise
                 if projects:
                     pending = (workspace, projects[0].id)
                     with self._lock:

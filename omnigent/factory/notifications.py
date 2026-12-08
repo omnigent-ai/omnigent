@@ -330,6 +330,9 @@ class FactoryNotifications:
             try:
                 if self._enabled() and self._runtime.role_keepalive is not None:
                     await self._runtime.role_keepalive.run_pass()
+            except Exception:
+                _logger.exception("Could not reconcile Factory role sessions")
+            try:
                 await self.run_pass()
                 if await asyncio.to_thread(self._batch_writes_enabled):
                     interval = DIGEST_POLL_SECONDS
