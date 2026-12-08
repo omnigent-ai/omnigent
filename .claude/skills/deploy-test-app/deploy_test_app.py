@@ -875,10 +875,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     provision.add_argument("--internal-ref", default="HEAD")
     _add_assertion_flags(provision)
     provision.set_defaults(handler=command_provision)
+
+    import watch_test_app
+
+    watch_test_app.add_watch_commands(commands)
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # watch_test_app imports this module by name; share this instance with it.
+    sys.modules.setdefault("deploy_test_app", sys.modules[__name__])
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     args = parse_args(argv)
     return args.handler(args)
 

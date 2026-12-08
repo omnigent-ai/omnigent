@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import deploy_test_app as deploy
 import run_deploy
+import watch_test_app as watch
 
 BUNDLE = """\
 bundle:
@@ -150,6 +151,57 @@ class LockPinTest(unittest.TestCase):
         lock = 'wheels = [{ url = "https://other.example.com/a-1-py3-none-any.whl" }]\n'
         with self.assertRaises(SystemExit):
             run_deploy.pin_lock_to_pypi(lock)
+
+
+class WatchGuardTest(unittest.TestCase):
+    def test_host_environment_drops_session_and_host_scope(self) -> None:
+        inherited = {
+            "HOME": "/home/someone",
+            "PATH": "/tmp/session/clipboard-bin:/repo/.venv/bin:/usr/bin:/usr/bin",
+            "OMNIGENT_RUNNER_ID": "runner_regular",
+            "OMNIGENT_HARNESS_TMP_PARENT": "/tmp/x",
+            "OMNIGENT_WRAPPER_COMMAND": "wrapper omni",
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_SESSION_ID": "abc",
+            "VIRTUAL_ENV": "/repo/.venv",
+            "DATABRICKS_CONFIG_PROFILE": "other",
+            "BUNDLE_VAR_app_name": "other",
+        }
+        env = watch.host_env(inherited)
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["OMNIGENT_WRAPPER_BYPASS"], "1")
+        self.assertEqual(env["OMNIGENT_WRAPPER_COMMAND"], "wrapper omni")
+        self.assertEqual(env["HOME"], "/home/someone")
+        for dropped in (
+            "OMNIGENT_RUNNER_ID",
+            "OMNIGENT_HARNESS_TMP_PARENT",
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "VIRTUAL_ENV",
+            "DATABRICKS_CONFIG_PROFILE",
+            "BUNDLE_VAR_app_name",
+        ):
+            self.assertNotIn(dropped, env)
+
+    def test_only_the_watch_session_and_worktree_are_used(self) -> None:
+        watch.check_tmux_session(watch.TMUX_SESSION)
+        for other in ("omni", "omni-app", "omni-app-2", "something-else"):
+            with self.subTest(session=other), self.assertRaises(deploy.GuardError):
+                watch.check_tmux_session(other)
+        with self.assertRaises(deploy.GuardError):
+            watch.check_watch_worktree(Path("/tmp/not-the-host-worktree"))
+
+    def test_script_digest_tracks_scripts_but_not_tests(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            (directory / "watch_test_app.py").write_text("one")
+            first = watch.script_digest(directory)
+            (directory / "test_watch.py").write_text("ignored")
+            self.assertEqual(watch.script_digest(directory), first)
+            (directory / "watch_test_app.py").write_text("two")
+            self.assertNotEqual(watch.script_digest(directory), first)
 
 
 if __name__ == "__main__":
