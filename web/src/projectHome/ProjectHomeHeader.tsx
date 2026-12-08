@@ -10,6 +10,7 @@ import {
   ScrollTextIcon,
   SearchIcon,
   Settings2Icon,
+  ShareIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
@@ -34,6 +35,7 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { canManageShares } from "@/lib/factoryApi";
 import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
@@ -43,6 +45,8 @@ import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { projectHomePath, projectRulesPath } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
+import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
+import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { useProjectTicketsEnabled, useTicketStagesEnabled } from "./useProjectTickets";
 import { ProjectBoardActions, ProjectViewTools } from "./ProjectBoardActions";
@@ -148,7 +152,7 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
   const isPhone = useIsPhoneViewport();
   const { projectId, config, projectsLoading } = useProjectHomeConfig(projectName);
   const factoryPath = useFactoryPath();
-  const { owner } = useFactoryProject(projectName);
+  const { owner, projectId: factoryProjectId } = useFactoryProject(projectName);
   const canEditIcon = !factoryPath || owner;
   if (isPhone)
     return (
@@ -158,7 +162,10 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
     );
   if (isMobile) return <h1 className="sr-only">{projectName}</h1>;
   return (
-    <div className="flex min-w-0 items-center gap-2.5">
+    <div
+      data-factory-project-title={factoryProjectId !== null ? "" : undefined}
+      className={cn("flex min-w-0 items-center gap-2.5", factoryProjectId !== null && "flex-1")}
+    >
       <ProjectLandingIcon
         projectId={projectId}
         projectName={projectName}
@@ -172,7 +179,13 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
       />
       {/* The name keeps a readable minimum; the actions to its right collapse first. */}
       <h1 className="min-w-24 truncate text-lg font-medium text-foreground">{projectName}</h1>
-      <ProjectHomeActions projectName={projectName} />
+      {factoryProjectId !== null ? (
+        <div className="ml-auto flex shrink-0 items-center gap-2 pl-3">
+          <ProjectHomeActions projectName={projectName} />
+        </div>
+      ) : (
+        <ProjectHomeActions projectName={projectName} />
+      )}
     </div>
   );
 }
@@ -183,8 +196,8 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   const isPhone = useIsPhoneViewport();
   const tickets = useProjectTicketsEnabled();
   const factoryPath = useFactoryPath();
-  const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
-  const openComposer = useOpenProjectComposer(projectName, canCreateSession);
+  const { projectId, pending, error, canEdit, canCreateSession, owner } =
+    useFactoryProject(projectName);
   if (!factoryPath) {
     // Phone ticket boards keep only the menu here; the page's action row holds the rest.
     if (tickets && isPhone) return <ProjectHomeActions projectName={projectName} />;
@@ -212,13 +225,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
   if (projectId !== null && canEdit) {
-    createAction = (
-      <FactoryProjectActions
-        key={projectId}
-        projectId={projectId}
-        onNewSession={canCreateSession ? openComposer : undefined}
-      />
-    );
+    createAction = <FactoryProjectActions key={projectId} projectId={projectId} />;
   } else if (canCreateSession) {
     createAction = (
       <ProjectNewSessionButton projectName={projectName} canCreateSession={canCreateSession} />
@@ -226,9 +233,41 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   }
   return (
     <>
-      <ProjectBoardSearch label={searchLabel} />
+      {/* A Factory board's own controls row holds its ticket search. */}
+      {projectId === null && <ProjectBoardSearch label={searchLabel} />}
+      {projectId !== null && (
+        <FactoryConnectionsMenu
+          key={`connections-${projectId}`}
+          projectId={projectId}
+          projectName={projectName}
+          owner={owner}
+          compact={isMobile}
+          // Slack channel links need Factory's beta tier, which this server doesn't offer,
+          // so the menu shows them as unavailable and never opens their settings.
+          onOpenSlackSettings={() => undefined}
+        />
+      )}
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
+    </>
+  );
+}
+
+/** The board row opens the same stage editor and permission gates as the project menu. */
+export function FactoryEditStagesButton({ projectName }: { projectName: string }) {
+  const { projectId, canEdit, owner } = useFactoryProject(projectName);
+  const [editing, setEditing] = useState<string | null>(null);
+  if (editing !== null && (editing !== projectId || !canEdit)) setEditing(null);
+  if (projectId === null || !canEdit) return null;
+  return (
+    <>
+      <Button size="sm" variant="ghost" onClick={() => setEditing(projectId)}>
+        <Columns3Icon className="size-3.5" />
+        Edit stages
+      </Button>
+      {editing !== null && editing === projectId && (
+        <FactoryStagesDialog projectId={editing} owner={owner} onClose={() => setEditing(null)} />
+      )}
     </>
   );
 }
@@ -297,8 +336,15 @@ function ProjectHomeActionsMenu({
   // closes the dialog for good rather than until the access comes back.
   const [editingStages, setEditingStages] = useState<string | null>(null);
   if (editingStages !== null && editingStages !== stagesProjectId) setEditingStages(null);
+  // Only a Manager, the owner included, sees or changes who the project is shared with.
+  const shareProjectId =
+    factory.permissionLevel !== null && canManageShares(factory.permissionLevel)
+      ? factory.projectId
+      : null;
+  const [sharing, setSharing] = useState<string | null>(null);
+  if (sharing !== null && sharing !== shareProjectId) setSharing(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
-  const openingStages = useRef(false);
+  const opening = useRef<"stages" | "share" | null>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   const ticketsEnabled = useProjectTicketsEnabled();
@@ -339,7 +385,7 @@ function ProjectHomeActionsMenu({
     ? () => navigate(projectRulesPath(projectId ?? projectName))
     : actions.openSettings;
   // A shared project's Editor still edits its stages; the rest is the owner's.
-  if (!ownerActions && stagesProjectId === null) return null;
+  if (!ownerActions && stagesProjectId === null && shareProjectId === null) return null;
   return (
     <div className={isMobile ? "contents" : "flex shrink-0 items-center gap-0.5"}>
       {/* Ticket-board phones keep settings in the menu; the header has no room for them. */}
@@ -366,7 +412,7 @@ function ProjectHomeActionsMenu({
         modal={!isMobile}
         onOpenChange={(open) => {
           if (open) {
-            openingStages.current = false;
+            opening.current = null;
             actions.onMenuOpen();
           } else {
             actions.onMenuClose();
@@ -395,10 +441,12 @@ function ProjectHomeActionsMenu({
             isMobile && "w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)]",
           )}
           onCloseAutoFocus={(event) => {
-            if (openingStages.current) {
+            const dialog = opening.current;
+            if (dialog !== null) {
               event.preventDefault();
-              openingStages.current = false;
-              setEditingStages(stagesProjectId);
+              opening.current = null;
+              if (dialog === "stages") setEditingStages(stagesProjectId);
+              else setSharing(shareProjectId);
             } else if (editingMandate || editingDescription) event.preventDefault();
             else actions.onCloseAutoFocus(event);
           }}
@@ -463,11 +511,23 @@ function ProjectHomeActionsMenu({
             <DropdownMenuItem
               className={itemClass}
               onSelect={() => {
-                openingStages.current = true;
+                opening.current = "stages";
               }}
             >
               <Columns3Icon className="size-3.5" />
               Edit stages
+            </DropdownMenuItem>
+          )}
+          {shareProjectId !== null && (
+            <DropdownMenuItem
+              className={itemClass}
+              data-testid="project-share"
+              onSelect={() => {
+                opening.current = "share";
+              }}
+            >
+              <ShareIcon className="size-3.5" />
+              Share
             </DropdownMenuItem>
           )}
           {ownerActions && actions.mute && (
@@ -506,6 +566,14 @@ function ProjectHomeActionsMenu({
           projectId={editingStages}
           owner={factory.owner}
           onClose={() => setEditingStages(null)}
+        />
+      )}
+      {sharing !== null && sharing === shareProjectId && (
+        <FactoryShareDialog
+          projectId={sharing}
+          projectName={projectName}
+          owner={factory.owner}
+          onClose={() => setSharing(null)}
         />
       )}
       {editingMandate && (

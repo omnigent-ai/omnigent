@@ -54,13 +54,16 @@ import {
 } from "@/lib/factoryApi";
 import { endStages, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { FactoryShareButton } from "./FactoryShareDialog";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { LaneTabs } from "./LaneTabs";
-import { useProjectComposerStore } from "./ProjectHomeHeader";
+import {
+  FactoryEditStagesButton,
+  ProjectBoardSearch,
+  useProjectComposerStore,
+} from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
   BOARD_PADDING_PX,
@@ -301,14 +304,6 @@ function FactoryProjectHome({
               access={teamAccess(owner, level)}
             />
           }
-          shareButton={
-            <FactoryShareButton
-              projectId={projectId}
-              projectName={projectName}
-              owner={owner}
-              level={level}
-            />
-          }
           overlayClearance={overlayClearance}
         />
         {composer}
@@ -363,7 +358,6 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 
 function FactoryTicketBoard({
   teamButton,
-  shareButton,
   projectId,
   projectName,
   stages,
@@ -380,7 +374,6 @@ function FactoryTicketBoard({
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
   teamButton: ReactNode;
-  shareButton: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -493,7 +486,12 @@ function FactoryTicketBoard({
   const foldFinished =
     searchTerm === "" && ends.length > 1 ? () => toggleFinished(false) : undefined;
   const toolbar = (
-    <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
+    <div
+      role="region"
+      aria-label="Board controls"
+      className="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-3"
+    >
+      <ProjectBoardSearch label="Search tickets" />
       {searchTerm !== "" && (
         <p className="text-sm text-muted-foreground" aria-live="polite">
           {searchStatus}
@@ -510,12 +508,14 @@ function FactoryTicketBoard({
           Try again
         </Button>
       )}
-      {/* Search lists its matches by stage, so the grouping applies once the search clears. */}
-      {searchTerm === "" && groupings.length > 0 && (
-        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
-      )}
       {teamButton}
-      {shareButton}
+      <div className="order-last ml-auto flex items-center gap-2">
+        {canEdit && <FactoryEditStagesButton projectName={projectName} />}
+        {/* Search lists its matches by stage, so the grouping applies once the search clears. */}
+        {searchTerm === "" && groupings.length > 0 && (
+          <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+        )}
+      </div>
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}

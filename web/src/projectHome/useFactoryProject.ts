@@ -51,6 +51,8 @@ async function findSharedProject(
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   canEdit: boolean;
+  /** The caller's level on the project, as its Factory settings report it, once read. */
+  permissionLevel: number | null;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
@@ -110,6 +112,8 @@ export function useFactoryProject(projectName: string): {
       !denied &&
       settings.data !== undefined &&
       canEditBoard(settings.data.permission_level),
+    permissionLevel:
+      featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
     pending:
       serverInfo === "loading" ||
       (featureOn &&

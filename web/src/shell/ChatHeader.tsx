@@ -665,7 +665,7 @@ export function ChatHeader({
           Page titles already sit below that row. */}
       <div
         className={cn(
-          "flex min-w-0 items-center gap-1 md:gap-6",
+          "flex min-w-0 items-center gap-1 md:gap-6 md:has-[[data-factory-project-title]]:flex-1",
           !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
         )}
       >

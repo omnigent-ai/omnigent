@@ -1,8 +1,7 @@
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ChevronDownIcon, MessageCirclePlusIcon, PlusIcon } from "lucide-react";
-import { Button, buttonVariants } from "@/components/ui/button";
-import { ButtonGroup } from "@/components/ui/button-group";
+import { PlusIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -11,27 +10,13 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { createTicket, factoryKeys, writeErrorMessage } from "@/lib/factoryApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
-import { cn } from "@/lib/utils";
 import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
 
-export function FactoryProjectActions({
-  projectId,
-  onNewSession,
-}: {
-  projectId: string;
-  onNewSession?: () => void;
-}) {
-  const openingSession = useRef(false);
+export function FactoryProjectActions({ projectId }: { projectId: string }) {
   const formId = useId();
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState({ title: "", description: "" });
@@ -82,51 +67,11 @@ export function FactoryProjectActions({
         if (!next) file.reset();
       }}
     >
-      <DropdownMenu>
-        <ButtonGroup aria-label="Create in this project">
-          <DialogTrigger asChild>
-            <Button>
-              <PlusIcon /> New ticket
-            </Button>
-          </DialogTrigger>
-          {onNewSession && (
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon"
-                aria-label="More create options"
-                className="w-8 border-l! border-primary-cta-foreground/25!"
-              >
-                <ChevronDownIcon />
-              </Button>
-            </DropdownMenuTrigger>
-          )}
-        </ButtonGroup>
-        {onNewSession && (
-          <DropdownMenuContent
-            align="end"
-            className="min-w-0 rounded-lg border-0! bg-transparent! p-0 shadow-none"
-            onCloseAutoFocus={(event) => {
-              if (openingSession.current) {
-                event.preventDefault();
-                openingSession.current = false;
-                onNewSession();
-              }
-            }}
-          >
-            <DropdownMenuItem
-              className={cn(
-                buttonVariants(),
-                "w-full justify-start text-primary-cta-foreground hover:bg-primary-cta/80 focus:bg-primary-cta/80 focus:text-primary-cta-foreground dark:focus:bg-primary-cta/80 [&_svg]:text-current",
-              )}
-              onSelect={() => {
-                openingSession.current = true;
-              }}
-            >
-              <MessageCirclePlusIcon /> New session
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        )}
-      </DropdownMenu>
+      <DialogTrigger asChild>
+        <Button>
+          <PlusIcon /> New ticket
+        </Button>
+      </DialogTrigger>
       <DialogContent>
         <form onSubmit={submit} className="flex flex-col gap-3">
           <DialogHeader>

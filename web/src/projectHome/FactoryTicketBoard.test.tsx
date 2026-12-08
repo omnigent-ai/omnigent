@@ -6,7 +6,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
-import { factoryKeys, type TicketGroupLane } from "@/lib/factoryApi";
+import { factoryKeys, type FactorySettings, type TicketGroupLane } from "@/lib/factoryApi";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
@@ -14,6 +14,7 @@ import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
   ProjectHomeHeaderActions,
+  ProjectHomeTitle,
   useProjectBoardSearchStore,
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
@@ -235,6 +236,12 @@ function LocationProbe() {
   );
 }
 
+/** Opens the project's ⋯ menu, which `renderHome` mounts with `title`. */
+async function openProjectMenu() {
+  const trigger = await screen.findByRole("button", { name: "Project actions for Payments" });
+  fireEvent.pointerDown(trigger, { button: 0 });
+}
+
 function renderHome(
   factory: boolean,
   entry = "/projects/Payments",
@@ -242,16 +249,34 @@ function renderHome(
     client?: QueryClient;
     factoryAvailable?: boolean;
     push?: boolean;
+    /** Also mounts the header title, which holds the desktop project menu. */
+    title?: boolean;
+    /** Server capabilities beyond the Factory flags. */
+    info?: Partial<typeof FALLBACK_SERVER_INFO>;
   } = {},
 ) {
   const client =
     options.client ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // The title's project menu calls the folder menu's actions as it opens and closes.
+  if (options.title === true)
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
   render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
-          features: { factory },
+          ...options.info,
+          features: { factory, ...options.info?.features },
           ticket_activity_push: options.push === true,
           factory_available: "factoryAvailable" in options ? options.factoryAvailable : factory,
         }}
@@ -263,6 +288,7 @@ function renderHome(
                 path="/projects/:projectName"
                 element={
                   <>
+                    {options.title === true && <ProjectHomeTitle projectName="Payments" />}
                     <ProjectHomeHeaderActions projectName="Payments" />
                     <ProjectHomePage />
                   </>
@@ -588,6 +614,25 @@ describe("Factory project home gate", () => {
 });
 
 describe("Factory ticket board levels", () => {
+  it.each([
+    { name: "Editor", level: LEVEL_EDIT, editsStages: true },
+    { name: "Viewer", level: LEVEL_READ, editsStages: false },
+  ])("keeps ticket search and Edit stages in the board controls for an $name", async (access) => {
+    serve({ owned: false, level: access.level });
+    renderHome(true, undefined, { factoryAvailable: true });
+    const controls = await screen.findByRole("region", { name: "Board controls" });
+    const search = within(controls).getByRole("searchbox", { name: "Search tickets" });
+    // The header keeps no second search box beside New ticket.
+    expect(screen.getAllByRole("searchbox", { name: "Search tickets" })).toEqual([search]);
+    fireEvent.change(search, { target: { value: "login" } });
+    expect(useProjectBoardSearchStore.getState().query).toBe("login");
+    const editStages = within(controls).queryByRole("button", { name: "Edit stages" });
+    expect(editStages !== null).toBe(access.editsStages);
+    if (editStages === null) return;
+    fireEvent.click(editStages);
+    expect(await screen.findByRole("dialog", { name: "Edit stages" })).toBeInTheDocument();
+  });
+
   it("hides cached details after a denied refetch without a live socket", async () => {
     let denied = false;
     serve({
@@ -879,13 +924,40 @@ describe("Factory ticket board levels", () => {
       shown: true,
     },
     { name: "Editor", owned: false, level: LEVEL_EDIT, ownFlag: true, shown: false },
-  ])("offers the $name Share beside Team only to manage access", async (access) => {
+  ])("offers the $name Share in the project menu only to manage access", async (access) => {
     const recorded = serve({ owned: access.owned, level: access.level });
-    renderHome(access.ownFlag, undefined, { factoryAvailable: true });
+    const client = renderHome(access.ownFlag, undefined, { factoryAvailable: true, title: true });
     expect(await screen.findByRole("button", { name: "Team" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Share" }) !== null).toBe(access.shown);
+    // Share is no longer in the board's controls, only in the project menu.
+    expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+    await openProjectMenu();
+    expect(screen.queryByRole("menuitem", { name: "Share" }) !== null).toBe(access.shown);
     // The share list is read only once the dialog opens.
     expect(recorded.some((request) => request.path.includes("/factory/shares"))).toBe(false);
+    if (!access.shown) return;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Share" }));
+    expect(await screen.findByTestId("factory-share-dialog")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(recorded.some((request) => request.path.includes("/factory/shares"))).toBe(true),
+    );
+    // Losing Manager elsewhere closes the dialog for good.
+    act(() =>
+      client.setQueryData<FactorySettings>(
+        factoryKeys.settings(PROJECT_ID),
+        (settings) => settings && { ...settings, permission_level: LEVEL_READ },
+      ),
+    );
+    await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
+    // Getting Manager back offers Share again, but doesn't reopen the dialog.
+    act(() =>
+      client.setQueryData<FactorySettings>(
+        factoryKeys.settings(PROJECT_ID),
+        (settings) => settings && { ...settings, permission_level: LEVEL_MANAGE },
+      ),
+    );
+    await openProjectMenu();
+    expect(await screen.findByRole("menuitem", { name: "Share" })).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
   });
 
   it("drops Share and keeps the board once a Manager gives up Manager", async () => {
@@ -922,8 +994,10 @@ describe("Factory ticket board levels", () => {
         return undefined;
       },
     });
-    renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Share" }));
+    renderHome(true, undefined, { title: true });
+    await screen.findByTestId("factory-ticket-board");
+    await openProjectMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Share" }));
     const dialog = await screen.findByTestId("factory-share-dialog");
     fireEvent.pointerDown(
       await within(dialog).findByRole("combobox", { name: "Level for me@example.com" }),
@@ -931,10 +1005,11 @@ describe("Factory ticket board levels", () => {
     );
     fireEvent.click(await screen.findByRole("option", { name: "Viewer" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Change access" }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Share" })).toBeNull());
-    expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
     expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Team" })).toBeInTheDocument();
+    // A shared Viewer has nothing in the project menu, Share included.
+    expect(screen.queryByRole("button", { name: "Project actions for Payments" })).toBeNull();
   });
 
   it.each([
@@ -1201,22 +1276,36 @@ describe("Factory board cursor and draft handling", () => {
     ).toBe(false);
   });
 
-  it("offers New session in the New ticket split menu", async () => {
+  it("offers the owner the project's Connections beside New ticket", async () => {
+    serve({ owned: true, level: LEVEL_MANAGE });
+    renderHome(true, undefined, {
+      info: {
+        scheduled_task_projects: true,
+        scheduled_task_session_modes: true,
+        features: { session_orchestration: true },
+      },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    const panel = await screen.findByRole("dialog", { name: "Connections" });
+    expect(
+      within(panel)
+        .getAllByRole("heading", { level: 3 })
+        .map((heading) => heading.textContent),
+    ).toEqual(["Jira", "Linear", "GitHub", "PagerDuty", "Slack"]);
+    // Slack channel links need Factory's beta tier, which this server doesn't offer.
+    expect(within(panel).getByRole("button", { name: "Manage channel links" })).toBeDisabled();
+  });
+
+  it("offers only New ticket, without a New session menu", async () => {
     serve({ owned: true, level: LEVEL_EDIT });
     renderHome(true);
     expect(await screen.findByRole("button", { name: "New ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "More create options" })).toBeNull();
     expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
     const create = screen.getByRole("button", { name: "New ticket" });
     fireEvent.click(create);
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(create).toHaveFocus());
-    fireEvent.keyDown(screen.getByRole("button", { name: "More create options" }), {
-      key: "ArrowDown",
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
-    expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
-    expect(screen.queryByTestId("project-floating-composer")).toBeNull();
   });
 
   it.each([
@@ -1873,7 +1962,7 @@ describe("Factory board groups", () => {
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
     // The grouped board keeps the stage columns' toolbar.
     expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
+    expect(screen.getAllByRole("searchbox", { name: "Search tickets" })).toHaveLength(1);
 
     const paths = recorded.map(({ path }) => path);
     expect(paths).toContain(`${PROJECT}/factory/tickets/lanes?group=owner`);

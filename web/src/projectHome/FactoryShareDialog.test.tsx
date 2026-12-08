@@ -1,10 +1,10 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { factoryKeys } from "@/lib/factoryApi";
 import type * as IdentityModule from "@/lib/identity";
-import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
-import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryShareDialog } from "./FactoryShareDialog";
 
 // The signed-in person, which a test sets before rendering.
 const signedIn = vi.hoisted(() => ({ id: null as string | null }));
@@ -103,7 +103,27 @@ function serve(
   return recorded;
 }
 
-function renderShare({ level = LEVEL_MANAGE, owner = true, queryDefaults = false } = {}) {
+/** Opens the dialog as the project menu's Share item does; the menu tests cover who sees it. */
+function ShareOpener({ owner }: { owner: boolean }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>
+        Share
+      </button>
+      {open && (
+        <FactoryShareDialog
+          projectId={PROJECT_ID}
+          projectName="Payments"
+          owner={owner}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+function renderShare({ owner = true, queryDefaults = false } = {}) {
   // `queryDefaults` keeps the library's retries, so the dialog's own retry choice applies.
   const client = new QueryClient(
     queryDefaults ? {} : { defaultOptions: { queries: { retry: false } } },
@@ -111,12 +131,7 @@ function renderShare({ level = LEVEL_MANAGE, owner = true, queryDefaults = false
   const invalidate = vi.spyOn(client, "invalidateQueries");
   render(
     <QueryClientProvider client={client}>
-      <FactoryShareButton
-        projectId={PROJECT_ID}
-        projectName="Payments"
-        owner={owner}
-        level={level}
-      />
+      <ShareOpener owner={owner} />
     </QueryClientProvider>,
   );
   return invalidate;
@@ -155,41 +170,12 @@ afterEach(() => {
 });
 
 describe("Factory project sharing", () => {
-  it.each([
-    [LEVEL_READ, false],
-    [LEVEL_EDIT, false],
-    [LEVEL_MANAGE, true],
-  ])("offers sharing at level %s only to a Manager (%s)", async (level, shown) => {
+  it("reads nothing until the dialog opens", async () => {
     const recorded = serve([]);
-    renderShare({ level, owner: false });
-    expect(screen.queryByRole("button", { name: "Share" }) !== null).toBe(shown);
-    // Nothing is read until a Manager opens the dialog.
+    renderShare({ owner: false });
     expect(recorded).toEqual([]);
-    if (!shown) return;
     await openShare();
     expect(recorded.map((call) => call.path)).toEqual([`${SHARES}?limit=100`]);
-  });
-
-  it("stays closed after losing Manager, even once it's given back", async () => {
-    serve([]);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const button = (level: number) => (
-      <QueryClientProvider client={client}>
-        <FactoryShareButton
-          projectId={PROJECT_ID}
-          projectName="Payments"
-          owner={false}
-          level={level}
-        />
-      </QueryClientProvider>
-    );
-    const view = render(button(LEVEL_MANAGE));
-    await openShare();
-    view.rerender(button(LEVEL_EDIT));
-    expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
-    view.rerender(button(LEVEL_MANAGE));
-    expect(screen.getByRole("button", { name: "Share" })).toBeInTheDocument();
-    expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
   });
 
   it("lists the owner and every page of shares, noting a grantee without Factory", async () => {

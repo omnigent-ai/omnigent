@@ -306,8 +306,14 @@ function ProjectHomeBoard({
         className="overflow-hidden"
         maxWidthClassName="max-w-none"
         contentClassName="flex h-full"
-        // Clears the taller header the project title gets on desktop.
-        extraTop={isMobile ? "0.75rem" : "calc(3rem - var(--project-board-header-offset, 0px))"}
+        // A Factory board's controls sit right under the compact title row.
+        extraTop={
+          isMobile
+            ? "0.75rem"
+            : factory.projectId !== null
+              ? "0.5rem"
+              : "calc(3rem - var(--project-board-header-offset, 0px))"
+        }
         extraBottom="0px"
       >
         <FactoryProjectGate
