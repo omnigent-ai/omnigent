@@ -285,6 +285,8 @@ function LeadChatIntro({ projectId, sessionId }: { projectId: string | null; ses
   const { session } = useSession(sessionId);
   const onlyLead =
     identities.data !== undefined && identities.data.every((identity) => identity.builtin);
+  // The Lead accepted the setup request; its message follows once the harness picks it up.
+  if (setup.setupStarted) return null;
   if (setup.available && setup.owner && onlyLead) return <LeadWelcomeCard setup={setup} />;
   return (
     <div className="mx-auto flex max-w-md flex-col items-center gap-3 px-4 text-center">

@@ -87,6 +87,8 @@ describe("ProjectTeamDialog", () => {
     });
     fireEvent.click(send);
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    // The Lead has it, so the shortcut doesn't re-enable while the dialog closes.
+    expect(send).toBeDisabled();
     expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(
       "lead-session",
       leadHiringRequest("someone to own deploys"),

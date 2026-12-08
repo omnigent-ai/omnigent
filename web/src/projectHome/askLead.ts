@@ -1,4 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
+import { create } from "zustand";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { getSessionSlim, postEvent, sendUserMessage } from "@/lib/sessionsApi";
@@ -26,19 +27,55 @@ export function leadStarters(
   return [{ label: "Set up this project", text: projectSetupCommand(harness) }];
 }
 
+/** A setup request to a Lead: on its way, or accepted by the server. */
+type ProjectSetupSend = "sending" | "accepted";
+
+/** Setup requests by Lead session, while the app is open; a failed send leaves none. */
+const useProjectSetupSends = create<{ sends: Record<string, ProjectSetupSend> }>(() => ({
+  sends: {},
+}));
+
+function markProjectSetup(sessionId: string, send: ProjectSetupSend | null): void {
+  useProjectSetupSends.setState(({ sends }) => {
+    const others = Object.fromEntries(Object.entries(sends).filter(([id]) => id !== sessionId));
+    return { sends: send === null ? others : { ...others, [sessionId]: send } };
+  });
+}
+
+/** The setup request this app sent the Lead *sessionId*, if any; prompts hide once accepted. */
+function useProjectSetupSend(sessionId: string | null): ProjectSetupSend | null {
+  return useProjectSetupSends(
+    (state) => (sessionId === null ? null : state.sends[sessionId]) ?? null,
+  );
+}
+
+/** Forgets every setup request, for tests. */
+export function resetProjectSetupSends(): void {
+  useProjectSetupSends.setState({ sends: {} });
+}
+
 /**
  * Runs the setup skill in the Lead session *sessionId*, as its harness invokes skills: a
  * native terminal reads `/project-setup` itself; an in-process harness needs the event.
  */
 export async function runProjectSetup(sessionId: string): Promise<void> {
-  const session = await getSessionSlim(sessionId);
-  const sent = isNativeTerminalSession(session)
-    ? await sendUserMessage(sessionId, projectSetupCommand(session.harness))
-    : await postEvent(sessionId, {
-        type: "slash_command",
-        data: { kind: "skill", name: PROJECT_SETUP_SKILL, arguments: "" },
-      });
-  if (sent.denied) throw new Error("You can't message this project's Lead.");
+  markProjectSetup(sessionId, "sending");
+  try {
+    const session = await getSessionSlim(sessionId);
+    const sent = isNativeTerminalSession(session)
+      ? await sendUserMessage(sessionId, projectSetupCommand(session.harness))
+      : await postEvent(sessionId, {
+          type: "slash_command",
+          data: { kind: "skill", name: PROJECT_SETUP_SKILL, arguments: "" },
+        });
+    if (sent.denied) throw new Error("You can't message this project's Lead.");
+  } catch (error) {
+    // The prompts come back so the person can try again.
+    markProjectSetup(sessionId, null);
+    throw error;
+  }
+  // The Lead has it, though its chat may not show the message yet.
+  markProjectSetup(sessionId, "accepted");
 }
 
 /**
@@ -69,10 +106,15 @@ export function useAskLead(projectId: string | null) {
     mutationFn: async () => runProjectSetup(requireLead()),
     onSuccess: openLead,
   });
+  const setupSend = useProjectSetupSend(leadSessionId);
   return {
     available: leadSessionId !== null,
     /** Setting up the team is the owner's call, so only the owner sees the setup prompts. */
     owner: project !== undefined && project.shared !== true,
+    /** The Lead accepted a setup request, so the setup prompts step aside. */
+    setupStarted: setupSend === "accepted",
+    /** A setup request is on its way from here or elsewhere in the app, e.g. a new project. */
+    setupSending: setUp.isPending || setupSend === "sending",
     ask,
     setUp,
   };

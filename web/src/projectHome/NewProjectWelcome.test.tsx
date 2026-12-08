@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectIdentity } from "@/lib/projectsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { postEvent, sendUserMessage } from "@/lib/sessionsApi";
+import { resetProjectSetupSends, runProjectSetup } from "./askLead";
 import { NewProjectWelcome } from "./ProjectTicketBoard";
 
 const state = vi.hoisted(() => ({
@@ -47,6 +48,7 @@ function renderWelcome() {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetProjectSetupSends();
   state.project = { id: "p1", name: "P", main_session_id: "lead-session" };
   state.team = [];
   state.harness = "claude-native";
@@ -79,6 +81,62 @@ describe("a new project's welcome", () => {
       }),
     );
     expect(sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a native Lead reads the command", "claude-native", sendUserMessage],
+    ["an in-process Lead gets the skill event", "claude-sdk", postEvent],
+  ])("clears the offer once the server accepts, when %s", async (_case, harness, sendMock) => {
+    state.team = [lead];
+    state.harness = harness;
+    let accept!: () => void;
+    vi.mocked(sendMock).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          accept = () => resolve({ queued: false });
+        }),
+    );
+    renderWelcome();
+    fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
+    await waitFor(() => expect(sendMock).toHaveBeenCalledOnce());
+    expect(screen.getByRole("button", { name: "Set up the team" })).toBeDisabled();
+    accept();
+    // The Lead chat may not show the message yet, but the offer never comes back enabled.
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull(),
+    );
+    expect(screen.getByTestId("new-project-welcome")).toHaveTextContent(
+      "Describe the first job, and the factory takes it from there.",
+    );
+  });
+
+  it("brings the offer back when the send fails", async () => {
+    state.team = [lead];
+    vi.mocked(sendUserMessage).mockRejectedValueOnce(new Error("Lead is offline"));
+    renderWelcome();
+    fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Lead is offline");
+    expect(screen.getByRole("button", { name: "Set up the team" })).toBeEnabled();
+  });
+
+  it("waits on a setup the new project already sent", async () => {
+    state.team = [lead];
+    let accept!: () => void;
+    vi.mocked(sendUserMessage).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          accept = () => resolve({ queued: false });
+        }),
+    );
+    const sent = runProjectSetup("lead-session");
+    renderWelcome();
+    expect(screen.getByRole("button", { name: "Set up the team" })).toBeDisabled();
+    await waitFor(() => expect(sendUserMessage).toHaveBeenCalledOnce());
+    accept();
+    await sent;
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull(),
+    );
   });
 
   it.each([

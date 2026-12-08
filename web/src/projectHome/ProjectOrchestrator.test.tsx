@@ -19,6 +19,7 @@ import {
 } from "@/lib/sessionDrafts";
 import { addTicketToSessionDraft } from "./projectTicketDraft";
 import { restoreReplyDraft } from "@/lib/replyDraft";
+import { resetProjectSetupSends } from "./askLead";
 import { ProjectOrchestrator } from "./ProjectOrchestrator";
 
 const fixture = vi.hoisted(() => ({
@@ -141,6 +142,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   team.data = undefined;
+  resetProjectSetupSends();
   cleanup();
   clients.splice(0).forEach((client) => client.clear());
   clearSessionDrafts();
@@ -177,6 +179,9 @@ describe("project Orchestrator navigation", () => {
     await waitFor(() =>
       expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead", "$project-setup"),
     );
+    // The transcript is still fresh, but the Lead accepted it, so the welcome steps aside.
+    await waitFor(() => expect(screen.queryByTestId("lead-welcome-card")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull();
   });
 
   it.each([

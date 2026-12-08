@@ -1513,10 +1513,11 @@ export function emptyLaneLine(stage: TicketStage, initial: boolean): string {
 export function NewProjectWelcome({ projectId }: { projectId: string | null }) {
   const setup = useAskLead(projectId);
   const identities = useProjectIdentities(projectId);
-  // Offer the Lead's setup while only the Lead is on the team.
+  // Offer the Lead's setup while only the Lead is on the team and it hasn't been asked.
   const offerSetup =
     setup.available &&
     setup.owner &&
+    !setup.setupStarted &&
     identities.data !== undefined &&
     identities.data.every((identity) => identity.builtin);
   return (

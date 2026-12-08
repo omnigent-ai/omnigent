@@ -21,7 +21,7 @@ export function SetUpTeamButton({
   const { setUp } = setup;
   return (
     <div className={cn("flex flex-col gap-1", className)}>
-      <Button size="sm" disabled={setUp.isPending} onClick={() => setUp.mutate()}>
+      <Button size="sm" disabled={setup.setupSending} onClick={() => setUp.mutate()}>
         <SparklesIcon />
         Set up the team
       </Button>
@@ -89,7 +89,7 @@ export function TeamSetupCard({
   const setup = useAskLead(projectId);
   const info = useServerInfo();
   const importSupported = info !== "loading" && info.project_setup_proposals === true;
-  if (!setup.available || !setup.owner) return null;
+  if (!setup.available || !setup.owner || setup.setupStarted) return null;
   return (
     <div
       className="mx-4 my-3 flex flex-col gap-2 rounded-lg border border-dashed p-3 text-sm"
@@ -118,9 +118,11 @@ export function AskLeadToHire({ projectId, onSent }: { projectId: string; onSent
   const [need, setNeed] = useState("");
   if (!setup.available) return null;
   const { ask } = setup;
+  // Once the Lead has the request, stay disabled until the dialog closes.
+  const sending = ask.isPending || ask.isSuccess;
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!need.trim()) return;
+    if (!need.trim() || sending) return;
     ask.mutate(leadHiringRequest(need), { onSuccess: onSent });
   };
   return (
@@ -136,10 +138,10 @@ export function AskLeadToHire({ projectId, onSent }: { projectId: string; onSent
           value={need}
           maxLength={2000}
           placeholder="e.g. someone to own deploys to our test app"
-          disabled={ask.isPending}
+          disabled={sending}
           onChange={(event) => setNeed(event.target.value)}
         />
-        <Button type="submit" size="sm" disabled={ask.isPending || !need.trim()}>
+        <Button type="submit" size="sm" disabled={sending || !need.trim()}>
           Ask the Lead
         </Button>
       </div>

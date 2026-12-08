@@ -11,6 +11,7 @@ import type { ProjectIdentity, SetupProposal } from "@/lib/projectsApi";
 import type * as TicketsApi from "@/lib/projectTicketsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { sendUserMessage } from "@/lib/sessionsApi";
+import { resetProjectSetupSends } from "./askLead";
 import { ProjectIdentityRoster, VISIBLE_ROSTER_LIMIT } from "./ProjectIdentityRoster";
 
 const names = ["Reviewer", "Comms", "Merger", "Designer", "QA Lead", "Docs Writer"];
@@ -213,6 +214,7 @@ describe("ProjectIdentityRoster with only the Lead", () => {
     roster.only = null;
     project.record = { id: "p1", name: "P", main_session_id: "lead-session" };
     project.setup = null;
+    resetProjectSetupSends();
   });
 
   function renderPanel(entry = "/projects/p1?tickets=a&panel=team") {
@@ -245,6 +247,8 @@ describe("ProjectIdentityRoster with only the Lead", () => {
       expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead-session", "/project-setup"),
     );
     expect(await screen.findByText("/projects/p1/orchestrator?tickets=a")).toBeInTheDocument();
+    // The Lead accepted it, so the card leaves before any proposal arrives.
+    expect(screen.queryByTestId("team-setup-card")).toBeNull();
   });
 
   it("opens the import picker when a new project asked to copy a team", async () => {
