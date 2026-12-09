@@ -4208,6 +4208,7 @@ export function PullRequestPanelDetails({
       prUrl={data.selected_pr_url}
       account={commentControls.account}
       onPosted={onCommentPosted}
+      active={active}
       writesBlocked={!canPostComment}
       provider={copy}
       placement="timeline"

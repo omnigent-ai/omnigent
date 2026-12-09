@@ -97,7 +97,8 @@ export function PullRequestCommentComposer({
       markdown={markdown}
       boxName={boxName}
       placement={placement}
-      paletteActive={footer && active}
+      paletteActive={active}
+      offersAddComment={footer}
       stateAction={footer ? stateAction : undefined}
       postBlocked={!!recovery?.blocksPosting}
       writesNotice={
@@ -149,6 +150,7 @@ export function PullRequestCommentForm({
   destinationControl,
   onCancel,
   placement = "footer",
+  offersAddComment = true,
 }: {
   draft: PullRequestCommentDraft;
   setBody: (body: string) => void;
@@ -182,6 +184,8 @@ export function PullRequestCommentForm({
   onCancel?: () => void;
   /** The new page's own box: in the footer, which answers Quote reply, or in the timeline. */
   placement?: CommentBoxPlacement;
+  /** The folding box offers ⌘K's Add a comment; one box per draft does, the others only Cancel. */
+  offersAddComment?: boolean;
 }) {
   const [tab, setTab] = useState("write");
   const formRef = useRef<HTMLFormElement>(null);
@@ -368,16 +372,18 @@ export function PullRequestCommentForm({
     // A box the page hides (while the description is edited) offers nothing to run.
     if (!foldingBox || !paletteActive || disabled || !displayed || chainRunning)
       return NO_PALETTE_COMMANDS;
-    const rows: PaletteCommand[] = [
-      {
-        id: `pull-request-comment-box:${rowOwner}:add`,
-        label: "Add a comment",
-        icon: MessageSquarePlusIcon,
-        keywords: ["comment", "reply", "conversation", "pull request", "write"],
-        movesFocus: true,
-        run: () => latest.current.expand(),
-      },
-    ];
+    const rows: PaletteCommand[] = offersAddComment
+      ? [
+          {
+            id: `pull-request-comment-box:${rowOwner}:add`,
+            label: "Add a comment",
+            icon: MessageSquarePlusIcon,
+            keywords: ["comment", "reply", "conversation", "pull request", "write"],
+            movesFocus: true,
+            run: () => latest.current.expand(),
+          },
+        ]
+      : [];
     rows.push(...cancelRows);
     // Closing or reopening alone is the page's own row, on every tab; the box adds its comment.
     if (offerOperation && stateRunnable && withComment)
@@ -399,6 +405,7 @@ export function PullRequestCommentForm({
   }, [
     foldingBox,
     paletteActive,
+    offersAddComment,
     disabled,
     cancelRows,
     displayed,

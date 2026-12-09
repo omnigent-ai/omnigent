@@ -307,6 +307,38 @@ describe("the folded comment box on the new page", () => {
     expect(screen.getByRole("textbox", { name: "New PR comment" })).toBeVisible();
   });
 
+  it("offers ⌘K's Cancel comment for Activity's box while it's open, and it folds that box", () => {
+    stubFetch();
+    render(
+      <>
+        <section aria-label="Activity">
+          <PullRequestCommentComposer
+            conversationId="conv_1"
+            prUrl={PR_URL}
+            account="@dev"
+            placement="timeline"
+          />
+        </section>
+        <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
+      </>,
+      { wrapper: wrapper() },
+    );
+    const activityBox = screen.getByRole("region", { name: "Activity" });
+    fireEvent.click(within(activityBox).getByRole("button", { name: "Add a comment…" }));
+    const textarea = within(activityBox).getByRole("textbox", { name: "New PR comment" });
+    act(() => textarea.focus());
+
+    const rows = Object.values(usePaletteCommandsStore.getState().groups).flatMap(
+      (group) => group.commands,
+    );
+    expect(rows.filter((row) => row.label === "Add a comment")).toHaveLength(1);
+    const cancels = rows.filter((row) => row.label === "Cancel comment");
+    expect(cancels).toHaveLength(1);
+    act(() => cancels[0]!.run());
+    expect(within(activityBox).queryByRole("textbox", { name: "New PR comment" })).toBeNull();
+    expect(within(activityBox).getByRole("button", { name: "Add a comment…" })).toBeVisible();
+  });
+
   it("starts as one row, and opening it puts the caret in the composer", () => {
     stubFetch();
     renderBox();
