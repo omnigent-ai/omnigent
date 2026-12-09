@@ -187,13 +187,13 @@ export function ticketQuestionMatches(snapshot: string, question: string, cut = 
   const startsWithQuestion = (key: string) =>
     key.startsWith(questionKey) ||
     (completedOpening !== question && key.startsWith(ticketQuestionKey(completedOpening)));
-  // A cut keeps the snapshot's start, which can run past the ask's 500-character question.
+  // A cut keeps the snapshot's start. It can run past the question only when the server
+  // capped the question at 500 characters; an uncapped question is the whole text.
   if (cut)
     return (
       snapshotKey.length > 0 &&
       questionKey.length > 0 &&
-      (questionKey.startsWith(snapshotKey) ||
-        (capped ? startsWithQuestion(snapshotKey) : snapshotKey.startsWith(questionKey)))
+      (questionKey.startsWith(snapshotKey) || (capped && startsWithQuestion(snapshotKey)))
     );
   if (!capped) return snapshotKey === questionKey;
   return startsWithQuestion(snapshotKey);
