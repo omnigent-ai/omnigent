@@ -658,6 +658,9 @@ it.each([
 ])("gates Connections requests for %s and leaves a closed menu idle", async (mode) => {
   const server = serve();
   server.refuseTasks = mode === "unavailable";
+  if (mode === "no-stages") {
+    server.taskRows = [{ ...sourceAutomation(), id: "existing-intake", name: "Existing intake" }];
+  }
   const info = {
     ...CONNECTIONS_INFO,
     features: {
@@ -713,8 +716,17 @@ it.each([
   await screen.findAllByText("No automations configured.");
   expect(taskReads()).toHaveLength(1);
   if (mode === "no-stages") {
+    expect(await screen.findByText("Existing intake")).toBeVisible();
+    expect(
+      within(screen.getByRole("region", { name: "Jira" })).getByRole("link", {
+        name: "View settings and runs",
+      }),
+    ).toHaveAttribute("href", "/tasks/existing-intake");
+    const reason = "Add a project stage before setting up intake.";
+    expect(screen.getByText(reason)).toBeVisible();
     for (const button of screen.getAllByRole("button", { name: "Set up automation" })) {
       expect(button).toBeDisabled();
+      expect(button).toHaveAccessibleDescription(reason);
     }
   }
   expect(screen.getByRole("button", { name: "Manage channel links" })).toBeDisabled();
@@ -1053,10 +1065,21 @@ it.each([
         fireEvent.change(screen.getByLabelText("Automation title"), {
           target: { value: savedName },
         });
-        for (const next of ["pagerduty", provider]) {
+        fireEvent.click(screen.getByTestId("task-trigger-type"));
+        fireEvent.click(screen.getByTestId("task-trigger-type-pagerduty"));
+        expect(screen.getByLabelText("Automation title")).toHaveValue(savedName);
+        const otherName = "Page the response team";
+        fireEvent.change(screen.getByLabelText("Automation title"), {
+          target: { value: otherName },
+        });
+        for (const [next, title] of [
+          [provider, savedName],
+          ["pagerduty", otherName],
+          [provider, savedName],
+        ]) {
           fireEvent.click(screen.getByTestId("task-trigger-type"));
           fireEvent.click(screen.getByTestId(`task-trigger-type-${next}`));
-          expect(screen.getByLabelText("Automation title")).toHaveValue(savedName);
+          expect(screen.getByLabelText("Automation title")).toHaveValue(title);
         }
       }
     }
