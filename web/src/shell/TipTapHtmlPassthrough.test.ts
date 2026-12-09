@@ -90,9 +90,13 @@ describe("HtmlPassthrough", () => {
   });
 
   it("renders a summary block as a visible disclosure line, comments as nothing", () => {
-    editor = makeEditor("<details>\n<summary>Gateway base URLs</summary>\n\nbody\n\n</details>");
+    editor = makeEditor(
+      "<!-- note -->\n\n<details>\n<summary>Gateway base URLs</summary>\n\nbody\n\n</details>",
+    );
     const summary = editor.view.dom.querySelector(".md-html-passthrough-summary");
     expect(summary?.textContent).toContain("Gateway base URLs");
+    const hidden = editor.view.dom.querySelectorAll('[data-html-passthrough="hidden"]');
+    expect(Array.from(hidden, (block) => block.textContent)).toEqual(["", ""]);
     // The raw HTML must NOT be injected into the DOM (no real <details> tag).
     expect(editor.view.dom.querySelector("details")).toBeNull();
   });
@@ -114,6 +118,12 @@ describe("HtmlPassthrough", () => {
       ["▸ Storage", "Each block is immutable."],
     ],
     ["text on the line after a <br>", "intro\n\n<br>\nblock", ["block"]],
+    ["preformatted lines", "<pre>first\n  second\n\nthird</pre>", ["first", "  second", "third"]],
+    [
+      "text around content a browser hides",
+      "<div>\n<noscript>Enable JavaScript.</noscript><title>Page</title><p hidden>Draft</p>Kept.\n</div>",
+      ["Kept."],
+    ],
     [
       "table cells and line breaks",
       "<table><tr><td>a</td><td>b</td></tr></table>\n<p>x<br>y</p>",

@@ -9,10 +9,8 @@
 // source in an attr, and serialises it back byte-for-byte. Rendering is
 // deliberately conservative — the raw HTML is never injected into the DOM
 // (a shared session could otherwise smuggle active content through a
-// workspace file). Instead the block renders only its visible text, one line
-// per HTML line break, with `<summary>` lines as a dim disclosure line. Blocks
-// with no visible text (comments, bare open/close wrapper tags) render as a
-// zero-height placeholder.
+// workspace file). Instead the block shows only its visible text; blocks
+// without any (comments, bare wrapper tags) render as a zero-height placeholder.
 //
 // One deliberate exception: blocks containing `<img` are NOT claimed — they
 // fall through to the default HTML parsing so images keep rendering through
@@ -24,8 +22,8 @@ import { Node, type MarkdownParseResult } from "@tiptap/core";
 /** Matches a block whose raw HTML includes an <img …> tag (any case). */
 const CONTAINS_IMG = /<img[\s>]/i;
 
-/** Elements whose content a browser never shows as text. */
-const NON_TEXT_ELEMENTS = new Set(["SCRIPT", "STYLE"]);
+/** Elements whose content a browser does not show as page text. */
+const NON_TEXT_ELEMENTS = new Set(["NOSCRIPT", "SCRIPT", "STYLE", "TITLE"]);
 
 /** Elements a browser lays out on their own line. */
 const LINE_ELEMENTS = new Set([
@@ -44,29 +42,38 @@ function visibleHtmlLines(raw: string): VisibleLine[] {
   const lines: VisibleLine[] = [];
   let pending = "";
   let pendingIsSummary = false;
+  let pendingIsPre = false;
   const endLine = () => {
-    const text = pending.replace(/\s+/g, " ").trim();
-    if (text) lines.push({ text, summary: pendingIsSummary });
+    // Preformatted lines keep their indentation; other text collapses like HTML.
+    const text = pendingIsPre ? pending.trimEnd() : pending.replace(/\s+/g, " ").trim();
+    if (text.trim()) lines.push({ text, summary: pendingIsSummary });
     pending = "";
     pendingIsSummary = false;
+    pendingIsPre = false;
   };
-  const visit = (node: ChildNode, inSummary: boolean) => {
+  const visit = (node: ChildNode, inSummary: boolean, inPre: boolean) => {
     if (node instanceof Text) {
-      pending += node.data;
-      pendingIsSummary ||= inSummary;
+      (inPre ? node.data.split("\n") : [node.data]).forEach((part, index) => {
+        if (index > 0) endLine();
+        pending += part;
+        pendingIsSummary ||= inSummary;
+        pendingIsPre ||= inPre;
+      });
       return;
     }
     if (!(node instanceof Element) || NON_TEXT_ELEMENTS.has(node.tagName)) return;
+    if (node.hasAttribute("hidden")) return;
     const ownLine = LINE_ELEMENTS.has(node.tagName);
     if (ownLine || node.tagName === "BR") endLine();
     if (node.tagName === "TD" || node.tagName === "TH") pending += " ";
     const childrenInSummary = inSummary || node.tagName === "SUMMARY";
-    node.childNodes.forEach((child) => visit(child, childrenInSummary));
+    const childrenInPre = inPre || node.tagName === "PRE";
+    node.childNodes.forEach((child) => visit(child, childrenInSummary, childrenInPre));
     if (ownLine) endLine();
   };
   new DOMParser()
     .parseFromString(raw, "text/html")
-    .body.childNodes.forEach((child) => visit(child, false));
+    .body.childNodes.forEach((child) => visit(child, false, false));
   endLine();
   return lines;
 }
