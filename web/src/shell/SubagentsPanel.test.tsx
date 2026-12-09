@@ -3,7 +3,7 @@ import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseSessionModule from "@/hooks/useSession";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   BookOpenIcon,
   BotIcon,
@@ -71,6 +71,7 @@ interface RenderOptions {
   /** The root id whose children populate the list. */
   rootSessionId?: string;
   showPath?: boolean;
+  queryClient?: QueryClient;
 }
 
 function renderPanel({
@@ -78,8 +79,8 @@ function renderPanel({
   rootSessionId = "conv_parent",
   initialEntries,
   showPath = false,
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
 }: RenderOptions & { initialEntries?: string[] } = {}) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   onTestFinished(() => queryClient.clear());
   return render(
     <QueryClientProvider client={queryClient}>
@@ -305,12 +306,55 @@ describe("SubagentsPanel", () => {
       });
     });
     onTestFinished(() => fetch.mockRestore());
-    renderPanel({ initialEntries: ["/c/conv_parent?panel=agents&file=old.txt"], showPath: true });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderPanel({
+      initialEntries: ["/c/conv_parent?panel=agents&file=old.txt"],
+      showPath: true,
+      queryClient,
+    });
     const group = await screen.findByRole("region", { name: "Nested sessions" });
     expect(await within(group).findByRole("link", { name: /First nested task/ })).toHaveAttribute(
       "href",
       "/c/conv_nested?panel=agents",
     );
+    for (const visibility of ["mine", "shared"]) {
+      act(() => {
+        queryClient.setQueryData(
+          [
+            "conversations",
+            "",
+            false,
+            null,
+            visibility,
+            ...(visibility === "shared" ? ["created_at"] : []),
+          ],
+          {
+            pages: [
+              {
+                data: [
+                  {
+                    id: `conv_external_${visibility}`,
+                    title: `New ${visibility} nested task`,
+                    family,
+                    labels: {},
+                    created_at: 4,
+                    permission_level: 4,
+                  },
+                ],
+                has_more: false,
+              },
+            ],
+            pageParams: [undefined],
+            windowSize: 1,
+          },
+        );
+      });
+      expect(
+        within(group).getByRole("link", {
+          name: new RegExp(`New ${visibility} nested task`),
+        }),
+      ).toHaveAttribute("href", `/c/conv_external_${visibility}?panel=agents`);
+    }
     fireEvent.click(within(group).getByRole("button", { name: "Show more nested sessions" }));
     expect(await within(group).findByText("Couldn't load nested sessions.")).toBeInTheDocument();
     expect(within(group).getByText("First nested task")).toBeInTheDocument();

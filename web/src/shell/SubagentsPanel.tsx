@@ -14,7 +14,8 @@
 // Each row is a Link to the target conversation page so cmd/middle-
 // click opens it in a new tab, matching the sidebar's behavior.
 
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { ComponentType, SVGProps } from "react";
 import {
   BookOpenIcon,
@@ -47,7 +48,8 @@ import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
 import { useCachedSessionMetadata } from "@/hooks/useOpenSessionRow";
-import { useConversations } from "@/hooks/useConversations";
+import { useConversations, type Conversation } from "@/hooks/useConversations";
+import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { useSidebarDisplayPagination } from "@/hooks/useSidebarDisplayPagination";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import type { SessionItem } from "@/lib/types";
@@ -173,6 +175,47 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
   );
 }
 
+function isSidebarScopeKey(key: readonly unknown[]) {
+  return (
+    key[0] === "conversations" &&
+    key[1] === "" &&
+    key[3] === null &&
+    (key[4] === "mine" || key[4] === "shared")
+  );
+}
+
+function useCachedSidebarSessions() {
+  const queryClient = useQueryClient();
+  const subscribe = useCallback(
+    (onChange: () => void) =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (isSidebarScopeKey(event.query.queryKey)) onChange();
+      }),
+    [queryClient],
+  );
+  const getSnapshot = useMemo(() => {
+    let previous: (ConversationsInfiniteData | undefined)[] = [];
+    let rows: Conversation[] = [];
+    return () => {
+      const data = queryClient
+        .getQueriesData<ConversationsInfiniteData>({
+          queryKey: ["conversations"],
+          predicate: (query) => isSidebarScopeKey(query.queryKey),
+        })
+        .map(([, value]) => value);
+      if (
+        data.length !== previous.length ||
+        data.some((value, index) => value !== previous[index])
+      ) {
+        previous = data;
+        rows = data.flatMap((value) => value?.pages.flatMap((page) => page.data) ?? []);
+      }
+      return rows;
+    };
+  }, [queryClient]);
+  return useSyncExternalStore(subscribe, getSnapshot);
+}
+
 function NestedSessions({ conversationId, rootSessionId }: SubagentsPanelProps) {
   const session = useCachedSessionMetadata(rootSessionId);
   const activeSession = useCachedSessionMetadata(conversationId);
@@ -180,22 +223,23 @@ function NestedSessions({ conversationId, rootSessionId }: SubagentsPanelProps) 
   const [showArchived, setShowArchived] = useState(false);
   const includeArchived = showArchived || activeSession?.archived === true;
   const query = useConversations("", includeArchived, { enabled: !!family, snapshot: true });
+  const liveRows = useCachedSidebarSessions();
   const members = useMemo(
     () =>
       Array.from(
         new Map(
-          (query.data?.pages.flatMap((page) => page.data) ?? [])
-            .filter(
-              (row) =>
-                family &&
-                row.family?.id === family.id &&
-                row.id !== family.representative_id &&
-                (includeArchived || !row.archived),
-            )
-            .map((row) => [row.id, row]),
+          [...(query.data?.pages.flatMap((page) => page.data) ?? []), ...liveRows].map(
+            (row) => [row.id, row] as const,
+          ),
         ).values(),
+      ).filter(
+        (row) =>
+          family &&
+          row.family?.id === family.id &&
+          row.id !== family.representative_id &&
+          (includeArchived || !row.archived),
       ),
-    [query.data, family, includeArchived],
+    [query.data, liveRows, family, includeArchived],
   );
   const display = useSidebarDisplayPagination(
     members,
