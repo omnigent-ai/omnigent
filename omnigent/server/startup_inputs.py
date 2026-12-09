@@ -902,15 +902,9 @@ class ManagedStartupInputs:
                             continue
                         await restore_pending_inputs(self.conversations, conv.id)
                         undelivered = await self.has_undelivered(conv.id)
-                        if (
-                            not undelivered
-                            and parse_automatic_expiry(
-                                await asyncio.to_thread(
-                                    self.conversations.get_automatic_expiry, conv.id
-                                )
-                            ).count
+                        if not undelivered and await self._housekeeping(
+                            app, conv.id, probe_count=True
                         ):
-                            await self._housekeeping(app, conv.id)
                             undelivered = await self.has_undelivered(conv.id)
                         if undelivered:
                             scan_busy |= await self.deliver_pending(app, conv.id, conv)
@@ -1339,11 +1333,23 @@ class ManagedStartupInputs:
         retry = self._closed_retries.get(key)
         return 0.0 if retry is None else max(retry[0] - time.monotonic(), 0.0)
 
-    async def _housekeeping(self, app: Any, session_id: str) -> None:
+    async def _housekeeping(self, app: Any, session_id: str, *, probe_count: bool = False) -> bool:
+        features = getattr(app.state, "feature_flags", None)
+        if features is None or not features.enabled(Feature.SAVED_MESSAGE_DELIVERY):
+            return False
         try:
+            if (
+                probe_count
+                and not parse_automatic_expiry(
+                    await asyncio.to_thread(self.conversations.get_automatic_expiry, session_id)
+                ).count
+            ):
+                return False
             await self._catch_up(app, session_id)
+            return True
         except Exception:
             _logger.exception("Unable to prepare catch-up for session %s", session_id)
+            return False
 
     async def _expire_automatic(self, session_id: str, item: ConversationItem) -> bool:
         """Count an allowlisted input only after winning its pre-submission drop."""

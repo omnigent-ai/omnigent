@@ -484,7 +484,7 @@ async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visib
     from omnigent.server.startup_inputs import automatic_kind
     from omnigent.stores.automatic_updates import parse_automatic_expiry
 
-    app, client = client_for("factory")
+    app, client = client_for("factory,saved_message_delivery")
     conversations = SqlAlchemyConversationStore(db_uri)
     agent = await create_test_agent(client)
     session = conversations.create_conversation(

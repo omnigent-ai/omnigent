@@ -187,6 +187,9 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
     session = store.create_conversation()
     service = ManagedStartupInputs(store, HostRegistry())
     app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
 
     async def save(
         text: str,
@@ -330,6 +333,9 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     service = auth_app.state.startup_inputs
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
     store = service.conversations
     session = store.create_conversation()
     host_id = uuid4().hex
@@ -366,7 +372,9 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
     run = None
     if fault == "refused_scheduled_prompt":
         # A real run catches silent prompt expiry that can later report false success.
-        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "automations"})
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "automations,saved_message_delivery"}
+        )
         scheduled = SqlAlchemyScheduledTaskStore(db_uri)
         task = scheduled.create(
             uuid4().hex,
@@ -2408,9 +2416,14 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     ]
 
 
-@pytest.mark.parametrize("failed_reads", [False, True, "blocked_catch_up"])
+@pytest.mark.parametrize("failed_reads", [False, True, "blocked_catch_up", "housekeeping_off"])
 async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, failed_reads: bool | str, caplog
+    startup_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_reads: bool | str,
+    caplog,
+    db_uri: str,
+    record_property,
 ) -> None:
     from dataclasses import replace
     from types import SimpleNamespace
@@ -2425,13 +2438,22 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     conversation = env.conv_store.get_conversation(session_id)
     assert conversation is not None
     startup = env.app.state.startup_inputs
-    if failed_reads == "blocked_catch_up":
+    if failed_reads in ("blocked_catch_up", "housekeeping_off"):
         caplog.set_level(logging.INFO)
         # Admission refusal must not turn a failed-only queue into busy-looping work.
         from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
         from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
         from omnigent.stores.automatic_updates import record_expired_automatic
         from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+        from tests._helpers.statements import recorded_statements
+
+        env.app.state.feature_flags = resolve_feature_flags(
+            {
+                "OMNIGENT_FEATURES": "saved_message_delivery"
+                if failed_reads == "blocked_catch_up"
+                else ""
+            }
+        )
 
         conversation = env.conv_store.create_conversation(agent_id=conversation.agent_id)
         runner_id = "blocked-catch-up"
@@ -2455,6 +2477,27 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
             runner_id, AsyncMock(), HelloFrame(runner_version="0.0.0", frame_protocol_version=1)
         )
         env.app.state.tunnel_registry = tunnels
+        if failed_reads == "housekeeping_off":
+            # The off path must retain main's scan and drain SQL, without housekeeping reads.
+            host_id = uuid4().hex
+            host = _connect_host(env, host_id)
+            env.conv_store.set_host_id(conversation.id, host_id, "/tmp/workspace")
+            with recorded_statements(db_uri) as host_statements:
+                for saved_id in env.conv_store.list_host_conversation_ids(host_id):
+                    assert not await startup._recover_session(env.app, saved_id, host)
+            env.conv_store.set_host_id(conversation.id, None)
+            with recorded_statements(db_uri) as drain_statements:
+                await startup._drain(
+                    env.app, (current_workspace_id(), conversation.id), asyncio.Event()
+                )
+            record_property("host_pass_sql", json.dumps(host_statements))
+            record_property("drain_pass_sql", json.dumps(drain_statements))
+            assert sum(statement.startswith("SELECT ") for statement in host_statements) == 5
+            assert sum(statement.startswith("SELECT ") for statement in drain_statements) == 7
+            assert not any(
+                statement.startswith("SELECT conversation_labels.value")
+                for statement in [*host_statements, *drain_statements]
+            ), (len(host_statements), len(drain_statements))
         blocked_delays: list[float] = []
 
         async def idle_sleep(delay: float) -> None:
@@ -2466,24 +2509,29 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
         monkeypatch.setattr(
             startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": idle_sleep})
         )
-        startup.runner_changed(env.app, runner_id)
-        [(_, worker)] = startup._runner_workers.values()
-        await asyncio.wait_for(worker, timeout=10)
+        with recorded_statements(db_uri) as runner_statements:
+            startup.runner_changed(env.app, runner_id)
+            [(_, worker)] = startup._runner_workers.values()
+            await asyncio.wait_for(worker, timeout=10)
+        if failed_reads == "housekeeping_off":
+            record_property("runner_scan_sql", json.dumps(runner_statements))
+            assert sum(statement.startswith("SELECT ") for statement in runner_statements) == 40
+            assert not any(
+                statement.startswith("SELECT conversation_labels.value")
+                for statement in runner_statements
+            )
         assert blocked_delays == [0.5, 1, 2, 4, 8, 16, 30, 30]
         assert env.conv_store.get_automatic_expiry(conversation.id) == original_count
         assert len(env.conv_store.list_pending_inputs(conversation.id)) == MAX_PENDING_INPUTS
-        assert (
-            len(
-                [
-                    record
-                    for record in caplog.records
-                    if record.name == "omnigent.server.startup_inputs"
-                    and record.levelno == logging.WARNING
-                    and record.msg == "Admission refused catch-up for session %s: %s"
-                ]
-            )
-            == 1
-        )
+        assert len(
+            [
+                record
+                for record in caplog.records
+                if record.name == "omnigent.server.startup_inputs"
+                and record.levelno == logging.WARNING
+                and record.msg == "Admission refused catch-up for session %s: %s"
+            ]
+        ) == (1 if failed_reads == "blocked_catch_up" else 0)
         assert not startup._runner_workers
         return
     tunnels = Mock()
