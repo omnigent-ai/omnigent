@@ -4660,6 +4660,24 @@ describe("Factory board cursor and draft handling", () => {
       }),
     ).toBeInTheDocument();
     expect(comment).toHaveFocus();
+
+    // As in session rename, an emptied title just closes and keeps the saved one.
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    fireEvent.change(titleField()!, { target: { value: "   " } });
+    act(() => comment.focus());
+    expect(titleField()).toBeNull();
+    expect(within(panel).getByRole("heading", { name: "Keep my title" })).toBeInTheDocument();
+
+    // Enter saves once, even though focus then leaves the field.
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    fireEvent.change(titleField()!, { target: { value: "Saved once" } });
+    fireEvent.keyDown(titleField()!, { key: "Enter" });
+    act(() => comment.focus());
+    expect(await within(panel).findByRole("heading", { name: "Saved once" })).toBeInTheDocument();
+    expect(recorded.filter((request) => request.method === "PATCH")).toEqual([
+      { method: "PATCH", path: ticketPath, body: { title: "Keep my title" } },
+      { method: "PATCH", path: ticketPath, body: { title: "Saved once" } },
+    ]);
   });
 
   it("pages linked sessions without dropping the earlier links", async () => {

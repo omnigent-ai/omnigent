@@ -718,8 +718,12 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     drafted[field] !== null || (local !== null && local.open[field] && !local.draftBacked[field]);
   const editingTitle = isEditing("title");
   const editingDescription = isEditing("description");
+  // A closed field ignores a late commit, e.g. a blur fired as its input unmounts.
+  const closed = useRef<Record<TicketEditField, boolean>>({ title: false, description: false });
   const setEditing = useCallback((next: boolean) => {
-    if (!next) setLocalEdit(null);
+    if (next) return;
+    closed.current = { title: true, description: true };
+    setLocalEdit(null);
   }, []);
   function fields(ticket: Ticket): TicketEditFields {
     return {
@@ -747,6 +751,7 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     return undefined;
   }
   function closeField(field: TicketEditField, editScope = scope) {
+    closed.current[field] = true;
     setLocalEdit((current) =>
       current?.scope === editScope
         ? {
@@ -853,8 +858,11 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     };
     for (const field of EDIT_FIELDS) {
       const { open, saving: fieldSaving, trigger } = fieldStates[field];
-      if (open) wasEditing.current[field] = scope;
-      else if (wasEditing.current[field] === scope && !fieldSaving) {
+      if (open) {
+        // A field a stored draft reopens takes commits again, as one the pencil opens does.
+        if (wasEditing.current[field] !== scope) closed.current[field] = false;
+        wasEditing.current[field] = scope;
+      } else if (wasEditing.current[field] === scope && !fieldSaving) {
         const element = trigger.current;
         if (active && document.activeElement === document.body && canReturnFocusTo(element))
           element.focus();
@@ -896,6 +904,7 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     error: (field: TicketEditField) => (isEditing(field) ? (failure(field)?.error ?? null) : null),
     start: (ticket: Ticket, field: TicketEditField) => {
       if (busy[field]) return;
+      closed.current[field] = false;
       if (!isEditing(field)) {
         setLocalEdit((current) => {
           const base =
@@ -928,6 +937,7 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
       field: TicketEditField,
       update: string | ((current: string) => string),
     ) => {
+      closed.current[field] = false;
       const baseline = local?.baseline ?? { title: ticket.title, description: ticket.description };
       (field === "title" ? setTitle : setDescription)((current) => {
         const value =
@@ -948,7 +958,7 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     save,
     /** Enter, ✓ or leaving the field: saves a changed title, else just closes the editor. */
     commitTitle: (ticket: Ticket) => {
-      if (busy.title) return;
+      if (busy.title || closed.current.title) return;
       if (fieldChange(ticket, "title")) save(ticket, "title");
       else cancel("title");
     },
