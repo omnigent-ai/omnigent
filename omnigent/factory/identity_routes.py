@@ -222,7 +222,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         saved_host = caller.project.config.get("host_id")
         host_online: dict[str, bool] = {}
         for item in result["data"]:
-            if caller.is_owner and not item["active_session_id"]:
+            if caller.is_owner:
                 from omnigent.factory.identity_store import identity_key
 
                 start_state: dict[str, Any] = (
@@ -230,6 +230,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                     if keeper and caller.is_owner
                     else {"state": "waiting"}
                 )
+                if item["active_session_id"] and start_state["state"] != "starting":
+                    continue
                 item["session_start"] = start_state
                 effective_host = item.get("session_overrides", {}).get("host_id") or saved_host
                 sandbox = (

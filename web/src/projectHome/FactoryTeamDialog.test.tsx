@@ -1524,8 +1524,8 @@ describe("the Factory Team", () => {
             next_cursor: null,
             data: [
               {
-                ...LEAD,
-                active_session_id: running ? LIVE_SESSION : null,
+                ...REVIEWER,
+                active_session_id: running ? LIVE_SESSION : "retained-predecessor",
                 ...(!running && { session_start: { state: "starting" } }),
               },
             ],
@@ -1538,6 +1538,7 @@ describe("the Factory Team", () => {
     renderHome();
     const dialog = await openTeam();
     expect(await within(dialog).findByText("Starting session…")).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "Open session" })).toBeNull();
     running = true;
     await waitFor(
       () => expect(within(dialog).getByRole("button", { name: "Open session" })).toBeVisible(),

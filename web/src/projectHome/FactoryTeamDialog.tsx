@@ -1081,7 +1081,8 @@ function IdentitySessionAction({
       void navigate(`/c/${encodeURIComponent(started.session_id)}`);
     },
   });
-  const live = identity.active_session_id;
+  const starting = identity.session_start?.state === "starting";
+  const live = starting ? null : identity.active_session_id;
   const canStart = owner || (leadSessionControls && manager && identity.is_lead);
   const stop = useMutation({
     mutationFn: () => stopIdentitySession(projectId, identity.id),
@@ -1125,7 +1126,7 @@ function IdentitySessionAction({
     <div className="flex flex-col items-start gap-2">
       <Button
         size="sm"
-        loading={start.isPending}
+        loading={start.isPending || starting}
         disabled={hasUnsavedChanges || stop.isPending}
         onClick={() => start.mutate()}
       >

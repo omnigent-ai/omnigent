@@ -5183,8 +5183,6 @@ async def test_factory_role_keepalive_gates(
                     .values(created_at=int(time.time()) - 601)
                 )
             store.set_labels(original, {CLOSED_LABEL_KEY: "true"})
-            if gate == "deferred-http-pending":
-                assert factory.identities.release_active_session(pid, _role, original)
             before = {item.id for item in store.list_conversations(include_archived=True).data}
             release = asyncio.Event()
             requests = []
@@ -5245,7 +5243,7 @@ async def test_factory_role_keepalive_gates(
                         team = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
                         assert team.status_code == 200, team.text
                         role = next(item for item in team.json()["data"] if item["id"] == _role)
-                        assert role["active_session_id"] is None
+                        assert role["active_session_id"] == original
                         assert role["session_start"]["state"] == "starting"
                     else:
                         factory.settings.set_role_auto_start(
