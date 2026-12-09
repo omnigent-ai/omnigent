@@ -10,8 +10,8 @@ injected via tmux paste and the transcript mirrors off genie's
 orchestration: session create/resume, daemon runner bind, terminal-ready poll,
 and the direct tmux attach.
 
-Auth is genie's own configuration (GitHub login via ``/login`` or
-``GENIE_GITHUB_TOKEN``/``GH_TOKEN``); no Omnigent-managed key is required.
+Auth is genie's own configuration — a Databricks profile picked at launch
+(or pinned via ``--profile``); no Omnigent-managed key is required.
 """
 
 from __future__ import annotations
