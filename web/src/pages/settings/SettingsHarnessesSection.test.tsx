@@ -1612,8 +1612,16 @@ it.each([
     "bg-warning",
     "Authentication required. Harness sign-in credentials cannot be reused for this probe.",
   ],
+  [
+    "forbidden",
+    "No access",
+    "bg-warning",
+    "This MCP server refused access (HTTP 403). Ask its admins for access, or use a different account.",
+  ],
   ["timeout", "Failed to connect", "bg-destructive", "MCP probe timed out."],
   ["unreachable", "Failed to connect", "bg-destructive", "Couldn't reach this MCP server."],
+  // A state from a newer host reads as a failure rather than a blank row.
+  ["future_state", "Failed to connect", "bg-destructive", "Couldn't reach this MCP server."],
   [
     "unsupported",
     "Failed to connect",
@@ -1630,6 +1638,7 @@ it.each([
   expect(status.firstElementChild).toHaveClass(color);
   expect(screen.getByText(detail)).toBeTruthy();
   expect(screen.queryByText(/· 0 tools/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /sign in/i })).toBeNull();
 });
 
 it.each([false, true])("uses installed MCP identity and honors enabled=%s", async (enabled) => {

@@ -15,7 +15,7 @@ import { apiErrorFromResponse } from "@/lib/sessionsApi";
 export interface LiveMcpServer {
   /** The harness's name for it; plugin servers read `plugin:<plugin>:<server>`. */
   name: string;
-  /** `connected`, `failed`, `needs-auth`, `pending`, or `disabled`; others pass through. */
+  /** `connected`, `failed`, `needs-auth`, `pending`, `disabled`, or `forbidden`; others pass through. */
   status: string;
   error?: string | null;
   scope?: string | null;

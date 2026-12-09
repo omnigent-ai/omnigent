@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import sys
@@ -124,6 +125,7 @@ from .executor import (
     is_interruption_marker,
     without_tool_history,
 )
+from .mcp_forbidden import MCP_FORBIDDEN_STATUS, mcp_forbidden_reason
 from .native_attachments import framework_notices, unresolved_attachment_marker
 from .sandbox import (
     HarnessSandboxValidationError,
@@ -1138,8 +1140,19 @@ class _ClaudeClientState:
     task: asyncio.Task[None] | None = None
     effort: str | None = None
     transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
-    # Host-reported account state of each Claude MCP server when last checked.
+    # Host-reported account state of each Claude MCP server when last checked, less
+    # servers whose reconnect is still to be retried; drives reconnects only.
     mcp_auth: dict[str, str] = field(default_factory=dict)
+    # The last account state the host reported for each server; an unavailable report
+    # or a retry leaves it, so only an observed change clears that server's refusal.
+    mcp_account_states: dict[str, str] = field(default_factory=dict)
+    # A report has been read, so a server it lacked was reported absent.
+    mcp_account_report_seen: bool = False
+    # The CLI's MCP server names, from its init message and status replies.
+    mcp_server_names: tuple[str, ...] = ()
+    # The 403 reason of each CLI MCP server whose latest call was refused, oldest first.
+    # Only refusals are kept, at most ``_MAX_MCP_SERVER_REFUSALS`` of them.
+    mcp_server_refusals: dict[str, str] = field(default_factory=dict)
     # A status or reconnect request from the /mcp panel timed out, so the CLI may
     # still be busy with it and would hold the next prompt.
     mcp_control_timed_out: bool = False
@@ -1208,15 +1221,20 @@ def _release_client_cli(
                     settings_file.unlink(missing_ok=True)
 
 
-def _claude_mcp_auth_statuses() -> dict[str, str]:
-    """The host sign-in manager's account state for each Claude MCP server, by name."""
-    try:
-        from omnigent.host.mcp_inventory import read_auth_status_overlay
+def _claude_mcp_auth_statuses() -> dict[str, str] | None:
+    """The host sign-in manager's account state for each Claude MCP server, by name.
 
-        overlay = read_auth_status_overlay(pathlib.Path.home())
+    ``None`` when the report is unusable; with no report, no server has a state.
+    """
+    try:
+        from omnigent.host.mcp_inventory import read_auth_status_report
+
+        overlay = read_auth_status_report(pathlib.Path.home())
+        if overlay is None:
+            return None
     except Exception:
         logger.warning("Reading MCP auth status failed", exc_info=True)
-        return {}
+        return None
     return {
         name: fields["auth_status"]
         for (harness, name), fields in overlay.items()
@@ -1233,6 +1251,10 @@ def _inventory_mcp_server_name(live_name: str) -> str:
             return server
     return live_name
 
+
+# Refusals kept per client, far more servers than one CLI configures; past it the least
+# recently refused is forgotten, so memory stays bounded.
+_MAX_MCP_SERVER_REFUSALS = 64
 
 # Omnigent's own tool server, which the /mcp panel does not list.
 _OMNIGENT_MCP_SERVER_NAME = "omnigent"
@@ -1265,6 +1287,127 @@ def _live_mcp_statuses(response: Mapping[str, object]) -> list[LiveMcpServerStat
             )
         )
     return statuses
+
+
+def _mcp_tool_prefix(live_name: str) -> str:
+    """The ``mcp__<server>__`` prefix the CLI gives a server's tools."""
+    segment = re.sub(r"[^A-Za-z0-9_-]", "_", live_name)
+    if live_name.startswith("claude.ai "):
+        segment = re.sub(r"_+", "_", segment).strip("_")
+    return f"mcp__{segment}__"
+
+
+def _mcp_tool_server(tool_name: str, server_names: Collection[str]) -> str | None:
+    """The CLI server that owns *tool_name*: the longest known name whose prefix it has.
+
+    ``None`` for Omnigent's own tools and for a tool no known server owns.
+    """
+    owners = [
+        name
+        for name in server_names
+        if name != _OMNIGENT_MCP_SERVER_NAME and tool_name.startswith(_mcp_tool_prefix(name))
+    ]
+    return max(owners, key=lambda name: len(_mcp_tool_prefix(name)), default=None)
+
+
+def _tool_result_text(content: object) -> str:
+    """A tool result's text as the CLI reported it, with no JSON in it decoded.
+
+    The refusal check reads this, as the CLI's failure hook does: a tool's JSON quoting
+    an HTTP 403 is the tool's own error, not the MCP client's.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
+def _note_mcp_tool_outcome(
+    state: _ClaudeClientState | None, tool_name: str, is_error: bool, error: str
+) -> None:
+    """Record a CLI MCP server's 403 refusal or clear it on success; ignore other failures.
+
+    *error* is the result's original text (:func:`_tool_result_text`).
+    """
+    if state is None:
+        return
+    server = _mcp_tool_server(tool_name, state.mcp_server_names)
+    if server is None:
+        return
+    if not is_error:
+        state.mcp_server_refusals.pop(server, None)
+    elif (reason := mcp_forbidden_reason(error)) is not None:
+        state.mcp_server_refusals.pop(server, None)
+        state.mcp_server_refusals[server] = reason
+        while len(state.mcp_server_refusals) > _MAX_MCP_SERVER_REFUSALS:
+            del state.mcp_server_refusals[next(iter(state.mcp_server_refusals))]
+
+
+def _set_mcp_server_names(state: _ClaudeClientState, names: Collection[str]) -> None:
+    """Take the CLI's current server list, which attributes later tool calls.
+
+    Refusals stay: a list that leaves a server out, e.g. a status row that failed to
+    parse, is no evidence its account gained access.
+    """
+    state.mcp_server_names = tuple(names)
+
+
+def _clear_refusals_on_account_change(
+    state: _ClaudeClientState, reported: Mapping[str, str] | None
+) -> None:
+    """Drop refusals of servers whose reported account state changed since last observed.
+
+    An unavailable report (``None``) changes nothing; a server missing from a report
+    keeps both its refusal and its last observed state.
+    """
+    if reported is None:
+        return
+    known = state.mcp_account_states
+    seen = state.mcp_account_report_seen
+    changed = {
+        name
+        for name, status in reported.items()
+        if (name in known and known[name] != status) or (name not in known and seen)
+    }
+    for server in list(state.mcp_server_refusals):
+        if _inventory_mcp_server_name(server) in changed:
+            del state.mcp_server_refusals[server]
+    known.update(reported)
+    state.mcp_account_report_seen = True
+    # Bounded by the report and the CLI's servers; a refused server keeps its baseline.
+    tracked = {
+        _inventory_mcp_server_name(name)
+        for name in (*state.mcp_server_names, *state.mcp_server_refusals)
+    }
+    for name in [name for name in known if name not in reported and name not in tracked]:
+        del known[name]
+
+
+def _with_forbidden(
+    statuses: list[LiveMcpServerStatus], refusals: Mapping[str, str]
+) -> list[LiveMcpServerStatus]:
+    """Report a connected server whose latest call was refused as ``forbidden``."""
+    return [
+        replace(status, status=MCP_FORBIDDEN_STATUS, error=reason)
+        if status.status == "connected" and (reason := refusals.get(status.name)) is not None
+        else status
+        for status in statuses
+    ]
+
+
+_MCP_FORBIDDEN_CONTEXT = (
+    "The MCP server behind `{tool}` accepted this account's sign-in but refused access "
+    "(HTTP 403). Retrying or signing in again will not help. Tell the user they lack access "
+    "to this server and should request it from its administrators or sign in with a "
+    "different account."
+)
 
 
 async def _reconnect_failed_mcp_servers(client: _ClaudeClient, names: set[str]) -> set[str]:
@@ -2953,7 +3096,8 @@ class ClaudeSDKExecutor(Executor):
     ) -> _ClaudeClientState:
         state = self._clients.get(session_key)
         if state is None:
-            mcp_auth = _claude_mcp_auth_statuses()
+            account_report = _claude_mcp_auth_statuses()
+            mcp_auth = account_report or {}
             await self._route_options_through_gateway_shim(options)
             settings_file: pathlib.Path | None = None
             if self._prepared_cli is not None:
@@ -3105,6 +3249,8 @@ class ClaudeSDKExecutor(Executor):
                 effort=getattr(options, "effort", None),
                 transcript=transcript,
                 mcp_auth=mcp_auth,
+                mcp_account_states=dict(mcp_auth),
+                mcp_account_report_seen=account_report is not None,
             )
             self._clients[session_key] = state
             self._crashed_sessions.pop(session_key, None)
@@ -3228,7 +3374,9 @@ class ClaudeSDKExecutor(Executor):
         :returns: ``False`` when the CLI is still busy with a timed-out request and
             would hold the next prompt, so the client must be replaced.
         """
-        current = _claude_mcp_auth_statuses()
+        report = _claude_mcp_auth_statuses()
+        # An unusable report leaves the last snapshot, so nothing reads as newly signed in.
+        current = state.mcp_auth if report is None else report
         signed_in = {
             name
             for name, status in current.items()
@@ -3250,6 +3398,9 @@ class ClaudeSDKExecutor(Executor):
                 "which connects them as it starts"
             )
             return False
+        # A sign-in or sign-out may change the account, so an earlier refusal no longer holds.
+        # Read afresh: the panel may have recorded a newer report while this turn waited.
+        _clear_refusals_on_account_change(state, _claude_mcp_auth_statuses())
         # A server left out of the snapshot is checked again next turn.
         state.mcp_auth = {name: status for name, status in current.items() if name not in retry}
         return True
@@ -3580,7 +3731,12 @@ class ClaudeSDKExecutor(Executor):
         response = await self._mcp_control(
             state, state.client.get_mcp_status, _MCP_STATUS_TIMEOUT_SECONDS
         )
-        return _live_mcp_statuses(response)
+        statuses = _live_mcp_statuses(response)
+        if isinstance(response.get("mcpServers"), list):
+            _set_mcp_server_names(state, [status.name for status in statuses])
+        # A sign-out since the last turn ends a refusal now, so the panel offers Sign in.
+        _clear_refusals_on_account_change(state, _claude_mcp_auth_statuses())
+        return _with_forbidden(statuses, state.mcp_server_refusals)
 
     async def reconnect_live_mcp_server(self, session_key: str, name: str) -> None:
         state = self._clients.get(session_key)
@@ -3702,6 +3858,45 @@ class ClaudeSDKExecutor(Executor):
 
         hooks = dict(getattr(options, "hooks", None) or {})
         hooks.setdefault("UserPromptSubmit", []).append(hook_matcher(hooks=[add_context]))
+        options.hooks = hooks
+
+    def _install_mcp_forbidden_hook(
+        self, sdk: _ClaudeSDK, options: SdkOptions, session_key: str
+    ) -> None:
+        """Tell the model an MCP server refused this account, so it stops retrying the call."""
+        hook_matcher = getattr(sdk, "HookMatcher", None)
+        try:
+            # An SDK without this event would hand the CLI a hook it doesn't know.
+            from claude_agent_sdk.types import PostToolUseFailureHookInput  # noqa: F401
+        except ImportError:
+            return
+        if hook_matcher is None:
+            return
+
+        async def explain_refusal(
+            payload: object, _tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            if not isinstance(payload, dict):
+                return {}
+            tool_name, error = payload.get("tool_name"), payload.get("error")
+            if not isinstance(tool_name, str) or not isinstance(error, str):
+                return {}
+            state = self._clients.get(session_key)
+            # A tool no known server owns may be anyone's; say nothing rather than guess.
+            if state is None or _mcp_tool_server(tool_name, state.mcp_server_names) is None:
+                return {}
+            if mcp_forbidden_reason(error) is None:
+                return {}
+            # The server's own text stays in the tool result, out of this trusted context.
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUseFailure",
+                    "additionalContext": _MCP_FORBIDDEN_CONTEXT.format(tool=tool_name),
+                }
+            }
+
+        hooks = dict(getattr(options, "hooks", None) or {})
+        hooks.setdefault("PostToolUseFailure", []).append(hook_matcher(hooks=[explain_refusal]))
         options.hooks = hooks
 
     def _install_subagent_router_hook(
@@ -4458,6 +4653,7 @@ class ClaudeSDKExecutor(Executor):
 
         self._install_subagent_router_hook(sdk, options, model)
         self._install_framework_context_hook(sdk, options, session_key)
+        self._install_mcp_forbidden_hook(sdk, options, session_key)
         self._install_ask_user_question_hook(sdk, options)
         if "Bash" in base_tools:
             self._install_bash_policy_hook(sdk, options)
@@ -4858,6 +5054,12 @@ class ClaudeSDKExecutor(Executor):
                                     if result_block.is_error and not error:
                                         status = ToolCallStatus.ERROR
                                         error = "tool error"
+                                    _note_mcp_tool_outcome(
+                                        client_state,
+                                        tool_name,
+                                        bool(result_block.is_error),
+                                        _tool_result_text(result_block.content),
+                                    )
                                     yield ToolCallComplete(
                                         name=tool_name,
                                         status=status,
@@ -4966,6 +5168,11 @@ class ClaudeSDKExecutor(Executor):
 
                         if subtype == "init":
                             from omnigent.mcp_disabled_servers import claude_loaded_anyway
+
+                            if client_state is not None and isinstance(
+                                data.get("mcp_servers"), list
+                            ):
+                                _set_mcp_server_names(client_state, _init_mcp_server_names(data))
 
                             for name in claude_loaded_anyway(
                                 _init_mcp_server_names(data),

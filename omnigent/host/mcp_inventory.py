@@ -296,7 +296,10 @@ def auth_status_path(home: Path) -> Path:
 
 
 def _read_auth_status(path: Path) -> Mapping[str, object] | None:
-    """Read the status report, logging once per file change when it cannot be used."""
+    """Read the status report, logging once per file change when it cannot be used.
+
+    :returns: The report, empty when there is none, or ``None`` when it is unusable.
+    """
     global _warned_auth_status
     stat: os.stat_result | None = None
     data: object = None
@@ -313,7 +316,7 @@ def _read_auth_status(path: Path) -> Mapping[str, object] | None:
             os.close(fd)
     except FileNotFoundError:
         _warned_auth_status = None
-        return None
+        return {}
     except (OSError, ValueError, RecursionError):
         # RecursionError is a RuntimeError, not a ValueError: deeply nested JSON
         # under the size cap would otherwise escape and fail the whole inventory.
@@ -330,10 +333,22 @@ def _read_auth_status(path: Path) -> Mapping[str, object] | None:
 
 def read_auth_status_overlay(home: Path) -> AuthStatusOverlay:
     """Read the sign-in manager's report; entries that fail validation are dropped."""
+    return read_auth_status_report(home) or {}
+
+
+def read_auth_status_report(home: Path) -> AuthStatusOverlay | None:
+    """Like :func:`read_auth_status_overlay`, but ``None`` when the report is unusable.
+
+    No report at all reads as empty: no server has a reported state.
+    """
     data = _read_auth_status(auth_status_path(home))
-    entries = data.get("servers") if data is not None else None
-    if not isinstance(entries, list):
+    if data is None:
+        return None
+    if not data:
         return {}
+    entries = data.get("servers")
+    if not isinstance(entries, list):
+        return None
     overlay: AuthStatusOverlay = {}
     for entry in entries:
         if not isinstance(entry, Mapping):

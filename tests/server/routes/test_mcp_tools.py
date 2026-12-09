@@ -79,6 +79,8 @@ def _client(app: FastAPI) -> httpx.AsyncClient:
     "result,status",
     [
         (HostMcpToolsResultFrame("", "ok", **_TOOLS), 200),
+        # Signed in, but the server refuses this account.
+        (HostMcpToolsResultFrame("", "ok", connection="forbidden"), 200),
         (HostMcpToolsResultFrame("", "failed", error="lookup failed"), 502),
         (HostMcpToolsResultFrame("", "busy"), 503),
         # A malformed connection enum is a host failure.
@@ -96,7 +98,9 @@ async def test_owner_gets_mcp_tools(
     async with _client(app) as client:
         task = asyncio.create_task(
             client.post(
-                _URL, json={**_REQUEST, "source_id": "a" * 64}, headers={"x-test-user": "owner"}
+                _URL,
+                json={**_REQUEST, "source_id": "a" * 64, "accepts_forbidden": True},
+                headers={"x-test-user": "owner"},
             )
         )
         frame = await sent_to_host(conn, task)
@@ -108,8 +112,36 @@ async def test_owner_gets_mcp_tools(
         response = await task
     assert response.status_code == status
     if status == 200:
-        assert response.json() == _TOOLS
+        assert response.json() == {
+            "tools": result.tools,
+            "connection": result.connection,
+            "truncated": result.truncated,
+        }
     assert not conn.pending_mcp_tools
+
+
+@pytest.mark.parametrize("accepts_forbidden", [None, False])
+async def test_forbidden_reaches_only_clients_that_render_it(
+    tools_app, accepts_forbidden: bool | None
+) -> None:
+    """A client that predates ``forbidden`` gets the ``unreachable`` it can explain.
+
+    ``test_owner_gets_mcp_tools`` covers a client that opts in.
+    """
+    app, registry, _ = tools_app
+    conn = _register(registry, CAP_MCP_TOOLS)
+    body = dict(_REQUEST)
+    if accepts_forbidden is not None:
+        body["accepts_forbidden"] = accepts_forbidden
+    async with _client(app) as client:
+        task = asyncio.create_task(client.post(_URL, json=body, headers={"x-test-user": "owner"}))
+        frame = await sent_to_host(conn, task)
+        conn.pending_mcp_tools[frame.request_id].set_result(
+            HostMcpToolsResultFrame(frame.request_id, "ok", connection="forbidden")
+        )
+        response = await task
+    assert response.status_code == 200
+    assert response.json()["connection"] == "unreachable"
 
 
 @pytest.mark.parametrize("user,status", [("stranger", 403), (None, 401)])
