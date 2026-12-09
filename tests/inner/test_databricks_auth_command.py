@@ -608,7 +608,7 @@ def test_shell_metacharacters_in_the_selector_stay_literal(
     marker = tmp_path / "marker"
     hostile = template.format(marker=marker)
     for command in (
-        databricks_bearer_token_command("https://example.databricks.com", hostile),
+        databricks_bearer_token_command("https://workspace.example.com", hostile),
         databricks_bearer_token_command(hostile, None),
     ):
         completed = subprocess.run(
