@@ -66,6 +66,36 @@ def _apply_patches(handle: ChatSessionContract) -> None:
     handle.contract.route(api, patch)
 
 
+def _apply_keeps(
+    contract: BrowserContract, attempts: list[ChatSessionContract], keeps: list[dict[str, Any]]
+) -> None:
+    """Record the run's kept attempt and archive the others like the server does."""
+    by_id = {attempt.session_id: attempt for attempt in attempts}
+    api = re.compile(rf"^{re.escape(contract.base_url)}/v1/sessions/([^/]+)/best-of-n/keep$")
+
+    def keep(route: Route) -> None:
+        match = api.match(route.request.url)
+        assert match is not None
+        kept_id = match.group(1)
+        body = json.loads(route.request.post_data or "{}")
+        keeps.append({"kept": kept_id, **body})
+        for session_id in [kept_id, *body["archive_session_ids"]]:
+            attempt = by_id[session_id]
+            labels = attempt.session_snapshot()["labels"]
+            attempt.update_session(labels={**labels, "omnigent.best_of_n.kept": kept_id})
+            if session_id != kept_id:
+                attempt.update_session(archived=True)
+        route.fulfill(
+            json={
+                "kept_session_id": kept_id,
+                "archived_session_ids": body["archive_session_ids"],
+                "updated_at": 1_700_000_000,
+            }
+        )
+
+    contract.route(api, keep)
+
+
 @pytest.mark.browser_context_args(device_scale_factor=2)
 def test_best_of_n_starts_attempts_in_a_grid_and_keeps_one(
     page: Page, browser_contract: BrowserContract, output_path: str
@@ -106,6 +136,8 @@ def test_best_of_n_starts_attempts_in_a_grid_and_keeps_one(
                 ]
             )
             _apply_patches(attempt)
+        keeps: list[dict[str, Any]] = []
+        _apply_keeps(browser_contract, attempts, keeps)
 
         def sessions(route: Route) -> None:
             if route.request.method == "POST":
@@ -196,6 +228,14 @@ def test_best_of_n_starts_attempts_in_a_grid_and_keeps_one(
         keep_dialog.get_by_test_id("keep-attempt-confirm").click()
 
         expect(page).to_have_url(re.compile(r"/c/bon-2$"))
+        assert keeps == [
+            {
+                "kept": "bon-2",
+                "archive_session_ids": ["bon-1", "bon-3"],
+                "delete_worktrees": False,
+                "expected_kept_session_id": None,
+            }
+        ]
         expect(
             page.get_by_text("Kept Attempt 2 · Claude Code. Archived 2 other attempts.")
         ).to_be_visible()

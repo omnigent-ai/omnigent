@@ -251,6 +251,7 @@ describe("keepableRun", () => {
     expect(await keepableRun("conv_a", fetchSession)).toEqual({
       groupId: GROUP,
       keptArchived: false,
+      keptBy: null,
       others: [{ id: "conv_b", title: "conv_b" }],
     });
   });
@@ -262,8 +263,24 @@ describe("keepableRun", () => {
     expect(await keepableRun("conv_a", fetchSession)).toEqual({
       groupId: GROUP,
       keptArchived: true,
+      keptBy: null,
       others: [{ id: "conv_b", title: "Title conv_b" }],
     });
+    // The server records which attempt an accepted Keep chose.
+    fetchSession.mockImplementation(async (id: string) =>
+      session(id, { labels: { ...run("conv_a,conv_b"), "omnigent.best_of_n.kept": "conv_b" } }),
+    );
+    expect((await keepableRun("conv_a", fetchSession))?.keptBy).toBe("conv_b");
+    // An attempt archived before a Keep never got its label; the active winner says who won.
+    fetchSession.mockImplementation(async (id: string) =>
+      session(id, {
+        labels: {
+          ...run("conv_a,conv_b"),
+          ...(id === "conv_b" ? { "omnigent.best_of_n.kept": "conv_b" } : {}),
+        },
+      }),
+    );
+    expect((await keepableRun("conv_a", fetchSession))?.keptBy).toBe("conv_b");
   });
 
   it("rejects on a failed lookup rather than return part of the run", async () => {

@@ -1591,6 +1591,55 @@ export interface GetSessionSlimOptions {
   signal?: AbortSignal;
 }
 
+export interface BestOfNKeepResult {
+  keptSessionId: string;
+  /** Attempts this request archived; empty when a repeated Keep found them archived. */
+  archivedSessionIds: string[];
+  /** Epoch seconds of the Keep, the archived attempts' new `updated_at`. */
+  updatedAt: number;
+}
+
+/**
+ * Keep one best-of-N attempt and archive the others in one server decision.
+ * The server refuses with a 409 `ApiError`, archiving nothing, when the run's
+ * recorded decision is no longer `expectedKeptId`, e.g. another tab kept a
+ * different attempt first.
+ *
+ * @param keptId - The attempt to keep, e.g. "conv_a".
+ * @param archiveSessionIds - The confirmed other attempts, e.g. ["conv_b"].
+ * @param options.deleteWorktrees - Also remove the archived attempts' worktrees.
+ * @param options.expectedKeptId - The run's kept attempt the user confirmed
+ *   against, or null before any Keep.
+ */
+export async function keepBestOfNAttempt(
+  keptId: string,
+  archiveSessionIds: readonly string[],
+  { deleteWorktrees, expectedKeptId }: { deleteWorktrees: boolean; expectedKeptId: string | null },
+): Promise<BestOfNKeepResult> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(keptId)}/best-of-n/keep`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        archive_session_ids: archiveSessionIds,
+        delete_worktrees: deleteWorktrees,
+        expected_kept_session_id: expectedKeptId,
+      }),
+    },
+  );
+  const body = await readJsonOrThrow<{
+    kept_session_id: string;
+    archived_session_ids: string[];
+    updated_at: number;
+  }>(res);
+  return {
+    keptSessionId: body.kept_session_id,
+    archivedSessionIds: body.archived_session_ids,
+    updatedAt: body.updated_at,
+  };
+}
+
 export async function getSessionSlim(
   sessionId: string,
   options: GetSessionSlimOptions = {},

@@ -11,7 +11,7 @@ import { testAgent } from "@/test/agentFixtures";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { useBulkArchiveConversations } from "@/hooks/useConversations";
+import { useKeepBestOfNAttempt } from "@/hooks/useConversations";
 import { useGridSessions } from "@/grid/GridSessionsContext";
 import { launchBestOfN } from "@/lib/bestOfN";
 import { ApiError, fetchFirstUserPrompt, getSessionSlim } from "@/lib/sessionsApi";
@@ -24,7 +24,7 @@ vi.mock("react-router-dom", async (importOriginal) => ({
   useNavigate: () => navigateMock,
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
-vi.mock("@/hooks/useConversations", () => ({ useBulkArchiveConversations: vi.fn() }));
+vi.mock("@/hooks/useConversations", () => ({ useKeepBestOfNAttempt: vi.fn() }));
 vi.mock("@/grid/GridSessionsContext", () => ({ useGridSessions: vi.fn() }));
 vi.mock("@/lib/bestOfN", async (importOriginal) => ({
   ...(await importOriginal<typeof BestOfNModule>()),
@@ -87,9 +87,9 @@ beforeEach(() => {
     openGrid,
     deleteRunGrids,
   } as unknown as ReturnType<typeof useGridSessions>);
-  vi.mocked(useBulkArchiveConversations).mockReturnValue({
+  vi.mocked(useKeepBestOfNAttempt).mockReturnValue({
     mutateAsync,
-  } as unknown as ReturnType<typeof useBulkArchiveConversations>);
+  } as unknown as ReturnType<typeof useKeepBestOfNAttempt>);
   vi.mocked(fetchFirstUserPrompt).mockResolvedValue("Fix the login redirect");
   openGrid.mockReturnValue(true);
   mutateAsync.mockResolvedValue([]);
@@ -269,9 +269,11 @@ describe("KeepAttemptDialog", () => {
 
     await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/c/conv_a"));
     expect(mutateAsync).toHaveBeenCalledWith({
+      keptId: "conv_a",
       ids: ["conv_b", "conv_c"],
       archived: true,
-      deleteWorktreeIds: new Set(["conv_b", "conv_c"]),
+      deleteWorktrees: true,
+      expectedKeptId: null,
     });
     expect(toast.success).toHaveBeenCalledWith(
       "Kept Attempt 1 · Codex. Archived 2 other attempts.",
@@ -392,16 +394,18 @@ describe("KeepAttemptDialog", () => {
     fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
     await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/c/conv_a"));
     expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({
+      keptId: "conv_a",
       ids: ["conv_b"],
       archived: true,
-      deleteWorktreeIds: undefined,
+      deleteWorktrees: false,
+      expectedKeptId: null,
     });
     expect(toast.success).toHaveBeenCalledWith("Kept Attempt 1 · Codex. Archived 1 other attempt.");
   });
 
-  it("stays on the grid when archiving fails", async () => {
+  it("stays on the grid when archiving fails, and finishes a Keep the server accepted", async () => {
     vi.mocked(getSessionSlim).mockImplementation(async (id) => attempt(id));
-    mutateAsync.mockRejectedValue(new Error("offline"));
+    mutateAsync.mockRejectedValueOnce(new Error("offline"));
     vi.mocked(useGridSessions).mockReturnValue({
       grids: [{ id: "run", layout: { axis: "columns", children: ["conv_a", "conv_b"] } }],
       openGrid,
@@ -412,7 +416,7 @@ describe("KeepAttemptDialog", () => {
     fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(
-        "Some attempts couldn't be archived. Try again from their menus.",
+        "The other attempts couldn't be archived. Try again.",
       ),
     );
     expect(deleteRunGrids).not.toHaveBeenCalled();
@@ -420,5 +424,86 @@ describe("KeepAttemptDialog", () => {
     // Without server worktree cleanup there is nothing to opt into.
     expect(screen.queryByTestId("keep-attempt-remove-worktrees")).toBeNull();
     expect(screen.getByTestId("keep-attempt-confirm")).toBeEnabled();
+
+    // The Keep committed though its response was lost: the retry repeats it,
+    // which archives nothing more but hides the attempts again, and finishes.
+    vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+      attempt(id, {
+        archived: id !== "conv_a",
+        labels: { ...run("conv_a,conv_b,conv_c"), "omnigent.best_of_n.kept": "conv_a" },
+      }),
+    );
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/c/conv_a"));
+    expect(mutateAsync).toHaveBeenLastCalledWith({
+      keptId: "conv_a",
+      ids: ["conv_b", "conv_c"],
+      archived: true,
+      deleteWorktrees: false,
+      expectedKeptId: "conv_a",
+    });
+    expect(deleteRunGrids).toHaveBeenCalledExactlyOnceWith(GROUP);
+    expect(toast.success).toHaveBeenCalledWith("Kept Attempt 1 · Codex.");
+  });
+
+  it("keeps another attempt only against the decision the user saw", async () => {
+    const decided = (keptBy: string) => ({
+      ...run("conv_a,conv_b,conv_c"),
+      "omnigent.best_of_n.kept": keptBy,
+    });
+    // An earlier Keep chose conv_b; the user unarchived conv_a and keeps it instead.
+    vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+      attempt(id, { labels: decided("conv_b"), archived: id === "conv_c" }),
+    );
+    renderKeep({ archive_worktree_cleanup: true });
+    expect(
+      await screen.findByText(
+        /^Another Keep already chose Title conv_b\. Keeping this one instead/,
+      ),
+    ).toBeVisible();
+    expect(screen.getByTestId("keep-attempt-others")).toHaveTextContent(/^Title conv_b$/);
+    fireEvent.click(screen.getByTestId("keep-attempt-remove-worktrees"));
+
+    // A third tab keeps conv_c meanwhile, so the server refuses this Keep.
+    mutateAsync.mockImplementation(async () => {
+      vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+        attempt(id, { labels: decided("conv_c"), archived: id !== "conv_c" }),
+      );
+      throw new ApiError("Another Keep already chose attempt 'conv_c'", 409, "conflict");
+    });
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Another Keep already chose Title conv_c."),
+    );
+    expect(mutateAsync).toHaveBeenCalledWith(
+      expect.objectContaining({ ids: ["conv_b"], expectedKeptId: "conv_b", deleteWorktrees: true }),
+    );
+    expect(
+      await screen.findByText(
+        "Another Keep already chose Title conv_c. This attempt is archived, so it can't be kept. Unarchive it first.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByTestId("keep-attempt-confirm")).toBeDisabled();
+    expect(deleteRunGrids).not.toHaveBeenCalled();
+    expect(navigateMock).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+
+    // A refused Keep whose attempt then vanished says so instead of asking for a recheck.
+    cleanup();
+    vi.mocked(getSessionSlim).mockImplementation(async (id) => attempt(id));
+    renderKeep();
+    await screen.findByTestId("keep-attempt-others");
+    mutateAsync.mockImplementation(async () => {
+      vi.mocked(getSessionSlim).mockRejectedValue(new ApiError("Not found", 404, null));
+      throw new ApiError("Attempt 'conv_a' is archived", 409, "conflict");
+    });
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    expect(
+      await screen.findByText("This session is no longer an attempt you can keep."),
+    ).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(toast.error).toHaveBeenLastCalledWith(
+      "This session is no longer an attempt you can keep.",
+    );
   });
 });

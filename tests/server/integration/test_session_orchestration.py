@@ -1,9 +1,10 @@
 """Guard runner dispatch, project messaging and private orchestration through real stores."""
 
+import asyncio
 import json
 from contextvars import ContextVar
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -4637,6 +4638,128 @@ async def test_best_of_n_attempt_keeps_the_run_it_was_created_in(
         json={"labels": {"omnigent.best_of_n.attempts": f"{attempt_id},{target['id']}"}},
     )
     assert linked.status_code == 200, linked.text
+
+
+async def test_opposite_best_of_n_keeps_never_archive_the_kept_attempt(
+    auth_client, auth_app, db_uri, monkeypatch
+):
+    import threading
+
+    from omnigent.server.routes.sessions import routes_core
+
+    alice = {"X-Forwarded-Email": "alice"}
+    first, second, third = [
+        (await _create_session_as(auth_client, "", "alice"))["id"] for _ in range(3)
+    ]
+    (foreign,) = [(await _create_session_as(auth_client, "", "alice"))["id"]]
+    store = SqlAlchemyConversationStore(db_uri)
+    for attempt_id in (first, second, third):
+        store.set_labels(
+            attempt_id,
+            {
+                BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d",
+                "omnigent.best_of_n.attempts": f"{first},{second},{third}",
+            },
+        )
+    store.set_labels(foreign, {BEST_OF_N_GROUP_LABEL_KEY: "0f0f0f0f"})
+    teardowns = []
+    monkeypatch.setattr(
+        routes_core,
+        "_spawn_archive_stop",
+        lambda session_id, *args, delete_worktree=False, **kwargs: teardowns.append(
+            (session_id, delete_worktree)
+        ),
+    )
+
+    async def keep(kept, others, headers=alice):
+        return await auth_client.post(
+            f"/v1/sessions/{kept}/best-of-n/keep",
+            json={"archive_session_ids": others, "delete_worktrees": True},
+            headers=headers,
+        )
+
+    # The flag gates the operation.
+    assert (await keep(first, [second])).status_code == 404
+    auth_app.state.feature_flags = FeatureFlags(
+        auth_app.state.feature_flags.enabled_features | {Feature.BEST_OF_N}
+    )
+    # Neither another user nor an attempt of another run can be part of a Keep.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    for session_id in (first, second, third):
+        permissions.grant("bob", session_id, LEVEL_EDIT)
+    assert (await keep(first, [second], {"X-Forwarded-Email": "bob"})).status_code == 403
+    refused = await keep(first, [second, foreign])
+    assert refused.status_code == 400 and foreign in refused.text, refused.text
+    forged = await auth_client.patch(
+        f"/v1/sessions/{first}",
+        json={"labels": {"omnigent.best_of_n.kept": first}},
+        headers=alice,
+    )
+    assert forged.status_code == 400, forged.text
+    assert teardowns == []
+
+    # Both Keeps pass their checks before either decides the run.
+    keep_attempt = SqlAlchemyConversationStore.keep_best_of_n_attempt
+    both_checked = threading.Barrier(2, timeout=30)
+
+    def interleaved(self, kept_id, archive_ids, **kwargs):
+        both_checked.wait()
+        return keep_attempt(self, kept_id, archive_ids, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "keep_best_of_n_attempt", interleaved)
+    keep_first, keep_second = await asyncio.gather(
+        keep(first, [second, third]), keep(second, [first, third])
+    )
+    monkeypatch.setattr(SqlAlchemyConversationStore, "keep_best_of_n_attempt", keep_attempt)
+
+    statuses = sorted([keep_first.status_code, keep_second.status_code])
+    assert statuses == [200, 409], (keep_first.text, keep_second.text)
+    winner, loser = (first, second) if keep_first.status_code == 200 else (second, first)
+    rejected = keep_second if winner == first else keep_first
+    assert f"Another Keep already chose attempt {winner!r}" in rejected.text
+    archived = {
+        attempt_id: getattr(store.get_conversation(attempt_id), "archived", None)
+        for attempt_id in (winner, loser, third)
+    }
+    assert archived == {winner: False, loser: True, third: True}
+    # Only the accepted Keep's attempts are torn down and lose their worktrees.
+    assert sorted(teardowns) == sorted([(loser, True), (third, True)])
+
+    # Repeating the accepted Keep archives nothing more, in any id spelling.
+    repeat = await keep(str(UUID(winner)), [loser, str(UUID(third))])
+    assert repeat.status_code == 200, repeat.text
+    assert repeat.json()["kept_session_id"] == winner
+    assert repeat.json()["archived_session_ids"] == []
+    assert len(teardowns) == 2
+
+    # Keeping another attempt instead needs the decision it replaces, and an
+    # attempt someone else owns can't be part of it.
+    for attempt_id in (loser, third):
+        store.update_conversation(attempt_id, archived=False)
+    bobs = await _create_session_as(auth_client, "", "bob")
+    store.set_labels(bobs["id"], {BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d"})
+    assert (await keep(loser, [winner, third])).status_code == 409
+    assert (await keep(loser, [winner, bobs["id"]])).status_code == 404
+
+    def unpin_fails(*args):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_label", unpin_fails)
+    switched = await auth_client.post(
+        f"/v1/sessions/{loser}/best-of-n/keep",
+        json={"archive_session_ids": [winner, third], "expected_kept_session_id": winner},
+        headers=alice,
+    )
+    assert switched.status_code == 200, switched.text
+    # A failed unpin still leaves every archived attempt's teardown started.
+    assert teardowns[2:] == [(winner, False), (third, False)]
+    assert getattr(store.get_conversation(winner), "archived", None) is True
+    kept_labels = {
+        getattr(store.get_conversation(attempt_id), "labels", {}).get("omnigent.best_of_n.kept")
+        for attempt_id in (first, second, third)
+    }
+    assert kept_labels == {loser}
 
 
 @pytest.mark.parametrize(

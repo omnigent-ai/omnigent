@@ -895,6 +895,72 @@
         "title": "BackgroundTaskInfo",
         "type": "object"
       },
+      "BestOfNKeepRequest": {
+        "additionalProperties": false,
+        "description": "Keep one attempt of a best-of-N run and archive the others.",
+        "properties": {
+          "archive_session_ids": {
+            "description": "The other attempts of the run the caller confirmed, e.g. `[\"conv_b\", \"conv_c\"]`. Each must be an attempt of the kept attempt's run the caller owns.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Archive Session Ids",
+            "type": "array"
+          },
+          "delete_worktrees": {
+            "default": false,
+            "description": "Also remove the archived attempts' server-created worktree directories after the archive Undo grace. Branches are kept.",
+            "title": "Delete Worktrees",
+            "type": "boolean"
+          },
+          "expected_kept_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The run's kept attempt the caller confirmed against, from the `omnigent.best_of_n.kept` label; `None` before any Keep. The Keep is refused (409) when the run's decision changed since.",
+            "title": "Expected Kept Session Id"
+          }
+        },
+        "title": "BestOfNKeepRequest",
+        "type": "object"
+      },
+      "BestOfNKeepResponse": {
+        "description": "Result of an accepted best-of-N Keep.",
+        "properties": {
+          "archived_session_ids": {
+            "description": "Attempts this request archived; empty when a repeated Keep found them archived already.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Archived Session Ids",
+            "type": "array"
+          },
+          "kept_session_id": {
+            "description": "The attempt the run kept.",
+            "title": "Kept Session Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "Epoch seconds of the Keep, the archived attempts' new `updated_at`.",
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kept_session_id",
+          "archived_session_ids",
+          "updated_at"
+        ],
+        "title": "BestOfNKeepResponse",
+        "type": "object"
+      },
       "Body_update_session_agent_v1_sessions__session_id__agent_put": {
         "properties": {
           "bundle": {
@@ -24721,6 +24787,60 @@
           }
         },
         "summary": "Automatically Rename Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/best-of-n/keep": {
+      "post": {
+        "description": "Keep one attempt of a best-of-N run and archive the others.\n\nThe store records the run's kept attempt and archives the others in\none compare-and-set transaction: a Keep confirmed against a decision\nthat has since changed is refused with 409 and archives nothing, and\nrepeating the accepted Keep archives only what is still active.\n\n**Parameters**\n\n- `body` \u2014 The confirmed attempts to archive and whether to delete their worktrees.\n\n**Returns:** The kept attempt and the attempts this request archived.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 when best-of-N is disabled or a session isn't the caller's to see; 403 without ownership of every attempt; 400 for a session outside the kept attempt's run; 409 when the run kept another attempt or this one is archived.",
+        "operationId": "keep_best_of_n_attempt_v1_sessions__session_id__best_of_n_keep_post",
+        "parameters": [
+          {
+            "description": "The attempt to keep, e.g. `\"conv_a\"`.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BestOfNKeepRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BestOfNKeepResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Keep Best Of N Attempt",
         "tags": [
           "sessions"
         ]

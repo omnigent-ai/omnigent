@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
-import { useBulkArchiveConversations, type Conversation } from "@/hooks/useConversations";
+import { useKeepBestOfNAttempt, type Conversation } from "@/hooks/useConversations";
 import { useGridSessions } from "@/grid/GridSessionsContext";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
 import { readDefaultBaseBranch } from "@/lib/baseBranchPreferences";
@@ -39,7 +39,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, pickerCuration, type ServerInfo } from "@/lib/capabilities";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate } from "@/lib/routing";
-import { fetchFirstUserPrompt, getSessionSlim } from "@/lib/sessionsApi";
+import { ApiError, fetchFirstUserPrompt, getSessionSlim } from "@/lib/sessionsApi";
 import { splitWorktreePath } from "@/lib/worktreePaths";
 
 /** Whether a session can start a best-of-N run: an owned, active session on a host workspace. */
@@ -354,10 +354,19 @@ export function BestOfNDialog({
   );
 }
 
+/** Why a run decided by another Keep can't keep this attempt, naming the winner when listed. */
+function keptElsewhere(run: KeepableRun): string {
+  const winner = run.others.find(({ id }) => id === run.keptBy);
+  return winner
+    ? `Another Keep already chose ${winner.title}.`
+    : "Another Keep already chose a different attempt.";
+}
+
 /**
  * Confirm keeping one best-of-N attempt: archive the other attempts, and
  * optionally remove their worktrees (their branches stay). Only owned sessions
- * the server reports as attempts of the same run are listed and archived.
+ * the server reports as attempts of the same run are listed, and the server
+ * accepts only the first Keep of a run, so two tabs can't archive each other's pick.
  */
 export function KeepAttemptDialog({
   sessionId,
@@ -373,7 +382,7 @@ export function KeepAttemptDialog({
   const info = useServerInfo();
   const navigate = useNavigate();
   const grids = useGridSessions();
-  const bulkArchive = useBulkArchiveConversations();
+  const keepAttempt = useKeepBestOfNAttempt();
   const checkboxId = useId();
   const cleanupSupported = info !== "loading" && info.archive_worktree_cleanup === true;
   const [removeWorktrees, setRemoveWorktrees] = useState(false);
@@ -396,11 +405,28 @@ export function KeepAttemptDialog({
   }, [open, sessionId, checks]);
 
   const run = check === "checking" || check === "failed" ? null : check;
+  // Keeping a different attempt than an earlier Keep chose replaces that decision.
+  const decidedElsewhere = run?.keptBy != null && run.keptBy !== sessionId;
   // An attempt archived since, e.g. by keeping another one elsewhere, can't be kept.
   const others = run === null || run.keptArchived ? [] : run.others;
   const count = others.length;
+  // A Keep whose response was lost already archived the others; confirming finishes it.
+  const keptAlready = run?.keptBy === sessionId && !run.keptArchived && count === 0;
+
+  const finish = (groupId: string, archived: number) => {
+    onOpenChange(false);
+    toast.success(
+      archived === 0
+        ? `Kept ${title}.`
+        : `Kept ${title}. Archived ${archived} other attempt${archived === 1 ? "" : "s"}.`,
+    );
+    // Drop the grid this run opened (never one the user built), then open the kept attempt.
+    grids?.deleteRunGrids(groupId);
+    navigate(`/c/${sessionId}`);
+  };
+
   const keep = async () => {
-    if (run === null || count === 0) return;
+    if (run === null || (count === 0 && !keptAlready)) return;
     setArchiving(true);
     // Check again on confirm: another tab may have kept a different attempt since this opened.
     let fresh: KeepableRun | null;
@@ -412,10 +438,23 @@ export function KeepAttemptDialog({
       return;
     }
     const ids = fresh === null || fresh.keptArchived ? [] : fresh.others.map(({ id }) => id);
+    // The server already accepted this Keep, e.g. a retry after a lost response.
+    const accepted =
+      fresh?.groupId === run.groupId &&
+      fresh.keptBy === sessionId &&
+      !fresh.keptArchived &&
+      ids.length === 0;
+    if (accepted && count === 0) {
+      setArchiving(false);
+      finish(run.groupId, 0);
+      return;
+    }
     if (
-      fresh?.groupId !== run.groupId ||
-      ids.length === 0 ||
-      ids.join() !== others.map(({ id }) => id).join()
+      !accepted &&
+      (fresh?.groupId !== run.groupId ||
+        fresh.keptBy !== run.keptBy ||
+        ids.length === 0 ||
+        ids.join() !== others.map(({ id }) => id).join())
     ) {
       setArchiving(false);
       setCheck(fresh);
@@ -426,23 +465,44 @@ export function KeepAttemptDialog({
       return;
     }
     try {
-      await bulkArchive.mutateAsync({
-        ids,
+      // Repeating an accepted Keep archives nothing more but paints its attempts archived again.
+      await keepAttempt.mutateAsync({
+        keptId: sessionId,
+        ids: accepted ? others.map(({ id }) => id) : ids,
         archived: true,
-        deleteWorktreeIds: cleanupSupported && removeWorktrees ? new Set(ids) : undefined,
+        deleteWorktrees: !accepted && cleanupSupported && removeWorktrees,
+        expectedKeptId: accepted ? sessionId : run.keptBy,
       });
-    } catch {
+    } catch (error) {
       setArchiving(false);
-      toast.error("Some attempts couldn't be archived. Try again from their menus.");
+      // The fresh read proved the server kept this attempt; only the repaint failed.
+      if (accepted) {
+        finish(run.groupId, 0);
+        return;
+      }
+      if (!(error instanceof ApiError && error.status === 409)) {
+        toast.error("The other attempts couldn't be archived. Try again.");
+        return;
+      }
+      // The server refused: another Keep decided the run, or this attempt was archived.
+      setRemoveWorktrees(false);
+      let latest: KeepableRun | null | "failed";
+      try {
+        latest = await keepableRun(sessionId, (id) => getSessionSlim(id));
+      } catch {
+        latest = "failed";
+      }
+      setCheck(latest);
+      toast.error(
+        latest === null
+          ? "This session is no longer an attempt you can keep."
+          : latest !== "failed" && latest.keptBy != null && latest.keptBy !== sessionId
+            ? keptElsewhere(latest)
+            : "The run changed since this opened. Check it and confirm again.",
+      );
       return;
     }
-    onOpenChange(false);
-    toast.success(
-      `Kept ${title}. Archived ${ids.length} other attempt${ids.length === 1 ? "" : "s"}.`,
-    );
-    // Drop the grid this run opened (never one the user built), then open the kept attempt.
-    grids?.deleteRunGrids(run.groupId);
-    navigate(`/c/${sessionId}`);
+    finish(run.groupId, accepted ? 0 : ids.length);
   };
 
   return (
@@ -455,11 +515,15 @@ export function KeepAttemptDialog({
               ? "Checking the other attempts…"
               : check === "failed"
                 ? "Every other attempt of this run must be checked before keeping this one."
-                : run?.keptArchived
-                  ? "This attempt is archived, so it can't be kept. Unarchive it first."
-                  : count === 0
-                    ? "No other attempts of this run can be archived."
-                    : `${title} stays. ${count === 1 ? "This attempt is" : `These ${count} attempts are`} archived; you can unarchive ${count === 1 ? "it" : "them"} later.`}
+                : run === null
+                  ? "This session is no longer an attempt you can keep."
+                  : run.keptArchived
+                    ? `${decidedElsewhere ? `${keptElsewhere(run)} ` : ""}This attempt is archived, so it can't be kept. Unarchive it first.`
+                    : keptAlready
+                      ? "This attempt was kept, and the run's other attempts are archived."
+                      : count === 0
+                        ? "No other attempts of this run can be archived."
+                        : `${decidedElsewhere ? `${keptElsewhere(run)} Keeping this one instead: ` : ""}${title} stays. ${count === 1 ? "This attempt is" : `These ${count} attempts are`} archived; you can unarchive ${count === 1 ? "it" : "them"} later.`}
           </DialogDescription>
         </DialogHeader>
         {count > 0 && (
@@ -510,12 +574,12 @@ export function KeepAttemptDialog({
           </Button>
           <Button
             type="button"
-            disabled={count === 0 || archiving}
+            disabled={(count === 0 && !keptAlready) || archiving}
             onClick={() => void keep()}
             data-testid="keep-attempt-confirm"
             componentId="best_of_n.keep.confirm"
           >
-            {archiving ? "Archiving…" : "Keep and archive others"}
+            {archiving ? "Archiving…" : keptAlready ? "Done" : "Keep and archive others"}
           </Button>
         </DialogFooter>
       </DialogContent>

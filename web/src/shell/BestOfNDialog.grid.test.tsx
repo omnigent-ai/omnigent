@@ -11,7 +11,7 @@ import { testAgent } from "@/test/agentFixtures";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { useBulkArchiveConversations } from "@/hooks/useConversations";
+import { useKeepBestOfNAttempt } from "@/hooks/useConversations";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
 import { gridLayoutForSessions, type SessionGrid } from "@/grid/gridLayout";
 import { launchBestOfN, type BestOfNLaunchResult } from "@/lib/bestOfN";
@@ -36,7 +36,7 @@ vi.mock("@/lib/host", async (importOriginal) => ({
   getOmnigentServerIdentity: () => "one",
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
-vi.mock("@/hooks/useConversations", () => ({ useBulkArchiveConversations: vi.fn() }));
+vi.mock("@/hooks/useConversations", () => ({ useKeepBestOfNAttempt: vi.fn() }));
 vi.mock("@/lib/bestOfN", async (importOriginal) => ({
   ...(await importOriginal<typeof BestOfNModule>()),
   launchBestOfN: vi.fn(),
@@ -99,9 +99,9 @@ function renderAt(path: string, dialog: ReactNode) {
 
 beforeEach(() => {
   localStorage.clear();
-  vi.mocked(useBulkArchiveConversations).mockReturnValue({
+  vi.mocked(useKeepBestOfNAttempt).mockReturnValue({
     mutateAsync,
-  } as unknown as ReturnType<typeof useBulkArchiveConversations>);
+  } as unknown as ReturnType<typeof useKeepBestOfNAttempt>);
   vi.mocked(useAvailableAgents).mockReturnValue({
     data: [
       testAgent("ag_claude", "claude-native-ui", {
@@ -153,9 +153,11 @@ it("keeps the user's own grid and removes the run's grid only after archiving", 
   fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
   await waitFor(() =>
     expect(mutateAsync).toHaveBeenCalledWith({
+      keptId: "conv_a",
       ids: ["conv_c"],
       archived: true,
-      deleteWorktreeIds: undefined,
+      deleteWorktrees: false,
+      expectedKeptId: null,
     }),
   );
   expect(savedGrids().map((saved) => saved.id)).toEqual(["run", "custom"]);

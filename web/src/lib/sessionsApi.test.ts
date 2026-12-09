@@ -18,6 +18,7 @@ import {
   createSideChat,
   exportSessionTranscript,
   fetchFirstUserPrompt,
+  keepBestOfNAttempt,
   fetchRewindPrompts,
   fetchSessionItemsPage,
   fetchSessionRepositoryBranches,
@@ -1788,6 +1789,47 @@ describe("getSessionUsage", () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({}, { ok: false, status: 503 }));
 
     await expect(getSessionUsage("conv_abc")).rejects.toMatchObject({ status: 503 });
+  });
+});
+
+describe("keepBestOfNAttempt", () => {
+  it("asks the server to keep one attempt, and surfaces its refusal", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        kept_session_id: "conv_a",
+        archived_session_ids: ["conv_b"],
+        updated_at: 1700000000,
+      }),
+    );
+    expect(
+      await keepBestOfNAttempt("conv_a", ["conv_b", "conv_c"], {
+        deleteWorktrees: true,
+        expectedKeptId: null,
+      }),
+    ).toEqual({ keptSessionId: "conv_a", archivedSessionIds: ["conv_b"], updatedAt: 1700000000 });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/v1/sessions/conv_a/best-of-n/keep");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({
+      archive_session_ids: ["conv_b", "conv_c"],
+      delete_worktrees: true,
+      expected_kept_session_id: null,
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse(
+        { error: { code: "conflict", message: "Another Keep already chose attempt 'conv_b'" } },
+        { ok: false, status: 409, statusText: "Conflict" },
+      ),
+    );
+    await expect(
+      keepBestOfNAttempt("conv_a", ["conv_b"], {
+        deleteWorktrees: false,
+        expectedKeptId: "conv_b",
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+    });
   });
 });
 

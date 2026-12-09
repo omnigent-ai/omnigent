@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import re
 import secrets
@@ -55,7 +56,7 @@ from omnigent.entities import (
     StoredFile,
     synthesize_conversation_title,
 )
-from omnigent.entities.conversation import MessageData
+from omnigent.entities.conversation import BEST_OF_N_ATTEMPTS_LABEL_KEY, MessageData
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import (
@@ -278,6 +279,8 @@ from omnigent.server.sandbox_profile_launch import prepare_profile, record_profi
 from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
     AutomaticSessionRenameResponse,
+    BestOfNKeepRequest,
+    BestOfNKeepResponse,
     CreatedSessionResponse,
     PaginatedList,
     ProjectSessionCreateRequest,
@@ -354,7 +357,7 @@ from omnigent.util.reasoning_effort import (
 from omnigent.util.session_lifecycle import (
     labels_with_closed_status,
 )
-from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
+from omnigent.util.uuid import normalize_uuid, parse_uuid, uuid_to_bytes
 from omnigent.version import VERSION
 
 # Harnesses whose sessions offer ``/rewind``.
@@ -4399,6 +4402,36 @@ def register_core_routes(
                 return await _update_session(request, session_id, body, include_usage, live_change)
         return await _update_session(request, session_id, body, include_usage)
 
+    def _start_archive_teardown(
+        request: Request, session_id: str, *, delete_worktree: bool = False
+    ) -> None:
+        """Schedule the teardown of a session whose archive just committed."""
+        from omnigent.server.startup_inputs import forget_factory_idle
+
+        forget_factory_idle(normalize_uuid(session_id) or session_id)
+        # Archiving hides the session from the default view (and its unread
+        # dot), so drop its per-user read-state to bound in-memory growth.
+        # Unarchiving leaves it pruned (reads as seen).
+        _prune_session_read_state(session_id)
+        # Stop asynchronously after the archive commits and Undo grace elapses.
+        # The deferred archived-flag check keeps an undone session's runner alive.
+        # A session that archives itself is still mid-turn, so its teardown also
+        # waits for that turn to end. The canonical id keys the pending stop and
+        # the store and status reads, whatever spelling the path used.
+        lifecycle_id = normalize_uuid(session_id) or session_id
+        _spawn_archive_stop(
+            lifecycle_id,
+            conversation_store,
+            runner_router,
+            getattr(request.app.state, "host_registry", None),
+            delete_worktree=delete_worktree,
+            host_store=getattr(request.app.state, "host_store", None),
+            sandbox_config=getattr(request.app.state, "sandbox_config", None),
+            host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
+            after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+            == lifecycle_id,
+        )
+
     async def _set_session_archived(
         request: Request,
         session_id: str,
@@ -4428,32 +4461,8 @@ def register_core_routes(
             updated = await asyncio.to_thread(
                 conversation_store.update_conversation, session_id, archived=archived
             )
-        # Archiving hides the session from the default view (and its unread
-        # dot), so drop its per-user read-state to bound in-memory growth.
-        # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
-            from omnigent.server.startup_inputs import forget_factory_idle
-
-            forget_factory_idle(normalize_uuid(session_id) or session_id)
-            _prune_session_read_state(session_id)
-            # Stop asynchronously after the archive commits and Undo grace elapses.
-            # The deferred archived-flag check keeps an undone session's runner alive.
-            # A session that archives itself is still mid-turn, so its teardown also
-            # waits for that turn to end. The canonical id keys the pending stop and
-            # the store and status reads, whatever spelling the path used.
-            lifecycle_id = normalize_uuid(session_id) or session_id
-            _spawn_archive_stop(
-                lifecycle_id,
-                conversation_store,
-                runner_router,
-                getattr(request.app.state, "host_registry", None),
-                delete_worktree=delete_worktree,
-                host_store=getattr(request.app.state, "host_store", None),
-                sandbox_config=getattr(request.app.state, "sandbox_config", None),
-                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
-                after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
-                == lifecycle_id,
-            )
+            _start_archive_teardown(request, session_id, delete_worktree=delete_worktree)
         elif archived is False:
             # Cancel local teardown immediately; the deferred flag check handles
             # Undo arriving on another replica.
@@ -4491,6 +4500,106 @@ def register_core_routes(
 
     if register_session_archive is not None:
         register_session_archive(archive_session_for_person)
+
+    # ── POST /sessions/{session_id}/best-of-n/keep ──────────────
+
+    @router.post("/sessions/{session_id}/best-of-n/keep")
+    async def keep_best_of_n_attempt(
+        request: Request, session_id: str, body: BestOfNKeepRequest
+    ) -> BestOfNKeepResponse:
+        """
+        Keep one attempt of a best-of-N run and archive the others.
+
+        The store records the run's kept attempt and archives the others in
+        one compare-and-set transaction: a Keep confirmed against a decision
+        that has since changed is refused with 409 and archives nothing, and
+        repeating the accepted Keep archives only what is still active.
+
+        :param session_id: The attempt to keep, e.g. ``"conv_a"``.
+        :param body: The confirmed attempts to archive and whether to delete
+            their worktrees.
+        :returns: The kept attempt and the attempts this request archived.
+        :raises OmnigentError: 404 when best-of-N is disabled or a session
+            isn't the caller's to see; 403 without ownership of every
+            attempt; 400 for a session outside the kept attempt's run; 409
+            when the run kept another attempt or this one is archived.
+        """
+        if not request.app.state.feature_flags.enabled(Feature.BEST_OF_N):
+            raise OmnigentError("Best-of-N is disabled", code=ErrorCode.NOT_FOUND)
+        user_id = _get_user_id(request, auth_provider)
+        await asyncio.to_thread(
+            require_named_source_private,
+            request,
+            user_id,
+            conversation_store,
+            permission_store,
+        )
+        canonical: dict[str, str] = {}
+        for requested_id in [session_id, *body.archive_session_ids]:
+            access = await _require_access_and_level(
+                user_id, requested_id, LEVEL_OWNER, permission_store, conversation_store
+            )
+            conversation = access.conversation or await asyncio.to_thread(
+                conversation_store.get_conversation, requested_id
+            )
+            if conversation is None:
+                raise _session_not_found()
+            canonical[requested_id] = conversation.id
+        kept_id = canonical[session_id]
+        archive_ids = list(dict.fromkeys(canonical[cid] for cid in body.archive_session_ids))
+        # The run's other listed attempts the caller owns, e.g. already archived
+        # ones, record the decision too, so every attempt confirms against one value.
+        kept = await asyncio.to_thread(conversation_store.get_conversation, kept_id)
+        listed = (kept.labels if kept is not None else {}).get(BEST_OF_N_ATTEMPTS_LABEL_KEY, "")
+        peer_ids = []
+        for raw_id in dict.fromkeys(raw.strip() for raw in listed.split(",")[:16]):
+            peer_id = parse_uuid(raw_id)
+            if peer_id is None or peer_id == kept_id or peer_id in archive_ids:
+                continue
+            if permission_store is None or await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                peer_id,
+                LEVEL_OWNER,
+                permission_store,
+                conversation_store,
+            ):
+                peer_ids.append(peer_id)
+        for archive_id in archive_ids:
+            if archive_id == kept_id:
+                continue
+            await asyncio.to_thread(
+                require_archive_outside_source_lineage, request, archive_id, conversation_store
+            )
+            await _require_archive_spares_source_runner(request, archive_id, conversation_store)
+            await _require_archive_teardown_replica(request, archive_id, conversation_store)
+        try:
+            result = await asyncio.to_thread(
+                functools.partial(
+                    conversation_store.keep_best_of_n_attempt,
+                    kept_id,
+                    archive_ids,
+                    expected_kept_id=body.expected_kept_session_id,
+                    peer_ids=peer_ids,
+                )
+            )
+        except ConversationNotFoundError as exc:
+            raise _session_not_found() from exc
+        # Every archived attempt's teardown starts before any pin cleanup can fail.
+        for archive_id in result.newly_archived:
+            _start_archive_teardown(request, archive_id, delete_worktree=body.delete_worktrees)
+        for archive_id in result.newly_archived:
+            try:
+                await asyncio.to_thread(
+                    conversation_store.delete_label, archive_id, pinned_label_key(user_id)
+                )
+            except Exception:  # A stale pin must not fail a committed Keep.
+                _logger.warning("Could not unpin archived attempt %s", archive_id, exc_info=True)
+        return BestOfNKeepResponse(
+            kept_session_id=kept_id,
+            archived_session_ids=list(result.newly_archived),
+            updated_at=result.updated_at,
+        )
 
     async def _update_session(
         request: Request,

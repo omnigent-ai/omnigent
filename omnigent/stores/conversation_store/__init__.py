@@ -16,7 +16,7 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
-from omnigent.entities.conversation import BEST_OF_N_GROUP_LABEL_KEY
+from omnigent.entities.conversation import BEST_OF_N_GROUP_LABEL_KEY, BEST_OF_N_KEPT_LABEL_KEY
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -357,6 +357,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     # A fork of an attempt is a session of its own, not another attempt of the run.
     BEST_OF_N_GROUP_LABEL_KEY,
+    BEST_OF_N_KEPT_LABEL_KEY,
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
@@ -417,6 +418,20 @@ class ConversationUpdateResult:
     conversation: Conversation
     reasoning_effort_changed: bool
     model_override_changed: bool
+
+
+@dataclass(frozen=True)
+class BestOfNKeepResult:
+    """Outcome of an accepted best-of-N Keep.
+
+    :param newly_archived: Attempts this Keep archived, e.g. ``("conv_b",)``;
+        empty when a repeated Keep finds them archived already.
+    :param updated_at: Epoch seconds the Keep committed, the archived
+        attempts' new ``updated_at``.
+    """
+
+    newly_archived: tuple[str, ...]
+    updated_at: int
 
 
 @dataclass(frozen=True)
@@ -1520,6 +1535,44 @@ class ConversationStore(ABC):
         ``reasoning_effort`` and ``model_override`` updates. A request that
         writes the value already stored, including an explicit clear of an
         already-``None`` value, reports ``False``.
+        """
+        ...
+
+    @abstractmethod
+    def keep_best_of_n_attempt(
+        self,
+        kept_id: str,
+        archive_ids: Sequence[str],
+        *,
+        expected_kept_id: str | None = None,
+        peer_ids: Sequence[str] = (),
+    ) -> BestOfNKeepResult:
+        """Record a best-of-N run's kept attempt and archive the others atomically.
+
+        The decision is stored as :data:`BEST_OF_N_KEPT_LABEL_KEY` on the kept
+        attempt and every attempt it archives, in the transaction that archives
+        them, and works as a compare-and-set: a Keep is refused, archiving
+        nothing, when any attempt it touches records a decision other than
+        *expected_kept_id* (the one the caller confirmed against) or its own.
+        Of two Keeps of different attempts confirmed against the same state,
+        whichever touches the other's attempt second is refused, so neither
+        archives the other's winner. Repeating an accepted Keep is a no-op for
+        attempts already archived.
+
+        :param kept_id: The attempt to keep, e.g. ``"conv_a"``.
+        :param archive_ids: Other attempts of the same run to archive, e.g.
+            ``["conv_b", "conv_c"]``.
+        :param expected_kept_id: The run's kept attempt the caller saw, e.g.
+            ``"conv_b"`` when deliberately keeping another one instead;
+            ``None`` before any Keep.
+        :param peer_ids: The run's other attempts the caller owns that stay as
+            they are, e.g. already archived ones; they are checked and labelled
+            with the decision too. Ids missing or outside the run are skipped.
+        :returns: The attempts this call archived.
+        :raises ConversationNotFoundError: When a session is missing.
+        :raises OmnigentError: 400 when the kept session is not an attempt or
+            another session is not an attempt of its run; 409 when the run's
+            decision changed or the kept attempt is archived.
         """
         ...
 

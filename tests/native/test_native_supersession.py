@@ -7,6 +7,7 @@ import pytest
 
 from omnigent.entities.conversation import (
     BEST_OF_N_GROUP_LABEL_KEY,
+    BEST_OF_N_KEPT_LABEL_KEY,
     USER_SESSION_TITLE_MAX_CHARS,
 )
 from omnigent.native._native_supersession import (
@@ -34,7 +35,11 @@ def test_clear_replacement_title_fits_the_create_limit(
 
 
 def test_clear_replacement_leaves_the_best_of_n_run() -> None:
-    labels = {BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d", "omnigent.ui": "terminal"}
+    labels = {
+        BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d",
+        BEST_OF_N_KEPT_LABEL_KEY: "conv_a",
+        "omnigent.ui": "terminal",
+    }
 
     body = clear_replacement_create_body({}, agent_id="ag", labels=labels)
 

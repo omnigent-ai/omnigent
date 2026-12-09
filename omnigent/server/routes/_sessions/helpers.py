@@ -12249,8 +12249,21 @@ def _reject_server_reserved_label_seed(
         )
     # Keeping one attempt archives the others of its run, so the run a session
     # belongs to is fixed when its owner creates it and never edited afterwards.
-    from omnigent.stores.conversation_store import BEST_OF_N_GROUP_LABEL_KEY
+    from omnigent.stores.conversation_store import (
+        BEST_OF_N_GROUP_LABEL_KEY,
+        BEST_OF_N_KEPT_LABEL_KEY,
+    )
 
+    # Only an accepted Keep records a run's kept attempt. A continuation may
+    # copy it from its source, which it doesn't apply to.
+    if BEST_OF_N_KEPT_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                f"label {BEST_OF_N_KEPT_LABEL_KEY!r} is server-internal"
+                " and cannot be set by clients",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        del labels[BEST_OF_N_KEPT_LABEL_KEY]
     if BEST_OF_N_GROUP_LABEL_KEY in labels:
         if not creating_nested_session:
             raise OmnigentError(

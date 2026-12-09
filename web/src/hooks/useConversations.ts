@@ -74,7 +74,7 @@ import {
   readPinnedConversationIds,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
-import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse, keepBestOfNAttempt, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
@@ -1670,8 +1670,22 @@ export function useBulkArchiveConversations() {
         .filter((r): r is PromiseFulfilledResult<Conversation> => r.status === "fulfilled")
         .map((r) => r.value);
     },
-    onMutate: ({ ids, archived }) => paintConversationsArchived(queryClient, ids, archived),
-    onError: (err, { ids, archived }, context) => {
+    ...bulkArchiveCacheCallbacks(queryClient),
+  });
+}
+
+type BulkArchiveContext = Awaited<ReturnType<typeof paintConversationsArchived>>;
+
+/** The optimistic overlay and reconcile shared by mutations that archive several sessions. */
+function bulkArchiveCacheCallbacks(queryClient: QueryClient) {
+  return {
+    onMutate: ({ ids, archived }: { ids: string[]; archived: boolean }) =>
+      paintConversationsArchived(queryClient, ids, archived),
+    onError: (
+      err: unknown,
+      { ids, archived }: { ids: string[]; archived: boolean },
+      context: BulkArchiveContext | undefined,
+    ) => {
       // Partial failure: restore the pre-archive caches, then RE-apply the
       // overlay for the ids that DID archive so they stay hidden — only the
       // failed ids return. Restoring from the snapshot rather than refetching
@@ -1690,13 +1704,22 @@ export function useBulkArchiveConversations() {
       }
       reapplyLiveSessionTombstones(queryClient);
     },
-    onSuccess: (_data, { ids, archived }, context) => {
+    onSuccess: (
+      _data: unknown,
+      { ids, archived }: { ids: string[]; archived: boolean },
+      context: BulkArchiveContext | undefined,
+    ) => {
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, ids);
       }
       for (const id of ids) settleOpenSessionRow(queryClient, id, { archived });
     },
-    onSettled: (_data, _error, _variables, context) => {
+    onSettled: (
+      _data: unknown,
+      _error: unknown,
+      _variables: unknown,
+      context: BulkArchiveContext | undefined,
+    ) => {
       if (context?.snapshot.family) invalidateFamilyLists(queryClient);
       // Project caches read the DB directly (no search-index lag), so unlike
       // ["conversations"] they can be refreshed on every settle without
@@ -1705,6 +1728,37 @@ export function useBulkArchiveConversations() {
       void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
       void queryClient.invalidateQueries({ queryKey: ARCHIVED_PROJECT_NAMES_KEY });
     },
+  };
+}
+
+/**
+ * Keep one best-of-N attempt and archive the others the user confirmed, with
+ * the same optimistic overlay as a bulk archive. The server decides the whole
+ * Keep at once, so a refusal restores every row; repeating an accepted Keep
+ * paints its attempts archived again.
+ */
+export function useKeepBestOfNAttempt() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      keptId,
+      ids,
+      deleteWorktrees,
+      expectedKeptId,
+    }: {
+      keptId: string;
+      /** The other attempts to archive. */
+      ids: string[];
+      archived: true;
+      deleteWorktrees: boolean;
+      /** The run's kept attempt the user confirmed against, or null before any Keep. */
+      expectedKeptId: string | null;
+    }) => {
+      const result = await keepBestOfNAttempt(keptId, ids, { deleteWorktrees, expectedKeptId });
+      for (const id of result.archivedSessionIds) markConversationSeen(id, result.updatedAt);
+      return result;
+    },
+    ...bulkArchiveCacheCallbacks(queryClient),
   });
 }
 

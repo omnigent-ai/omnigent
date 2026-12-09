@@ -39,7 +39,10 @@ the header menu), and each place is a separate entry point.
   attempts open together in a new grid; otherwise the first attempt opens.
   **Keep this attempt** lists and archives the other attempts (optionally deleting
   their worktrees; branches are kept), then drops the run's saved grid. It archives
-  only sessions you own that the server recorded as attempts of the same run.
+  only sessions you own that the server recorded as attempts of the same run. The
+  server decides each Keep atomically (`POST /v1/sessions/{id}/best-of-n/keep`):
+  a Keep confirmed before another tab's Keep says which attempt was kept and
+  archives nothing.
 - `pin`: standalone sessions and family representatives move to Pinned and back;
   pinning a representative moves its whole family.
 - `pin-undo`: unpinning shows an Undo toast that re-pins the session into its
@@ -1576,7 +1579,10 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/grid/GridSessionPane.test.tsx`. The server's side (a nested create
   with a worktree and the run label, and that label being refused anywhere
   else) is in
-  `tests/server/integration/test_session_orchestration.py::test_best_of_n_attempt_keeps_the_run_it_was_created_in`.
+  `tests/server/integration/test_session_orchestration.py::test_best_of_n_attempt_keeps_the_run_it_was_created_in`,
+  and two racing Keeps of different attempts in
+  `test_opposite_best_of_n_keeps_never_archive_the_kept_attempt` there and in
+  `tests/stores/test_conversation_store.py::test_opposite_best_of_n_keeps_accept_only_one`.
   For a real-server drive, enable
   `best_of_n,grid_sessions_display_ui` on the isolated server and start from a
   session in a git repository; expect one `best-of-n-<group>-<n>-<agent>` worktree per attempt.
@@ -2327,6 +2333,14 @@ its discoverability.
   **Keep** looks up, so an attempt removed from it is left running, never archived.
   **Keep** re-reads every listed attempt, refuses while one can't be read, and
   refuses to keep an attempt that is already archived.
+- The server records an accepted Keep as the server-only
+  `omnigent.best_of_n.kept` label on the kept attempt and every attempt it
+  archives, in the same transaction, as a compare-and-set: each Keep sends the
+  decision it was confirmed against, so of two tabs keeping different attempts
+  only the first is accepted and the winner is never archived or loses its
+  worktree. To keep another attempt later, unarchive it and confirm Keep again;
+  the dialog names the earlier choice. A Keep whose response was lost finishes
+  on the next confirm.
 
 - Family membership is owner-only navigation context, not a sharing grant.
   Siblings start private even if the source has readers. Edit-shared sources

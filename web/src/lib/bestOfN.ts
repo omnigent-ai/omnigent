@@ -16,6 +16,8 @@ export const BEST_OF_N_MIN_ATTEMPTS = 2;
 export const BEST_OF_N_MAX_ATTEMPTS = 4;
 export const BEST_OF_N_GROUP_LABEL = "omnigent.best_of_n.group";
 export const BEST_OF_N_ATTEMPTS_LABEL = "omnigent.best_of_n.attempts";
+/** Set by the server on a run's sessions once a Keep is accepted: the kept attempt's id. */
+export const BEST_OF_N_KEPT_LABEL = "omnigent.best_of_n.kept";
 
 /**
  * The repository new attempt worktrees branch from: the source repository of
@@ -188,6 +190,11 @@ export interface KeepableRun {
   groupId: string;
   /** The kept attempt is itself archived, e.g. another tab kept a different one. */
   keptArchived: boolean;
+  /**
+   * The run's current choice: an active attempt recording itself as kept, else
+   * the choice recorded on this attempt; null before any Keep.
+   */
+  keptBy: string | null;
   /** Owned, active attempts of the same run, safe to archive. */
   others: VerifiedAttempt[];
 }
@@ -221,6 +228,7 @@ export async function keepableRun(
   const ids = otherBestOfNAttemptIds(keptId, kept.labels);
   const lookups = await Promise.allSettled(ids.map((id) => fetchSession(id)));
   const others: VerifiedAttempt[] = [];
+  let winner: string | null = null;
   lookups.forEach((lookup, index) => {
     if (lookup.status === "rejected") {
       if (confirmsExclusion(lookup.reason)) return;
@@ -232,8 +240,16 @@ export async function keepableRun(
       session.labels?.[BEST_OF_N_GROUP_LABEL] === groupId &&
       session.archived !== true &&
       isOwnerLevel(session.permissionLevel ?? null)
-    )
+    ) {
       others.push({ id: session.id, title: session.title || session.id });
+      // A Keep labels its own attempt, which an attempt archived earlier never saw.
+      if (session.labels?.[BEST_OF_N_KEPT_LABEL] === session.id) winner = session.id;
+    }
   });
-  return { groupId, keptArchived: kept.archived === true, others };
+  return {
+    groupId,
+    keptArchived: kept.archived === true,
+    keptBy: winner ?? (kept.labels?.[BEST_OF_N_KEPT_LABEL] || null),
+    others,
+  };
 }

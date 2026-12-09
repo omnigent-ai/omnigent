@@ -249,7 +249,7 @@ def test_fork_drops_the_automation_run_label(
 ) -> None:
     """A fork serves no automation or best-of-N run, so its journal entries are
     not the run's, and the automation doesn't share the sessions it launches."""
-    from omnigent.entities.conversation import BEST_OF_N_GROUP_LABEL_KEY
+    from omnigent.entities.conversation import BEST_OF_N_GROUP_LABEL_KEY, BEST_OF_N_KEPT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -267,6 +267,7 @@ def test_fork_drops_the_automation_run_label(
             SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "older-run",
             SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_1",
             BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d",
+            BEST_OF_N_KEPT_LABEL_KEY: source.id,
         },
     )
     conversation_store.update_scheduled_run_label(source.id, "1" * 32, action="begin")
@@ -279,6 +280,146 @@ def test_fork_drops_the_automation_run_label(
     assert SCHEDULED_TASK_LAUNCH_LABEL_KEY not in fork.labels
     assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in fork.labels)
     assert BEST_OF_N_GROUP_LABEL_KEY not in fork.labels
+    assert BEST_OF_N_KEPT_LABEL_KEY not in fork.labels
+
+
+def _best_of_n_run(
+    store: SqlAlchemyConversationStore, count: int, group: str = "1a2b3c4d"
+) -> list[str]:
+    from omnigent.entities.conversation import BEST_OF_N_GROUP_LABEL_KEY
+
+    ids = [store.create_conversation().id for _ in range(count)]
+    for attempt_id in ids:
+        store.set_labels(attempt_id, {BEST_OF_N_GROUP_LABEL_KEY: group})
+    return ids
+
+
+def _attempt(store: SqlAlchemyConversationStore, attempt_id: str) -> Conversation:
+    conversation = store.get_conversation(attempt_id)
+    assert conversation is not None
+    return conversation
+
+
+def test_opposite_best_of_n_keeps_accept_only_one(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Two Keeps of different attempts, racing, never archive both winners."""
+    from omnigent.entities.conversation import BEST_OF_N_KEPT_LABEL_KEY
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    first, second, third = _best_of_n_run(conversation_store, 3)
+    both_checked = threading.Barrier(2)
+    outcomes: dict[str, object] = {}
+
+    def keep(kept: str, others: list[str]) -> None:
+        both_checked.wait()
+        try:
+            outcomes[kept] = conversation_store.keep_best_of_n_attempt(kept, others)
+        except OmnigentError as exc:
+            outcomes[kept] = exc
+
+    threads = [
+        threading.Thread(target=keep, args=(first, [second, third])),
+        threading.Thread(target=keep, args=(second, [first, third])),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    refused = [kept for kept, outcome in outcomes.items() if isinstance(outcome, OmnigentError)]
+    assert len(outcomes) == 2 and len(refused) == 1, outcomes
+    winner = first if refused == [second] else second
+    loser = refused[0]
+    rejection = outcomes[loser]
+    assert isinstance(rejection, OmnigentError) and rejection.code == ErrorCode.CONFLICT
+    assert winner in str(rejection)
+    assert _attempt(conversation_store, winner).archived is False
+    for attempt_id in (loser, third):
+        assert _attempt(conversation_store, attempt_id).archived is True
+    for attempt_id in (first, second, third):
+        labels = _attempt(conversation_store, attempt_id).labels
+        assert labels[BEST_OF_N_KEPT_LABEL_KEY] == winner
+
+    # Repeating the accepted Keep finds nothing left to archive.
+    repeat = conversation_store.keep_best_of_n_attempt(winner, [loser, third])
+    assert repeat.newly_archived == ()
+    # A Keep confirmed before the decision is refused even after its attempt is unarchived;
+    # one confirmed against the decision replaces it, in any id spelling.
+    conversation_store.update_conversation(loser, archived=False)
+    with pytest.raises(OmnigentError) as stale:
+        conversation_store.keep_best_of_n_attempt(loser, [winner])
+    assert stale.value.code == ErrorCode.CONFLICT
+    assert _attempt(conversation_store, winner).archived is False
+    switched = conversation_store.keep_best_of_n_attempt(
+        str(uuid.UUID(loser)), [str(uuid.UUID(winner))], expected_kept_id=winner
+    )
+    assert switched.newly_archived == (winner,)
+    assert _attempt(conversation_store, winner).labels[BEST_OF_N_KEPT_LABEL_KEY] == loser
+
+
+def test_best_of_n_keep_records_its_decision_on_archived_attempts_too(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """An attempt archived before a Keep can later be kept against that Keep."""
+    from omnigent.entities.conversation import BEST_OF_N_KEPT_LABEL_KEY
+
+    first, second, third = _best_of_n_run(conversation_store, 3)
+    (outsider,) = _best_of_n_run(conversation_store, 1, group="0f0f0f0f")
+    conversation_store.update_conversation(third, archived=True)
+    conversation_store.keep_best_of_n_attempt(first, [second], peer_ids=[third, outsider])
+    assert _attempt(conversation_store, third).labels[BEST_OF_N_KEPT_LABEL_KEY] == first
+    assert BEST_OF_N_KEPT_LABEL_KEY not in _attempt(conversation_store, outsider).labels
+
+    conversation_store.update_conversation(third, archived=False)
+    switched = conversation_store.keep_best_of_n_attempt(
+        third, [first], expected_kept_id=first, peer_ids=[second]
+    )
+    assert switched.newly_archived == (first,)
+    for attempt_id in (first, second, third):
+        labels = _attempt(conversation_store, attempt_id).labels
+        assert labels[BEST_OF_N_KEPT_LABEL_KEY] == third
+
+
+def test_best_of_n_keep_archives_only_attempts_of_the_kept_run(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.entities.conversation import BEST_OF_N_KEPT_LABEL_KEY
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY, ConversationNotFoundError
+
+    kept, peer = _best_of_n_run(conversation_store, 2)
+    (foreign,) = _best_of_n_run(conversation_store, 1, group="0f0f0f0f")
+    plain = conversation_store.create_conversation().id
+    for kept_id, others, code in (
+        (kept, [peer, foreign], ErrorCode.INVALID_INPUT),
+        (kept, [plain], ErrorCode.INVALID_INPUT),
+        (plain, [peer], ErrorCode.INVALID_INPUT),
+        (kept, [kept], ErrorCode.INVALID_INPUT),
+    ):
+        with pytest.raises(OmnigentError) as refused:
+            conversation_store.keep_best_of_n_attempt(kept_id, others)
+        assert refused.value.code == code
+    with pytest.raises(ConversationNotFoundError):
+        conversation_store.keep_best_of_n_attempt(kept, [peer, uuid.uuid4().hex])
+    for session_id in (kept, peer, foreign, plain):
+        conversation = _attempt(conversation_store, session_id)
+        assert conversation.archived is False
+        assert BEST_OF_N_KEPT_LABEL_KEY not in conversation.labels
+
+    # An archived attempt can't be kept until it is unarchived.
+    conversation_store.update_conversation(kept, archived=True)
+    with pytest.raises(OmnigentError) as archived:
+        conversation_store.keep_best_of_n_attempt(kept, [peer])
+    assert archived.value.code == ErrorCode.CONFLICT
+    assert _attempt(conversation_store, peer).archived is False
+    conversation_store.update_conversation(kept, archived=False)
+
+    result = conversation_store.keep_best_of_n_attempt(kept, [peer])
+    assert result.newly_archived == (peer,)
+    archived_peer = _attempt(conversation_store, peer)
+    assert archived_peer.archived is True
+    assert ARCHIVED_AT_LABEL_KEY in archived_peer.labels
 
 
 def test_worker_finds_its_creator_run_by_the_stored_creator_id(db_uri: str) -> None:
