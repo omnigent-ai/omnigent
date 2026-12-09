@@ -72,6 +72,7 @@ export function useTicketSessionRow(sessionId: string | null) {
       sessionId !== null &&
       streamedIds.has(sessionId) &&
       sessionQuery.state.data &&
+      sessionQuery.state.dataUpdatedAt > 0 &&
       !sessionDenied(sessionQuery.state.data, sessionQuery.state.error)
         ? false
         : SESSION_STATUS_REFRESH_MS,

@@ -183,21 +183,27 @@ function parseTabMessage(data: unknown): TabMessage | null {
  * just created or shared, in `discovered`) go to every tab, as they would on a
  * tab's own socket.
  *
- * @returns The frame to deliver, or null when nothing in it is for this tab.
+ * @param snapshotCoversWatched - The server acknowledged this tab's current watch ids.
+ * @returns A projected frame, including acknowledged empty snapshots, or null for unrelated frames.
  */
 export function frameForTab(
   frame: SessionUpdatesFrame,
   watched: ReadonlySet<string>,
   discovered: ReadonlySet<string>,
+  snapshotCoversWatched = false,
 ): SessionUpdatesFrame | null {
   switch (frame.type) {
     case "snapshot":
     case "changed": {
       const items = frame.items.filter((item) => watched.has(item.id) || discovered.has(item.id));
+      // An acknowledged snapshot may omit every row after deletion or access loss.
+      // Before acknowledgement, an empty projection may belong to an older watch-set.
+      if (
+        items.length === 0 &&
+        (frame.type === "changed" || (watched.size > 0 && !snapshotCoversWatched))
+      )
+        return null;
       if (items.length === frame.items.length) return frame;
-      // A snapshot restates a watch-set. One with none of this tab's ids was
-      // taken before the leader knew them, and would read as "all removed".
-      if (items.length === 0 && (frame.type === "changed" || watched.size > 0)) return null;
       return { ...frame, items };
     }
     case "removed": {
@@ -535,7 +541,12 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
             .map(([member]) => member)
         : undefined;
     this.post({ type: "frame", leader: this.environment.tabId, frame, discovered, covers });
-    const own = frameForTab(frame, this.watchedSet, new Set(discovered));
+    const own = frameForTab(
+      frame,
+      this.watchedSet,
+      new Set(discovered),
+      frame.type === "snapshot" && this.watched.every((id) => this.transport.isWatching(id)),
+    );
     if (own !== null) this.deliver(own);
   }
 
@@ -656,8 +667,9 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       return;
     }
     // Only a snapshot taken with all of this tab's ids replaces its own socket.
-    if (tabId !== undefined && message.covers?.includes(tabId)) this.endHandoff();
-    const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered));
+    const covered = tabId !== undefined && message.covers?.includes(tabId) === true;
+    if (covered) this.endHandoff();
+    const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered), covered);
     if (own !== null) this.deliver(own);
   }
 

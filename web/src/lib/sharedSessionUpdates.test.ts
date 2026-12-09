@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionListWireItem } from "./sessionListCache";
 import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
+import { SessionUpdatesSocket } from "./sessionUpdatesSocket";
 import {
   frameForTab,
   ticketWatchesKey,
@@ -277,6 +278,75 @@ describe("SharedSessionUpdates", () => {
     expect(first.transport.watched.toSorted()).toEqual(["a", "b", "c"]);
   });
 
+  // Real watch acknowledgements must clear coverage even when no readable row remains for a tab.
+  it.each(["leader", "follower"])(
+    "delivers an authoritative empty snapshot to the %s through the socket",
+    async (target) => {
+      const wires: BrowserSocket[] = [];
+      class BrowserSocket {
+        static OPEN = 1;
+        readyState = 0;
+        onopen: (() => void) | null = null;
+        onclose: (() => void) | null = null;
+        onmessage: ((event: MessageEvent) => void) | null = null;
+        constructor() {
+          wires.push(this);
+        }
+        send() {}
+        open() {
+          this.readyState = BrowserSocket.OPEN;
+          this.onopen?.();
+        }
+        close() {
+          this.readyState = 3;
+          this.onclose?.();
+        }
+        emit(frame: SessionUpdatesFrame) {
+          this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+        }
+      }
+      vi.stubGlobal("WebSocket", BrowserSocket);
+      const environment = (tabId: string): SharedUpdatesEnvironment => ({
+        locks: locks as unknown as SharedUpdatesEnvironment["locks"],
+        openChannel: (name) => hub.open(name),
+        scope: "empty-coverage",
+        tabId,
+      });
+      const first = new SharedSessionUpdates(new SessionUpdatesSocket(), () =>
+        environment("leader"),
+      );
+      const second = new SharedSessionUpdates(new SessionUpdatesSocket(), () =>
+        environment("follower"),
+      );
+      const received: SessionUpdatesFrame[] = [];
+      const watched = target === "leader" ? first : second;
+      watched.subscribe((frame) => received.push(frame));
+      try {
+        const firstIds = target === "leader" ? ["card-session"] : ["other"];
+        first.setWatched(firstIds);
+        first.start();
+        await settle();
+        const wire = wires[0];
+        wire.open();
+        second.setWatched(target === "leader" ? ["other"] : ["card-session"]);
+        second.start();
+        await settle();
+        wire.emit({ type: "snapshot", items: firstIds.map(row) });
+        if (target === "follower") expect(received).toEqual([]);
+        wire.emit({ type: "snapshot", items: [row("card-session"), row("other")] });
+        expect(received.at(-1)).toEqual({ type: "snapshot", items: [row("card-session")] });
+        received.length = 0;
+        (target === "leader" ? second : first).setWatched(["other", "new-other"]);
+        wire.emit({ type: "snapshot", items: [row("other"), row("new-other")] });
+        expect(received.at(-1)).toEqual({ type: "snapshot", items: [] });
+      } finally {
+        first.stop();
+        second.stop();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("avoids unchanged follower snapshots but re-acknowledges fresh ticket subscribers", async () => {
     const first = openTab(["a", "b"]);
     await settle();
@@ -343,7 +413,7 @@ describe("SharedSessionUpdates", () => {
     expect(second.transport.running).toBe(false);
     expect(second.updates.isConnected()).toBe(true);
     expect(second.frames).toContainEqual({ type: "ticket_subscriptions_reset" });
-    expect(second.frames.some((frame) => frame.type === "snapshot")).toBe(false);
+    expect(second.frames).toContainEqual({ type: "snapshot", items: [] });
     second.frames.length = 0;
     first.transport.push({ type: "heartbeat" });
     expect(second.frames).toEqual([{ type: "heartbeat" }]);
@@ -368,7 +438,10 @@ describe("SharedSessionUpdates", () => {
     second.frames.length = 0;
     first.transport.push({ type: "snapshot", items: [row("leader")] });
     expect(second.transport.running).toBe(false);
-    expect(second.frames).toEqual([{ type: "ticket_subscriptions_reset" }]);
+    expect(second.frames).toEqual([
+      { type: "ticket_subscriptions_reset" },
+      { type: "snapshot", items: [] },
+    ]);
     // A combined server watch sends its ticket acknowledgements after its snapshot.
     first.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
     expect(second.frames.at(-1)).toEqual({ type: "ticket_activity", ...ticket, position: 4 });

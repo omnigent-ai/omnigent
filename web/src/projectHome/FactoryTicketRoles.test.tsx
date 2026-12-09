@@ -51,10 +51,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("streams off-sidebar cards without session GETs, shares readable checks, and polls after disconnect", async () => {
+async function cardSocketJourney(initialReadFails: boolean) {
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", CardSocket);
   const requests: string[] = [];
+  let failRead = initialReadFails;
   let status = "idle";
   const row = () => ({
     id: "card-session",
@@ -67,6 +68,9 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
   vi.stubGlobal("fetch", async (input: string | Request) => {
     const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
     requests.push(url.pathname);
+    if (url.pathname === "/v1/sessions/card-session" && failRead) {
+      return new Response("{}", { status: 503 });
+    }
     const body =
       url.pathname === "/v1/sessions/card-session"
         ? row()
@@ -95,6 +99,17 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
             created_at: 100,
             updated_at: 100,
           },
+          ...(initialReadFails
+            ? [
+                {
+                  ...row(),
+                  object: "conversation" as const,
+                  title: null,
+                  status: "idle" as const,
+                  updated_at: 1,
+                },
+              ]
+            : []),
         ],
         first_id: "sidebar-session",
         last_id: "sidebar-session",
@@ -107,6 +122,9 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
     client
       .getQueryData<ConversationsInfiniteData>(sidebarKey)
       ?.pages.flatMap((page) => page.data.map((item) => item.id));
+  const expectedSidebarIds = initialReadFails
+    ? ["sidebar-session", "card-session"]
+    : ["sidebar-session"];
   function App({ cards = true, readable = false }: { cards?: boolean; readable?: boolean }) {
     return (
       <QueryClientProvider client={client}>
@@ -121,24 +139,36 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
       </QueryClientProvider>
     );
   }
-  const view = render(<App />);
+  const view = render(<App readable={initialReadFails} />);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);
   });
   await act(async () => {
     await vi.advanceTimersByTimeAsync(310);
   });
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Idle");
+  expect(screen.getByTestId("factory-role-status")).toHaveTextContent(
+    initialReadFails ? "Unavailable" : "Idle",
+  );
   const socket = CardSocket.instances.at(-1)!;
   await act(async () => {
     socket.open();
     socket.emit({ type: "snapshot", items: [row()] });
   });
-  expect.soft(sidebarIds()).toEqual(["sidebar-session"]);
+  expect.soft(sidebarIds()).toEqual(expectedSidebarIds);
   expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
   const reads = () => requests.filter((path) => path === "/v1/sessions/card-session").length;
+  const seedReads = reads();
+  if (initialReadFails) {
+    failRead = false;
+    expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_010);
+    });
+    expect.soft(reads()).toBe(seedReads + 1);
+    expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+  }
   const initialReads = reads();
-  expect(initialReads).toBe(1);
+  expect(initialReads).toBe(initialReadFails ? seedReads + 1 : 1);
   view.rerender(<App readable />);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);
@@ -193,7 +223,13 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
   await act(async () => {
     reconnect.open();
   });
-  expect(reconnect.sent.at(-1)?.session_ids).not.toContain("card-session");
-  expect(sidebarIds()).toEqual(["sidebar-session"]);
+  if (initialReadFails) expect(reconnect.sent.at(-1)?.session_ids).toContain("card-session");
+  else expect(reconnect.sent.at(-1)?.session_ids).not.toContain("card-session");
+  expect(sidebarIds()).toEqual(expectedSidebarIds);
   client.clear();
-});
+}
+
+it.each([false, true])(
+  "streams cards and preserves the fallback (initial read fails: %s)",
+  cardSocketJourney,
+);
