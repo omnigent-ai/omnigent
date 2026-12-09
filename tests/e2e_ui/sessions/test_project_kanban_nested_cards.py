@@ -10,6 +10,7 @@ turning it off groups the family again.
 from __future__ import annotations
 
 import contextlib
+import os
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -23,8 +24,8 @@ from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle
 
 _NESTED_CARDS_STORAGE_KEY = "omnigent:project-kanban-nested-cards"
-# Long enough for a viewer of the recording to read each state.
-_HOLD_MS = 1500
+# Long enough for a viewer of a recording to read each state; no pause otherwise.
+_HOLD_MS = 1500 if os.environ.get("OMNIGENT_E2E_RECORD_DIR") else 0
 _VIEWPORT = {"width": 1440, "height": 900}
 
 
@@ -64,12 +65,7 @@ def project_family(live_server: str) -> Iterator[_ProjectFamily]:
     project = httpx.post(f"{live_server}/v1/projects", json={"name": project_name}, timeout=10.0)
     project.raise_for_status()
     project_id = project.json()["id"]
-    created = post_session_bundle(
-        httpx.post, f"{live_server}/v1/sessions", _build_hello_world_bundle(), timeout=30.0
-    )
-    created.raise_for_status()
-    head_id = created.json()["session_id"]
-    session_ids = [head_id]
+    session_ids: list[str] = []
     family = _ProjectFamily(
         base_url=live_server,
         project_name=project_name,
@@ -79,6 +75,12 @@ def project_family(live_server: str) -> Iterator[_ProjectFamily]:
         idle_title="Review PR 103",
     )
     try:
+        created = post_session_bundle(
+            httpx.post, f"{live_server}/v1/sessions", _build_hello_world_bundle(), timeout=30.0
+        )
+        created.raise_for_status()
+        head_id = created.json()["session_id"]
+        session_ids.append(head_id)
         httpx.patch(
             f"{live_server}/v1/sessions/{head_id}",
             json={"title": family.head_title, "project_id": project_id},
@@ -167,10 +169,10 @@ def _expect_carded(page: Page, family: _ProjectFamily) -> None:
     expect(head_card.get_by_test_id("kanban-card-family-head")).to_have_count(0)
 
 
-def test_settings_switch_gives_nested_sessions_their_own_cards(
+def test_settings_switch_cards_nested_sessions_and_groups_them_again(
     request: pytest.FixtureRequest, project_family: _ProjectFamily
 ) -> None:
-    """CUJ-1: turning the switch on files every nested session in its own lane."""
+    """Turning the switch on files every nested session in its own lane; off groups them again."""
     page: Page = request.getfixturevalue("page")
     page.goto(f"{project_family.base_url}/projects/{project_family.project_name}")
     _expect_grouped(page, project_family)
@@ -181,25 +183,6 @@ def test_settings_switch_gives_nested_sessions_their_own_cards(
     _expect_carded(page, project_family)
     assert page.evaluate(f"localStorage.getItem({_NESTED_CARDS_STORAGE_KEY!r})") == "true"
     page.wait_for_timeout(_HOLD_MS * 2)
-
-
-def test_turning_the_switch_off_groups_the_family_again(
-    request: pytest.FixtureRequest, project_family: _ProjectFamily
-) -> None:
-    """CUJ-2: with the switch already on, turning it off returns to one card per family."""
-    page: Page = request.getfixturevalue("page")
-    # Seed the earlier choice once; later navigations keep whatever Settings writes.
-    page.add_init_script(
-        f"""
-        if (!sessionStorage.getItem("nested-cards-seeded")) {{
-          localStorage.setItem({_NESTED_CARDS_STORAGE_KEY!r}, "true");
-          sessionStorage.setItem("nested-cards-seeded", "1");
-        }}
-        """
-    )
-    page.goto(f"{project_family.base_url}/projects/{project_family.project_name}")
-    _expect_carded(page, project_family)
-    page.wait_for_timeout(_HOLD_MS)
 
     _set_nested_cards(page, enabled=False)
 
