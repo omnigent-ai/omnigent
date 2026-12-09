@@ -118,6 +118,8 @@ function startStory({
   canWrite = true,
   allowErrors = false,
   failRequests = false,
+  delivery = "sent",
+  noInitialActions = false,
 }: {
   html?: string;
   preview?: boolean;
@@ -127,9 +129,18 @@ function startStory({
   allowErrors?: boolean;
   /** Every action request fails, as when the space session can't be reached. */
   failRequests?: boolean;
+  delivery?: "sent" | "starting";
+  noInitialActions?: boolean;
 } = {}) {
   const { listeners, writes, pages, failing, collection } = recordingCollections();
   let actionListener: Listener | null = null;
+  let sessionStarting = false;
+  let actionRefreshes = 0;
+  const startingListeners = new Set<(starting: boolean) => void>();
+  const setStarting = (starting: boolean) => {
+    sessionStarting = starting;
+    for (const listener of startingListeners) listener(starting);
+  };
   const requests: { action: string; params: unknown }[] = [];
   const opened: string[] = [];
   const client = {
@@ -155,18 +166,29 @@ function startStory({
       request: (action: string, params: unknown) => {
         requests.push({ action, params });
         if (failRequests) return Promise.reject(new Error("The space session is unreachable"));
-        return Promise.resolve({ actionId: "a1", delivery: "sent" });
+        return Promise.resolve({ actionId: "a1", delivery });
       },
       watch: (listener: Listener) => {
         actionListener = listener;
-        return { dispose: () => undefined, refresh: () => undefined };
+        if (!noInitialActions) listener({ status: "live", items: [] });
+        return {
+          dispose: () => undefined,
+          refresh: () => {
+            actionRefreshes += 1;
+          },
+        };
+      },
+      starting: () => sessionStarting,
+      onStarting: (listener: (starting: boolean) => void) => {
+        startingListeners.add(listener);
+        return () => startingListeners.delete(listener);
       },
     },
   };
   bootTemplatePage(html, client, { allowErrors });
   const emit = (name: string, items: Doc[], nextCursor: string | null = null) =>
     listeners[name]?.({ status: "live", items, nextCursor } as never);
-  const emitActions = (items: unknown[]) => actionListener?.({ status: "live", items });
+  const emitActions = (items: unknown[], status = "live") => actionListener?.({ status, items });
   /** Loads the page with these records, as the first polls answer. */
   const load = ({ ideas = null, story = null, series = {}, layout = null }: Records = {}) => {
     emit("ideas", ideas ? [{ id: "current", version: "v1", value: ideas }] : []);
@@ -180,6 +202,8 @@ function startStory({
   return {
     emit,
     emitActions,
+    setStarting,
+    actionRefreshes: () => actionRefreshes,
     load,
     pages,
     failing,
@@ -649,6 +673,110 @@ describe("data story template", () => {
     expect(requests).toEqual([{ action: "refresh_data", params: {} }]);
     emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "running" }]);
     await waitFor(() => expect(byId("run").textContent).toContain("Refreshing the data"));
+  });
+
+  it("keeps the refresh busy when the ledger snapshot precedes delivery", async () => {
+    const { load, emitActions, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY, series: { weekly: WEEKLY } });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+
+    byId("refresh").click();
+    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "pending" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "finished_unreported" }]);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 30);
+    });
+    expect(byId("refresh").textContent).toBe("Refreshing…");
+    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "queued" }]);
+    await waitFor(() =>
+      expect(byId("run").textContent).toContain("Waiting for your space session"),
+    );
+    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "done" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
+  });
+
+  it.each(["done", "failed", "cancelled"])(
+    "settles a sent refresh on a %s snapshot",
+    async (status) => {
+      const { load, emitActions, ready } = startStory();
+      await waitFor(() => expect(ready()).toBe(true));
+      load({ story: STORY });
+      await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+      byId("refresh").click();
+      await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+      emitActions([{ id: "a1", action: "refresh_data", params: {}, status }]);
+      await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
+      expect((byId("refresh") as HTMLButtonElement).disabled).toBe(false);
+    },
+  );
+
+  it("offers session creation when a refresh has not been delivered", async () => {
+    const { load, emitActions, ready } = startStory({ delivery: "starting" });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    byId("refresh").click();
+    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "pending" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Create my space session"));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("expires an unconfirmed refresh", async () => {
+    const html = DATA_STORY_HTML.replaceAll(
+      "Date.now()",
+      "(Date.now() + Number(document.body.dataset.clockOffset || 0))",
+    );
+    const { load, emitActions, ready } = startStory({ html });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    byId("refresh").click();
+    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "pending" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    document.body.dataset.clockOffset = String(10 * 60 * 1000 + 1);
+    emitActions([]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
+    delete document.body.dataset.clockOffset;
+  });
+
+  it("does not offer refresh before the first action snapshot after a remount", async () => {
+    const { load, emitActions, ready } = startStory({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+    expect(byId("refresh").textContent).toBe("Checking…");
+    emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    emitActions([{ id: "a1", action: "refresh_data", status: "done" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
+  });
+
+  it("refreshes stale pending progress when session creation finishes", async () => {
+    const { load, emitActions, setStarting, actionRefreshes, ready } = startStory({
+      noInitialActions: true,
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    setStarting(true);
+    emitActions([{ id: "a1", action: "refresh_data", status: "pending" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Starting session…"));
+    setStarting(false);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Checking…"));
+    expect(actionRefreshes()).toBe(1);
+    emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+  });
+
+  it("releases the initial action check when the watch reports an error", async () => {
+    const { load, emitActions, ready } = startStory({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    emitActions([], "stale");
+    await waitFor(() => expect((byId("refresh") as HTMLButtonElement).disabled).toBe(false));
   });
 
   it("shows an example story in a template preview", async () => {

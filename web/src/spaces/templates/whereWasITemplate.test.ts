@@ -120,6 +120,7 @@ function startRadar({
   allowErrors = false,
   listSessions = () => Promise.resolve({ items: [] }),
   pendingInput = false,
+  noInitialActions = false,
 }: {
   html?: string;
   preview?: boolean;
@@ -133,6 +134,7 @@ function startRadar({
   listSessions?: (params: { limit?: number; after?: string }) => Promise<unknown>;
   /** Whether the host reports the sessions waiting for the viewer's answer. */
   pendingInput?: boolean;
+  noInitialActions?: boolean;
 } = {}) {
   // The SDK's pending-input listeners and the answer UIs the page asked Omnigent to show.
   const pendingListeners = new Set<(items: unknown[]) => void>();
@@ -206,6 +208,7 @@ function startRadar({
       },
       watch: (listener: Listener) => {
         actionListener = listener;
+        if (!noInitialActions) listener({ status: "live", items: [] });
         return { dispose: () => undefined, refresh: () => undefined };
       },
       starting: () => sessionStarting,
@@ -219,7 +222,7 @@ function startRadar({
   const emit = (name: string, items: Doc[]) => listeners[name]?.({ status: "live", items });
   const emitSnapshot = (name: string, snapshot: { status: string; items: unknown[] }) =>
     listeners[name]?.(snapshot);
-  const emitActions = (items: unknown[]) => actionListener?.({ status: "live", items });
+  const emitActions = (items: unknown[], status = "live") => actionListener?.({ status, items });
   const reports = () => writes.filter((write) => write.collection === "render_reports");
   return {
     emit,
@@ -264,6 +267,37 @@ describe("where was I template", () => {
 
     byId("scan-empty").click();
     expect(requests).toEqual([{ action: "scan", params: { window_days: 3 } }]);
+  });
+
+  it("keeps the scan busy through a stale pending snapshot", async () => {
+    const { emit, emitActions, ready } = startRadar();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", []);
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    byId("scan-empty").click();
+    emitActions([{ id: "a1", action: "scan", params: {}, status: "pending" }]);
+    await waitFor(() => expect(byId("scan-empty").textContent).toBe("Scanning…"));
+    emitActions([{ id: "a1", action: "scan", params: {}, status: "queued" }]);
+    await waitFor(() => expect(byId("empty-run").textContent).toContain("Waiting"));
+    emitActions([{ id: "a1", action: "scan", params: {}, status: "done" }]);
+    await waitFor(() => expect(byId("scan-empty").textContent).toBe("Scan my recent work"));
+  });
+
+  it("checks action progress before enabling actions after a remount", async () => {
+    const { emit, emitActions, ready } = startRadar({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect((byId("scan") as HTMLButtonElement).disabled).toBe(true);
+    expect(byId("scan").textContent).toBe("Checking…");
+    expect((byId("next-ramp-10").querySelector("button") as HTMLButtonElement).disabled).toBe(true);
+    emitActions([], "stale");
+    await waitFor(() => expect((byId("scan") as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() =>
+      expect((byId("next-ramp-10").querySelector("button") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
   });
 
   it("shows the scan's own range in the window select, up to 30 days", async () => {
@@ -316,6 +350,25 @@ describe("where was I template", () => {
     expect(byId("next-ramp-25").textContent).toContain("Due now.");
     expect(byId("next-ramp-25").textContent).toContain("How search-service ships: Flagged change");
     expect(byId("learned-list").textContent).toContain("Impact report (often forgotten)");
+  });
+
+  it("keeps a next step busy while a sent action still appears pending", async () => {
+    const { emit, emitActions, ready } = startRadar();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    (byId("next-ramp-10").querySelector("button") as HTMLButtonElement).click();
+    emitActions([
+      { id: "a1", action: "do_next_step", params: { next_step: "ramp-10" }, status: "pending" },
+    ]);
+    await waitFor(() =>
+      expect(byId("next-ramp-10").textContent).toContain("Sent to your space session"),
+    );
+    expect((byId("next-ramp-10").querySelector("button") as HTMLButtonElement).disabled).toBe(true);
+    emitActions([
+      { id: "a1", action: "do_next_step", params: { next_step: "ramp-10" }, status: "running" },
+    ]);
+    await waitFor(() => expect(byId("next-ramp-10").textContent).toContain("Working on it"));
   });
 
   it("draws the plain view, ranks blocked work first and runs a next step", async () => {
@@ -438,7 +491,9 @@ describe("where was I template", () => {
   });
 
   it("shows a scan waiting while its space session is being created, then ready again", async () => {
-    const { emit, ready, requests, setStarting } = startRadar({ delivery: "starting" });
+    const { emit, emitActions, ready, requests, setStarting } = startRadar({
+      delivery: "starting",
+    });
     await waitFor(() => expect(ready()).toBe(true));
     emit("radar", []);
     byId("scan-empty").click();
@@ -453,8 +508,10 @@ describe("where was I template", () => {
     scan.click();
     expect(requests).toHaveLength(1);
 
-    // The create failed or was left: the viewer can start it again.
+    // The create failed or was left: check progress before offering another attempt.
     setStarting(false);
+    await waitFor(() => expect(byId("scan-empty").textContent).toBe("Checking…"));
+    emitActions([{ id: "a1", action: "scan", params: {}, status: "pending" }]);
     await waitFor(() => expect(byId("scan-empty").textContent).toBe("Create my space session"));
     expect((byId("scan-empty") as HTMLButtonElement).disabled).toBe(false);
   });

@@ -451,6 +451,7 @@ const KIT_SCRIPT = `
   'use strict';
 ${SPACE_KIT_HELPERS}
   var OPEN = ['pending', 'queued', 'running', 'needs_input'];
+  var CONFIRMED = ['queued', 'running', 'needs_input', 'done', 'failed', 'cancelled'];
   var PENDING_MS = 10 * 60 * 1000;
   // A next step whose run record says running, with no action tracked, untouched this long.
   var STALE_RUN_MS = 60 * 60 * 1000;
@@ -531,6 +532,8 @@ ${SPACE_KIT_HELPERS}
   var runDocs = dict();
   var dismissedDocs = dict();
   var actionItems = [];
+  var actionWatch = null;
+  var actionsKnown = true;
   var seen = {};
   // Next steps that finished while this page watched, by step ID: they show as done for a moment
   // in Next up, then stay under Done recently.
@@ -834,9 +837,11 @@ ${SPACE_KIT_HELPERS}
 
   function onActions(snapshot) {
     if (snapshot.status === 'loading') return;
+    var wasUnknown = !actionsKnown;
+    actionsKnown = true;
     var items = snapshot.items || [];
     var key = items.map(function (item) { return [item.id, item.status, item.summary || ''].join(':'); }).join('|');
-    if (key === seen.actions) return;
+    if (key === seen.actions && !wasUnknown) return;
     seen.actions = key;
     actionItems = items;
     actionItems.forEach(function (item) {
@@ -899,8 +904,9 @@ ${SPACE_KIT_HELPERS}
   function stepState(step) {
     var pending = pendingSteps[step.id];
     var action = latestAction('do_next_step', step.id);
-    // The ledger can report the action before request() resolves, so match either way round.
-    if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id))) { delete pendingSteps[step.id]; pending = null; }
+    if (!actionsKnown) return { run: 'sending', text: 'Checking…', spin: true };
+    // A pending snapshot may precede delivery; wait for confirmation or the start-session receipt.
+    if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id && (pending.starting || CONFIRMED.indexOf(action.status) !== -1)))) { delete pendingSteps[step.id]; pending = null; }
     if (pending && !pending.error && pending.starting && sessionStarting()) return { run: 'sending', text: STARTING_TEXT, spin: true };
     if (pending) return pending.error ? { run: 'failed', text: pending.error, retry: true } : { run: 'sending', text: pending.text, spin: !pending.starting, retry: pending.starting };
     var record = runDocs[step.id] ? runDocs[step.id].value : null;
@@ -1548,7 +1554,7 @@ ${SPACE_KIT_HELPERS}
     var box = $('run');
     box.replaceChildren();
     var action = shownScan();
-    if (pendingScan && (Date.now() - pendingScan.at > PENDING_MS || (action && pendingScan.actionId === action.id))) pendingScan = null;
+    if (pendingScan && (Date.now() - pendingScan.at > PENDING_MS || (action && pendingScan.actionId === action.id && (pendingScan.starting || CONFIRMED.indexOf(action.status) !== -1)))) pendingScan = null;
     var open = Boolean(pendingScan && !pendingScan.starting) || (isOpen(action) && action.status !== 'pending');
     var undelivered = Boolean(pendingScan && pendingScan.starting) || (!pendingScan && action && action.status === 'pending');
     var working = open && Boolean(action && action.status === 'running');
@@ -1562,9 +1568,9 @@ ${SPACE_KIT_HELPERS}
     var written = working && value && !value.example && !isNaN(requested) && Date.parse(value.scanned_at) >= requested;
     [$('scan'), $('scan-empty')].forEach(function (button) {
       var scanStarting = undelivered && sessionStarting();
-      button.disabled = !canAct || (open && !undelivered) || scanStarting;
-      button.toggleAttribute('aria-busy', scanStarting);
-      button.textContent = open ? 'Scanning…' : scanStarting ? STARTING_TEXT : undelivered ? 'Create my space session' : button.id === 'scan' ? 'Rescan' : 'Scan my recent work';
+      button.disabled = !canAct || !actionsKnown || (open && !undelivered) || scanStarting;
+      button.toggleAttribute('aria-busy', !actionsKnown || scanStarting);
+      button.textContent = !actionsKnown ? 'Checking…' : open ? 'Scanning…' : scanStarting ? STARTING_TEXT : undelivered ? 'Create my space session' : button.id === 'scan' ? 'Rescan' : 'Scan my recent work';
     });
     // The first scan also designs the page: once its records are written and until a layout
     // exists, a running scan is designing.
@@ -1877,7 +1883,11 @@ ${SPACE_KIT_HELPERS}
       preview = client.context.preview === true;
       canWrite = client.hasCapability('data.write') && client.can('write');
       canAct = Boolean(client.agent) && client.can('action') && !preview;
-      if (client.agent && typeof client.agent.onStarting === 'function') client.agent.onStarting(function () { schedule(); });
+      if (client.agent && typeof client.agent.onStarting === 'function') client.agent.onStarting(function (starting) {
+        // The last snapshot can predate delivery of the new session's first message.
+        if (!starting && actionWatch) { actionsKnown = false; actionWatch.refresh(); }
+        schedule();
+      });
       $('automate').hidden = !canAct;
       if (!preview && !client.can('action')) notice('You can look at this page. Scanning and next steps run in the owner’s space session.');
       radarCollection = client.data.collection('radar');
@@ -1894,7 +1904,10 @@ ${SPACE_KIT_HELPERS}
       watchEveryPage(stepRuns, onRuns, { intervalMs: 4000, limit: 100, walkEveryMs: RADAR_WALK_EVERY_MS });
       watchEveryPage(dismissed, onDismissed, { intervalMs: 8000, limit: 100, walkEveryMs: RADAR_WALK_EVERY_MS, walkDelayMs: RADAR_WALK_EVERY_MS / 2 });
       patternsCollection.watch(onPatterns, { intervalMs: 8000, limit: 5 });
-      if (canAct && typeof client.agent.watch === 'function') client.agent.watch(onActions, { intervalMs: 3000 });
+      if (canAct && typeof client.agent.watch === 'function') {
+        actionsKnown = false;
+        actionWatch = client.agent.watch(onActions, { intervalMs: 3000 });
+      }
       schedule();
     }, function (error) {
       $('loading').hidden = true;
