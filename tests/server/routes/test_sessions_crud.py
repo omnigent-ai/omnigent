@@ -148,17 +148,22 @@ async def test_failed_child_create_is_released_from_its_runner(
     assert runner.lookups[-1] == (child_id, "parent-runner", True)
 
 
+@pytest.mark.parametrize("has_receipt", [False, True])
 async def test_native_clear_replacement_keeps_creating_surface(
     client: httpx.AsyncClient,
     db_uri: str,
+    has_receipt: bool,
 ) -> None:
-    """A runner-side ``/clear`` replacement keeps the desktop session's surface."""
+    """Native /clear keeps the creating surface without copying receipt attempts."""
     from omnigent.native._native_supersession import clear_replacement_create_body
+    from omnigent.server.startup_inputs import SENT_AT_LABEL
     from omnigent.telemetry.request_headers import client_user_agent
 
     store = SqlAlchemyConversationStore(db_uri)
     client.headers["X-Omnigent-Client"] = "desktop"
     agent = await create_test_agent(client, name="clear-surface")
+    if has_receipt:
+        store.set_labels(agent["_session_id"], {SENT_AT_LABEL: f"{'a' * 32}:1000.0:{'b' * 32}"})
     old = (await client.get(f"/v1/sessions/{agent['_session_id']}")).json()
     assert old["labels"][CLIENT_SURFACE_LABEL_KEY] == "desktop"
     del client.headers["X-Omnigent-Client"]
@@ -171,6 +176,7 @@ async def test_native_clear_replacement_keeps_creating_surface(
     replacement = store.get_conversation(response.json()["id"])
     assert replacement is not None
     assert replacement.labels[CLIENT_SURFACE_LABEL_KEY] == "desktop"
+    assert SENT_AT_LABEL not in replacement.labels
 
     # A non-Omnigent caller can't claim a surface through the body label; curl is main's web.
     response = await client.post("/v1/sessions", json=body, headers={"User-Agent": "curl/8"})
@@ -178,6 +184,8 @@ async def test_native_clear_replacement_keeps_creating_surface(
     scripted = store.get_conversation(response.json()["id"])
     assert scripted is not None
     assert scripted.labels[CLIENT_SURFACE_LABEL_KEY] == "web"
+    assert SENT_AT_LABEL not in scripted.labels
+    assert bool(store.get_labels(agent["_session_id"], (SENT_AT_LABEL,))) == has_receipt
 
 
 @pytest.mark.parametrize("source_surface", ["desktop", "web"])
