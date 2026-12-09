@@ -954,6 +954,28 @@ def test_list_latest_message_items_cost_does_not_grow_with_history(
     assert _vm_steps(long.id) < 2 * _vm_steps(short.id)
 
 
+def test_list_latest_message_items_stays_under_the_d1_bind_limit(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Cloudflare D1 caps a statement at 100 bound parameters, so its preview read
+    starts a new statement after 20 conversations instead of 100.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("renders the D1 batch through the SQLite dialect")
+    monkeypatch.setattr(engine.dialect, "name", "cloudflare_d1")
+    conversation_ids = [uuid.uuid4().hex for _ in range(21)]
+
+    with recorded_statements(engines=[engine]) as statements:
+        result = conversation_store.list_latest_message_items_for_conversations(conversation_ids)
+
+    reads = [statement for statement in statements if "conversation_items" in statement]
+    assert [statement.count("?") for statement in reads] == [100, 5]
+    assert list(result) == conversation_ids
+
+
 def test_ranked_latest_message_items_omits_search_text(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -980,18 +1002,10 @@ def test_ranked_latest_message_items_omits_search_text(
             )
         ],
     )
-    statements: list[str] = []
-
-    def _capture(conn, cursor, statement, parameters, context, executemany):
-        statements.append(statement)
-
-    event.listen(conversation_store._conv_engine, "before_cursor_execute", _capture)
-    try:
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         result = conversation_store.list_latest_message_items_for_conversations(
             [conv.id], per_conversation_limit=1
         )
-    finally:
-        event.remove(conversation_store._conv_engine, "before_cursor_execute", _capture)
     assert statements
     assert not any("search_text" in statement for statement in statements)
     item = result[conv.id][0]
