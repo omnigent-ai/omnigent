@@ -35,6 +35,17 @@ that visits only sessions with startup work, a runner worker that reads each
 conversation's pending rows once per visit, and passing `created_at` to item
 lookups that know it. This proposal is what remains after that work.
 
+## Impact
+
+Today, finding out whether a session or host has pending input means
+querying `conversation_items`, the largest table. On a deployment that
+partitions it by `created_at`, the query probes every partition. The recovery
+workers ask this for every session on every scan, so an idle server's cost
+grows with the number of sessions, not with the number of pending inputs. A
+dedicated `pending_inputs` table turns the question into an index probe on a
+table that holds only pending inputs. Its cost depends only on how many inputs
+are pending, which is usually zero.
+
 ## Current data flow
 
 All pending rows are written by `SqlAlchemyConversationStore`. The server
@@ -262,6 +273,34 @@ structure:
   workspace with deliverable input, in proportion to pending work rather than
   to sessions. The factory idle drain could use it. It can't filter by host
   in SQL (see "No `host_id`"), so the per-host workers keep paging.
+
+## Bursty recovery after reconnects
+
+Each recovery worker starts when its connection arrives. `host_changed` runs
+from the host-connect callback, and `runner_changed` from the runner-connect
+callback in `omnigent/server/app.py`. The first scan runs immediately. After a
+server restart, or when many hosts and runners reconnect at once, every
+worker starts a full scan in the same moment. The database sees a burst in
+proportion to all sessions bound to that server, with none of the back-off
+the workers have when idle. The index makes each visit cheaper, but it
+doesn't spread the burst out. Two mitigations complement it, and neither
+needs a schema change:
+
+- **Start jitter.** Delay a worker's first scan by a random 0 to a few
+  seconds. A wake from a real enqueue or receipt still runs at once. Inputs
+  saved during the jitter wait only that long, and saved inputs already
+  tolerate the seconds a sandbox launch takes.
+- **A per-server cap on concurrent recovery scans.** A semaphore shared by
+  the host and runner workers on one server bounds how many full scans run at
+  once, for example a few at a time. A worker waits for a slot before each
+  full pass, and wakes for a single session skip the cap. This bounds the
+  burst's database concurrency at the slot count, however many connections
+  arrive. A slow scan holds its slot longer, so the cap must stay well above
+  one, and a worker whose connection is gone must give up its slot while
+  waiting.
+
+Both mitigations are in-process and add no load when nothing reconnects.
+They can ship before the table, independently of it.
 
 ## Migration, backfill and dual-write
 
