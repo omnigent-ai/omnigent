@@ -7,6 +7,7 @@ const schema = z.object({
   body: z.string(),
   revision: z.string().optional(),
   edits: z.record(z.string(), z.string()).default({}),
+  editRevisions: z.record(z.string(), z.string()).optional(),
   selection: z
     .object({
       start_index: z.number().int().nonnegative(),
@@ -22,7 +23,7 @@ const drafts = createWindowDrafts({ namespace: "project-file-comments", schema }
 const memoryDrafts = new Map<string, ProjectFileDraft | null>();
 const acknowledgements = new Map<
   string,
-  Set<(revision: string | undefined, draft: ProjectFileDraft) => boolean>
+  Set<(revision: string | undefined, draft: ProjectFileDraft, commentId?: string) => boolean>
 >();
 
 function key(projectId: string, fileId: string, owner: string) {
@@ -74,6 +75,15 @@ export function updateProjectFileDraft(
   ) {
     next.revision = randomUUID();
   }
+  if (next.edits !== current.edits) {
+    next.editRevisions = { ...current.editRevisions };
+    for (const id of new Set([...Object.keys(current.edits), ...Object.keys(next.edits)])) {
+      if (next.edits[id] === undefined) {
+        const { [id]: _removed, ...remaining } = next.editRevisions;
+        next.editRevisions = remaining;
+      } else if (next.edits[id] !== current.edits[id]) next.editRevisions[id] = randomUUID();
+    }
+  }
   saveProjectFileDraft(
     projectId,
     fileId,
@@ -88,7 +98,7 @@ export function subscribeProjectFileDraftAcknowledgement(
   projectId: string,
   fileId: string,
   owner: string,
-  listener: (revision: string | undefined, draft: ProjectFileDraft) => boolean,
+  listener: (revision: string | undefined, draft: ProjectFileDraft, commentId?: string) => boolean,
 ) {
   const id = key(projectId, fileId, owner);
   const listeners = acknowledgements.get(id) ?? new Set();
@@ -126,6 +136,35 @@ export function acknowledgeProjectFileDraft(
   if (cleared) {
     for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
       listener(revision, next);
+  }
+  return cleared;
+}
+
+/** A successful PATCH acknowledges only its submitted edit, even after its card unmounts. */
+export function acknowledgeProjectFileEditDraft(
+  projectId: string,
+  fileId: string,
+  owner: string,
+  commentId: string,
+  revision: string | undefined,
+  fallback?: ProjectFileDraft | null,
+) {
+  let cleared = false;
+  const next = updateProjectFileDraft(
+    projectId,
+    fileId,
+    (current) => {
+      if (current.editRevisions?.[commentId] !== revision) return {};
+      cleared = true;
+      const { [commentId]: _removed, ...edits } = current.edits;
+      return { edits };
+    },
+    owner,
+    owner === SIGNED_OUT_DRAFT_OWNER ? fallback : undefined,
+  );
+  if (cleared) {
+    for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
+      listener(revision, next, commentId);
   }
   return cleared;
 }

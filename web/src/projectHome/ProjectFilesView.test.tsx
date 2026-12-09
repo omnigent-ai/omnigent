@@ -2350,6 +2350,9 @@ describe("Factory files", () => {
     { viewerId: null, createdBy: null, concurrent: false },
     { viewerId: "owner@example.test", createdBy: "owner@example.test", concurrent: true },
     { viewerId: "owner@example.test", createdBy: "owner@example.test", concurrent: "reopen" },
+    // A saved edit must be acknowledged across panel lifetimes without erasing newer revisions.
+    { viewerId: "owner@example.test", createdBy: "owner@example.test", concurrent: "hidden" },
+    { viewerId: "owner@example.test", createdBy: "owner@example.test", concurrent: "restored" },
   ])(
     "keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion: %j",
     async ({ viewerId, createdBy, concurrent }) => {
@@ -2407,18 +2410,37 @@ describe("Factory files", () => {
       });
       fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
       await waitFor(() => expect(finishEdit).toBeTypeOf("function"));
+      if (concurrent === "hidden" || concurrent === "restored") {
+        fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+        if (concurrent === "restored")
+          fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+        await act(async () => {
+          finishEdit!();
+        });
+        if (concurrent === "hidden")
+          fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+        await waitFor(() => expect(screen.queryByLabelText("Edit file comment")).toBeNull());
+        expect(screen.getByText("Edited comment")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+        fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+        expect(screen.queryByLabelText("Edit file comment")).toBeNull();
+        return;
+      }
       if (concurrent === "reopen") {
         fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
         fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
         fireEvent.change(screen.getByLabelText("Edit file comment"), {
           target: { value: "Keep reopened edit" },
         });
+        fireEvent.change(screen.getByLabelText("Edit file comment"), {
+          target: { value: "Edited comment" },
+        });
         await act(async () => {
           finishEdit!();
         });
         fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
         fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
-        expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep reopened edit");
+        expect(screen.getByLabelText("Edit file comment")).toHaveValue("Edited comment");
         return;
       }
       if (concurrent) {

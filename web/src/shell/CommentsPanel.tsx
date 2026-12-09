@@ -604,6 +604,12 @@ function CommentCard({
   const [editing, setEditing] = useState(editDraft !== undefined);
   const [editSaving, setEditSaving] = useState(false);
   const [editBody, setEditBody] = useState(editDraft ?? c.body);
+  const previousEditDraft = useRef(editDraft);
+  useEffect(() => {
+    if (projectComment && previousEditDraft.current !== undefined && editDraft === undefined)
+      setEditing(false);
+    previousEditDraft.current = editDraft;
+  }, [projectComment, editDraft]);
   const editGeneration = useRef(0);
   useEffect(
     () => () => {
@@ -677,7 +683,6 @@ function CommentCard({
         setEditSaving(false);
         if (saved && editBodyRef.current === editBody) {
           setEditing(false);
-          onEditDraftChange?.(null);
         }
       });
     } else setEditing(false);

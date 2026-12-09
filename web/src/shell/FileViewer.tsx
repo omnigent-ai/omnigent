@@ -4,6 +4,7 @@ import {
   readProjectFileDraft,
   updateProjectFileDraft,
   acknowledgeProjectFileDraft,
+  acknowledgeProjectFileEditDraft,
   subscribeProjectFileDraftAcknowledgement,
   type ProjectFileDraft,
 } from "@/projectHome/projectFileDrafts";
@@ -693,6 +694,7 @@ function FileViewerBody({
       );
       savedDraftRef.current = next;
       setSavedDraft(next);
+      return next;
     },
     [project],
   );
@@ -726,11 +728,31 @@ function FileViewerBody({
       project.projectId,
       project.file.id,
       project.owner,
-      (revision, next) => {
+      (revision, next, commentId) => {
+        if (commentId) {
+          if (savedDraftRef.current?.editRevisions?.[commentId] !== revision) return false;
+          const { [commentId]: _edit, ...edits } = savedDraftRef.current?.edits ?? {};
+          const { [commentId]: _revision, ...editRevisions } =
+            savedDraftRef.current?.editRevisions ?? {};
+          const acknowledged = {
+            body: "",
+            selection: null,
+            ...savedDraftRef.current,
+            edits,
+            editRevisions,
+          };
+          savedDraftRef.current = acknowledged;
+          setSavedDraft(acknowledged);
+          return true;
+        }
         if (savedDraftRef.current?.revision !== revision) return false;
         const acknowledged =
           project.owner === SIGNED_OUT_DRAFT_OWNER
-            ? { ...next, edits: savedDraftRef.current?.edits ?? {} }
+            ? {
+                ...next,
+                edits: savedDraftRef.current?.edits ?? {},
+                editRevisions: savedDraftRef.current?.editRevisions,
+              }
             : next;
         pendingBodyRef.current = "";
         savedDraftRef.current = acknowledged;
@@ -2797,11 +2819,24 @@ function FileViewerBody({
                   );
               }}
               onEditComment={(id, body) => {
-                if (project)
+                if (project) {
+                  const submitted = saveDraft((current) => ({
+                    edits: { ...current.edits, [id]: body },
+                  }));
+                  const submittedRevision = submitted?.editRevisions?.[id];
                   return updateComment.mutateAsync({ commentId: id, body }).then(
-                    () => true,
+                    () =>
+                      acknowledgeProjectFileEditDraft(
+                        project.projectId,
+                        project.file.id,
+                        project.owner,
+                        id,
+                        submittedRevision,
+                        savedDraftRef.current,
+                      ),
                     () => false,
                   );
+                }
                 updateComment.mutate({ commentId: id, body });
                 return undefined;
               }}
