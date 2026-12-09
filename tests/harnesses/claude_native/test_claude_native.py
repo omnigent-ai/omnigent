@@ -40,6 +40,7 @@ from omnigent._runner_startup import RunnerStartupProgress
 from omnigent._startup_profile import StartupProfiler
 from omnigent._terminal_picker_theme import PICKER_ACCENT, PICKER_MUTED
 from omnigent.harnesses.claude_native import main as claude_native
+from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
 from omnigent.native import native_terminal
@@ -1763,11 +1764,13 @@ def test_attach_url_encodes_path_components() -> None:
     )
 
 
+@pytest.mark.parametrize("explicit_none", [False, True])
 def test_materialized_session_spec_is_valid_terminal_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_none: bool
 ) -> None:
     """
     The generated bundled agent spec validates for Omnigent session creation.
+    Omitting the OS environment or passing None preserves the exact default bytes.
 
     The session agent only exists so the Sessions API can create a
     normal session row; Claude itself is launched as a terminal
@@ -1777,7 +1780,26 @@ def test_materialized_session_spec_is_valid_terminal_metadata(
     # ($SHELL=bash → the default/first terminal is ``bash``).
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setenv("SHELL", "/bin/bash")
-    path = claude_native._materialize_claude_agent_spec(tmp_path)
+    path = (
+        claude_native._materialize_claude_agent_spec(tmp_path, os_env=None)
+        if explicit_none
+        else claude_native._materialize_claude_agent_spec(tmp_path)
+    )
+    expected = (
+        "name: claude-native-ui\n"
+        "prompt: Claude Code is running in the session terminal. Web UI messages are forwarded\n"
+        "  into that Claude Code process through the native bridge.\n"
+        "executor:\n  harness: claude-native\n  context_window: 200000\n"
+        "spawn: true\nos_env:\n  type: caller_process\n  cwd: .\n  sandbox:\n    type: none\n"
+        "terminals:\n"
+    )
+    for shell in ("bash",) if os.name == "nt" else ("bash", "zsh", "fish"):
+        expected += (
+            f"  {shell}:\n    command: {shell}\n    allow_cwd_override: true\n"
+            "    os_env:\n      type: caller_process\n      cwd: .\n"
+            "      sandbox:\n        type: none\n"
+        )
+    assert path.read_bytes() == expected.encode("utf-8")
 
     raw = yaml.safe_load(path.read_text())
     assert raw["name"] == "claude-native-ui"
@@ -1810,6 +1832,38 @@ def test_materialized_session_spec_is_valid_terminal_metadata(
     # dropped block silently removes the terminal tools from the native CLI.
     assert spec.terminals is not None
     assert spec.terminals["bash"].command == "bash"
+
+
+@pytest.mark.parametrize("route", ["materialize", "local", "remote", "resume", "picker"])
+@pytest.mark.parametrize(
+    "sandbox_type", [None, "none", "linux_bwrap", "darwin_seatbelt", "windows_jobobject"]
+)
+def test_explicit_claude_os_env_is_refused_before_launch(
+    tmp_path: Path, route: str, sandbox_type: str | None
+) -> None:
+    """Explicit isolation must never silently become an unsandboxed native launch."""
+    os_env = OSEnvSpec(
+        sandbox=(
+            OSEnvSandboxSpec(type=sandbox_type, egress_rules=["GET example.com/**"])
+            if sandbox_type is not None
+            else None
+        )
+    )
+    with pytest.raises(
+        click.ClickException, match="refusing to launch without the requested isolation"
+    ):
+        if route == "materialize":
+            claude_native._materialize_claude_agent_spec(tmp_path, os_env=os_env)
+        else:
+            claude_native.run_claude_native(
+                server=None if route == "local" else "https://example.invalid",
+                session_id="existing-session" if route == "resume" else None,
+                resume_picker=route == "picker",
+                command="",
+                use_claude_config=True,
+                os_env=os_env,
+            )
+    assert not list(tmp_path.iterdir())
 
 
 def test_remote_run_preflights_local_claude_binary(
