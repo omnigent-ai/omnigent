@@ -5583,6 +5583,7 @@ function ComposerImpl(
                         aria-pressed={voiceConversationOpen}
                         aria-label="Voice conversation"
                         data-testid="composer-voice-conversation-toggle"
+                        data-composer-action="voice-conversation"
                         onClick={() => setVoiceConversationOpen((open) => !open)}
                         className="size-8 mobile-touch-target md:size-7"
                       >

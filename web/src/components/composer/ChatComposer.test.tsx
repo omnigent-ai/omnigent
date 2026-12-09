@@ -503,6 +503,66 @@ describe("ChatComposer", () => {
         "expanded",
       );
     });
+
+    it("keeps mobile composer expanded across null-relatedTarget blur during an action tap", async () => {
+      const onVoiceClick = vi.fn();
+      render(
+        <ChatComposer
+          keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+          input={{ "aria-label": "Draft" }}
+          actions={{
+            leading: null,
+            trailing: (
+              <button
+                type="button"
+                data-composer-action="voice-conversation"
+                onClick={onVoiceClick}
+              >
+                Voice conversation
+              </button>
+            ),
+          }}
+        />,
+      );
+      const input = screen.getByRole("textbox");
+      const card = input.closest("[data-composer-card]")!;
+      const voice = screen.getByRole("button", { name: "Voice conversation" });
+
+      fireEvent.focus(input);
+      expect(card).toHaveAttribute("data-mobile-composer", "expanded");
+
+      fireEvent.pointerDown(voice);
+      fireEvent.blur(input, { relatedTarget: null });
+      expect(card).toHaveAttribute("data-mobile-composer", "expanded");
+
+      fireEvent.pointerUp(window);
+      fireEvent.click(voice);
+      expect(onVoiceClick).toHaveBeenCalledOnce();
+
+      await waitFor(() => expect(card).toHaveAttribute("data-mobile-composer", "collapsed"));
+    });
+
+    it("does not expand mobile composer when focusing voice-conversation while collapsed", () => {
+      render(
+        <ChatComposer
+          keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+          input={{ "aria-label": "Draft" }}
+          actions={{
+            leading: null,
+            trailing: (
+              <button type="button" data-composer-action="voice-conversation">
+                Voice conversation
+              </button>
+            ),
+          }}
+        />,
+      );
+      const card = screen.getByRole("textbox").closest("[data-composer-card]")!;
+      const voice = screen.getByRole("button", { name: "Voice conversation" });
+      expect(card).toHaveAttribute("data-mobile-composer", "collapsed");
+      fireEvent.focus(voice);
+      expect(card).toHaveAttribute("data-mobile-composer", "collapsed");
+    });
   });
 });
 

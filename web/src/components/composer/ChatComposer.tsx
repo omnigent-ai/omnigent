@@ -3,6 +3,7 @@ import {
   forwardRef,
   useCallback,
   useContext,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -182,6 +183,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
     keyboard,
     slots,
     actions,
+    onPointerDownCapture,
     onFocusCapture,
     onBlurCapture,
     ...props
@@ -205,6 +207,10 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
     { dictating, draftKey, activeInputId, onActiveInputChange, onRenderedEngineChange },
   );
   const [focusWithin, setFocusWithin] = useState(false);
+  const { pointerActionActiveRef, armPointerAction } = useComposerActionPointerGuard(
+    rootRef,
+    setFocusWithin,
+  );
   const [uncontrolledValue, setUncontrolledValue] = useState(input.defaultValue ?? "");
   const expanded =
     focusWithin ||
@@ -253,19 +259,30 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
       data-composer-appearance={panel ? "panel" : undefined}
       className={cn("relative flex w-full flex-col", COMPOSER_SURFACE_CLASS[appearance], className)}
       {...props}
+      onPointerDownCapture={(event) => {
+        if (
+          event.target instanceof Element &&
+          event.currentTarget.contains(event.target) &&
+          event.target.closest("[data-composer-actions]")
+        ) {
+          armPointerAction();
+        }
+        onPointerDownCapture?.(event);
+      }}
       onFocusCapture={(event) => {
         // Header controls bubble through React portals outside this card.
-        if (
-          event.currentTarget.contains(event.target) &&
-          !event.target.closest('[data-composer-action="add"]')
-        ) {
+        if (hasExpandedFocusWithin(event.currentTarget, event.target)) {
           setFocusWithin(true);
         }
         onFocusCapture?.(event);
       }}
       onBlurCapture={(event) => {
         if (event.currentTarget.contains(event.target)) {
-          setFocusWithin(event.currentTarget.contains(event.relatedTarget));
+          if (hasExpandedFocusWithin(event.currentTarget, event.relatedTarget)) {
+            setFocusWithin(true);
+          } else if (!(pointerActionActiveRef.current && event.relatedTarget === null)) {
+            setFocusWithin(false);
+          }
         }
         onBlurCapture?.(event);
       }}
@@ -761,6 +778,61 @@ export const ComposerActionGroup = forwardRef<
     />
   );
 });
+
+function hasExpandedFocusWithin(root: HTMLDivElement | null, target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    Boolean(root?.contains(target)) &&
+    !target.closest('[data-composer-action="add"], [data-composer-action="voice-conversation"]')
+  );
+}
+
+/**
+ * Keep mobile composer actions visible across iOS Safari's blur-before-click
+ * sequence when tapping an action button moves focus off the input with a null
+ * relatedTarget before click finishes.
+ */
+function useComposerActionPointerGuard(
+  rootRef: RefObject<HTMLDivElement | null>,
+  setFocusWithin: (next: boolean) => void,
+) {
+  const pointerActionActiveRef = useRef(false);
+  const deferredSyncTimerRef = useRef<number | null>(null);
+  const cleanupListenersRef = useRef<(() => void) | null>(null);
+
+  const clearPending = useCallback(() => {
+    if (deferredSyncTimerRef.current !== null) {
+      window.clearTimeout(deferredSyncTimerRef.current);
+      deferredSyncTimerRef.current = null;
+    }
+    cleanupListenersRef.current?.();
+    cleanupListenersRef.current = null;
+  }, []);
+
+  useEffect(() => clearPending, [clearPending]);
+
+  const armPointerAction = useCallback(() => {
+    clearPending();
+    pointerActionActiveRef.current = true;
+    const finishPointerAction = () => {
+      cleanupListenersRef.current?.();
+      cleanupListenersRef.current = null;
+      deferredSyncTimerRef.current = window.setTimeout(() => {
+        deferredSyncTimerRef.current = null;
+        pointerActionActiveRef.current = false;
+        setFocusWithin(hasExpandedFocusWithin(rootRef.current, document.activeElement));
+      }, 0);
+    };
+    window.addEventListener("pointerup", finishPointerAction, { once: true, capture: true });
+    window.addEventListener("pointercancel", finishPointerAction, { once: true, capture: true });
+    cleanupListenersRef.current = () => {
+      window.removeEventListener("pointerup", finishPointerAction, true);
+      window.removeEventListener("pointercancel", finishPointerAction, true);
+    };
+  }, [clearPending, rootRef, setFocusWithin]);
+
+  return { pointerActionActiveRef, armPointerAction };
+}
 
 export const ComposerSendButton = forwardRef<
   HTMLButtonElement,
