@@ -92,6 +92,7 @@ def test_load_existing_identity(tmp_path: Path) -> None:
 
     assert identity.host_id == "d6d0ccebce7b4b706d21e23696bb462a"
     assert identity.name == "my-laptop"
+    assert list(tmp_path.iterdir()) == [config_path]
 
 
 def test_identity_stable_across_calls(tmp_path: Path) -> None:
@@ -203,6 +204,7 @@ def test_env_override_returns_identity_without_touching_config(
     assert identity.name == "managed-env"
     # The identity file must not be materialized by the env path.
     assert not config_path.exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_env_override_requires_both_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -414,7 +416,9 @@ def test_reset_host_id_write_is_atomic_and_preserves_config_on_dump_failure(
 
     # The original config survives untouched, and no temp file is left behind.
     assert config_path.read_text() == original
-    leftovers = [p for p in tmp_path.iterdir() if p.name != "config.yaml"]
+    leftovers = [
+        p for p in tmp_path.iterdir() if p.name not in {"config.yaml", "config.yaml.lock"}
+    ]
     assert leftovers == [], f"atomic write left temp files behind: {leftovers}"
 
 

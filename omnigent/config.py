@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
-from collections.abc import Mapping, Sequence
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeAlias
 
 import yaml
+from filelock import FileLock
 
 from omnigent.preferences import (
     PreferenceContext,
@@ -234,6 +237,47 @@ def load_effective_config(
     ).config
 
 
+@contextlib.contextmanager
+def config_mutation_lock(path: Path, *, timeout: float = 5) -> Iterator[None]:
+    """Serialize config read/modify/write cycles using a stable sibling lock.
+
+    Every writer must acquire this lock before reading its input snapshot.
+    Keep the lock file in place: removing it could split waiting writers across
+    different inodes. Multi-file operations must hold it through rollback.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock", timeout=timeout):
+        yield
+
+
+@contextlib.contextmanager
+def edit_global_config(path: Path | None = None) -> Iterator[_Config]:
+    """Edit the latest config under its mutation lock and publish atomically.
+
+    Unchanged existing files are left alone. A failed edit or serialization
+    preserves the original file; a successful publication uses a private sibling
+    temporary file so unlocked readers always see a complete YAML document.
+    """
+    resolved = path or global_config_path()
+    with config_mutation_lock(resolved):
+        existed = resolved.exists()
+        cfg = load_global_config(resolved)
+        original = deepcopy(cfg)
+        yield cfg
+        if existed and cfg == original:
+            return
+        descriptor, temporary = tempfile.mkstemp(
+            dir=resolved.parent, prefix=f".{resolved.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as config_file:
+                yaml.safe_dump(cfg, config_file, default_flow_style=False, sort_keys=True)
+            os.replace(temporary, resolved)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+
+
 def save_global_config(
     settings: Mapping[str, object],
     *,
@@ -254,22 +298,15 @@ def save_global_config(
         rather than replacing the existing mapping.
     :param path: Config path override (defaults to :func:`global_config_path`).
     """
-    resolved = path or global_config_path()
-    cfg = load_global_config(resolved)
-    for key, value in settings.items():
-        if key in deep_merge_keys and isinstance(value, Mapping):
-            existing = cfg.get(key)
-            merged = dict(existing) if isinstance(existing, Mapping) else {}
-            merged.update(value)
-            cfg[key] = merged
-        else:
-            cfg[key] = value
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic replace so a crash mid-write can't truncate the user's config.
-    tmp = resolved.with_name(resolved.name + ".tmp")
-    with tmp.open("w") as config_file:
-        yaml.safe_dump(cfg, config_file, default_flow_style=False, sort_keys=True)
-    os.replace(tmp, resolved)
+    with edit_global_config(path) as cfg:
+        for key, value in settings.items():
+            if key in deep_merge_keys and isinstance(value, Mapping):
+                existing = cfg.get(key)
+                merged = dict(existing) if isinstance(existing, Mapping) else {}
+                merged.update(value)
+                cfg[key] = merged
+            else:
+                cfg[key] = value
 
 
 def _github_accounts(cfg: _Config) -> dict[str, object]:
@@ -308,20 +345,21 @@ def set_github_account_preference(
     :param login: GitHub login to prefer, or ``None``/empty to clear the entry.
     :param path: Config path override (defaults to :func:`global_config_path`).
     """
-    resolved = path or global_config_path()
-    github = load_global_config(resolved).get("github")
-    github_block = dict(github) if isinstance(github, Mapping) else {}
-    accounts = _github_accounts({"github": github_block})
-    key = workspace_key
-    if login:
-        accounts[key] = login
-    else:
-        accounts.pop(key, None)
-    github_block["accounts"] = accounts
-    save_global_config({"github": github_block}, path=resolved)
+    with edit_global_config(path) as cfg:
+        github = cfg.get("github")
+        github_block = dict(github) if isinstance(github, Mapping) else {}
+        accounts = _github_accounts({"github": github_block})
+        if login:
+            accounts[workspace_key] = login
+        else:
+            accounts.pop(workspace_key, None)
+        github_block["accounts"] = accounts
+        cfg["github"] = github_block
 
 
 __all__ = [
+    "config_mutation_lock",
+    "edit_global_config",
     "github_account_preference",
     "global_config_path",
     "load_effective_config",
