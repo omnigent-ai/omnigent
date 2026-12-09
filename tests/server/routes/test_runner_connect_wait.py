@@ -633,21 +633,22 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
         await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.parametrize("outcome", ["connects", "expires", "no_alive_budget"])
+@pytest.mark.parametrize("outcome", ["connects", "expires", "host_replaced", "no_alive_budget"])
 async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) -> None:
     """A runner the host still reports alive when the grace ends is waited for, bounded.
 
     Its tunnel may be throttled; a relaunch would stop it and fail the other
-    messages waiting for it. The extra wait runs to the alive budget and sends
-    the host no further status queries.
+    messages waiting for it. The extra wait sends the host no further status
+    queries; it runs to the alive budget unless the host connection is replaced.
     """
     from omnigent.server.routes._sessions import orchestration
 
     clock = _VirtualTime()
     monkeypatch.setattr(orchestration, "time", SimpleNamespace(monotonic=clock.monotonic))
-    monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0)
+    monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0.01)
     connection = SimpleNamespace(host_id="host-alive")
-    registry = SimpleNamespace(get=lambda _host_id: connection)
+    registered = {"host-alive": connection}
+    registry = SimpleNamespace(get=registered.get)
     client = object()
     waits: list[float] = []
     queries: list[str] = []
@@ -696,8 +697,12 @@ async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) 
             assert waits == [10.0, 50.0], "a live runner gets the rest of the alive budget"
             # Queries before the grace ended only; none during the extra wait.
             polled = len(queries)
-            connections.put_nowait(client if outcome == "connects" else None)
-            assert await task is (client if outcome == "connects" else None)
+            if outcome == "host_replaced":
+                registered["host-alive"] = SimpleNamespace(host_id="host-alive")
+                assert await task is None
+            else:
+                connections.put_nowait(client if outcome == "connects" else None)
+                assert await task is (client if outcome == "connects" else None)
             assert len(queries) == polled <= 2
             assert waits == [10.0, 50.0]
     finally:

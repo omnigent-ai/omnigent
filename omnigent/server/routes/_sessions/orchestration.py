@@ -5338,8 +5338,9 @@ async def _wait_for_host_bound_runner_client(
     authentication finishes; old hosts retain the ordinary startup budget.
     A runner the host still reports alive when the grace ends may keep
     waiting up to *alive_timeout_s*: it is booting or its tunnel is throttled,
-    and a replacement would connect no sooner. That wait polls the host no
-    further; the tunnel connecting, the runner's exit report or the budget ends it.
+    and a replacement would connect no sooner. That wait sends the host nothing
+    more; the tunnel connecting, the runner's exit report, the host connection
+    being replaced or the budget ends it.
     Stop, rebind, cancellation and process exit still end the wait promptly.
 
     :param conversation_store: Optional binding check while sign-in is pending.
@@ -5425,7 +5426,15 @@ async def _wait_for_host_bound_runner_client(
                         extra={"session_id": session_id},
                     )
                     connect_task = wait_for_connection(budget_s)
-                    return await connect_task
+                    while True:
+                        done, _pending = await asyncio.wait(
+                            {connect_task}, timeout=_HOST_RUNNER_STARTUP_POLL_S
+                        )
+                        if done:
+                            return connect_task.result()
+                        # In memory only: a host that reconnected or left ends the wait.
+                        if host_registry.get(host_conn.host_id) is not host_conn:
+                            return None
                 if status_task.result() != "sign_in_pending":
                     return None
             status = status_task.result()
