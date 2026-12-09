@@ -1076,7 +1076,10 @@ async def test_proactive_gate_is_checked_as_the_task_owner(store) -> None:
     deps = _deps(store)
     # The agent is shipped, so only the gate can skip the run.
     deps.agent_store = FakeAgentStore({PROACTIVE_AGENT_ID: _FakeAgent(PROACTIVE_AGENT_ID)})
-    deps.app_state = SimpleNamespace(proactive_agent_enabled_for=enabled_for)
+    # Proactive tasks have their own gate, so the automations gate being off doesn't skip them.
+    deps.app_state = SimpleNamespace(
+        proactive_agent_enabled_for=enabled_for, automations=lambda: False
+    )
     dispatch = AsyncMock()
 
     await ClaimedRunExecutor(deps, fire_identity=identity, launch_dispatch=dispatch).fire(
@@ -3062,9 +3065,11 @@ async def test_a_timer_firing_wakes_its_session(store, repeat, session) -> None:
         seen.append((conv.id, task.prompt))
 
     sessions = _ExistingConversationStore(_timer_session(**session))
-    await ClaimedRunExecutor(
-        _timer_deps(store, conversation_store=sessions), launch_dispatch=dispatch
-    ).fire(claimed.task, claimed.lease)
+    # A timer is a session primitive: the automations gate being off doesn't stop it.
+    deps = _timer_deps(
+        store, conversation_store=sessions, app_state=SimpleNamespace(automations=lambda: False)
+    )
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(claimed.task, claimed.lease)
     assert seen == [(_CONV_ID, f"[System: timer {claimed.task.id} fired]")]
     if not repeat:
         # A fired one-shot timer leaves nothing behind.

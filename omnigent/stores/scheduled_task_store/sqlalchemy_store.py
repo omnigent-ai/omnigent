@@ -135,8 +135,8 @@ _PENDING_RUN_FILTER = (
 _RETRYABLE_TASK_STATES = {encode_scheduled_task_state(state) for state in ("active", "completed")}
 # Setting ``paused`` on these cancels no Run now request: a paused task's ones came after.
 _UNPAUSABLE_STATES = {encode_scheduled_task_state(state) for state in ("paused", "deleted")}
-# Pausing writes retried when Run now requests keep arriving as earlier ones are skipped,
-# and the most earlier writes one pause makes to skip them, a page each.
+# How many times one pause tries its pausing write, and the most writes between tries
+# that skip a page of waiting Run now requests and still leave some waiting.
 _PAUSE_ATTEMPTS = 3
 _PAUSE_PAGE_WRITES = 20
 _PAUSE_UNFINISHED = (
@@ -1209,13 +1209,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         *,
         check_owner: bool,
     ) -> _T:
-        """Run a pausing *write* once no Run now request made before it is left waiting.
+        """Run the pausing *write*, first skipping waiting Run now requests if it must.
 
-        Earlier writes skip the requests a bounded page at a time, while *still_pausing*
-        holds for the locked task, so *write* has at most a page left. It raises
-        :class:`_RequestsStillWaiting` if more arrived meanwhile, and is retried. After
-        :data:`_PAUSE_PAGE_WRITES` earlier writes the pause fails with a ``CONFLICT``;
-        the requests they skipped stay skipped, so trying again carries on from there.
+        *write* is retried after it finds over a page waiting; the writes in between
+        skip a page each while *still_pausing* holds for the locked task.
         """
 
         def cancel_page(session: Session) -> bool:
@@ -1240,8 +1237,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return _skip_waiting_requests(session, row, now_epoch(), self._cleanup_batch_size)
 
         page_writes = 0
-        for _ in range(_PAUSE_ATTEMPTS):
-            while not run_write_transaction(
+        for attempt in range(_PAUSE_ATTEMPTS):
+            # After a try that found over a page waiting, skip them a page per write first.
+            while attempt and not run_write_transaction(
                 self._session_immediate, "cancel_run_now_requests_before_pause", cancel_page
             ):
                 page_writes += 1

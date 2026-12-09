@@ -407,7 +407,7 @@ ReconcileStartup = Callable[[ScheduledTaskRun], Awaitable[RecoveryResult | None]
 OwnedHosts = Callable[[Sequence[str]], Awaitable[Collection[str]]]
 # Acts as the task's owner for the calls one startup or recovery makes.
 FireIdentity = Callable[[ScheduledTask], AbstractAsyncContextManager[object]]
-# Checked at the start of each poll and before Run now starts a run here; raising counts as off.
+# Checked at the start of each poll; raising counts as off.
 DispatchEnabled = Callable[[], bool]
 # Read before each wait between polls.
 PollInterval = Callable[[], float]

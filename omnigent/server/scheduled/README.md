@@ -93,8 +93,8 @@ flowchart TD
 `scheduled` run with its own `manual:<id>` trigger key. Its host ID is worked out
 the same way as for a scheduled occurrence.
 
-- If this server owns that host and has startup capacity, it claims and starts the
-  run right away. Otherwise the host's owner claims it on a later poll.
+- The request starts nothing itself: the host's owner claims and starts it on a
+  later poll, like every pending run.
 - Each poll reads one page (`batch_size`) of pending requests, carrying on where
   the last poll stopped and wrapping at the end. Requests for other replicas'
   hosts therefore cost each poll at most one page.
@@ -105,22 +105,22 @@ the same way as for a scheduled occurrence.
 - Pausing a task cancels the requests still waiting: each is recorded `skipped`
   (`task_paused`) by the time the pause commits, so none starts, even if the task
   is resumed. Requests normally start at the next poll and wait in numbers only
-  while dispatch is off or no server can start them. Earlier writes skip them a
-  page (`_cleanup_batch_size`, 100) at a time, under the task lock, and the
-  pausing write skips the rest. If more than a page arrived meanwhile, it is
-  rolled back and tried again. After three tries, or 20 earlier writes that leave
+  while dispatch is off or no server can start them. The pausing write skips up
+  to a page (`_cleanup_batch_size`, 100) of each kind. If more are waiting, it is
+  rolled back, separate writes skip them a page at a time under the task lock, and
+  the pause is tried again. After three tries, or 20 of those writes that leave
   requests waiting (about 2,000 per kind), the pause fails with 409 and the task
   is not paused; the requests already skipped stay skipped, so pausing again
-  carries on. A request made after the pause still starts the paused task. The
-  earlier writes check the same guard and schedule snapshot as the pause, so a
-  rejected pause skips nothing unless the task, or something its guard reads,
-  changed after some of them ran. A server from before this change neither
-  skips requests when it pauses a task nor checks for them.
+  carries on. A request made after the pause still starts the paused task. Those
+  writes make the same guard, schedule snapshot and account checks as the pause,
+  so a rejected pause skips nothing unless the task, something its guard reads or
+  an account it checks changed after some of them ran. A server from before this change neither skips
+  requests when it pauses a task nor checks for them.
 - If the task is deleted before the claim, the run is recorded as `skipped`
   (`task_deleted`) and purged with the task. If the task's target changes first,
   the claim moves the run to the new host ID and leaves it for that host's owner.
-- Once the request is recorded, the route returns 202, even if starting it here
-  fails; a later poll starts it. It returns 503 when the scheduler is not running.
+- Once the request is recorded, the route returns 202; a later poll starts it. It
+  returns 503 when the scheduler is not running.
 
 ## Retries
 
@@ -738,7 +738,7 @@ it leaves out use the defaults:
 | `on_expired(run)` | Inspects an interrupted startup, keeps delivered work, and cleans up abandoned resources. | The built-in executor |
 | `owned_hosts(keys)` | Returns the host keys this replica owns, so it only starts or recovers that work. | Every key |
 | `fire_identity(task)` | An async context manager the built-in executor enters to act as the task's owner, for example by assuming a stored delegation. | None |
-| `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll and before Run now starts a run here. See [Pausing dispatch](#pausing-dispatch). | Always on |
+| `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
 | `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
 
@@ -789,12 +789,13 @@ first poll after the check returns true again.
 - The routes stay available. To hide them too, also turn off
   [the automations gate](#turning-automations-off-for-some-callers).
 
-The check runs once, at the start of each poll. After it first returns false or
-raises on a server, that server claims no new run later than one poll interval
-afterwards: `poll_seconds` (15 by default) or the current `poll_interval()`
-value. Only a poll that passed the check just before can still claim and start
-its page. A check backed by a remote flag adds the time the flag takes to reach
-the server. Work already claimed is not cut off:
+The check runs once, at the start of each poll, and a poll that passed it is not
+cut short: it can still claim due work and pending requests until it ends. So once
+a server's check would return false or raise, the server claims nothing after the
+poll then in progress ends. Its next poll starts one poll interval after that
+(`poll_seconds`, 15 by default, or the current `poll_interval()` value), reads
+the check and claims nothing. A check backed by a remote flag adds the time the
+flag takes to reach the server. Work already claimed is not cut off:
 
 | Work when dispatch turns off | What happens |
 | --- | --- |
