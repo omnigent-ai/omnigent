@@ -529,7 +529,7 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                 )
             )
         if self._factory is not None:
-            token, declined = _call_factory_with_declined(self._factory)
+            token, declined, rate_limit = _call_factory_with_declined(self._factory)
             if not token:
                 if declined:
                     # The mint declined (400/404 no-auth, intermediary 5xx, or a
@@ -547,10 +547,8 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                         request.headers["Authorization"] = f"Bearer {token}"
                         yield request
                     return
-                rate_limit = getattr(self._factory, "rate_limit", None)
-                limited = rate_limit() if callable(rate_limit) else None
-                if limited is not None:
-                    raise RunnerAuthRateLimitedError(*cast("tuple[float, float]", limited))
+                if rate_limit is not None:
+                    raise RunnerAuthRateLimitedError(*rate_limit)
                 raise httpx.RequestError("Databricks token refresh returned no token")
             request.headers["Authorization"] = f"Bearer {token}"
         response = yield request
@@ -598,22 +596,29 @@ def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
 
 def _call_factory_with_declined(
     factory: Callable[[], str | None],
-) -> tuple[str | None, bool]:
-    """Fetch a token and the factory's ``declined`` state as one snapshot.
+) -> tuple[str | None, bool, tuple[float, float] | None]:
+    """Fetch a token, the factory's ``declined`` state and any mint rate limit as one snapshot.
 
     Factories that expose ``call_with_declined`` produce the pair atomically
     (under their own lock), so a concurrent decline-reset+mint can't leave a
     caller seeing ``(None, False)`` when a token exists or a decline is
-    latched. Plain factories fall back to two reads.
+    latched. ``call_with_rate_limit`` adds the mint's rate limit to that
+    snapshot, so a concurrent mint can't clear it between reads. Plain
+    factories fall back to two reads and report no rate limit.
 
     :param factory: Runner auth token factory.
-    :returns: ``(token, declined)`` — the token (or ``None``) and whether the
-        factory has definitively declined.
+    :returns: ``(token, declined, rate_limit)`` — the token (or ``None``),
+        whether the factory has definitively declined, and
+        ``(retry_after_s, limited_for_s)`` while its mint is rate limited.
     """
+    with_rate_limit = getattr(factory, "call_with_rate_limit", None)
+    if callable(with_rate_limit):
+        return cast("tuple[str | None, bool, tuple[float, float] | None]", with_rate_limit())
     snapshot = getattr(factory, "call_with_declined", None)
     if callable(snapshot):
-        return cast("tuple[str | None, bool]", snapshot())
-    return factory(), getattr(factory, "declined", False)
+        token, declined = cast("tuple[str | None, bool]", snapshot())
+        return token, declined, None
+    return factory(), getattr(factory, "declined", False), None
 
 
 def _invalidate_auth_token_factory(factory: Callable[[], str | None]) -> bool:
@@ -1099,7 +1104,7 @@ class _ManagedMintTokenFactory:
 
     A 429 is neither a refusal nor an auth failure: no mint is sent again
     until the server's ``Retry-After`` (or a jittered backoff that resets only
-    after a successful mint) has passed. See :meth:`rate_limit`.
+    after a successful mint) has passed. See :meth:`call_with_rate_limit`.
     """
 
     def __init__(
@@ -1246,18 +1251,21 @@ class _ManagedMintTokenFactory:
         with self._lock:
             return self._call_locked(), self.declined
 
-    def rate_limit(self) -> tuple[float, float] | None:
-        """Report a rate-limited mint.
+    def call_with_rate_limit(self) -> tuple[str | None, bool, tuple[float, float] | None]:
+        """Return ``(token, declined, rate_limit)`` as one atomic snapshot.
 
-        :returns: ``(retry_after_s, limited_for_s)``: seconds until the next mint
-            may be sent (``0.0`` once due) and how long the mint has been rate
-            limited, or ``None`` when the last mint was not rate limited.
+        :returns: The token (or ``None``), the ``declined`` latch, and, while
+            the mint is rate limited, ``(retry_after_s, limited_for_s)``:
+            seconds until the next mint may be sent (``0.0`` once due) and how
+            long the mint has been limited; ``None`` otherwise.
         """
         with self._lock:
+            token = self._call_locked()
             if self._rate_limited_until is None or self._rate_limited_since is None:
-                return None
+                return token, self.declined, None
             now = time.monotonic()
-            return max(0.0, self._rate_limited_until - now), now - self._rate_limited_since
+            limited = (max(0.0, self._rate_limited_until - now), now - self._rate_limited_since)
+            return token, self.declined, limited
 
     def _hold_after_rate_limit(self, response: httpx.Response, since: float | None) -> None:
         """Hold the next mint until ``Retry-After``, else a jittered backoff that grows per 429.

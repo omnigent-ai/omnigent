@@ -1377,7 +1377,7 @@ def test_managed_mint_factory_waits_out_a_rate_limited_mint(
 
     assert factory() is None
     assert (factory.declined, factory.proxy_auth_failed) == (False, False)
-    limited = factory.rate_limit()
+    limited = factory.call_with_rate_limit()[2]
     assert limited is not None
     wait_s, limited_for_s = limited
     assert minimum_wait_s <= wait_s <= 2 * minimum_wait_s
@@ -1395,7 +1395,7 @@ def test_managed_mint_factory_waits_out_a_rate_limited_mint(
     clock.monotonic_s += 0.25
     assert factory() == "jwt-after-limit"
     assert len(calls) == 2
-    assert factory.rate_limit() is None
+    assert factory.call_with_rate_limit()[2] is None
 
 
 def test_managed_mint_factory_rate_limit_backoff_resets_only_after_a_mint(
@@ -1429,17 +1429,17 @@ def test_managed_mint_factory_rate_limit_backoff_resets_only_after_a_mint(
     started = clock.monotonic_s
     for least_wait_s in (1.0, 2.0, 4.0):
         assert factory() is None
-        limited = factory.rate_limit()
+        limited = factory.call_with_rate_limit()[2]
         assert limited is not None
         wait_s, limited_for_s = limited
         assert least_wait_s <= wait_s <= 2 * least_wait_s
         assert limited_for_s == pytest.approx(clock.monotonic_s - started)
         clock.monotonic_s += wait_s
     assert factory() == "jwt"
-    assert factory.rate_limit() is None
+    assert factory.call_with_rate_limit()[2] is None
     assert factory.invalidate()
     assert factory() is None
-    limited = factory.rate_limit()
+    limited = factory.call_with_rate_limit()[2]
     assert limited is not None and 1.0 <= limited[0] <= 2.0 and limited[1] == 0.0
     assert outcomes == []
 
@@ -1472,14 +1472,14 @@ def test_managed_mint_factory_serves_cached_token_while_rate_limited(
 
     assert factory() == "jwt-1"
     assert factory() == "jwt-1"
-    assert factory.rate_limit() is not None
+    assert factory.call_with_rate_limit()[2] is not None
     clock.monotonic_s += 10
     assert factory() == "jwt-1"
     assert len(calls) == 2
 
 
 class _RateLimitedMintFactory:
-    """Token factory whose mint stays rate limited for its first ``limited_calls`` calls."""
+    """Token factory whose mint stays rate limited for its first ``limited_calls`` snapshots."""
 
     declined = False
 
@@ -1489,13 +1489,13 @@ class _RateLimitedMintFactory:
         self.started = time.monotonic()
 
     def __call__(self) -> str | None:
-        self.calls += 1
-        return None if self.calls <= self.limited_calls else "jwt"
+        return "jwt"
 
-    def rate_limit(self) -> tuple[float, float] | None:
-        if self.calls > self.limited_calls:
-            return None
-        return 0.01, time.monotonic() - self.started
+    def call_with_rate_limit(self) -> tuple[str | None, bool, tuple[float, float] | None]:
+        self.calls += 1
+        if self.calls <= self.limited_calls:
+            return None, False, (0.01, time.monotonic() - self.started)
+        return "jwt", False, None
 
 
 @pytest.mark.asyncio
@@ -1537,6 +1537,96 @@ async def test_runner_auth_waits_out_a_rate_limited_mint(
     assert response.status_code == 200
     assert sent == ["Bearer jwt"]
     assert factory.calls == 3
+
+
+class _MintedRightAfterSnapshotFactory:
+    """Reports the cooldown in its snapshot; another callback's mint then lands at once."""
+
+    declined = False
+
+    def __init__(self) -> None:
+        self.token: str | None = None
+
+    def __call__(self) -> str | None:
+        return self.token
+
+    def call_with_rate_limit(self) -> tuple[str | None, bool, tuple[float, float] | None]:
+        if self.token is None:
+            self.token = "jwt"
+            return None, False, (0.0, 1.0)
+        return self.token, False, None
+
+
+@pytest.mark.asyncio
+async def test_runner_auth_decides_from_one_snapshot_when_a_mint_lands_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A callback whose snapshot saw the cooldown retries and gets the token minted meanwhile.
+
+    :param monkeypatch: Pytest patch fixture for the environment.
+    :returns: None.
+    """
+    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
+    sent: list[str | None] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("Authorization"))
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        auth=_RunnerDatabricksAuth(_MintedRightAfterSnapshotFactory()),
+        base_url="http://server.test",
+    ) as client:
+        response = await client.get("/v1/sessions/conv_test/items")
+
+    assert response.status_code == 200
+    assert sent == ["Bearer jwt"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_callbacks_share_one_mint_after_a_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Callbacks waiting on a rate-limited mint all complete once it lifts, on one mint.
+
+    Each callback decides from one snapshot of the token, decline and rate limit,
+    so a concurrent successful mint cannot leave a waiter with the no-token error.
+
+    :param monkeypatch: Pytest patch fixture for the mint and environment.
+    :returns: None.
+    """
+    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
+    mints: list[int] = []
+
+    def _limited_once(
+        mint_url: str, server_url: str, binding_token: str, **_kw: object
+    ) -> tuple[str, float]:
+        """Rate-limit the first mint for about a second, then mint."""
+        mints.append(1)
+        if len(mints) == 1:
+            raise _rate_limited_mint(mint_url, "1")
+        return "jwt", time.time() + 1800
+
+    monkeypatch.setattr("omnigent.runner._entry._mint_managed_owner_token", _limited_once)
+    factory = _ManagedMintTokenFactory(
+        "https://s.example.com/v1/runners/r/token", "https://s.example.com", "btok"
+    )
+
+    def _echo_auth(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"auth": request.headers.get("Authorization")})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_echo_auth),
+        auth=_RunnerDatabricksAuth(factory),
+        base_url="http://server.test",
+    ) as client:
+        responses = await asyncio.gather(
+            *(client.get(f"/v1/sessions/conv_{index}/items") for index in range(8))
+        )
+
+    assert [response.json()["auth"] for response in responses] == ["Bearer jwt"] * 8
+    assert len(mints) == 2
 
 
 def test_declined_latch_from_definitive_refusal_is_not_reset_on_rejection(
