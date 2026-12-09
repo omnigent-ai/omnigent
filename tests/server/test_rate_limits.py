@@ -71,9 +71,11 @@ def test_config_parses_class_budgets() -> None:
 @pytest.mark.parametrize(
     "block",
     [
+        None,
         False,
         [],
         {"per_users": {}},
+        {"per_user": None},
         {"per_user": []},
         {"per_user": {"automated": None}},
         {"per_user": {"everything": {"requests_per_second": 1}}},
