@@ -157,12 +157,15 @@ async def test_enabled_factory_project_update_requires_complete_runtime_defaults
     assert managed.status_code == 200, managed.text
 
 
+@pytest.mark.parametrize("factory_gate_present", [True, False], ids=["off", "missing"])
 async def test_rollout_off_factory_project_update_can_repair_runtime(
     project_client: httpx.AsyncClient,
     project_app: FastAPI,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    factory_gate_present: bool,
 ) -> None:
-    """A saved opt-in does not enforce Factory validation while its rollout is off."""
+    """A saved opt-in skips Factory validation when its rollout is unavailable."""
     created = await project_client.post(
         "/v1/projects",
         json={"name": "Disabled Factory", "config": {"host_id": "host_abc"}},
@@ -172,7 +175,15 @@ async def test_rollout_off_factory_project_update_can_repair_runtime(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project_id, actor_user_id=None, changes={"enabled": True}
     )
-    project_app.state.factory_enabled_for = lambda _user_id: False
+    if factory_gate_present:
+        project_app.state.factory_enabled_for = lambda _user_id: False
+    else:
+        del project_app.state.factory_enabled_for
+
+    def unexpected_get(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Factory-off config updates must not pre-read the project")
+
+    monkeypatch.setattr(SqlAlchemyProjectStore, "get", unexpected_get)
 
     repaired = await project_client.patch(
         f"/v1/projects/{project_id}",
