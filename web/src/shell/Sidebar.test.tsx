@@ -5272,7 +5272,7 @@ describe("session tooltip project detail", () => {
     });
 
   const openTooltip = async (id: string) => {
-    fireEvent.pointerMove(screen.getByRole("link", { name: id }), { pointerType: "mouse" });
+    fireEvent.pointerEnter(screen.getByRole("link", { name: id }), { pointerType: "mouse" });
     return screen.findByTestId("session-tooltip-content");
   };
 
