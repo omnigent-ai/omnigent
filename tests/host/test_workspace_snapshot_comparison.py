@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -431,6 +430,7 @@ async def test_a_slow_store_check_serves_a_snapshot_only_from_the_store_kept_for
         assert await asyncio.to_thread(held.reached.wait, 30)
         # The store is removed and made again while the check is held, wherever it is held.
         await asyncio.wait_for(remake(), 60)
+        held.checked.clear()  # only the held check's own reads count from here
     finally:
         held.resume.set()
         held.resume_decision.set()
@@ -446,7 +446,8 @@ async def test_a_slow_store_check_serves_a_snapshot_only_from_the_store_kept_for
         # The replacement stays published, served after its own record's files were checked.
         replacement = manager._checkouts[repository.top_level].store_record
         assert served is not None and published is not None and published.commit
-        assert replacement is not old and replacement in held.checked
+        assert replacement is not old
+        assert any(checked is replacement for checked in held.checked)
     assert await manager.store_for(repository) is not None
 
 
@@ -462,17 +463,56 @@ async def test_a_slow_store_check_doesnt_hold_up_the_event_loop(
     check = asyncio.ensure_future(manager.store_for(repository))
     try:
         assert await asyncio.to_thread(held.reached.wait, 30)
-        started = time.monotonic()
+        # The file check is under way in its thread, and nothing it holds can stall the loop.
+        assert not stores._lock.locked()
         # What capture requests and captures call on the loop itself, while the check is held.
         assert stores.current(repository.top_level) is old
         assert stores._room_for(repository.top_level)
         with stores.in_use(repository.top_level):
             pass
-        waited = time.monotonic() - started
     finally:
         held.resume.set()
     assert await asyncio.wait_for(check, 30) is not None
-    assert waited < 1, f"the event loop waited {waited:.1f} s behind a file check"
+
+
+async def test_a_capture_whose_store_failed_its_check_meanwhile_publishes_nothing_from_it(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read finds the store changed while a capture writes into it; the next read recaptures."""
+    root = _repository(tmp_path / "repo")
+    manager, repository, old = await _published_store(root)
+    (root / "later.txt").write_text("later\n")
+    _git(root, "add", "later.txt")  # the index changed, so a read captures again
+    capturing, release = asyncio.Event(), asyncio.Event()
+    real_capture = snapshot_capture.capture
+
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        capturing.set()
+        await release.wait()
+        return await real_capture(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_capture, "capture", held)
+    manager.latest(repository, root)
+    await asyncio.wait_for(capturing.wait(), 30)
+    # The store's files change while that capture runs, so a read's check fails and drops it.
+    real_intact = snapshot_store.SnapshotStore.intact
+    monkeypatch.setattr(
+        snapshot_store.SnapshotStore,
+        "intact",
+        lambda store: False if store is old else real_intact(store),
+    )
+    assert await manager.store_for(repository) is None
+    release.set()
+    await poll_until_async(lambda: not manager.capturing(repository), timeout_s=30)
+
+    # Nothing it wrote into the changed store is offered, and the next read captures again.
+    assert manager.published(repository) is None
+    await _changes(root)
+    assert manager.capturing(repository)
+    recaptured = await _captured(root)
+    assert recaptured.base.snapshot.commit
+    assert manager._checkouts[repository.top_level].store_record is not old
+    assert [file.path for file in recaptured.files] == ["later.txt", "new.txt"]
 
 
 async def test_a_clean_capture_reads_as_finished(snapshots_on: None, tmp_path: Path) -> None:

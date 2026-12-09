@@ -819,7 +819,11 @@ class WorkingCopySnapshots:
                     progress=progress,
                     on_head=on_head,
                 )
-                if snapshot is not None:
+                if snapshot is not None and state.store_record is not store:
+                    # A read found this store changed while it ran: none of it is offered, and
+                    # the next read captures again into a store made again.
+                    state.stale = True
+                elif snapshot is not None:
                     state.kept = await publish(
                         repository, snapshot, state.snapshot, deadline, state.kept
                     )
