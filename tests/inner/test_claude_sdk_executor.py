@@ -8603,6 +8603,49 @@ async def test_invalid_window_override_replays_within_the_default_window(
     assert "What next?" in prompt
 
 
+def test_replay_summary_options_keep_settings_but_no_hooks_or_managed_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A summarizer reads the turn's settings without their hooks or any MCP tool."""
+    from claude_agent_sdk.types import ClaudeAgentOptions, HookMatcher
+
+    from omnigent.host import mcp_inventory
+    from omnigent.inner.claude_sdk_executor import _replay_summary_options
+
+    monkeypatch.setattr(
+        mcp_inventory,
+        "managed_claude_mcp_config",
+        lambda: (True, {"corp search": {"command": "corp"}, "omnigent": {"command": "relay"}}),
+    )
+    turn = ClaudeAgentOptions(
+        settings=json.dumps({"apiKeyHelper": "print-key", "hooks": {"SessionStart": []}}),
+        disallowed_tools=["Bash"],
+        plugins=[{"type": "local", "path": "/plugins/corp"}],
+        setting_sources=["user", "project"],
+    )
+    sdk = SimpleNamespace(HookMatcher=HookMatcher)
+
+    # A managed MCP config makes Claude Code refuse --strict-mcp-config, so its servers load.
+    options = _replay_summary_options(sdk, turn, strict_mcp_config=False)
+
+    assert json.loads(options.settings) == {
+        "apiKeyHelper": "print-key",
+        "hooks": {"SessionStart": []},
+        "disableAllHooks": True,
+    }
+    assert options.setting_sources == ["user", "project"] and options.plugins == []
+    # Each managed server is named too, for a CLI without the wildcard rule.
+    assert options.disallowed_tools == ["Bash", "mcp__*", "mcp__corp_search", "mcp__omnigent"]
+    assert json.loads(turn.settings) == {
+        "apiKeyHelper": "print-key",
+        "hooks": {"SessionStart": []},
+    }
+    assert turn.disallowed_tools == ["Bash"]
+    # Settings that are not a JSON object cannot be extended, so no summarizer starts.
+    with pytest.raises(ValueError):
+        _replay_summary_options(sdk, replace(turn, settings="[]"), strict_mcp_config=True)
+
+
 def _translated(executor, events):
     """Translate executor events the way the adapter streams them to the runner."""
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -8666,7 +8709,14 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
         # The same settings files as the turn, which defaulted them through its skills.
         assert turn_options.skills == "all" and turn_options.setting_sources is None
         assert options.setting_sources == ["user", "project"]
-        # Any tool a managed MCP config still exposes is refused in every mode.
+        # Hooks and plugins from those settings files stay off; the turn's own settings remain.
+        assert json.loads(options.settings) == {
+            **json.loads(turn_options.settings or "{}"),
+            "disableAllHooks": True,
+        }
+        # Any tool a managed MCP config still exposes is refused in every mode, by a
+        # deny rule that holds with hooks off and outranks a settings allow rule.
+        assert options.disallowed_tools == ["mcp__*"]
         assert options.permission_mode == "default"
         assert list(options.hooks) == ["PreToolUse"]
         [deny_matcher] = options.hooks["PreToolUse"]
@@ -8731,22 +8781,35 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
     assert "BLUEHERON; turns 1-2 read." not in grown_prompt
 
 
+async def _sent_text(prompt) -> str:
+    """A recorded CLI prompt as text: a string, or its structured frames as JSON."""
+    if isinstance(prompt, str):
+        return prompt
+    return json.dumps([frame async for frame in prompt])
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["image", "text_file"])
+@pytest.mark.parametrize("kind", ["image", "pdf", "text_file"])
 @pytest.mark.parametrize("position", ["latest", "retained", "summarized"])
 async def test_restored_history_attachments_survive_the_stored_checkpoint(kind, position) -> None:
-    """A checkpoint is stored only if a reload can still recover every retained attachment."""
+    """Summarized attachments reach the summarizer; retained ones are stored by reference."""
     import httpx
 
     from omnigent.entities.conversation import CompactionData
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete, CompactionFailed
+    from omnigent.inner.executor import CompactionComplete
     from omnigent.inner.native_attachments import resolve_session_item_file_references
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
 
     payload = b"The vault code is HERON-7. " * 8
-    content_type, block_type = (
-        ("image/png", "input_image") if kind == "image" else ("text/plain", "input_file")
-    )
+    encoded = base64.b64encode(payload).decode()
+    content_type, block_type = {
+        "image": ("image/png", "input_image"),
+        "pdf": ("application/pdf", "input_file"),
+        "text_file": ("text/plain", "input_file"),
+    }[kind]
+    # An image or PDF reaches the model as its bytes; a text file as its decoded text.
+    model_sees = "HERON-7" if kind == "text_file" else encoded
 
     def serve_upload(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/content"):
@@ -8759,6 +8822,14 @@ async def test_restored_history_attachments_survive_the_stored_checkpoint(kind, 
             blocks.insert(0, {"type": block_type, "file_id": "file_upload"})
         return {"type": "message", "role": role, "content": blocks}
 
+    async def resolve(items):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(serve_upload), base_url="https://example.test"
+        ) as server:
+            return await resolve_session_item_file_references(
+                server, session_id="s1", items=[dict(item) for item in items]
+            )
+
     # Stored items keep the upload's file_id; the runner inlines its bytes.
     stored = [
         message("user", "Here is the upload.", attached=position == "summarized"),
@@ -8768,13 +8839,9 @@ async def test_restored_history_attachments_survive_the_stored_checkpoint(kind, 
         message("assistant", "Seen."),
         message("user", "What is the vault code?", attached=position == "latest"),
     ]
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(serve_upload), base_url="https://example.test"
-    ) as server:
-        resolved = await resolve_session_item_file_references(
-            server, session_id="s1", items=[dict(item) for item in stored]
-        )
-    messages = [{"role": item["role"], "content": item["content"]} for item in resolved]
+    messages = [
+        {"role": item["role"], "content": item["content"]} for item in await resolve(stored)
+    ]
     fake_sdk = _make_recovery_fake_sdk()
     # Room to retain an image, which the replay counts as 2,000 tokens.
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=8_400)
@@ -8782,30 +8849,49 @@ async def test_restored_history_attachments_survive_the_stored_checkpoint(kind, 
         events = [event async for event in executor.run_turn(messages, [], "")]
 
     assert isinstance(events[-1], TurnComplete)
-    checkpoints = [event for event in events if isinstance(event, CompactionComplete)]
-    if position == "summarized":
-        # A summarized attachment reaches the summarizer and leaves nothing to restore.
-        [completed] = checkpoints
-        if kind == "text_file":
-            assert "HERON-7" in fake_sdk.summarizers[0].prompts[0]
-        persisted = CompactionData(
-            summary=completed.summary,
-            last_item_id="item_1",
-            token_count=completed.token_count,
-            compacted_messages=completed.compacted_messages,
-        )
-        assert persisted.compacted_messages == completed.compacted_messages
-        return
-    # Stored, the checkpoint would lose the inlined bytes and their upload reference,
-    # so the turn trims instead and the stored items keep the file_id for reloads.
-    assert checkpoints == []
-    assert any(isinstance(event, CompactionFailed) for event in events)
-    assert fake_sdk.summarizers == []
+    [completed] = [event for event in events if isinstance(event, CompactionComplete)]
+    summarized = await _sent_text(fake_sdk.summarizers[0].prompts[0])
+    assert ("HERON-7" in summarized or encoded in summarized) is (position == "summarized")
+    if position == "summarized" and kind != "text_file":
+        # The summarizer sees the attachment itself, not a placeholder.
+        assert f'"type": "{"image" if kind == "image" else "document"}"' in summarized
     [[prompt]] = [client.prompts for client in fake_sdk.turn_clients]
-    sent = json.dumps([frame async for frame in prompt]) if not isinstance(prompt, str) else prompt
-    assert "[Earlier messages omitted to fit" in sent
-    # An image is sent as its bytes; a text file as its decoded text.
-    assert (base64.b64encode(payload).decode() if kind == "image" else "HERON-7") in sent
+    sent = await _sent_text(prompt)
+    assert "turn-0" not in sent and completed.summary in sent
+    assert (model_sees in sent) is (position != "summarized")
+
+    # Storage keeps the checkpoint whole: a retained upload is held by reference only.
+    persisted = CompactionData(
+        summary=completed.summary,
+        last_item_id="item_1",
+        token_count=completed.token_count,
+        compacted_messages=completed.compacted_messages,
+    )
+    assert persisted.compacted_messages == completed.compacted_messages
+    checkpoint = json.dumps(completed.compacted_messages)
+    assert encoded not in checkpoint and "HERON-7" not in checkpoint
+    assert ('"file_id": "file_upload"' in checkpoint) is (position != "summarized")
+
+    # A reload resolves the reference again, so the next rebuild sends the upload.
+    reloaded = await resolve([{"type": "compaction", **persisted.model_dump()}])
+    rebuilt_sdk = _make_recovery_fake_sdk()
+    # Wide enough that the now-older upload is replayed rather than summarized.
+    rebuilt = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=20_000)
+    history = _translate_input_to_messages(
+        [
+            *reloaded[0]["compacted_messages"],
+            {"type": "message", "role": "assistant", "content": "Done."},
+            {"type": "message", "role": "user", "content": "Thanks"},
+        ],
+        include_tool_history=True,
+    )
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=rebuilt_sdk):
+        rebuilt_events = [event async for event in rebuilt.run_turn(history, [], "")]
+    assert isinstance(rebuilt_events[-1], TurnComplete) and rebuilt_sdk.summarizers == []
+    [[rebuilt_prompt]] = [client.prompts for client in rebuilt_sdk.turn_clients]
+    rebuilt_sent = await _sent_text(rebuilt_prompt)
+    assert completed.summary in rebuilt_sent
+    assert (model_sees in rebuilt_sent) is (position != "summarized")
 
 
 @pytest.mark.asyncio
@@ -9275,8 +9361,37 @@ def test_replay_summary_chunks_count_their_separators() -> None:
     # Each message renders as "user: a" (7 bytes); two joined take 16 bytes.
     messages = [{"role": "user", "content": "a"}] * 3
     chunks = _replay_summary_chunks(messages, 5)  # 15 bytes per transcript
-    assert chunks == ["user: a"] * 3
-    assert _replay_summary_chunks(messages, 6) == ["user: a\n\nuser: a", "user: a"]
+    assert chunks == [[{"type": "text", "text": "user: a"}]] * 3
+    assert _replay_summary_chunks(messages, 6) == [
+        [{"type": "text", "text": "user: a\n\nuser: a"}],
+        [{"type": "text", "text": "user: a"}],
+    ]
+
+
+def test_replay_summary_chunks_send_images_as_blocks() -> None:
+    from omnigent.inner.claude_sdk_executor import _replay_summary_chunks
+
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    pictured = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "see"},
+                image,
+                {"type": "input_text", "text": "ok"},
+            ],
+        }
+    ]
+    # The image is counted as 2,000 tokens and kept whole between its text.
+    [chunk] = _replay_summary_chunks(pictured, 2_010)
+    assert chunk == [
+        {"type": "text", "text": "user: see"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+        {"type": "text", "text": "ok"},
+    ]
+    # One that no transcript can hold is not summarized at all.
+    with pytest.raises(RuntimeError):
+        _replay_summary_chunks(pictured, 1_000)
 
 
 def test_replay_summary_text_splits_on_character_boundaries() -> None:

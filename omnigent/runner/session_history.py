@@ -14,6 +14,7 @@ import httpx
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.entities.conversation import COMPACTION_SUMMARY_REPLAY_PROMPT
 from omnigent.inner.executor import INTERRUPTION_MARKER_TEXT
+from omnigent.inner.native_attachments import without_upload_references
 from omnigent.runner.app_support import (
     _resolve_forwarded_message_content,
     _SpecEntry,
@@ -166,15 +167,21 @@ def build_session_history(
         # Items are persisted pre-resolution, so reloaded history can still
         # carry raw file_id blocks (the runner has no file/artifact stores).
         # Resolve them the same way current-turn intake does.
-        for item in converted:
+        await _resolve_history_attachments(converted, session_id)
+        return converted
+
+    async def _resolve_history_attachments(items: list[_JsonObject], session_id: str) -> None:
+        """Inline the attachments of stored message items, in place."""
+        for item in items:
             content = item.get("content")
             if item.get("type") == "message" and isinstance(content, list):
+                # A stored item holds an upload as its file_id; any other reference
+                # was authored by a client.
                 item["content"] = await _resolve_forwarded_message_content(
-                    content,
+                    without_upload_references(content),
                     session_id=session_id,
                     server_client=server_client,
                 )
-        return converted
 
     def _convert_raw_items_to_input(
         items: list[_JsonObject],
@@ -352,7 +359,19 @@ def build_session_history(
             )
 
         if compacted_messages:
-            _session_histories[conv] = compacted_messages
+            # A checkpoint holds uploads by reference; the next client needs their bytes.
+            cached = [dict(item) for item in compacted_messages]
+            try:
+                await _resolve_history_attachments(cached, conv)
+            except Exception:  # an unresolved upload renders as a visible marker
+                _logger.warning(
+                    "Could not inline checkpoint attachments for %s",
+                    conv,
+                    exc_info=True,
+                    extra={"session_id": conv},
+                )
+                cached = [dict(item) for item in compacted_messages]
+            _session_histories[conv] = cached
         else:
             _session_histories[conv] = [
                 {

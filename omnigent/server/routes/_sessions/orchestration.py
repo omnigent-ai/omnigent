@@ -8727,6 +8727,11 @@ async def _forward_event_to_runner(
     # harness don't have access to the server's file store — the
     # LLM endpoint needs the actual content, not an internal ID.
     forwarded_data = dict(body.data)
+    if isinstance(forwarded_data.get("content"), list):
+        from omnigent.inner.native_attachments import without_upload_references
+
+        # Only the resolver below records an upload reference; a client cannot.
+        forwarded_data["content"] = without_upload_references(forwarded_data["content"])
     if (
         file_store is not None
         and artifact_store is not None
@@ -8749,6 +8754,8 @@ async def _forward_event_to_runner(
                     file_store,
                     artifact_store,
                     session_id=session_id,
+                    # A runner harness may checkpoint the block without its bytes.
+                    keep_upload_reference=True,
                 )
                 _logger.debug(
                     "Resolved %d file_id block(s) for session=%s before forwarding",

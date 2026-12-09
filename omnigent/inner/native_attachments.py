@@ -153,6 +153,10 @@ DELIVERY_KEY = "delivery"
 FILESYSTEM_DELIVERY = "filesystem"
 INLINE_DELIVERY = "inline"
 
+# The upload a resolved block was inlined from, so a stored copy of the block
+# can drop its bytes and be resolved again on reload.
+UPLOAD_REFERENCE_KEY = "upload_file_id"
+
 
 @dataclass(frozen=True)
 class FilesystemAttachmentPolicy:
@@ -547,6 +551,26 @@ def attachment_reference_line(block: Mapping[str, object], bridge_dir: Path) -> 
     return unresolved_attachment_marker(block)
 
 
+def without_upload_references(content: list[Any]) -> list[Any]:
+    """
+    Drop :data:`UPLOAD_REFERENCE_KEY` from content blocks.
+
+    Used where blocks leave for a provider's strict schema, and where a
+    reference cannot have come from a resolver, so a client cannot author one.
+
+    :param content: Message content blocks.
+    :returns: *content* itself when no block carries the key, else a new list.
+    """
+    if not any(isinstance(block, dict) and UPLOAD_REFERENCE_KEY in block for block in content):
+        return content
+    return [
+        {k: v for k, v in block.items() if k != UPLOAD_REFERENCE_KEY}
+        if isinstance(block, dict)
+        else block
+        for block in content
+    ]
+
+
 def has_unresolved_file_id(block: Mapping[str, object]) -> bool:
     """
     True if *block* carries a ``file_id`` no resolver has inlined yet.
@@ -748,8 +772,9 @@ async def resolve_file_id_block(
         is true.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param client: HTTP client pointed at the Omnigent server.
-    :returns: ``(rebuilt_block, notice)`` — the block without ``file_id``,
-        and source dimensions for a sibling framework block, or ``None``.
+    :returns: ``(rebuilt_block, notice)`` — the block with its ``file_id``
+        moved under :data:`UPLOAD_REFERENCE_KEY`, and source dimensions for a
+        sibling framework block, or ``None``.
         Returns ``None`` (not a tuple) when the fetch failed, so callers
         keep the original block and a visible marker can surface downstream.
     """
@@ -805,7 +830,10 @@ async def resolve_file_id_block(
     # Strip any charset suffix: data URIs need the media type hint.
     content_type = content_type.split(";", 1)[0]
     encoded = base64.b64encode(content_resp.content).decode("ascii")
-    new_block = {k: v for k, v in block.items() if k not in ("file_id", DELIVERY_KEY)}
+    new_block = {
+        k: v for k, v in block.items() if k not in ("file_id", DELIVERY_KEY, UPLOAD_REFERENCE_KEY)
+    }
+    new_block[UPLOAD_REFERENCE_KEY] = file_id
     stored_name = meta.get("name")
     if isinstance(stored_name, str) and stored_name:
         # The stored name decides delivery. The block's own filename comes from

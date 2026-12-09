@@ -113,6 +113,8 @@ async def _assert_forward_keeps_loop_responsive(
     tmp_path: Path,
     labels: dict[str, str],
     forward: Callable[..., Coroutine[object, object, None]],
+    *,
+    keeps_reference: bool = False,
 ) -> None:
     store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'conversations.db'}")
     files = SqlAlchemyFileStore(f"sqlite:///{tmp_path / 'files.db'}")
@@ -126,10 +128,12 @@ async def _assert_forward_keeps_loop_responsive(
         session_id=conv.id,
     )
     artifacts = _BlockingArtifactStore({stored.blob_key or stored.id: _IMAGE_BYTES})
-    body = SessionEventInput(
-        type="message",
-        data={"role": "user", "content": [{"type": "input_image", "file_id": stored.id}]},
-    )
+    content: list[dict[str, object]] = [{"type": "input_image", "file_id": stored.id}]
+    inline_image = {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+    if keeps_reference:
+        # A client cannot name an upload reference; only the resolver records one.
+        content.append({**inline_image, "upload_file_id": "file_forged"})
+    body = SessionEventInput(type="message", data={"role": "user", "content": content})
     posted: list[dict[str, object]] = []
 
     def capture(request: httpx.Request) -> httpx.Response:
@@ -177,11 +181,19 @@ async def _assert_forward_keeps_loop_responsive(
         "filename": "pixel.png",
         "image_url": "data:image/png;base64," + base64.b64encode(_IMAGE_BYTES).decode("ascii"),
     }
-    assert [request["content"] for request in posted] == [[expected_block]]
+    if keeps_reference:
+        # A runner harness may store the block without its bytes, by this reference.
+        expected_block["upload_file_id"] = stored.id
+    expected = [expected_block, inline_image] if keeps_reference else [expected_block]
+    assert [request["content"] for request in posted] == [expected]
 
 
 def test_runner_event_resolves_attachments_off_the_event_loop(tmp_path: Path) -> None:
-    asyncio.run(_assert_forward_keeps_loop_responsive(tmp_path, {}, _forward_runner_event))
+    asyncio.run(
+        _assert_forward_keeps_loop_responsive(
+            tmp_path, {}, _forward_runner_event, keeps_reference=True
+        )
+    )
 
 
 def test_terminal_message_resolves_attachments_off_the_event_loop(tmp_path: Path) -> None:

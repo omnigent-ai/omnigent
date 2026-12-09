@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import sys
@@ -129,7 +130,12 @@ from .executor import (
     unterminated_turn_usage_reporter,
     without_tool_history,
 )
-from .native_attachments import framework_notices, unresolved_attachment_marker
+from .native_attachments import (
+    FRAMEWORK_NOTICE_BLOCK_TYPE,
+    UPLOAD_REFERENCE_KEY,
+    framework_notices,
+    unresolved_attachment_marker,
+)
 from .sandbox import (
     HarnessSandboxValidationError,
     SandboxPolicy,
@@ -829,24 +835,31 @@ def _split_replayed_history(
     )
 
 
-def _replay_summary_text(message: Message) -> str:
+def _replay_summary_parts(message: Message) -> list[str | _JsonObject]:
     """
-    Render one message as plain text for the replay summarizer.
+    Render one message for the replay summarizer.
 
     :param message: A prior inner :class:`Message`.
-    :returns: The role-labelled text, including a text document's decoded
-        contents; images and PDFs are named rather than inlined.
+    :returns: Role-labelled text, including a text document's decoded contents,
+        with each image or PDF as its own Anthropic block in order, e.g.
+        ``["user: Here", {"type": "image", ...}]``.
     """
-    parts: list[str] = []
+    parts: list[str | _JsonObject] = []
+    lines: list[str] = []
     for block in _render_prior_message(message):
         source = block.get("source")
         if block.get("type") == "text":
-            parts.append(str(block.get("text", "")))
+            lines.append(str(block.get("text", "")))
         elif isinstance(source, dict) and source.get("type") == "text":
-            parts.append(f"[document]\n{source.get('data', '')}")
+            lines.append(f"[document]\n{source.get('data', '')}")
         else:
-            parts.append(f"[{block.get('type', 'attachment')}]")
-    return "\n".join(parts)
+            if lines:
+                parts.append("\n".join(lines))
+                lines = []
+            parts.append(block)
+    if lines:
+        parts.append("\n".join(lines))
+    return parts
 
 
 def _split_utf8(text: str, max_bytes: int) -> list[str]:
@@ -871,54 +884,99 @@ def _split_utf8(text: str, max_bytes: int) -> list[str]:
     return pieces
 
 
-def _replay_summary_chunks(messages: list[Message], chunk_tokens: int) -> list[str]:
+_REPLAY_SUMMARY_SEPARATOR = "\n\n"
+
+
+def _replay_summary_chunks(messages: list[Message], chunk_tokens: int) -> list[list[_JsonObject]]:
     """
     Group messages into transcripts that each fit one summarizer call.
 
     :param messages: Messages to summarize, in transcript order.
     :param chunk_tokens: Estimated tokens one transcript may use, e.g. ``40000``.
-    :returns: Newline-joined transcripts in order; a message larger than one
+    :returns: Transcripts in order, each as Anthropic blocks: text pieces joined
+        by blank lines, with images and PDFs between them. Text larger than one
         transcript is split across consecutive ones.
+    :raises RuntimeError: If one image or PDF alone exceeds a transcript.
     """
     max_bytes = max(chunk_tokens * _REPLAYED_HISTORY_BYTES_PER_TOKEN, 4)
-    chunks: list[str] = []
-    current: list[str] = []
+    chunks: list[list[str | _JsonObject]] = []
+    current: list[str | _JsonObject] = []
     current_bytes = 0
-    separator = "\n\n"
+    separator = _REPLAY_SUMMARY_SEPARATOR
     for message in messages:
-        for piece in _split_utf8(_replay_summary_text(message), max_bytes):
-            size = len(piece.encode("utf-8"))
-            # Joining adds a separator before every piece but the first.
-            if current and current_bytes + len(separator) + size > max_bytes:
-                chunks.append(separator.join(current))
-                current, current_bytes = [], 0
-            current_bytes += size + (len(separator) if current else 0)
-            current.append(piece)
+        for part in _replay_summary_parts(message):
+            pieces: list[str | _JsonObject] = (
+                list(_split_utf8(part, max_bytes)) if isinstance(part, str) else [part]
+            )
+            for piece in pieces:
+                if isinstance(piece, str):
+                    size = len(piece.encode("utf-8"))
+                else:
+                    size = _estimated_replay_tokens([piece]) * _REPLAYED_HISTORY_BYTES_PER_TOKEN
+                    if size > max_bytes:
+                        raise RuntimeError("an attachment is too large to summarize")
+                # Joining adds a separator before every piece but the first.
+                if current and current_bytes + len(separator) + size > max_bytes:
+                    chunks.append(current)
+                    current, current_bytes = [], 0
+                current_bytes += size + (len(separator) if current else 0)
+                current.append(piece)
     if current:
-        chunks.append(separator.join(current))
-    return chunks
+        chunks.append(current)
+    return [_joined_summary_blocks(chunk) for chunk in chunks]
 
 
-def _replay_summary_request(transcript: str, previous_summary: str, summary_tokens: int) -> str:
+def _joined_summary_blocks(parts: Sequence[str | _JsonObject]) -> list[_JsonObject]:
+    """
+    Join summarizer parts into Anthropic blocks, merging adjacent text.
+
+    :param parts: Text pieces and attachment blocks, in order.
+    :returns: Blocks whose consecutive text pieces are joined by blank lines.
+    """
+    blocks: list[_JsonObject] = []
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, str):
+            texts.append(part)
+            continue
+        if texts:
+            blocks.append(_text_block(_REPLAY_SUMMARY_SEPARATOR.join(texts)))
+            texts = []
+        blocks.append(part)
+    if texts:
+        blocks.append(_text_block(_REPLAY_SUMMARY_SEPARATOR.join(texts)))
+    return blocks
+
+
+def _replay_summary_request(
+    transcript: list[_JsonObject], previous_summary: str, summary_tokens: int
+) -> str | list[_JsonObject]:
     """
     Build one summarizer prompt for a slice of the omitted history.
 
     :param transcript: The slice, from :func:`_replay_summary_chunks`.
     :param previous_summary: Summary of the history before the slice, or ``""``.
     :param summary_tokens: Token budget for the summary, e.g. ``8000``.
-    :returns: The prompt text.
+    :returns: The prompt text, or Anthropic blocks when the slice holds an
+        image or PDF.
     """
     # Ask for half the allowance: the replay estimate counts words generously.
     words = max(summary_tokens // 2, 50)
-    sections: list[str] = []
+    opening = ""
     if previous_summary:
-        sections.append(f"Summary of the conversation before this part:\n{previous_summary}")
-    sections.append(f"Conversation:\n{transcript}")
-    sections.append(
+        opening = f"Summary of the conversation before this part:\n{previous_summary}\n\n"
+    parts: list[str | _JsonObject] = [f"{opening}Conversation:"]
+    for block in transcript:
+        text = block.get("text")
+        parts.append(text if block.get("type") == "text" and isinstance(text, str) else block)
+    parts.append(
         "Summarize the conversation above, including the earlier summary if there is "
         f"one, in at most {words} words. Reply with the summary only."
     )
-    return "\n\n".join(sections)
+    blocks = _joined_summary_blocks(parts)
+    if all(block.get("type") == "text" for block in blocks):
+        return "\n\n".join(str(block["text"]) for block in blocks)
+    return blocks
 
 
 def _checkpoint_item(message: Message) -> _JsonObject:
@@ -935,12 +993,44 @@ def _checkpoint_item(message: Message) -> _JsonObject:
     role = str(message.get("role", "user"))
     content = message.get("content")
     if role in ("user", "assistant", "system") and isinstance(content, (str, list)):
+        if isinstance(content, list):
+            content = _checkpoint_content(content)
         return {"type": "message", "role": role, "content": content}
     text = "\n".join(
         str(block.get("text", "")) for block in _render_prior_message(message) if "text" in block
     )
     # Tool output is the assistant's own work, never the user's words.
     return {"type": "message", "role": "assistant", "content": text}
+
+
+def _checkpoint_content(content: list[object]) -> list[object]:
+    """
+    Store each resolved upload as its reference, which a reload resolves again.
+
+    The resize notice after a swapped upload is dropped too; resolving restores it.
+
+    :param content: A message's content blocks, attachments inlined.
+    :returns: The blocks with each referenced upload's bytes replaced by its
+        ``file_id``, e.g. ``{"type": "input_image", "file_id": "file_1"}``.
+    """
+    stored: list[object] = []
+    swapped = False
+    for block in content:
+        if isinstance(block, dict):
+            if swapped and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE:
+                swapped = False
+                continue
+            reference = block.get(UPLOAD_REFERENCE_KEY)
+            if isinstance(reference, str) and reference and _get_inline_data_uri_info(block):
+                drop = ("image_url", "file_data", UPLOAD_REFERENCE_KEY)
+                stored.append(
+                    {**{k: v for k, v in block.items() if k not in drop}, "file_id": reference}
+                )
+                swapped = True
+                continue
+        swapped = False
+        stored.append(block)
+    return stored
 
 
 # Checkpoint blocks whose content is text rather than an attachment.
@@ -1134,11 +1224,24 @@ def _replay_summary_options(
     :param options: The turn's launch options; left unchanged.
     :param strict_mcp_config: Whether to skip the user's MCP servers; off where
         a managed MCP config makes Claude Code refuse the flag.
-    :returns: Options without tools, MCP servers, skills, plugins or Omnigent
-        hooks, reading the same settings files as the turn; any tool call that
-        remains reachable is denied.
+    :returns: Options without tools, MCP servers, skills, plugins or hooks,
+        reading the same settings files as the turn; every MCP tool is denied
+        by rule, and any other tool call that remains reachable is denied.
+    :raises ValueError: If the turn's settings are not a JSON object.
     """
+    settings = json.loads(getattr(options, "settings", None) or "{}")
+    if not isinstance(settings, dict):
+        raise ValueError("Claude CLI settings must be a JSON object")
+    # Settings hooks would run for each summary; managed-policy hooks still do.
+    settings["disableAllHooks"] = True
     summary_options = copy.copy(options)
+    summary_options.settings = json.dumps(settings, separators=(",", ":"))
+    # Deny rules outrank any allow rule in settings, and hold without hooks.
+    summary_options.disallowed_tools = [
+        *(getattr(options, "disallowed_tools", None) or []),
+        "mcp__*",
+        *([] if strict_mcp_config else _managed_mcp_server_deny_rules()),
+    ]
     summary_options.env = dict(getattr(options, "env", None) or {})
     summary_options.system_prompt = _replay_summary_system_prompt()
     summary_options.tools = []
@@ -1166,6 +1269,18 @@ def _replay_summary_options(
     summary_options.include_partial_messages = False
     summary_options.stderr = _log_replay_summary_stderr
     return summary_options
+
+
+def _managed_mcp_server_deny_rules() -> list[str]:
+    """
+    Deny rules naming each server in Claude Code's enterprise MCP config.
+
+    :returns: Rules such as ``["mcp__corp_search"]``, for CLIs that predate ``mcp__*``.
+    """
+    from omnigent.host.mcp_inventory import managed_claude_mcp_config
+
+    _present, servers = managed_claude_mcp_config()
+    return [f"mcp__{re.sub(r'[^a-zA-Z0-9_-]', '_', str(name))}" for name in servers]
 
 
 async def _deny_replay_summary_hook(
@@ -3902,7 +4017,7 @@ class ClaudeSDKExecutor(Executor):
     async def _run_replay_summary(
         self,
         sdk: _ClaudeSDK,
-        request: str,
+        request: str | list[_JsonObject],
         *,
         session_key: str,
         options: SdkOptions,
@@ -3956,7 +4071,12 @@ class ClaudeSDKExecutor(Executor):
                 relay_tools=None,
             )
             client = client_state.client
-            await client.query(request, session_id=key)
+            await client.query(
+                request
+                if isinstance(request, str)
+                else _multimodal_message_iter(request, session_id=key),
+                session_id=key,
+            )
             async for message in client.receive_response():
                 if isinstance(message, sdk.AssistantMessage):
                     call_model = (
