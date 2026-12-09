@@ -462,7 +462,7 @@ export function useFileContent(
     }
   }, [serverId, path, sessionActive, visible, queryClient]);
 
-  return useQuery({
+  const contentQuery = useQuery({
     ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
     ...(project
       ? {
@@ -507,4 +507,7 @@ export function useFileContent(
     ...(project ? { gcTime: 0 } : {}),
     ...(options.retry === undefined ? {} : { retry: options.retry }),
   });
+  return project?.contentPresentation && contentQuery.data
+    ? { ...contentQuery, data: project.contentPresentation }
+    : contentQuery;
 }

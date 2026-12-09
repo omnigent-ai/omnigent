@@ -211,34 +211,36 @@ export function classifyAndRemapComments(
   comments: Comment[],
   fileContent: string,
   remapFormatted?: ((comment: Comment, content: string) => Comment) | null,
+  remapAddressed = false,
 ): { open: Comment[]; addressed: Comment[] } {
   const open: Comment[] = [];
   const addressed: Comment[] = [];
 
   for (const c of comments) {
-    if (c.status === "addressed") {
+    const bucket = c.status === "addressed" ? addressed : open;
+    if (c.status === "addressed" && !remapAddressed) {
       addressed.push(c);
       continue;
     }
     // Draft with no anchor — keep as-is.
     if (!c.anchor_content) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // PDF anchors store geometry in anchor_content; byte-offset remapping does
     // not apply to binary PDF content.
     if (isPdfAnchor(c.anchor_content)) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // File not yet loaded — keep at stored offsets rather than dropping.
     if (!fileContent) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // Keep raw spans while loading; a failed import (null) uses legacy search.
     if (isFormattedMarkdownAnchor(c) && remapFormatted !== null) {
-      open.push(remapFormatted?.(c, fileContent) ?? c);
+      bucket.push(remapFormatted?.(c, fileContent) ?? c);
       continue;
     }
     // Search near the stored offset first to handle the common case of a
@@ -265,14 +267,14 @@ export function classifyAndRemapComments(
     const idx = nearbyIdx !== -1 ? nearbyIdx : fileContent.indexOf(c.anchor_content);
     if (idx === -1) {
       // Anchor not found anywhere — keep at stored offsets rather than dropping.
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     if (idx !== c.start_index) {
       // Text moved — update offsets.
-      open.push({ ...c, start_index: idx, end_index: idx + c.anchor_content.length });
+      bucket.push({ ...c, start_index: idx, end_index: idx + c.anchor_content.length });
     } else {
-      open.push(c);
+      bucket.push(c);
     }
   }
 
@@ -931,7 +933,8 @@ function FileViewerBody({
     ((comment: Comment, content: string) => Comment) | null
   >();
   const needsMarkdownRemap = allComments.some(
-    (comment) => comment.status !== "addressed" && isFormattedMarkdownAnchor(comment),
+    (comment) =>
+      (comment.status !== "addressed" || projectDocument) && isFormattedMarkdownAnchor(comment),
   );
   useEffect(() => {
     if (!needsMarkdownRemap || remapFormatted !== undefined) return;
@@ -1074,8 +1077,9 @@ function FileViewerBody({
         allComments.filter((c) => !unanchoredIds.has(c.id)),
         fileContent,
         remapFormatted,
+        projectDocument,
       ),
-    [allComments, fileContent, remapFormatted, unanchoredIds],
+    [allComments, fileContent, remapFormatted, unanchoredIds, projectDocument],
   );
   const persistDraft = (body: string) => saveDraft({ body, selection: activeSelection });
   // Address All sends Files drafts across paths; this file's own query supplies its drafts.
@@ -1134,6 +1138,8 @@ function FileViewerBody({
     if (linkedCommentAppliedRef.current) return;
     const commentId = initialCommentIdRef.current;
     if (!commentId || fileQuery.data === undefined) return;
+    if (project && (markdownAnchorPending || (needsMarkdownRemap && remapFormatted === undefined)))
+      return;
     const comment = project
       ? [...openComments, ...addressedComments, ...allComments].find((c) => c.id === commentId)
       : openComments.find((c) => c.id === commentId);
@@ -1162,6 +1168,9 @@ function FileViewerBody({
     allComments,
     commentsQuery.projectPaging,
     commentsQuery.error,
+    markdownAnchorPending,
+    needsMarkdownRemap,
+    remapFormatted,
     linkedCommentId,
     conversationId,
     path,

@@ -1,9 +1,11 @@
 import { createContext, useContext } from "react";
+import type { FileContentResponse } from "@/hooks/useFileContent";
 import type { ProjectFile } from "@/lib/factoryApi";
 
 export interface ProjectFileScope {
   projectId: string;
   file: ProjectFile;
+  contentPresentation?: FileContentResponse;
   level: number;
   owner: string;
   portalContainer?: HTMLElement | null;

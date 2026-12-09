@@ -1,5 +1,5 @@
 import { useProjectFileScope, projectTextEditable } from "@/projectHome/projectFileViewerScope";
-import { replaceProjectFileText, factoryKeys } from "@/lib/factoryApi";
+import { replaceProjectFileText, factoryKeys, type ProjectFile } from "@/lib/factoryApi";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { browseLocationBase, browseLocationSegment } from "@/hooks/useWorkspaceChangedFiles";
@@ -77,9 +77,13 @@ export function useWriteFileContent(conversationId: string) {
           : ["file-content", conversationId, path],
       });
       if (project) {
-        if (project.level < 2 || !projectTextEditable(project.file))
+        const currentFile =
+          queryClient.getQueryData<ProjectFile>(
+            factoryKeys.file(project.projectId, project.file.id),
+          ) ?? project.file;
+        if (project.level < 2 || !projectTextEditable(currentFile))
           return Promise.reject(new Error("This file is read-only."));
-        const write = replaceProjectFileText(project.projectId, project.file, content).then(
+        const write = replaceProjectFileText(project.projectId, currentFile, content).then(
           (file) => {
             queryClient.setQueryData(factoryKeys.file(project.projectId, file.id), file);
             void queryClient.invalidateQueries({

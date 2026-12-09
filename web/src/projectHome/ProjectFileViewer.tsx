@@ -1,3 +1,4 @@
+import type { FileContentResponse } from "@/hooks/useFileContent";
 import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
 import { ApiError } from "@/lib/sessionsApi";
@@ -546,7 +547,7 @@ function ProjectDocumentBody({
   readRecoveryRevision,
   onDirtyChange,
   projectId,
-  file,
+  file: liveFile,
   level,
   onClose,
   onDeleted,
@@ -573,12 +574,53 @@ function ProjectDocumentBody({
   registerLeaveGuard: (guard: () => Promise<"leave" | "cancel">) => () => void;
 }) {
   const owner = useWorkspaceDraftOwner();
+  const client = useQueryClient();
+  const currentFile = useRef(liveFile);
+  currentFile.current = liveFile;
+  const [presentation, setPresentation] = useState<{
+    file: ProjectFile;
+    content?: FileContentResponse;
+  } | null>(null);
+  const presentationChanged =
+    !!presentation &&
+    (liveFile.filename !== presentation.file.filename ||
+      liveFile.content_type !== presentation.file.content_type ||
+      liveFile.type !== presentation.file.type);
+  const file = presentationChanged
+    ? {
+        ...liveFile,
+        filename: presentation.file.filename,
+        content_type: presentation.file.content_type,
+        type: presentation.file.type,
+        bytes: presentation.file.bytes,
+      }
+    : liveFile;
+  const contentPresentation = presentationChanged ? presentation.content : undefined;
+  const reportDirty = useCallback(
+    (dirty: boolean) => {
+      setPresentation((previous) =>
+        dirty
+          ? (previous ?? {
+              file: currentFile.current,
+              content: client.getQueryData<FileContentResponse>([
+                ...factoryKeys.file(projectId, currentFile.current.id),
+                "content",
+                "viewer",
+              ]),
+            })
+          : null,
+      );
+      onDirtyChange(dirty);
+    },
+    [client, projectId, onDirtyChange],
+  );
   const [readRefused, setReadRefused] = useState(false);
   const scope = useMemo(
     () => ({
       projectId,
       portalContainer,
-      file,
+      file: liveFile,
+      contentPresentation,
       level: readRefused ? 0 : level,
       owner,
       onReadDenied,
@@ -591,7 +633,8 @@ function ProjectDocumentBody({
     [
       projectId,
       projectReadError,
-      file,
+      liveFile,
+      contentPresentation,
       level,
       owner,
       onReadDenied,
@@ -613,7 +656,6 @@ function ProjectDocumentBody({
   }, [projectReadError]);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const [moveResult, setMoveResult] = useState<string | null>(null);
-  const client = useQueryClient();
   const mutation = useMutation({
     mutationKey: [...factoryKeys.file(projectId, file.id), "write"],
     onMutate: () => setMoveResult(null),
@@ -680,8 +722,13 @@ function ProjectDocumentBody({
       : null;
   return (
     <ProjectFileScopeContext.Provider value={scope}>
+      {presentationChanged && (
+        <p role="status" className="px-4 py-2 text-sm">
+          This file was renamed or changed type. Save or discard to see the new version
+        </p>
+      )}
       <FileViewer
-        onDirtyChange={onDirtyChange}
+        onDirtyChange={reportDirty}
         open
         frameless
         syncUrl={false}
@@ -907,8 +954,13 @@ export function ProjectFileViewerHost({
     setDisplayedId(null);
     opener.current?.onClose();
     opener.current = null;
+  }, [displayedId]);
+  useLayoutEffect(() => {
+    const closedId = closingId.current;
+    if (displayedId !== null || closedId === null) return;
     setSearch(
       (current) => {
+        if (current.get("artifact") !== closedId) return current;
         const next = new URLSearchParams(current);
         next.delete("artifact");
         next.delete("comment");
@@ -917,7 +969,7 @@ export function ProjectFileViewerHost({
       },
       { replace: true },
     );
-  }, [setSearch, displayedId]);
+  }, [displayedId, setSearch]);
   useLayoutEffect(() => {
     if (!projectId || level === null) return;
     const open = async (

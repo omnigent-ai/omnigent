@@ -4,7 +4,14 @@ import type { Editor } from "@tiptap/core";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, MemoryRouter, Routes, Route, useNavigate } from "react-router-dom";
+import {
+  BrowserRouter,
+  MemoryRouter,
+  Routes,
+  Route,
+  useNavigate,
+  useLocation,
+} from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect, useLayoutEffect } from "react";
 import type * as IdentityModule from "@/lib/identity";
@@ -867,40 +874,66 @@ describe("Factory files", () => {
   });
 
   // A deferred HTTP refusal guards against hiding errors during modal dismissal.
-  it("keeps a pending delete open through dismissal attempts", async () => {
-    let finish!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finish = resolve;
-    });
-    serve((path, init) =>
-      path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
-    );
-    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
-    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
-    fireEvent.click(await fileAction("Delete file…"));
-    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
-    fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
-    await waitFor(() =>
+  it.each([false, true])(
+    "keeps a pending delete open through dismissal attempts (hosted: %s)",
+    async (hosted) => {
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      serve((path, init) =>
+        path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
+      );
+      function LocationState() {
+        return <output data-testid="viewer-url">{useLocation().search}</output>;
+      }
+      show(
+        hosted ? (
+          <>
+            <LocationState />
+            <ProjectFileViewerHost projectId="project" level={LEVEL_EDIT} />
+          </>
+        ) : (
+          <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />
+        ),
+        undefined,
+        hosted ? ["/?artifact=file&comment=comment&full=1&tab=files"] : ["/"],
+      );
+      if (hosted) await screen.findByRole("heading", { name: "Design notes" });
+      else fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+      fireEvent.click(await fileAction("Delete file…"));
+      const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+      fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
+      await waitFor(() =>
+        expect(
+          within(confirmation).getByRole("button", { name: "Delete permanently" }),
+        ).toBeDisabled(),
+      );
+      expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
       expect(
         within(confirmation).getByRole("button", { name: "Delete permanently" }),
-      ).toBeDisabled(),
-    );
-    expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
-    expect(
-      within(confirmation).getByRole("button", { name: "Delete permanently" }),
-    ).toHaveAttribute("aria-busy", "true");
-    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
-    fireEvent.keyDown(confirmation, { key: "Escape" });
-    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
-    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
-    fireEvent.click(document.body);
-    finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, 500));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
-    expect(confirmation).toBeVisible();
-    expect(within(confirmation).getByRole("alert")).toBeVisible();
-    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
-    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
-  });
+      ).toHaveAttribute("aria-busy", "true");
+      fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+      fireEvent.keyDown(confirmation, { key: "Escape" });
+      fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+      fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+      fireEvent.click(document.body);
+      if (hosted) {
+        finish(json({ deleted: true }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        await waitFor(() =>
+          expect(screen.getByTestId("viewer-url")).toHaveTextContent(/^\?tab=files$/),
+        );
+        return;
+      }
+      finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, 500));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
+      expect(confirmation).toBeVisible();
+      expect(within(confirmation).getByRole("alert")).toBeVisible();
+      fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+      expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
+    },
+  );
 
   it("cancels and retries deletion, then refreshes attachment history across a remount", async () => {
     let removed = false;
@@ -1437,13 +1470,19 @@ describe("Factory files", () => {
     "content-read-metadata",
     "content-read-retry",
     "content-read-retry-conflict",
+    "content-type-text",
+    "content-type-binary",
+    "content-rename",
   ])("keeps a new-comment draft when the server refuses the write (%s)", async (surface) => {
     if (surface !== "comment") {
       let readRefused = false;
       let serverText = "# Notes\n\nServer text.\n";
       const readCounts = { metadata: 0, content: 0, comments: 0 };
       let saves = 0;
-      serve((path, init) => {
+      let metadata = { ...file, filename: "notes.md", content_type: "text/markdown" };
+      let acceptSave = false;
+      let savedName: string | undefined;
+      serve(async (path, init) => {
         if (path === `${base}/files/file`) readCounts.metadata += 1;
         if (path.endsWith("/content")) readCounts.content += 1;
         if (path.endsWith("/comments")) readCounts.comments += 1;
@@ -1453,7 +1492,7 @@ describe("Factory files", () => {
             (surface === "content-read-metadata" || surface.startsWith("content-read-retry"))
           )
             return json({ error: { code: "forbidden", message: "Metadata refused" } }, 403);
-          return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
+          return json(metadata);
         }
         if (path.endsWith("/comments"))
           return readRefused
@@ -1461,10 +1500,16 @@ describe("Factory files", () => {
             : json(page([], "next-page"));
         if (path.endsWith("/content"))
           return new Response(serverText, {
-            headers: { "Content-Type": "text/markdown" },
+            headers: { "Content-Type": metadata.content_type },
           });
         if (path === `${base}/files` && init?.method === "POST") {
           saves += 1;
+          if (acceptSave) {
+            const upload = (init.body as FormData).get("file") as File;
+            savedName = upload.name;
+            serverText = await upload.text();
+            return json(metadata);
+          }
           return json({ error: { code: "forbidden", message: "Content refused" } }, 403);
         }
         return undefined;
@@ -1522,6 +1567,57 @@ describe("Factory files", () => {
         editor.commands.insertContent(" Retain my refused edit.");
       });
       await screen.findByText("Retry");
+      if (surface.startsWith("content-type") || surface === "content-rename") {
+        const unsaved = editor.getHTML();
+        metadata = {
+          ...metadata,
+          filename: surface === "content-type-binary" ? "replacement.pdf" : "renamed.txt",
+          content_type:
+            surface === "content-type-binary"
+              ? "application/pdf"
+              : surface === "content-rename"
+                ? "text/markdown"
+                : "text/plain",
+        };
+        const before = { ...readCounts };
+        await client.invalidateQueries({
+          queryKey: factoryKeys.file("project", "file"),
+          exact: true,
+        });
+        expect(readCounts).toEqual({ ...before, metadata: before.metadata + 1 });
+        expect(editor.isDestroyed).toBe(false);
+        expect(editor.getHTML()).toBe(unsaved);
+        expect(
+          await screen.findByText(
+            "This file was renamed or changed type. Save or discard to see the new version",
+          ),
+        ).toBeVisible();
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.file("project", "file"), "content"],
+        });
+        expect(editor.isDestroyed).toBe(false);
+        expect(editor.getHTML()).toBe(unsaved);
+        act(() => navigate("/elsewhere"));
+        fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+        const savesBefore = saves;
+        acceptSave = true;
+        fireEvent.click(screen.getByText("Retry", { exact: true }));
+        if (surface === "content-type-binary") {
+          await screen.findByText("Retry", { exact: true });
+          expect(saves).toBe(savesBefore);
+          expect(editor.isDestroyed).toBe(false);
+          expect(editor.getHTML()).toBe(unsaved);
+          expect(screen.getByText(/Retain my refused edit/)).toBeVisible();
+        } else {
+          await waitFor(() => expect(savedName).toBe("renamed.txt"));
+          await waitFor(() =>
+            expect(screen.queryByText(/This file was renamed or changed type/)).toBeNull(),
+          );
+        }
+        cleanup();
+        window.history.replaceState({}, "", "/");
+        return;
+      }
       if (surface.startsWith("content-read")) {
         const unsaved = editor.getHTML();
         readRefused = true;
@@ -1934,14 +2030,24 @@ describe("Factory files", () => {
     ["tsv", "text/tab-separated-values", "\t", LEVEL_READ],
     ["csv", "text/csv", ",", LEVEL_EDIT],
     ["tsv", "text/tab-separated-values", "\t", LEVEL_EDIT],
+    ["csv", "text/csv", ",", LEVEL_EDIT, "moved"],
+    ["csv", "text/csv", ",", LEVEL_EDIT, "missing"],
   ])(
-    "reveals a %s comment's source from its link and from Preview (%s, %s, level=%s)",
-    async (extension, mime, separator, level) => {
+    "reveals a %s comment's source from its link and from Preview (%s, %s, level=%s, resolved=%s)",
+    async (extension, mime, separator, level, resolved = "") => {
       const content = `name${separator}city\nRiley${separator}Oslo`;
-      const anchored = { ...comment, start_index: 10, end_index: 15, anchor_content: "Riley" };
+      const anchored = {
+        ...comment,
+        start_index: resolved ? 0 : 10,
+        end_index: resolved ? 5 : 15,
+        anchor_content: resolved === "missing" ? "Morgan" : "Riley",
+        status: resolved ? "addressed" : "draft",
+      };
+      let posted: unknown;
       const second = {
         ...anchored,
         id: "second",
+        status: "draft",
         body: "Check the header",
         start_index: 0,
         end_index: 4,
@@ -1955,7 +2061,11 @@ describe("Factory files", () => {
         }, [navigate]);
         return null;
       }
-      serve((path) => {
+      serve((path, init) => {
+        if (path.endsWith("/comments") && init?.method === "POST") {
+          posted = JSON.parse(String(init.body));
+          return json({ ...anchored, ...(posted as object), id: "reply" });
+        }
         if (path === `${base}/files/file`)
           return json({ ...file, filename: `people.${extension}`, content_type: mime });
         if (path.endsWith("/content"))
@@ -1977,7 +2087,41 @@ describe("Factory files", () => {
         undefined,
         ["/?comment=comment"],
       );
+      if (resolved) fireEvent.click(await screen.findByRole("button", { name: /^Resolved/ }));
       await screen.findByText("Review this");
+      if (resolved) {
+        await screen.findByRole("button", { name: "View mode: Source" });
+        if (resolved === "moved") {
+          await waitFor(() =>
+            expect(
+              screen.getByRole("dialog").querySelector('[data-line="2"] .bg-yellow-400\\/25'),
+            ).toHaveStyle({ left: "calc(0.75rem + 0ch)", width: "5ch" }),
+          );
+        } else {
+          expect(await screen.findByText(/Unanchored/)).toBeVisible();
+          expect(screen.getByRole("dialog").querySelector(".bg-yellow-400\\/25")).toBeNull();
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+        fireEvent.click(screen.getByRole("button", { name: /^Open\s*\d*$/ }));
+        fireEvent.change(screen.getByLabelText("File comment"), {
+          target: { value: "Resolved reply" },
+        });
+        if (resolved === "missing") {
+          expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+          expect(posted).toBeUndefined();
+        } else {
+          expect(screen.getByText(/Comment on selected range \(10–15\)/)).toBeVisible();
+          fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+          await waitFor(() =>
+            expect(posted).toMatchObject({
+              start_index: 10,
+              end_index: 15,
+              anchor_content: "Riley",
+            }),
+          );
+        }
+        return;
+      }
       await waitFor(() =>
         expect(screen.getByRole("button", { name: "View mode: Source" })).toBeInTheDocument(),
       );
