@@ -16,6 +16,7 @@ import {
 import { ProjectAutomations } from "./ProjectAutomations";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { useTicketProject } from "./useProjectTickets";
+import { useLiveSetupSidebar } from "./useLiveSetupSidebar";
 
 export const PROJECT_PANELS = [
   { id: "files", label: "Files", Icon: FolderOpenIcon },
@@ -55,6 +56,13 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
     else next.delete(PROJECT_TOOL_PARAM);
     replaceSearch(next);
   }
+  // The Lead's live setup shows only here: the panel opens for it, and the rail shows a dot.
+  const setupWaiting = useLiveSetupSidebar(projectId ?? null, {
+    teamOpen: active?.id === "team",
+    otherOpen: active !== undefined && active.id !== "team",
+    phone,
+    openTeam: () => selectPanel("team"),
+  });
   if (phone && !active) return null;
   return (
     <aside
@@ -134,45 +142,57 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
         aria-orientation="vertical"
         className="flex w-13 shrink-0 flex-col items-center gap-1 p-2"
       >
-        {PROJECT_PANELS.map(({ id, label, Icon }, index) => (
-          <Tooltip key={id}>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                role="tab"
-                aria-label={label}
-                aria-selected={active?.id === id}
-                aria-expanded={active?.id === id}
-                aria-controls={active?.id === id ? panelId : undefined}
-                tabIndex={active ? (active.id === id ? 0 : -1) : index === 0 ? 0 : -1}
-                className={cn(
-                  "relative flex size-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
-                  active?.id === id && "bg-muted text-foreground",
-                )}
-                onClick={() => selectPanel(active?.id === id ? null : id)}
-                onKeyDown={(event) => {
-                  const offset = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
-                  if (!offset && event.key !== "Home" && event.key !== "End") return;
-                  event.preventDefault();
-                  const nextIndex =
-                    event.key === "Home"
-                      ? 0
-                      : event.key === "End"
-                        ? PROJECT_PANELS.length - 1
-                        : (index + offset + PROJECT_PANELS.length) % PROJECT_PANELS.length;
-                  const buttons = event.currentTarget
-                    .closest('[role="tablist"]')
-                    ?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-                  buttons?.[nextIndex]?.focus();
-                  selectPanel(PROJECT_PANELS[nextIndex].id);
-                }}
-              >
-                <Icon aria-hidden className="size-4" />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="left">{label}</TooltipContent>
-          </Tooltip>
-        ))}
+        {PROJECT_PANELS.map(({ id, label, Icon }, index) => {
+          const waiting = id === "team" && active?.id !== "team" ? setupWaiting : 0;
+          return (
+            <Tooltip key={id}>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-label={waiting ? `${label}, ${waiting} waiting for you` : label}
+                  aria-selected={active?.id === id}
+                  aria-expanded={active?.id === id}
+                  aria-controls={active?.id === id ? panelId : undefined}
+                  tabIndex={active ? (active.id === id ? 0 : -1) : index === 0 ? 0 : -1}
+                  className={cn(
+                    "relative flex size-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+                    active?.id === id && "bg-muted text-foreground",
+                  )}
+                  onClick={() => selectPanel(active?.id === id ? null : id)}
+                  onKeyDown={(event) => {
+                    const offset = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+                    if (!offset && event.key !== "Home" && event.key !== "End") return;
+                    event.preventDefault();
+                    const nextIndex =
+                      event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? PROJECT_PANELS.length - 1
+                          : (index + offset + PROJECT_PANELS.length) % PROJECT_PANELS.length;
+                    const buttons = event.currentTarget
+                      .closest('[role="tablist"]')
+                      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                    buttons?.[nextIndex]?.focus();
+                    selectPanel(PROJECT_PANELS[nextIndex].id);
+                  }}
+                >
+                  <Icon aria-hidden className="size-4" />
+                  {waiting > 0 && (
+                    <span
+                      aria-hidden
+                      data-testid="team-setup-dot"
+                      className="absolute top-1.5 right-1.5 size-2 rounded-full bg-brand-accent"
+                    />
+                  )}
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="left">
+                {waiting ? `${label} · setup waiting for you` : label}
+              </TooltipContent>
+            </Tooltip>
+          );
+        })}
       </div>
     </aside>
   );

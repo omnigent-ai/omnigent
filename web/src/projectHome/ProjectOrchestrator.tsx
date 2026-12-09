@@ -36,7 +36,6 @@ import { useProjectOrchestratorSession } from "./useProjectAgentSession";
 import { addTicketToSessionDraft } from "./projectTicketDraft";
 import { startSideChat } from "./startSideChat";
 import { leadStarters, useAskLead } from "./askLead";
-import { SetupProposalBanner } from "./SetupProposalReview";
 import { SetUpTeamButton } from "./TeamSetupPrompt";
 import { useProjectIdentities } from "./useProjectIdentities";
 
@@ -177,7 +176,6 @@ export function ProjectOrchestrator({
           <XIcon />
         </Button>
       </header>
-      <SetupProposalBanner projectId={projectId} className="mx-3 mt-3" compact />
       {content}
     </section>
   );

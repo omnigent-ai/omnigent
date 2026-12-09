@@ -110,12 +110,9 @@ export function setupSummary(proposal: SetupProposal): string {
 export function SetupProposalBanner({
   projectId,
   className,
-  compact = false,
 }: {
   projectId: string | null;
   className?: string;
-  /** Keep the live setup's list short, e.g. above the Lead chat's question cards. */
-  compact?: boolean;
 }) {
   const query = useOwnersSetupQuery(projectId);
   const latest = query.data ?? null;
@@ -135,7 +132,6 @@ export function SetupProposalBanner({
           proposal={latest}
           onReview={() => setReviewing(latest)}
           className={className}
-          compact={compact}
         />
       )}
       {latest !== null && !isLiveSetup(latest) && (
@@ -223,13 +219,11 @@ function LiveSetup({
   proposal,
   onReview,
   className,
-  compact,
 }: {
   projectId: string;
   proposal: SetupProposal;
   onReview: () => void;
   className?: string;
-  compact: boolean;
 }) {
   const client = useQueryClient();
   const currentMandate = useProjectRecord(projectId).data?.mandate ?? "";
@@ -397,12 +391,7 @@ function LiveSetup({
         </p>
       ) : (
         shown && (
-          <ul
-            className={cn(
-              "flex flex-col gap-2 overflow-y-auto",
-              compact ? "max-h-[30dvh]" : "max-h-[50dvh]",
-            )}
-          >
+          <ul className="flex max-h-[50dvh] flex-col gap-2 overflow-y-auto">
             {proposal.roles.map((role) =>
               row(
                 { kind: "role", name: role.name },
