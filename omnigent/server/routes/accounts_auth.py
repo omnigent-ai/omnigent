@@ -270,6 +270,12 @@ def create_accounts_auth_router(
     router = APIRouter()
     # Keep first-admin claims and name checks/invite redemption single-flight.
     registration_lock = asyncio.Lock()
+    # Password verification is deliberately expensive, so keep its admission
+    # single-flight: exactly one login worker runs at a time, the same
+    # concurrency the event loop itself ever gave it before the work moved
+    # off the loop. The lock is held until the worker settles, cancellation
+    # included.
+    login_lock = asyncio.Lock()
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -307,7 +313,8 @@ def create_accounts_auth_router(
         missing so timing comparison is constant). This matches
         OWASP authentication cheat-sheet guidance.
         """
-        return await asyncio.to_thread(_login, body)
+        async with login_lock:
+            return await to_thread_joined(_login, body)
 
     def _login(body: LoginRequest) -> Response:
         username = body.username.strip().lower()

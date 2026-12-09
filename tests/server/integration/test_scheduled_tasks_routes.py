@@ -580,62 +580,101 @@ async def test_cancelled_create_settles_before_releasing_its_id(
 async def test_create_after_its_save_keeps_a_newer_edited_schedule_armed(
     auth_client, auth_app, monkeypatch
 ):
-    """A completing create arms the persisted row, not its pre-save snapshot.
+    """A create finalizing after its commit cannot overwrite a newer edit.
 
-    The save settles on a worker, so a schedule edit can commit and re-arm the
-    legacy scheduler while the create is parked. Registering the create's
-    snapshot afterwards would replace that newer schedule, because ``add``
-    drops any existing job for the task first. The default ``auth_app`` selects
-    the legacy scheduler (no dispatch hooks).
+    The save settles on a worker, so the create's registration can be parked
+    after its commit while a schedule edit of the new row runs. The route holds
+    the task's registration lock across its save and scheduler sync, and the
+    edit holds it across its own, so the edit's newer schedule is the one that
+    stays armed instead of being replaced by the create's snapshot (``add``
+    drops any existing job for the task first). The default ``auth_app``
+    selects the legacy scheduler (no dispatch hooks).
     """
     store = auth_app.state.scheduled_task_store
-    original_get, original_create = store.get, store.create
-    entered, release, blocked_once = threading.Event(), threading.Event(), threading.Event()
+    original_create = store.create
+    entered, release = threading.Event(), threading.Event()
     saved_ids: list[str] = []
 
-    def recording_create(**fields):
+    def create_then_park(**fields):
+        # Park the create after its commit, before its worker returns.
         saved = original_create(**fields)
         saved_ids.append(saved.id)
+        entered.set()
+        assert release.wait(10), "the create's save never resumed after its commit"
         return saved
 
-    def blocked_first_get(scheduled_task_id, **kwargs):
-        if not blocked_once.is_set():
-            # Park the create after its commit, on its post-save read.
-            blocked_once.set()
-            entered.set()
-            assert release.wait(10), "the create's post-save read never resumed"
-        return original_get(scheduled_task_id, **kwargs)
-
-    monkeypatch.setattr(store, "create", recording_create)
-    monkeypatch.setattr(store, "get", blocked_first_get)
+    monkeypatch.setattr(store, "create", create_then_park)
     pending = asyncio.create_task(
         auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
     )
     try:
         assert await asyncio.to_thread(entered.wait, 2)
         task_id = saved_ids[0]
-        # The create has committed; a schedule edit completes while it stays
-        # parked, committing a newer rule and re-arming the scheduler.
-        edited = await auth_client.patch(
-            f"/v1/scheduled-tasks/{task_id}",
-            json={"rrule": "FREQ=DAILY;BYHOUR=23;BYMINUTE=45"},
-            headers=_headers(),
+        # The create has committed and is parked; a schedule edit runs while it
+        # stays parked, and can only register once the create has finished.
+        pending_edit = asyncio.create_task(
+            auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"rrule": "FREQ=DAILY;BYHOUR=23;BYMINUTE=45"},
+                headers=_headers(),
+            )
         )
-        assert edited.status_code == 200, edited.text
-        scheduler = auth_app.state.scheduled_task_scheduler
-        armed_by_edit = scheduler.next_run_at(task_id)
-        assert armed_by_edit is not None
+        await asyncio.sleep(0.1)
+        assert not pending.done()
     finally:
         release.set()
     created = await pending
     assert created.status_code == 200, created.text
     assert created.json()["id"] == task_id
+    edited = await pending_edit
+    assert edited.status_code == 200, edited.text
     # The edited schedule stays armed, instead of the snapshot the create took
     # before its save (weekdays at 09:00, never 23:45).
-    assert scheduler.next_run_at(task_id) == armed_by_edit
+    scheduler = auth_app.state.scheduled_task_scheduler
     armed_at = datetime.fromisoformat(scheduler.next_run_at(task_id))
     assert (armed_at.hour, armed_at.minute) == (23, 45)
-    assert created.json()["next_run_at"] == armed_by_edit
+
+
+async def test_a_cancelled_create_after_its_commit_still_arms_the_task(
+    auth_client, auth_app, monkeypatch
+):
+    """A caller cancelled after the save's commit still leaves the task armed.
+
+    The save settles on a worker, so a cancellation can land after the row has
+    committed but before the route registers it. The route settles the save,
+    arms the committed task, and only then re-raises the cancellation, so an
+    active task is never left without a scheduled job.
+    """
+    store = auth_app.state.scheduled_task_store
+    original_create = store.create
+    entered, release = threading.Event(), threading.Event()
+    saved_ids: list[str] = []
+
+    def create_then_park(**fields):
+        saved = original_create(**fields)
+        saved_ids.append(saved.id)
+        entered.set()
+        assert release.wait(10), "the create's save never resumed after its commit"
+        return saved
+
+    monkeypatch.setattr(store, "create", create_then_park)
+    pending = asyncio.create_task(
+        auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task_id = saved_ids[0]
+        # The row is committed; the caller's cancellation lands on the parked
+        # create without changing what the route owes the committed task.
+        pending.cancel()
+        await asyncio.wait([pending], timeout=0.1)
+        assert not pending.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert store.get(task_id) is not None
+    assert auth_app.state.scheduled_task_scheduler.next_run_at(task_id) is not None
 
 
 @pytest.mark.parametrize(

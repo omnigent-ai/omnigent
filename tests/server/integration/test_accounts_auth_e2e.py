@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from urllib.parse import urlparse
@@ -327,6 +328,49 @@ async def test_login_returns_session_cookie(
         "mark_logged_in",
         "accepts_generation",
     } <= off_loop_account_calls
+
+
+async def test_concurrent_logins_verify_one_password_at_a_time(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent logins never run password verification in parallel.
+
+    Verification moved off the event loop, but its admission stays
+    single-flight — exactly one worker at a time, the concurrency the loop
+    itself ever gave it — so unauthenticated parallel requests cannot
+    multiply the deliberately expensive verification work.
+    """
+    from omnigent.server.routes import accounts_auth as accounts_auth_routes
+
+    original = accounts_auth_routes.verify_password
+    in_flight = threading.Lock()
+    state = {"now": 0, "peak": 0}
+
+    def slow_verify(password: str, password_hash: str) -> None:
+        with in_flight:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+        time.sleep(0.05)
+        try:
+            return original(password, password_hash)
+        finally:
+            with in_flight:
+                state["now"] -= 1
+
+    monkeypatch.setattr(accounts_auth_routes, "verify_password", slow_verify)
+    responses = await asyncio.gather(
+        client.post(
+            "/auth/login",
+            json={"username": _ADMIN_USERNAME, "password": _ADMIN_PASSWORD},
+        ),
+        client.post(
+            "/auth/login",
+            json={"username": _ADMIN_USERNAME, "password": _ADMIN_PASSWORD},
+        ),
+    )
+    assert all(resp.status_code == 200 for resp in responses)
+    assert state["peak"] == 1
 
 
 # ── 3. Login failure ─────────────────────────────────────
