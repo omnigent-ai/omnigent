@@ -93,6 +93,7 @@ export type FeatureKey =
   | "pull_requests_v2"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
+  | "reduced_ui_polling"
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload";
@@ -713,6 +714,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
     }
   }
   return info.features?.[feature] === true;
+}
+
+/** Read the server's polling policy without adding another capability request. */
+export function reducedUiPollingEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
 }
 
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
