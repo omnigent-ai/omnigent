@@ -507,6 +507,47 @@ def test_gateway_databricks_source_rejects_ambient_credentials(
     factory.assert_not_called()
 
 
+def test_gateway_databricks_ambient_blocklist_tracks_sdk_auth_fields() -> None:
+    from databricks.sdk.config import Config
+
+    auth_fields = {
+        "host",
+        "account_id",
+        "workspace_id",
+        "cloud",
+        "discovery_url",
+        "token",
+        "token_audience",
+        "oidc_token_env",
+        "oidc_token_filepath",
+        "username",
+        "password",
+        "client_id",
+        "client_secret",
+        "profile",
+        "config_file",
+        "google_service_account",
+        "google_credentials",
+        "azure_workspace_resource_id",
+        "azure_use_msi",
+        "azure_client_secret",
+        "azure_client_id",
+        "azure_tenant_id",
+        "azure_environment",
+        "databricks_cli_path",
+        "auth_type",
+        "metadata_service_url",
+        "debug_headers",
+    }
+    sdk_auth_env = {
+        descriptor.env
+        for field in auth_fields
+        if (descriptor := vars(Config)[field]).env is not None
+    }
+
+    assert sdk_auth_env <= _DATABRICKS_AMBIENT_AUTH_ENV
+
+
 def test_gateway_databricks_source_rejects_direct_oidc_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

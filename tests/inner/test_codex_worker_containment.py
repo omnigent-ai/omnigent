@@ -549,9 +549,9 @@ def test_egress_setup_rolls_back_before_return(
                     host="api.example.com",
                     scheme="bearer",
                     source=CredentialSourceSpec(
-                        kind="file",
-                        path=str(tmp_path / "model-token"),
-                        refresh_interval_seconds=300,
+                        kind="databricks_profile",
+                        databricks_profile="security-profile",
+                        workspace_host="https://workspace.example.com",
                     ),
                     inject_env=[CODEX_GATEWAY_TOKEN_ENV],
                 )
@@ -594,6 +594,7 @@ def test_egress_setup_rolls_back_before_return(
         assert failure.value is diagnostic
         assert failure.value.__cause__ is None
         prepare_credentials.assert_called_once()
+        assert prepare_credentials.call_args.kwargs["allow_managed_codex_gateway"] is True
     else:
         assert failure.value.__cause__ is diagnostic
         prepare_credentials.assert_not_called()
