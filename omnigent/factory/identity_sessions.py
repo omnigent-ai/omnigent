@@ -442,6 +442,7 @@ async def _start_identity_session(
             project = authorized
             factory.wake_role_sessions(project.id, reset=True, identity_id=snapshot.id)
     if joined is not None:
+        await require_starter_access()
         ready = await ready_joined_role(joined)
         return {
             "object": "project.identity.session",

@@ -2143,6 +2143,7 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
         "manager-agent",
         "capped",
         "revoked-start",
+        "revoked-join",
         "revoked-stop",
         "admin-archive",
         "manager-default-agent",
