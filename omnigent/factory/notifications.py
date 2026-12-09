@@ -20,8 +20,8 @@ events are ``SKIPPED``, so they never fill a page. Worker handoffs become answer
 before delivery and remain retryable until settled. Turns use stable event/session
 keys, so retries after a crash or on another server do not duplicate delivery.
 
-With host sharding, only the holder polls; every pod still scans on its own events.
-Other deployments retain per-pod polling so a responder's owning pod can deliver.
+Scanner election is opt-in; otherwise every pod keeps the existing polling cadence.
+When election is enabled, only the holder polls; every pod still scans its own events.
 Every pass checks the deployment-wide gate before reading the outbox, so a disabled
 worker reads nothing.
 """
@@ -274,7 +274,7 @@ class FactoryNotifications:
         ),
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
-        host_sharded: bool = False,
+        elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
     ) -> None:
         self._runtime = runtime
@@ -282,7 +282,7 @@ class FactoryNotifications:
         self._owner_scope = owner_scope
         self._clock = clock
         self._monotonic = monotonic
-        self._host_sharded = host_sharded
+        self._elect_scanner = elect_scanner
         self._holder = uuid.uuid4().hex
         self._lease_until = 0.0
         self._election_at = 0.0
@@ -348,14 +348,14 @@ class FactoryNotifications:
                     await self._run_owned_pass()
                 else:
                     await self.run_pass()
-                if not self._host_sharded or self._legacy_polling:
+                if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = (
                         DIGEST_POLL_SECONDS
                         if await asyncio.to_thread(self._batch_writes_enabled)
                         else POLL_SECONDS
                     )
             except Exception:
-                if not self._host_sharded or self._legacy_polling:
+                if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
             try:
@@ -400,18 +400,19 @@ class FactoryNotifications:
         return True
 
     async def _background_open(self) -> bool:
-        if await asyncio.to_thread(self._enabled):
+        enabled = await asyncio.to_thread(self._enabled)
+        if enabled and await asyncio.to_thread(self._elect_scanner):
             return True
         # Let the database lease expire, without issuing a write while disabled.
         self._lease_until = self._election_at = 0.0
         self._set_legacy_polling(False)
-        return False
+        return enabled
 
     async def _run_owned_pass(self) -> bool:
-        """Run a timed pass, electing only when host sharding supports remote saves."""
+        """Run a timed pass, electing only while the live deployment policy opts in."""
         if not await self._background_open():
             return False
-        if not self._host_sharded:
+        if not await asyncio.to_thread(self._elect_scanner):
             return await self.run_pass()
         if self._monotonic() < self._election_at:
             return False
