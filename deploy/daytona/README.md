@@ -219,8 +219,12 @@ for example `snapshot: omnigent-host-a1b2c3d`. The snapshot supplies the image
 and resources, so omit `image`, `cpu`, `memory`, and `disk` from the Daytona
 block. When upgrading, register a new snapshot from the new image tag and
 update the configured name for future launches. Daytona deactivates a snapshot
-after two weeks without use; Omnigent reactivates it before the next launch,
-which needs an API key with `write:snapshots`.
+after two weeks without use. By default Omnigent creates directly from the
+snapshot; if it is inactive, reactivate it in Daytona before retrying. To
+enable automatic reactivation, add `daytona_snapshot_reactivation` to the
+server's `OMNIGENT_FEATURES` and grant its API key `write:snapshots`.
+Omnigent then checks once per launch and polls at most once per second while
+waiting. Activation and sandbox creation share a 15-minute budget.
 
 ## Credentials for the sandbox (LLM keys, git tokens)
 

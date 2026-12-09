@@ -1071,6 +1071,7 @@ class ManagedSandboxDeployment:
         dataclass_field(default_factory=dict)
     )
     shutdown_drain_s: float = 0.0
+    daytona_snapshot_reactivation: Callable[[], bool] | None = None
 
     def __post_init__(self) -> None:
         # Enforce the "never empty" invariant the accessors rely on
@@ -4212,6 +4213,9 @@ def build_owner_launcher(
     :returns: A ready launcher.
     """
     launcher = entry.launcher_factory()
+    bind_reactivation = getattr(launcher, "bind_snapshot_reactivation", None)
+    if bind_reactivation is not None and deployment is not None:
+        bind_reactivation(deployment.daytona_snapshot_reactivation)
     # getattr: embedding deployments may inject duck-typed launchers.
     bind_owner = getattr(launcher, "bind_owner", None)
     if bind_owner is not None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
@@ -365,6 +365,8 @@ class _FakeSnapshotState(Enum):
     ACTIVE = "active"
     INACTIVE = "inactive"
     ERROR = "error"
+    BUILD_FAILED = "build_failed"
+    REMOVING = "removing"
 
 
 @dataclass
@@ -378,6 +380,7 @@ class _FakeSnapshot:
 
     state: _FakeSnapshotState
     error_reason: str | None = None
+    name: str = "host-release"
 
 
 @dataclass
@@ -397,16 +400,17 @@ class _FakeSnapshots:
     error_reason: str | None = None
     activate_calls: list[str] = field(default_factory=list)
     activate_raises: Exception | None = None
+    get_count: int = 0
 
     def get(self, name: str) -> _FakeSnapshot:
         """Return the next recorded state for the snapshot."""
-        del name
+        self.get_count += 1
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
-        return _FakeSnapshot(state, self.error_reason)
+        return _FakeSnapshot(state, self.error_reason, name)
 
-    def activate(self, name: str) -> _FakeSnapshot:
+    def activate(self, snapshot: _FakeSnapshot) -> _FakeSnapshot:
         """Record the activation request, or raise the canned refusal."""
-        self.activate_calls.append(name)
+        self.activate_calls.append(snapshot.name)
         if self.activate_raises is not None:
             raise self.activate_raises
         return _FakeSnapshot(_FakeSnapshotState.PENDING)
@@ -675,6 +679,7 @@ def test_provision_from_managed_snapshot(
     )
     assert not create.has_log_callback
     assert fake_daytona.snapshots.activate_calls == []
+    assert fake_daytona.snapshots.get_count == 0
 
 
 @pytest.mark.parametrize(
@@ -704,7 +709,9 @@ def test_provision_activates_an_inactive_snapshot_first(
     ]
     fake_daytona.snapshots.activate_raises = activate_raises
 
-    DaytonaSandboxLauncher(snapshot="host-release").provision("managed")
+    launcher = DaytonaSandboxLauncher(snapshot="host-release")
+    launcher.bind_snapshot_reactivation(lambda: True)
+    launcher.provision("managed")
 
     assert fake_daytona.snapshots.activate_calls == ["host-release"]
     [create] = fake_daytona.create_calls
@@ -736,6 +743,8 @@ class _FakeApiError(Exception):
             "Could not activate Daytona snapshot 'host-release': connection reset",
         ),
         ([_FakeSnapshotState.ERROR], None, "is in state 'error': image pull failed"),
+        ([_FakeSnapshotState.BUILD_FAILED], None, "is in state 'build_failed': image pull failed"),
+        ([_FakeSnapshotState.REMOVING], None, "is in state 'removing': image pull failed"),
         ([_FakeSnapshotState.PENDING], None, "Timed out waiting for Daytona snapshot"),
         ([_FakeSnapshotState.ACTIVE], None, "Timed out waiting for Daytona snapshot"),
     ],
@@ -743,6 +752,8 @@ class _FakeApiError(Exception):
         "activation-refused",
         "activation-failed",
         "failed-state",
+        "build-failed",
+        "removing",
         "never-active",
         "active-too-late",
     ],
@@ -755,17 +766,62 @@ def test_provision_fails_loud_on_an_unusable_snapshot(
     expected: str,
 ) -> None:
     """A snapshot that cannot become active fails the launch with its reason, before any create."""
-    ticks = iter([0.0])
+    now = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        assert seconds == 0.5
+        now += seconds
+
+    ticks = iter([0.0, 0.0])
+    if states == [_FakeSnapshotState.PENDING]:
+        now = 899.5
+    elif states == [_FakeSnapshotState.ACTIVE]:
+        now = 900.0
     monkeypatch.setattr(
-        "omnigent.onboarding.sandboxes.daytona.time.monotonic", lambda: next(ticks, 1e9)
+        "omnigent.onboarding.sandboxes.daytona.time.monotonic", lambda: next(ticks, now)
     )
+    monkeypatch.setattr("omnigent.onboarding.sandboxes.daytona.time.sleep", sleep)
     fake_daytona.snapshots.states = states
     fake_daytona.snapshots.error_reason = "image pull failed"
     fake_daytona.snapshots.activate_raises = activate_raises
 
+    launcher = DaytonaSandboxLauncher(snapshot="host-release")
+    launcher.bind_snapshot_reactivation(lambda: True)
     with pytest.raises(click.ClickException, match=expected):
-        DaytonaSandboxLauncher(snapshot="host-release").provision("managed")
+        launcher.provision("managed")
+    assert fake_daytona.snapshots.get_count == (2 if activate_raises else 1)
     assert fake_daytona.create_calls == []
+
+
+def test_live_disable_stops_snapshot_polling(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.managed_hosts import build_owner_launcher, parse_sandbox_config
+
+    config = parse_sandbox_config(
+        {
+            "provider": "daytona",
+            "server_url": "https://example.com",
+            "daytona": {"snapshot": "host-release"},
+        }
+    )
+    assert config is not None
+    enabled = True
+
+    def disable(_seconds: float) -> None:
+        nonlocal enabled
+        enabled = False
+
+    config = replace(config, daytona_snapshot_reactivation=lambda: enabled)
+    launcher = build_owner_launcher(config.default, config, "owner")
+    fake_daytona.snapshots.states = [_FakeSnapshotState.PENDING, _FakeSnapshotState.ACTIVE]
+    monkeypatch.setattr("omnigent.onboarding.sandboxes.daytona.time.sleep", disable)
+    with pytest.raises(click.ClickException, match="Reactivation disabled"):
+        launcher.provision("managed")
+    assert fake_daytona.snapshots.get_count == 1
+    assert not fake_daytona.snapshots.activate_calls
+    assert not fake_daytona.create_calls
 
 
 def test_provision_outbound_proxy_url_from_server_env(

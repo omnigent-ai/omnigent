@@ -51,7 +51,7 @@ import math
 import os
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, ClassVar, TypedDict
 
 import click
@@ -66,6 +66,7 @@ from omnigent.onboarding.sandboxes.base import (
     resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
+from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -388,6 +389,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         """
         self._image_ref = image
         self._snapshot = snapshot
+        self._snapshot_reactivation_enabled: Callable[[], bool] | None = None
         self._env_names = tuple(env) if env is not None else None
         self._cpu = cpu if cpu is not None else _SANDBOX_CPU
         self._memory = memory if memory is not None else _SANDBOX_MEMORY_GIB
@@ -397,6 +399,10 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self._secrets = dict(secrets) if secrets is not None else None
         self._client: daytona_sdk.Daytona | None = None
         self._sandboxes: dict[str, DaytonaSandbox] = {}
+
+    def bind_snapshot_reactivation(self, enabled: Callable[[], bool] | None) -> None:
+        """Read the deployment's live gate before issuing snapshot requests."""
+        self._snapshot_reactivation_enabled = enabled
 
     def _daytona(self) -> daytona_sdk.Daytona:
         """
@@ -506,7 +512,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         managed-session machinery terminates it. The first creation
         from a given image is slow (Daytona pulls it and builds an
         internal snapshot); later creations reuse the snapshot. An
-        inactive registered snapshot is activated first. With
+        inactive registered snapshot is activated first when reactivation is enabled. With
         secrets or an outbound proxy configured, runners inherit the sandbox's
         proxy and CA variables.
 
@@ -588,16 +594,33 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             snapshot is in a failed state, or it is not active within the
             create timeout.
         """
+        gate = self._snapshot_reactivation_enabled or False
+        if not deployment_gate_enabled(gate, Feature.DAYTONA_SNAPSHOT_REACTIVATION):
+            return _CREATE_TIMEOUT_S
         deadline = time.monotonic() + _CREATE_TIMEOUT_S
+
+        def remaining_budget() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise click.ClickException(f"Timed out waiting for Daytona snapshot '{snapshot}'.")
+            if not deployment_gate_enabled(gate, Feature.DAYTONA_SNAPSHOT_REACTIVATION):
+                raise click.ClickException(
+                    f"Reactivation disabled for Daytona snapshot '{snapshot}'."
+                )
+            return remaining
+
         client = self._daytona()
+        remaining_budget()
         info = client.snapshot.get(snapshot)
         if _snapshot_state(info) == "inactive":
             click.echo(f"  → activating Daytona snapshot '{snapshot}'")
+            remaining_budget()
             try:
-                info = client.snapshot.activate(snapshot)
+                info = client.snapshot.activate(info)
             except Exception as exc:
                 # The SDK leaves this call's API errors unwrapped. A concurrent
                 # launch may have activated the snapshot already.
+                remaining_budget()
                 info = client.snapshot.get(snapshot)
                 if _snapshot_state(info) == "inactive":
                     reason = _api_error_reason(exc)
@@ -612,15 +635,11 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                     f"Daytona snapshot '{snapshot}' is in state {state!r}"
                     f"{f': {reason}' if reason else ''}; it cannot create sandboxes."
                 )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise click.ClickException(
-                    f"Timed out waiting for Daytona snapshot '{snapshot}' to become active "
-                    f"(state: {state!r})."
-                )
+            remaining = remaining_budget()
             if state == "active":
                 return remaining
             time.sleep(min(1.0, remaining))
+            remaining_budget()
             info = client.snapshot.get(snapshot)
 
     def _wait_for_archive(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
