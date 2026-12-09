@@ -1513,7 +1513,12 @@ remove one; viewers open the listed documents but cannot change the list. The
 document opens in an embedded Google editor under each person's own Google
 sign-in and stays loaded while another rail tab is shown. Links to a heading,
 comment or bookmark are not added; **Open in Google Docs** opens the document in
-a new tab. Covered by `web/src/shell/GoogleDocsWorkspacePane.test.tsx`.
+a new tab. A Google Docs link in chat gains **Add to session** for owners and
+editors, or **Open in Docs pane** once it is listed. **Request agent review**
+asks the session's agent to review the open document; while the agent is
+working it explains that the agent is busy instead of queueing. Covered by
+`web/src/shell/GoogleDocsWorkspacePane.test.tsx` and
+`web/src/components/blocks/ChatMarkdown.googleDocs.test.tsx`.
 
 **Desktop browser:** choose **+ → Browser** in the Workspace panel or press
 ⌘/Ctrl+T. Agent browser requests and chat links with in-app opening enabled
