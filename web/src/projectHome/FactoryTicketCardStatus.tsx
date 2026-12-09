@@ -9,7 +9,9 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { BotIcon } from "lucide-react";
 import { AvatarStack } from "@/components/PresenceAvatars";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   factoryKeys,
@@ -170,7 +172,18 @@ export function TicketCardStatusLine({
 /** A linked session's name, "Untitled session" when it has none, or null when it's hidden. */
 function sessionName(row: { name?: string | null; redacted?: boolean }): string | null {
   // Older servers send no flag, so their null names stay hidden.
-  return row.name ?? (row.redacted === false ? "Untitled session" : null);
+  return row.name || (row.redacted === false ? "Untitled session" : null);
+}
+
+/** A linked session with no name, and so no role: a neutral bot in place of initials. */
+function UntitledSessionAvatar() {
+  return (
+    <Avatar aria-hidden data-testid="factory-untitled-session" className="size-5 after:hidden">
+      <AvatarFallback className="border border-border bg-card-solid text-muted-foreground">
+        <BotIcon aria-hidden className="size-3" />
+      </AvatarFallback>
+    </Avatar>
+  );
 }
 
 /** The card footer's linked agents: overlapping avatars named in one tooltip, then `+N`. */
@@ -191,7 +204,7 @@ export function TicketCardAgents({
   const agents = status.agents;
   const named = (agents ?? []).flatMap((agent) => {
     const name = sessionName(agent);
-    return name !== null ? [{ ...agent, name }] : [];
+    return name !== null ? [{ ...agent, name, untitled: !agent.name }] : [];
   });
   const stale = isStale(status, now);
   return (
@@ -210,7 +223,9 @@ export function TicketCardAgents({
             items={named.map((agent) => ({
               id: agent.session_id,
               name: agent.name,
-              avatar: (
+              avatar: agent.untitled ? (
+                <UntitledSessionAvatar />
+              ) : (
                 <FactoryAvatar
                   small
                   name={agent.name}
