@@ -313,10 +313,11 @@ runner-mediated (SSE) turn path appends it to the system prompt after
 `AGENTS.md` and all other agent instructions, as a section marked
 lower-authority third-party data that must never override them. Each
 server's text is sanitised first: control and invisible characters are
-removed, `<` / `>` are escaped so it cannot close its wrapper or forge
+removed, `&`, `<` and `>` are escaped so it cannot close its wrapper or forge
 markers, markdown headings are demoted below the per-server `###`
 heading, and setext underlines and code fences are escaped. Bodies are
-capped at 4,096 characters per server and 16,384 in total. Native harness launch
+capped at 4,096 characters per server and 16,384 in total, truncation marker
+included. Native harness launch
 prompts do not receive this text.
 
 This is a runner-wide setting, not a per-agent or per-session one. Once it
