@@ -174,7 +174,7 @@ import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/ca
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import { holdsInitialDraft, isTempConvId, useChatStore } from "@/store/chatStore";
-import { useSessionTasksActions } from "@/store/sessionTasksActions";
+import { tasksRequestSelectsTab, useSessionTasksActions } from "@/store/sessionTasksActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
 import { subagentTabId } from "@/lib/subagentTabs";
@@ -2723,7 +2723,8 @@ function AppShellImpl() {
     if (tasksTabToOpen === null || tasksTabToOpen !== conversationId) return;
     const requestedBy = useSessionTasksActions.getState().tasksTabRequestedBy;
     useSessionTasksActions.setState({ tasksTabToOpen: null, tasksTabRequestedBy: "click" });
-    if (!railTabsAvailable.tasks) return;
+    if (!railTabsAvailable.tasks || !tasksRequestSelectsTab(requestedBy, tabsModeRef.current))
+      return;
     if (isMobileViewport()) {
       // Only a click opens the phone drawer; automatic requests would cover the chat.
       if (requestedBy !== "click") return;

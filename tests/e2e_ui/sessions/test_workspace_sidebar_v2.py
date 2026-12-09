@@ -37,6 +37,7 @@ from playwright.sync_api import Locator, Page, Request, Route, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.pull_request_ui import open_session_pull_requests
 from tests._helpers.server_runner import server_runner
+from tests.e2e_ui.chat.test_tasks_preview import _PLAN, _publish_todos
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
 from tests.e2e_ui.files.test_file_autosave import (
     _cleanup_session_workdir,
@@ -44,6 +45,7 @@ from tests.e2e_ui.files.test_file_autosave import (
     _wait_for_persisted,
 )
 from tests.e2e_ui.github.test_github_tab import _PR_NUMBER, _stub_github
+from tests.e2e_ui.shells.test_panes_view import _capture_both_schemes
 
 _VIEWPORTS = {
     "desktop": {"width": 1440, "height": 900},
@@ -1208,3 +1210,57 @@ def test_diff_file_link_opens_its_diff_in_diffs(
     expect(sidebar.get_by_text("edited for the link")).to_be_visible(timeout=30_000)
     # The link is handed to the tab, so a reload doesn't open it again.
     expect(page).not_to_have_url(re.compile(r"[?&](?:file|diff)="))
+
+
+# Records the tabs sidebar's selected tab on every frame, until stopped.
+_RECORD_SELECTED_TAB = """() => {
+  window.__selectedTabs = [];
+  window.__recording = true;
+  const sample = () => {
+    if (!window.__recording) return;
+    const sidebar = document.querySelector('aside[aria-label="Workspace"]');
+    const tab = sidebar?.querySelector('[role="tab"][aria-selected="true"]');
+    window.__selectedTabs.push(tab?.textContent?.trim() ?? null);
+    requestAnimationFrame(sample);
+  };
+  requestAnimationFrame(sample);
+}"""
+
+
+def test_switching_back_to_a_session_with_tasks_keeps_its_own_tab(
+    page: Page, seeded_session_pair: tuple[str, str, str]
+) -> None:
+    """A session with tasks keeps the tab its sidebar last showed when you switch back to it;
+    the switch doesn't select Tasks or move the keyboard into the sidebar."""
+    base_url, tasks_id, other_id = seeded_session_pair
+    _publish_todos(base_url, tasks_id, _PLAN)
+    _set_flag(page, True)
+    _open_session(page, base_url, tasks_id, "desktop")
+    expect(page.get_by_test_id("tasks-preview")).to_be_visible(timeout=30_000)
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    _open_app(page, sidebar, "Files")
+    expect(sidebar.get_by_role("tab", selected=True)).to_contain_text("Files", timeout=10_000)
+    _capture_both_schemes(page, "tasks-session-on-files")
+
+    page.locator(f'a[href$="/c/{other_id}"]').first.click()
+    expect(page).to_have_url(re.compile(f"/c/{other_id}"), timeout=30_000)
+    expect(page.get_by_test_id("tasks-preview")).to_have_count(0, timeout=30_000)
+
+    page.evaluate(_RECORD_SELECTED_TAB)
+    row = page.locator(f'a[href$="/c/{tasks_id}"]').first
+    row.click()
+    expect(page).to_have_url(re.compile(f"/c/{tasks_id}"), timeout=30_000)
+    expect(page.get_by_test_id("tasks-preview")).to_be_visible(timeout=30_000)
+    # Keep sampling well past the moment the session's tasks are known.
+    sampled = page.evaluate("window.__selectedTabs.length")
+    page.wait_for_function(f"window.__selectedTabs.length >= {sampled + 60}", timeout=30_000)
+    page.evaluate("window.__recording = false")
+    selected = page.evaluate("window.__selectedTabs")
+    _capture_both_schemes(page, "tasks-session-after-switch")
+    assert not [name for name in selected if name and name.startswith("Tasks")], selected
+    expect(sidebar.get_by_role("tab", selected=True)).to_contain_text("Files")
+    assert not page.evaluate(
+        "document.querySelector('aside[aria-label=\"Workspace\"]')"
+        "?.contains(document.activeElement) ?? false"
+    )

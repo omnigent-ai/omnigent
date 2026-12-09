@@ -234,7 +234,11 @@ import { LEVEL_READ } from "@/lib/permissionsApi";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
 import { TEMP_CONV_ID_PREFIX } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
-import { openTasksTab, showTasksTabBesideChat } from "@/store/sessionTasksActions";
+import {
+  openTasksTab,
+  showTasksTabBesideChat,
+  useSessionTasksActions,
+} from "@/store/sessionTasksActions";
 import { AppShell } from "./AppShell";
 import { setSplitOnScreen } from "./chatPaneToolbarHost";
 import { FileViewerContext, useOpenGithubTab, useShowPullRequests } from "./FileViewerContext";
@@ -656,8 +660,25 @@ describe("workspace_sidebar_v2", () => {
     expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
   });
 
+  it("keeps the session's own tab when a session with tasks opens", async () => {
+    const initialChatState = useChatStore.getState();
+    useChatStore.setState({
+      todos: [{ content: "Only item", status: "pending", activeForm: "" }],
+    });
+    onTestFinished(() => useChatStore.setState(initialChatState));
+    setViewport(DESKTOP);
+    renderShell(withFlag(true));
+    vi.mocked(workspaceTabsSessions.openWorkspacePage).mockClear();
+
+    act(() => showTasksTabBesideChat("conv_ws", "session-open"));
+
+    // The request is spent, and the tabs sidebar never asked to show Tasks.
+    await waitFor(() => expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull());
+    expect(workspaceTabsSessions.openWorkspacePage).not.toHaveBeenCalledWith("conv_ws", "tasks");
+  });
+
   it.each([
-    ["keeps it collapsed when the session opens", "session-open", "Expand right panel"],
+    ["reveals it for the agent's first plan", "first-plan", "Collapse right panel"],
     ["reveals it for a click", "click", "Collapse right panel"],
   ] as const)(
     "shows the Tasks page in a collapsed sidebar, and %s",
