@@ -83,6 +83,7 @@ from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
+from tests._helpers.native_bridge import write_dead_owner_marker
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
 
 
@@ -17692,7 +17693,9 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("conv_owner", workspace=tmp_path)
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").splitlines()[0] == str(
+        os.getpid()
+    )
 
 
 def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
@@ -17706,11 +17709,9 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     root.mkdir(parents=True)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", root)
 
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / "owner.pid").write_text(str(dead.pid), encoding="utf-8")
+    write_dead_owner_marker(dead_dir / "owner.pid")
 
     live_dir = root / "liveowner"
     live_dir.mkdir()

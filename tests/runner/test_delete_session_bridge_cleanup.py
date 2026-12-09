@@ -70,6 +70,7 @@ from omnigent.harnesses.qwen_native.bridge import (
 from omnigent.inner.native_attachments import attachment_cache_dir, materialize_attachment
 from omnigent.runner import create_runner_app
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests._helpers.native_bridge import isolate_native_bridge_roots
 from tests.runner.conftest import _runner_client
 from tests.runner.helpers import NullServerClient
 
@@ -90,6 +91,12 @@ BRIDGE_DIR_RESOLVERS: dict[str, Callable[[str], Path]] = {
     "pi": pi_bridge_dir,
     "qwen": qwen_bridge_dir,
 }
+
+
+@pytest.fixture(autouse=True)
+def isolated_bridge_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep teardown tests inside their own bridge roots for every native harness."""
+    isolate_native_bridge_roots(tmp_path / "native-bridges", monkeypatch)
 
 
 @pytest.fixture
@@ -153,7 +160,8 @@ async def test_cleanup_resources_removes_native_bridge_dir(
     # Materialize the token-bearing dir the harness would have left behind.
     if bridge_present:
         bridge_dir.mkdir(parents=True, exist_ok=True)
-        (bridge_dir / "bridge.json").write_text("{}")
+        record = {"active_session_id": session_id} if family == "claude" else {}
+        (bridge_dir / "bridge.json").write_text(json.dumps(record))
     cached = materialize_attachment(
         {
             "type": "input_file",
@@ -171,6 +179,19 @@ async def test_cleanup_resources_removes_native_bridge_dir(
         f"{family} bridge dir must be deleted on the real /resources path"
     )
     assert not attachment_cache_dir(bridge_dir).exists()
+
+
+async def test_cleanup_absent_bridges_creates_no_roots(
+    client: httpx.AsyncClient, tmp_path: Path
+) -> None:
+    # Empty deletes must not accumulate persistent locks across unused harness roots.
+    bridge_roots = tmp_path / "native-bridges"
+    assert not bridge_roots.exists()
+
+    resp = await client.delete("/v1/sessions/absent-session/resources")
+
+    assert resp.status_code == 200
+    assert not bridge_roots.exists(), "absent bridges must not create roots or lock files"
 
 
 # ── #3728: spec-fill generation guard ───────────────────────────────────────
