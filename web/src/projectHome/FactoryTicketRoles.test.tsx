@@ -1,4 +1,4 @@
-// Guards card freshness, late-frame isolation, and read denials across optimistic cache writes.
+// Guards card freshness, late-frame isolation, and denials across cache writes and superseded GETs.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -440,6 +440,90 @@ it("keeps file context denied through optimistic mute and rollback until a GET s
   expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
   fireEvent.click(await screen.findByRole("button", { name: "Implementation" }));
   expect(screen.getByLabelText("Location")).toHaveTextContent("/c/denied-session?file=login.py");
+  view.unmount();
+  client.clear();
+});
+
+// A cancelled GET can finish after a newer denial and strand the panel and poll.
+it("ignores a cancelled older success after a newer denial and keeps polling", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("WebSocket", CardSocket);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const id = "card-session";
+  const key = ["conversation-backfill", id];
+  const row = {
+    id,
+    object: "conversation",
+    title: "Cached session",
+    created_at: 1,
+    updated_at: 1,
+    labels: {},
+    permission_level: 100,
+    status: "idle",
+  };
+  client.setQueryData(key, row, { updatedAt: 0 });
+  client.setQueryData(["conversations", "", false], {
+    pages: [{ data: [row], first_id: id, last_id: id, has_more: false }],
+    pageParams: [undefined],
+  });
+  let reads = 0;
+  let finishOld!: (response: Response) => void;
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (url.pathname !== `/v1/sessions/${id}`) return new Response("{}");
+    reads++;
+    if (reads === 1) {
+      return new Promise<Response>((resolve) => {
+        finishOld = resolve;
+      });
+    }
+    return new Response("{}", { status: 403 });
+  });
+  function App() {
+    return (
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/projects/Demo"]}>
+          <SessionUpdatesProvider>
+            <Readable />
+          </SessionUpdatesProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+  }
+  const view = render(<App />);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  expect(reads).toBe(1);
+  const socket = CardSocket.instances.at(-1)!;
+  await act(async () => {
+    await client.cancelQueries({ queryKey: key });
+    await client.refetchQueries({ queryKey: key });
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(reads).toBe(2);
+  expect(client.getQueryState(key)?.error?.message).toMatch(/^403/);
+  await act(async () => {
+    finishOld(new Response(JSON.stringify(row)));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  view.rerender(<App />);
+  expect(client.getQueryState(key)?.error?.message).toMatch(/^403/);
+  expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  await act(async () => {
+    // A normal cache patch clears the query error, but cannot authorize reads.
+    socket.open();
+    socket.emit({ type: "snapshot", items: [{ ...row, status: "running" }] });
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(client.getQueryState(key)?.error).toBeNull();
+  expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  const beforeFallback = reads;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_010);
+  });
+  expect(reads).toBe(beforeFallback + 1);
+  expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
   view.unmount();
   client.clear();
 });

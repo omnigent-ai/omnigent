@@ -11,6 +11,7 @@ import { findCachedListRow, LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache"
 
 // Only GET outcomes establish readability; optimistic row writes cannot change it.
 const sessionReadOutcomes = new WeakMap<object, boolean>();
+const sessionReadGenerations = new WeakMap<object, number>();
 
 export function sessionReadSucceeded(queryClient: QueryClient, id: string | null): boolean {
   const query = queryClient
@@ -34,14 +35,21 @@ export async function fetchConversationById(
   const query = queryClient
     ?.getQueryCache()
     .find({ queryKey: ["conversation-backfill", id], exact: true });
+  const generation = query ? (sessionReadGenerations.get(query) ?? 0) + 1 : 0;
+  if (query) sessionReadGenerations.set(query, generation);
+  const recordOutcome = (readable: boolean) => {
+    if (query && sessionReadGenerations.get(query) === generation) {
+      sessionReadOutcomes.set(query, readable);
+    }
+  };
   const params = new URLSearchParams({ include_items: "false", include_usage: "false" });
   const readMarker = muteReadMarker();
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}?${params}`);
-  if (query && [401, 403, 404].includes(res.status)) sessionReadOutcomes.set(query, false);
+  if ([401, 403, 404].includes(res.status)) recordOutcome(false);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const wire = await res.json();
-  if (query) sessionReadOutcomes.set(query, true);
+  recordOutcome(true);
   // This row can be the only way the session enters client state, and
   // session-scoped requests key their replica off the host map.
   setSessionHost(wire.id, sessionRoutingHostId(wire.host_id, wire.labels));
