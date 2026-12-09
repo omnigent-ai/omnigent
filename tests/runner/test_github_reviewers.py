@@ -159,6 +159,11 @@ def _assert_reviewer_fields(argv: list[str]) -> None:
     assert "labels" in fields
 
 
+def _assert_size_fields(argv: list[str]) -> None:
+    fields = argv[argv.index("--json") + 1].split(",")
+    assert {"additions", "deletions", "changedFiles", "updatedAt"} <= set(fields)
+
+
 def test_workspace_info_shapes_reviewers_with_conversation_read() -> None:
     data = _pr_data()
     gh_calls: list[list[str]] = []
@@ -186,6 +191,7 @@ def test_workspace_info_shapes_reviewers_with_conversation_read() -> None:
     assert {key: payload["pr"][key] for key in _SIZE_KEYS} == _PR_SIZE
     assert len(gh_calls) == 2
     _assert_reviewer_fields(gh_calls[0])
+    _assert_size_fields(gh_calls[0])
     assert gh_calls[1][:4] == ["api", "--hostname", "github.com", "graphql"]
     list_accounts.assert_not_called()
 
@@ -227,6 +233,7 @@ def test_reference_info_shapes_reviewers_with_conversation_read() -> None:
     assert {key: payload["pr"][key] for key in _SIZE_KEYS} == _PR_SIZE
     assert len(gh_calls) == 2
     _assert_reviewer_fields(gh_calls[0])
+    _assert_size_fields(gh_calls[0])
     assert gh_calls[1][:4] == ["api", "--hostname", "github.com", "graphql"]
     fields = gh_calls[0][gh_calls[0].index("--json") + 1].split(",")
     assert {"headRefOid", "baseRefOid"}.issubset(fields)

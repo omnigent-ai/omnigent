@@ -7,10 +7,11 @@ import {
   listStatsReaderKey,
   usePullRequestListStats,
   withKnownStats,
+  withReportedStats,
 } from "@/hooks/usePullRequestListStats";
 import { githubCooldownKey, githubCooldowns } from "@/lib/githubCooldown";
 import { githubReadBudgets } from "@/lib/githubReadBudget";
-import { reportedListStats, type PullRequestListStatsTarget } from "@/lib/pullRequestListStats";
+import type { PullRequestListStatsTarget } from "@/lib/pullRequestListStats";
 
 const ENTRY = {
   repository: "acme/app",
@@ -159,6 +160,55 @@ describe("usePullRequestListStats gaps", () => {
   });
 });
 
+describe("withReportedStats", () => {
+  const stats = (additions: number) => ({
+    additions,
+    deletions: 1,
+    changedFiles: undefined,
+    updatedAt: 1_000,
+    headSha: undefined,
+    dispatchedAt: 0,
+    extended: false,
+  });
+  const read = (
+    status: "loading" | "ready" | "failed" | "unsupported",
+    byUrl = new Map<string, ReturnType<typeof stats>>(),
+  ) => ({ status, byUrl, gaps: new Map() });
+
+  it("shows the rows that answered, but sorts only once every row has stats", () => {
+    const one = withReportedStats(read("loading"), new Map([["a", stats(120)]]), ["a", "b"]);
+    expect(one.byUrl.get("a")?.additions).toBe(120);
+    // Sorting a mostly empty list would move rows as each one answers.
+    expect(one.status).toBe("loading");
+    const all = withReportedStats(
+      read("loading"),
+      new Map([
+        ["a", stats(120)],
+        ["b", stats(3)],
+      ]),
+      ["a", "b"],
+    );
+    expect(all.status).toBe("ready");
+  });
+
+  it("keeps a failed read failed, and the stats read's answer over a row's own", () => {
+    const reported = new Map([["a", stats(120)]]);
+    expect(withReportedStats(read("failed"), reported, ["a"]).status).toBe("failed");
+    const answered = withReportedStats(read("ready", new Map([["a", stats(121)]])), reported, [
+      "a",
+    ]);
+    expect(answered.byUrl.get("a")?.additions).toBe(121);
+  });
+
+  it("lets a row's own fresh read win over the caller's earlier stats", () => {
+    const merged = withKnownStats(
+      withReportedStats(read("unsupported"), new Map([["a", stats(120)]]), ["a"]),
+      new Map([["a", stats(5)]]),
+    );
+    expect(merged.byUrl.get("a")?.additions).toBe(120);
+  });
+});
+
 describe("withKnownStats", () => {
   const known = (additions: number, dispatchedAt = 0) => ({
     additions,
@@ -168,25 +218,6 @@ describe("withKnownStats", () => {
     headSha: undefined,
     dispatchedAt,
     extended: false,
-  });
-
-  it("shows a row's own PR read's stats until the stats read answers, which wins", () => {
-    const fromPullRequest = reportedListStats(
-      [{ url: "a", pr: { additions: 120, deletions: 7, updated_at: null }, readAt: 0 }],
-      undefined,
-    );
-    const pending = withKnownStats(
-      { status: "loading", byUrl: new Map(), gaps: new Map() },
-      fromPullRequest,
-    );
-    // The rows can sort by size as soon as their own reads answer.
-    expect(pending.status).toBe("ready");
-    expect(pending.byUrl.get("a")?.additions).toBe(120);
-    const answered = withKnownStats(
-      { status: "ready", byUrl: new Map([["a", known(121)]]), gaps: new Map() },
-      fromPullRequest,
-    );
-    expect(answered.byUrl.get("a")?.additions).toBe(121);
   });
 
   it("fills rows no read answered, so the size and update-time orders work", () => {

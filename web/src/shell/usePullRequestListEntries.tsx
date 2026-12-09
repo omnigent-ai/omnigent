@@ -38,6 +38,7 @@ import { useMergeReadiness } from "@/hooks/useMergeReadiness";
 import {
   usePullRequestListStats,
   withKnownStats,
+  withReportedStats,
   type PullRequestListStatsResult,
 } from "@/hooks/usePullRequestListStats";
 import { RunnerOfflineError } from "@/lib/workspaceReadErrors";
@@ -469,7 +470,7 @@ export function usePullRequestListEntries(
     idlePaced: showsReadAges,
   });
   // A row's own PR read carries its diff size and update time on newer hosts, so they show
-  // as the row answers, before the stats read does.
+  // as the row answers, before the stats read does. Both are fresher than the caller's.
   const reportedStats = useMemo(
     () =>
       reportedListStats(
@@ -478,11 +479,21 @@ export function usePullRequestListEntries(
           pr,
           readAt: info?.dataUpdatedAt ?? 0,
         })),
+      ),
+    [live],
+  );
+  const stats = useMemo(
+    () =>
+      withKnownStats(
+        withReportedStats(
+          readStats,
+          reportedStats,
+          live.map(({ association }) => association.url),
+        ),
         knownStats,
       ),
-    [live, knownStats],
+    [readStats, reportedStats, live, knownStats],
   );
-  const stats = useMemo(() => withKnownStats(readStats, reportedStats), [readStats, reportedStats]);
   // Laid out where a shell bridge reads them, or the session's host does.
   const statsColumns = pullRequestListStatsDisplayed() || hostReadsStats;
   const statsServices = useMemo(

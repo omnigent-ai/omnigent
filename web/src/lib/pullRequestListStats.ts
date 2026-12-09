@@ -200,20 +200,15 @@ export function pullRequestReportedListStats(
   return reported ? stats : undefined;
 }
 
-/**
- * The stats rows already have before the list's stats read answers: each row's from its PR's
- * own read, then `known`, the caller's, which win. The stats read wins over both once it does.
- */
+/** Each row's stats from its PR's own read, by URL, where the read reports them. */
 export function reportedListStats(
   rows: readonly { url: string; pr: PullRequestReportedStats | undefined; readAt: number }[],
-  known: ReadonlyMap<string, PullRequestListStats> | undefined,
 ): Map<string, PullRequestListStats> {
   const byUrl = new Map<string, PullRequestListStats>();
   for (const { url, pr, readAt } of rows) {
     const reported = pr && pullRequestReportedListStats(pr, readAt);
     if (reported) byUrl.set(url, reported);
   }
-  for (const [url, stats] of known ?? []) byUrl.set(url, stats);
   return byUrl;
 }
 
