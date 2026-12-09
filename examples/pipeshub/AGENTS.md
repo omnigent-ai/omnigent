@@ -29,5 +29,5 @@ has connected).
 Personal access tokens last the 7, 30, 90 or 365 days picked when they were
 made (30 by default), and can be revoked at any time. If PipesHub tools stop
 working mid-project, the token has most likely expired or been revoked — the
-user can check under Workspace settings → Developer settings → Personal access
+user can check under Personal settings → Developer settings → Personal access
 tokens.

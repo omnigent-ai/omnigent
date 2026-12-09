@@ -12,7 +12,7 @@ transport: http
 url: ${PIPESHUB_MCP_URL}
 
 headers:
-  # Mint this from PipesHub: Workspace settings → Developer settings →
+  # Mint this from PipesHub: Personal settings → Developer settings →
   # Personal access tokens → New token. Runs as you, so results respect your own
   # per-user permissions (unlike an OAuth app's client-credentials flow).
   Authorization: "Bearer ${PIPESHUB_MCP_TOKEN}"
@@ -23,4 +23,6 @@ headers:
 # pipeshub_get_record_content, pipeshub_sources and others) and, when you have
 # an indexed code repository, the experimental pipeshub_code_* tools.
 # pipeshub_chat needs the conversation:chat scope as well.
-# To expose only some, add e.g. `tools: [pipeshub_search, pipeshub_get_record_content]`.
+# To expose only some, list them, e.g. `tools: [pipeshub_search,
+# pipeshub_get_record_content, pipeshub_show_citations]` (the server asks for
+# pipeshub_show_citations before the answer, to cite the passages used).

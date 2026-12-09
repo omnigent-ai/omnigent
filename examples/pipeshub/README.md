@@ -23,7 +23,7 @@ pipeshub/
 ## Prerequisites
 
 - A PipesHub deployment you have access to.
-- A **personal access token**: in PipesHub, go to Workspace settings →
+- A **personal access token**: in PipesHub, go to Personal settings →
   Developer settings → Personal access tokens → New token. Pick an expiry (7,
   30, 90 or 365 days; 30 by default) and keep the default scopes, which cover
   searching and reading records and, if you have an indexed code repository,
@@ -90,7 +90,7 @@ agent's instructions tell it to say it has no PipesHub access rather than
 answer from its own training data. The reason is in the runner log:
 `omnigent debug logs` shows a `runner mcp connect failed ... server=pipeshub`
 line with the error. An expired or revoked token is the most common cause, so
-check Workspace settings → Developer settings → Personal access tokens before
+check Personal settings → Developer settings → Personal access tokens before
 assuming the deployment itself is down.
 
 If the session connects but a PipesHub tool you expected is missing, the token
