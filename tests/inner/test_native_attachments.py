@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib
+import json
 import logging
 import re
 from pathlib import Path
@@ -19,6 +20,7 @@ from omnigent.inner.native_attachments import (
     UNRESOLVED_ATTACHMENT_MARKER_PATTERN,
     DataUri,
     attachment_cache_dir,
+    attachment_cache_owner_path,
     attachment_reference_line,
     codex_resize_metadata_path,
     decode_data_uri,
@@ -238,7 +240,10 @@ def test_unresolved_attachment_marker_sanitizes_bracketed_names() -> None:
     assert re.fullmatch(UNRESOLVED_ATTACHMENT_MARKER_PATTERN, multiline)
 
 
-def test_materialize_attachment_reuses_identical_existing_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("filename", ["photo.png", ".bridge-owner.json"])
+def test_materialize_attachment_reuses_identical_existing_file(
+    tmp_path: Path, filename: str
+) -> None:
     """
     Re-materializing identical bytes returns the existing file.
 
@@ -247,20 +252,23 @@ def test_materialize_attachment_reuses_identical_existing_file(tmp_path: Path) -
     copy per resume. Different bytes under the same name still get a
     fresh suffixed path.
     """
-    block = {"type": "input_image", "image_url": _PNG_DATA_URI, "filename": "photo.png"}
+    block = {"type": "input_image", "image_url": _PNG_DATA_URI, "filename": filename}
     other_payload = base64.b64encode(b"other-bytes").decode()
     other = {
         "type": "input_image",
         "image_url": f"data:image/png;base64,{other_payload}",
-        "filename": "photo.png",
+        "filename": filename,
     }
 
     first = materialize_attachment(block, tmp_path)
+    # A pre-upgrade attachment must survive later ownership metadata writes.
+    (tmp_path / "bridge.json").write_text(json.dumps({"active_session_id": "own"}))
     second = materialize_attachment(block, tmp_path)
     third = materialize_attachment(other, tmp_path)
 
     assert first is not None
     assert second == first
+    assert first.read_bytes() == base64.b64decode(_PNG_DATA_URI.split(",", 1)[1])
     assert third is not None and third != first
     assert len(list((attachment_cache_dir(tmp_path)).iterdir())) == 2
 
@@ -448,8 +456,21 @@ def test_attachment_cache_isolates_sessions_and_leaves_git_workspace_clean(
     workspace.mkdir()
     subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
     monkeypatch.chdir(workspace)
-    first = materialize_attachment(_zip_block(), tmp_path / "claude-native" / "session")
-    second = materialize_attachment(_zip_block(), tmp_path / "codex-native" / "session")
+    bridges = [tmp_path / family / "session" for family in ("claude-native", "codex-native")]
+    for directory in bridges:
+        directory.mkdir(parents=True)
+        # Native MCP configs carry a token; non-Claude session identity lives in state.
+        payload = (
+            {"active_session_id": "own", "conversation_id": "predecessor", "token": "secret"}
+            if directory.parent.name == "claude-native"
+            else {"token": "secret"}
+        )
+        (directory / "bridge.json").write_text(json.dumps(payload))
+        (directory / "state.json").write_text(json.dumps({"session_id": "own"}))
+    first, second = [materialize_attachment(_zip_block(), directory) for directory in bridges]
+    for directory in bridges:
+        claim = attachment_cache_owner_path(attachment_cache_dir(directory))
+        assert json.loads(claim.read_text()) == {"session_id": "own"}
 
     assert first is not None and second is not None
     assert first != second

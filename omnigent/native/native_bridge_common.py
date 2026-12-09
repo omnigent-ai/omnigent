@@ -204,7 +204,7 @@ def prune_orphaned_dirs(
     """
     if not bridge_root.exists():
         return 0
-    from omnigent.inner.native_attachments import attachment_cache_dir
+    from omnigent.inner.native_attachments import attachment_cache_dir, attachment_cache_owner_path
     from omnigent.inner.terminal import _process_alive
 
     pruned = 0
@@ -257,6 +257,9 @@ def prune_orphaned_dirs(
             shutil.rmtree(entry, ignore_errors=True)
             if not entry.exists():
                 shutil.rmtree(cache_dir, ignore_errors=True)
+                if not cache_dir.exists():
+                    with contextlib.suppress(OSError):
+                        attachment_cache_owner_path(cache_dir).unlink(missing_ok=True)
             pruned += 1
     return pruned
 

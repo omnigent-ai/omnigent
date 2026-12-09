@@ -19,6 +19,7 @@ import binascii
 import contextlib
 import errno
 import hashlib
+import json
 import logging
 import mimetypes
 import os
@@ -35,6 +36,10 @@ from typing import Any, Literal
 import httpx
 
 from omnigent.debug_logging import debug_event
+from omnigent.native.native_bridge_common import (
+    bridge_dir_preparation_lock,
+    read_bridge_session_id,
+)
 from omnigent.process_logging import data_dir
 
 _logger = logging.getLogger(__name__)
@@ -302,6 +307,35 @@ def attachment_cache_dir(bridge_dir: Path) -> Path:
     return data_dir().resolve() / "attachments" / key
 
 
+def attachment_cache_owner_path(cache_dir: Path) -> Path:
+    """Keep ownership outside the namespace of uploaded attachment filenames."""
+    return cache_dir.with_name(f"{cache_dir.name}.owner.json")
+
+
+def _write_attachment_cache_owner(bridge_dir: Path, cache_dir: Path, dir_fd: int) -> None:
+    """Keep session ownership beside attachments when their temporary bridge vanishes."""
+    session_id = read_bridge_session_id(bridge_dir)
+    if session_id is None:
+        return
+    root_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    temporary = f".owner-{uuid.uuid4().hex}.tmp"
+    try:
+        claim = json.dumps({"session_id": session_id}).encode("utf-8")
+        if _create_no_follow(root_fd, temporary, claim) == "placed":
+            os.replace(
+                temporary,
+                attachment_cache_owner_path(cache_dir).name,
+                src_dir_fd=root_fd,
+                dst_dir_fd=root_fd,
+            )
+    finally:
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
+
+
 def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Path | None:
     """
     Decode an attachment into the session's cache outside the working directory.
@@ -327,39 +361,50 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
         return None
 
     attachments_dir = attachment_cache_dir(bridge_dir)
+    # Cache publication and cleanup share this lock; neither nests a bridge lock.
     try:
-        attachments_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        root_fd = os.open(attachments_dir.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(attachments_dir.name, mode=0o700, dir_fd=root_fd)
-            dir_fd = os.open(
-                attachments_dir.name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=root_fd,
-            )
-        finally:
-            os.close(root_fd)
-    except OSError:
-        _logger.warning("Refusing to materialize into %s", attachments_dir, exc_info=True)
-        return None
-    try:
-        stem, suffix = os.path.splitext(filename)
-        digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
-        for name in (filename, f"{stem}_{digest}{suffix}"):
-            outcome = _place_no_follow(dir_fd, name, raw_bytes)
-            if outcome == "symlink":
-                _logger.warning("Refusing to write through symlink %s", attachments_dir / name)
+        with bridge_dir_preparation_lock(attachments_dir):
+            try:
+                attachments_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                root_fd = os.open(
+                    attachments_dir.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                )
+                try:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(attachments_dir.name, mode=0o700, dir_fd=root_fd)
+                    dir_fd = os.open(
+                        attachments_dir.name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=root_fd,
+                    )
+                finally:
+                    os.close(root_fd)
+            except OSError:
+                _logger.warning("Refusing to materialize into %s", attachments_dir, exc_info=True)
                 return None
-            if outcome == "placed":
-                return attachments_dir / name
-        _logger.warning("Attachment names for %s already hold other content", filename)
-        return None
+            try:
+                _write_attachment_cache_owner(bridge_dir, attachments_dir, dir_fd)
+                stem, suffix = os.path.splitext(filename)
+                digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+                for name in (filename, f"{stem}_{digest}{suffix}"):
+                    outcome = _place_no_follow(dir_fd, name, raw_bytes)
+                    if outcome == "symlink":
+                        _logger.warning(
+                            "Refusing to write through symlink %s", attachments_dir / name
+                        )
+                        return None
+                    if outcome == "placed":
+                        return attachments_dir / name
+                _logger.warning("Attachment names for %s already hold other content", filename)
+                return None
+            except OSError:
+                _logger.warning("Failed to materialize attachment %s", filename, exc_info=True)
+                return None
+            finally:
+                os.close(dir_fd)
     except OSError:
-        _logger.warning("Failed to materialize attachment %s", filename, exc_info=True)
+        _logger.warning("Failed to lock attachment cache %s", attachments_dir, exc_info=True)
         return None
-    finally:
-        os.close(dir_fd)
 
 
 def _decode_attachment_block(block: Mapping[str, object]) -> tuple[bytes, str] | None:

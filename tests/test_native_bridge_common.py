@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib
+import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from omnigent.inner.native_attachments import (
@@ -16,7 +22,7 @@ from omnigent.inner.native_attachments import (
     materialize_attachment,
 )
 from omnigent.native import native_bridge_common, owner_claim
-from tests._helpers.native_bridge import write_dead_owner_marker
+from tests._helpers.native_bridge import isolate_native_bridge_roots, write_dead_owner_marker
 
 
 def test_write_owner_pid_marker_records_current_pid(tmp_path: Path) -> None:
@@ -512,3 +518,139 @@ def test_sweep_qualified_and_legacy_ownership_grid(tmp_path: Path) -> None:
     }
     assert pruned == 7 - len(expected)
     assert {p.name for p in root.iterdir() if p.is_dir() and p.name != ".locks"} == expected
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "antigravity", "opencode"])
+@pytest.mark.parametrize(
+    ("record_owner", "rotated", "bridge_missing", "cache_claim", "removed"),
+    [
+        ("own", True, False, True, True),
+        ("other", True, False, True, False),
+        ("other", False, False, True, False),
+        (None, True, False, True, False),
+        (None, False, False, True, True),
+        ("unreadable", False, False, True, False),
+        ("own", True, True, True, True),
+        ("other", True, True, True, False),
+        ("other", False, True, True, False),
+        ("own", True, True, False, False),
+        ("successor-race", True, True, True, False),
+    ],
+)
+async def test_session_cleanup_ownership_grid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    record_owner: str | None,
+    rotated: bool,
+    bridge_missing: bool,
+    cache_claim: bool,
+    removed: bool,
+) -> None:
+    # Shared bridge IDs after clear/fork make cross-session deletion easy to miss.
+    from omnigent.runner.native.orchestration import _delete_native_bridge_dirs
+
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    module = importlib.import_module(f"omnigent.harnesses.{harness}_native.bridge")
+    directory = module.bridge_dir_for_bridge_id("rotated" if rotated else "own")
+    directory.mkdir(parents=True)
+    record = "bridge.json" if harness == "claude" else "state.json"
+    if harness != "claude":
+        (directory / "bridge.json").write_text(json.dumps({"token": "secret"}))
+    if record_owner is not None:
+        initial_owner = "own" if record_owner == "successor-race" else record_owner
+        payload = (
+            {"active_session_id": initial_owner, "conversation_id": "own"}
+            if harness == "claude"
+            else {"session_id": initial_owner}
+        )
+        (directory / record).write_text(
+            "broken" if record_owner == "unreadable" else json.dumps(payload)
+        )
+    native_bridge_common.write_owner_pid_marker(directory)
+    cache = attachment_cache_dir(directory)
+    cache_owner = cache.with_name(f"{cache.name}.owner.json")
+    assert (
+        materialize_attachment(
+            {"type": "input_file", "filename": "attachment", "file_data": "data:;base64,eA=="},
+            directory,
+        )
+        is not None
+    )
+    if not cache_claim:
+        cache_owner.unlink(missing_ok=True)
+    if bridge_missing:
+        # Persistent ownership must survive loss of the volatile bridge record.
+        shutil.rmtree(directory)
+    label = "omnigent." + harness + "_native.bridge_id"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"labels": {label: "rotated"}})
+    )
+    if record_owner == "successor-race":
+        # Pause at the cache lock or legacy deletion so both paths expose successor publication.
+        lock_path = cache.parent / ".locks" / f"{cache.name}.lock"
+        selected = threading.Event()
+        successor_ready = threading.Event()
+        cleanup_thread: list[int] = []
+        real_open = os.open
+
+        def gate_cache_lock(path, flags, *args, **kwargs):
+            if (
+                Path(path) in (lock_path, cache)
+                and not selected.is_set()
+                and cleanup_thread
+                and threading.get_ident() == cleanup_thread[0]
+            ):
+                selected.set()
+                assert successor_ready.wait(15), "successor never released cache cleanup"
+            return real_open(path, flags, *args, **kwargs)
+
+        async def clean():
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://server.test"
+            ) as client:
+                await _delete_native_bridge_dirs(server_client=client, session_id="own")
+
+        def run_cleanup():
+            cleanup_thread.append(threading.get_ident())
+            asyncio.run(clean())
+
+        with monkeypatch.context() as gate:
+            gate.setattr(os, "open", gate_cache_lock)
+            cleanup = asyncio.create_task(asyncio.to_thread(run_cleanup))
+            try:
+                assert await asyncio.to_thread(selected.wait, 15), (
+                    "cleanup did not reach cache lock"
+                )
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / record).write_text(
+                    json.dumps(
+                        {
+                            "active_session_id": "successor",
+                            "conversation_id": "successor",
+                            "session_id": "successor",
+                        }
+                    )
+                )
+                successor_file = materialize_attachment(
+                    {
+                        "type": "input_file",
+                        "filename": "successor",
+                        "file_data": "data:;base64,eQ==",
+                    },
+                    directory,
+                )
+                assert successor_file is not None
+                assert successor_file.read_bytes() == b"y"
+            finally:
+                successor_ready.set()
+                await cleanup
+        assert successor_file.read_bytes() == b"y", "predecessor deleted successor cache bytes"
+        assert json.loads(cache_owner.read_text())["session_id"] == "successor"
+        return
+    async with httpx.AsyncClient(transport=transport, base_url="http://server.test") as client:
+        await _delete_native_bridge_dirs(server_client=client, session_id="own")
+    assert directory.exists() is (not removed and not bridge_missing)
+    assert cache.exists() is not removed
+    if cache_claim and record_owner in ("own", "other"):
+        assert cache_owner.exists() is not removed

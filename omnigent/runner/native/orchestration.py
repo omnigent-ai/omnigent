@@ -11010,12 +11010,12 @@ async def _delete_native_bridge_dirs(
     holding a bridge token / auth secret + MCP config — secret material. Closing
     the pane does not remove it, so without this they accumulate even on a clean
     session delete (issue #1350). We don't know which harness this session used,
-    so delete every candidate dir for all 11 native families
+    so check every candidate dir for all 11 native families
     (antigravity/claude/codex/cursor/goose/hermes/kimi/kiro/opencode/pi/qwen);
     the per-target ``FileNotFoundError`` swallow makes wrong-harness / already-gone
     cases a no-op, while other ``OSError``s are logged at debug rather than hidden.
     Antigravity/claude/codex/opencode bridge ids can be rotated via a session
-    label, so resolve those too (falling back to *session_id*, the un-rotated key);
+    label, so resolve those too and check which session their records serve;
     the remaining families key purely on *session_id*.
 
     :param server_client: Omnigent server client used to resolve rotated bridge
@@ -11067,7 +11067,14 @@ async def _delete_native_bridge_dirs(
     from omnigent.harnesses.qwen_native.bridge import (
         bridge_dir_for_session_id as qwen_bridge_dir,
     )
-    from omnigent.inner.native_attachments import attachment_cache_dir
+    from omnigent.inner.native_attachments import (
+        attachment_cache_dir,
+        attachment_cache_owner_path,
+    )
+    from omnigent.native.native_bridge_common import (
+        bridge_dir_preparation_lock,
+        bridge_serves_session,
+    )
 
     labels: dict[str, str] = {}
     if server_client is not None:
@@ -11076,28 +11083,100 @@ async def _delete_native_bridge_dirs(
             session_id=session_id,
         )
 
+    labelled = (
+        (
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            antigravity_bridge_dir,
+            "state.json",
+            ("session_id",),
+        ),
+        (
+            BRIDGE_ID_LABEL_KEY,
+            claude_bridge_dir,
+            "bridge.json",
+            ("active_session_id", "conversation_id"),
+        ),
+        (CODEX_NATIVE_BRIDGE_ID_LABEL_KEY, codex_bridge_dir, "state.json", ("session_id",)),
+        (OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY, opencode_bridge_dir, "state.json", ("session_id",)),
+    )
     targets = {
-        antigravity_bridge_dir(labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        antigravity_bridge_dir(session_id),
-        claude_bridge_dir(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
-        claude_bridge_dir(session_id),
-        codex_bridge_dir(labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        codex_bridge_dir(session_id),
-        cursor_bridge_dir(session_id),
-        goose_bridge_dir(session_id),
-        hermes_bridge_dir(session_id),
-        kimi_bridge_dir(session_id),
-        kiro_bridge_dir(session_id),
-        opencode_bridge_dir(labels.get(OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        opencode_bridge_dir(session_id),
-        pi_bridge_dir(session_id),
-        qwen_bridge_dir(session_id),
+        directory
+        for label_key, bridge_dir, record, session_keys in labelled
+        for directory in {bridge_dir(labels.get(label_key) or session_id), bridge_dir(session_id)}
+        if bridge_serves_session(
+            directory,
+            session_id,
+            record=record,
+            session_keys=session_keys,
+            own_dirs=(bridge_dir(session_id),),
+        )
     }
+    targets.update(
+        {
+            cursor_bridge_dir(session_id),
+            goose_bridge_dir(session_id),
+            hermes_bridge_dir(session_id),
+            kimi_bridge_dir(session_id),
+            kiro_bridge_dir(session_id),
+            pi_bridge_dir(session_id),
+            qwen_bridge_dir(session_id),
+        }
+    )
     # A cache can survive a missing bridge directory, including after a reboot.
-    targets.update(attachment_cache_dir(target) for target in tuple(targets))
-    for target in targets:
+    cache_targets = {attachment_cache_dir(target) for target in targets}
+    cache_targets.update(
+        attachment_cache_dir(directory)
+        for label_key, bridge_dir, _, _ in labelled
+        for directory in {bridge_dir(labels.get(label_key) or session_id), bridge_dir(session_id)}
+        if not directory.exists()
+        and bridge_serves_session(
+            attachment_cache_dir(directory).parent,
+            session_id,
+            record=attachment_cache_owner_path(attachment_cache_dir(directory)).name,
+            own_dirs=(),
+        )
+    )
+    for target in targets | cache_targets:
+        cache = target if target in cache_targets else attachment_cache_dir(target)
+        # A successor's explicit cache claim overrides an absent bridge's natural key.
+        if (
+            target not in cache_targets
+            and not target.exists()
+            and not bridge_serves_session(
+                cache.parent,
+                session_id,
+                record=attachment_cache_owner_path(cache).name,
+                own_dirs=(cache.parent,),
+            )
+        ):
+            continue
         try:
-            shutil.rmtree(target, ignore_errors=False)
+            with bridge_dir_preparation_lock(target):
+                if target in cache_targets:
+                    # Materialization holds this same cache lock through claim and byte writes.
+                    if not bridge_serves_session(
+                        cache.parent,
+                        session_id,
+                        record=attachment_cache_owner_path(cache).name,
+                        own_dirs=(cache.parent,),
+                    ):
+                        continue
+                else:
+                    # Recheck the active owner while excluding handoff.
+                    if not bridge_serves_session(
+                        target,
+                        session_id,
+                        record="bridge.json"
+                        if target.parent == claude_bridge_dir(session_id).parent
+                        else "state.json",
+                        session_keys=("active_session_id", "conversation_id", "session_id"),
+                        own_dirs=(target,),
+                    ):
+                        continue
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree(target, ignore_errors=False)
+                if target in cache_targets:
+                    attachment_cache_owner_path(target).unlink(missing_ok=True)
         except FileNotFoundError:
             pass
         except OSError as exc:
