@@ -651,7 +651,6 @@ function FileViewerBody({
   // Auto-save lifecycle reported up from the Monaco editor, shown as a status
   // chip in the toolbar (the editor itself no longer has a Save button).
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
-  // Brief "copied" feedback for the copy-link button.
   const [pendingAction, setPendingAction] = useState<PendingLeave | null>(null);
   // Mirrors the dialog's action, so a newer request can answer the one it replaces.
   const pendingActionRef = useRef<PendingLeave | null>(null);
@@ -1612,9 +1611,8 @@ function FileViewerBody({
         writeFileViewPreference("diffLayout", diffLayout === "unified" ? "split" : "unified"),
     });
   }
-  // One "⋯" menu holds Find, Copy link, Download, the editors and Open in GitHub, Wrap lines
-  // (Monaco views) and the diff-only whitespace toggle, to keep the toolbar short; toggles
-  // keep the menu open.
+  // Secondary actions and view toggles share one "⋯" menu to keep the toolbar short; toggles
+  // keep it open.
   const settingsMenu: ToolbarOption[] = [
     {
       key: "search",

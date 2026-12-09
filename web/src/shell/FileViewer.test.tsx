@@ -1597,6 +1597,8 @@ describe("FileViewer Address All", () => {
 describe("FileViewer copy-link button", () => {
   it("offers Copy link to file in the toolbar's ⋯ menu, not as a button of its own", async () => {
     // A link to the current file (with its diff/view state baked in) is always one menu away.
+    vi.mocked(copyText).mockReset().mockResolvedValue(undefined);
+    vi.mocked(toast.success).mockClear();
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
     renderViewer({ open: true });
 
@@ -2945,7 +2947,7 @@ describe("FileViewer view-settings menu", () => {
     expect(revealFile).toHaveBeenCalledWith("this-mac", "/repo/file1.py");
   });
 
-  it("opens the file in each editor from the ⋯ menu, after Copy link", async () => {
+  it("opens the file in each editor from the ⋯ menu, after Copy link and Download", async () => {
     const openEditor = vi.fn();
     vi.stubGlobal("open", openEditor);
     vi.stubGlobal("omnigentDesktop", {
@@ -2958,16 +2960,28 @@ describe("FileViewer view-settings menu", () => {
         {viewerTree({ open: true })}
       </FileViewerContext.Provider>,
     );
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Open in VS Code" })).toBeNull(),
+    openSettingsMenu();
+    // The editors show once the desktop app says this file is on this machine.
+    await screen.findByRole("menuitem", { name: "Open in VS Code" });
+    expect(screen.queryByRole("button", { name: "Open in VS Code" })).toBeNull();
+    const items = screen.getAllByRole("menuitem").map((item) => item.textContent);
+    const at = (label: string) => {
+      expect(items).toContain(label);
+      return items.indexOf(label);
+    };
+    expect(at("Download file")).toBeGreaterThan(at("Copy link to file"));
+    expect(at("Open in VS Code")).toBeGreaterThan(at("Download file"));
+    expect(at("Open in Cursor")).toBeGreaterThan(at("Open in VS Code"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in VS Code" }));
+    expect(openEditor).toHaveBeenLastCalledWith(
+      "vscode://file/repo/file1.py",
+      "_blank",
+      "noopener,noreferrer",
     );
     openSettingsMenu();
-    const items = screen.getAllByRole("menuitem").map((item) => item.textContent);
-    expect(items.indexOf("Open in VS Code")).toBeGreaterThan(items.indexOf("Copy link to file"));
-    expect(items).toContain("Open in Cursor");
-    fireEvent.click(screen.getByRole("menuitem", { name: "Open in VS Code" }));
-    expect(openEditor).toHaveBeenCalledWith(
-      "vscode://file/repo/file1.py",
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open in Cursor" }));
+    expect(openEditor).toHaveBeenLastCalledWith(
+      "cursor://file/repo/file1.py",
       "_blank",
       "noopener,noreferrer",
     );

@@ -73,15 +73,16 @@ def test_copy_link_is_shareable_in_a_new_browser(
     expect(file_viewer).to_be_visible()
     expect(file_viewer.get_by_text(_FILE_BODY).first).to_be_visible(timeout=20_000)
 
-    header = file_viewer.get_by_role("button", name="View settings")
-    expect(header).to_be_visible()
-    for scheme in ("light", "dark"):
+    settings_button = file_viewer.get_by_role("button", name="View settings")
+    expect(settings_button).to_be_visible()
+    # The toolbar in both themes, for the PR's screenshots; the steps below run in light.
+    for scheme in ("dark", "light"):
         page.emulate_media(color_scheme=scheme)
         page.screenshot(path=str(tmp_path / f"toolbar-{scheme}.png"), clip=_TOOLBAR_CLIP)
 
     # Copy link sits in the toolbar's ⋯ menu, and says so once it's copied.
     expect(file_viewer.get_by_role("button", name="Copy link to file")).to_have_count(0)
-    header.click()
+    settings_button.click()
     page.get_by_role("menuitem", name="Copy link to file", exact=True).click()
     expect(page.get_by_text("Link copied", exact=True)).to_be_visible(timeout=10_000)
 
