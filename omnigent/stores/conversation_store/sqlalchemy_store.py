@@ -732,6 +732,40 @@ def _dialect_upsert_labels(
     session.execute(stmt)
 
 
+def _apply_delivery_claim(session: Session, claim: DeliveryClaim) -> bool:
+    if claim.expected is None:
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            with session.begin_nested():
+                session.execute(
+                    insert(SqlConversationLabel).values(
+                        workspace_id=current_workspace_id(),
+                        conversation_id=claim.conversation_id,
+                        key=claim.label_key,
+                        value=claim.completed,
+                        updated_at=now_epoch(),
+                    )
+                )
+        except IntegrityError:
+            return False
+        return True
+    changed = cast(
+        "CursorResult[Any]",
+        session.execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == claim.conversation_id,
+                SqlConversationLabel.key == claim.label_key,
+                SqlConversationLabel.value == claim.expected,
+            )
+            .values(value=claim.completed, updated_at=now_epoch())
+        ),
+    )
+    return changed.rowcount != 0
+
+
 def _fetch_labels(
     session: Session,
     conversation_id: str,
@@ -3375,6 +3409,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected: str,
         status: str | None,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> bool:
         item = self.get_item(conversation_id, item_id)
         if item is None or item.response_id != PENDING_INPUT_RESPONSE_ID:
@@ -3396,6 +3431,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or row.response_id != PENDING_INPUT_RESPONSE_ID
                 or row.status != encode_item_status(expected)
             ):
+                return False
+            if delivery_claim is not None and not _apply_delivery_claim(session, delivery_claim):
                 return False
             if status is None:
                 session.delete(row)
@@ -3798,20 +3835,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if delivery_claim is not None:
                 # Lock order: destination conversation, then worker receipt label.
                 # Re-pinning locks only the label; it never locks the destination.
-                changed = cast(
-                    "CursorResult[Any]",
-                    session.execute(
-                        update(SqlConversationLabel)
-                        .where(
-                            SqlConversationLabel.workspace_id == current_workspace_id(),
-                            SqlConversationLabel.conversation_id == delivery_claim.conversation_id,
-                            SqlConversationLabel.key == delivery_claim.label_key,
-                            SqlConversationLabel.value == delivery_claim.expected,
-                        )
-                        .values(value=delivery_claim.completed, updated_at=now_epoch())
-                    ),
-                )
-                if changed.rowcount == 0:
+                if not _apply_delivery_claim(session, delivery_claim):
                     raise OmnigentError("Delivery claim changed", code=ErrorCode.CONFLICT)
 
             # Idempotent-append probe: rows already stored under a stable id are

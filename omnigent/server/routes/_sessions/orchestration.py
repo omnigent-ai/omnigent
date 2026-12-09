@@ -170,6 +170,7 @@ from omnigent.server.bundles import (
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.factory_turn_cap import enabled as _forwarded_caps_enabled
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
@@ -454,8 +455,11 @@ from omnigent.server.session_mcp_selection import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
+    SENT_AT_LABEL,
     STARTUP_LABEL,
     StartupInputContext,
+    input_content,
+    late_native_receipt,
     restore_pending_inputs,
     session_inputs,
     wake_startup_worker,
@@ -485,6 +489,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    DeliveryClaim,
     NameAlreadyExistsError,
     SessionActivity,
     SpawnTreeUsage,
@@ -3545,6 +3550,7 @@ async def _persist_external_conversation_item(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    features: FeatureFlags | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3571,6 +3577,7 @@ async def _persist_external_conversation_item(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            features=features,
         )
     )
     try:
@@ -3610,6 +3617,7 @@ async def _persist_external_conversation_item_serialized(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    features: FeatureFlags | None = None,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3627,6 +3635,7 @@ async def _persist_external_conversation_item_serialized(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            features=features,
         )
 
 
@@ -3640,6 +3649,7 @@ async def _persist_external_conversation_item_unlocked(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    features: FeatureFlags | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3665,6 +3675,9 @@ async def _persist_external_conversation_item_unlocked(
         no label is stamped in that case.
     :returns: Store-assigned conversation item id.
     """
+    receipt_recovery_enabled = features is not None and features.enabled(
+        Feature.SAVED_MESSAGE_DELIVERY
+    )
     item = _new_external_conversation_item(session_id, body)
     source_id = body.data.get("source_id")
     is_peer_wake_marker = (
@@ -3708,6 +3721,8 @@ async def _persist_external_conversation_item_unlocked(
     # text match jumped over: a user message with a retry-safe identity
     # surfaces them as undelivered; a source-less mirror or a slash command
     # only holds them and puts them back afterwards.
+    terminal_item = item
+    late_claim: DeliveryClaim | None = None
     skipped_pending: list[pending_inputs.DrainedInput] = []
     uncertain_pending: list[pending_inputs.DrainedInput] = []
     held_older: list[pending_inputs.DrainedInput] = []
@@ -3746,7 +3761,21 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
+        late_match = (
+            await late_native_receipt(conversation_store, session_id, text)
+            if receipt_recovery_enabled
+            and drained is None
+            and not agent_message_candidate
+            and STARTUP_LABEL in conv.labels
+            else None
+        )
+        late_receipt = late_match[0] if late_match is not None else None
+        if (
+            drained is None
+            and late_receipt is None
+            and not agent_message_candidate
+            and not _is_kiro_native_session(conv)
+        ):
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"
@@ -3779,6 +3808,33 @@ async def _persist_external_conversation_item_unlocked(
             # source_id from the forwarder takes precedence when both are set.
             if drained.stable_id is not None and item.stable_id is None:
                 item = item.model_copy(update={"stable_id": drained.stable_id})
+        elif late_receipt is not None:
+            # Settle the failed saved row before a positional drain can take a newer input.
+            cleared_pending_id = pending_inputs.make_pending_id(session_id, late_receipt.id)
+            item = _merge_pending_file_blocks(item, input_content(late_receipt)).model_copy(
+                update={
+                    "replaces_pending_id": late_receipt.id,
+                    "stable_id": item.stable_id or late_receipt.id,
+                    "created_by": item.created_by or late_receipt.created_by,
+                }
+            )
+            if (
+                isinstance(late_receipt.data, MessageData)
+                and isinstance(item.data, MessageData)
+                and item.data.origin is None
+            ):
+                item = item.model_copy(
+                    update={
+                        "data": item.data.model_copy(update={"origin": late_receipt.data.origin})
+                    }
+                )
+            assert late_match is not None and item.stable_id is not None
+            late_claim = DeliveryClaim(
+                conversation_id=session_id,
+                label_key=SENT_AT_LABEL,
+                expected=late_match[1],
+                completed=item.stable_id,
+            )
         elif item.created_by is None and created_by is not None:
             # No pending entry — direct terminal input. Fall back to the
             # identity authenticated on the forwarder's own request.
@@ -3839,7 +3895,34 @@ async def _persist_external_conversation_item_unlocked(
             event=SessionEventInput(type=item.type, data=item.data.model_dump()),
             enabled=enabled and (drained is None or drained.background_titles_enabled),
         )
-        persisted_items = await asyncio.to_thread(conversation_store.append, session_id, batch)
+        try:
+            persisted_items = await asyncio.to_thread(
+                conversation_store.append,
+                session_id,
+                batch,
+                **({"delivery_claim": late_claim} if late_claim is not None else {}),
+            )
+        except OmnigentError as exc:
+            if (
+                late_claim is None
+                or exc.code != ErrorCode.CONFLICT
+                or exc.message != "Delivery claim changed"
+            ):
+                raise
+            _logger.warning("Late receipt lost its delivery claim for session %s", session_id)
+            item = terminal_item
+            if item.created_by is None and created_by is not None:
+                item = item.model_copy(update={"created_by": created_by})
+            cleared_pending_id = None
+            pending_background_title = prepare_background_session_title(
+                coordinator=background_title_coordinator,
+                conversation=conv,
+                event=SessionEventInput(type=item.type, data=item.data.model_dump()),
+                enabled=enabled,
+            )
+            persisted_items = await asyncio.to_thread(
+                conversation_store.append, session_id, [item]
+            )
     except Exception:
         # Nothing was committed: unhold every drained entry so the forwarder's
         # retry drains the same entries and surfaces the same undelivered
@@ -3869,6 +3952,7 @@ async def _persist_external_conversation_item_unlocked(
         on_direct_input is not None
         and drains_pending_inputs
         and drained is None
+        and (not receipt_recovery_enabled or item.replaces_pending_id is None)
         and body.data.get("agent_message_candidate") is not True
     ):
         try:

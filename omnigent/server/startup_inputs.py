@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import time
 import weakref
@@ -28,7 +29,12 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
-from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    factory_may_be_enabled,
+    resolve_feature_flags,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -72,6 +78,7 @@ _FAILED_INPUT_NOTE = (
 # echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
 # Matches the in-memory pending-input TTL and restarts while the runner reports it held.
 _RECEIPT_TIMEOUT_S = 600.0
+SENT_AT_LABEL = "omnigent.startup.sent"
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
@@ -130,6 +137,74 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
     return data.get("content", [])
 
 
+def _parse_sent_attempt(value: str) -> tuple[str, float | None, str | None] | None:
+    value = value.removesuffix(":expired")
+    parts = value.split(":")
+    if len(parts) == 1 and re.fullmatch(r"[0-9a-fA-F]{32}", value):
+        return value, None, None
+    if len(parts) not in (2, 3) or re.fullmatch(r"[0-9a-fA-F]{32}", parts[0]) is None:
+        return None
+    try:
+        sent_at = float(parts[1])
+    except ValueError:
+        return None
+    if not math.isfinite(sent_at):
+        return None
+    nonce = parts[2] if len(parts) == 3 else None
+    if nonce is not None and re.fullmatch(r"[0-9a-fA-F]{32}", nonce) is None:
+        return None
+    return parts[0], sent_at, nonce
+
+
+async def _clear_sent_attempt(
+    store: ConversationStore, session_id: str, item_id: str, value: str | None
+) -> None:
+    if value is not None and value.partition(":")[0] == item_id:
+        await to_thread_joined(
+            store.replace_label_if, session_id, SENT_AT_LABEL, expected=value, value=None
+        )
+
+
+def _unconfirmed_failure_key(sent_attempt: str) -> str:
+    return f"unconfirmed_{uuid5(NAMESPACE_URL, sent_attempt.removesuffix(':expired')).hex}"
+
+
+async def late_native_receipt(
+    store: ConversationStore, session_id: str, text: str
+) -> tuple[ConversationItem, str] | None:
+    """Match a late receipt only to the most recently handed-off saved input."""
+    labels = await asyncio.to_thread(store.get_labels, session_id, (SENT_AT_LABEL,))
+    value = labels.get(SENT_AT_LABEL, "")
+    attempt = _parse_sent_attempt(value)
+    if attempt is None or attempt[2] is None:
+        return None
+    item_id = attempt[0]
+    # A newer hand-off fences older expiries; their echoes use normal terminal handling.
+    item = await asyncio.to_thread(store.get_item, session_id, item_id)
+    if (
+        item is None
+        or item.response_id != PENDING_INPUT_RESPONSE_ID
+        or item.status != "failed"
+        or not pending_inputs.mirror_matches_content(text, input_content(item))
+    ):
+        return None
+    # A crash before this marker commits leaves the input failed with Retry, without a late match.
+    failure_key = _unconfirmed_failure_key(value)
+    failure = await asyncio.to_thread(
+        store.get_item,
+        session_id,
+        uuid5(NAMESPACE_URL, f"startup-failure:{session_id}:{failure_key}").hex,
+    )
+    if (
+        failure is not None
+        and failure.response_id == f"startup_{failure_key}"
+        and isinstance(failure.data, ErrorData)
+        and failure.data.code == "startup_input_failed"
+    ):
+        return item, value
+    return None
+
+
 async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
     """Restore native receipt matching after an AP restart, without submitting again."""
     for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
@@ -175,7 +250,7 @@ class StartupInputContext:
     input_id: str
     submitted: bool = False
     factory_level_cap: int | None = None
-    #: Set when a native continuation had closed the session's queue at the claim.
+    #: Set when the unsent input must wait for a later delivery attempt.
     deferred: bool = False
 
     async def is_disconnected(self) -> bool:
@@ -189,13 +264,40 @@ class StartupInputContext:
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = self.factory_level_cap is not None and enabled(self.app, self.user_id)
-        won = await to_thread_joined(
-            store.transition_pending_input,
-            session_id,
-            self.input_id,
-            expected="in_progress",
-            status="incomplete",
+        features = getattr(self.app.state, "feature_flags", None)
+        receipt_recovery_enabled = features is not None and features.enabled(
+            Feature.SAVED_MESSAGE_DELIVERY
         )
+        sent_attempt = None
+        if receipt_recovery_enabled:
+            sent_attempt = f"{self.input_id}:{time.time()}:{uuid4().hex}"
+            try:
+                labels = await to_thread_joined(store.get_labels, session_id, (SENT_AT_LABEL,))
+                won = await to_thread_joined(
+                    store.transition_pending_input,
+                    session_id,
+                    self.input_id,
+                    expected="in_progress",
+                    status="incomplete",
+                    delivery_claim=DeliveryClaim(
+                        session_id, SENT_AT_LABEL, labels.get(SENT_AT_LABEL), sent_attempt
+                    ),
+                )
+            except Exception:
+                _logger.exception(
+                    "Unable to claim saved message for session %s; input stays queued", session_id
+                )
+                won = False
+            if not won:
+                self.deferred = True
+        else:
+            won = await to_thread_joined(
+                store.transition_pending_input,
+                session_id,
+                self.input_id,
+                expected="in_progress",
+                status="incomplete",
+            )
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
             # Only the claim's winner reserves, and before the prompt is sent: a claimant
@@ -210,7 +312,7 @@ class StartupInputContext:
                 self.deferred = await to_thread_joined(inputs_closed, store, session_id)
             except BaseException:
                 self.deferred = False
-                await self._unclaim(store, session_id)
+                await self._unclaim(store, session_id, sent_attempt=sent_attempt)
                 raise
             if self.deferred:
                 # The terminal is moving to a new session, which this input must not
@@ -221,14 +323,16 @@ class StartupInputContext:
                     self.input_id,
                     session_id,
                 )
-                await self._unclaim(store, session_id)
+                await self._unclaim(store, session_id, sent_attempt=sent_attempt)
                 won = False
         self.submitted = won
         if self.submitted:
             start_fire_stage("prompt_send", session_id=session_id)
         return self.submitted
 
-    async def _unclaim(self, store: ConversationStore, session_id: str) -> None:
+    async def _unclaim(
+        self, store: ConversationStore, session_id: str, *, sent_attempt: str | None = None
+    ) -> None:
         """Put the unsent input back in the queue, so it fails or waits as if never claimed."""
         await to_thread_joined(
             store.transition_pending_input,
@@ -237,6 +341,18 @@ class StartupInputContext:
             expected="incomplete",
             status="in_progress",
         )
+        if sent_attempt is not None:
+            # A stale stamp on a queued row is harmless: the next claim replaces it
+            # atomically with its own stamp, and expiry checks both state and stamp.
+            try:
+                labels = await to_thread_joined(store.get_labels, session_id, (SENT_AT_LABEL,))
+                if labels.get(SENT_AT_LABEL) == sent_attempt:
+                    await _clear_sent_attempt(store, session_id, self.input_id, sent_attempt)
+            except Exception:
+                _logger.exception(
+                    "Unable to clear hand-off time for session %s; unsent input is queued",
+                    session_id,
+                )
 
 
 StartupDispatch = Callable[
@@ -371,9 +487,16 @@ async def deliver_turn_result(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        hosts: HostRegistry,
+        *,
+        features: FeatureFlags | None = None,
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        self.features = features
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -387,8 +510,8 @@ class ManagedStartupInputs:
         #: The session access the server's projects confer. Saved inputs are delivered
         #: with it, as requests are, since their senders may be projects' members.
         self.session_access: ProjectSessionAccess | None = None
-        # Sessions whose capped input waited on a continuation's closure: when to try
-        # again and the current back-off, doubling up to a minute.
+        # Sessions whose unsent input was deferred: when to try again and the
+        # current back-off, doubling up to a minute.
         self._closed_retries: dict[tuple[int, str], tuple[float, float]] = {}
 
     async def enqueue(
@@ -1287,7 +1410,7 @@ class ManagedStartupInputs:
                 self._closed_retries.pop(key, None)
 
     def _closed_retry_wait(self, key: tuple[int, str]) -> float:
-        """Seconds before a session whose queue a continuation closed is tried again."""
+        """Seconds before a session with a deferred, unsent input is tried again."""
         retry = self._closed_retries.get(key)
         return 0.0 if retry is None else max(retry[0] - time.monotonic(), 0.0)
 
@@ -1327,6 +1450,9 @@ class ManagedStartupInputs:
 
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
+        if self.features is not None and self.features.enabled(Feature.SAVED_MESSAGE_DELIVERY):
+            await self._expire_with_saved_deadline(session_id, item_id, pending_id)
+            return
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
         while (
             held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
@@ -1345,7 +1471,6 @@ class ManagedStartupInputs:
             status=None if cancelled else "failed",
         ):
             return
-        # Its queued bubble now renders from the failed row instead.
         pending_inputs.resolve(session_id, pending_id)
         if not cancelled:
             await self._report_failure(
@@ -1356,17 +1481,143 @@ class ManagedStartupInputs:
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
             drain[1].set()
 
+    async def _expire_with_saved_deadline(
+        self, session_id: str, item_id: str, pending_id: str
+    ) -> None:
+        while True:
+            conv = await asyncio.to_thread(
+                self.conversations.get_conversation, session_id, label_keys=(SENT_AT_LABEL,)
+            )
+            if conv is None:
+                return
+            saved = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
+            if (
+                saved is None
+                or saved.response_id != PENDING_INPUT_RESPONSE_ID
+                or saved.status != "incomplete"
+            ):
+                return
+            now = time.time()
+            sent_at = now
+            value = conv.labels.get(SENT_AT_LABEL, "")
+            attempt = _parse_sent_attempt(value)
+            expired = value.endswith(":expired") and attempt is not None and attempt[0] == item_id
+            if (
+                not expired
+                and attempt is not None
+                and attempt[0] == item_id
+                and attempt[1] is not None
+            ):
+                sent_at = min(now, attempt[1])
+            elif SENT_AT_LABEL not in conv.labels or expired:
+                expected = value if expired else None
+                value = f"{item_id}:{now}:{uuid4().hex}"
+                attempt = _parse_sent_attempt(value)
+                # Do not overwrite a newer send that raced this recovered watcher.
+                if not await asyncio.to_thread(
+                    self.conversations.replace_label_if,
+                    session_id,
+                    SENT_AT_LABEL,
+                    expected=expected,
+                    value=value,
+                ):
+                    await asyncio.sleep(1.0)
+                    continue
+            await asyncio.sleep(max(0.0, sent_at + _RECEIPT_TIMEOUT_S - now))
+            while (
+                held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+            ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
+                await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
+            conv = await asyncio.to_thread(
+                self.conversations.get_conversation, session_id, label_keys=(STARTUP_LABEL,)
+            )
+            if conv is None:
+                return
+            cancelled = conv.labels.get(STARTUP_LABEL) == "cancelled"
+            expired_value = (
+                f"{value}:expired"
+                if attempt is not None and attempt[0] == item_id and attempt[1] is not None
+                else value
+            )
+            if await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                item_id,
+                expected="incomplete",
+                status=None if cancelled else "failed",
+                delivery_claim=DeliveryClaim(session_id, SENT_AT_LABEL, value, expired_value),
+            ):
+                break
+        # Its queued bubble now renders from the failed row instead.
+        pending_inputs.resolve(session_id, pending_id)
+        if not cancelled:
+            failure_id = (
+                _unconfirmed_failure_key(value)
+                if attempt is not None and attempt[0] == item_id and attempt[2] is not None
+                else f"unconfirmed_{item_id}"
+            )
+            await self._report_failure(
+                session_id, failure_id, _UNCONFIRMED_INPUT_NOTE, publish_status=False
+            )
+        if conv.host_id is not None:
+            wake_startup_worker(conv.host_id)
+        if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
+            drain[1].set()
+
     async def retry(self, session_id: str) -> bool:
         changed = False
+        receipt_recovery_enabled = self.features is not None and self.features.enabled(
+            Feature.SAVED_MESSAGE_DELIVERY
+        )
+        labels = (
+            await to_thread_joined(self.conversations.get_labels, session_id, (SENT_AT_LABEL,))
+            if receipt_recovery_enabled
+            else {}
+        )
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if item.status == "failed":
-                changed |= await asyncio.to_thread(
+                if not receipt_recovery_enabled:
+                    changed |= await asyncio.to_thread(
+                        self.conversations.transition_pending_input,
+                        session_id,
+                        item.id,
+                        expected="failed",
+                        status="in_progress",
+                    )
+                    continue
+                if changed:
+                    labels = await to_thread_joined(
+                        self.conversations.get_labels, session_id, (SENT_AT_LABEL,)
+                    )
+                value = labels.get(SENT_AT_LABEL)
+                invalidated = (
+                    uuid4().hex if value is None or value.partition(":")[0] == item.id else value
+                )
+                requeued = await to_thread_joined(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
                     expected="failed",
                     status="in_progress",
+                    delivery_claim=DeliveryClaim(session_id, SENT_AT_LABEL, value, invalidated),
                 )
+                if requeued:
+                    changed = True
+                    if invalidated == value:
+                        continue
+                    try:
+                        await to_thread_joined(
+                            self.conversations.replace_label_if,
+                            session_id,
+                            SENT_AT_LABEL,
+                            expected=invalidated,
+                            value=None,
+                        )
+                    except Exception:
+                        _logger.exception(
+                            "Unable to clear invalidated receipt for session %s; input is queued",
+                            session_id,
+                        )
         return changed
 
     async def cancel(self, session_id: str) -> None:

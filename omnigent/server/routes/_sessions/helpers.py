@@ -12048,11 +12048,19 @@ def _reject_server_reserved_label_seed(
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
         may carry its predecessor's browser-tool label and copied loop labels
-        are discarded.
+        and receipt labels are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
         return
+    from omnigent.server.startup_inputs import SENT_AT_LABEL
+
+    if at_creation:
+        labels.pop(SENT_AT_LABEL, None)
+    elif SENT_AT_LABEL in labels:
+        raise OmnigentError(
+            "Saved-message receipt labels are server-owned", code=ErrorCode.INVALID_INPUT
+        )
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:

@@ -27,7 +27,7 @@ from omnigent.host.frames import HostHelloFrame
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_core
@@ -128,6 +128,15 @@ def auth_app(
 @pytest_asyncio.fixture
 async def startup_env(teardown_env: _Env, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Env]:
     tasks: set[asyncio.Task[Any]] = set()
+    features = resolve_feature_flags(
+        {
+            "OMNIGENT_FEATURES": ",".join(
+                [*teardown_env.app.state.feature_flags.enabled_names(), "saved_message_delivery"]
+            )
+        }
+    )
+    monkeypatch.setattr(teardown_env.app.state, "feature_flags", features)
+    monkeypatch.setattr(teardown_env.app.state.startup_inputs, "features", features)
 
     async def wait_for_provisioning(**_: Any) -> None:
         task = asyncio.current_task()
@@ -244,7 +253,9 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         assert not [event for event in forwarded if event.get("type") == "message"]
 
         entry = _bind(env, session_id)
-        restarted = ManagedStartupInputs(env.conv_store, original.hosts)
+        restarted = ManagedStartupInputs(
+            env.conv_store, original.hosts, features=env.app.state.feature_flags
+        )
         restarted.dispatch = original.dispatch
         await asyncio.gather(
             original._deliver(env.app, session_id, entry),
@@ -995,6 +1006,796 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
     assert await startup.snapshot(session_id) == ([], [])
 
 
+@pytest.mark.parametrize(
+    "restart_at",
+    [
+        "before_handoff",
+        "awaiting_receipt",
+        "overdue",
+        "late_receipt",
+        "never_submitted",
+        "two_expired",
+        "missing_expiry_marker",
+        "retried_withdrawn",
+        "retried_missing_marker",
+        "retry_during_receipt",
+        "settled_before_next_stamp",
+        "two_replica_retry",
+        "stale_rollback_before_stamp",
+        "empty_marker",
+        "stale_retry",
+        "flag_cycle",
+        "feature_off",
+    ],
+)
+async def test_saved_input_receipt_deadline_survives_restarts(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, restart_at: str
+) -> None:
+    # A real-store restart grid guards deadline drift and safe late-receipt eligibility.
+    from types import SimpleNamespace
+
+    from omnigent.server import startup_inputs
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes._sessions.orchestration import _persist_external_conversation_item
+    from tests._helpers.statements import recorded_statements
+
+    now = 1000.0
+    sleeps: list[tuple[float, asyncio.Event]] = []
+
+    class ReceiptClock:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay: float) -> None:
+            ready = asyncio.Event()
+            sleeps.append((delay, ready))
+            if delay > 0:
+                await ready.wait()
+
+    monkeypatch.setattr(startup_inputs, "asyncio", ReceiptClock())
+    monkeypatch.setattr(startup_inputs, "time", SimpleNamespace(time=lambda: now), raising=False)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(labels={"omnigent.wrapper": "codex-native"})
+    app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery" if restart_at != "feature_off" else ""}
+    )
+    service = ManagedStartupInputs(store, HostRegistry(), features=app.state.feature_flags)
+    services = [service]
+    content = [
+        {"type": "input_text", "text": "first saved message"},
+        {"type": "input_file", "filename": "note.txt", "file_data": "data:text/plain;base64,YQ=="},
+    ]
+    first = await service.enqueue(
+        conv.id,
+        SessionEventInput(
+            type="message", data={"role": "user", "content": content, "origin": "loop"}
+        ),
+        user_id="sender@example.test",
+        headers=Headers(),
+    )
+    second = await service.enqueue(
+        conv.id,
+        SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": "second saved message"}],
+            },
+        ),
+        user_id="sender@example.test",
+        headers=Headers(),
+        first=False,
+    )
+
+    async def restart() -> ManagedStartupInputs:
+        await services[-1].shutdown()
+        pending_inputs.reset_for_tests()
+        recovered = ManagedStartupInputs(
+            SqlAlchemyConversationStore(db_uri), HostRegistry(), features=app.state.feature_flags
+        )
+        services.append(recovered)
+        await restore_pending_inputs(recovered.conversations, conv.id)
+        return recovered
+
+    async def receipt(
+        text: str,
+        source: str,
+        *,
+        created_by: str | None = None,
+        extra_content: list[dict[str, Any]] | None = None,
+        origin: str | None = None,
+    ) -> None:
+        current = store.get_conversation(conv.id)
+        assert current is not None
+        await _persist_external_conversation_item(
+            conv.id,
+            current,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}, *(extra_content or [])],
+                        "origin": origin,
+                    },
+                    "source_id": source,
+                    "response_id": "native_turn",
+                },
+            ),
+            store,
+            created_by=created_by,
+            features=app.state.feature_flags,
+        )
+
+    async def check_late_lookup(text: str, expected_id: str | None) -> None:
+        with recorded_statements(engines=(store._conv_engine,)) as statements:
+            matched = await startup_inputs.late_native_receipt(store, conv.id, text)
+        if expected_id is None:
+            assert matched is None
+        else:
+            assert matched is not None and matched[0].id == expected_id
+        # Point reads must not become a queue scan when the transcript grows.
+        reads = [" ".join(statement.lower().split()) for statement in statements]
+        assert not any(
+            "response_id" in statement.partition(" where ")[2] or "order by" in statement
+            for statement in reads
+        ), reads
+
+    try:
+        if restart_at == "never_submitted":
+            # An unsent failure must keep its retry and cannot donate files or authorship.
+            await service.release_held_inputs(conv.id, "Launch withdrawn", move_claim=None)
+            await receipt(
+                "first saved message", "native:typed", created_by="terminal@example.test"
+            )
+            saved = store.get_item(conv.id, first.id)
+            assert saved is not None and saved.status == "failed"
+            [typed] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert typed.created_by == "terminal@example.test"
+            assert typed.data.content == [{"type": "input_text", "text": "first saved message"}]
+            assert typed.data.origin is None
+            assert pending_inputs.make_pending_id(conv.id, first.id) in [
+                row["pending_id"] for row in (await service.snapshot(conv.id))[1]
+            ]
+            assert await service.retry(conv.id)
+            assert store.get_item(conv.id, first.id).status == "in_progress"
+            return
+        if restart_at == "before_handoff":
+            service = await restart()
+            assert [row.id for row in store.list_pending_inputs(conv.id)] == [first.id, second.id]
+        if restart_at == "feature_off":
+            store.set_labels(
+                conv.id, {startup_inputs.SENT_AT_LABEL: f"{first.id}:1000.0:{'a' * 32}"}
+            )
+        context = StartupInputContext(app, Headers(), first.created_by, first.id)
+        with recorded_statements(engines=(store._conv_engine,)) as claim_statements:
+            assert await context.claim(store, conv.id)
+        if restart_at == "feature_off":
+            from sqlalchemy import event
+
+            assert not app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+            assert not any("conversation_labels" in sql.lower() for sql in claim_statements)
+            with recorded_statements(engines=(store._conv_engine,)) as rollback_statements:
+                await context._unclaim(store, conv.id)
+                assert await context.claim(store, conv.id)
+            assert not any("conversation_labels" in sql.lower() for sql in rollback_statements)
+            now += 700
+            with recorded_statements(engines=(store._conv_engine,)) as watch_statements:
+                service._watch_receipt(conv.id, first.id)
+                await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+            assert watch_statements == []
+            assert sleeps[0][0] == 600.0
+            label_accesses = []
+
+            def observe_sent_label(_conn, _cursor, statement, _params, execution, _many):
+                if any(
+                    startup_inputs.SENT_AT_LABEL in params.values()
+                    for params in execution.compiled_parameters
+                ):
+                    label_accesses.append(statement)
+
+            event.listen(store._conv_engine, "before_cursor_execute", observe_sent_label)
+            try:
+                sleeps[0][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                assert store.get_item(conv.id, first.id).status == "failed"
+                await receipt(
+                    "first saved message",
+                    "native:flag-off",
+                    created_by="terminal@example.test",
+                    origin="terminal",
+                )
+                assert store.get_item(conv.id, first.id).status == "failed"
+                with recorded_statements(engines=(store._conv_engine,)) as retry_statements:
+                    assert await service.retry(conv.id)
+                assert not any("conversation_labels" in sql.lower() for sql in retry_statements)
+            finally:
+                event.remove(store._conv_engine, "before_cursor_execute", observe_sent_label)
+            assert label_accesses == []
+            assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == {
+                startup_inputs.SENT_AT_LABEL: f"{first.id}:1000.0:{'a' * 32}"
+            }
+            [typed] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert typed.created_by == "terminal@example.test" and typed.data.origin == "terminal"
+            return
+        service._watch_receipt(conv.id, first.id)
+        await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+        if restart_at == "flag_cycle":
+            # A flag-off retry must not revive an expired attempt's deadline or failure key.
+            now += 600
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            expired_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            service = await restart()
+            assert await service.retry(conv.id)
+            assert await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                store, conv.id
+            )
+            assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == expired_stamp
+            now += 100
+            app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "saved_message_delivery"}
+            )
+            service = await restart()
+            service._watch_receipt(conv.id, first.id)
+            await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+            assert sleeps[-1][0] == 600.0
+            assert store.get_item(conv.id, first.id).status == "incomplete"
+            replacement_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))
+            assert replacement_stamp != expired_stamp
+            now += 100
+            service = await restart()
+            service._watch_receipt(conv.id, first.id)
+            await poll_until_async(lambda: len(sleeps) == 3, timeout_s=2)
+            assert sleeps[-1][0] == 500.0
+            assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == replacement_stamp
+            now += 500
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            errors = [row for row in store.list_items(conv.id).data if row.type == "error"]
+            assert len(errors) == 2 and errors[0].response_id != errors[1].response_id
+            await check_late_lookup("first saved message", first.id)
+            return
+        if restart_at == "stale_retry":
+            # A Retry stalled across another attempt must not requeue its newer failure.
+            from sqlalchemy import event
+
+            now += 600
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            entered, release = threading.Event(), threading.Event()
+
+            def pause_retry_list(_conn, _cursor, statement, *_args):
+                sql = " ".join(statement.lower().split())
+                if "from conversation_items" in sql and "limit" in sql and not entered.is_set():
+                    entered.set()
+                    assert release.wait(10), "stale Retry was not released"
+
+            event.listen(store._conv_engine, "before_cursor_execute", pause_retry_list)
+            stalled = asyncio.create_task(service.retry(conv.id))
+            try:
+                assert await asyncio.to_thread(entered.wait, 10), "Retry did not pause"
+                assert await service.retry(conv.id)
+                assert await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                    store, conv.id
+                )
+                service._watch_receipt(conv.id, first.id)
+                await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+                now += 600
+                sleeps[-1][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                current_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))
+                release.set()
+                assert not await stalled
+                assert store.get_item(conv.id, first.id).status == "failed"
+                assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == current_stamp
+                await receipt("first saved message", "native:current-attempt")
+                assert store.get_item(conv.id, first.id) is None
+            finally:
+                release.set()
+                await asyncio.gather(stalled, return_exceptions=True)
+                event.remove(store._conv_engine, "before_cursor_execute", pause_retry_list)
+            return
+        if restart_at == "empty_marker":
+            # An empty persisted marker must not spin on insert-if-absent after recovery.
+            store.set_labels(conv.id, {startup_inputs.SENT_AT_LABEL: ""})
+            service = await restart()
+            with recorded_statements(engines=(store._conv_engine,)) as statements:
+                service._watch_receipt(conv.id, first.id)
+                await asyncio.sleep(0.1)
+                inserts = [sql for sql in statements if "INSERT INTO conversation_labels" in sql]
+                assert not inserts, f"unpaced marker insertion attempts: {len(inserts)}"
+                await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+                assert sleeps[-1][0] == 600.0
+            now += 600
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            assert await StartupInputContext(app, Headers(), second.created_by, second.id).claim(
+                store, conv.id
+            )
+            return
+        if restart_at == "stale_rollback_before_stamp":
+            # Recovery must never see a new claim carrying its rolled-back attempt's stamp.
+            from sqlalchemy import event
+            from sqlalchemy.orm import Session
+
+            stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                startup_inputs.SENT_AT_LABEL
+            ]
+
+            def fail_cleanup(_conn, _cursor, statement, _params, _execution, _many):
+                if (
+                    statement.lstrip().upper().startswith("SELECT")
+                    and "conversation_labels" in statement
+                ):
+                    raise RuntimeError("cleanup read unavailable")
+
+            event.listen(store._conv_engine, "before_cursor_execute", fail_cleanup)
+            try:
+                await context._unclaim(store, conv.id, sent_attempt=stamp)
+            finally:
+                event.remove(store._conv_engine, "before_cursor_execute", fail_cleanup)
+            assert store.get_item(conv.id, first.id).status == "in_progress"
+            assert (
+                store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                    startup_inputs.SENT_AT_LABEL
+                ]
+                == stamp
+            )
+            assert (
+                sum(
+                    "Unable to clear hand-off time" in record.getMessage()
+                    for record in caplog.records
+                )
+                == 1
+            )
+            await service.shutdown()
+            now += 700
+            recovered = ManagedStartupInputs(
+                SqlAlchemyConversationStore(db_uri),
+                HostRegistry(),
+                features=app.state.feature_flags,
+            )
+            services.append(recovered)
+            entered, release = threading.Event(), threading.Event()
+
+            def pause_after_claim(_session):
+                if not entered.is_set():
+                    entered.set()
+                    assert release.wait(10), "new claim was not released"
+
+            event.listen(Session, "after_commit", pause_after_claim)
+            claiming = asyncio.create_task(
+                StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                    store, conv.id
+                )
+            )
+            try:
+                assert await asyncio.to_thread(entered.wait, 10), "new claim did not commit"
+                recovered._watch_receipt(conv.id, first.id)
+                await poll_until_async(
+                    lambda: (
+                        len(sleeps) > 1 and (sleeps[-1][0] > 0 or not recovered._receipt_watches)
+                    ),
+                    timeout_s=5,
+                )
+                assert store.get_item(conv.id, first.id).status == "incomplete"
+                assert sleeps[-1][0] == 600.0
+                assert (
+                    store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                        startup_inputs.SENT_AT_LABEL
+                    ]
+                    != stamp
+                )
+            finally:
+                release.set()
+                await claiming
+                event.remove(Session, "after_commit", pause_after_claim)
+            return
+        if restart_at == "two_replica_retry":
+            # A recovered watcher must not use an old attempt's deadline to fail a retry.
+            from sqlalchemy import event
+
+            now += 700
+            recovered = ManagedStartupInputs(
+                SqlAlchemyConversationStore(db_uri),
+                HostRegistry(),
+                features=app.state.feature_flags,
+            )
+            services.append(recovered)
+            host_id = uuid4().hex
+            store.set_host_id(conv.id, host_id, "/tmp/workspace")
+            connection = recovered.hosts.register(
+                host_id,
+                AsyncMock(),
+                HostHelloFrame(
+                    version="test", frame_protocol_version=1, name="recovery", runners=[]
+                ),
+                owner=None,
+            )
+            entered, release = threading.Event(), threading.Event()
+
+            def pause_recovered_row(_conn, _cursor, statement, _params, execution, _many):
+                sql = " ".join(statement.lower().split())
+                if (
+                    sql.startswith("select")
+                    and "from conversation_items" in sql
+                    and not entered.is_set()
+                    and any(
+                        first.id in parameters.values()
+                        for parameters in execution.compiled_parameters
+                    )
+                ):
+                    entered.set()
+                    assert release.wait(10), "recovered watcher was not released"
+
+            event.listen(
+                recovered.conversations._conv_engine, "before_cursor_execute", pause_recovered_row
+            )
+            try:
+                assert not await recovered._recover_session(app, conv.id, connection)
+                assert await asyncio.to_thread(entered.wait, 10), "recovered watcher did not pause"
+                sleeps[0][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                assert store.get_item(conv.id, first.id).status == "failed"
+                assert await service.retry(conv.id)
+                assert await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                    store, conv.id
+                )
+                retried_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                    startup_inputs.SENT_AT_LABEL
+                ]
+                release.set()
+                await poll_until_async(
+                    lambda: (
+                        len(sleeps) > 1 and (sleeps[-1][0] > 0 or not recovered._receipt_watches)
+                    ),
+                    timeout_s=5,
+                )
+                assert store.get_item(conv.id, first.id).status == "incomplete"
+                assert sleeps[-1][0] == 600.0
+                assert (
+                    store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                        startup_inputs.SENT_AT_LABEL
+                    ]
+                    == retried_stamp
+                )
+                now += 600
+                sleeps[-1][1].set()
+                await asyncio.gather(*recovered._receipt_watches.values())
+                assert store.get_item(conv.id, first.id).status == "failed"
+                await receipt("first saved message", "native:retried-replica")
+                assert store.get_item(conv.id, first.id) is None
+            finally:
+                release.set()
+                event.remove(
+                    recovered.conversations._conv_engine,
+                    "before_cursor_execute",
+                    pause_recovered_row,
+                )
+            return
+        if restart_at in {"retried_withdrawn", "retried_missing_marker", "retry_during_receipt"}:
+            from sqlalchemy import event
+
+            first_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                startup_inputs.SENT_AT_LABEL
+            ]
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            service = await restart()
+            terminal_files = [
+                {
+                    "type": "input_file",
+                    "filename": "terminal.txt",
+                    "file_data": "data:text/plain;base64,Yg==",
+                }
+            ]
+            if restart_at == "retry_during_receipt":
+                entered, release = threading.Event(), threading.Event()
+
+                def pause_lookup(_conn, _cursor, statement, _params, execution, _many):
+                    sql = " ".join(statement.lower().split())
+                    if (
+                        sql.startswith("select")
+                        and "from conversation_items" in sql
+                        and not entered.is_set()
+                        and any(
+                            first.id in parameters.values()
+                            for parameters in execution.compiled_parameters
+                        )
+                    ):
+                        entered.set()
+                        assert release.wait(10), "late lookup was not released"
+
+                event.listen(store._conv_engine, "before_cursor_execute", pause_lookup)
+                receipt_task = asyncio.create_task(
+                    receipt(
+                        "[Attached: /tmp/note.txt]\nfirst saved message",
+                        "native:retried",
+                        created_by="terminal@example.test",
+                        extra_content=terminal_files,
+                        origin="terminal-source",
+                    )
+                )
+                try:
+                    assert await asyncio.to_thread(entered.wait, 10), "late lookup did not pause"
+                    assert await service.retry(conv.id)
+                    await service.release_held_inputs(conv.id, "Launch withdrawn", move_claim=None)
+                    release.set()
+                    await receipt_task
+                finally:
+                    release.set()
+                    event.remove(store._conv_engine, "before_cursor_execute", pause_lookup)
+                    await asyncio.gather(receipt_task, return_exceptions=True)
+            else:
+                assert await service.retry(conv.id)
+            if restart_at == "retried_withdrawn":
+                await service.release_held_inputs(conv.id, "Launch withdrawn", move_claim=None)
+            elif restart_at == "retried_missing_marker":
+                assert await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                    store, conv.id
+                )
+                service._watch_receipt(conv.id, first.id)
+                await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+
+                def fail_retry_marker(_conn, _cursor, statement, *_args):
+                    if statement.lstrip().upper().startswith("INSERT INTO CONVERSATION_ITEMS"):
+                        raise RuntimeError("retry marker write unavailable")
+
+                event.listen(store._conv_engine, "before_cursor_execute", fail_retry_marker)
+                try:
+                    sleeps[-1][1].set()
+                    with pytest.raises(RuntimeError, match="retry marker write unavailable"):
+                        await asyncio.gather(*service._receipt_watches.values())
+                finally:
+                    event.remove(store._conv_engine, "before_cursor_execute", fail_retry_marker)
+            service = await restart()
+            await check_late_lookup("[Attached: /tmp/note.txt]\nfirst saved message", None)
+            if restart_at != "retry_during_receipt":
+                await receipt(
+                    "[Attached: /tmp/note.txt]\nfirst saved message",
+                    "native:retried",
+                    created_by="terminal@example.test",
+                )
+            saved = store.get_item(conv.id, first.id)
+            assert saved is not None and saved.status == "failed"
+            [typed] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert typed.created_by == "terminal@example.test"
+            assert typed.data.origin == (
+                "terminal-source" if restart_at == "retry_during_receipt" else None
+            )
+            assert typed.data.content == [
+                {"type": "input_text", "text": "[Attached: /tmp/note.txt]\nfirst saved message"},
+                *(terminal_files if restart_at == "retry_during_receipt" else []),
+            ]
+            assert pending_inputs.make_pending_id(conv.id, first.id) in [
+                row["pending_id"] for row in (await service.snapshot(conv.id))[1]
+            ]
+            labels = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))
+            if restart_at != "retried_missing_marker":
+                assert startup_inputs.SENT_AT_LABEL not in labels
+            else:
+                second_stamp = labels[startup_inputs.SENT_AT_LABEL]
+                assert first_stamp.split(":")[:2] == second_stamp.split(":")[:2]
+                assert first_stamp.split(":")[2] != second_stamp.split(":")[2]
+            if restart_at == "retry_during_receipt":
+                assert (
+                    sum(
+                        "Late receipt lost its delivery claim" in record.getMessage()
+                        for record in caplog.records
+                    )
+                    == 1
+                )
+            return
+        if restart_at == "missing_expiry_marker":
+            # A crash after failure must preserve Retry without borrowing the saved identity.
+            from sqlalchemy import event
+
+            def fail_marker_write(_conn, _cursor, statement, *_args):
+                if statement.lstrip().upper().startswith("INSERT INTO CONVERSATION_ITEMS"):
+                    raise RuntimeError("expiry marker write unavailable")
+
+            event.listen(store._conv_engine, "before_cursor_execute", fail_marker_write)
+            try:
+                now += 600
+                sleeps[-1][1].set()
+                with pytest.raises(RuntimeError, match="expiry marker write unavailable"):
+                    await asyncio.gather(*service._receipt_watches.values())
+            finally:
+                event.remove(store._conv_engine, "before_cursor_execute", fail_marker_write)
+            service = await restart()
+            await check_late_lookup("[Attached: /tmp/note.txt]\nfirst saved message", None)
+            await receipt(
+                "[Attached: /tmp/note.txt]\nfirst saved message",
+                "native:typed",
+                created_by="terminal@example.test",
+            )
+            assert store.get_item(conv.id, first.id).status == "failed"
+            [typed] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert typed.created_by == "terminal@example.test"
+            assert typed.data.origin is None
+            assert not any(block["type"] == "input_file" for block in typed.data.content)
+            assert pending_inputs.make_pending_id(conv.id, first.id) in [
+                row["pending_id"] for row in (await service.snapshot(conv.id))[1]
+            ]
+            return
+        if restart_at in {"late_receipt", "two_expired", "settled_before_next_stamp"}:
+            now += 600
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            service = await restart()
+            if restart_at == "two_expired":
+                # A newer hand-off fences old echoes even when both inputs expired.
+                assert await StartupInputContext(
+                    app, Headers(), second.created_by, second.id
+                ).claim(store, conv.id)
+                service._watch_receipt(conv.id, second.id)
+                await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+                now += 600
+                sleeps[-1][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                service = await restart()
+                await check_late_lookup("[Attached: /tmp/note.txt]\nfirst saved message", None)
+                await receipt(
+                    "[Attached: /tmp/note.txt]\nfirst saved message",
+                    "native:first",
+                    created_by="terminal@example.test",
+                )
+                assert store.get_item(conv.id, first.id).status == "failed"
+                assert store.get_item(conv.id, second.id).status == "failed"
+                await check_late_lookup("second saved message", second.id)
+                await receipt("second saved message", "native:second")
+                assert store.get_item(conv.id, first.id).status == "failed"
+                assert store.get_item(conv.id, second.id) is None
+                messages = [
+                    row
+                    for row in store.list_items(conv.id, order="asc").data
+                    if row.type == "message"
+                ]
+                assert {row.data.content[0]["text"]: row.created_by for row in messages} == {
+                    "[Attached: /tmp/note.txt]\nfirst saved message": "terminal@example.test",
+                    "second saved message": "sender@example.test",
+                }
+                assert all(row.data.origin is None for row in messages)
+                assert all(
+                    block["type"] != "input_file" for row in messages for block in row.data.content
+                )
+                assert [row["pending_id"] for row in (await service.snapshot(conv.id))[1]] == [
+                    pending_inputs.make_pending_id(conv.id, first.id)
+                ]
+                return
+            for _ in range(2):
+                await receipt("[Attached: /tmp/note.txt]\nfirst   saved message", "native:first")
+            assert store.get_item(conv.id, first.id) is None
+            assert store.get_item(conv.id, second.id).status == "in_progress"
+            [delivered] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert delivered.id != first.id
+            assert delivered.created_by == "sender@example.test"
+            assert delivered.data.origin == "loop"
+            assert delivered.data.content[0] == content[-1]
+            assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == {
+                startup_inputs.SENT_AT_LABEL: delivered.id
+            }
+            sleep_count = len(sleeps)
+            await service._expire_unconfirmed(
+                conv.id, first.id, pending_inputs.make_pending_id(conv.id, first.id)
+            )
+            assert len(sleeps) == sleep_count
+            if restart_at == "settled_before_next_stamp":
+                # A stop between claim and stamp must not let an older receipt jam the queue.
+                third = await service.enqueue(
+                    conv.id,
+                    SessionEventInput(
+                        type="message",
+                        data={
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "third saved message"}],
+                        },
+                    ),
+                    user_id="sender@example.test",
+                    headers=Headers(),
+                    first=False,
+                )
+                assert store.transition_pending_input(
+                    conv.id, second.id, expected="in_progress", status="incomplete"
+                )
+                now += 120
+                service = await restart()
+                service._watch_receipt(conv.id, second.id)
+                await poll_until_async(
+                    lambda: len(sleeps) == sleep_count + 1 or not service._receipt_watches,
+                    timeout_s=2,
+                )
+                assert len(sleeps) == sleep_count + 1
+                assert sleeps[-1][0] == 600.0
+                assert store.get_item(conv.id, second.id).status == "incomplete"
+                assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == {
+                    startup_inputs.SENT_AT_LABEL: delivered.id
+                }
+                now += 600
+                sleeps[-1][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                queued, failed = await service.snapshot(conv.id)
+                assert [row["pending_id"] for row in failed] == [
+                    pending_inputs.make_pending_id(conv.id, second.id)
+                ]
+                assert [row["pending_id"] for row in queued] == [
+                    pending_inputs.make_pending_id(conv.id, third.id)
+                ]
+                assert await StartupInputContext(app, Headers(), third.created_by, third.id).claim(
+                    store, conv.id
+                )
+                await restore_pending_inputs(store, conv.id)
+                await receipt("third saved message", "native:third")
+                assert store.get_item(conv.id, third.id) is None
+                assert store.get_item(conv.id, second.id).status == "failed"
+                messages = [
+                    row
+                    for row in store.list_items(conv.id, order="asc").data
+                    if row.type == "message"
+                ]
+                assert [
+                    next(
+                        block["text"]
+                        for block in row.data.content
+                        if block["type"] == "input_text"
+                    )
+                    for row in messages
+                ] == ["[Attached: /tmp/note.txt]\nfirst   saved message", "third saved message"]
+                return
+            assert (await service.snapshot(conv.id))[1] == []
+            return
+
+        now += 700 if restart_at == "overdue" else 240
+        service = await restart()
+        assert not await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+            store, conv.id
+        )
+        service._watch_receipt(conv.id, first.id)
+        await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+        assert sleeps[-1][0] == pytest.approx(0 if restart_at == "overdue" else 360)
+        if restart_at == "overdue":
+            await asyncio.gather(*service._receipt_watches.values())
+            queued, failed = await service.snapshot(conv.id)
+            assert [row["pending_id"] for row in failed] == [
+                pending_inputs.make_pending_id(conv.id, first.id)
+            ]
+            assert [row["pending_id"] for row in queued] == [
+                pending_inputs.make_pending_id(conv.id, second.id)
+            ]
+        else:
+            now += 120
+            service = await restart()
+            service._watch_receipt(conv.id, first.id)
+            await poll_until_async(lambda: len(sleeps) == 3, timeout_s=2)
+            assert sleeps[-1][0] == pytest.approx(240)
+            await receipt("first saved message", "native:first")
+            assert await StartupInputContext(app, Headers(), second.created_by, second.id).claim(
+                store, conv.id
+            )
+            await restore_pending_inputs(store, conv.id)
+            await receipt("second saved message", "native:second")
+            messages = [
+                row for row in store.list_items(conv.id, order="asc").data if row.type == "message"
+            ]
+            assert [
+                next(block["text"] for block in row.data.content if block["type"] == "input_text")
+                for row in messages
+            ] == ["first saved message", "second saved message"]
+            assert await service.snapshot(conv.id) == ([], [])
+    finally:
+        for current_service in services:
+            await current_service.shutdown()
+
+
 @pytest.mark.parametrize("origin", [None, "loop"])
 async def test_uncertain_native_submission_is_not_retried_on_restart(
     startup_env: _Env, scheduled_run_context, caplog, origin: str | None
@@ -1275,7 +2076,9 @@ async def test_pending_input_retains_request_options_on_service_restart(startup_
     event = {**_INPUT, "model_override": "chosen-model", "tools": []}
     session_id = await _create(env, initial_input=event)
     item = _bind(env, session_id)
-    startup = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    startup = ManagedStartupInputs(
+        env.conv_store, env.app.state.host_registry, features=env.app.state.feature_flags
+    )
     dispatched = []
 
     async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
@@ -2200,6 +3003,8 @@ async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:
         "dispatch_bookkeeping",
         "post_delivery",
         "post_delivery_cancelled",
+        "timestamp_write_human",
+        "timestamp_write_automatic",
     ],
 )
 async def test_saved_delivery_identifies_failed_boundary(
@@ -2212,6 +3017,16 @@ async def test_saved_delivery_identifies_failed_boundary(
     with scheduled_run_scope(scheduled_run_context):
         session_id = await _create(env)
     entry = _bind(env, session_id)
+    timestamp_fault = failed_stage.startswith("timestamp_write_")
+    if failed_stage == "timestamp_write_automatic":
+        entry = await env.app.state.startup_inputs.enqueue(
+            session_id,
+            SessionEventInput(**_INPUT),
+            user_id=entry.created_by,
+            headers=Headers(),
+            first=False,
+            automatic="ticket_update",
+        )
     forwarded = []
     runner = _stub_runner(
         monkeypatch, forwarded, status=503 if failed_stage == "prompt_send" else 202
@@ -2221,15 +3036,6 @@ async def test_saved_delivery_identifies_failed_boundary(
             "omnigent.server.routes.sessions._get_runner_client",
             AsyncMock(side_effect=ConnectionError("runner unavailable")),
         )
-    elif failed_stage == "input_claim":
-        original = env.conv_store.transition_pending_input
-
-        def fail_claim(*args, **kwargs):
-            if kwargs.get("status") == "incomplete":
-                raise RuntimeError("claim unavailable")
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(env.conv_store, "transition_pending_input", fail_claim)
     elif failed_stage == "dispatch_bookkeeping":
         from omnigent.server.routes._sessions import orchestration
 
@@ -2252,6 +3058,57 @@ async def test_saved_delivery_identifies_failed_boundary(
         )
     try:
         startup = env.app.state.startup_inputs
+        if timestamp_fault or failed_stage == "input_claim":
+            from sqlalchemy import event
+
+            from omnigent.server.startup_inputs import SENT_AT_LABEL
+
+            claim_failed = False
+
+            def fail_claim_transaction(_conn, _cursor, statement, _params, execution, _many):
+                nonlocal claim_failed
+                sql = statement.lstrip().upper()
+                matches_stage = (
+                    sql.startswith("SELECT")
+                    if failed_stage == "input_claim"
+                    else sql.startswith(("INSERT", "UPDATE"))
+                )
+                if (
+                    not claim_failed
+                    and matches_stage
+                    and any(
+                        SENT_AT_LABEL in parameters.values()
+                        for parameters in execution.compiled_parameters
+                    )
+                ):
+                    claim_failed = True
+                    raise RuntimeError("claim transaction unavailable")
+
+            event.listen(
+                env.conv_store._conv_engine, "before_cursor_execute", fail_claim_transaction
+            )
+            try:
+                await startup._deliver(env.app, session_id, entry)
+            finally:
+                event.remove(
+                    env.conv_store._conv_engine, "before_cursor_execute", fail_claim_transaction
+                )
+            saved = env.conv_store.get_item(session_id, entry.id)
+            assert saved is not None and saved.status == "in_progress"
+            assert claim_failed
+            assert env.conv_store.get_labels(session_id, (SENT_AT_LABEL,)) == {}
+            assert not [event for event in forwarded if event.get("type") == "message"]
+            assert not [
+                item for item in env.conv_store.list_items(session_id).data if item.type == "error"
+            ]
+            assert startup._closed_retry_wait((current_workspace_id(), session_id)) > 0
+            assert "input stays queued" in caplog.text
+            assert "Unable to clear hand-off time" not in caplog.text
+            await startup._deliver(env.app, session_id, entry)
+            await startup._deliver(env.app, session_id, entry)
+            assert len([event for event in forwarded if event.get("type") == "message"]) == 1
+            assert env.conv_store.get_item(session_id, entry.id).status != "in_progress"
+            return
         if cancelled:
             with pytest.raises(asyncio.CancelledError, match="bookkeeping cancelled"):
                 await startup._deliver(env.app, session_id, entry)

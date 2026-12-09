@@ -29,11 +29,11 @@ _logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class DeliveryClaim:
-    """Complete a pinned receipt atomically with its destination input."""
+    """Compare-and-set a label atomically with an input mutation."""
 
     conversation_id: str
     label_key: str
-    expected: str
+    expected: str | None
     completed: str
 
 
@@ -665,8 +665,15 @@ class ConversationStore(ABC):
         *,
         expected: str,
         status: str | None,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> bool:
-        """Compare-and-set delivery state; None discards a canceled, unsent input."""
+        """Compare-and-set delivery state, optionally fenced by an exact label value.
+
+        A lost delivery claim changes neither the label nor the input. The completed
+        label value may equal the expected value to fence without replacing it.
+        An expected label value of None requires absence and inserts the completed value.
+        A None status discards a canceled, unsent input.
+        """
         raise NotImplementedError
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:

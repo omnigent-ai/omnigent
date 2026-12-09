@@ -403,9 +403,13 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
     cancelled: bool,
 ) -> None:
     import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
 
     from omnigent.entities.conversation import ErrorData
     from omnigent.server import startup_inputs
+    from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
     from tests._helpers.polling import poll_until_async
@@ -424,6 +428,7 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
             await fire_expiry.wait()
 
     monkeypatch.setattr(startup_inputs, "asyncio", ReceiptClock())
+    monkeypatch.setattr(startup_inputs, "time", SimpleNamespace(time=lambda: 1000.0))
     logger = logging.getLogger("owned-expiry-sse")
     monkeypatch.setattr(logger, "level", logging.INFO)
     monkeypatch.setattr(logger, "propagate", False)
@@ -456,7 +461,11 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
             )
         ],
     )
-    service = ManagedStartupInputs(store, HostRegistry())
+    app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    service = ManagedStartupInputs(store, HostRegistry(), features=app.state.feature_flags)
     submissions: list[str] = []
 
     async def dispatch(context, session_id, event):
@@ -479,7 +488,7 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
     next_event = asyncio.create_task(anext(stream))
     try:
         await poll_until_async(lambda: session_stream.has_subscribers(conv.id), timeout_s=2)
-        await service._deliver_scoped(Mock(), conv.id, queued)
+        await service._deliver_scoped(app, conv.id, queued)
         await poll_until_async(lambda: bool(registered_delays), timeout_s=2)
         assert registered_delays == [600.0]
         if cancelled:
@@ -489,9 +498,12 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
         fire_expiry.set()
         await asyncio.gather(*watches)
         if not cancelled:
+            sent_attempt = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                startup_inputs.SENT_AT_LABEL
+            ]
             await service._report_failure(
                 conv.id,
-                f"unconfirmed_{queued.id}",
+                startup_inputs._unconfirmed_failure_key(sent_attempt),
                 startup_inputs._UNCONFIRMED_INPUT_NOTE,
                 publish_status=False,
             )

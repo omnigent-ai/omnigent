@@ -7199,6 +7199,7 @@ def register_core_routes(
                             },
                         ),
                         conversation_store,
+                        features=getattr(request.app.state, "feature_flags", None),
                     )
                 except Exception:
                     _logger.warning(
