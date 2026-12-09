@@ -627,8 +627,9 @@ class ManagedStartupInputs:
     ) -> int:
         """Discard the session's unclaimed saved inputs that *dropped* picks.
 
-        Follow the cursor through every stored input, in pages of at most
-        ``MAX_PENDING_INPUTS``. The separate storage ceiling bounds the queue.
+        With saved-message delivery enabled, follow every stored page. Otherwise,
+        inspect only the original first page. Each page holds at most
+        ``MAX_PENDING_INPUTS`` items.
         Each input still waiting is removed by a compare-and-set from that state, so an
         input a claim has taken is never touched. A failed input is left too: its claim
         may have sent it before its receipt timed out. A removed input's cap entry goes
@@ -640,6 +641,8 @@ class ManagedStartupInputs:
         """
         from omnigent.server.factory_turn_cap import finish_input
 
+        delivery_enabled = self.conversations.saved_message_delivery_enabled
+        read_all = delivery_enabled is not None and delivery_enabled()
         count = 0
 
         async def drop(item: ConversationItem) -> None:
@@ -684,7 +687,7 @@ class ManagedStartupInputs:
                         # Joined, so a cancellation lets a removal commit, be counted and
                         # release its cap before it passes on.
                         await await_joined(drop(item))
-                if after is None:
+                if after is None or not read_all:
                     break
         finally:
             if count:
@@ -1361,7 +1364,22 @@ class ManagedStartupInputs:
             drain[1].set()
 
     async def retry(self, session_id: str) -> bool:
-        return bool(await asyncio.to_thread(self.conversations.retry_pending_inputs, session_id))
+        delivery_enabled = self.conversations.saved_message_delivery_enabled
+        if delivery_enabled is not None and delivery_enabled():
+            return bool(
+                await asyncio.to_thread(self.conversations.retry_pending_inputs, session_id)
+            )
+        changed = False
+        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+            if item.status == "failed":
+                changed |= await asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="failed",
+                    status="in_progress",
+                )
+        return changed
 
     async def cancel(self, session_id: str) -> None:
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)

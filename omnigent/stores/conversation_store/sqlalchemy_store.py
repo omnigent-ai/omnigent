@@ -3405,6 +3405,26 @@ class SqlAlchemyConversationStore(ConversationStore):
     def pending_input_snapshot(
         self, conversation_id: str, startup_state: str | None
     ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
+        delivery_enabled = self.saved_message_delivery_enabled
+        if delivery_enabled is None or not delivery_enabled():
+            items = self.list_pending_inputs(conversation_id)
+            neighbors = {}
+            for item in items:
+                if item.status == "failed":
+                    try:
+                        preceding = self.list_items(
+                            conversation_id, limit=20, after=item.id, order="desc"
+                        )
+                        following = self.list_items(
+                            conversation_id, limit=20, after=item.id, order="asc"
+                        )
+                    except StaleCursorError:
+                        continue
+                    neighbors[item.id] = (
+                        [neighbor.id for neighbor in preceding.data],
+                        [neighbor.id for neighbor in following.data],
+                    )
+            return items, neighbors
         neighbor_limit = 20
         # Five failures keep their two sets of neighbors within the existing row budget.
         failed_limit = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT // (2 * neighbor_limit)
@@ -3512,10 +3532,6 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
-        stored_limit = MAX_PENDING_INPUTS
-        delivery_enabled = self.saved_message_delivery_enabled
-        if delivery_enabled is not None and delivery_enabled():
-            stored_limit = MAX_STORED_PENDING_INPUTS
 
         def write(session: Session) -> list[str]:
             self._lock_conversation(session, conversation_id)
@@ -3528,10 +3544,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                     )
                     .order_by(SqlConversationItem.id)
-                    .limit(stored_limit + 1)
+                    .limit(MAX_STORED_PENDING_INPUTS + 1)
                 )
             )
-            if len(rows) > stored_limit:
+            if len(rows) > MAX_STORED_PENDING_INPUTS:
                 raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
             submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
             remaining = rows

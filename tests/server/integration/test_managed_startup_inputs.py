@@ -1732,11 +1732,19 @@ async def test_failed_create_launch_is_visible_to_every_replica(
     )
 
 
+@pytest.mark.parametrize("delivery_enabled", [False, True])
 async def test_undelivered_inputs_name_the_transcript_items_around_them(
-    startup_env: _Env, db_uri: str
+    startup_env: _Env, db_uri: str, delivery_enabled: bool
 ) -> None:
     """Clients place each undelivered message next to the items saved around it, not last."""
     env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {
+            "OMNIGENT_FEATURES": "workflows,saved_message_delivery"
+            if delivery_enabled
+            else "workflows"
+        }
+    )
     session_id = await _create(env)
     startup = env.app.state.startup_inputs
 
@@ -1789,7 +1797,11 @@ async def test_undelivered_inputs_name_the_transcript_items_around_them(
         _connection: Any, _cursor: Any, statement: str, *_args: Any
     ) -> None:
         if (
-            statement.startswith("SELECT conversation_items.id, conversation_items.position")
+            statement.startswith(
+                "SELECT conversation_items.id, conversation_items.position"
+                if delivery_enabled
+                else "SELECT conversation_items.position"
+            )
             and not resolved
         ):
             resolved.append(first_input.id)

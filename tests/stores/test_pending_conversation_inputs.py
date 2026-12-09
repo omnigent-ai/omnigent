@@ -1,5 +1,6 @@
 """Pending startup messages reuse item status, ordering, encryption and deletion."""
 
+import asyncio
 import base64
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -518,6 +519,93 @@ def test_flag_off_settlement_keeps_the_original_statement_budget(db_uri):
     assert store.get_item(conversation.id, queued.id) is None
     assert store.list_pending_inputs(conversation.id) == [submitted]
     assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
+
+
+@pytest.mark.parametrize("row_count", [101, 200])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_disabling_delivery_does_not_strand_accepted_inputs(db_uri, row_count, cancel):
+    """A live rollback must still settle or cancel every previously accepted input atomically."""
+    store = SqlAlchemyConversationStore(db_uri)
+    enabled = True
+    store.saved_message_delivery_enabled = lambda: enabled
+    conversation = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    submitted = store.append(
+        conversation.id, [_input().model_copy(update={"status": "incomplete"})]
+    )[0]
+    store.append(
+        conversation.id,
+        [_input().model_copy(update={"status": "failed"}) for _ in range(row_count - 1)],
+    )
+    enabled = False
+    assert store.settle_pending_inputs(conversation.id, cancel=cancel) == [submitted.id]
+    remaining = store.list_pending_inputs(conversation.id)
+    assert len(remaining) == (1 if cancel else row_count)
+    assert submitted in remaining
+    assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {
+        STARTUP_LABEL: "cancelled" if cancel else "ready"
+    }
+
+
+@pytest.mark.parametrize(
+    ("operation", "failures", "expected_statements", "expected_locks"),
+    [
+        ("retry", 0, 1, 0),
+        ("retry", 1, 5, 1),
+        ("snapshot", 0, 4, 0),
+        ("snapshot", 1, 8, 0),
+        ("withdraw", 200, 1, 0),
+    ],
+)
+def test_flag_off_lifecycle_keeps_the_original_statement_budget(
+    db_uri, operation, failures, expected_statements, expected_locks
+):
+    """Guard real-store statement and lock parity for rollback leftovers and retries."""
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+
+    store = SqlAlchemyConversationStore(db_uri)
+    store.saved_message_delivery_enabled = lambda: True
+    conversation = store.create_conversation(labels={STARTUP_LABEL: "ready"})
+    if failures:
+        store.append(
+            conversation.id,
+            [_input().model_copy(update={"status": "failed"}) for _ in range(failures)],
+        )
+    store.saved_message_delivery_enabled = lambda: False
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        if operation == "retry":
+            assert asyncio.run(inputs.retry(conversation.id)) == bool(failures)
+        elif operation == "snapshot":
+            queued, failed = asyncio.run(inputs.snapshot(conversation.id))
+            assert not queued
+            assert len(failed) == failures
+        else:
+            assert (
+                asyncio.run(
+                    inputs.drop_unclaimed(
+                        conversation.id, lambda item: False, note_id="withdraw", note=str
+                    )
+                )
+                == 0
+            )
+    data_statements = [
+        statement
+        for statement in statements
+        if statement.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ]
+    assert len(data_statements) == expected_statements, data_statements
+    locks = [
+        statement
+        for statement in data_statements
+        if statement.startswith("UPDATE conversations SET updated_at = updated_at")
+        or "FOR UPDATE" in statement
+    ]
+    assert len(locks) == expected_locks, locks
+    if operation == "retry" and failures:
+        assert all(
+            item.status == "in_progress" for item in store.list_pending_inputs(conversation.id)
+        )
 
 
 @pytest.mark.parametrize("operation", ["retry", "settle", "cancel"])
