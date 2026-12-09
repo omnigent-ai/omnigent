@@ -44,6 +44,7 @@ from omnigent.factory.responder import (
     WORKER,
     comment_turn,
     relay_turn,
+    review_turn,
     ticket_batch_turn,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -449,6 +450,21 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
                     "Address what it raises, then say on the ticket what changed.",
                 ),
             ]
+        ),
+        pytest.param(
+            review_turn(_CARD_TICKET, "Review"),
+            f"Ticket `{'b' * 32}` entered the review stage, so it's yours to review.\n\n"
+            + _card_fence("STAGE", "The stage name as people wrote it", "Review")
+            + "\n\n"
+            + _card_fence(
+                "TICKET",
+                "The ticket as people wrote it",
+                "Ticket title: Prepare release\n\n(no description)",
+            )
+            + "\n\nRead it and its activity with omnigent_factory__ticket_get and "
+            "omnigent_factory__ticket_events, review the work it hands over, and post your "
+            "findings as one comment with omnigent_factory__ticket_comment.",
+            id="review",
         ),
         pytest.param(
             ticket_batch_turn(
