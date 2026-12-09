@@ -328,9 +328,6 @@ importers:
       antd:
         specifier: ^6.6.6
         version: 6.6.6(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
-      bippy:
-        specifier: ^0.7.3
-        version: 0.7.3(@types/react@19.2.17)(react@18.3.1)
       class-variance-authority:
         specifier: ^0.7.1
         version: 0.7.1
@@ -527,6 +524,9 @@ importers:
       ai-elements:
         specifier: ^1.9.0
         version: 1.9.0
+      bippy:
+        specifier: 0.7.3
+        version: 0.7.3(@types/react@19.2.17)(react@18.3.1)
       fake-indexeddb:
         specifier: ^6.2.5
         version: 6.2.5

@@ -650,16 +650,16 @@ function createDesignTools({
         return pageAnswer("");
       }
       case "react":
-        return react(entry, args);
+        return ifOpen(await react(entry, args));
       case "reactParent": {
         const target = asReactTarget({ key: args.key });
         if (!target) return invalid();
-        return reactAnswer(reactParent(target.key, reactWorlds(webContents)));
+        return ifOpen(await reactAnswer(reactParent(target.key, reactWorlds(webContents))));
       }
       case "elementRect": {
         const target = asReactTarget({ key: args.key });
         if (!target) return invalid();
-        return pageAnswer(await inWorld(webContents, elementRectScript(target.key)));
+        return ifOpen(pageAnswer(await inWorld(webContents, elementRectScript(target.key))));
       }
       default:
         return { ok: false, error: "unknown design tools operation" };

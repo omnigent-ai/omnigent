@@ -16,9 +16,13 @@ export const REACT_REPLY_MAX = 64 * 1024;
 
 const markSelector = (mark) => JSON.stringify(`[${markAttr(mark)}]`);
 
-/** In-page JS defining `allMarked(selector)`: every match, in the document and its open shadow roots. */
+/**
+ * In-page JS defining `allMarked(selector)`: the matches in the document, or, when it has none,
+ * those in its open shadow roots (scanning every element for one is what a hover shouldn't pay).
+ */
 const MARKED_JS =
-  "const allMarked = (selector) => { const found = []; const roots = [document]; " +
+  "const allMarked = (selector) => { const first = document.querySelector(selector); " +
+  "if (first) return [first]; const found = []; const roots = [document]; " +
   "while (roots.length > 0) { const root = roots.pop(); found.push(...root.querySelectorAll(selector)); " +
   "for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot); } " +
   "return found; }; ";
@@ -155,11 +159,19 @@ const newMark = () =>
 
 const parsed = (answer) => (typeof answer === "string" ? JSON.parse(answer) : null);
 
-/** Mark `target`, then find React behind it, loading the bridge if needed: true, or null. */
-async function reach(target, worlds, mark) {
+/**
+ * Mark `target`, then find React behind it, loading the bridge if needed: true, or null.
+ * `left.mark` says whether the mark may still be on the page: the page's own scripts take it
+ * off as they start, so a lookup that finishes has nothing to clean up (and doesn't scan the
+ * page, shadow roots included, for it).
+ */
+async function reach(target, worlds, mark, left) {
   const marked = parsed(await worlds.tools(reactMarkScript(target, mark)));
   if (!marked) return null;
+  left.mark = true;
   const probe = await worlds.page(reactProbeScript(mark));
+  // The probe took the mark off a page without React.
+  if (probe === "none") left.mark = false;
   if (probe === "load" ? !(await worlds.load()) : probe !== "ready") return null;
   return marked;
 }
@@ -170,13 +182,16 @@ async function reach(target, worlds, mark) {
  */
 export async function reactDetails(target, worlds, { brief = false } = {}) {
   const mark = newMark();
+  const left = { mark: false };
   try {
-    const marked = await reach(target, worlds, mark);
+    const marked = await reach(target, worlds, mark, left);
     if (!marked) return "null";
     const answer = await worlds.page(reactDescribeScript(mark, brief === true));
+    // Its script took the mark off as it started.
+    left.mark = false;
     return typeof answer === "string" ? answer : "null";
   } finally {
-    await worlds.tools(reactUnmarkScript(mark)).catch(() => undefined);
+    if (left.mark) await worlds.tools(reactUnmarkScript(mark)).catch(() => undefined);
   }
 }
 
@@ -187,17 +202,23 @@ export async function reactDetails(target, worlds, { brief = false } = {}) {
 export async function reactParent(key, worlds) {
   const mark = newMark();
   const upMark = newMark();
+  const left = { mark: false };
+  let upLeft = false;
   try {
-    if (!(await reach({ key }, worlds, mark))) return "null";
+    if (!(await reach({ key }, worlds, mark, left))) return "null";
+    // The page's script may mark the component before it fails or finds its answer too large.
+    upLeft = true;
     const said = await worlds.page(reactParentScript(mark, upMark));
+    left.mark = false;
     // The page writes React's part, so it's capped; the DOM hit beside it is the tools' own.
     if (typeof said === "string" && said.length > REACT_REPLY_MAX) return "null";
     const react = parsed(said);
     if (!react) return "null";
     const up = parsed(await worlds.tools(reactTakeScript(upMark)));
+    upLeft = false;
     return up ? JSON.stringify({ ...up, react }) : "null";
   } finally {
-    await worlds.tools(reactUnmarkScript(mark)).catch(() => undefined);
-    await worlds.tools(reactUnmarkScript(upMark)).catch(() => undefined);
+    if (left.mark) await worlds.tools(reactUnmarkScript(mark)).catch(() => undefined);
+    if (upLeft) await worlds.tools(reactUnmarkScript(upMark)).catch(() => undefined);
   }
 }

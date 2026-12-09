@@ -91,6 +91,7 @@ function reactPage({ prod = false, react = true, ...options } = {}) {
     window,
     webContents,
     ask: (op, args = {}) => tools.handle(entry, { op, session, ...args }),
+    stop: () => tools.stop(entry, session),
   };
 }
 
@@ -185,6 +186,34 @@ describe("design tools: React, in the page's own world", () => {
     await t.ask("react", { target: { key } });
     await t.ask("reactParent", { key });
     assert.ok(Math.max(...returned) <= 64 * 1024, "nothing larger than the cap came back");
+  });
+
+  it("finds a marked element in the document without scanning it for shadow roots", async () => {
+    const t = reactPage();
+    const key = await keyOfHeading(t);
+    const { document } = t.window;
+    const scanned = [];
+    const querySelectorAll = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (selector) => {
+      scanned.push(selector);
+      return querySelectorAll(selector);
+    };
+    const answer = await t.ask("react", { target: { key } });
+    assert.deepEqual(JSON.parse(answer.result).components, ["Heading"]);
+    assert.ok(!scanned.includes("*"), "every element was not visited for a shadow root");
+  });
+
+  it("gives no answer to a lookup whose opening ended while the page answered", async () => {
+    const NOT_OPEN = { ok: false, error: "the design tool isn't open on this page" };
+    for (const op of ["react", "reactParent", "elementRect"]) {
+      const t = reactPage();
+      // oxlint-disable-next-line no-await-in-loop -- one page at a time
+      const key = await keyOfHeading(t);
+      const asked = t.ask(op, op === "react" ? { target: { key } } : { key });
+      t.stop();
+      // oxlint-disable-next-line no-await-in-loop -- one page at a time
+      assert.deepEqual(await asked, NOT_OPEN, op);
+    }
   });
 
   it("keeps two lookups on one element from displacing each other", async () => {
