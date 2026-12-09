@@ -19148,3 +19148,48 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
     (tmp_path / "resume_cost_baseline.json").write_text(json.dumps(record), encoding="utf-8")
 
     assert claude_native_bridge.read_resume_cost_baseline(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({}, 30.0),
+        ({"command": "ls"}, 300.0),
+        ({"timeout": 120}, 300.0),
+        ({"timeout": 900}, 915.0),
+        ({"timeout": 0}, 300.0),
+        ({"timeout": True}, 300.0),
+        ({"timeout": "900"}, 300.0),
+    ],
+)
+def test_tool_call_timeout_follows_requested_timeout(
+    arguments: dict[str, object], expected: float
+) -> None:
+    """The relay ceiling follows a tool's own ``timeout`` argument, clamped."""
+    assert claude_native_bridge._tool_call_timeout_s(arguments) == expected
+
+
+@pytest.mark.asyncio
+def test_run_relay_tool_timeout_error_names_tool_and_duration(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relay timeout yields a readable error, not an empty exception message."""
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_MAX_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_MARGIN_S", 0.0)
+
+    async def executor(name: str, arguments: dict[str, object]) -> object:
+        await asyncio.sleep(0.2)
+        return {"ok": True}
+
+    loop = asyncio.get_running_loop()
+    default = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {}
+    )
+    extended = await asyncio.to_thread(
+            claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.5}
+    )
+
+    assert default["isError"]
+    assert "timed out after 0.05s" in json.loads(default["content"][0]["text"])["error"]
+    assert not extended.get("isError")

@@ -1,7 +1,7 @@
 """Regression tests: opencode-native MCP entries must not inherit the 60 s default.
 
 The bug: opencode's MCP client defaults to a 60 s SDK timeout for every tool call.
-Omnigent's relay budget is 300 s (_TOOL_CALL_TIMEOUT_S).  Any relayed tool call
+Omnigent's relay budget is 1800 s (_TOOL_CALL_MAX_TIMEOUT_S).  Any relayed tool call
 longer than 60 s (long shell, large search, blocking sub-agent, approval wait) is
 killed by opencode with "MCP error -32001: Request timed out" even though the
 relay is willing to wait.
@@ -35,7 +35,7 @@ from omnigent.harnesses.opencode_native.provider import (
 
 # ---------------------------------------------------------------------------
 # Facet 1: build_opencode_omnigent_mcp_server must emit a timeout large enough
-# to cover the relay's own _TOOL_CALL_TIMEOUT_S budget (300 s).
+# to cover the relay's own _TOOL_CALL_MAX__TIMEOUT_S budget (300 s).
 # ---------------------------------------------------------------------------
 
 
@@ -44,7 +44,7 @@ def test_build_omnigent_mcp_server_emits_timeout(monkeypatch: pytest.MonkeyPatch
     ``timeout`` so opencode's MCP client does not fall back to the 60 s SDK
     default and kill in-flight relayed tool calls.
 
-    The timeout must be >= _TOOL_CALL_TIMEOUT_S (300 s) so a call that the relay
+    The timeout must be >= _TOOL_CALL_MAX_TIMEOUT_S (1800 s) so a call that the relay
     is still legitimately running cannot be reported to the model as a timeout.
     """
     monkeypatch.setattr(
@@ -80,7 +80,7 @@ def test_build_omnigent_mcp_server_emits_timeout(monkeypatch: pytest.MonkeyPatch
     # v2's mcp entry timeout is ``{catalog, execution}`` in MILLISECONDS (it feeds
     # the MCP SDK's per-request deadline, default 60000 ms). ``execution`` must
     # cover at least the relay's own budget, expressed in ms.
-    relay_budget_ms = claude_native_bridge._TOOL_CALL_TIMEOUT_S * 1000  # 300 s
+    relay_budget_ms = claude_native_bridge._TOOL_CALL_MAX_TIMEOUT_S * 1000  # 1800 s
     assert isinstance(entry["timeout"], dict), (
         f"'timeout' must be a {{catalog, execution}} dict, got {type(entry['timeout']).__name__!r}"
     )

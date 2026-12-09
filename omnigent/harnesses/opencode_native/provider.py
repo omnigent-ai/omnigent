@@ -428,7 +428,7 @@ def build_opencode_omnigent_mcp_server(
     :returns: A one-entry ``mcp.servers`` map ``{"omnigent": {type:"local", codemode: False, …}}``.
     """
     from omnigent.harnesses.claude_native.bridge import (
-        _TOOL_RELAY_POST_TIMEOUT_S,
+        _TOOL_CALL_MAX_TIMEOUT_S,
         build_mcp_config,
     )
     from omnigent.native.native_bridge_common import native_bridge_data_dir
@@ -458,7 +458,7 @@ def build_opencode_omnigent_mcp_server(
         "codemode": False,
         # Execution deadline in ms: longer than the bridge's outer relay hop so the
         # relay's own timeout error arrives before opencode kills the call.
-        "timeout": {"execution": int((_TOOL_RELAY_POST_TIMEOUT_S + 30.0) * 1000)},
+        "timeout": {"execution": int((_TOOL_CALL_MAX_TIMEOUT_S + 30.0) * 1000)},
     }
     env_value = server.get("env")
     if env_value is None:

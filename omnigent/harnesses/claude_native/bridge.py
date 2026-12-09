@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -321,15 +322,41 @@ TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
 _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
-# Active dispatch budget; each call excludes its own bounded approval waits.
+# Default ceiling, Active dispatch budget; each call excludes its own bounded
+# approval waits.
 _TOOL_CALL_TIMEOUT_S = 300.0
+# Hard cap n the per-call timeout ceiling
+_TOOL_CALL_MAX_TIMEOUT_S = 18000.0
+# Margin added to a requested tool timeout
+_TOOL_CALL_TIMEOUT_MARGIN_S = 15.0
 _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
 )
-# Socket inactivity budget. Whitespace heartbeats keep approval waits alive;
-# the relay separately enforces active execution time and cancels disconnected calls.
-_TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_TIMEOUT_S + 30.0
+# Timeout for the bridge's POST to the active-turn relay server. This is the
+# OUTER hop: it waits for the relay handler's entire dispatch, which itself
+# fans out to the Omnigent policy server and back. It MUST exceed the inner
+# ceiling so the inner handler times out first and returns a clean MCP error
+# over HTTP 200.
+_TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_MAX_TIMEOUT_S + 30.0
+
+
+def _tool_call_timeout_s(arguments: _JsonObject) -> float:
+    """
+    Return the relay's inner wait ceiling for one tool call.
+    If a tool takes a timeout, we add a margin here, else we just give a
+    default timeout.
+
+    :para arguments: Decoded tool arguments
+    :returns: Seconds to wait for the dispatch
+    """
+    requested = arguments.get("timeout")
+    if not isinstance(requested, int):
+        return _TOOL_CALL_TIMEOUT_S
+    wanted = float(requested) + _TOOL_CALL_TIMEOUT_MARGIN_S
+    return min(max(wanted, _TOOL_CALL_TIMEOUT_S), _TOOL_CALL_MAX_TIMEOUT_S)
+
+
 # Backstop per-request threads above any expected client tool-call fan-out.
 _MAX_CONCURRENT_MCP_REQUESTS = 64
 # Web-UI → Claude input now flows through tmux send-keys, not
@@ -9708,7 +9735,8 @@ def _run_relay_tool(
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
     :returns: MCP tool-call response.
     """
-    deadline = ToolCallDeadline(_TOOL_CALL_TIMEOUT_S)
+    timeout_s = _tool_call_timeout_s(arguments)
+    deadline = ToolCallDeadline(timeout_s)
 
     async def execute() -> object:
         with bind_tool_call_deadline(deadline):
@@ -9720,7 +9748,7 @@ def _run_relay_tool(
             remaining = deadline.remaining()
             if remaining <= 0:
                 return _mcp_error(
-                    f"Omnigent tool dispatch timed out after {_TOOL_CALL_TIMEOUT_S:g}s "
+                    f"Omnigent tool dispatch timed out after {timeout_s:g}s "
                     "of active work (approval waiting excluded). Cancellation requested; "
                     "completion is unknown. Check the affected state before retrying."
                 )
