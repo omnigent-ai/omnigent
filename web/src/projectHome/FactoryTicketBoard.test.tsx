@@ -193,6 +193,7 @@ function serve({
       initial_stage_id: "open",
     },
     permission_level: level,
+    max_concurrent_helpers: 10,
   };
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
   async function answer(method: string, url: URL, body: unknown): Promise<Reply> {
@@ -9560,6 +9561,14 @@ describe("Rules contents", () => {
       expect(within(rules).queryByRole("button", { name: "Session defaults…" }) !== null).toBe(
         owner,
       );
+      // Managers and the owner edit the helper limit; anyone else sees the value only.
+      expect(
+        within(rules).queryByRole("spinbutton", { name: "Helpers per role at once" }) !== null,
+      ).toBe(level >= LEVEL_MANAGE);
+      if (level < LEVEL_MANAGE)
+        expect(
+          within(rules).getByText(/Roles are asked to run at most 10 helper sessions/),
+        ).toBeVisible();
       expect(sections.queryByRole("link", { name: "Project tools" })).toBeNull();
       select("Who approves what");
       expect(within(rules).getByText(/Effective sign-off policy: Not available yet/)).toBeVisible();

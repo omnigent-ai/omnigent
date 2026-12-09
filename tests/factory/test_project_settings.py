@@ -20,6 +20,11 @@ from omnigent.db.db_models import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store, project_settings, redaction, ticket_store
+from omnigent.factory.helper_limit import (
+    MAX_CONCURRENT_HELPERS_CEILING,
+    MAX_CONCURRENT_HELPERS_SETTING,
+    max_concurrent_helpers,
+)
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import (
     MAX_BOARD_READERS,
@@ -774,10 +779,15 @@ def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
         "mandate": LEVEL_MANAGE,
         "router_identity": LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
+        MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
     # No key needs more than MANAGE, so the owner's rights are only the owner-only keys.
     assert set(NON_OWNER_SETTINGS.values()) <= set(GRANTABLE_LEVELS)
-    for change in ({"mandate": "Ship it."}, {"router_identity": LEAD_IDENTITY_UUID}):
+    for change in (
+        {"mandate": "Ship it."},
+        {"router_identity": LEAD_IDENTITY_UUID},
+        {MAX_CONCURRENT_HELPERS_SETTING: 4},
+    ):
         if allowed:
             assert settings.update(
                 project_id, actor_user_id=MANAGER, actor_level=level, changes=change
@@ -854,6 +864,10 @@ def test_known_settings_are_checked_before_they_are_stored(
         {"stages": default_stages().document()},
         {"review_stage": "Code Review"},
         {"review_stage": ["review"]},
+        {MAX_CONCURRENT_HELPERS_SETTING: 0},
+        {MAX_CONCURRENT_HELPERS_SETTING: MAX_CONCURRENT_HELPERS_CEILING + 1},
+        {MAX_CONCURRENT_HELPERS_SETTING: True},
+        {MAX_CONCURRENT_HELPERS_SETTING: "5"},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(project_id, actor_user_id=OWNER, changes=changes)
@@ -862,6 +876,27 @@ def test_known_settings_are_checked_before_they_are_stored(
     assert current is not None and factory_settings(current.config) == factory_settings(
         accepted.config
     )
+
+
+def test_the_helper_limit_is_stored_at_its_bounds_and_null_restores_the_default(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    for limit in (1, MAX_CONCURRENT_HELPERS_CEILING):
+        stored = settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"enabled": True, MAX_CONCURRENT_HELPERS_SETTING: limit},
+        )
+        assert stored is not None
+        assert max_concurrent_helpers(factory_settings(stored.config)) == limit
+    cleared = settings.update(
+        project_id, actor_user_id=OWNER, changes={MAX_CONCURRENT_HELPERS_SETTING: None}
+    )
+    assert cleared is not None
+    assert MAX_CONCURRENT_HELPERS_SETTING not in factory_settings(cleared.config)
+    assert max_concurrent_helpers(factory_settings(cleared.config)) == 10
 
 
 def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(

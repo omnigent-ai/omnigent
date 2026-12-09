@@ -83,6 +83,11 @@ export interface FactorySettings {
    * Older servers omit it.
    */
   ticket_filter_groups?: string[];
+  /**
+   * Most helper sessions a role is asked to run at once, from 1 to 20; 10 until set.
+   * Returned only for a project with Factory on, and omitted by older servers.
+   */
+  max_concurrent_helpers?: number;
 }
 
 /** What the board can split its stage columns into lanes by. */
@@ -1255,6 +1260,16 @@ const IDENTITY_PAGE = 100;
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** Set the helper limit each role is asked to keep to (Manager or owner, in person). */
+export function updateMaxConcurrentHelpers(
+  projectId: string,
+  limit: number,
+): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    max_concurrent_helpers: limit,
+  });
 }
 
 /** An agent's suggested replacement for the whole mandate, waiting for a person (beta). */

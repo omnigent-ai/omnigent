@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
@@ -24,6 +24,7 @@ from omnigent.factory.access import (
     not_found,
     require_project,
 )
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.project_settings import FactorySettingsSnapshot, factory_turned_on
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.stages import (
@@ -74,6 +75,8 @@ class FactorySettingsChange(BaseModel):
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
     work_rules: WorkRules | None = None
+    # The settings store checks its range.
+    max_concurrent_helpers: StrictInt | None = None
 
 
 class StageEdit(BaseModel):
@@ -122,6 +125,9 @@ def settings_view(
         view["work_rules_error"] = error
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
+    # Read only for an opted-in project, so a project with Factory off shows no limit.
+    if factory_turned_on(snapshot):
+        view[MAX_CONCURRENT_HELPERS_SETTING] = max_concurrent_helpers(settings)
     return view
 
 
@@ -209,8 +215,8 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def update_factory_settings(
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
-        """Change the mandate (Manager or owner), or board readers, review stage or work rules
-        (owner), in person."""
+        """Change the mandate or helper limit (Manager or owner), or board readers, review stage
+        or work rules (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:
