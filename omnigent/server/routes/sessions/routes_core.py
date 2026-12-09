@@ -814,11 +814,14 @@ class _UnreturnedCreate:
 
     def persisted(
         self,
-        session_id: str,
+        session_id: str | None,
         runner_routing: Conversation | None,
         remove_worktree: Callable[[], Awaitable[None]] | None,
     ) -> None:
-        """Record the new session; from here on a failing create undoes it."""
+        """Record the new session, or only its worktree before the insert.
+
+        From here on a failing create undoes what is recorded.
+        """
         self.session_id = session_id
         self.runner_routing = (
             runner_routing

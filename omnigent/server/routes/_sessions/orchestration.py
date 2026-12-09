@@ -13415,7 +13415,8 @@ async def _create_session_from_existing_agent(
     launched_by_scheduled_task_id: str | None = None,
     mute_launched_session: bool = False,
     on_persisted: (
-        Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
+        Callable[[str | None, Conversation | None, Callable[[], Awaitable[None]] | None], None]
+        | None
     ) = None,
     identity_source_session_id: str | None = None,
     continuation: Conversation | None = None,
@@ -13461,8 +13462,9 @@ async def _create_session_from_existing_agent(
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :param mute_launched_session: Whether that automation's notifications are off, so
         the worker starts muted for ``user_id``.
-    :param on_persisted: Told the inserted session's id, its conversation and a
-        coroutine function removing a worktree made for it, right after the insert.
+    :param on_persisted: Told a coroutine function removing a worktree made for the
+        session just before the insert (with no id or conversation yet), then the
+        inserted session's id, its conversation and that function right after it.
         The caller then undoes a create that fails or is cancelled, so this
         function leaves that cleanup to it.
     :param identity_source_session_id: The verified agent session a server route
@@ -14485,6 +14487,10 @@ async def _create_session_from_existing_agent(
             )
 
     persisted: Conversation | None = None
+    if on_persisted is not None:
+        # The caller's undo owns the worktree from here, so a create whose insert fails
+        # after its request is cancelled still removes it.
+        on_persisted(None, None, remove_created_worktree)
     try:
         # Include spec-seeded defaults before create; overflow must not leave a session.
         encode_session_overrides(
@@ -14585,11 +14591,12 @@ async def _create_session_from_existing_agent(
                             code=ErrorCode.CONFLICT,
                         )
     except NameAlreadyExistsError as exc:
-        await remove_created_worktree()
+        if on_persisted is None:
+            await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
     except Exception:
-        if persisted is not None and on_persisted is not None:
-            # The caller's undo removes the session and its worktree.
+        if on_persisted is not None:
+            # The caller's undo removes the session, if stored, and its worktree.
             raise
         # A step after the insert failed, so leave no session behind for a retry to
         # duplicate.
