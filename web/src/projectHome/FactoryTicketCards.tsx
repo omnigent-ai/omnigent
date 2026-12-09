@@ -279,7 +279,7 @@ export function TicketCard({
           <span className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
-          {ticket.requested_by && <TicketRequester requestedBy={ticket.requested_by} />}
+          {ticket.owner_id && <TicketOwner ownerId={ticket.owner_id} />}
         </span>
         <span className="flex shrink-0 items-center gap-2">
           <TicketCardAgents status={ticket.card_status} />
@@ -302,18 +302,18 @@ export function TicketCard({
   );
 }
 
-/** Who asked for the ticket, as a small avatar; the name is in its tooltip. */
-function TicketRequester({ requestedBy }: { requestedBy: string }) {
-  const name = personName(requestedBy);
+/** The ticket's owner, as a small avatar; the name is in its tooltip. */
+function TicketOwner({ ownerId }: { ownerId: string }) {
+  const label = `Owner: ${personName(ownerId)}`;
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>
         <TooltipTrigger asChild>
-          <FactoryAvatar small name={name} colorKey={requestedBy} />
+          <FactoryAvatar small name={personName(ownerId)} colorKey={ownerId} />
         </TooltipTrigger>
-        <TooltipContent>Requested by {name}</TooltipContent>
+        <TooltipContent>{label}</TooltipContent>
       </Tooltip>
-      <span className="sr-only">Requested by {name}</span>
+      <span className="sr-only">{label}</span>
     </TooltipProvider>
   );
 }

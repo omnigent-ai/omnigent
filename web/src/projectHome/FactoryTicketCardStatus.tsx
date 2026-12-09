@@ -187,7 +187,8 @@ export function TicketCardAgents({ status }: { status: TicketCardStatus | null |
             aria-hidden
             data-testid="factory-card-agents"
             overflowTestId="factory-card-agents-more"
-            countClassName="size-5 text-[0.5625rem] font-semibold"
+            // A long count such as "+497+" widens the chip into a pill.
+            countClassName="size-5 w-auto min-w-5 px-1 text-[0.5625rem] font-semibold"
             items={named.map((agent) => ({
               id: agent.session_id,
               name: agent.name,

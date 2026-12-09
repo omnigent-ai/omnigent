@@ -9048,7 +9048,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
 });
 
 // Names move into tooltips, so each must stay reachable on hover and for screen readers.
-it("draws the requester and linked agents as small avatars named in tooltips", async () => {
+it("draws the owner and linked agents as small avatars named in tooltips", async () => {
   const roleId = "0123456789abcdef0123456789abcdef";
   const agent = (session_id: string, name: string | null, identity_id: string | null = null) => ({
     session_id,
@@ -9077,14 +9077,17 @@ it("draws the requester and linked agents as small avatars named in tooltips", a
         agents_total_capped: false,
       };
       const open = url.searchParams.get("stage_id") === "open";
-      return [200, { data: open ? [ticket({ card_status })] : [], next_cursor: null }];
+      const owned = ticket({ card_status, owner_id: "lee.park@example.com" });
+      return [200, { data: open ? [owned] : [], next_cursor: null }];
     },
   });
   renderHome(true);
   const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
-  expect(card).toHaveAccessibleName(/Requested by Owner/);
+  // The owner, not the requester, is the card's one person.
+  expect(card).toHaveAccessibleName(/Owner: Lee Park/);
+  expect(card).not.toHaveAccessibleName(/Requested by/);
   expect(card).toHaveAccessibleName(/5 agents/);
-  expect(within(card).queryByText("Owner")).toBeNull();
+  expect(within(card).queryByText("Lee Park")).toBeNull();
   expect(within(card).queryByText("5 agents")).toBeNull();
   const chips = within(card).getByTestId("factory-card-agents");
   expect(
@@ -9105,11 +9108,11 @@ it("draws the requester and linked agents as small avatars named in tooltips", a
   expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+3");
   // One tooltip names the whole group, so nobody has to hover each small circle.
   await hover(chips, "5 agentsBuilderClaude Codeand 3 more");
-  const requester = within(card)
+  const people = within(card)
     .getAllByTestId("factory-avatar")
-    .find((avatar) => !chips.contains(avatar))!;
-  expect(requester).toHaveTextContent("O");
-  await hover(requester, "Requested by Owner");
+    .filter((avatar) => !chips.contains(avatar));
+  expect(people.map((avatar) => avatar.textContent)).toEqual(["LP"]);
+  await hover(people[0], "Owner: Lee Park");
 });
 
 describe("Rules contents", () => {

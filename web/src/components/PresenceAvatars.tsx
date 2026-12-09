@@ -64,7 +64,7 @@ export function AvatarStack({
       className={cn(
         "flex shrink-0 items-center",
         overlap
-          ? "-space-x-1.5 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-card-solid"
+          ? "-space-x-1 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-card-solid"
           : "gap-1",
         className,
       )}
