@@ -35,13 +35,25 @@ function serve(status: (read: number) => number) {
   return () => reads;
 }
 
-function renderCount(canAccept = true) {
+interface Gate {
+  projectId: string | null;
+  canAccept: boolean;
+  betaAvailable: boolean;
+}
+const OPEN: Gate = { projectId: PROJECT_ID, canAccept: true, betaAvailable: true };
+
+/** The count for a viewer behind `gate`, whose inputs a rerender can change. */
+function renderCount(gate: Partial<Gate> = {}) {
   vi.useFakeTimers();
   const client = new QueryClient({ defaultOptions: { queries: APP_QUERY_DEFAULTS } });
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  return renderHook(() => usePendingMandateProposals(PROJECT_ID, canAccept, true), { wrapper });
+  return renderHook(
+    (props: Gate) =>
+      usePendingMandateProposals(props.projectId, props.canAccept, props.betaAvailable),
+    { wrapper, initialProps: { ...OPEN, ...gate } },
+  );
 }
 
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
@@ -89,8 +101,24 @@ it("keeps re-reading after a passing failure, and counts once a read succeeds", 
 
 it("reads nothing for a viewer who can't accept proposals", async () => {
   const reads = serve(() => 200);
-  const count = renderCount(false);
+  const count = renderCount({ canAccept: false });
   await advance(120_000);
   expect(reads()).toBe(0);
   expect(count.result.current).toBe(0);
+});
+
+it.each<[string, Partial<Gate>]>([
+  ["the viewer can't accept any more", { canAccept: false }],
+  ["beta is turned off", { betaAvailable: false }],
+  ["the project goes away", { projectId: null }],
+])("drops the count and stops re-reading when %s", async (_name, change) => {
+  const reads = serve(() => 200);
+  const count = renderCount();
+  await advance(1_000);
+  expect(count.result.current).toBe(1);
+  count.rerender({ ...OPEN, ...change });
+  expect(count.result.current).toBe(0);
+  const settled = reads();
+  await advance(180_000);
+  expect(reads()).toBe(settled);
 });
