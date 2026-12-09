@@ -705,9 +705,12 @@ function ProjectDocumentBody({
   const [manage, setManage] = useState(false);
   const [folder, setFolder] = useState(file.folder);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const canManage = canEditBoard(level) && !readRefused && !projectReadError;
   useLayoutEffect(() => {
-    if (projectReadError) setConfirmDelete(false);
-  }, [projectReadError]);
+    if (!canManage) {
+      setConfirmDelete(false);
+    }
+  }, [canManage]);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const [moveResult, setMoveResult] = useState<string | null>(null);
   const mutation = useMutation({
@@ -795,9 +798,7 @@ function ProjectDocumentBody({
           </div>
         }
         projectFallback={fallback ? <p className="p-4">{fallback}</p> : undefined}
-        onManageProjectFile={
-          canEditBoard(level) && !readRefused ? () => setManage((open) => !open) : undefined
-        }
+        onManageProjectFile={canManage ? () => setManage((open) => !open) : undefined}
         toolbarTrailing={
           <>
             <Button
@@ -818,7 +819,7 @@ function ProjectDocumentBody({
           </>
         }
       />
-      {manage && !readRefused && (
+      {manage && canManage && (
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-t p-2">
           <Input
             aria-label="Move to folder"
@@ -850,7 +851,7 @@ function ProjectDocumentBody({
       )}
       {mutation.error && mutation.variables === "move" && <FileError error={mutation.error} />}
       <Dialog
-        open={confirmDelete && !projectReadError}
+        open={confirmDelete && canManage}
         onOpenChange={(open) => {
           if (!mutation.isPending) setConfirmDelete(open);
         }}

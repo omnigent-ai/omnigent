@@ -197,7 +197,7 @@ describe("Factory files", () => {
     ]);
   });
 
-  // A refused origin list must conceal the independent host without losing local edits.
+  // Hosted permission changes must conceal writes without discarding readable content or edits.
   it.each([
     { source: "files", dirty: false, checkOrdering: false },
     { source: "files", dirty: false, checkOrdering: true },
@@ -205,9 +205,12 @@ describe("Factory files", () => {
     { source: "attachments", dirty: false },
     { source: "files", dirty: true },
     { source: "attachments", dirty: true },
+    { source: "files", dirty: false, management: "move" },
+    { source: "files", dirty: false, management: "delete" },
   ])(
     "lets Viewers browse files and inferred folders without write controls: %j",
-    async ({ source, dirty, checkOrdering }) => {
+    async ({ source, dirty, checkOrdering, management }) => {
+      const markdown = dirty || !!management;
       const sourceKey =
         source === "attachments"
           ? factoryKeys.ticketAttachments("project", "ticket")
@@ -237,12 +240,12 @@ describe("Factory files", () => {
               finishMetadata = resolve;
             });
           return json(
-            dirty ? { ...file, filename: "notes.md", content_type: "text/markdown" } : file,
+            markdown ? { ...file, filename: "notes.md", content_type: "text/markdown" } : file,
           );
         }
         if (path.endsWith("/content")) {
           reads.content += 1;
-          if (dirty)
+          if (markdown)
             return new Response("# Notes\n\nServer text.\n", {
               headers: { "Content-Type": "text/markdown" },
             });
@@ -267,30 +270,36 @@ describe("Factory files", () => {
         }
         return undefined;
       });
-      const level = dirty ? LEVEL_EDIT : LEVEL_READ;
-      const client = show(
-        <>
-          {checkOrdering && <LocationState />}
-          <ProjectFileViewerHost projectId="project" level={level} />
-          {source === "attachments" ? (
-            <FactoryTicketAttachments
-              projectId="project"
-              ticketId="ticket"
-              level={level}
-              canEdit={dirty}
-            />
-          ) : (
-            <ProjectFilesView
-              projectId="project"
-              projectName="Example"
-              level={level}
-              canEdit={dirty}
-            />
-          )}
-        </>,
-      );
+      const level = markdown ? LEVEL_EDIT : LEVEL_READ;
+      let setLevel!: (next: number) => void;
+      function HostedFileSurface() {
+        const [currentLevel, updateLevel] = useState(level);
+        setLevel = updateLevel;
+        return (
+          <>
+            {checkOrdering && <LocationState />}
+            <ProjectFileViewerHost projectId="project" level={currentLevel} />
+            {source === "attachments" ? (
+              <FactoryTicketAttachments
+                projectId="project"
+                ticketId="ticket"
+                level={currentLevel}
+                canEdit={currentLevel === LEVEL_EDIT}
+              />
+            ) : (
+              <ProjectFilesView
+                projectId="project"
+                projectName="Example"
+                level={currentLevel}
+                canEdit={currentLevel === LEVEL_EDIT}
+              />
+            )}
+          </>
+        );
+      }
+      const client = show(<HostedFileSurface />);
       expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
-      if (source === "files" && !dirty) {
+      if (source === "files" && !dirty && !management) {
         fireEvent.click(screen.getByRole("button", { name: /Open folder design/ }));
         expect(
           await screen.findByRole("button", { name: /Open folder research/ }),
@@ -301,9 +310,41 @@ describe("Factory files", () => {
         fireEvent.click(screen.getByRole("button", { name: "Example" }));
       }
       fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
-      const content = await screen.findByText(dirty ? "Server text." : "<script>unsafe()</script>");
+      const content = await screen.findByText(
+        markdown ? "Server text." : "<script>unsafe()</script>",
+      );
       await screen.findByText("Cached comment");
       expect(screen.getAllByRole("dialog")).toHaveLength(1);
+      if (management) {
+        const move = await fileAction("Move");
+        fireEvent.change(screen.getByLabelText("Move to folder"), { target: { value: "archive" } });
+        let writeControl = move;
+        if (management === "delete") {
+          fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+          writeControl = await screen.findByRole("button", { name: "Delete permanently" });
+        }
+        expect(writeControl).toBeEnabled();
+        const writes = () =>
+          vi
+            .mocked(authenticatedFetch)
+            .mock.calls.filter(([, init]) => init?.method && init.method !== "GET").length;
+        const before = writes();
+        act(() => setLevel(LEVEL_READ));
+        await waitFor(() => {
+          expect(screen.queryByRole("button", { name: "Delete permanently" })).toBeNull();
+          expect(screen.queryByLabelText("Move to folder")).toBeNull();
+        });
+        expect(screen.queryByRole("heading", { name: "Permanently delete this file?" })).toBeNull();
+        expect(screen.getByText("Server text.")).toBeVisible();
+        fireEvent.click(writeControl);
+        expect(writes()).toBe(before);
+        fireEvent.pointerDown(screen.getByRole("button", { name: "File actions" }), {
+          button: 0,
+          ctrlKey: false,
+        });
+        expect(screen.queryByRole("menuitem", { name: "Manage file…" })).toBeNull();
+        return;
+      }
       let editor: Editor | undefined;
       let unsaved: string | undefined;
       if (dirty) {
