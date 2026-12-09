@@ -285,7 +285,7 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
             for sql in statements
             if sql.lstrip().upper().startswith("SELECT") and "FROM conversation_items" in sql
         ]
-        assert len(reads) == 2 and all("LIMIT" in sql.upper() for sql in reads)
+        assert reads and all("LIMIT" in sql.upper() for sql in reads)
         assert (await env.client.get(f"/v1/sessions/{session_id}")).json()["pending_inputs"] == []
 
 

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import event, select, text
+from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlConversationItem, workspace_scope
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
@@ -335,12 +336,15 @@ def test_retry_plan_avoids_transcript_history(db_uri):
     dialect = store._conv_engine.dialect.name
     if dialect not in {"sqlite", "postgresql"}:
         pytest.skip("Retry plan coverage uses SQLite and PostgreSQL EXPLAIN")
+    store.saved_message_delivery_enabled = lambda: True
     conversation = store.create_conversation()
     store.append(
         conversation.id,
         [_input().model_copy(update={"response_id": "history"}) for _ in range(1000)],
     )
-    failed = store.append(conversation.id, [_input().model_copy(update={"status": "failed"})])[0]
+    failed = store.append(
+        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(900)]
+    )[0]
     store.append(conversation.id, [_input() for _ in range(MAX_PENDING_INPUTS - 1)])
     statements = []
 
@@ -365,16 +369,17 @@ def test_retry_plan_avoids_transcript_history(db_uri):
             for statement, parameters in statements
         ]
     assert plans
+    print(f"{dialect} Retry plans: {plans}")
     assert all("ix_conversation_items_conversation_id_position" not in plan for plan in plans), (
         plans
     )
-    assert all("ix_conversation_items_response_id" in plan for plan in plans), plans
+    assert all("ix_conversation_items_pending_status_position" in plan for plan in plans), plans
     assert store.get_item(conversation.id, failed.id).status == "in_progress"
     assert store.retry_pending_inputs(conversation.id) == 0
     assert store.settle_pending_inputs(conversation.id, cancel=True) == []
 
 
-@pytest.mark.parametrize("path", ["count", "snapshot", "hot"])
+@pytest.mark.parametrize("path", ["count", "snapshot", "hot", "settle"])
 def test_pending_status_seeks_are_index_bounded(db_uri, path):
     # Small results can hide scans of retained failures or transcript history.
     store = SqlAlchemyConversationStore(db_uri)
@@ -402,7 +407,10 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
     def capture(connection, cursor, statement, parameters, context, executemany):
         if (
             statement.lstrip().upper().startswith("SELECT")
-            and "conversation_items.status" in statement
+            and (
+                "conversation_items.status" in statement
+                or (path == "settle" and "FROM conversation_items" in statement)
+            )
             and "LIMIT" in statement.upper()
         ):
             statements.append((statement, parameters))
@@ -414,6 +422,8 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
         elif path == "snapshot":
             items, _ = store.pending_input_snapshot(conversation.id, "pending")
             assert {item.id for item in items} == {item.id for item in waiting + failures[-5:]}
+        elif path == "settle":
+            assert store.settle_pending_inputs(conversation.id) == [waiting[-1].id]
         else:
             assert store.list_pending_inputs_by_status(conversation.id) == waiting
             assert (
@@ -429,6 +439,7 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
     finally:
         event.remove(store._conv_engine, "before_cursor_execute", capture)
     assert statements
+    assert any("conversation_items.status =" in sql for sql, _ in statements), statements
     assert all("conversation_items.status IN" not in sql for sql, _ in statements), statements
     with store._conv_engine.connect() as connection:
         if dialect == "postgresql":
@@ -437,5 +448,73 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
         for statement, parameters in statements:
             plan = str(connection.exec_driver_sql(prefix + statement, parameters).all())
             print(f"{dialect} {path}: {plan}")
-            assert "ix_conversation_items_pending_status_position" in plan, plan
-            assert "Sort" not in plan and "TEMP B-TREE" not in plan, plan
+            expected_index = (
+                "ix_conversation_items_pending_status_position"
+                if "conversation_items.status =" in statement
+                else "ix_conversation_items_response_id"
+            )
+            assert expected_index in plan, plan
+            if dialect == "postgresql" and path == "settle":
+                nodes = [
+                    connection.exec_driver_sql(
+                        "EXPLAIN (ANALYZE, FORMAT JSON) " + statement, parameters
+                    ).scalar_one()[0]["Plan"]
+                ]
+                while nodes:
+                    node = nodes.pop()
+                    examined = (
+                        node["Actual Rows"]
+                        + node.get("Rows Removed by Filter", 0)
+                        + node.get("Rows Removed by Index Recheck", 0)
+                    )
+                    assert examined <= 101, node
+                    nodes.extend(node.get("Plans", []))
+            elif "conversation_items.id >=" not in statement:
+                assert "Sort" not in plan and "TEMP B-TREE" not in plan, plan
+
+
+@pytest.mark.parametrize("operation", ["retry", "settle", "cancel"])
+def test_retained_failures_do_not_expand_locked_transaction_work(db_uri, operation):
+    # Paging alone hides a transaction that still loads every retained failure.
+    store = SqlAlchemyConversationStore(db_uri)
+    store.saved_message_delivery_enabled = lambda: True
+    conversation = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    failures = store.append(
+        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(900)]
+    )
+    store.append(conversation.id, [_input() for _ in range(98)])
+    submitted = store.append(
+        conversation.id, [_input().model_copy(update={"status": "incomplete"})]
+    )[0]
+    examined = {}
+
+    def record_rows(execution):
+        result = execution.invoke_statement()
+        if execution.is_select and "conversation_items" in str(execution.statement):
+            frozen = result.freeze()
+            transaction = execution.session.get_transaction()
+            examined[transaction] = examined.get(transaction, 0) + len(frozen.data)
+            return frozen()
+        return result
+
+    event.listen(Session, "do_orm_execute", record_rows, retval=True)
+    try:
+        if operation == "retry":
+            assert store.retry_pending_inputs(conversation.id) == 1
+        else:
+            assert store.settle_pending_inputs(conversation.id, cancel=operation == "cancel") == [
+                submitted.id
+            ]
+    finally:
+        event.remove(Session, "do_orm_execute", record_rows)
+    print(f"{operation} item rows read per transaction: {list(examined.values())}")
+    assert examined and max(examined.values()) <= 306, examined
+    if operation == "retry":
+        assert sum(examined.values()) == 100
+        assert store.get_item(conversation.id, failures[0].id).status == "in_progress"
+    elif operation == "cancel":
+        assert store.list_pending_inputs(conversation.id) == [submitted]
+        assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
+    else:
+        assert len(store.list_pending_inputs(conversation.id)) == 999
+        assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "ready"}

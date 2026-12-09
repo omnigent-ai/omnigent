@@ -989,8 +989,15 @@ def _waiting_input_status_codes(startup_state: str | None) -> list[int]:
     ]
 
 
+_PENDING_INPUT_TRANSACTION_ROWS = 101
+
+
 def _count_waiting_inputs(
-    session: Session, conversation_id: str, startup_state: str | None
+    session: Session,
+    conversation_id: str,
+    startup_state: str | None,
+    *,
+    limit: int = MAX_PENDING_INPUTS,
 ) -> int:
     count = 0
     for status in _waiting_input_status_codes(startup_state):
@@ -998,12 +1005,12 @@ def _count_waiting_inputs(
             list(
                 session.scalars(
                     _pending_input_status_query(
-                        conversation_id, status, MAX_PENDING_INPUTS - count
+                        conversation_id, status, limit - count
                     ).with_only_columns(SqlConversationItem.id)
                 )
             )
         )
-        if count == MAX_PENDING_INPUTS:
+        if count == limit:
             break
     return count
 
@@ -3481,31 +3488,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             label = session.get(
                 SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
             )
-            room = MAX_PENDING_INPUTS - _count_waiting_inputs(
-                session, conversation_id, label.value if label is not None else None
+            waiting = _count_waiting_inputs(
+                session,
+                conversation_id,
+                label.value if label is not None else None,
+                limit=_PENDING_INPUT_TRANSACTION_ROWS,
             )
+            room = min(MAX_PENDING_INPUTS - waiting, _PENDING_INPUT_TRANSACTION_ROWS - waiting)
             if room <= 0:
                 return 0
-            query = select(SqlConversationItem).where(
-                SqlConversationItem.workspace_id == current_workspace_id(),
-                SqlConversationItem.conversation_id == conversation_id,
-                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-            )
-            failures: list[SqlConversationItem] = []
-            after = None
-            while True:
-                page = query if after is None else query.where(SqlConversationItem.id > after)
-                rows = list(
-                    session.scalars(
-                        page.order_by(SqlConversationItem.id).limit(MAX_PENDING_INPUTS)
+            retried = list(
+                session.scalars(
+                    _pending_input_status_query(
+                        conversation_id, encode_item_status("failed"), room
                     )
                 )
-                failures.extend(row for row in rows if row.status == encode_item_status("failed"))
-                if len(rows) < MAX_PENDING_INPUTS:
-                    break
-                after = rows[-1].id
-            # Seek through pending rows by id before sorting; position order can scan history.
-            retried = sorted(failures, key=lambda row: (row.position, row.id))[:room]
+            )
             for row in retried:
                 row.status = encode_item_status("in_progress")
             return len(retried)
@@ -3513,9 +3511,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         return run_write_transaction(self._conv_session_immediate, "retry_pending_inputs", write)
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
-        """Settle startup and queued inputs under the same lock as claims and appends."""
+        """Settle bounded batches under the same lock as claims and appends."""
+        after: str | None = None
+        through: str | None = None
 
-        def write(session: Session) -> list[str]:
+        def write(session: Session) -> tuple[list[str], str | None, str | None]:
             self._lock_conversation(session, conversation_id)
             label = session.get(
                 SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
@@ -3526,41 +3526,71 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationItem.conversation_id == conversation_id,
                 SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
             )
-            submitted: list[str] = []
-            remaining = False
-            waiting = 0
-            after = None
-            while True:
-                page = query if after is None else query.where(SqlConversationItem.id > after)
-                rows = list(
-                    session.scalars(
-                        page.order_by(SqlConversationItem.id).limit(MAX_PENDING_INPUTS + 1)
+            end = through
+            if after is None:
+                if (
+                    _count_waiting_inputs(
+                        session,
+                        conversation_id,
+                        startup_state,
+                        limit=_PENDING_INPUT_TRANSACTION_ROWS,
                     )
-                )
-                waiting += sum(
-                    pending_input_is_waiting(decode_item_status(row.status), startup_state)
-                    for row in rows
-                )
-                if waiting > MAX_PENDING_INPUTS:
+                    > MAX_PENDING_INPUTS
+                ):
                     raise OmnigentError(
                         "Too many startup inputs to settle", code=ErrorCode.CONFLICT
                     )
-                for row in rows:
-                    if row.status == encode_item_status("incomplete"):
-                        submitted.append(row.id)
-                        remaining = True
-                    elif cancel:
-                        session.delete(row)
-                    else:
-                        remaining = True
-                if len(rows) < MAX_PENDING_INPUTS + 1:
-                    break
-                after = rows[-1].id
+                end = session.scalar(
+                    query.with_only_columns(SqlConversationItem.id)
+                    .order_by(SqlConversationItem.id.desc())
+                    .limit(1)
+                )
+            page = query if after is None else query.where(SqlConversationItem.id > after)
+            if end is not None:
+                page = page.where(SqlConversationItem.id <= end)
+            keys = list(
+                session.scalars(
+                    page.with_only_columns(SqlConversationItem.id)
+                    .order_by(SqlConversationItem.id)
+                    .limit(_PENDING_INPUT_TRANSACTION_ROWS)
+                )
+            )
+            rows = (
+                sorted(
+                    session.scalars(
+                        query.where(
+                            SqlConversationItem.id >= keys[0],
+                            SqlConversationItem.id <= keys[-1],
+                        )
+                        .order_by(SqlConversationItem.id)
+                        .limit(_PENDING_INPUT_TRANSACTION_ROWS)
+                    ),
+                    key=lambda row: row.id,
+                )
+                if keys
+                else []
+            )
+            submitted = []
+            for row in rows:
+                if row.status == encode_item_status("incomplete"):
+                    submitted.append(row.id)
+                elif cancel:
+                    session.delete(row)
+            remaining = session.scalar(
+                query.with_only_columns(SqlConversationItem.id)
+                .order_by(SqlConversationItem.id)
+                .limit(1)
+            )
             if not remaining:
                 if label is not None:
                     session.delete(label)
             else:
-                cancelled = submitted and (
+                incomplete = session.scalar(
+                    _pending_input_status_query(
+                        conversation_id, encode_item_status("incomplete"), 1
+                    ).with_only_columns(SqlConversationItem.id)
+                )
+                cancelled = incomplete is not None and (
                     cancel or (label is not None and label.value == "cancelled")
                 )
                 _upsert_labels(
@@ -3569,9 +3599,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                     {STARTUP_LABEL: "cancelled" if cancelled else "ready"},
                     now_epoch(),
                 )
-            return submitted
+            cursor = rows[-1].id if len(rows) == _PENDING_INPUT_TRANSACTION_ROWS else None
+            return submitted, cursor, end
 
-        return run_write_transaction(self._conv_session_immediate, "settle_pending_inputs", write)
+        submitted: list[str] = []
+        while True:
+            batch, after, through = run_write_transaction(
+                self._conv_session_immediate, "settle_pending_inputs", write
+            )
+            submitted.extend(batch)
+            if after is None:
+                return submitted
 
     def transition_pending_input(
         self,
