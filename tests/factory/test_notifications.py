@@ -147,6 +147,7 @@ class _Board:
         self.worker = FactoryNotifications(
             self.factory,
             self.sent,
+            host_sharded=True,
             batch_writes_enabled=lambda: self.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
         )
 
@@ -1441,7 +1442,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
             "asyncio",
             SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait})),
         )
-        receiver = FactoryNotifications(other.factory, deliver)
+        receiver = FactoryNotifications(other.factory, deliver, host_sharded=True)
         try:
             await board.worker._run_owned_pass()
             assert board.worker._lease_until > time.monotonic()
@@ -1913,12 +1914,15 @@ async def test_background_recovery_reads_nothing_while_disabled(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("digests, scans", [(False, 5), (True, 7)])
-@pytest.mark.parametrize("state", ["holder", "loser", "off", "not-ready", "unavailable"])
+@pytest.mark.parametrize(
+    "state", ["holder", "loser", "off", "not-ready", "unavailable", "unsharded"]
+)
 async def test_outbox_election_statement_budget(
     board: _Board,
     db_uri: str,
     tmp_path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     digests: bool,
     scans: int,
     state: str,
@@ -1944,7 +1948,11 @@ async def test_outbox_election_statement_budget(
     )
     runtime._stores["beta"] = beta
     worker = FactoryNotifications(
-        runtime, board.sent, monotonic=clock, batch_writes_enabled=lambda: digests
+        runtime,
+        board.sent,
+        monotonic=clock,
+        host_sharded=state != "unsharded",
+        batch_writes_enabled=lambda: digests,
     )
     worker._enabled = lambda: state != "off"
     try:
@@ -1967,6 +1975,27 @@ async def test_outbox_election_statement_budget(
         assert sum(s == "BEGIN IMMEDIATE" for s in statements) == int(
             db_uri.startswith("sqlite") and state in {"holder", "loser"}
         )
+        if state == "unsharded":
+            # Shared unsharded replicas need their own polls to reach local runners.
+            checked = asyncio.Event()
+            intervals = []
+
+            async def record_wait(awaitable, timeout):
+                intervals.append(timeout)
+                checked.set()
+                return await asyncio.wait_for(awaitable, timeout)
+
+            monkeypatch.setattr(
+                notifications,
+                "asyncio",
+                SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait})),
+            )
+            with recorded_statements(engines=[sa.Engine]) as loop_statements:
+                worker.start(turn_end_enabled=lambda: True)
+                await asyncio.wait_for(checked.wait(), 5)
+            assert intervals == [5.0 if digests else 30.0]
+            assert not any("beta_factory_queue" in s for s in loop_statements)
+            assert sum("project_ticket_events" in s for s in loop_statements) == scans
         if state == "off":
             assert statements == []
             assert worker._lease_until == 0
@@ -1994,6 +2023,7 @@ async def test_outbox_election_statement_budget(
                 == 1
             )
     finally:
+        await worker.stop()
         runtime.close()
 
 
@@ -2027,7 +2057,9 @@ async def test_unavailable_beta_preserves_legacy_cadence(
     monkeypatch.setattr(
         notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait}))
     )
-    worker = FactoryNotifications(runtime, board.sent, batch_writes_enabled=lambda: digests)
+    worker = FactoryNotifications(
+        runtime, board.sent, host_sharded=True, batch_writes_enabled=lambda: digests
+    )
     if scan_error:
         sa.event.listen(engine, "do_execute", unavailable_outbox)
     try:
@@ -2058,7 +2090,7 @@ async def test_outbox_lease_race_and_live_off_handover(board: _Board, db_uri: st
             db_uri, gate=lambda _: True, clock=clock
         )
         runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
-        worker = FactoryNotifications(runtime, board.sent, monotonic=clock)
+        worker = FactoryNotifications(runtime, board.sent, monotonic=clock, host_sharded=True)
         worker._enabled = lambda index=index: enabled[index]
         workers.append(worker)
     try:
@@ -2117,7 +2149,7 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(board: _Boa
         )
         return True if result else result
 
-    current = FactoryNotifications(board.factory, deliver)
+    current = FactoryNotifications(board.factory, deliver, host_sharded=True)
     legacy = FactoryNotifications(board.factory, deliver)
     try:
         await asyncio.gather(current._run_owned_pass(), legacy.run_pass())
