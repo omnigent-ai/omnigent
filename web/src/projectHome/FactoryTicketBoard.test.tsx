@@ -6862,48 +6862,96 @@ describe("Factory board retained state", () => {
   });
 
   it("keeps compact card labels readable and tooltips separate from ticket actions", async () => {
+    const viewer = "owner@example.com";
+    identity.owner = viewer;
     const labels = [
       { key: "priority", value: "Check the redirect before the next release" },
       { key: "needs-human", value: "Choose a release window" },
     ];
+    const agent = {
+      session_id: "linked",
+      name: "Builder",
+      identity_id: null,
+      state: "idle",
+      last_update: null,
+      raised_ask: false,
+      can_respond: false,
+    };
+    const card_status = {
+      observed_at: Math.floor(Date.now() / 1000),
+      wait: null,
+      agents: [agent],
+      agents_total: 1,
+      agents_total_capped: false,
+    };
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       override: (_method, path, _body, url) => {
         if (path.endsWith("/read-state")) return [500, {}];
         if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
-          return [200, { data: [ticket({ labels })], next_cursor: null }];
+          return [
+            200,
+            {
+              data: [
+                ticket({ labels, owner_id: "lee.park@example.com", card_status }),
+                ticket({
+                  id: NEW_TICKET_ID,
+                  title: "Pick the phone layout",
+                  labels: [{ key: "needs-human", value: "" }],
+                  ask: { reason: "question", question: "Which layout?", responders: [viewer] },
+                  card_status: { ...card_status, agents: [], agents_total: 0 },
+                }),
+              ],
+              next_cursor: null,
+            },
+          ];
         return undefined;
       },
     });
     renderHome(true);
     const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const mine = await screen.findByRole("link", { name: /Pick the phone layout/ });
     expect(card).toHaveAccessibleName(/1 comment/);
     expect(card).toHaveAccessibleName(/Needs a person: Choose a release window/);
+    // A press, drag or click on any card tooltip stays off the card under it.
+    const staysOffCard = async (trigger: HTMLElement, text: string, owner: HTMLElement) => {
+      fireEvent.pointerMove(trigger, { pointerType: "mouse" });
+      let tooltip: HTMLElement | undefined;
+      await waitFor(() => {
+        tooltip = screen.getAllByRole("tooltip").find((open) => open.textContent === text);
+        expect(tooltip).toBeDefined();
+      });
+      fireEvent.pointerDown(tooltip!);
+      fireEvent.mouseDown(tooltip!, { button: 0, clientX: 10, clientY: 10 });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 25, clientY: 10 });
+      });
+      expect(screen.getAllByTestId("factory-ticket-card")).toHaveLength(2);
+      fireEvent.mouseUp(document);
+      fireEvent.click(tooltip!);
+      expect(owner).not.toHaveAttribute("aria-current", "true");
+      fireEvent.pointerLeave(trigger, { pointerType: "mouse" });
+    };
     const label = within(card).getByRole("img", {
       name: "priority: Check the redirect before the next release",
     });
-    fireEvent.pointerMove(label, { pointerType: "mouse" });
-    const tooltip = await screen.findByRole("tooltip");
-    expect(tooltip).toHaveTextContent("priority: Check the redirect before the next release");
-    fireEvent.pointerDown(tooltip);
-    fireEvent.mouseDown(tooltip, { button: 0, clientX: 10, clientY: 10 });
-    await act(async () => {
-      fireEvent.mouseMove(document, { clientX: 25, clientY: 10 });
-    });
-    expect(screen.getAllByTestId("factory-ticket-card")).toHaveLength(1);
-    fireEvent.mouseUp(document);
-    fireEvent.click(tooltip);
-    expect(card).not.toHaveAttribute("aria-current", "true");
-    const nextLabel = within(card).getByRole("img", {
-      name: "Needs a person: Choose a release window",
-    });
-    fireEvent.pointerLeave(label, { pointerType: "mouse" });
-    fireEvent.pointerMove(nextLabel, { pointerType: "mouse" });
-    await waitFor(() =>
-      expect(screen.getByRole("tooltip")).toHaveTextContent(
-        "Needs a person: Choose a release window",
-      ),
+    await staysOffCard(label, "priority: Check the redirect before the next release", card);
+    await staysOffCard(
+      within(card).getByRole("img", { name: "Needs a person: Choose a release window" }),
+      "Needs a person: Choose a release window",
+      card,
+    );
+    const owner = within(card)
+      .getAllByTestId("factory-avatar")
+      .find((avatar) => avatar.textContent === "LP")!;
+    await staysOffCard(owner, "Owner: Lee Park", card);
+    await staysOffCard(within(card).getByTestId("factory-card-agents"), "1 agentBuilder", card);
+    await staysOffCard(
+      within(mine).getByTestId("factory-card-needs-you"),
+      "Needs your input",
+      mine,
     );
   });
 
@@ -9043,13 +9091,18 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
                     id: `status-${index}`,
                     title,
                     card_status,
-                    ...(title === "Question" || title === "Other person"
+                    ...(["Question", "Other person", "Unrouted"].includes(title)
                       ? {
                           labels: [{ key: "needs-human", value: "" }],
                           ask: {
                             reason: "question",
                             question: "Please answer",
-                            responders: [title === "Question" ? viewer : "pat@example.test"],
+                            responders:
+                              title === "Question"
+                                ? [viewer]
+                                : title === "Other person"
+                                  ? ["pat@example.test"]
+                                  : [],
                           },
                         }
                       : {}),
@@ -9080,6 +9133,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   expect(card("Question").queryByRole("img", { name: "Needs you" })).toBeNull();
   expect(card("Other person").getByRole("img", { name: "Needs Pat" })).toBeInTheDocument();
   expect(card("Other person").queryByTestId("factory-card-needs-you")).toBeNull();
+  expect(card("Unrouted").getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
   expect(card("Unrouted").queryByTestId("factory-card-needs-you")).toBeNull();
   expect(card("Hidden").getByText("500+ agents")).toBeVisible();
   expect(card("Hidden").queryByText("Builder")).toBeNull();

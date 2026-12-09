@@ -20,7 +20,8 @@ import {
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience, waitingOnText } from "./factoryTicketDecision";
+import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
+import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { apiRoleId } from "./factoryTicketLabels";
 
 const REFRESH_MS = 30_000;
@@ -120,14 +121,6 @@ function isStale(status: TicketCardStatus, now: number): boolean {
   return now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
 }
 
-/** Whether the card's open question waits on the viewer, which its hand mark says. */
-export function askNeedsViewer(
-  ask: TicketAsk | null | undefined,
-  viewerId: string | null,
-): boolean {
-  return ask ? askAudience(ask, viewerId).kind === "you" : false;
-}
-
 /** Recorded list facts only; this hint grants no response or session access. */
 export function TicketCardStatusLine({
   status,
@@ -223,6 +216,7 @@ export function TicketCardAgents({
               ),
             }))}
             more={Math.max(0, total - named.length)}
+            tooltipProps={CARD_TOOLTIP_GUARDS}
             tooltip={
               <TicketAgentNames
                 projectId={projectId}
