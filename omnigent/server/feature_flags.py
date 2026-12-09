@@ -115,7 +115,10 @@ class FeatureDefinition:
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.HOST_SAVED_INPUT_SCAN,
-        description="Recover saved inputs through the host scan",
+        description=(
+            "Turning this off pauses saved-input delivery through the host path, "
+            "including newly saved inputs, until it is turned back on"
+        ),
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
@@ -123,7 +126,10 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     ),
     FeatureDefinition(
         feature=Feature.SERVING_CAPACITY,
-        description="Share identical in-flight polling reads",
+        description=(
+            "Share identical in-flight polling reads and let automations wait "
+            "for a reconnecting host"
+        ),
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
