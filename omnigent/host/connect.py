@@ -585,8 +585,8 @@ _RECONNECT_JITTER = 0.5
 # Server recycles spread over [base, base * factor] (0.5-3 s), like the runner
 # tunnel, so tunnels a rollout closes together don't all reconnect in one spike.
 _RECYCLE_SPREAD_FACTOR = 6.0
-# A rate-limited upgrade (HTTP 429) or close (1013) waits for the server's hint;
-# without one it backs off from 1 s to a minute, resetting only once a tunnel works.
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute,
+# waiting at least the server's hint, and resets only once a tunnel works.
 _RATE_LIMIT_BACKOFF_BASE_S = 1.0
 _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 # Hosts given the same hint spread over the following 20% instead of returning together.
@@ -5729,12 +5729,14 @@ class HostProcess:
                             max(rate_limit_backoff * 2, _RATE_LIMIT_BACKOFF_BASE_S),
                             _RATE_LIMIT_BACKOFF_CAP_S,
                         )
-                        wait_s = (
-                            min(hint_s, _RATE_LIMIT_MAX_HINT_S)
-                            * (1 + random.random() * _RATE_LIMIT_HINT_JITTER)
-                            if hint_s is not None
-                            else rate_limit_backoff * (1 + random.random()) / 2
-                        )
+                        wait_s = rate_limit_backoff * (1 + random.random()) / 2
+                        if hint_s is not None:
+                            # The hint is a floor: a repeated short hint still backs off.
+                            wait_s = max(
+                                wait_s,
+                                min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                                * (1 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                            )
                     elif woke:
                         wait_s = _RECONNECT_BASE_S
                     elif recycle:

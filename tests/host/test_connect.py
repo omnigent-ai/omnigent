@@ -10076,6 +10076,25 @@ async def test_rate_limit_backoff_is_capped_and_resets_after_a_working_tunnel(
     assert waits == [0.05, 0.01, 0.02, 0.02, 0.0, 0.005]
 
 
+async def test_a_repeated_short_rate_limit_hint_is_a_floor_not_the_whole_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Repeated 429s with a short ``Retry-After`` keep backing off past the hint."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.01)
+    # No jitter: each wait is the larger of the hint and half the backoff step.
+    monkeypatch.setattr("omnigent.host.connect.random.random", lambda: 0.0)
+    spy = _ConnectSpy([_invalid_status(429, retry_after="0.01")] * 5 + [asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert waits == [0.01, 0.01, 0.02, 0.04, 0.08]
+
+
 async def test_recycles_spread_reconnects_instead_of_one_instant(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
