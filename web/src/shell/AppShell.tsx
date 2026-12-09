@@ -187,6 +187,7 @@ import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
+import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
 import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
 import type {
@@ -1154,6 +1155,8 @@ function AppShellImpl() {
     (projectKanban || new URLSearchParams(location.search).has(PROJECT_ID_PARAM))
       ? projectNameFromHomePath(location.pathname)
       : null;
+  // A Factory board's full-height tools column takes room beside the header, like an inline rail.
+  const projectToolsWidth = useProjectToolsColumnStore((state) => state.width);
   // Beside a docked tablet sidebar the header is empty on plain pages, so they skip its clearance.
   const headerClearanceHidden =
     sideBySideSidebar && sidebarOpen && !conversationId && projectHomeName === null && !canvasMode;
@@ -3759,7 +3762,11 @@ function AppShellImpl() {
                   {
                     // Only an inline rail takes room beside the header; below md it's a drawer.
                     "--workspace-panel-offset":
-                      workspacePanelVisible && !mobileViewport ? `${inlinePanelWidth}px` : "0px",
+                      workspacePanelVisible && !mobileViewport
+                        ? `${inlinePanelWidth}px`
+                        : projectHomeName !== null
+                          ? (projectToolsWidth ?? "0px")
+                          : "0px",
                     "--omnigent-header-height": headerClearanceHidden ? "0px" : undefined,
                   } as CSSProperties
                 }

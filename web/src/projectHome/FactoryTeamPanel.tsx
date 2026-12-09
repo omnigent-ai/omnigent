@@ -3,7 +3,7 @@
 
 import { useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronRightIcon, XIcon } from "lucide-react";
+import { ChevronRightIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
@@ -54,6 +54,10 @@ export function FactoryTeamPanel({
         <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
           Team
         </h2>
+        <Button variant="outline" size="sm" onClick={() => onEditTeam()}>
+          <UserPlusIcon />
+          Edit team
+        </Button>
         <Button size="icon-sm" variant="ghost" aria-label="Close team" onClick={onClose}>
           <XIcon className="size-4" />
         </Button>
@@ -87,9 +91,6 @@ export function FactoryTeamPanel({
             label="Agent review"
           />
         )}
-        <Button variant="outline" size="sm" className="self-start" onClick={() => onEditTeam()}>
-          Edit team
-        </Button>
       </div>
     </div>
   );

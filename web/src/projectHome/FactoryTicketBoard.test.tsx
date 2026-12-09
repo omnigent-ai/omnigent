@@ -29,6 +29,7 @@ import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { FactoryTicketBoard } from "./FactoryTicketBoard";
+import { useProjectToolsColumnStore } from "./FactoryProjectToolsRail";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
@@ -4969,7 +4970,7 @@ describe("Factory project tools", () => {
     expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeInTheDocument();
   });
 
-  it("saves the tool panel's width when resized from the keyboard", async () => {
+  it("saves the tool panel's width when resized from the keyboard, and the header keeps clear of it", async () => {
     vi.stubGlobal("omnigentDesktop", { kind: "electron" });
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
@@ -4982,8 +4983,18 @@ describe("Factory project tools", () => {
       width: `${initialWidth + 20}px`,
     });
     expect(readPanelSizePreference("factoryProjectToolPanelWidthPx")).toBe(initialWidth + 20);
+    // The shell header ends where the full-height column of panel and tab rail begins.
+    expect(useProjectToolsColumnStore.getState().width).toBe(
+      `calc(${initialWidth + 20}px + 3.25rem)`,
+    );
     fireEvent.keyDown(separator, { key: "Home" });
     expect(readPanelSizePreference("factoryProjectToolPanelWidthPx")).toBe(320);
+    fireEvent.click(
+      within(screen.getByRole("tabpanel")).getByRole("button", { name: "Close team" }),
+    );
+    expect(useProjectToolsColumnStore.getState().width).toBe("calc(0px + 3.25rem)");
+    cleanup();
+    expect(useProjectToolsColumnStore.getState().width).toBeNull();
   });
 
   it("drags the ticket's edge beside Team without a jump, and saves the width it tracks", async () => {
@@ -5138,7 +5149,12 @@ describe("Factory project tools", () => {
     );
     expect(within(members).getByText("Reviewer").closest("li")).toHaveTextContent("No session");
     expect(within(members).queryByText("Archivist")).toBeNull();
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
+    // Edit team sits in the panel's header, beside its title and close button.
+    const editTeam = within(panel).getByRole("button", { name: "Edit team" });
+    expect(within(panel).getByRole("heading", { name: "Team" }).parentElement).toContainElement(
+      editTeam,
+    );
+    fireEvent.click(editTeam);
     const lead = await screen.findByRole("dialog", { name: "Team" });
     expect(await within(lead).findByRole("textbox", { name: "Charter" })).toBeInTheDocument();
     fireEvent.keyDown(lead, { key: "Escape" });
