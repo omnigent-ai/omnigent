@@ -1,6 +1,7 @@
 import {
   BellIcon,
   BellOffIcon,
+  ClockIcon,
   Columns3Icon,
   FolderIcon,
   MessageCirclePlusIcon,
@@ -55,6 +56,7 @@ import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { teamAccess } from "./FactoryTeamDialog";
+import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
 
 interface ProjectComposerState {
   open: boolean;
@@ -317,6 +319,7 @@ function ProjectHomeActionsMenu({
     () => navigate("/", { replace: true }),
   );
   const factory = useFactoryProject(projectName);
+  const unavailableTools = useUnavailableProjectTools();
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
   // Everyone who reads a Factory project reads its mandate; Managers and the owner change it.
@@ -420,7 +423,7 @@ function ProjectHomeActionsMenu({
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
-          {/* Phones have no tool rail, so the menu opens the Files and Team tools. */}
+          {/* Phones have no tool rail, so the menu opens the project's tools full-screen. */}
           {isMobile && factory.projectId !== null && (
             <>
               <DropdownMenuItem
@@ -445,6 +448,18 @@ function ProjectHomeActionsMenu({
                 <UsersIcon className="size-3.5" />
                 Team
               </DropdownMenuItem>
+              {!unavailableTools.has("automations") && (
+                <DropdownMenuItem
+                  className={itemClass}
+                  onSelect={() => {
+                    opening.current = "tool";
+                    replaceSearchParams(projectToolSearch(searchParams, "automations"));
+                  }}
+                >
+                  <ClockIcon className="size-3.5" />
+                  Automations
+                </DropdownMenuItem>
+              )}
             </>
           )}
           {ownerActions && (

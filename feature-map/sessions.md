@@ -325,9 +325,10 @@ the header menu), and each place is a separate entry point.
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
   folder navigation. Old `?view=files` links open it in place, keeping their
   folder. Files hides behind an open ticket and returns when the ticket closes.
-  Where a window is too narrow for the board, an open ticket and Team side by side,
-  Team takes the ticket's place until it closes; opening another ticket closes Team.
-  On phones, the project’s ⋯ menu opens Files or Team full-screen, keeping the
+  Where a window is too narrow for the board, an open ticket and Team or Automations side
+  by side, the tool takes the ticket's place until it closes; opening another ticket
+  closes the tool.
+  On phones, the project’s ⋯ menu opens Files, Team or Automations full-screen, keeping the
   board mounted; closing it restores the same board context. Ticket detail
   lists its attachment history, including unavailable deleted files. Viewers
   preview raster images, PDFs, Markdown and text or download files; Editors
@@ -358,6 +359,19 @@ the header menu), and each place is a separate entry point.
   two surfaces; Folder… and uploads remain available. The same component suite
   covers these states; destination safety is covered by
   `web/src/lib/projectLinkUrl.test.ts`.
+- `factory-project-automations`: the board's **Automations** tool, on the rail
+  (`?tool=automations`) and in the phone ⋯ menu, lists the automations filed under
+  this project. It appears only when automations are on and the server files them
+  under projects (`scheduled_task_projects`). The caller's own rows come first, then
+  the automations shared with them (`scheduled_task_shared_with_me`), read through
+  every page. Each row is the Automations page's row: with `automations_v2` the whole
+  card opens the automation's page, and a Paused pill shows only when paused. An
+  owner's ⋯ menu runs, pauses or resumes, or edits it; Edit opens that page (the
+  Automations list without `automations_v2`), and deleting stays there. A shared row
+  reads **Shared by** the owner and has no menu. A failed last run shows a red ⚠.
+  Loading, empty and error states apply, the owner's empty state offers
+  **New automation**, and no cost or spend is shown
+  (`web/src/projectHome/FactoryProjectAutomations.test.tsx`).
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
   and edits added as outputs. Editors can choose **Attach PR** in this section's
   header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
@@ -843,6 +857,17 @@ the header menu), and each place is a separate entry point.
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
+
+- For an opted-in Factory project with automations on, choose **Automations** in the
+  board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and
+  choose **Automations**. The panel opens beside the board on desktop and full-screen
+  on a phone, and the board stays mounted. With `automations_v2` on, choose a row to
+  open its automation's page. An owner's row opens its ⋯ menu for **Run now**,
+  **Pause** or **Resume**, and **Edit**, which opens that page (the Automations list
+  without `automations_v2`); delete from the page. A shared
+  row has no menu. With no automations, the owner sees
+  **New automation**, which opens setup with this project chosen. The entry is
+  absent when automations are off or the server does not file them under projects.
 
 - For answering a session's waiting prompt from a space, with the `spaces` feature on, make a
   space from the **Where was I** template, run a scan, and press **Show live status**; choose
@@ -1451,6 +1476,16 @@ linked-session navigation, the focused non-browser contract is
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
+
+- **`factory-project-automations` (component contract):**
+  `pnpm --dir web exec vitest run src/projectHome/FactoryProjectAutomations.test.tsx src/projectHome/FactoryTicketBoard.test.tsx`
+  covers the project filter, own and shared rows, the ⋯ menu actions, the Paused pill
+  and ⚠, whole-card navigation, every shared page, the owner's New automation, the
+  rail and phone-menu gate, and the absence of cost. It needs no server or browser.
+  Manual check, with a server that reports `scheduled_task_projects` and automations
+  on: open a Factory project, choose the rail's **Automations** tab, and expect the
+  project's rows as cards. Open a row's ⋯ menu on your own row to run it, and expect
+  "Run triggered". A shared row reads **Shared by** and has no ⋯ menu.
 
 - **`session-grid` (browser contract):**
   `tests/browser_ui/chat/test_session_grid.py` drives sidebar drops, previews,
@@ -2289,3 +2324,14 @@ its discoverability.
 - Grouping and ordering apply to the loaded pages only: an older session joins
   its group once it is paged in. Grouped views hide Projects, so dragging a
   session onto the list never removes it from its project there.
+- The rail's **Automations** tool lists every automation filed under the project,
+  including ones shared with you. It is not the **Connections** menu, which lists
+  only your own Jira, Linear, GitHub and PagerDuty automations for the project.
+- Without `scheduled_task_shared_with_me` the panel lists only your own automations
+  and shows no notice that shared ones are missing.
+- A trigger automation (continue-session, with a trigger prompt) reads "Runs when
+  new items match" and its ⋯ menu has no **Run now**. A paused automation keeps
+  **Run now** in its menu, as on the Automations page.
+- Rows carry no cost, spend, latest output or failure streak. A failed last run
+  shows a red ⚠ and nothing more; the Paused pill shows only for a paused automation.
+- An automation that appears in both lists shows once, as the caller's own row.

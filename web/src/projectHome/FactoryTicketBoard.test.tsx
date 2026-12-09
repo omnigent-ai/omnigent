@@ -10,7 +10,7 @@ import * as imageSource from "@/lib/imageSource";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import {
   factoryKeys,
@@ -319,6 +319,21 @@ function LocationProbe({ sideChat = false }: { sideChat?: boolean }) {
   );
 }
 
+/** The project menu calls the folder menu's actions as it opens and closes. */
+function mockProjectFolderMenu() {
+  vi.mocked(useProjectFolderMenu).mockReturnValue({
+    actions: {
+      openRename: () => undefined,
+      openSettings: () => undefined,
+      openDelete: () => undefined,
+      onMenuOpen: () => undefined,
+      onMenuClose: () => undefined,
+      onCloseAutoFocus: () => undefined,
+    },
+    dialogs: null,
+  } as unknown as ReturnType<typeof useProjectFolderMenu>);
+}
+
 /** Opens the project's ⋯ menu, which `renderHome` mounts with `title`. */
 function openProjectMenu() {
   fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
@@ -336,25 +351,15 @@ function renderHome(
     sidebar?: boolean;
     /** Also mounts the header title, which holds the desktop project menu. */
     title?: boolean;
+    /** Server capabilities that replace the fallback's for this render. */
+    serverInfo?: Partial<ServerInfo>;
     basename?: string;
     sideChat?: boolean;
   } = {},
 ) {
   const client =
     options.client ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  // The title's project menu calls the folder menu's actions as it opens and closes.
-  if (options.title === true)
-    vi.mocked(useProjectFolderMenu).mockReturnValue({
-      actions: {
-        openRename: () => undefined,
-        openSettings: () => undefined,
-        openDelete: () => undefined,
-        onMenuOpen: () => undefined,
-        onMenuClose: () => undefined,
-        onCloseAutoFocus: () => undefined,
-      },
-      dialogs: null,
-    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+  if (options.title === true) mockProjectFolderMenu();
   const page = (
     <>
       {options.title === true && <ProjectHomeTitle projectName="Payments" />}
@@ -370,6 +375,7 @@ function renderHome(
           features: { factory },
           ticket_activity_push: options.push === true,
           factory_available: "factoryAvailable" in options ? options.factoryAvailable : factory,
+          ...options.serverInfo,
         }}
       >
         <TooltipProvider>
@@ -5316,6 +5322,83 @@ describe("Factory project tools", () => {
     } finally {
       viewport.phone = false;
     }
+  });
+});
+
+describe("Factory project automations tool", () => {
+  it("offers Automations in the rail when automations are on and the server files them under projects", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, undefined, { serverInfo: { scheduled_task_projects: true } });
+    const rail = await screen.findByRole("tablist", { name: "Project tools" });
+    expect(
+      within(rail)
+        .getAllByRole("tab")
+        .map((tab) => tab.getAttribute("aria-label")),
+    ).toEqual(["Files", "Team", "Automations"]);
+  });
+
+  it.each([
+    ["automations are off", { scheduled_task_projects: true, automations_enabled: false }],
+    ["the server does not file them under projects", { scheduled_task_projects: false }],
+  ])("keeps Automations out of the rail and opens no panel when %s", async (_case, serverInfo) => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, "/projects/Payments?tool=automations", { serverInfo });
+    const rail = await screen.findByRole("tablist", { name: "Project tools" });
+    expect(
+      within(rail)
+        .getAllByRole("tab")
+        .map((tab) => tab.getAttribute("aria-label")),
+    ).toEqual(["Files", "Team"]);
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+  });
+
+  it("opens the Automations panel from the rail, its heading taking focus", async () => {
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        path === "/v1/scheduled-tasks" ? [200, { scheduled_tasks: [] }] : roster(method, path),
+    });
+    renderHome(true, undefined, { serverInfo: { scheduled_task_projects: true } });
+    fireEvent.click(await screen.findByRole("tab", { name: "Automations" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Automations" });
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=automations");
+    expect(within(panel).getByRole("heading", { name: "Automations" })).toHaveFocus();
+    expect(panel).not.toHaveAttribute("data-escape-owner");
+    expect(
+      await within(panel).findByText("No automations are filed in this project yet."),
+    ).toBeInTheDocument();
+  });
+
+  it("opens Automations full-screen from a phone's project menu when the gate is on", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        path === "/v1/scheduled-tasks" ? [200, { scheduled_tasks: [] }] : roster(method, path),
+    });
+    renderHome(true, undefined, { serverInfo: { scheduled_task_projects: true } });
+    await screen.findByTestId("factory-ticket-board");
+    openProjectMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Automations" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Automations" });
+    expect(panel).toHaveClass("fixed", "inset-0");
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=automations");
+  });
+
+  it("leaves Automations out of a phone's project menu when the gate is off", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, undefined, { serverInfo: { scheduled_task_projects: false } });
+    await screen.findByTestId("factory-ticket-board");
+    openProjectMenu();
+    expect(await screen.findByRole("menuitem", { name: "Team" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Automations" })).toBeNull();
   });
 });
 
