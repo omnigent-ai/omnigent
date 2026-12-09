@@ -2344,6 +2344,7 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
         clock[0] += 1
     inputs = ManagedStartupInputs(board.conversations, HostRegistry())
     app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "saved_message_delivery"})
     original = None
     first_counted_since = batches[0].created_at
 
@@ -2398,7 +2399,7 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
             if event.contains(Session, "before_commit", crash_before_settlement):
                 event.remove(Session, "before_commit", crash_before_settlement)
         if mode == "saved_then_dropped":
-            assert original is not None and await inputs._expire_automatic(lead, original)
+            assert original is not None and await inputs._expire_automatic(app, lead, original)
             assert (
                 parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
             )
@@ -2442,8 +2443,8 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
                 parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
             )
             assert board.conversations.get_item(lead, original.id).status == "in_progress"
-            assert await inputs._expire_automatic(lead, original)
-            assert not await inputs._expire_automatic(lead, original)
+            assert await inputs._expire_automatic(app, lead, original)
+            assert not await inputs._expire_automatic(app, lead, original)
         await inputs._catch_up(app, lead)
         if mode == "restart":
             assert board.conversations.list_pending_inputs(lead) == []
