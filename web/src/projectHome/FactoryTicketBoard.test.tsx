@@ -9156,30 +9156,54 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
 });
 
 // The card's names and a count stand until a current server names the rest; a loading or
-// failed read has no rows, and an older server's rows have no names.
+// failed read has no rows, and an older server's rows have no names. A current read decides
+// each session it lists, and the count covers only sessions neither one shows.
 it.each([
-  ["before the read lands or when it fails", undefined, ["Builder"], 0, 2],
-  ["from a current server", "current", ["Builder", "Reviewer"], 1, 0],
-  ["from an older server", "older", ["Builder"], 0, 2],
-] as const)("lists agent tooltip names %s", (_case, server, names, closed, unread) => {
-  const rows =
-    server === "current"
-      ? [
-          { session_id: "role", involvement: null, name: "Builder", identity_id: null },
-          { session_id: "later", involvement: null, name: "Reviewer", identity_id: null },
-          { session_id: "private", involvement: null, name: null, identity_id: null },
-        ]
-      : server === "older"
-        ? [
-            { session_id: "role", involvement: null },
-            { session_id: "later", involvement: null },
-            { session_id: "private", involvement: null },
-          ]
-        : undefined;
-  const result = agentTooltipNames([{ session_id: "role", name: "Builder" }], rows, 3);
+  ["before the read lands or when it fails", undefined, ["Builder", "Tester"], 0, 2],
+  [
+    "from a current server",
+    [named("role", "Builder"), named("later", "Reviewer"), named("private", null)],
+    ["Builder", "Tester", "Reviewer"],
+    1,
+    0,
+  ],
+  [
+    "from an older server",
+    [
+      { session_id: "role", involvement: null },
+      { session_id: "later", involvement: null },
+    ],
+    ["Builder", "Tester"],
+    0,
+    2,
+  ],
+  [
+    "that renamed or hid a card's session",
+    [named("role", "Lead builder"), named("test", null), named("later", "Reviewer")],
+    ["Lead builder", "Reviewer"],
+    1,
+    1,
+  ],
+  [
+    "whose page misses the card's sessions",
+    [named("later", "Reviewer")],
+    ["Builder", "Tester", "Reviewer"],
+    0,
+    1,
+  ],
+] as const)("lists agent tooltip names %s", (_case, rows, names, closed, unread) => {
+  const known = [
+    { session_id: "role", name: "Builder" },
+    { session_id: "test", name: "Tester" },
+  ];
+  const result = agentTooltipNames(known, rows, 4);
   expect(result.names.map((agent) => agent.name)).toEqual(names);
   expect(result).toMatchObject({ closed, unread });
 });
+
+function named(session_id: string, name: string | null) {
+  return { session_id, involvement: null, name, identity_id: null };
+}
 
 describe("Rules contents", () => {
   const rows = [

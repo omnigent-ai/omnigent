@@ -247,28 +247,37 @@ interface CardAgentName {
 }
 
 /**
- * The agent tooltip's names: the card's own first, then each readable link from *rows*.
- * Until *rows* carry names (loading, a failed read, or an older server that lists links
- * without them), the card's names stand with a count of the rest.
+ * The agent tooltip's names, in the card's order and then the read's. The read decides the
+ * name, or the redaction, of each session it lists; the card's names cover the rest. Until
+ * *rows* carry names (loading, a failed read, or an older server that lists links without
+ * them), the card's names stand with a count of the rest.
  */
 export function agentTooltipNames(
   known: readonly CardAgentName[],
   rows: readonly Partial<NamedTicketSession>[] | undefined,
   total: number,
 ): { names: CardAgentName[]; closed: number; unread: number } {
-  const named = rows?.some((row) => row.name !== undefined) ? rows : undefined;
+  if (!rows?.some((row) => row.name !== undefined)) {
+    return { names: [...known], closed: 0, unread: Math.max(0, total - known.length) };
+  }
+  const read = new Map(
+    rows.flatMap((row) => (row.session_id ? [[row.session_id, row.name] as const] : [])),
+  );
+  const names = known.flatMap((agent) => {
+    if (!read.has(agent.session_id)) return [agent];
+    const name = read.get(agent.session_id);
+    return typeof name === "string" ? [{ session_id: agent.session_id, name }] : [];
+  });
   const shown = new Set(known.map((agent) => agent.session_id));
+  for (const [sessionId, name] of read) {
+    if (typeof name === "string" && !shown.has(sessionId))
+      names.push({ session_id: sessionId, name });
+  }
+  const represented = new Set([...shown, ...read.keys()]);
   return {
-    names: [
-      ...known,
-      ...(named ?? []).flatMap((row) =>
-        typeof row.name === "string" && row.session_id && !shown.has(row.session_id)
-          ? [{ session_id: row.session_id, name: row.name }]
-          : [],
-      ),
-    ],
-    closed: named?.filter((row) => row.name === null).length ?? 0,
-    unread: Math.max(0, total - (named?.length ?? known.length)),
+    names,
+    closed: [...read.values()].filter((name) => name === null).length,
+    unread: Math.max(0, total - represented.size),
   };
 }
 
