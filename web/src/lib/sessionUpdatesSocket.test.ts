@@ -6,6 +6,7 @@ import {
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
 } from "./reconnectBackoff";
+import { RATE_LIMIT_WAIT_JITTER, resetRateLimitWindowForTests } from "./throttleWindow";
 import {
   HEALTHY_CONNECTION_MS,
   HEARTBEAT_WATCHDOG_MS,
@@ -27,7 +28,7 @@ class FakeWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
   closeCount = 0;
   readonly url: string;
 
@@ -43,10 +44,10 @@ class FakeWebSocket {
     this.sent.push(JSON.parse(message));
   }
 
-  close(): void {
+  close(code = 1000, reason = ""): void {
     this.closeCount += 1;
     this.readyState = 3; // CLOSED
-    this.onclose?.();
+    this.onclose?.({ code, reason } as CloseEvent);
   }
 
   /** Test helper: complete the handshake (fires the socket's onopen). */
@@ -476,6 +477,24 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     expect(FakeWebSocket.instances.length).toBe(dials);
     vi.advanceTimersByTime(RECONNECT_MAX_MS / 2 + 1);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("waits the retry_after_s a rate-limit close names before redialing", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    resetRateLimitWindowForTests();
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    vi.advanceTimersByTime(HEALTHY_CONNECTION_MS);
+    const dials = FakeWebSocket.instances.length;
+
+    // Even a socket that stayed up waits out the server's 8 s, not the base delay.
+    latestWs().close(1013, '{"code":"rate_limited","limit":"ws_messages","retry_after_s":8}');
+    const waitMs = 8_000 * (1 + 0.5 * RATE_LIMIT_WAIT_JITTER);
+    vi.advanceTimersByTime(waitMs - 1);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+    resetRateLimitWindowForTests();
   });
 
   it("restarts the ramp from the base once a connection stays up", () => {

@@ -22,6 +22,7 @@ import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
 import { isPageHidden, nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
+import { closeReasonRetryAfterMs, noteRateLimited } from "@/lib/throttleWindow";
 import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import {
@@ -64,6 +65,9 @@ type FrameListener = (frame: SessionUpdatesFrame) => void;
 // do. Exported so the watchdog test can advance fake timers to the exact
 // threshold rather than hard-coding the literal.
 export const HEARTBEAT_WATCHDOG_MS = 70_000;
+
+// The server closes a rate-limited socket with 1013, try again later.
+const RATE_LIMITED_CLOSE_CODE = 1013;
 
 // A socket must stay open this long before its close resets the backoff ramp
 // (and, while hidden, earns the fast retry), so a server that accepts and then
@@ -304,7 +308,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     ws.onerror = () => {
       // `onerror` is always followed by `onclose`; let close drive retry.
     };
-    ws.onclose = () => {
+    ws.onclose = (event) => {
+      // A rate-limit close's reason may name how long to wait.
+      if (event.code === RATE_LIMITED_CLOSE_CODE) {
+        noteRateLimited(closeReasonRetryAfterMs(event.reason));
+      }
       const wasHealthy =
         this.openedAt !== null && Date.now() - this.openedAt >= HEALTHY_CONNECTION_MS;
       this.ws = null;
