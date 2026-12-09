@@ -58,7 +58,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import create_test_agent, echo_runner_client, forward_turns_to
 
 # ── Minimal store stubs ──────────────────────────────────────────
 
@@ -775,6 +775,9 @@ async def test_only_the_owner_starts_and_lists_side_chats(
     permissions = SqlAlchemyPermissionStore(db_uri)
     agent = await create_test_agent(client, name="side-chat-privacy")
     parent = store.create_conversation(agent_id=agent["id"], harness_override="codex-native")
+    # The parent runs on a runner, so the messages that pass reach it rather than wait for a host.
+    assert store.set_runner_id(parent.id, "side-chat-runner") is True
+    forward_turns_to(monkeypatch, echo_runner_client())
     for user in (owner, editor, reader, RESERVED_USER_PUBLIC):
         permissions.ensure_user(user)
     permissions.ensure_user(admin, is_admin=True)

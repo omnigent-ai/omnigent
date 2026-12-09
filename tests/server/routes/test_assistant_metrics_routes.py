@@ -16,6 +16,7 @@ from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.server.assistant_mailbox import DOORBELL_TEXT
 from omnigent.server.assistant_metrics import MESSAGE_SENT, OPENED, TOLD_UNASKED
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.helpers import echo_runner_client, forward_turns_to
 from tests.server.routes.test_assistant_workspace_routes import (  # noqa: F401 - pytest fixture
     ALICE,
     BOB,
@@ -52,15 +53,19 @@ async def test_opening_otto_counts_once_a_day_and_agents_are_refused(
 
 
 async def test_a_persons_message_to_otto_is_counted_and_nothing_else_is(
+    runtime_init: None,
     workspace: Workspace,  # noqa: F811 - imported fixture
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = workspace.client
+    # Otto's runner takes the turn, so the message is queued rather than denied or refused.
+    forward_turns_to(monkeypatch, echo_runner_client())
     sent = await client.post(
         f"/v1/sessions/{workspace.otto}/events",
         json=MESSAGE,
         headers={**_as(ALICE), "X-Omnigent-Client": "desktop"},
     )
-    assert sent.status_code < 300, sent.text
+    assert sent.status_code == 202 and sent.json()["queued"] is True, sent.text
     # Alice's ordinary chat and an agent writing into Otto's session aren't counted.
     await client.post(f"/v1/sessions/{workspace.other}/events", json=MESSAGE, headers=_as(ALICE))
     await client.post(

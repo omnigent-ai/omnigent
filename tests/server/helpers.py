@@ -15,6 +15,7 @@ from typing import Any, ClassVar
 
 import click
 import httpx
+import pytest
 import yaml
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
@@ -1274,6 +1275,23 @@ def echo_runner_client() -> httpx.AsyncClient:
         base_url="http://runner.test",
         transport=httpx.MockTransport(_handler),
     )
+
+
+def forward_turns_to(monkeypatch: pytest.MonkeyPatch, runner: httpx.AsyncClient) -> None:
+    """Send every runner-bound session's turns to *runner*, its stream relay taken as ready.
+
+    The session still needs a ``runner_id``; one without stays unhosted.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    async def runner_client(*_: object, **__: object) -> httpx.AsyncClient:
+        return runner
+
+    async def relay_ready(*_: object, **__: object) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", runner_client)
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", relay_ready)
 
 
 def websocket_scope(path: str) -> dict[str, object]:
