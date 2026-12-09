@@ -618,6 +618,9 @@ def _parse_policy(name: str, data: YamlData | str | bool | None, *, expand_env: 
             try:
                 factory_result = callable_obj(**factory_params)
             except (TypeError, ValueError) as exc:
+                if type(exc) not in (TypeError, ValueError):
+                    # Subclasses may not accept a single message; keep them untouched.
+                    raise
                 # Same exception type, now naming the policy the author must fix.
                 raise type(exc)(f"guardrails policy {name!r} is invalid: {exc}") from exc
             if not callable(factory_result):
