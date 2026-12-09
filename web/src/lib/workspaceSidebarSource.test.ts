@@ -37,6 +37,7 @@ const NOTHING_SERVED: WorkspaceSidebarApi = {
   searchText: unserved,
   resolveWorkingCopyBase: unserved,
   listWorkingCopyChanges: unserved,
+  servesWorkingCopySnapshots: () => Promise.resolve(false),
   readBaseFile: unserved,
   readLinkText: unserved,
   listRepositoryRefs: unserved,
@@ -274,7 +275,7 @@ describe("Git reads no route serves", () => {
     ["readBaseFile", () => source.readBaseFile(SESSION, { commit: "c", path: "a", object: "o" })],
     ["readLinkText", () => source.readLinkText(SESSION, "link")],
     ["listRepositoryRefs", () => source.listRepositoryRefs(SESSION)],
-    ["listBranchCommits", () => source.listBranchCommits(SESSION, "")],
+    ["listBranchCommits", () => source.listBranchCommits(SESSION, { base: "", head: "" })],
     ["resolveRepositoryContext", () => source.resolveRepositoryContext(SESSION)],
   ];
 
@@ -287,7 +288,7 @@ describe("Git reads no route serves", () => {
 
   it("are unavailable by default, as today's API serves none of them", async () => {
     setWorkspaceSidebarApiForTests(DEFAULT_WORKSPACE_SIDEBAR_API);
-    await expect(source.listBranchCommits(SESSION, "")).rejects.toBeInstanceOf(
+    await expect(source.listBranchCommits(SESSION, { base: "", head: "" })).rejects.toBeInstanceOf(
       WorkspaceMethodUnavailableError,
     );
     await expect(source.servesGitComparisons(SESSION)).resolves.toBe(false);
@@ -318,6 +319,37 @@ describe("servesGitComparisons", () => {
   });
 });
 
+describe("servesWorkingCopySnapshots", () => {
+  it("answers whether the host keeps snapshots, and no when the probe fails", async () => {
+    serving({ servesWorkingCopySnapshots: async () => true });
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(true);
+    serving({ servesWorkingCopySnapshots: async () => false });
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(false);
+    serving({
+      servesWorkingCopySnapshots: async () => {
+        throw new Error("the host went away");
+      },
+    });
+    // Without an answer the runner keeps listing the working copy, as before.
+    await expect(workspaceSidebarSource().servesWorkingCopySnapshots(SESSION)).resolves.toBe(false);
+  });
+
+  it("stops when the caller aborts, instead of answering", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("The panel closed.", "AbortError");
+    serving({
+      servesWorkingCopySnapshots: async () => {
+        controller.abort(reason);
+        throw reason;
+      },
+    });
+
+    await expect(
+      workspaceSidebarSource().servesWorkingCopySnapshots(SESSION, controller.signal),
+    ).rejects.toBe(reason);
+  });
+});
+
 describe("aborted reads", () => {
   it("end with the caller's reason, whichever layer noticed", async () => {
     const controller = new AbortController();
@@ -338,7 +370,9 @@ describe("aborted reads", () => {
       },
     });
     await expect(source.listDirectory(SESSION, "", 10, controller.signal)).rejects.toBe(reason);
-    await expect(source.listBranchCommits(SESSION, "", controller.signal)).rejects.toBe(reason);
+    await expect(
+      source.listBranchCommits(SESSION, { base: "", head: "" }, controller.signal),
+    ).rejects.toBe(reason);
     await expect(source.servesGitComparisons(SESSION, controller.signal)).rejects.toBe(reason);
     expect(authenticatedFetch).not.toHaveBeenCalled();
   });

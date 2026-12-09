@@ -3,6 +3,7 @@
 
 import type { DiffReviewFileAction } from "@/components/diff-review/diffReviewFileAction";
 import { followLinkWithPopupFallback, openLink } from "@/lib/openLinkInApp";
+import { HIDDEN } from "@/store/paletteCommands";
 import type { CodeHostFileLink } from "./codeHostFileLink";
 import { copyWithToast } from "./copyWithToast";
 import { requestFileAction } from "./fileActionStore";
@@ -18,6 +19,7 @@ export const REPOSITORY_FILE_ENVIRONMENT: FileCommandEnvironment = {
   linkable: false,
   revealSupported: false,
   fileManager: "",
+  share: HIDDEN,
 };
 
 /**

@@ -23,7 +23,6 @@ import type {
   FileDiffContentsLoader,
   FileDiffMetadata,
   SelectedLineRange,
-  SupportedLanguages,
   CodeViewScrollListener,
 } from "@pierre/diffs";
 import {
@@ -85,8 +84,14 @@ import {
   type DiffReviewCommand,
   FIND_IN_CHANGES_LABEL,
 } from "./diffReviewCommands";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { useDiffFileOrder } from "./diffFileOrderPreference";
 import { useOwnedFilesOnly, writeOwnedFilesOnly } from "./ownedFilesPreference";
+import {
+  readReviewFilters,
+  rememberReviewFilters,
+  useReviewFilterMemoryKey,
+} from "./reviewFilterMemory";
 import { useDiffWorkers } from "./sharedDiffWorkers";
 import {
   type DiffReviewBase,
@@ -98,7 +103,6 @@ import { DiffReviewTree, OWNED_BY_YOU } from "./DiffReviewTree";
 import { useFocusedReviewFolder } from "./focusedReviewFolder";
 import {
   applyFilterAction,
-  DEFAULT_DIFF_REVIEW_FILTERS,
   effectiveReviewFilters,
   filterReviewPaths,
   hasActiveFilters,
@@ -108,12 +112,10 @@ import {
   ownedFileCount,
   pathFromReviewItemId,
   reviewItemId,
-  syntaxLanguage,
   treeOrderedFiles,
   visibleReviewFiles,
   type DiffFilterAction,
   type DiffReviewFile,
-  type DiffReviewFilters,
 } from "./diffReviewModel";
 import { MarkdownDiffPreview } from "./MarkdownDiffPreview";
 import { MARKDOWN_DIFF_SECTION_ATTRIBUTE } from "./markdownDiffSection";
@@ -174,6 +176,7 @@ import {
   useViewedMarks,
   viewedFingerprint,
   viewedBatch,
+  viewedProgress,
   viewedUnavailableReason,
   viewedMarkCovers,
 } from "./viewedFiles";
@@ -203,6 +206,12 @@ import {
   type ReviewTextEvent,
   type ReviewTextHighlight,
 } from "./useReviewTextLayer";
+
+/**
+ * A review's own pool starts with plain text and loads each file's language as it highlights it,
+ * as the shared pool does, so the review doesn't wait for every language before it shows.
+ */
+const OWN_POOL_HIGHLIGHTER = { langs: ["text" as const], theme: DIFF_SYNTAX_THEME };
 
 /** How long to wait for a file to render before revealing a line in it anyway. */
 const REVEAL_RENDER_BUDGET_MS = 3000;
@@ -368,6 +377,7 @@ const SHADOW_CSS = `
 const NO_HIGHLIGHTS: readonly ReviewTextHighlight[] = [];
 const NO_COMMANDS: PaletteCommand[] = [];
 const NO_VIEWED_MARKS: ReadonlyMap<string, string> = new Map();
+const NO_PATHS: ReadonlySet<string> = new Set();
 const NO_SEARCH_LINES: readonly ReviewSearchLine[] = [];
 
 /** Why "Mark all files as viewed" waits: a mark records each file's loaded changes. */
@@ -421,6 +431,8 @@ export function DiffReview<A = undefined>({
 }: DiffReviewProps<A>) {
   // The diff lists its files in the tree's order, so the two read the same top to bottom.
   const [fileOrder, setFileOrder] = useDiffFileOrder();
+  // With Pull Requests v2, a narrow toolbar gathers its filters and toggles into Diff options.
+  const pullRequestsV2 = usePullRequestsV2();
   const files = useMemo(() => treeOrderedFiles(givenFiles, fileOrder), [givenFiles, fileOrder]);
   const viewer = useRef<CodeViewHandle<A>>(null);
   const [shell, setShell] = useState<HTMLDivElement | null>(null);
@@ -435,7 +447,16 @@ export function DiffReview<A = undefined>({
   const [treeSearchFocusRequest, setTreeSearchFocusRequest] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [languagesOpen, setLanguagesOpen] = useState(false);
-  const [chosenFilters, setFilters] = useState<DiffReviewFilters>(DEFAULT_DIFF_REVIEW_FILTERS);
+  // The filters this review last showed in its tab, so leaving it and coming back keeps them.
+  const filterMemoryKey = useReviewFilterMemoryKey(reviewScope);
+  const [chosen, setChosen] = useState(() => ({
+    scope: filterMemoryKey,
+    filters: readReviewFilters(filterMemoryKey),
+  }));
+  // Another review shown in place starts from its own filters.
+  const chosenFilters =
+    chosen.scope === filterMemoryKey ? chosen.filters : readReviewFilters(filterMemoryKey);
+  useEffect(() => rememberReviewFilters(chosen.scope, chosen.filters), [chosen]);
   // The owned-only choice is remembered per review; it applies while the reader owns a file.
   const chosenOwnedOnly = useOwnedFilesOnly(reviewScope);
   const filters = useMemo(
@@ -530,6 +551,21 @@ export function DiffReview<A = undefined>({
   }, []);
   useEffect(() => markRenderedContextLoads(), [contextLoadsByPath, markRenderedContextLoads]);
 
+  // A viewed file starts collapsed, until its changes differ from the ones marked.
+  const storedViewedMarks = useViewedMarks(reviewScope);
+  const viewedMarks = viewedMarksOffered ? storedViewedMarks : NO_VIEWED_MARKS;
+  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
+  const viewedPaths = useMemo(() => {
+    const viewed = new Set<string>();
+    // Only marked files are fingerprinted, so a review nobody marked hashes nothing.
+    for (const [path, mark] of viewedMarks) {
+      const file = filesByPath.get(path);
+      if (file && viewedMarkCovers(mark, viewedFingerprint(file, contents.get(path)))) {
+        viewed.add(path);
+      }
+    }
+    return viewed;
+  }, [filesByPath, contents, viewedMarks]);
   // The opened file stays listed when filters hide it, until the person changes a filter.
   const [pinnedPath, setPinnedPath] = useState(revealPath ?? null);
   const [pinnedFor, setPinnedFor] = useState(revealPath ?? null);
@@ -537,9 +573,19 @@ export function DiffReview<A = undefined>({
     setPinnedFor(revealPath ?? null);
     setPinnedPath(revealPath ?? null);
   }
+  // Files marked viewed during this visit stay listed, folded, until the person changes a
+  // filter, so hiding viewed files doesn't pull the file being read out from under them.
+  const [justMarkedPaths, setJustMarkedPaths] = useState<ReadonlySet<string>>(NO_PATHS);
+  const hiddenViewedPaths = useMemo(
+    () =>
+      justMarkedPaths.size === 0
+        ? viewedPaths
+        : new Set([...viewedPaths].filter((path) => !justMarkedPaths.has(path))),
+    [viewedPaths, justMarkedPaths],
+  );
   const shownFiles = useMemo(
-    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined),
-    [files, filters, pinnedPath],
+    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined, hiddenViewedPaths),
+    [files, filters, pinnedPath, hiddenViewedPaths],
   );
   const shownPaths = useMemo(() => shownFiles.map((file) => file.path), [shownFiles]);
   const searchedPaths = useMemo(
@@ -565,21 +611,6 @@ export function DiffReview<A = undefined>({
   useLayoutEffect(() => {
     committedRich.current = shownRich;
   });
-  // A viewed file starts collapsed, until its changes differ from the ones marked.
-  const storedViewedMarks = useViewedMarks(reviewScope);
-  const viewedMarks = viewedMarksOffered ? storedViewedMarks : NO_VIEWED_MARKS;
-  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
-  const viewedPaths = useMemo(() => {
-    const viewed = new Set<string>();
-    // Only marked files are fingerprinted, so a review nobody marked hashes nothing.
-    for (const [path, mark] of viewedMarks) {
-      const file = filesByPath.get(path);
-      if (file && viewedMarkCovers(mark, viewedFingerprint(file, contents.get(path)))) {
-        viewed.add(path);
-      }
-    }
-    return viewed;
-  }, [filesByPath, contents, viewedMarks]);
   const sourceAnnotations = source?.annotations;
   const [previewItemCache] = useState<MarkdownPreviewItemCache>(() => new Map());
   const items = useMemo(
@@ -638,6 +669,11 @@ export function DiffReview<A = undefined>({
       if (content?.status === "ready") requestPreview(path, content.fileDiff);
     }
   }, [findOpen, shownRich, contents, requestPreview]);
+  // The review's viewed count, over every file whatever the filters list.
+  const viewedCount = useMemo(
+    () => (viewedMarksOffered ? viewedProgress(files, viewedPaths, contents) : null),
+    [viewedMarksOffered, files, viewedPaths, contents],
+  );
   // The toolbar's totals and its by-language breakdown come from one pass over the same counts;
   // the toolbar counts only files not yet viewed, so marking one brings its number down.
   const breakdown = useMemo(
@@ -666,11 +702,19 @@ export function DiffReview<A = undefined>({
   const dispatchFilter = useCallback(
     (action: DiffFilterAction) => {
       setPinnedPath(null);
+      setJustMarkedPaths(NO_PATHS);
       if (action.type === "setOwnedFilesOnly") writeOwnedFilesOnly(reviewScope, action.value);
       if (action.type === "clearFilters") writeOwnedFilesOnly(reviewScope, false);
-      setFilters((current) => applyFilterAction(current, action, files));
+      setChosen((current) => ({
+        scope: filterMemoryKey,
+        filters: applyFilterAction(
+          current.scope === filterMemoryKey ? current.filters : readReviewFilters(filterMemoryKey),
+          action,
+          files,
+        ),
+      }));
     },
-    [files, reviewScope],
+    [files, reviewScope, filterMemoryKey],
   );
   const ownedCount = ownedFileCount(files);
   const ownedFiles = useMemo(
@@ -710,6 +754,7 @@ export function DiffReview<A = undefined>({
         const fingerprint = viewedFingerprint(file, contents.get(file.path));
         if (fingerprint === null) return;
         markViewed(reviewScope, file.path, fingerprint);
+        setJustMarkedPaths((current) => new Set(current).add(file.path));
       }
       forgetCollapsed([file.path]);
     },
@@ -1607,6 +1652,8 @@ export function DiffReview<A = undefined>({
       if (isForeignScroll(ownScrollWrite, view, details)) {
         yieldWidthRestore.current?.();
         yieldWidthRestore.current = null;
+        // The place it left is the reader's now: a width change that follows has none to restore.
+        widthAnchor.current.reset();
       }
       // Reading rows on every scroll event is wasted work; once per frame is enough.
       if (anchorFrame.current !== undefined) return;
@@ -1709,17 +1756,8 @@ export function DiffReview<A = undefined>({
     [reviewScope, findNames.all, findNames.current, startFindRequest],
   );
 
-  const languages = useMemo(() => {
-    const set = new Set<SupportedLanguages>(["text"]);
-    for (const file of files) set.add(syntaxLanguage(file.path));
-    return [...set];
-  }, [files]);
   // The shared pool once it's started; before that, or after it fails, its own as before.
   const workers = useDiffWorkers();
-  const highlighterOptions = useMemo(
-    () => ({ langs: languages, theme: DIFF_SYNTAX_THEME }),
-    [languages],
-  );
   const poolOptions = useMemo(
     () => ({
       poolSize: Math.max(2, Math.min(4, navigator.hardwareConcurrency || 2)),
@@ -2072,10 +2110,13 @@ export function DiffReview<A = undefined>({
           ? unavailableBecause(MARK_ALL_VIEWED_LOADING_REASON)
           : AVAILABLE,
         run: () => {
+          const marked = batch.toMark.map(({ path }) => path);
           for (const { path, fingerprint } of batch.toMark) {
             markViewed(reviewScope, path, fingerprint);
           }
-          forgetCollapsed(batch.toMark.map(({ path }) => path));
+          // As marking one file does, they stay listed, folded, until a filter changes.
+          setJustMarkedPaths((current) => new Set([...current, ...marked]));
+          forgetCollapsed(marked);
         },
       });
     }
@@ -2257,6 +2298,14 @@ export function DiffReview<A = undefined>({
         allCollapsed,
         canCollapse: expandablePaths.length > 0,
         toggleAllFiles,
+        // Wherever files can be marked, as the filter menu's Show viewed files row is.
+        ...(viewedMarksOffered && {
+          viewedFiles: {
+            shown: filters.showViewedFiles,
+            count: viewedPaths.size,
+            setShown: (value: boolean) => dispatchFilter({ type: "setShowViewedFiles", value }),
+          },
+        }),
         ...(filterCommands && {
           generatedFiles: {
             shown: filters.showGeneratedFiles,
@@ -2282,6 +2331,8 @@ export function DiffReview<A = undefined>({
       filterCommands,
       listedFiles.length,
       generatedCount,
+      viewedMarksOffered,
+      viewedPaths.size,
       ownedFiles,
       counts,
       treeShown,
@@ -2368,7 +2419,9 @@ export function DiffReview<A = undefined>({
     extra: source?.toolbar,
     status: source?.toolbarStatus,
     compact: reviewToolbarIsCompact(width),
+    gatherIntoOptions: pullRequestsV2,
     treePopover: !wide,
+    ...(viewedCount ? { viewed: viewedCount, allFileCount: files.length } : {}),
   };
 
   const codeView = (
@@ -2441,7 +2494,7 @@ export function DiffReview<A = undefined>({
       workers.kind === "own" ? (
         <WorkerPoolContextProvider
           poolOptions={poolOptions}
-          highlighterOptions={highlighterOptions}
+          highlighterOptions={OWN_POOL_HIGHLIGHTER}
         >
           {codeView}
         </WorkerPoolContextProvider>
@@ -2468,16 +2521,6 @@ export function DiffReview<A = undefined>({
             <DiffReviewToolbar {...toolbarProps} />
           )}
           <div ref={bodyRef} className="relative flex min-h-0 flex-1">
-            {treeDocked && (
-              <div
-                data-diff-review-tree-column
-                style={{ width: `${treeColumn.width}px` }}
-                className="relative shrink-0 border-r border-border"
-              >
-                <PaneResizeHandle resize={treeColumn} testId="diff-review-tree-resize-handle" />
-                {renderTree()}
-              </div>
-            )}
             <div data-diff-review-content className="relative min-w-0 flex-1">
               {findOpen && (
                 <div className="pointer-events-none absolute top-2 right-4 z-20 flex max-w-[calc(100%-2rem)] justify-end">
@@ -2521,10 +2564,25 @@ export function DiffReview<A = undefined>({
               )}
               {body}
             </div>
+            {/* The tree docks at the right, so showing or hiding it leaves the code in place. */}
+            {treeDocked && (
+              <div
+                data-diff-review-tree-column
+                style={{ width: `${treeColumn.width}px` }}
+                className="relative shrink-0 border-l border-border"
+              >
+                <PaneResizeHandle
+                  resize={treeColumn}
+                  side="left"
+                  testId="diff-review-tree-resize-handle"
+                />
+                {renderTree()}
+              </div>
+            )}
           </div>
         </div>
         <PopoverContent
-          align="start"
+          align="end"
           collisionPadding={8}
           className={cn("h-96 p-0", treePopoverFullWidth ? "w-[calc(100vw-1rem)]" : "w-72")}
           data-layout={treePopoverFullWidth ? "full-width" : "anchored"}

@@ -33,8 +33,10 @@ import {
 } from "@/lib/branchPointFileDiff";
 import {
   type ComparisonEntry,
+  type BranchPointComparison,
   ComparisonFileError,
   type EffectiveComparison,
+  hostListing,
   isSettledFileReason,
   needsRelist,
   StaleComparisonReadError,
@@ -203,11 +205,9 @@ type LoaderScope =
   { base: "head" } | { base: "branch-point"; comparisonId: string; generation: number };
 
 function loaderScope(comparison: EffectiveComparison, generation: number): LoaderScope | null {
-  if (comparison.base === "head") return { base: "head" };
-  if (comparison.base === "branch-point") {
-    return { base: "branch-point", comparisonId: comparison.comparison.id, generation };
-  }
-  return null;
+  const listing = hostListing(comparison);
+  if (listing) return { base: "branch-point", comparisonId: listing.id, generation };
+  return comparison.base === "head" ? { base: "head" } : null;
 }
 
 function useDiffContentLoader(
@@ -264,11 +264,27 @@ function useDiffContentLoader(
 }
 
 /** The note on a branch-point listing's files whose names can't be shown; null when there are none. */
-export function unrepresentableNote(count: number): string | null {
+function unrepresentableNote(count: number): string | null {
   if (count <= 0) return null;
   return count === 1
     ? "1 file with a name that can't be shown"
     : `${count.toLocaleString()} files with names that can't be shown`;
+}
+
+function snapshotSkippedNote(count: number): string | null {
+  if (count <= 0) return null;
+  return count === 1
+    ? "1 changed file isn't shown: it's too large, can't be read, or Git can't record it"
+    : `${count.toLocaleString()} changed files aren't shown: they're too large, can't be read, or Git can't record them`;
+}
+
+/** What a listing leaves out, for the line above its files, or null when nothing is. */
+export function leftOutNote(listing: BranchPointComparison): string | null {
+  const notes = [
+    unrepresentableNote(listing.unrepresentableNames),
+    snapshotSkippedNote(listing.snapshotSkippedFiles ?? 0),
+  ].filter((note) => note !== null);
+  return notes.length > 0 ? notes.join(". ") : null;
 }
 
 const NO_CONTENTS = new Map();
@@ -524,10 +540,8 @@ export function WorkingCopyDiffReviewBody({
       </div>
     );
   }
-  const footer =
-    showComparisonNotes && comparison.base === "branch-point"
-      ? unrepresentableNote(comparison.comparison.unrepresentableNames)
-      : null;
+  const listing = hostListing(comparison);
+  const footer = showComparisonNotes && listing ? leftOutNote(listing) : null;
   return (
     <>
       {showComparisonNotes && (
@@ -545,7 +559,7 @@ export function WorkingCopyDiffReviewBody({
         contents={contents}
         onRetry={(path) => {
           // The person asked again, so the file gets another automatic re-list.
-          if (comparison.base === "branch-point") {
+          if (listing) {
             owner.allowRecovery(conversationId, path);
           }
           loader.retry(path);

@@ -13,6 +13,7 @@ const { describe, it, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
 
 const { createBrowserViewRegistry, agentPartition } = require("../src/browserViewRegistry");
+const { DESKTOP_OPEN_PORTS } = require("../src/desktopOpenServer");
 const { createBrowserViewBoundsController } = require("../src/browserViewBounds");
 
 /** Build a registry with spy-backed injected deps. Returns the registry plus
@@ -21,6 +22,8 @@ function makeRegistry() {
   const sent = []; // { channel, payload }
   const attached = [];
   const detached = [];
+  const visibilityAtAttach = [];
+  const visibilityAtDetach = [];
   const visibility = []; // booleans passed to any view's setVisible, in order
   const makeStubView = () => ({
     setBounds() {},
@@ -38,12 +41,18 @@ function makeRegistry() {
   const registry = createBrowserViewRegistry({
     WebContentsViewCtor: () => makeStubView(),
     createBoundsController: createBrowserViewBoundsController,
-    attachToHost: (view) => attached.push(view),
-    detachFromHost: (view) => detached.push(view),
+    attachToHost: (view) => {
+      visibilityAtAttach.push(visibility.at(-1));
+      attached.push(view);
+    },
+    detachFromHost: (view) => {
+      visibilityAtDetach.push(visibility.at(-1));
+      detached.push(view);
+    },
     sendToRenderer: (channel, payload) => sent.push({ channel, payload }),
     getHostZoomFactor: () => 1,
   });
-  return { registry, sent, attached, detached, visibility };
+  return { registry, sent, attached, detached, visibility, visibilityAtAttach, visibilityAtDetach };
 }
 
 describe("browserViewRegistry — view cap", () => {
@@ -132,6 +141,25 @@ describe("browserViewRegistry — first-navigate activation signal", () => {
     assert.equal(active.length, 1);
   });
 
+  it("hides before removing and restores retained views before attaching", () => {
+    for (const target of [null, "browser-tab:conv_1:docs", "missing"]) {
+      ctx = makeRegistry();
+      ctx.registry.openOrNavigate("conv_1", "https://example.com");
+      ctx.registry.openOrNavigate("browser-tab:conv_1:docs", "https://docs.example.com");
+      ctx.registry.setActive("conv_1");
+      ctx.registry.setActive(target);
+      assert.deepEqual(ctx.visibilityAtDetach, [false]);
+      ctx.registry.setActive("conv_1");
+      assert.ok(ctx.visibilityAtAttach.every((visible) => visible === true));
+    }
+    ctx.registry.get("conv_1").view.setVisible = () => {
+      throw new Error("destroyed");
+    };
+    const removed = ctx.detached.length;
+    ctx.registry.setActive(null);
+    assert.equal(ctx.detached.length, removed + 1);
+  });
+
   it("has() reports view existence for the re-mount probe", () => {
     assert.equal(ctx.registry.has("conv_1"), false);
     ctx.registry.openOrNavigate("conv_1", "https://example.com");
@@ -186,6 +214,7 @@ describe("browserViewRegistry — first-navigate activation signal", () => {
 function makeRecentSessionInputRegistry({
   isHostFocused = () => true,
   supportsRecentSessionSwitch = true,
+  focusHost = () => {},
 } = {}) {
   const listeners = new Map();
   const sent = [];
@@ -205,12 +234,114 @@ function makeRecentSessionInputRegistry({
     detachFromHost() {},
     sendToRenderer: (channel, payload) => sent.push({ channel, payload }),
     isHostFocused,
+    focusHost,
+    platform: "darwin",
   });
   registry.openOrNavigate("conv_1", "https://example.com");
   registry.setActive("conv_1");
   registry.setRecentSessionSwitchSupported(supportsRecentSessionSwitch);
   return { registry, listeners, sent };
 }
+
+describe("browserViewRegistry — app chords a page hands to the shell", () => {
+  const COMMAND_K = { key: "k", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+
+  function press(listeners, input) {
+    let prevented = false;
+    listeners.get("before-input-event")(
+      { preventDefault: () => (prevented = true) },
+      { type: "keyDown", ...input },
+    );
+    return prevented;
+  }
+
+  it("takes no key from a page until the renderer lists its chords", () => {
+    const { listeners, sent } = makeRecentSessionInputRegistry({
+      supportsRecentSessionSwitch: false,
+    });
+    assert.equal(press(listeners, { key: "k", code: "KeyK", meta: true }), false);
+    assert.deepEqual(
+      sent.filter((item) => item.channel === "browser-forwarded-input"),
+      [],
+    );
+  });
+
+  it("hands a listed chord to the focused shell, and other keys to the page", () => {
+    let focused = 0;
+    const { registry, listeners, sent } = makeRecentSessionInputRegistry({
+      supportsRecentSessionSwitch: false,
+      focusHost: () => (focused += 1),
+    });
+    assert.deepEqual(registry.setForwardedChords([COMMAND_K]), { ok: true, count: 1 });
+    const forwarded = () => sent.filter((item) => item.channel === "browser-forwarded-input");
+
+    assert.equal(press(listeners, { key: "k", code: "KeyK", meta: true }), true);
+    assert.equal(focused, 1);
+    assert.deepEqual(forwarded()[0].payload, {
+      type: "keydown",
+      key: "k",
+      code: "KeyK",
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: true,
+      repeat: false,
+    });
+    assert.equal(press(listeners, { key: "j", code: "KeyJ", meta: true }), false);
+    assert.equal(
+      press(listeners, { key: "k", code: "KeyK", meta: true, isComposing: true }),
+      false,
+    );
+
+    // An empty list, which main sets when the renderer is replaced, hands every key back.
+    registry.setForwardedChords([]);
+    assert.equal(press(listeners, { key: "k", code: "KeyK", meta: true }), false);
+    assert.equal(forwarded().length, 1);
+  });
+
+  it("holds the list through a navigation, restoring it only when the old renderer stays", () => {
+    const { registry, listeners } = makeRecentSessionInputRegistry({
+      supportsRecentSessionSwitch: false,
+      focusHost: () => {},
+    });
+    const commandK = () => press(listeners, { key: "k", code: "KeyK", meta: true });
+    registry.setForwardedChords([COMMAND_K]);
+
+    // A navigation superseded by another still restores the first list.
+    registry.holdForwardedChords();
+    registry.holdForwardedChords();
+    assert.equal(commandK(), false);
+    registry.releaseForwardedChords(true);
+    assert.equal(commandK(), true);
+    registry.releaseForwardedChords(true);
+    assert.equal(commandK(), true);
+
+    // A new document drops the held list, and a later stop doesn't bring it back.
+    registry.holdForwardedChords();
+    registry.releaseForwardedChords(false);
+    registry.releaseForwardedChords(true);
+    assert.equal(commandK(), false);
+
+    // An update during a navigation waits: it applies if the old renderer stays...
+    registry.holdForwardedChords();
+    assert.deepEqual(registry.setForwardedChords([COMMAND_K]), { ok: true, count: 1 });
+    assert.equal(commandK(), false);
+    registry.releaseForwardedChords(true);
+    assert.equal(commandK(), true);
+    registry.holdForwardedChords();
+    registry.setForwardedChords([]);
+    registry.releaseForwardedChords(true);
+    assert.equal(commandK(), false);
+
+    // ...and goes with it when a new document replaces it.
+    registry.holdForwardedChords();
+    registry.setForwardedChords([COMMAND_K]);
+    registry.releaseForwardedChords(false);
+    assert.equal(commandK(), false);
+    registry.setForwardedChords([COMMAND_K]);
+    assert.equal(commandK(), true);
+  });
+});
 
 describe("browserViewRegistry — recent-session input forwarding", () => {
   it("leaves page shortcuts untouched until the renderer advertises support", () => {
@@ -668,6 +799,14 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
     assert.equal(await registry.shouldCancelAgentRequest(frame), false);
     assert.equal(await registry.shouldCancelAgentResponse(frame), false);
     assert.equal(fire("will-frame-navigate", frame.url).prevented, false);
+    // A pane allowed to load a local server still can't hand a conversation to the main window.
+    for (const port of DESKTOP_OPEN_PORTS) {
+      for (const route of ["open-conversation", "status"]) {
+        const handoff = { ...frame, url: `http://127.0.0.1:${port}/${route}`, resourceType: "xhr" };
+        // oxlint-disable-next-line no-await-in-loop -- Sequential by design: one request at a time.
+        assert.equal(await registry.shouldCancelAgentRequest(handoff), true, handoff.url);
+      }
+    }
     registry.openOrNavigate("remote", "https://example.com", undefined, { agent: true });
     assert.equal(
       await registry.shouldCancelAgentRequest({ ...frame, webContentsId: idOf("remote") }),
@@ -1540,6 +1679,7 @@ describe("browserViewRegistry — overlay suppression (#3980)", () => {
     ctx.registry.setSuppressed(true);
     ctx.visibility.length = 0;
     ctx.registry.setActive("conv_1");
+    assert.deepEqual(ctx.visibilityAtAttach, [false]);
     assert.ok(
       ctx.visibility.includes(false) && !ctx.visibility.includes(true),
       "a view attaching under active suppression stays hidden",

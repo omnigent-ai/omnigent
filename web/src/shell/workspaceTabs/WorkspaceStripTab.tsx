@@ -28,11 +28,7 @@ import { TabsTrigger, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useInertRef } from "@/hooks/useInertRef";
 import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
 import { cn } from "@/lib/utils";
-import {
-  type ShortcutId,
-  shortcutAriaKeys,
-  shortcutKeys,
-} from "@/shell/workspaceTabs/workspaceSidebarShortcuts";
+import { type ShortcutId, shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
 import { TAB_BADGE_BASE } from "@/shell/railTabs";
 import { WorkspaceTabTooltip } from "@/shell/WorkspacePanel";
 import { closeTabLabel } from "@/shell/workspaceCommands/model";
@@ -258,6 +254,8 @@ export interface StripTabMenuItem {
   id: string;
   label: string;
   disabled: boolean;
+  /** Why a disabled row can't run, shown under its label. */
+  description?: string;
   shortcut?: ShortcutId;
   onSelect: () => void;
   separatorBefore?: boolean;
@@ -278,6 +276,7 @@ export function StripTabMenu({
       <ContextMenuItem
         {...(item.id === target ? MENU_FILTER_TARGET_PROPS : {})}
         disabled={item.disabled}
+        description={item.description}
         onSelect={item.onSelect}
       >
         {item.label}
@@ -292,11 +291,23 @@ export function StripTabMenu({
 /** The room the divider after "+" takes in the strip: the row's 4px gap before it, and its line. */
 export const NEW_TAB_DIVIDER_ROOM = 4 + 1;
 
+/** The strip's divider between its tabs and its controls, drawn like the tabs' own separators. */
+export function StripDivider() {
+  return <Separator orientation="vertical" className="h-4 data-vertical:self-center" />;
+}
+
 /**
  * The strip's "+", whose tooltip shows New tab's chord from the shortcut registry, and the
  * divider that sets it apart from the strip's controls, drawn like the tabs' own separators.
  */
-export function NewTabButton({ onClick }: { onClick: () => void }) {
+export function NewTabButton({
+  onClick,
+  divider = true,
+}: {
+  onClick: () => void;
+  /** Off where the strip draws its divider elsewhere: floating panes put it before All tabs. */
+  divider?: boolean;
+}) {
   return (
     <>
       <WorkspaceTabTooltip label="New tab" shortcut={shortcutKeys("workspace.newTab")}>
@@ -312,7 +323,7 @@ export function NewTabButton({ onClick }: { onClick: () => void }) {
           <PlusIcon className="size-4" />
         </Button>
       </WorkspaceTabTooltip>
-      <Separator orientation="vertical" className="h-4 data-vertical:self-center" />
+      {divider ? <StripDivider /> : null}
     </>
   );
 }

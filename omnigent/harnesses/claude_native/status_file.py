@@ -35,7 +35,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import psutil
@@ -104,6 +104,7 @@ class SessionStatus:
     raw_status: str
     status_updated_at: int | None
     blocked_on: str | None = None
+    updated_at: int | None = field(default=None, compare=False)
 
 
 def sessions_dir(config_dir: Path | None = None) -> Path:
@@ -258,6 +259,7 @@ def read_session_status(path: Path) -> SessionStatus | None:
         runner_status=runner_status,
         raw_status=raw_status,
         status_updated_at=status_updated_at,
+        updated_at=record["updatedAt"] if type(record.get("updatedAt")) is int else None,
         blocked_on=reason if isinstance(reason, str) and reason else None,
     )
 
