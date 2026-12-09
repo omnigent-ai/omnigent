@@ -25,7 +25,11 @@ from omnigent.factory.access import (
     require_project,
 )
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
-from omnigent.factory.project_settings import FactorySettingsSnapshot, factory_turned_on
+from omnigent.factory.project_settings import (
+    HOME_SPACE_SETTING,
+    FactorySettingsSnapshot,
+    factory_turned_on,
+)
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.stages import (
     STAGES_MAX,
@@ -74,6 +78,7 @@ class FactorySettingsChange(BaseModel):
     mandate: str | None = None
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
+    home_space_id: str | None = Field(default=None, max_length=64)
     work_rules: WorkRules | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
@@ -125,6 +130,8 @@ def settings_view(
         view["work_rules_error"] = error
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
+        home_space_id = settings.get(HOME_SPACE_SETTING)
+        view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
     # Read only for an opted-in project, so a project with Factory off shows no limit.
     if factory_turned_on(snapshot):
         view[MAX_CONCURRENT_HELPERS_SETTING] = max_concurrent_helpers(settings)
@@ -215,8 +222,8 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def update_factory_settings(
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
-        """Change the mandate or helper limit (Manager or owner), or board readers, review stage
-        or work rules (owner), in person."""
+        """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
+        home space or work rules (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:
