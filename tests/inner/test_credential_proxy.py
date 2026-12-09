@@ -633,6 +633,20 @@ def test_databricks_provider_coalesces_concurrent_refresh() -> None:
     assert fake.authenticate_calls == 2
 
 
+def test_databricks_provider_rejects_ambient_override_added_after_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_databricks_auth_env(monkeypatch)
+    provider = DatabricksProfileTokenProvider(
+        "security-profile",
+        config_factory=lambda _profile: _FakeConfig("https://workspace.example.com", ["token"]),
+    )
+    monkeypatch.setenv("DATABRICKS_TOKEN", "ambient-token")
+
+    with pytest.raises(OmnigentError, match="DATABRICKS_TOKEN"):
+        provider.resolve()
+
+
 def test_gateway_databricks_refresh_failure_does_not_replay_stale_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
