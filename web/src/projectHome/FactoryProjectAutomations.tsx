@@ -19,6 +19,7 @@ import {
 } from "@/hooks/useScheduledTasks";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { automationPagePath } from "@/lib/automationFromSession";
+import { sharedAutomationsListed } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
 import { ScheduledTaskApiError, type ScheduledTask } from "@/lib/scheduledTasksApi";
 import { NO_UNAVAILABLE_TOOLS, type FactoryProjectToolId } from "./FactoryProjectToolsRail";
@@ -65,8 +66,7 @@ export function automationsFiledUnder(
  * every page of the shared list, but not past a failure, which waits for Retry.
  */
 function useFiledAutomations(projectId: string) {
-  const info = useServerInfo();
-  const sharedAvailable = info !== "loading" && info.scheduled_task_shared_with_me === true;
+  const sharedAvailable = sharedAutomationsListed(useServerInfo());
   const own = useScheduledTasks();
   const shared = useSharedScheduledTasks(sharedAvailable);
   const { hasNextPage, isFetching, isError, fetchNextPage } = shared;

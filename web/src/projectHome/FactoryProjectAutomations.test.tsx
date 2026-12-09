@@ -35,8 +35,14 @@ vi.mock("@/lib/scheduledTasksApi", async (importOriginal) => ({
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 // The setup dialog is heavy and lazy-loaded; the test only needs to see the project it was given.
 vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
-  CreateScheduledTaskDialog: ({ initialProject }: { initialProject?: { name: string } }) => (
-    <section aria-label="Automation setup">Set up in {initialProject?.name}</section>
+  CreateScheduledTaskDialog: ({
+    initialProject,
+  }: {
+    initialProject?: { id: string; name: string };
+  }) => (
+    <section aria-label="Automation setup">
+      Set up in {initialProject?.name} ({initialProject?.id})
+    </section>
   ),
 }));
 
@@ -313,9 +319,12 @@ describe("FactoryProjectAutomations", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("does not ask for shared automations when the server cannot share them", async () => {
+  it.each([
+    ["cannot share them", { ...SERVER, scheduled_task_shared_with_me: false }],
+    ["has a single user", { ...SERVER, single_user: true }],
+  ])("does not ask for shared automations when the server %s", async (_case, info) => {
     serve({ own: [task()] });
-    renderPanel({ info: { ...SERVER, scheduled_task_shared_with_me: false } });
+    renderPanel({ info });
     await screen.findByTestId("factory-automation-row");
     expect(api.listSharedScheduledTasks).not.toHaveBeenCalled();
   });
@@ -327,7 +336,7 @@ describe("FactoryProjectAutomations", () => {
       await screen.findByText("No automations are filed in this project yet."),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "New automation" }));
-    expect(await screen.findByText("Set up in Payments")).toBeInTheDocument();
+    expect(await screen.findByText(`Set up in Payments (${PROJECT_ID})`)).toBeInTheDocument();
   });
 
   it("offers no New automation to a member who does not own the project", async () => {
