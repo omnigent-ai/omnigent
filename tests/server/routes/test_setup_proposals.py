@@ -822,3 +822,71 @@ async def test_accepting_the_same_part_twice_applies_it_once(
     rehired = await client.post(apply, json=only_pm, headers=OWNER)
     assert rehired.status_code == 400 and "no role named" in rehired.text, rehired.text
     assert list(await _roles(client, project)) == ["PM"]
+
+
+@pytest.mark.asyncio
+async def test_opening_a_setup_hands_the_lead_a_small_snapshot_of_the_project(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    for name, persona in (
+        ("PM", "You own the roadmap. Keep a weekly changelog for the owner."),
+        ("Designer", "You design screens."),
+    ):
+        made = await client.post(
+            f"{project['path']}/identities",
+            json={"name": name, "instructions": persona},
+            headers=OWNER,
+        )
+        assert made.status_code == 200, made.text
+    roles = await _roles(client, project)
+    retired = await client.post(
+        f"{project['path']}/identities/{roles['Designer']['id']}/retire",
+        json={"reason": "Not needed yet."},
+        headers=OWNER,
+    )
+    assert retired.status_code == 200, retired.text
+    patched = await client.patch(
+        project["path"], json={"description": "## Mission\n" + "Ship it. " * 300}, headers=OWNER
+    )
+    assert patched.status_code == 200, patched.text
+    ticket = await client.post(f"{project['path']}/tickets", json={"title": "Busy"}, headers=OWNER)
+    assert ticket.status_code in (200, 201), ticket.text
+    SqlAlchemyProjectStore(db_uri).set_lead_charter(
+        project["id"], user_id=ALICE, charter="Secret Lead charter."
+    )
+    opened = await _propose(client, project, project["lead"])
+    assert opened.status_code == 200, opened.text
+    snapshot = opened.json()["project"]
+    assert snapshot["name"] == "Setup"
+    # The team by name and first sentence only; retired roles and the Lead's charter stay out.
+    assert snapshot["team"] == [{"name": "PM", "summary": "You own the roadmap."}]
+    assert "weekly changelog" not in str(snapshot) and "Secret Lead charter" not in str(snapshot)
+    stages = {stage["id"]: stage["has_tickets"] for stage in snapshot["stages"]}
+    assert stages["open"] is True and stages["done"] is False
+    # A long description is cut to keep the snapshot small.
+    assert snapshot["description"].startswith("## Mission\nShip it.")
+    assert len(snapshot["description"]) <= 1_200 and snapshot["description"].endswith("…")
+    # Proposing parts is an update, not an opening, so it carries no snapshot.
+    update = await _propose(client, project, project["lead"], roles=[_role("QA")])
+    assert "project" not in update.json()
+
+
+@pytest.mark.asyncio
+async def test_opening_again_keeps_the_lead_setup_under_way(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposal = (
+        await _propose(client, project, project["lead"], roles=[_role("QA")], mandate="## Goal")
+    ).json()
+    reopened = await _propose(client, project, project["lead"])
+    assert reopened.status_code == 200, reopened.text
+    body = reopened.json()
+    # The same proposal, with what still waits, plus the snapshot to carry on from.
+    assert body["id"] == proposal["id"]
+    assert [role["name"] for role in body["roles"]] == ["QA"] and body["mandate"] == "## Goal"
+    assert "project" in body
+    assert [item["id"] for item in await _pending(client, project)] == [proposal["id"]]

@@ -77,29 +77,43 @@ interview:
    `sys_project_setup_propose` as in step 4, with a reason such as "Adapted
    from the Billing project".
 
-## 0. Open the setup
+## 0. Load the tool and open the setup
 
-Before anything else, call `sys_project_setup_propose` with only a `reason`,
-such as "Setting up with you". The Team panel then shows the setup under way, so
-no button offers to start another. If it refuses because the owner has a copied
-setup waiting, tell them to accept or reject that copy in the Team panel first,
-and stop until they have.
+Two calls start every setup. Make no others before your first question.
+
+1. If your tools load on demand (on Claude, through `ToolSearch`), load this
+   skill's tool by its exact name in one search:
+   `select:mcp__omnigent__sys_project_setup_propose`. Add
+   `mcp__omnigent__sys_project_team_read` to that same search only when copying
+   a team. Never search by keyword. If the tool is already listed, as on Codex,
+   skip this.
+2. Call `sys_project_setup_propose` with only a `reason`, such as "Setting up
+   with you". The Team panel then shows the setup under way, so no button offers
+   to start another. Its result's `project` is the project as it stands: the team
+   by name and summary, the stages and which hold tickets, and the description.
+   If a setup was already under way, `proposal` lists what still waits for the
+   owner; carry on from it rather than starting over. If it refuses because the
+   owner has a copied setup waiting, tell them to accept or reject that copy in
+   the Team panel first, and stop until they have.
 
 ## 1. Read what you already have
 
-Before asking anything, gather:
+Plan from what you already have, without reading it again:
 
-- the current team with `sys_project_identity_list` (reuse or widen a role
-  instead of hiring a duplicate);
-- the board's stages and any tickets with `sys_ticket_list`;
+- the `project` snapshot from step 0 (reuse or widen a role instead of hiring a
+  duplicate);
 - the mandate, which is in your instructions (`<project_mandate>`), if any;
-- the project's name and anything the person has said so far;
-- the repository in your working directory, if there is one: its README,
-  `CLAUDE.md` or `AGENTS.md`, and its default branch. Read only; don't change it.
+- the project's name and anything the person has said so far.
 
-You can't read the project's current description. If the person mentions one,
-build on what they tell you; your confirmation shows the full text you'd write,
-which replaces any existing description.
+Don't call `sys_project_identity_list`, `sys_ticket_list` or `sys_project_list`
+for setup. Read the repository only when it matters: when the person names one,
+or after round 1 when their answers point at the repository in your working
+directory. Then use one or two reads at most, such as its README, `CLAUDE.md` or
+`AGENTS.md` and its default branch. Read only; don't change it. Before round 1,
+a default like "this folder's repository and its default branch" is enough.
+
+The snapshot's description is the current one; build on it. What you propose
+replaces it.
 
 If the project already has roles or a mandate, this is re-staffing: plan
 changes on top of what exists (keep, widen, add, park), not a fresh setup.

@@ -736,6 +736,38 @@ async def test_setup_propose_posts_the_whole_setup_and_reports_it_pending():
     assert "call it with done=true to close the setup" in description
 
 
+async def test_opening_the_setup_returns_the_project_snapshot():
+    snapshot = {"name": "Billing", "team": [{"name": "PM", "summary": "You own scope."}]}
+
+    def handler(request):
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": PROJECT})
+        return httpx.Response(
+            200,
+            json={
+                "id": "f" * 32,
+                "roles": [{"name": "QA"}],
+                "description": None,
+                "mandate": None,
+                "stages": None,
+                "project": snapshot,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        result = json.loads(
+            await execute_ticket_tool(
+                "sys_project_setup_propose", {"reason": "Setting up."}, client, SOURCE
+            )
+        )
+    assert result["project"] == snapshot
+    assert "plan from it without reading them again" in result["note"]
+    # A setup already under way is carried on, not restarted.
+    assert "carry on from them rather than starting over" in result["note"]
+
+
 @pytest.mark.parametrize(
     ("reply", "status", "note"),
     [

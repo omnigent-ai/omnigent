@@ -1304,6 +1304,17 @@ class SqlAlchemyProjectStore(ProjectStore):
                     "reject it before you propose",
                     code=ErrorCode.CONFLICT,
                 )
+            opening = not stored_roles and stored_description is None and stored_mandate is None
+            if (
+                opening
+                and not stages
+                and pending is not None
+                and pending.created_by_session_id is not None
+            ):
+                # Opening again keeps the Lead's setup under way, with whatever still waits.
+                return _setup_proposal_entity(
+                    pending, self._setup_role_rows(session, project_id, pending.id)
+                )
             self._drop_setup_proposal(session, project_id)
             row = SqlProjectSetupProposal(
                 workspace_id=current_workspace_id(),

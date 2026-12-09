@@ -632,6 +632,9 @@ def setup_outcome_text(results: list[dict[str, Any]], *, live: bool = False) -> 
     )
 
 
+# The project description, as the Lead's setup snapshot carries it.
+SETUP_SNAPSHOT_DESCRIPTION_MAX_CHARS = 1_200
+
 # Another accept or reject took every chosen part of a live setup first.
 SETUP_ALREADY_DECIDED = "Those parts of the setup were already accepted or rejected"
 
@@ -1895,7 +1898,42 @@ def create_projects_router(
         if proposal is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         announce_projects_changed(user_id)
-        return _setup_body(proposal, current)
+        result = _setup_body(proposal, current)
+        if not body.roles and all(value is None for value in parts.values()):
+            # Opening the setup: hand the Lead what it needs to plan, in the same call.
+            result["project"] = await _setup_snapshot(project, user_id)
+        return result
+
+    async def _setup_snapshot(project: Project, user_id: str | None) -> dict[str, Any]:
+        """A small view of the project for the Lead opening a setup.
+
+        Its team by name and one-line summary, its stages and which hold tickets, and its
+        description: what the Lead could read already, without the personas' full text.
+        """
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        description = project.description or ""
+        if len(description) > SETUP_SNAPSHOT_DESCRIPTION_MAX_CHARS:
+            description = description[: SETUP_SNAPSHOT_DESCRIPTION_MAX_CHARS - 1].rstrip() + "…"
+        snapshot: dict[str, Any] = {
+            "name": project.name,
+            "description": description or None,
+            "team": [
+                {"name": identity.name, "summary": role_summary_line(identity.instructions)}
+                for identity in identities
+            ],
+        }
+        if ticket_store is not None:
+            board = await asyncio.to_thread(
+                ticket_store.stages, project.id, user_id=user_id, include_usage=True
+            )
+            occupied = set(board.get("occupied_stage_ids") or [])
+            snapshot["stages"] = [
+                {"id": stage["id"], "name": stage["name"], "has_tickets": stage["id"] in occupied}
+                for stage in board["stages"]
+            ]
+        return snapshot
 
     async def _close_setup(
         project: Project, user_id: str | None, body: ProposeSetupRequest

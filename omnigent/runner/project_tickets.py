@@ -726,7 +726,19 @@ async def _propose_setup(body: dict[str, Any], project_id: str, request: Any) ->
             part for part in ("description", "mandate", "stages") if proposal.get(part) is not None
         ],
     }
-    if not waiting["roles"] and not waiting["parts"]:
+    snapshot = proposal.get("project")
+    if snapshot is not None:
+        # Opening the setup: the project as it stands, so the interview can start right away.
+        note = (
+            "The Team panel now shows the setup under way. `project` is the team, stages and "
+            "description as they stand; plan from it without reading them again."
+        )
+        if waiting["roles"] or waiting["parts"]:
+            note += (
+                " A setup was already under way: the parts in `proposal` still wait for the "
+                "owner, so carry on from them rather than starting over."
+            )
+    elif not waiting["roles"] and not waiting["parts"]:
         note = (
             "The Team panel now shows the setup under way. Propose parts as you learn them; "
             "nothing is waiting for the owner yet."
@@ -737,14 +749,14 @@ async def _propose_setup(body: dict[str, Any], project_id: str, request: Any) ->
             "panel. Tell them in one line what you added there; you'll hear each accept or "
             "reject."
         )
-    return json.dumps(
-        {
-            "status": "pending_owner_review",
-            "proposal": {"id": proposal["id"], **waiting},
-            "note": note,
-        },
-        ensure_ascii=False,
-    )
+    result: dict[str, Any] = {
+        "status": "pending_owner_review",
+        "proposal": {"id": proposal["id"], **waiting},
+        "note": note,
+    }
+    if snapshot is not None:
+        result["project"] = snapshot
+    return json.dumps(result, ensure_ascii=False)
 
 
 def _deploy_status_here(status: dict[str, Any]) -> dict[str, Any]:
