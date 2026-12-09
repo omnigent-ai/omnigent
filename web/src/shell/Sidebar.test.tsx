@@ -2240,7 +2240,7 @@ describe("Sidebar session list", () => {
         conv("conv_stats", "Codex", { host_id: "host_stats", git_branch: branch }),
       ]);
       renderSidebar(true, "/", undefined, info);
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_stats" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_stats" }), {
         pointerType: "mouse",
       });
       return screen.findByTestId("session-tooltip-content");
