@@ -199,15 +199,18 @@ export function BrowserToolbarOverflow({ active = true }: { active?: boolean }) 
     clearTimeout(linger.current);
     const mine = ++generation.current;
     const shown = entriesOf(moved);
-    // A press elsewhere, or Escape, while the page is captured: the menu isn't wanted any more.
+    // A press elsewhere, Escape, or focus going to the native page while it is captured: the
+    // menu isn't wanted any more.
+    const cancel = () => {
+      generation.current += 1;
+    };
     const giveUp = (event: Event) => {
       if (event.type === "keydown" && (event as KeyboardEvent).key !== "Escape") return;
-      if (!own.current?.contains(event.target as Node) || event.type === "keydown") {
-        generation.current += 1;
-      }
+      if (event.type !== "pointerdown" || !own.current?.contains(event.target as Node)) cancel();
     };
     document.addEventListener("pointerdown", giveUp, true);
     document.addEventListener("keydown", giveUp, true);
+    window.addEventListener("blur", cancel);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const frame = await Promise.race([
       stillOf(row),
@@ -218,6 +221,7 @@ export function BrowserToolbarOverflow({ active = true }: { active?: boolean }) 
       clearTimeout(timer);
       document.removeEventListener("pointerdown", giveUp, true);
       document.removeEventListener("keydown", giveUp, true);
+      window.removeEventListener("blur", cancel);
     });
     opening.current = false;
     if (generation.current !== mine) return;

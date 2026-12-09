@@ -58,5 +58,7 @@ export function asPageDetails(value: unknown): PageDetails | undefined {
 
 /** Annotate's lines: `<label> (from the page): <value>`. */
 export function pageDetailLines(details: PageDetails): string[] {
-  return details.lines.map((line) => `${line.label} (from the page): ${quoted(line.value)}`);
+  return details.lines.map(
+    (line) => `${quoted(line.label)} (from the page): ${quoted(line.value)}`,
+  );
 }

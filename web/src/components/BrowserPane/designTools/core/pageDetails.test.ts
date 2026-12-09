@@ -85,8 +85,8 @@ describe("the page's details in the prompts", () => {
 
   it("are Annotate lines marked as the page's", () => {
     expect(pageDetailLines(react.page!)).toEqual([
-      'Template component (from the page): "card_42 (product-list)"',
-      'Template node (from the page): "title (text) at /product-card/info/0/title"',
+      '"Template component" (from the page): "card_42 (product-list)"',
+      '"Template node" (from the page): "title (text) at /product-card/info/0/title"',
     ]);
     expect(reactPromptLines(react).slice(-2)).toEqual(pageDetailLines(react.page!));
   });
@@ -94,7 +94,7 @@ describe("the page's details in the prompts", () => {
   it("go in Annotate's request", () => {
     const element = { tag: "span", text: "Large Latte" };
     expect(buildAnnotatePrompt(element, react, "Make it red")).toContain(
-      'Template component (from the page): "card_42 (product-list)"',
+      '"Template component" (from the page): "card_42 (product-list)"',
     );
   });
 
