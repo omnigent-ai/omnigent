@@ -79,6 +79,7 @@ from omnigent.entities.project_ticket import (
     CreateTicket,
     MarkTicketSeen,
     TicketActor,
+    TicketOutput,
     TicketStage,
     TicketStages,
     UpdateTicket,
@@ -786,7 +787,8 @@ def _routine_person_edit(kind: str, payload: dict[str, Any], *, needs_human_chan
         return not _has_needs_human(payload.get("labels"))
     if kind == "updated":
         return not payload.get("gate_labels_added") and not payload.get("answered_ask")
-    return False
+    # An attachment, such as a link a person pinned, asks nothing either.
+    return kind == "output"
 
 
 def _wakes_orchestrator(
@@ -4050,6 +4052,24 @@ class ProjectTicketStore:
             return {**_ticket(row), "waiting_on": self._waiting_on(session, project, row)}
 
         return run_write_transaction(self._write, "comment_on_ticket", write)
+
+    def add_outputs(
+        self,
+        project_id: str,
+        ticket_id: str,
+        outputs: builtins.list[TicketOutput],
+        actor: TicketActor,
+    ) -> dict[str, Any]:
+        """Add *outputs* to the ticket with no comment, so they answer no ask and wake no one."""
+
+        def write(session: Session) -> dict[str, Any]:
+            project = self._project(session, project_id, actor.user_id, write=True)
+            row = self._row(session, project_id, ticket_id, write=True)
+            for output in outputs:
+                self._append(session, project, row, actor, "output", output.model_dump())
+            return {**_ticket(row), "waiting_on": self._waiting_on(session, project, row)}
+
+        return run_write_transaction(self._write, "add_ticket_outputs", write)
 
     @staticmethod
     def _latest_ask_position(

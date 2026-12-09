@@ -28,6 +28,7 @@ from omnigent.entities.project_ticket import (
     LABEL_KEYS_MAX,
     TICKET_EVENT_POSITION_MAX,
     TICKET_PAGE_MAX,
+    AddTicketOutputs,
     CommentOnTicket,
     CreateTicket,
     FileIntakeTicket,
@@ -2274,6 +2275,19 @@ def create_project_tickets_router(
                 previous_stage_id=ticket.get("stage_id"),
                 context=None,
             )
+        return ticket
+
+    @router.post("/{ticket_id}/outputs", status_code=201)
+    async def add_outputs(
+        request: Request, project_id: str, ticket_id: str, body: AddTicketOutputs
+    ) -> dict[str, Any]:
+        """Add attachments, such as a link a person pinned, without a comment."""
+        who = await actor(request, project_id)
+        with _storage_errors():
+            ticket = await asyncio.to_thread(
+                store.add_outputs, project_id, ticket_id, body.outputs, who
+            )
+        wake(request)
         return ticket
 
     @router.get("/{ticket_id}/events")

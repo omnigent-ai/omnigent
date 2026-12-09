@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { useMemo } from "react";
+import { useContext, useMemo } from "react";
 import {
   BotIcon,
   CopyIcon,
@@ -36,6 +36,7 @@ import {
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
+import { MarkdownLinkActionContext } from "./markdownLinkAction";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import {
   ContextMenu,
@@ -371,6 +372,7 @@ function WorkspaceFileLink({
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
   const { root, home } = useWorkspacePaths();
+  const linkAction = useContext(MarkdownLinkActionContext);
 
   if (!path) {
     if (typeof href === "string" && isRemoteVideoUrl(href)) {
@@ -408,7 +410,7 @@ function WorkspaceFileLink({
     // popup fallback so a click still works where new tabs can't open.
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
-    return (
+    const anchor = (
       <a
         href={rebased}
         className={cn(STREAMDOWN_LINK_CLASS, className)}
@@ -430,6 +432,18 @@ function WorkspaceFileLink({
           children
         )}
       </a>
+    );
+    const action =
+      linkAction && typeof rebased === "string" && /^https?:\/\//i.test(rebased)
+        ? linkAction(rebased, children)
+        : null;
+    return action ? (
+      <span className="group/link-action">
+        {anchor}
+        {action}
+      </span>
+    ) : (
+      anchor
     );
   }
 

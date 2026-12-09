@@ -72,6 +72,8 @@ vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
   getTicketStages: vi.fn(),
   getProjectFile: vi.fn(),
   listProjectLibrary: vi.fn(),
+  saveProjectLink: vi.fn(),
+  addTicketOutputs: vi.fn(),
 }));
 vi.mock("@/lib/projectsApi", () => ({
   getProject: vi.fn(),
@@ -1730,7 +1732,12 @@ describe("Project ticket board", () => {
         const links = screen.getByRole("region", { name: "Attachments" });
         expect(within(links).getAllByRole("link")).toHaveLength(1);
         expect(within(links).getByRole("link")).toHaveAttribute("href", linkUrl);
-      } else expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+      } else {
+        // With nothing attached yet, Attachments shows only its Add link button.
+        const links = screen.getByRole("region", { name: "Attachments" });
+        expect(within(links).queryAllByRole("listitem")).toHaveLength(0);
+        expect(within(links).getByRole("button", { name: "Add link" })).toBeInTheDocument();
+      }
       const activity = await screen.findByRole("region", { name: "Ticket activity" });
       expect(within(activity).getAllByRole("link", { name: "org/repo #42" })).toHaveLength(2);
       expect(screen.queryByLabelText("Output URL")).toBeNull();
@@ -1752,6 +1759,169 @@ describe("Project ticket board", () => {
       expect(screen.queryByLabelText("Output URL")).toBeNull();
     },
   );
+
+  it("adds a link or pull request from Attachments without a comment", async () => {
+    vi.mocked(api.listTicketEvents).mockResolvedValue({
+      data: [],
+      has_more: false,
+      last_position: -1,
+    });
+    const savedUrl = `/v1/projects/${"a".repeat(32)}/files/${"d".repeat(32)}/content`;
+    vi.mocked(api.saveProjectLink).mockResolvedValue({
+      id: "d".repeat(32),
+      filename: "Launch thread",
+      title: "Launch thread",
+      bytes: 0,
+      content_type: "text/uri-list",
+      created_at: 1000,
+      kind: "link",
+      link_url: "https://example.slack.com/archives/C01/p1700000000000100",
+      ticket_id: ticket.id,
+      url: savedUrl,
+      in_project: false,
+      folder: null,
+    });
+    vi.mocked(api.addTicketOutputs).mockResolvedValue(ticket);
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    const attachments = await screen.findByRole("region", { name: "Attachments" });
+    fireEvent.click(within(attachments).getByRole("button", { name: "Add link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add a link" });
+    fireEvent.change(within(dialog).getByLabelText("Link"), {
+      target: { value: "https://example.slack.com/archives/C01/p1700000000000100" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Launch thread" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add link" }));
+    await waitFor(() =>
+      expect(api.addTicketOutputs).toHaveBeenCalledWith("project", "ticket", [
+        { type: "artifact", url: savedUrl },
+      ]),
+    );
+    expect(api.saveProjectLink).toHaveBeenCalledWith("project", {
+      url: "https://example.slack.com/archives/C01/p1700000000000100",
+      title: "Launch thread",
+      ticket_id: "ticket",
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // A pull request goes under Pull requests, with its live status, and needs no saved link.
+    fireEvent.click(within(attachments).getByRole("button", { name: "Add link" }));
+    const again = await screen.findByRole("dialog", { name: "Add a link" });
+    fireEvent.change(within(again).getByLabelText("Link"), {
+      target: { value: "https://git.example.com/org/repo/pull/42/files" },
+    });
+    fireEvent.click(within(again).getByRole("button", { name: "Add link" }));
+    await waitFor(() =>
+      expect(api.addTicketOutputs).toHaveBeenLastCalledWith("project", "ticket", [
+        { type: "pull_request", url: "https://git.example.com/org/repo/pull/42/files" },
+      ]),
+    );
+    expect(api.saveProjectLink).toHaveBeenCalledTimes(1);
+    // No comment: adding a link answers no ask and wakes no one.
+    expect(api.commentOnTicket).not.toHaveBeenCalled();
+  });
+
+  it("lets a person's pasted link go to Attachments, but not an agent's", async () => {
+    const attachedUrl = "https://status.example.com/incidents/481";
+    const comment = (id: string, position: number, text: string, agent: boolean): TicketEvent => ({
+      id,
+      ticket_id: ticket.id,
+      position,
+      kind: "comment",
+      user_id: "sam",
+      session_id: agent ? "worker" : null,
+      agent_id: agent ? "agent" : null,
+      payload: { text },
+      created_at: 1000 + position,
+    });
+    vi.mocked(api.listTicketEvents).mockImplementation(async (_project, _ticket, _after, kind) =>
+      kind === "output"
+        ? {
+            data: [
+              {
+                id: "output",
+                ticket_id: ticket.id,
+                position: 2,
+                kind: "output",
+                user_id: "sam",
+                session_id: null,
+                agent_id: null,
+                payload: { type: "link", url: attachedUrl },
+                created_at: 1003,
+              },
+            ],
+            has_more: false,
+            last_position: 2,
+          }
+        : {
+            data: [
+              comment(
+                "person",
+                0,
+                `Context: [Design doc](https://docs.example.com/d/1) and ${attachedUrl}`,
+                false,
+              ),
+              comment("agent", 1, "Agent note: [Runbook](https://wiki.example.com/run)", true),
+            ],
+            has_more: false,
+            last_position: 1,
+          },
+    );
+    const savedUrl = `/v1/projects/${"a".repeat(32)}/files/${"e".repeat(32)}/content`;
+    vi.mocked(api.saveProjectLink).mockResolvedValue({
+      id: "e".repeat(32),
+      filename: "Design doc",
+      title: "Design doc",
+      bytes: 0,
+      content_type: "text/uri-list",
+      created_at: 1000,
+      kind: "link",
+      link_url: "https://docs.example.com/d/1",
+      ticket_id: ticket.id,
+      url: savedUrl,
+      in_project: false,
+      folder: null,
+    });
+    vi.mocked(api.addTicketOutputs).mockResolvedValue(ticket);
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    const activity = await screen.findByRole("region", { name: "Ticket activity" });
+    await within(activity).findByRole("link", { name: "Design doc" });
+    // The agent's link gets no action; the already-attached one says so.
+    expect(within(activity).getAllByRole("button", { name: "Add to Attachments" })).toHaveLength(1);
+    expect(await within(activity).findByRole("button", { name: "In Attachments" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.click(within(activity).getByRole("button", { name: "Add to Attachments" }));
+    await waitFor(() =>
+      expect(api.addTicketOutputs).toHaveBeenCalledWith("project", "ticket", [
+        { type: "artifact", url: savedUrl },
+      ]),
+    );
+    // The link's own text names it in Attachments.
+    expect(api.saveProjectLink).toHaveBeenCalledWith("project", {
+      url: "https://docs.example.com/d/1",
+      title: "Design doc",
+      ticket_id: "ticket",
+    });
+    await waitFor(() =>
+      expect(within(activity).getAllByRole("button", { name: "In Attachments" })).toHaveLength(2),
+    );
+    expect(api.commentOnTicket).not.toHaveBeenCalled();
+  });
 
   it("offers @mentions in a new ticket's description and files them", async () => {
     vi.mocked(projectsApi.listProjectIdentities).mockResolvedValue([
@@ -1936,7 +2106,7 @@ describe("Project ticket board", () => {
     expect(screen.getByRole("button", { name: "Add labels" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Labels" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Pull requests" })).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Attachments" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Attachments" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Sessions" })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Output type" })).toBeNull();

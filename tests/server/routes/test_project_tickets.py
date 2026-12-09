@@ -36,6 +36,7 @@ from omnigent.server.project_ticket_notifications import ProjectTicketNotificati
 from omnigent.server.routes import project_tickets as ticket_routes
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.sharing_settings import DefaultPublicSessions
+from omnigent.stores import project_ticket_store
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -141,6 +142,51 @@ async def test_project_creation_has_one_normal_main_session(project_client, db_u
         is None
     )
     assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in worker["labels"]
+
+
+async def test_a_person_adds_attachments_without_a_comment(multi_user_client, db_uri):
+    project = SqlAlchemyProjectStore(db_uri).create(uuid4().hex, "Links", ALICE)
+    ticket = ProjectTicketStore(db_uri).create(
+        project.id,
+        CreateTicket(title="Needs a decision", labels=[{"key": "needs-human"}]),
+        TicketActor(ALICE),
+    )
+    path = f"/v1/projects/{project.id}/tickets/{ticket['id']}"
+    outputs = [
+        {"type": "link", "url": "https://chat.example.com/archives/C1/p2"},
+        {"type": "pull_request", "url": "https://git.example.com/org/repo/pull/7/files"},
+    ]
+    added = await multi_user_client.post(
+        path + "/outputs", json={"outputs": outputs}, headers=_as_user(ALICE)
+    )
+    assert added.status_code == 201
+    # No comment: the open ask stays open and the count doesn't move.
+    assert added.json()["labels"] == [{"key": "needs-human"}]
+    assert added.json()["comment_count"] == 0
+    events = (await multi_user_client.get(path + "/events", headers=_as_user(ALICE))).json()
+    assert [event["kind"] for event in events["data"]] == ["created", "output", "output"]
+    assert [event["payload"] for event in events["data"][1:]] == [
+        outputs[0],
+        {"type": "pull_request", "url": "https://git.example.com/org/repo/pull/7"},
+    ]
+    # Like a comment, it needs write access and at least one valid output.
+    assert (
+        await multi_user_client.post(
+            path + "/outputs", json={"outputs": outputs}, headers=_as_user(BOB)
+        )
+    ).status_code == 404
+    for body in (
+        {"outputs": []},
+        {"outputs": [{"type": "pull_request", "url": "https://a.example.com/x"}]},
+    ):
+        rejected = await multi_user_client.post(
+            path + "/outputs", json=body, headers=_as_user(ALICE)
+        )
+        assert rejected.status_code == 422
+    # A person's attachment asks nothing, so it rides the burst window like other edits.
+    assert not project_ticket_store._wakes_orchestrator(
+        "output", outputs[0], TicketActor(ALICE), needs_human_changed=False
+    )
 
 
 async def test_ticket_response_summary_is_owner_private(multi_user_client, db_uri):

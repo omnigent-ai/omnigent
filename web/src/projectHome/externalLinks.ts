@@ -42,6 +42,7 @@ const KINDS: { matches: (host: string, path: string) => boolean; type: string }[
     matches: (host) => within(host, "notion.so") || within(host, "notion.site"),
     type: "Notion page",
   },
+  { matches: (host) => within(host, "slack.com"), type: "Slack" },
   { matches: (host) => within(host, "databricksapps.com"), type: "Databricks app" },
   {
     matches: (host) => within(host, "databricks.com") || within(host, "azuredatabricks.net"),
@@ -53,6 +54,11 @@ const KINDS: { matches: (host: string, path: string) => boolean; type: string }[
 export function linkType(url: URL): string | null {
   const host = url.hostname.toLowerCase();
   return KINDS.find((entry) => entry.matches(host, url.pathname))?.type ?? null;
+}
+
+/** Whether a link is a pull or merge request, which a ticket lists with its live status. */
+export function isPullRequestLink(url: URL): boolean {
+  return /\/(?:pull|pull-requests|merge_requests)\/[1-9][0-9]*(?:\/|$)/.test(url.pathname);
 }
 
 /** A short label for where a link goes: its kind, or its site when the kind isn't known. */

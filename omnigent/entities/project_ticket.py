@@ -698,6 +698,14 @@ class CommentOnTicket(BaseModel):
         return value.strip()
 
 
+class AddTicketOutputs(BaseModel):
+    """Attachments to add to a ticket without a comment, such as a link a person pinned."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outputs: list[TicketOutput] = Field(min_length=1, max_length=10)
+
+
 class TicketSessionLinkOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

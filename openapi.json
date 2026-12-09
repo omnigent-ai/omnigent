@@ -79,6 +79,26 @@
         "title": "AddCommentRequest",
         "type": "object"
       },
+      "AddTicketOutputs": {
+        "additionalProperties": false,
+        "description": "Attachments to add to a ticket without a comment, such as a link a person pinned.",
+        "properties": {
+          "outputs": {
+            "items": {
+              "$ref": "#/components/schemas/TicketOutput"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "title": "Outputs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "outputs"
+        ],
+        "title": "AddTicketOutputs",
+        "type": "object"
+      },
       "AddressFileComments": {
         "description": "Which open comments to send; omit to send all of the file's open comments.",
         "properties": {
@@ -31930,6 +31950,70 @@
           }
         },
         "summary": "Nudge",
+        "tags": [
+          "project tickets"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/tickets/{ticket_id}/outputs": {
+      "post": {
+        "description": "Add attachments, such as a link a person pinned, without a comment.",
+        "operationId": "add_outputs_v1_projects__project_id__tickets__ticket_id__outputs_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "title": "Ticket Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddTicketOutputs"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Add Outputs V1 Projects  Project Id  Tickets  Ticket Id  Outputs Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Outputs",
         "tags": [
           "project tickets"
         ]

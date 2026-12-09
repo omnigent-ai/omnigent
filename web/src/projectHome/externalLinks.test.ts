@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { externalUrl, linkLabel, linkType } from "./externalLinks";
+import { externalUrl, isPullRequestLink, linkLabel, linkType } from "./externalLinks";
 
 describe("externalUrl", () => {
   it("keeps only absolute HTTP and HTTPS links", () => {
@@ -28,6 +28,9 @@ describe("linkType", () => {
     expect(type("https://example.atlassian.net/wiki/spaces/ENG/pages/1")).toBe("Confluence page");
     expect(type("https://example.atlassian.net/browse/ENG-1")).toBe("Jira issue");
     expect(type("https://databricksapps.com/")).toBe("Databricks app");
+    expect(type("https://example.slack.com/archives/C01/p1700000000000100")).toBe("Slack");
+    expect(type("https://app.slack.com/client/T01/C01")).toBe("Slack");
+    expect(type("https://notslack.com/archives/C01")).toBeNull();
     // A look-alike host doesn't pass for a known site.
     expect(type("https://notdatabricksapps.com/")).toBeNull();
     expect(type("https://status.example.com/incidents/1")).toBeNull();
@@ -36,5 +39,17 @@ describe("linkType", () => {
   it("labels a link by its kind, or its site when the kind isn't known", () => {
     expect(linkLabel(new URL("https://docs.google.com/document/d/abc"))).toBe("Google Doc");
     expect(linkLabel(new URL("https://status.example.com/x"))).toBe("status.example.com");
+  });
+});
+
+describe("isPullRequestLink", () => {
+  it("knows pull and merge requests, with or without a tab", () => {
+    const pr = (href: string) => isPullRequestLink(new URL(href));
+    expect(pr("https://git.example.com/org/repo/pull/42")).toBe(true);
+    expect(pr("https://git.example.com/org/repo/pull/42/files")).toBe(true);
+    expect(pr("https://gitlab.example.com/org/repo/-/merge_requests/7")).toBe(true);
+    expect(pr("https://git.example.com/org/repo/pulls")).toBe(false);
+    expect(pr("https://git.example.com/org/repo/pull/0")).toBe(false);
+    expect(pr("https://docs.example.com/pull/42x")).toBe(false);
   });
 });

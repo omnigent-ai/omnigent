@@ -512,6 +512,12 @@ export function commentOnTicket(projectId: string, ticketId: string, body: Ticke
     normalizeTicket,
   );
 }
+/** Add attachments without a comment, so they answer no ask and wake no one. */
+export function addTicketOutputs(projectId: string, ticketId: string, outputs: TicketOutput[]) {
+  return request<ProjectTicket>(`${path(projectId, ticketId)}/outputs`, "POST", { outputs }).then(
+    normalizeTicket,
+  );
+}
 /** Re-deliver the viewer's unanswered answer to the session that asked. */
 export function nudgeTicket(projectId: string, ticketId: string) {
   return request<{ delivered: boolean; reason?: string }>(

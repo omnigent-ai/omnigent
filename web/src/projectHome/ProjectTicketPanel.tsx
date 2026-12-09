@@ -11,15 +11,18 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import {
   BotIcon,
+  CheckIcon,
   ExternalLinkIcon,
   FileIcon,
   GitPullRequestIcon,
   LinkIcon,
   Maximize2Icon,
   Minimize2Icon,
+  PaperclipIcon,
   PencilIcon,
   PlusIcon,
   RotateCcwIcon,
@@ -64,9 +67,14 @@ import { cn } from "@/lib/utils";
 import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
 import { IdentityProposalCards } from "./IdentityProposalCards";
 import { FileUploadTime } from "./ProjectFiles";
-import { TicketFileFilesControl } from "./ProjectFilesView";
+import { LinkDialog, TicketFileFilesControl } from "./ProjectFilesView";
+import {
+  MarkdownLinkActionContext,
+  type MarkdownLinkAction,
+} from "@/components/blocks/markdownLinkAction";
 import { ProjectOrchestrator } from "./ProjectOrchestrator";
 import {
+  addTicketOutputs,
   createTicket,
   getProjectFile,
   isProjectFilePath,
@@ -75,6 +83,7 @@ import {
   isCancelledStage,
   labelChanges,
   openProjectFile,
+  saveProjectLink,
   ticketOutputs,
   ticketEventStage,
   ticketNumberLabel,
@@ -143,7 +152,7 @@ import {
 } from "./ticketTextDrafts";
 import { useProjectAgentSession, useProjectRecord } from "./useProjectAgentSession";
 import { useContentWidth } from "./boardLaneLayout";
-import { externalUrl, linkLabel, linkType } from "./externalLinks";
+import { externalUrl, isPullRequestLink, linkLabel, linkType } from "./externalLinks";
 import {
   useTicket,
   useTicketActions,
@@ -612,6 +621,7 @@ function TicketDetails({
   const viewerId = useViewerId();
   const personaLookup = useProjectPersonaLookup(projectId);
   const mentionForms = useMentionForms(projectId);
+  const linkAttach = useTicketLinkAttach(projectId, ticketId);
   // "Answer in a comment" puts the asker's mention in the composer and focuses it.
   const [composerPrefill, setComposerPrefill] = useState<ComposerPrefill | null>(null);
   // Title and description edit separately, each in place.
@@ -819,7 +829,7 @@ function TicketDetails({
     </>
   );
   return (
-    <MentionFormsContext.Provider value={mentionForms}>
+    <TicketPanelContexts mentionForms={mentionForms} linkAttach={linkAttach}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div
           hidden={chatting}
@@ -1078,6 +1088,25 @@ function TicketDetails({
           )
         )}
       </div>
+    </TicketPanelContexts>
+  );
+}
+
+/** The `@` forms and link adding a ticket's text and attachments share. */
+function TicketPanelContexts({
+  mentionForms,
+  linkAttach,
+  children,
+}: {
+  mentionForms: ReturnType<typeof useMentionForms>;
+  linkAttach: TicketLinkAttach;
+  children: ReactNode;
+}) {
+  return (
+    <MentionFormsContext.Provider value={mentionForms}>
+      <TicketLinkAttachContext.Provider value={linkAttach}>
+        {children}
+      </TicketLinkAttachContext.Provider>
     </MentionFormsContext.Provider>
   );
 }
@@ -1457,6 +1486,119 @@ function useTicketPullRequestStatuses(projectId: string, ticketId: string, enabl
   return new Map((query.data?.data ?? []).map((status) => [status.url, status]));
 }
 
+/** Where a link is listed in a ticket's attachments: a pull request without its tab. */
+function attachmentKey(href: string): string | null {
+  const url = externalUrl(href);
+  if (!url) return null;
+  if (!isPullRequestLink(url)) return url.href;
+  const request = url.pathname.match(/^.*?\/(?:pull|pull-requests|merge_requests)\/[1-9][0-9]*/);
+  return `${url.origin}${request?.[0] ?? url.pathname}`;
+}
+
+interface TicketLinkAttach {
+  /** Add a link to Attachments, or a pull request to Pull requests, with no comment. */
+  attach: (url: string, title?: string) => Promise<void>;
+  /** The links already there, by {@link attachmentKey}. */
+  attached: ReadonlySet<string>;
+  /** The link being added now, by its key. */
+  adding: string | null;
+}
+
+const TicketLinkAttachContext = createContext<TicketLinkAttach | null>(null);
+
+function useTicketLinkAttach(projectId: string, ticketId: string): TicketLinkAttach {
+  const queryClient = useQueryClient();
+  const events = useTicketEvents(projectId, ticketId, "output");
+  const outputs = ticketOutputs(events.data?.pages.flatMap((page) => page.data) ?? []);
+  // The Attachments list reads the same files, so a saved link's address costs no extra read.
+  const files = useQueries({
+    queries: outputs
+      .filter((output) => output.type === "artifact" && isProjectFilePath(output.url))
+      .map((output) => ({
+        queryKey: ["project-file", output.url],
+        queryFn: () => getProjectFile(output.url),
+        staleTime: Infinity,
+      })),
+  });
+  const add = useMutation({
+    mutationFn: async ({ url, title }: { url: string; title?: string }) => {
+      const address = externalUrl(url);
+      if (!address) throw new Error("Use an address that starts with http:// or https://");
+      if (isPullRequestLink(address)) {
+        await addTicketOutputs(projectId, ticketId, [{ type: "pull_request", url: address.href }]);
+        return;
+      }
+      const file = await saveProjectLink(projectId, {
+        url: address.href,
+        title: title || undefined,
+        ticket_id: ticketId,
+      });
+      queryClient.setQueryData(["project-file", file.url], file);
+      await addTicketOutputs(projectId, ticketId, [{ type: "artifact", url: file.url }]);
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["project-tickets", projectId] }),
+  });
+  const attached = new Set<string>();
+  const note = (href: string | null | undefined) => {
+    const key = href ? attachmentKey(href) : null;
+    if (key) attached.add(key);
+  };
+  for (const output of outputs) if (output.type !== "artifact") note(output.url);
+  for (const file of files) if (file.data?.kind === "link") note(file.data.link_url);
+  // Until the activity reloads, the link just added already counts.
+  if (add.isSuccess) note(add.variables.url);
+  return {
+    attach: async (url, title) => {
+      await add.mutateAsync({ url, title });
+    },
+    attached,
+    adding: add.isPending ? attachmentKey(add.variables.url) : null,
+  };
+}
+
+/** After a link in a person's comment: add it to the ticket's Attachments. */
+function PinLinkButton({ href, text }: { href: string; text: ReactNode }) {
+  const links = useContext(TicketLinkAttachContext);
+  const key = attachmentKey(href);
+  if (!links || !key) return null;
+  const pinned = links.attached.has(key);
+  const adding = links.adding === key;
+  const label = pinned ? "In Attachments" : "Add to Attachments";
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          aria-label={label}
+          aria-disabled={pinned || adding || undefined}
+          data-pinned={pinned || undefined}
+          className="ml-1 inline-flex size-5 items-center justify-center rounded-sm align-middle text-muted-foreground opacity-0 transition-opacity group-hover/link-action:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none aria-disabled:cursor-default aria-disabled:hover:bg-transparent [@media(hover:none)]:opacity-100"
+          onClick={() => {
+            if (pinned || adding) return;
+            const name = typeof text === "string" && text.trim() !== href ? text.trim() : "";
+            links
+              .attach(href, name || undefined)
+              .catch((reason: unknown) =>
+                toast.error(reason instanceof Error ? reason.message : "Couldn't add that link"),
+              );
+          }}
+        >
+          {adding ? (
+            <Spinner className="size-3" />
+          ) : pinned ? (
+            <CheckIcon aria-hidden className="size-3.5" />
+          ) : (
+            <PaperclipIcon aria-hidden className="size-3.5" />
+          )}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+const pinLinkAction: MarkdownLinkAction = (href, text) => <PinLinkButton href={href} text={text} />;
+
 function TicketOutputs({ projectId, ticketId }: { projectId: string; ticketId: string }) {
   const query = useTicketEvents(projectId, ticketId, "output");
   const outputs = ticketOutputs(query.data?.pages.flatMap((page) => page.data) ?? []);
@@ -1465,7 +1607,9 @@ function TicketOutputs({ projectId, ticketId }: { projectId: string; ticketId: s
     ticketId,
     outputs.some((output) => output.type === "pull_request"),
   );
-  if (outputs.length === 0 && !query.error && !query.hasNextPage) return null;
+  const links = useContext(TicketLinkAttachContext);
+  const [addingLink, setAddingLink] = useState(false);
+  if (outputs.length === 0 && !query.error && !query.hasNextPage && !links) return null;
   return (
     <div className="space-y-4">
       {(
@@ -1479,30 +1623,57 @@ function TicketOutputs({ projectId, ticketId }: { projectId: string; ticketId: s
         );
         // Activity loads oldest first; files and links read newest first, like the project Files.
         if (kind === "attachment") group.reverse();
-        return group.length > 0 ? (
+        // Attachments always shows, so a link can be added before there is one.
+        const addable = kind === "attachment" && links;
+        return group.length > 0 || addable ? (
           <section key={kind} aria-label={label} className="space-y-2">
-            <h3 className="text-[length:calc(var(--text-ui)+2px)] font-bold">{label}</h3>
-            <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
-              {group.map((output) => (
-                <li key={output.url}>
-                  <div className="flex items-center pr-1">
-                    <div className="min-w-0 flex-1">
-                      <TicketOutputLink
-                        output={output}
-                        pullRequestStatus={pullRequestStatuses.get(output.url)}
-                      />
+            <div className="flex items-center gap-2">
+              <h3 className="flex-1 text-[length:calc(var(--text-ui)+2px)] font-bold">{label}</h3>
+              {addable && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="-mr-2 text-muted-foreground"
+                  onClick={() => setAddingLink(true)}
+                >
+                  <PlusIcon aria-hidden />
+                  Add link
+                </Button>
+              )}
+            </div>
+            {group.length > 0 && (
+              <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
+                {group.map((output) => (
+                  <li key={output.url}>
+                    <div className="flex items-center pr-1">
+                      <div className="min-w-0 flex-1">
+                        <TicketOutputLink
+                          output={output}
+                          pullRequestStatus={pullRequestStatuses.get(output.url)}
+                        />
+                      </div>
+                      {output.type === "artifact" && (
+                        <TicketArtifactFilesControl projectId={projectId} output={output} />
+                      )}
                     </div>
-                    {output.type === "artifact" && (
-                      <TicketArtifactFilesControl projectId={projectId} output={output} />
-                    )}
-                  </div>
-                  <TicketArtifactImage output={output} className="px-3 pb-3" />
-                </li>
-              ))}
-            </ul>
+                    <TicketArtifactImage output={output} className="px-3 pb-3" />
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         ) : null;
       })}
+      {addingLink && links && (
+        <LinkDialog
+          description="It shows under this ticket's Attachments, or under Pull requests for a pull request."
+          onCancel={() => setAddingLink(false)}
+          onSubmit={async (url, title) => {
+            await links.attach(url, title);
+            setAddingLink(false);
+          }}
+        />
+      )}
       <TicketError error={query.error} />
       {query.hasNextPage && (
         <Button
@@ -2282,7 +2453,10 @@ function TicketActivityItem({
         {outputImage && <TicketArtifactImage output={outputImage} />}
         {body && (
           <TicketFileLinks sessionId={event.session_id ?? fallbackSessionId}>
-            <TicketCommentBody body={body} mentions={commentMentions(event.payload)} />
+            {/* A person's pasted links can go to Attachments, so they don't scroll away. */}
+            <MarkdownLinkActionContext.Provider value={note && !agent ? pinLinkAction : null}>
+              <TicketCommentBody body={body} mentions={commentMentions(event.payload)} />
+            </MarkdownLinkActionContext.Provider>
           </TicketFileLinks>
         )}
       </div>

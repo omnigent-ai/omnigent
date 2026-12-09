@@ -815,7 +815,7 @@ function NameDialog({
 }
 
 /** Add a link to something kept elsewhere, such as a shared doc, with an optional name. */
-function LinkDialog({
+export function LinkDialog({
   description,
   onSubmit,
   onCancel,
