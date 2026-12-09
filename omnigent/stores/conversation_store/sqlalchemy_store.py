@@ -623,19 +623,15 @@ def _upsert_labels(
     """
     Atomically UPSERT multiple labels on one conversation.
 
-    Dialect-aware: SQLite and PostgreSQL-family databases support
-    ``INSERT ... ON CONFLICT ... DO UPDATE``, so we use
-    their dedicated INSERT builders. Other dialects fall
-    back to a SELECT-then-INSERT/UPDATE path, which is
-    race-safe inside one transaction under SERIALIZABLE or
-    (for SQLite) its default single-writer semantics.
+    Keys whose stored value already matches are left untouched, so their
+    ``updated_at`` keeps the time of the last real change; see
+    :func:`_upsert_prepared_labels`.
 
     :param session: Active SQLAlchemy session (the atomic
         unit of work).
     :param conversation_id: Owning conversation ID.
     :param updates: Non-empty dict of label key → value.
-    :param updated_at: Timestamp to write on every row
-        touched by this call.
+    :param updated_at: Timestamp to write on every row this call changes.
     """
     # Defense-in-depth: clamp every value to the column width so no label
     # writer can overflow ``String(256)`` and raise ``DataError`` on
@@ -649,88 +645,104 @@ def _upsert_labels(
     )
 
 
+def _label_stamp_is_read(key: str) -> bool:
+    """Whether readers treat this label's ``updated_at`` as an event time.
+
+    Rewrites of these keys must restamp the row even when the value repeats.
+    """
+    return key == "omnigent.last_task_error_code" or key.startswith(
+        SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX
+    )
+
+
 def _upsert_prepared_labels(
     session: Session,
     conversation_id: str,
     updates: dict[str, str],
     updated_at: int,
 ) -> None:
-    """UPSERT label values already normalized for the persistence schema."""
-    dialect = session.bind.dialect.name if session.bind is not None else ""
+    """UPSERT label values already normalized for the persistence schema.
+
+    Reads the requested keys in one query, drops those whose value is
+    unchanged, and writes the rest in one dialect-specific UPSERT; a call
+    that changes nothing writes nothing.
+    """
+    if not updates:
+        return
+    with query_name_scope("omnigent.conversation_store.select_labels_before_upsert"):
+        stored = dict(
+            session.execute(
+                select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(list(updates)),
+                )
+            )
+            .tuples()
+            .all()
+        )
     rows = [
         {
+            "workspace_id": current_workspace_id(),
             "conversation_id": conversation_id,
             "key": key,
             "value": value,
             "updated_at": updated_at,
         }
         for key, value in updates.items()
+        if stored.get(key) != value or _label_stamp_is_read(key)
     ]
-    if dialect == "sqlite" or is_postgresql_family(dialect):
-        _dialect_upsert_labels(session, dialect, rows)
+    if not rows:
         return
-    # Generic dialect fallback — SELECT-then-INSERT/UPDATE in
-    # one transaction. Safe for the v1 "one active workflow
-    # per conversation" invariant (POLICIES.md §10); the
-    # SQLite / Postgres dialect-specific paths above give
-    # true atomic UPSERT for the supported production dbs.
+    dialect = session.bind.dialect.name if session.bind is not None else ""
+    statement = _label_upsert_statement(dialect, rows)
+    if statement is not None:
+        session.execute(statement)
+        return
     for row in rows:
-        existing = session.get(
-            SqlConversationLabel,
-            (current_workspace_id(), row["conversation_id"], row["key"]),
-        )
-        if existing is None:
-            session.add(SqlConversationLabel(**row))
-        else:
-            # mypy sees existing.{value,updated_at} as the
-            # Mapped[...] descriptor types; at runtime these
-            # are plain attributes that accept the target
-            # Python type directly. SQLAlchemy's ORM handles
-            # the coercion.
-            existing.value = row["value"]  # type: ignore[assignment]
-            existing.updated_at = row["updated_at"]  # type: ignore[assignment]
+        session.merge(SqlConversationLabel(**row))
 
 
-def _dialect_upsert_labels(
-    session: Session,
-    dialect: str,
-    rows: list[dict[str, Any]],
-) -> None:
+def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | None:
     """
-    Dialect-specific UPSERT path for SQLite / PostgreSQL-family databases.
+    Build one multi-row label UPSERT for the session's dialect.
 
-    Extracted from ``_upsert_labels`` so the two branches
-    (which use different ``insert`` builders producing
-    incompatible type variances at the mypy level) each live
-    in their own narrow scope. The outer function selects the
-    branch; this one executes it.
+    SQLite and PostgreSQL-family databases use ``INSERT ... ON CONFLICT DO
+    UPDATE``; MySQL and MariaDB use ``INSERT ... ON DUPLICATE KEY UPDATE``.
 
-    :param session: Active SQLAlchemy session.
-    :param dialect: ``"sqlite"``, ``"postgresql"``, or ``"cockroachdb"`` (the
-        outer function gates all other dialects onto the
-        generic fallback path).
+    :param dialect: SQLAlchemy dialect name, e.g. ``"sqlite"``, ``"postgresql"``,
+        ``"cockroachdb"`` or ``"mysql"``.
     :param rows: Pre-built row dicts to upsert.
+    :returns: The statement, or ``None`` for a dialect without an UPSERT builder.
     """
     # Typed as Any to sidestep the mypy variance issue between
-    # the two dialect-specific ``Insert`` classes; the runtime
-    # shape of both classes is identical for our use.
+    # the dialect-specific ``Insert`` classes; their runtime use is identical.
     stmt: Any
+    if dialect in ("mysql", "mariadb"):
+        from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+        stmt = mysql_insert(SqlConversationLabel).values(rows)
+        return stmt.on_duplicate_key_update(
+            value=stmt.inserted.value,
+            updated_at=stmt.inserted.updated_at,
+        )
     if dialect == "sqlite":
         from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
         stmt = sqlite_insert(SqlConversationLabel).values(rows)
-    else:
+    elif is_postgresql_family(dialect):
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
         stmt = pg_insert(SqlConversationLabel).values(rows)
-    stmt = stmt.on_conflict_do_update(
+    else:
+        return None
+    return stmt.on_conflict_do_update(
         index_elements=["workspace_id", "conversation_id", "key"],
         set_={
             "value": stmt.excluded.value,
             "updated_at": stmt.excluded.updated_at,
         },
     )
-    session.execute(stmt)
 
 
 def _fetch_labels(
@@ -2113,11 +2125,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         Upsert guardrails labels on a conversation.
 
         Single-transaction batched UPSERT — either every key
-        lands or none do (POLICIES.md §6.3). The dialect-aware
-        path dispatches to ``INSERT ... ON CONFLICT`` on
-        SQLite / PostgreSQL; other dialects fall back to
-        SELECT-then-INSERT/UPDATE inside the same transaction.
-        Empty updates is a no-op.
+        lands or none do (POLICIES.md §6.3). Keys whose value
+        is unchanged are not rewritten, so their ``updated_at``
+        stays at the last real change. Empty updates is a no-op.
 
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``.
