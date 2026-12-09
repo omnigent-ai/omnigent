@@ -203,8 +203,8 @@ def catch_up_message(
         )
         + (
             " Some were setup updates about the owner's decisions: what they accepted is "
-            "applied already. Call sys_project_setup_propose with nothing in it to see what "
-            "still waits for them, and check the team before proposing again."
+            "applied already. Call sys_project_setup_propose with peek=true to see what still "
+            "waits for them (it changes nothing), and check the team before proposing again."
             if SETUP_UPDATE in kinds
             else ""
         )

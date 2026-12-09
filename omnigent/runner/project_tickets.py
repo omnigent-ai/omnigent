@@ -701,8 +701,43 @@ async def _read_team_pack(body: dict[str, Any], project_id: str, request: Any) -
     )
 
 
+async def _peek_setup(project_id: str, request: Any) -> str:
+    """What of the setup still waits for the owner, by name only. It changes nothing."""
+    listed = await request("GET", f"/v1/projects/{project_id}/setup/proposals")
+    pending = (listed.get("data") or [None])[0]
+    if pending is None:
+        return json.dumps(
+            {"status": "none", "note": "No setup is under way, so nothing waits for the owner."},
+            ensure_ascii=False,
+        )
+    waiting = {
+        "roles": [role["name"] for role in pending.get("roles") or []],
+        "parts": [
+            part for part in ("description", "mandate", "stages") if pending.get(part) is not None
+        ],
+    }
+    by_lead = bool((pending.get("proposed_by") or {}).get("session_id"))
+    note = (
+        "Nothing changed. These still wait for the owner in the Team panel; anything you "
+        "proposed that isn't listed was accepted (check the team) or rejected."
+        if by_lead
+        else "Nothing changed. This is a team the owner copied from another project, waiting "
+        "for their review; leave it to them."
+    )
+    return json.dumps(
+        {
+            "status": "pending_owner_review",
+            "proposal": {"id": pending["id"], "from_lead": by_lead, **waiting},
+            "note": note,
+        },
+        ensure_ascii=False,
+    )
+
+
 async def _propose_setup(body: dict[str, Any], project_id: str, request: Any) -> str:
     """Queue the Lead's proposed setup for the owner; it changes nothing until they apply it."""
+    if body.pop("peek", False):
+        return await _peek_setup(project_id, request)
     roles = []
     for role in body.pop("roles", []):
         owns, excludes = role.pop("owns", []), role.pop("excludes", [])

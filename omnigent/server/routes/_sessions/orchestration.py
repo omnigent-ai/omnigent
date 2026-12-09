@@ -4065,6 +4065,9 @@ def _new_external_conversation_item(
 ) -> NewConversationItem:
     """Parse an external item event, keyed by its ``source_id`` when it has one."""
     item = _parse_external_conversation_item(body)
+    if isinstance(item.data, MessageData) and item.data.automatic is not None:
+        # Only the server marks a turn automatic, from the saved input it delivers.
+        item = item.model_copy(update={"data": item.data.model_copy(update={"automatic": None})})
     return_id = body.data.get("subagent_return_id")
     if (
         isinstance(return_id, str)

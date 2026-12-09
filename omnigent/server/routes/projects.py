@@ -613,7 +613,17 @@ def role_summary_line(instructions: str) -> str:
 
 
 def _part_label(result: dict[str, Any]) -> str:
-    return result["name"] if result["item"] == "role" else f"the {result['item']}"
+    """How the summary names a part, e.g. ``"the edited mandate"`` or ``"QA (persona edited)"``.
+
+    Neutral wording, since the Lead reads the same line as the person.
+    """
+    if result["item"] != "role":
+        return f"the {'edited ' if result.get('edited') else ''}{result['item']}"
+    notes = [
+        *([f"renamed from {result['proposed_name']}"] if result.get("proposed_name") else []),
+        *(["persona edited"] if result.get("persona_edited") else []),
+    ]
+    return f"{result['name']} ({', '.join(notes)})" if notes else result["name"]
 
 
 def _listed(labels: list[str]) -> str:

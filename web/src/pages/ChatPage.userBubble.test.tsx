@@ -231,10 +231,9 @@ describe("UserBubble setup updates", () => {
       "System update: Accepted Backend Engineer. Rejected Web Engineer.",
     );
     expect(screen.queryByTestId("message-bubble")).toBeNull();
-    // What the Lead read is one click away.
+    // The detail is written for the Lead, so the row has nothing to open.
     expect(screen.queryByText(/Backend Engineer: applied/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { expanded: false }));
-    expect(screen.getByText(/Backend Engineer: applied/)).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("is keyed on the server's mark, not on text anyone could type", () => {

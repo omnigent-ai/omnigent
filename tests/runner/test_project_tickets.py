@@ -8,7 +8,11 @@ import pytest
 from omnigent.entities.project_ticket import default_ticket_stages
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.project_tickets import execute_ticket_tool
-from omnigent.tools.builtins.project_tickets import READ_ONLY_TICKET_TOOLS, TICKET_TOOLS
+from omnigent.tools.builtins.project_tickets import (
+    READ_ONLY_TICKET_TOOLS,
+    TICKET_TOOLS,
+    ProposeSetup,
+)
 
 SOURCE = "a" * 32
 PROJECT = "b" * 32
@@ -798,6 +802,66 @@ async def test_setup_propose_opens_and_closes_the_live_setup(reply, status, note
         )
     assert result["status"] == status
     assert note in result["note"]
+
+
+@pytest.mark.parametrize(
+    ("pending", "status", "note"),
+    [
+        (
+            {
+                "id": "f" * 32,
+                "roles": [{"name": "QA", "instructions": "You test."}],
+                "description": None,
+                "mandate": "## Goal",
+                "stages": None,
+                "proposed_by": {"user_id": None, "session_id": SOURCE},
+            },
+            "pending_owner_review",
+            "These still wait for the owner",
+        ),
+        (None, "none", "No setup is under way"),
+    ],
+)
+async def test_peeking_at_the_setup_only_reads_it(pending, status, note):
+    """The catch-up's way to re-read the setup never writes, so a waiting part survives."""
+    calls: list[tuple[str, str]] = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": PROJECT})
+        return httpx.Response(
+            200, json={"object": "list", "data": [] if pending is None else [pending]}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        result = json.loads(
+            await execute_ticket_tool(
+                "sys_project_setup_propose",
+                {"reason": "Checking what still waits.", "peek": True},
+                client,
+                SOURCE,
+            )
+        )
+    assert result["status"] == status and note in result["note"]
+    assert [call for call in calls if call[1].startswith("/v1/projects")] == [
+        ("GET", f"/v1/projects/{PROJECT}/setup/proposals")
+    ]
+    if pending is not None:
+        # Names only: never the personas or text, which may be a team the owner copied.
+        assert result["proposal"] == {
+            "id": "f" * 32,
+            "from_lead": True,
+            "roles": ["QA"],
+            "parts": ["mandate"],
+        }
+
+
+def test_peek_refuses_anything_that_would_change_the_setup():
+    with pytest.raises(ValueError, match="peek only reads the setup"):
+        ProposeSetup.model_validate({"reason": "Checking.", "peek": True, "done": True})
 
 
 async def test_identity_session_reuses_the_named_identitys_session_and_messages_it(

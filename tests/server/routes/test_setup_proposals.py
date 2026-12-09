@@ -103,6 +103,23 @@ async def _pending(client: httpx.AsyncClient, project: dict[str, Any]) -> list[d
 
 
 @pytest.mark.asyncio
+async def test_the_lead_can_read_the_pending_setup_without_changing_it(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A Lead told to re-read the setup (its peek) reads it and leaves every part waiting."""
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposal = (
+        await _propose(client, project, project["lead"], roles=[_role("PM")], mandate="## Goal")
+    ).json()
+    before = await _pending(client, project)
+    peeked = await client.get(f"{project['path']}/setup/proposals", headers=project["lead"])
+    assert peeked.status_code == 200, peeked.text
+    assert [item["id"] for item in peeked.json()["data"]] == [proposal["id"]]
+    assert await _pending(client, project) == before
+
+
+@pytest.mark.asyncio
 async def test_the_lead_proposes_a_setup_and_only_the_owner_in_person_applies_it(
     multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
@@ -1062,6 +1079,11 @@ async def test_the_owner_edits_parts_before_accepting_and_the_lead_hears_it(
     assert stages["stages"][0]["name"] == "Inbox"
     # The Lead hears what changed, and that the owner's wording is final.
     [notice] = delivered
+    # The summary the chat shows says what the owner changed before accepting.
+    assert notice.splitlines()[1] == (
+        "Accepted the edited description, the edited mandate, the edited stages and "
+        "Product Lead (renamed from PM, persona edited)."
+    )
     assert "- Product Lead: applied (renamed from PM; persona edited by the owner)" in notice
     assert "- mandate: applied (as the owner edited it)" in notice
     assert "don't propose your earlier text again" in notice

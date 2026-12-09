@@ -739,6 +739,21 @@ class ProposeSetup(BaseModel):
         description="True closes the setup once the owner has accepted or rejected every "
         "part and you have nothing more to propose. Send it with only a reason.",
     )
+    peek: bool = Field(
+        default=False,
+        description="True only reads the setup: what still waits for the owner, by name. "
+        "It changes nothing. Send it with only a reason.",
+    )
+
+    @model_validator(mode="after")
+    def _peek_only_reads(self) -> "ProposeSetup":
+        if self.peek and (
+            self.roles
+            or self.done
+            or any(part is not None for part in (self.description, self.mandate, self.stages))
+        ):
+            raise ValueError("peek only reads the setup; send it with only a reason")
+        return self
 
     @model_validator(mode="after")
     def _within_byte_limits(self) -> "ProposeSetup":
@@ -770,7 +785,8 @@ class SysProjectSetupProposeTool(_TicketTool):
         "a message: leave decided parts out of later calls, and never claim a part is in "
         "effect before you hear it was accepted. A part whose current text changes before it "
         "is accepted goes stale; propose it again. Once nothing waits and you have nothing "
-        "more to propose, call it with done=true to close the setup. Only the Lead, or the "
+        "more to propose, call it with done=true to close the setup. To check what still "
+        "waits without changing anything, call it with peek=true. Only the Lead, or the "
         "persona routing the board, may call it."
     )
     arguments = ProposeSetup

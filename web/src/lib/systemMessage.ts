@@ -218,10 +218,11 @@ const SETUP_UPDATE_HEADER = "[System: Setup update]\n";
  * The setup update a user-role message carries, as its system-update row.
  *
  * Keyed on the server-set ``automatic`` kind, not on the text, which anyone could type.
+ * The row is the summary alone: the detail after it is written for the Lead.
  *
  * :param automatic: The message's server-set kind, e.g. ``"setup_update"``.
  * :param text: Its text: ``"[System: Setup update]"``, a one-line summary, then the detail.
- * :returns: ``{kind: "generic", label: "Accepted QA.", body: "…"}``, or ``null`` for any
+ * :returns: ``{kind: "generic", label: "Accepted QA.", body: ""}``, or ``null`` for any
  *     other message.
  */
 export function parseSetupUpdate(
@@ -232,11 +233,7 @@ export function parseSetupUpdate(
   const rest = text.startsWith(SETUP_UPDATE_HEADER) ? text.slice(SETUP_UPDATE_HEADER.length) : text;
   const newline = rest.indexOf("\n");
   const summary = (newline === -1 ? rest : rest.slice(0, newline)).trim();
-  return {
-    kind: "generic",
-    label: summary || "The setup changed",
-    body: newline === -1 ? "" : rest.slice(newline + 1),
-  };
+  return { kind: "generic", label: summary || "The setup changed", body: "" };
 }
 
 /**
