@@ -1127,11 +1127,11 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   expect(
     within(region).getByText("sign-in", { selector: '[data-streamdown="strong"]' }),
   ).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: /^Edit title:/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
   const title = screen.getByRole("textbox", { name: "Title" });
   fireEvent.change(title, { target: { value: "Fix the redirect loop" } });
   server.refuseEdit = true;
-  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save title" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Edit refused");
   expect(title).toHaveValue("Fix the redirect loop");
   const editKey = [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "edit"];
@@ -1140,7 +1140,7 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
     releaseSuccessfulEdit = resolve;
   });
   server.refuseEdit = false;
-  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save title" }));
   await waitFor(() => expect(view.client.isMutating({ mutationKey: editKey })).toBe(1));
   const submission = {
     sent: { title: "Fix the redirect loop" },
