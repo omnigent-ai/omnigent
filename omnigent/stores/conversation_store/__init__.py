@@ -696,10 +696,10 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
-        """Settle pending inputs and the startup label in bounded locked batches.
+        """Atomically settle saved inputs and the startup label under the conversation lock.
 
         With *cancel*, delete unsent inputs and retain cancellation for submitted
-        inputs. Each batch serializes with claims, appends, and other settlement calls.
+        inputs. Settlement serializes with claims, appends, and other settlement calls.
         Return the submitted input IDs that remain after settlement.
         """
         raise NotImplementedError

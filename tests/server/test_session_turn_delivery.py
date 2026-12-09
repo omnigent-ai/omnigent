@@ -402,17 +402,20 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["shutdown", "enqueue"])
+@pytest.mark.parametrize("delivery_enabled", [False, True])
 async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str, delivery_enabled: bool
 ) -> None:
     """Guard shutdown and late saves while a completed database read is waiting to resume."""
     conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.saved_message_delivery_enabled = lambda: delivery_enabled
     session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
     inputs = ManagedStartupInputs(conversations, HostRegistry())
     app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
     loop = asyncio.get_running_loop()
     read_ready, release_read = asyncio.Event(), threading.Event()
-    list_pending = conversations.list_pending_inputs_by_status
+    reader = "list_pending_inputs_by_status" if delivery_enabled else "list_pending_inputs"
+    list_pending = getattr(conversations, reader)
     reads = 0
     sent: list[str] = []
 
@@ -430,7 +433,7 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
         sent.append(event.data["content"][0]["text"])
         return {"queued": True}
 
-    monkeypatch.setattr(conversations, "list_pending_inputs_by_status", pause_final_read)
+    monkeypatch.setattr(conversations, reader, pause_final_read)
     inputs.dispatch = dispatch
     assert await inputs.deliver_pending(app, session.id)
     drain = next(iter(inputs._drains.values()))[0]

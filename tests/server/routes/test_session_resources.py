@@ -74,6 +74,8 @@ class _ConversationStore:
     :param conversations: Map of conversation_id to Conversation.
     """
 
+    saved_message_delivery_enabled: Callable[[], bool] | None = None
+
     def __init__(self) -> None:
         """
         Initialize the canned conversations used by route tests.
@@ -286,6 +288,13 @@ class _ConversationStore:
                 self.persisted_by_stable_id[item.stable_id] = persisted
             result.append(persisted)
         return result
+
+    def list_pending_inputs(self, conversation_id: str) -> list[ConversationItem]:
+        """Return every saved input in append order, including retained failures."""
+        del conversation_id
+        return [
+            item for item in self.appended_items if item.response_id == PENDING_INPUT_RESPONSE_ID
+        ]
 
     def list_pending_inputs_by_status(
         self,

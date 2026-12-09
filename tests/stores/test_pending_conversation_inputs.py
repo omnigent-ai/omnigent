@@ -5,13 +5,14 @@ import base64
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import event, select, text, update
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlConversationItem, workspace_scope
+from omnigent.db.db_models import SqlConversationItem, current_workspace_id, workspace_scope
 from omnigent.db.enum_codecs import encode_item_status
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.errors import OmnigentError
@@ -23,6 +24,256 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.statements import recorded_statements
+
+_READER_STATES = {
+    "empty": (),
+    "waiting": ("in_progress",),
+    "failed": ("failed",),
+    "mixed": ("failed", "in_progress"),
+    "incomplete": ("incomplete",),
+}
+
+
+async def _measure_disabled_reader(store, operation, statuses):
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
+
+    class DrainWake(asyncio.Event):
+        async def wait(self):
+            paused.set()
+            return await super().wait()
+
+    store.saved_message_delivery_enabled = lambda: False
+    runner_id, host_id = uuid4().hex, uuid4().hex
+    conversation = store.create_conversation(
+        labels={STARTUP_LABEL: "ready"}, runner_id=runner_id, agent_id=uuid4().hex
+    )
+    store.set_host_id(conversation.id, host_id, "/tmp/reader-workspace")
+    identifiers = [uuid4().hex for _ in statuses]
+    if statuses:
+        store.append(
+            conversation.id,
+            [
+                _input().model_copy(update={"status": status, "stable_id": identifiers[index]})
+                for index, status in enumerate(statuses)
+            ],
+        )
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            tunnel_registry={runner_id: object()}, feature_flags=resolve_feature_flags({})
+        )
+    )
+    assert app.state.feature_flags.enabled(Feature.HOST_SAVED_INPUT_SCAN)
+    key = (current_workspace_id(), conversation.id)
+    held_delivery = asyncio.create_task(asyncio.Event().wait())
+    inputs._deliveries[key] = held_delivery
+    paused = asyncio.Event()
+    result = None
+    try:
+        with recorded_statements(engines=[store._conv_engine]) as statements:
+            if operation in ("append", "append_saved"):
+                added = _input().model_copy(
+                    update={
+                        "response_id": "ordinary"
+                        if operation == "append"
+                        else PENDING_INPUT_RESPONSE_ID
+                    }
+                )
+                result = [item.status for item in store.append(conversation.id, [added])]
+                identifiers.append(added.stable_id)
+            elif operation in ("settle", "cancel_store"):
+                result = [
+                    identifiers.index(item_id)
+                    for item_id in store.settle_pending_inputs(
+                        conversation.id, cancel=operation == "cancel_store"
+                    )
+                ]
+            elif operation == "cancel":
+                await inputs.cancel(conversation.id)
+            elif operation == "retry":
+                result = await inputs.retry(conversation.id)
+            elif operation == "snapshot":
+                queued, failed = await inputs.snapshot(conversation.id)
+                result = [len(queued), len(failed)]
+            elif operation == "withdraw":
+                result = await inputs.drop_unclaimed(
+                    conversation.id, lambda item: False, note_id="inspect", note=str
+                )
+            elif operation in ("pending_page", "pending_list"):
+                rows = (
+                    store.list_pending_inputs_page(conversation.id)[0]
+                    if operation == "pending_page"
+                    else store.list_pending_inputs(conversation.id)
+                )
+                result = [(identifiers.index(item.id), item.status) for item in rows]
+            elif operation == "restore":
+                await restore_pending_inputs(store, conversation.id)
+            elif operation == "undelivered":
+                result = await inputs.has_undelivered(conversation.id)
+            elif operation == "recovery":
+                result = [
+                    await inputs._recover_session(
+                        app, conversation.id, SimpleNamespace(host_id=host_id)
+                    )
+                    for _ in range(2)
+                ]
+            elif operation == "drain":
+                drain = asyncio.create_task(inputs._drain(app, key, DrainWake()))
+                waiter = asyncio.create_task(paused.wait())
+                try:
+                    await asyncio.wait_for(
+                        asyncio.wait([drain, waiter], return_when=asyncio.FIRST_COMPLETED), 10
+                    )
+                    if drain.done():
+                        await drain
+                finally:
+                    drain.cancel()
+                    waiter.cancel()
+                    await asyncio.gather(drain, waiter, return_exceptions=True)
+            else:
+                raise AssertionError(operation)
+        data = [
+            statement
+            for statement in statements
+            if statement.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+        ]
+        writes = [statement for statement in data if not statement.startswith("SELECT")]
+        locks = sum(
+            statement.startswith("UPDATE conversations SET updated_at = updated_at")
+            or "FOR UPDATE" in statement
+            for statement in data
+        )
+        remaining = [
+            (identifiers.index(item.id), item.status)
+            for item in store.list_pending_inputs(conversation.id)
+        ]
+        current = store.get_conversation(conversation.id)
+        assert current is not None
+        restored = [
+            index
+            for index, _ in remaining
+            if pending_inputs.pending_id_for_stable_id(conversation.id, identifiers[index])
+            is not None
+        ]
+        return {
+            "statements": len(data),
+            "locks": locks,
+            "writes": writes,
+            "label": current.labels.get(STARTUP_LABEL),
+            "remaining": remaining,
+            "result": result,
+            "restored": restored,
+            "watches": sorted(
+                identifiers.index(item_id) for _, _, item_id in inputs._receipt_watches
+            ),
+        }
+    finally:
+        await inputs.shutdown()
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.parametrize("state", _READER_STATES)
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "append",
+        "append_saved",
+        "settle",
+        "cancel_store",
+        "cancel",
+        "retry",
+        "snapshot",
+        "withdraw",
+        "pending_page",
+        "pending_list",
+        "restore",
+        "undelivered",
+        "drain",
+        "recovery",
+    ],
+)
+def test_disabled_readers_preserve_queue_states(db_uri, operation, state):
+    """Guard failed-only host sweeps and reader decisions that empty-queue budgets miss."""
+    store = SqlAlchemyConversationStore(db_uri)
+    if store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("Statement reference counts were measured on SQLite")
+    measured = asyncio.run(_measure_disabled_reader(store, operation, _READER_STATES[state]))
+    expected_counts = {
+        "append": (7, 7, 7, 7, 7),
+        "append_saved": (7, 7, 7, 7, 7),
+        "settle": (4, 4, 4, 4, 4),
+        "cancel_store": (4, 5, 5, 5, 4),
+        "cancel": (2, 7, 7, 7, 6),
+        "retry": (1, 1, 5, 5, 1),
+        "snapshot": (4, 4, 8, 8, 4),
+        "withdraw": (1, 1, 1, 1, 1),
+        "pending_page": (1, 1, 1, 1, 1),
+        "pending_list": (1, 1, 1, 1, 1),
+        "restore": (1, 1, 1, 1, 5),
+        "undelivered": (1, 1, 1, 1, 1),
+        "drain": (9, 4, 9, 4, 4),
+        "recovery": (12, 8, 8, 8, 8),
+    }
+    assert (
+        measured["statements"] == expected_counts[operation][list(_READER_STATES).index(state)]
+    ), measured
+    settles = (
+        operation in ("settle", "cancel_store")
+        or (operation == "cancel" and state != "empty")
+        or (operation == "drain" and state in ("empty", "failed"))
+        or (operation == "recovery" and state == "empty")
+    )
+    retries = operation == "retry" and state in ("failed", "mixed")
+    locks = int(settles or retries or operation in ("append", "append_saved"))
+    writes = 2 * locks
+    if operation in ("append", "append_saved"):
+        writes = 4 if operation == "append" else 3
+    elif operation in ("cancel_store", "cancel") and state in ("waiting", "failed", "mixed"):
+        writes = 3
+    assert measured["locks"] == locks
+    assert len(measured["writes"]) == writes
+    remaining = list(enumerate(_READER_STATES[state]))
+    label = None if settles and state == "empty" else "ready"
+    if operation in ("cancel_store", "cancel") and state != "empty":
+        remaining = [(index, status) for index, status in remaining if status == "incomplete"]
+        label = "cancelled" if remaining else None
+    elif operation == "retry":
+        remaining = [
+            (index, "in_progress" if status == "failed" else status) for index, status in remaining
+        ]
+    elif operation == "append_saved":
+        remaining.append((len(remaining), "in_progress"))
+    assert measured["label"] == label
+    assert measured["remaining"] == remaining
+    expected_result = None
+    if operation == "undelivered":
+        expected_result = state in ("waiting", "mixed", "incomplete")
+    elif operation == "recovery":
+        expected_result = [state in ("waiting", "mixed")] * 2
+    elif operation in ("append", "append_saved"):
+        expected_result = ["in_progress"]
+    elif operation in ("settle", "cancel_store"):
+        expected_result = [0] if state == "incomplete" else []
+    elif operation == "retry":
+        expected_result = retries
+    elif operation == "snapshot":
+        expected_result = [
+            sum(status != "failed" for status in _READER_STATES[state]),
+            int(state in ("failed", "mixed")),
+        ]
+    elif operation == "withdraw":
+        expected_result = 0
+    elif operation in ("pending_page", "pending_list"):
+        expected_result = remaining
+    assert measured["result"] == expected_result
+    assert measured["restored"] == (
+        [0] if operation == "restore" and state == "incomplete" else []
+    )
+    assert measured["watches"] == (
+        [0] if operation in ("cancel", "drain", "recovery") and state == "incomplete" else []
+    )
 
 
 def _input(message="saved prompt", **kwargs):
