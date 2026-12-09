@@ -41,8 +41,8 @@ from tests.e2e.conftest import (
     configure_mock_llm,
     lookup_agent_id,
     poll_session_until_terminal,
+    register_inline_agent,
     send_user_message_to_session,
-    upload_agent,
 )
 from tests.e2e.helpers import final_assistant_text
 
@@ -206,28 +206,6 @@ class _MintLimitingProxy:
         self._server.server_close()
 
 
-def _write_agent(tmp_path: Path) -> Path:
-    """Create a minimal openai-agents agent that the mock model answers."""
-    agent_dir = tmp_path / "mint-429-agent"
-    agent_dir.mkdir()
-    (agent_dir / "mint-429-agent.yaml").write_text(
-        "\n".join(
-            [
-                "name: mint-429-agent",
-                "description: Minimal agent for the runner token mint 429 e2e test.",
-                "executor:",
-                "  harness: openai-agents",
-                "  model: gpt-5.4",
-                "prompt: |",
-                "  You are a terse smoke-test assistant.",
-                "  Follow the user's instruction exactly.",
-                "",
-            ]
-        )
-    )
-    return agent_dir
-
-
 def _runner_log_tail(host_home: Path) -> str:
     """Return the tail of the host-launched runners' logs, for failure messages."""
     logs = sorted((host_home / ".omnigent" / "logs" / "runner").glob("runner-*.log"))
@@ -263,7 +241,15 @@ def test_rate_limited_token_mint_does_not_fail_first_turn(
             env={"OPENAI_BASE_URL": f"{mock_llm_server_url}/v1", "OPENAI_API_KEY": "mock-key"},
             ready=lambda host: host.wait_online(http_client, timeout=60),
         ) as host:
-            agent_name = upload_agent(http_client, _write_agent(tmp_path))
+            agent_name = register_inline_agent(
+                http_client,
+                name=f"mint-429-{uuid.uuid4().hex[:6]}",
+                harness="openai-agents",
+                model="gpt-5.4",
+                profile="",
+                prompt="Follow the user's instruction exactly.",
+                mock_llm_base_url=f"{mock_llm_server_url}/v1",
+            )
             agent_id = lookup_agent_id(http_client, agent_name)
             workspace = tmp_path / "workspace"
             workspace.mkdir()
