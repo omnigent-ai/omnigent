@@ -169,6 +169,7 @@ function serve({
     taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
     refuseLinks: false,
+    refuseSettings: false,
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
@@ -265,6 +266,7 @@ function serve({
       });
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
+      if (state.refuseSettings) return json({ error: { message: "Settings unavailable" } }, 503);
       if (method === "PUT") state.enabled = body.enabled;
       if (method === "GET" && !state.enabled)
         return json({ error: { code: "not_found", message: "Project not found" } }, 404);
@@ -1693,16 +1695,41 @@ it("parses Slack links and completes the channel lifecycle", async () => {
     "Channel belongs to another project",
   );
   expect(channel).toHaveValue("C0CLAIMED");
+  expect(within(slack).getByText("G0987MNOP")).toBeVisible();
   expect(server.links).toHaveLength(1);
 });
 
+// Opt-in failures must stay visible without starting Slack reads, then recover on explicit retry.
 it.each([
-  { enabled: false, betaAvailable: true },
-  { enabled: true, betaAvailable: false },
+  { enabled: false, betaAvailable: true, unavailable: false },
+  { enabled: true, betaAvailable: false, unavailable: false },
+  { enabled: true, betaAvailable: true, unavailable: true },
 ])("gates Slack channels with Factory=$enabled and beta=$betaAvailable", async (gates) => {
   // Both project opt-in and beta availability must gate the section before its first Slack request.
   const server = serve(gates);
   await resolveIdentity();
+  if (gates.unavailable) {
+    let releaseSettings!: () => void;
+    server.settingsGate = new Promise<void>((resolve) => {
+      releaseSettings = resolve;
+    });
+    mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Loading Slack channel settings");
+    expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
+    server.refuseSettings = true;
+    await act(async () => releaseSettings());
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t load Slack channel settings.",
+    );
+    expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
+    server.refuseSettings = false;
+    server.settingsGate = null;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No Slack channels linked.")).toBeVisible();
+    return;
+  }
   const { client } = mount(<SettingsView />, undefined, CONNECTIONS_INFO);
   const toggle = await screen.findByRole("switch", { name: "Factory" });
   await waitFor(() => expect(toggle).toBeEnabled());
@@ -1712,6 +1739,7 @@ it.each([
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(toggle).toHaveAttribute("aria-checked", String(gates.enabled));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("Slack channel management is unavailable");
   expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
 
   if (!gates.betaAvailable) return;
