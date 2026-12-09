@@ -1705,6 +1705,11 @@ describe("the Factory Team", () => {
       renderHome();
       const runningDialog = await openTeam();
       expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
+      expect(
+        within(runningDialog).getByText(
+          "The Lead was started once. Automatic restarts follow the owner's setting.",
+        ),
+      ).toBeVisible();
       fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
       expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
       expect(within(runningDialog).getByRole("button", { name: "Start session" })).toBeVisible();

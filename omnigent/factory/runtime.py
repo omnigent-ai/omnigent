@@ -452,15 +452,23 @@ class FactoryRuntime:
         actor_level: int | None = None,
         expected_session_id: str | None = None,
     ) -> None:
-        """Pause an authorized person's role until its next explicit Start."""
-        self.settings.set_role_auto_start(
-            project.id,
-            identity_id,
-            actor_user_id=actor_user_id,
-            actor_level=actor_level,
-            allowed=False,
-            expected_session_id=expected_session_id,
-        )
+        """Pause a role until its owner next authorizes automatic starts."""
+        try:
+            self.settings.set_role_auto_start(
+                project.id,
+                identity_id,
+                actor_user_id=actor_user_id,
+                actor_level=actor_level,
+                allowed=False,
+                expected_session_id=expected_session_id,
+            )
+        except OmnigentError:
+            raise
+        except Exception as exc:
+            raise OmnigentError(
+                "Could not pause automatic starts. Please retry archiving the session.",
+                code=ErrorCode.STORAGE_UNAVAILABLE,
+            ) from exc
 
     def forget_auto_start_for_session(
         self, session: Conversation, actor_user_id: str | None

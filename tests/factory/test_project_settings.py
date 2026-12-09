@@ -684,6 +684,15 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
             project_id, member.id, actor_user_id=MANAGER, actor_level=LEVEL_MANAGE, allowed=True
         )
     assert manager_start.value.code == ErrorCode.FORBIDDEN
+    with pytest.raises(OmnigentError) as manager_lead:
+        settings.set_role_auto_start(
+            project_id,
+            LEAD_IDENTITY_UUID,
+            actor_user_id=MANAGER,
+            actor_level=LEVEL_MANAGE,
+            allowed=True,
+        )
+    assert manager_lead.value.code == ErrorCode.FORBIDDEN
     marked = settings.set_role_auto_start(project_id, member.id, actor_user_id=OWNER, allowed=True)
     assert member.id in auto_start_roles(marked.config["factory"])
     stale = settings.set_role_auto_start(

@@ -621,8 +621,8 @@ class SqlAlchemyFactorySettingsStore:
 
         The caller verifies source-session authority and project access. Owners may
         grant any role in person, or a non-Lead role from a verified source session.
-        Managers may grant only the Lead, in person. Only an owner or Manager in
-        person may revoke, and only while the expected active binding still matches.
+        Only an owner or Manager in person may revoke, and only while the expected
+        active binding still matches. Managers never grant automatic starts.
         A stale revocation returns the current project without changing its config.
         """
         parsed, identity = parse_id(project_id), identity_key(identity_id)
@@ -654,9 +654,7 @@ class SqlAlchemyFactorySettingsStore:
             )
             in_person = source_session_id is None
             if allowed:
-                permitted = (owner and (in_person or identity != LEAD_IDENTITY_UUID)) or (
-                    manager and in_person and identity == LEAD_IDENTITY_UUID
-                )
+                permitted = owner and (in_person or identity != LEAD_IDENTITY_UUID)
             else:
                 permitted = in_person and (owner or manager)
             if not permitted:

@@ -2186,6 +2186,16 @@ async def test_lead_lifecycle_actor_grid(
     allowed = actor == "owner" or manager
     expected = 200 if allowed else 404 if actor == "revoked" else 403
     store = app.state.factory.conversation_store
+    factory = app.state.factory
+    if actor == "manager":
+        empty_stop = await client.post(url + "/stop", headers=AS_BOB)
+        assert empty_stop.status_code == 200, empty_stop.text
+        assert empty_stop.json()["stopped"] is False
+        assert LEAD_IDENTITY_UUID not in factory.project(project_id).config["factory"].get(
+            "auto_start_roles", []
+        )
+    if manager:
+        factory.forget_auto_start(project, LEAD_IDENTITY_UUID, actor_user_id=ALICE)
     if actor in {"revoked-start", "revoked-stop"}:
         revoked = False
 
@@ -2243,17 +2253,81 @@ async def test_lead_lifecycle_actor_grid(
         assert session.labels.get("omnigent.browser_agent_tools") == (None if manager else "on")
         resumed = await client.post(url, headers=headers)
         assert resumed.json() == {**response.json(), "created": False}
+        if manager or actor == "owner":
+            grants = factory.project(project_id).config["factory"].get("auto_start_roles", [])
+            assert (LEAD_IDENTITY_UUID in grants) is (actor == "owner")
         if phase == "start":
             store.update_conversation(session_id, archived=True)
+            if actor == "manager":
+                keeper = factory.role_keepalive
+                keeper.attach(lambda: None)
+                try:
+                    monkeypatch.setattr(keeper, "_wall_clock", lambda: time.time() + 120)
+                    factory.role_owner_available(ALICE)
+                    for _ in range(3):
+                        await keeper.run_pass()
+                    assert store.get_conversation(session_id).archived
+                    assert (
+                        factory.identities.get_identity(
+                            project_id, LEAD_IDENTITY_UUID
+                        ).active_session_id
+                        == session_id
+                    )
+                finally:
+                    keeper.detach()
     if not allowed:
         seeded = await _start(client, project_id, "orchestrator")
         assert seeded.status_code == 200, seeded.text
         session_id = seeded.json()["session_id"]
+    if actor == "manager":
+        owner_started = await client.post(url, headers=HEADERS)
+        assert owner_started.status_code == 200, owner_started.text
+        owner_config = factory.project(project_id).config
+        assert LEAD_IDENTITY_UUID in owner_config["factory"]["auto_start_roles"]
+        assert (await client.post(url, headers=AS_BOB)).status_code == 200
+        assert factory.project(project_id).config == owner_config
+        from omnigent.db.query_context import current_query_name
+        from omnigent.db.utils import get_or_create_engine
+
+        def refuse_revoke(_connection, _cursor, statement, *_args):
+            if (current_query_name() or "").endswith(
+                ".set_factory_role_auto_start"
+            ) and statement.lstrip().upper().startswith("UPDATE"):
+                raise SQLAlchemyError("Synthetic recovery pause failure")
+
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", refuse_revoke)
+        try:
+            failed_stop = await client.post(url + "/stop", headers=AS_BOB)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", refuse_revoke)
+        assert failed_stop.status_code == 503, failed_stop.text
+        assert failed_stop.json()["error"]["code"] == "storage_unavailable"
+        assert not store.get_conversation(session_id).archived
+        assert factory.project(project_id).config == owner_config
     stopped = await client.post(url + "/stop", headers=headers)
     assert stopped.status_code == expected, stopped.text
     session = store.get_conversation(session_id)
     assert session.archived is allowed
     assert session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY) == (BOB if manager else None)
+    if allowed:
+        assert LEAD_IDENTITY_UUID not in factory.project(project_id).config["factory"].get(
+            "auto_start_roles", []
+        )
+    if actor == "manager":
+        keeper = factory.role_keepalive
+        keeper.attach(lambda: None)
+        try:
+            factory.role_owner_available(ALICE)
+            for _ in range(3):
+                await keeper.run_pass()
+            assert store.get_conversation(session_id).archived
+            assert (
+                factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
+                == session_id
+            )
+        finally:
+            keeper.detach()
     if allowed:
         roster_response = (
             await client.get(f"/v1/projects/{project_id}/identities", headers=headers)
@@ -4994,8 +5068,9 @@ async def test_factory_role_keepalive_gates(
                 headers=HEADERS,
                 json={"automatic": True, "expected_session_id": uuid.uuid4().hex},
             )
-            assert response.status_code == 200, response.text
-            assert response.json()["session_id"] == original
+            assert response.status_code == 422, response.text
+            assert response.json()["detail"] == "This route accepts no launch fields"
+            assert factory.identities.get_identity(pid, _role).active_session_id == original
             assert not factory.conversation_store.get_conversation(original).archived
             return
         if gate.startswith("deferred-http-"):

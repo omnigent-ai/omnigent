@@ -4464,6 +4464,22 @@ def register_core_routes(
 
         return True
 
+    async def _pause_role_auto_start(
+        request: Request, session: Conversation, actor_user_id: str | None
+    ) -> None:
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None:
+            return
+        try:
+            await asyncio.to_thread(factory.forget_auto_start_for_session, session, actor_user_id)
+        except OmnigentError:
+            raise
+        except Exception as exc:
+            raise OmnigentError(
+                "Could not pause automatic starts. Please retry archiving the session.",
+                code=ErrorCode.STORAGE_UNAVAILABLE,
+            ) from exc
+
     async def archive_session_for_person(
         request: Request,
         user_id: str,
@@ -4472,6 +4488,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        pause_auto_start: bool = False,
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
@@ -4483,6 +4500,8 @@ def register_core_routes(
             label_keys=(),
         )
         await _require_archive_teardown_replica(request, session_id, conversation_store)
+        if pause_auto_start and expected_runner is not None:
+            await _pause_role_auto_start(request, expected_runner, stopped_by or user_id)
         if not await _set_session_archived(
             request,
             session_id,
@@ -5631,17 +5650,8 @@ def register_core_routes(
             if not filed:
                 raise _session_not_found()
         if body.archived is not None:
-            factory = getattr(request.app.state, "factory", None)
-            if body.archived and factory is not None and not request_from_agent(request):
-                try:
-                    await asyncio.to_thread(factory.forget_auto_start_for_session, conv, user_id)
-                except OmnigentError:
-                    raise
-                except Exception as exc:
-                    raise OmnigentError(
-                        "Could not pause automatic starts. Please retry archiving the session.",
-                        code=ErrorCode.STORAGE_UNAVAILABLE,
-                    ) from exc
+            if body.archived and not request_from_agent(request):
+                await _pause_role_auto_start(request, updated, user_id)
             await _set_session_archived(
                 request, session_id, body.archived, delete_worktree=body.delete_worktree
             )

@@ -422,7 +422,7 @@ async def _start_identity_session(
         if snapshot.active_session_id
         else None
     )
-    if not automatic:
+    if not automatic and (started_by or caller.user_id) == project.user_id:
         try:
             authorized = await asyncio.to_thread(
                 factory.settings.set_role_auto_start,
@@ -807,22 +807,29 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
             if identity.active_session_id
             else None
         )
+        if not caller.is_owner:
+            level = await asyncio.to_thread(factory.project_level, caller.project, caller.user_id)
+            if level is None or level < LEVEL_MANAGE:
+                raise OmnigentError(
+                    "Only the project owner or a Manager can stop the Lead in person",
+                    code=ErrorCode.FORBIDDEN,
+                )
         stopped = False
+        if session is None:
+            await asyncio.to_thread(
+                factory.forget_auto_start,
+                caller.project,
+                identity.id,
+                actor_user_id=caller.user_id,
+                actor_level=caller.level,
+                expected_session_id=identity.active_session_id,
+            )
         if session is not None:
             if (
                 session.project_id != caller.project.id
                 or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
             ):
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
-            if not caller.is_owner:
-                level = await asyncio.to_thread(
-                    factory.project_level, caller.project, caller.user_id
-                )
-                if level is None or level < LEVEL_MANAGE:
-                    raise OmnigentError(
-                        "Only the project owner or a Manager can stop the Lead in person",
-                        code=ErrorCode.FORBIDDEN,
-                    )
             actor = RoleSessionAuthority.capture()
             with ExitStack() as stack:
                 if actor is not None and not caller.is_owner:
@@ -840,6 +847,7 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                     expected_runner=session,
                     expected_identity=(caller.project.id, identity.id),
                     stopped_by=caller.user_id if not caller.is_owner else None,
+                    pause_auto_start=True,
                 )
             if not stopped:
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)

@@ -1141,6 +1141,11 @@ function IdentitySessionAction({
       {identity.session_started_by && live && (
         <p className="text-sm text-muted-foreground">
           Started by {personName(identity.session_started_by)}
+          {identity.is_lead && (
+            <span className="block">
+              The Lead was started once. Automatic restarts follow the owner's setting.
+            </span>
+          )}
         </p>
       )}
       {identity.session_stopped_by && !live && (
