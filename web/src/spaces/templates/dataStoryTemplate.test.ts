@@ -697,7 +697,7 @@ describe("data story template", () => {
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
   });
 
-  it.each(["done", "failed", "cancelled"])(
+  it.each(["done", "failed", "cancelled", "interrupted"])(
     "settles a sent refresh on a %s snapshot",
     async (status) => {
       const { load, emitActions, ready } = startStory();
@@ -706,7 +706,15 @@ describe("data story template", () => {
       await waitFor(() => expect(byId("refresh").hidden).toBe(false));
       byId("refresh").click();
       await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
-      emitActions([{ id: "a1", action: "refresh_data", params: {}, status }]);
+      emitActions([
+        {
+          id: "a1",
+          action: "refresh_data",
+          params: {},
+          status,
+          reason: status === "interrupted" ? "session_failed" : null,
+        },
+      ]);
       await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
       expect((byId("refresh") as HTMLButtonElement).disabled).toBe(false);
     },
@@ -766,6 +774,8 @@ describe("data story template", () => {
     setStarting(false);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Checking…"));
     expect(actionRefreshes()).toBe(1);
+    emitActions([{ id: "a1", action: "refresh_data", status: "pending" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Create my space session"));
     emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
   });

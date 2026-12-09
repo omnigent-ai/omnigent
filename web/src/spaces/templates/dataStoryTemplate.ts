@@ -296,7 +296,7 @@ const KIT_SCRIPT = `
   'use strict';
 ${SPACE_KIT_HELPERS}
   var OPEN = ['pending', 'queued', 'running', 'needs_input'];
-  var CONFIRMED = ['queued', 'running', 'needs_input', 'done', 'failed', 'cancelled'];
+  var CONFIRMED = ['queued', 'running', 'needs_input', 'done', 'failed', 'cancelled', 'interrupted'];
   var PENDING_MS = 10 * 60 * 1000;
   var FIND_TEXT = {
     pending: 'Create your space session, and it looks.',

@@ -451,7 +451,7 @@ const KIT_SCRIPT = `
   'use strict';
 ${SPACE_KIT_HELPERS}
   var OPEN = ['pending', 'queued', 'running', 'needs_input'];
-  var CONFIRMED = ['queued', 'running', 'needs_input', 'done', 'failed', 'cancelled'];
+  var CONFIRMED = ['queued', 'running', 'needs_input', 'done', 'failed', 'cancelled', 'interrupted'];
   var PENDING_MS = 10 * 60 * 1000;
   // A next step whose run record says running, with no action tracked, untouched this long.
   var STALE_RUN_MS = 60 * 60 * 1000;
@@ -846,6 +846,9 @@ ${SPACE_KIT_HELPERS}
     actionItems = items;
     actionItems.forEach(function (item) {
       if (item.action !== 'do_next_step' || !item.params || typeof item.params.next_step !== 'string') return;
+      var sending = pendingSteps[item.params.next_step];
+      // An unreported finish may precede delivery confirmation; keep the local send visible.
+      if (item.status === 'finished_unreported' && sending && !sending.error && !sending.starting && (!sending.actionId || sending.actionId === item.id)) return;
       if (isOpen(item)) { openStepActions[item.id] = true; return; }
       if (!openStepActions[item.id]) return;
       delete openStepActions[item.id];
@@ -900,16 +903,23 @@ ${SPACE_KIT_HELPERS}
     });
   }
 
+  function recordedStep(record) {
+    return { run: record.state, text: (record.state === 'done' ? 'Done' : 'Did not work') + (record.outcome ? ': ' + record.outcome : ''), session: record.session_id, again: true };
+  }
+
   // One state for a next step: sending, running, done, failed or idle, with its text.
   function stepState(step) {
     var pending = pendingSteps[step.id];
     var action = latestAction('do_next_step', step.id);
-    if (!actionsKnown) return { run: 'sending', text: 'Checking…', spin: true };
+    var record = runDocs[step.id] ? runDocs[step.id].value : null;
+    if (!actionsKnown) {
+      if (!pending && record && (record.state === 'done' || record.state === 'failed')) return recordedStep(record);
+      return { run: 'sending', text: 'Checking…', spin: true };
+    }
     // A pending snapshot may precede delivery; wait for confirmation or the start-session receipt.
     if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id && (pending.starting || CONFIRMED.indexOf(action.status) !== -1)))) { delete pendingSteps[step.id]; pending = null; }
     if (pending && !pending.error && pending.starting && sessionStarting()) return { run: 'sending', text: STARTING_TEXT, spin: true };
     if (pending) return pending.error ? { run: 'failed', text: pending.error, retry: true } : { run: 'sending', text: pending.text, spin: !pending.starting, retry: pending.starting };
-    var record = runDocs[step.id] ? runDocs[step.id].value : null;
     if (isOpen(action)) {
       if (action.status === 'pending') return sessionStarting() ? { run: 'sending', text: STARTING_TEXT, spin: true } : { run: 'sending', text: STEP_TEXT.pending, retry: true };
       return { run: 'running', text: STEP_TEXT[action.status], spin: action.status !== 'needs_input', session: action.sessionId };
@@ -931,7 +941,7 @@ ${SPACE_KIT_HELPERS}
       return { run: 'running', text: 'Working on it…', spin: true, session: record.session_id };
     }
     if (record && (record.state === 'done' || record.state === 'failed')) {
-      return { run: record.state, text: (record.state === 'done' ? 'Done' : 'Did not work') + (record.outcome ? ': ' + record.outcome : ''), session: record.session_id, again: true };
+      return recordedStep(record);
     }
     if (action) {
       var ok = action.status === 'done';
@@ -1245,7 +1255,7 @@ ${SPACE_KIT_HELPERS}
     var busy = isBusy(state);
     var failed = state.run === 'failed';
     return el('button', {
-      type: 'button', class: 'next-chip', 'data-omnigent-requires': 'action', 'data-run': state.run, disabled: !canAct || busy,
+      type: 'button', class: 'next-chip', 'data-omnigent-requires': 'action', 'data-run': state.run, disabled: !canAct || !actionsKnown || busy,
       title: state.run === 'idle' ? (step.kind === 'monitor' ? 'Ask your space session to check on this' : 'Ask your space session to do this') : state.text,
       'data-omnigent-ref': ref('steps/' + step.id), 'data-omnigent-label': step.label,
       on: { click: function () { requestStep(task, step); } },
@@ -1261,7 +1271,7 @@ ${SPACE_KIT_HELPERS}
     var state = stepState(step);
     var busy = isBusy(state);
     var main = el('button', {
-      type: 'button', class: 'step-main', 'data-omnigent-requires': 'action', disabled: !canAct || busy || state.run === 'failed',
+      type: 'button', class: 'step-main', 'data-omnigent-requires': 'action', disabled: !canAct || !actionsKnown || busy || state.run === 'failed',
       title: step.kind === 'monitor' ? 'Ask your space session to check on this' : 'Ask your space session to do this',
       on: { click: function () { requestStep(task, step); } },
     }, [kindIcon(step.kind), el('span', { class: 'step-label', text: step.label })]);
@@ -1278,7 +1288,7 @@ ${SPACE_KIT_HELPERS}
     if (state.run !== 'idle') {
       var line = [state.spin ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : null, el('span', { text: state.text })];
       if (state.session) line.push(el('button', { type: 'button', class: 'link-button', text: 'Open session', on: { click: function () { openSession(state.session); } } }));
-      if ((state.again || state.retry) && canAct) line.push(el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'action', text: state.retry ? 'Send again' : state.run === 'failed' ? 'Try again' : 'Do it again', on: { click: function () { requestStep(task, step); } } }));
+      if ((state.again || state.retry) && canAct) line.push(el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'action', disabled: !actionsKnown, text: state.retry ? 'Send again' : state.run === 'failed' ? 'Try again' : 'Do it again', on: { click: function () { requestStep(task, step); } } }));
       children.push(el('div', { class: 'step-run', 'aria-live': 'polite' }, line));
     }
     if (canWrite) {
