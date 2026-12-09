@@ -1030,15 +1030,24 @@ def _pending_input_status_query(conversation_id: str, status: int, limit: int) -
 
 
 def _read_pending_input_statuses(
-    session: Session, conversation_id: str, statuses: list[int], limit: int
+    session: Session, conversation_id: str, statuses: list[int], limit: int, failed_limit: int = 0
 ) -> list[SqlConversationItem]:
     if not statuses:
         return []
     queries = [_pending_input_status_query(conversation_id, status, limit) for status in statuses]
+    if failed_limit:
+        queries.append(
+            _pending_input_status_query(
+                conversation_id, encode_item_status("failed"), failed_limit
+            )
+            .order_by(None)
+            .order_by(SqlConversationItem.position.desc(), SqlConversationItem.id.desc())
+        )
     query = select(SqlConversationItem).from_statement(
         union_all(*(select(part.subquery()) for part in queries))
     )
-    return sorted(session.scalars(query), key=lambda row: (row.position, row.id))[:limit]
+    rows = sorted(session.scalars(query), key=lambda row: (row.position, row.id))
+    return rows if failed_limit else rows[:limit]
 
 
 def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
@@ -3439,14 +3448,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 conversation_id,
                 _waiting_input_status_codes(startup_state),
                 MAX_PENDING_INPUTS,
+                failed_limit=failed_limit,
             )
-            failures = list(
-                session.scalars(
-                    _pending_input_status_query(conversation_id, failed_status, failed_limit)
-                    .order_by(None)
-                    .order_by(SqlConversationItem.position.desc(), SqlConversationItem.id.desc())
-                )
-            )
+            failures = [row for row in waiting if row.status == failed_status]
+            waiting = [row for row in waiting if row.status != failed_status][:MAX_PENDING_INPUTS]
         rows = sorted(waiting + failures, key=lambda row: (row.position, row.id))
         decoded = self._decode_item_data_batch([row.data for row in rows])
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]

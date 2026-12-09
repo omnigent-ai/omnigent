@@ -656,6 +656,41 @@ def test_retry_plan_avoids_transcript_history(db_uri):
     assert store.settle_pending_inputs(conversation.id, cancel=True) == []
 
 
+@pytest.mark.parametrize("initial,target", [("in_progress", "failed"), ("failed", "in_progress")])
+def test_snapshot_classifies_concurrent_status_changes_once(db_uri, initial, target):
+    """A real status commit between selections must neither duplicate nor hide an input."""
+    store = SqlAlchemyConversationStore(db_uri)
+    writer = SqlAlchemyConversationStore(db_uri)
+    store.saved_message_delivery_enabled = lambda: True
+    conversation = store.create_conversation(labels={STARTUP_LABEL: "ready"})
+    item = store.append(conversation.id, [_input().model_copy(update={"status": initial})])[0]
+    changed = False
+
+    def transition(connection, cursor, statement, parameters, context, executemany):
+        nonlocal changed
+        if changed or not statement.lstrip().upper().startswith("SELECT"):
+            return
+        if not any(
+            key.startswith("status") and value == encode_item_status("failed")
+            for bindings in context.compiled_parameters or []
+            for key, value in bindings.items()
+        ):
+            return
+        changed = True
+        assert writer.transition_pending_input(
+            conversation.id, item.id, expected=initial, status=target
+        )
+
+    with ExitStack() as listeners:
+        event.listen(store._conv_engine, "before_cursor_execute", transition)
+        listeners.callback(event.remove, store._conv_engine, "before_cursor_execute", transition)
+        items, neighbors = store.pending_input_snapshot(conversation.id, "ready")
+    assert changed
+    assert [(row.id, row.status) for row in items] == [(item.id, target)]
+    assert set(neighbors) == ({item.id} if target == "failed" else set())
+    assert writer.list_pending_inputs(conversation.id)[0].status == target
+
+
 @pytest.mark.parametrize("path", ["count", "snapshot", "hot", "settle"])
 def test_pending_status_seeks_are_index_bounded(db_uri, path):
     # Small results can hide scans of retained failures or transcript history.
@@ -741,6 +776,9 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
     finally:
         event.remove(store._conv_engine, "before_cursor_execute", capture)
     assert statements
+    if path == "snapshot":
+        assert len(statements) == 1, statements
+        assert statements[0][0].upper().count("LIMIT") == 4, statements
     if path != "settle":
         assert any("conversation_items.status =" in sql for sql, _ in statements), statements
     assert all("conversation_items.status IN" not in sql for sql, _ in statements), statements
