@@ -171,6 +171,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         if isinstance(role_sessions, HttpRoleSessions):
             await role_sessions.aclose()
         await client.aclose()
+        client._transport.app.state.factory.close()
 
 
 async def _project_with_identity(
