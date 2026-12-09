@@ -2,7 +2,8 @@
 
 Automations show a red warning beside the name when their latest run failed,
 including paused automations. Inbox surfaces the latest failed run without a
-session, while session-linked failures keep their existing session Inbox entry.
+session. A failure that started a session shows on that session's sidebar row
+and Kanban card instead.
 
 ## Sub-features
 

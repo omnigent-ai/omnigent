@@ -23,7 +23,7 @@ from tests.e2e_ui.approvals.test_inbox_approval import (
     _park_in_thread,
     _pending_elicitations,
 )
-from tests.e2e_ui.conftest import configure_mock_llm
+from tests.e2e_ui.conftest import _recording_requested, configure_mock_llm
 from tests.e2e_ui.sessions._sidebar_helpers import (
     mark_other_sessions_read,
     sidebar_row,
@@ -33,8 +33,9 @@ from tests.e2e_ui.sessions._sidebar_helpers import (
 _REPLY = "Refactor finished: 3 files changed, all tests green."
 _TURN_TIMEOUT_MS = 60_000
 _ANY_BADGE = re.compile(r"inbox items? waiting")
-# Pause on each state the recording shows so it can be read.
-_HOLD_MS = 3_000
+# Lets a wrongly listed row render before the absence checks run.
+_SETTLE_MS = 1_000
+_RECORDING_HOLD_MS = 3_000
 
 
 def _send_user_message(base_url: str, session_id: str, text: str) -> None:
@@ -67,12 +68,19 @@ def _queue_reply(mock_llm_server_url: str) -> str:
     return marker
 
 
+def _hold_for_recording(page: Page, request: pytest.FixtureRequest) -> None:
+    """Pause on the state on screen so a filmed run can be read; no-op otherwise."""
+    if _recording_requested(request.node):
+        page.wait_for_timeout(_RECORDING_HOLD_MS)
+
+
 def _reply_lands_unread(page: Page, base_url: str, session_id: str, marker: str) -> Locator:
     """Send a message from another client and wait for the sidebar's unread dot."""
     _wait_for_next_second()
     _send_user_message(base_url, session_id, f"Summarize the refactor. Marker: {marker}")
     dot = unread_dot(sidebar_row(page, session_id))
     expect(dot).to_be_visible(timeout=_TURN_TIMEOUT_MS)
+    page.wait_for_timeout(_SETTLE_MS)
     return dot
 
 
@@ -93,7 +101,7 @@ def test_unread_reply_stays_out_of_inbox_and_badge(
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
 
     dot = _reply_lands_unread(page, base_url, session_id, marker)
-    page.wait_for_timeout(_HOLD_MS)
+    _hold_for_recording(page, request)
     expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
     expect(page.get_by_test_id("inbox-item")).to_have_count(0)
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible()
@@ -102,7 +110,7 @@ def test_unread_reply_stays_out_of_inbox_and_badge(
     page.get_by_role("tab", name="Unread").click()
     expect(page.get_by_text("You’re all caught up")).to_be_visible()
     expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
-    page.wait_for_timeout(_HOLD_MS)
+    _hold_for_recording(page, request)
 
     # After a reload the session is still unread, and still not in the Inbox.
     page.reload()
@@ -112,7 +120,7 @@ def test_unread_reply_stays_out_of_inbox_and_badge(
     expect(page.get_by_text("You’re all caught up")).to_be_visible(timeout=30_000)
     expect(dot).to_be_visible(timeout=30_000)
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
-    page.wait_for_timeout(_HOLD_MS)
+    _hold_for_recording(page, request)
 
 
 def test_pending_approval_counts_beside_an_unread_session(
@@ -131,7 +139,7 @@ def test_pending_approval_counts_beside_an_unread_session(
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
     dot = _reply_lands_unread(page, base_url, unread_id, marker)
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
-    page.wait_for_timeout(_HOLD_MS)
+    _hold_for_recording(page, request)
 
     workers: list[threading.Thread] = []
     try:
@@ -143,7 +151,7 @@ def test_pending_approval_counts_beside_an_unread_session(
         expect(page.get_by_label("1 inbox item waiting")).to_be_visible()
         page.get_by_role("tab", name="Awaiting response").click()
         expect(card).to_be_visible()
-        page.wait_for_timeout(_HOLD_MS)
+        _hold_for_recording(page, request)
 
         card.get_by_role("button", name="Approve", exact=True).click()
         _assert_allow(sink, "inbox approval")
@@ -151,9 +159,13 @@ def test_pending_approval_counts_beside_an_unread_session(
         expect(page.get_by_label(_ANY_BADGE)).to_have_count(0, timeout=30_000)
         expect(page.get_by_text("No approvals waiting")).to_be_visible()
         expect(dot).to_be_visible()
-        page.wait_for_timeout(_HOLD_MS)
+        _hold_for_recording(page, request)
     finally:
-        for pending in _pending_elicitations(base_url, approval_id):
+        # Cleanup must not mask the test's own failure, e.g. when the server is gone.
+        pending_list: list[dict] = []
+        with contextlib.suppress(Exception):
+            pending_list = _pending_elicitations(base_url, approval_id)
+        for pending in pending_list:
             elicitation_id = pending.get("elicitation_id")
             if not elicitation_id:
                 continue
