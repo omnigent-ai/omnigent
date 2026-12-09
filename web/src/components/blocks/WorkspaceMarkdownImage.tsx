@@ -3,6 +3,8 @@ import { ImageIcon } from "lucide-react";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
+import { pathInWorktree } from "@/hooks/useHostWorktrees";
+import { useSessionWorktrees } from "@/hooks/useSessionWorktrees";
 import { resolveChatFilePath, useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { cn } from "@/lib/utils";
 import {
@@ -10,6 +12,7 @@ import {
   useFileViewerConversationId,
   useWorkspacePaths,
 } from "@/shell/FileViewerContext";
+import { useSessionHostId } from "@/shell/fileCommands/target";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const RASTER_IMAGE_TYPES_BY_EXTENSION = new Map([
@@ -57,7 +60,27 @@ export function WorkspaceMarkdownImage({ path, alt }: { path: string; alt: strin
     signal: AbortSignal;
   } | null>(null);
   const [failedKey, setFailedKey] = useState<string | null>(null);
+  const [missingKey, setMissingKey] = useState<string | null>(null);
   const filename = path.split("/").pop() || alt || "Image";
+  // An agent working in a worktree nested in the workspace cites images relative to that
+  // worktree, so a relative path missing at the root is looked up in each nested worktree.
+  const searchWorktrees =
+    usesViewerWorkspace && missingKey === imageKey && resolved?.trusted === false;
+  const hostId = useSessionHostId();
+  const worktrees = useSessionWorktrees(
+    searchWorktrees ? conversationId : null,
+    hostId,
+    searchWorktrees ? root : null,
+  );
+  const worktreeKey =
+    searchWorktrees && root && worktrees.data?.status === "ok"
+      ? worktrees.data.worktrees
+          .flatMap((worktree) => {
+            const nested = pathInWorktree(root, worktree.path);
+            return nested ? [`${nested}/${previewPath}`] : [];
+          })
+          .join("\0")
+      : "";
 
   useEffect(() => {
     if (!conversationId || !previewPath) return;
@@ -65,7 +88,23 @@ export function WorkspaceMarkdownImage({ path, alt }: { path: string; alt: strin
     if (!extensionType) return;
     const controller = new AbortController();
     let objectUrl: string | undefined;
-    void fetchFileContent(conversationId, previewPath, controller.signal, { scope: previewScope })
+    const request = worktreeKey
+      ? Promise.allSettled(
+          worktreeKey.split("\0").map((candidate) =>
+            fetchFileContent(conversationId, candidate, controller.signal, {
+              scope: "workspace",
+            }),
+          ),
+        ).then((results) => {
+          const found = results.flatMap((result) =>
+            result.status === "fulfilled" ? [result.value] : [],
+          );
+          // The same file in two worktrees can't say which one the agent meant.
+          if (found.length !== 1) throw new Error("No single worktree has this image");
+          return found[0];
+        })
+      : fetchFileContent(conversationId, previewPath, controller.signal, { scope: previewScope });
+    void request
       .then((data) => {
         if (controller.signal.aborted) return;
         const contentType = data.content_type?.split(";")[0].trim().toLowerCase() ?? extensionType;
@@ -85,12 +124,13 @@ export function WorkspaceMarkdownImage({ path, alt }: { path: string; alt: strin
       })
       .catch(() => {
         // Missing files, denied reads and offline hosts keep the filename chip.
+        if (!controller.signal.aborted && !worktreeKey) setMissingKey(imageKey);
       });
     return () => {
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [conversationId, previewPath, previewScope, imageKey]);
+  }, [conversationId, previewPath, previewScope, imageKey, worktreeKey]);
 
   if (loaded?.key !== imageKey || loaded.signal.aborted || failedKey === imageKey) {
     const chipClassName =

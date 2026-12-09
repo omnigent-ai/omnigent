@@ -298,6 +298,66 @@ describe("assistant workspace markdown images", () => {
     expect(VIEWER.openFile).toHaveBeenCalledWith("shots/shot.png");
   });
 
+  describe("a relative image missing at the workspace root", () => {
+    const NESTED_VIEWER = { ...VIEWER, sessionHostId: "host-1" };
+    const FILES = "/v1/sessions/session-main/resources/environments/default/filesystem";
+    const worktree = (path: string, branch: string) => ({
+      path,
+      branch,
+      is_main: path === "/workspace/project",
+      detached: false,
+    });
+    const WORKTREES = [
+      worktree("/workspace/project", "main"),
+      worktree("/workspace/project/.worktrees/feature", "feature"),
+      worktree("/workspace/project/.claude/worktrees/other", "other"),
+      worktree("/workspace/project-worktrees/sibling", "sibling"),
+    ];
+
+    /** Serve the session's worktrees, and the image only at `imagePaths`. */
+    function serveWorktreeImages(imagePaths: string[]) {
+      fetchMock.mockImplementation((url: string) => {
+        if (url.startsWith("/v1/hosts/host-1/worktrees?")) {
+          return Promise.resolve(new Response(JSON.stringify({ object: "list", data: WORKTREES })));
+        }
+        const found = imagePaths.some((path) => url === `${FILES}/${path}?scope=workspace`);
+        return Promise.resolve(found ? imageResponse() : new Response("missing", { status: 404 }));
+      });
+    }
+
+    const fileReads = () =>
+      fetchMock.mock.calls.map(([url]) => url as string).filter((url) => url.startsWith(FILES));
+
+    it("loads it from the one nested worktree that has it", async () => {
+      serveWorktreeImages([".worktrees/feature/.artifacts/shot.png"]);
+      renderMarkdown("![Screenshot](.artifacts/shot.png)", { viewer: NESTED_VIEWER });
+
+      expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute(
+        "src",
+        "blob:workspace-image-1",
+      );
+      // Worktrees outside the workspace root are never read.
+      expect(fileReads()).toEqual([
+        `${FILES}/.artifacts/shot.png?scope=workspace`,
+        `${FILES}/.worktrees/feature/.artifacts/shot.png?scope=workspace`,
+        `${FILES}/.claude/worktrees/other/.artifacts/shot.png?scope=workspace`,
+      ]);
+    });
+
+    it("keeps the chip when more than one nested worktree has it", async () => {
+      serveWorktreeImages([
+        ".worktrees/feature/.artifacts/shot.png",
+        ".claude/worktrees/other/.artifacts/shot.png",
+      ]);
+      renderMarkdown("![Screenshot](.artifacts/shot.png)", { viewer: NESTED_VIEWER });
+
+      await waitFor(() => expect(fileReads()).toHaveLength(3));
+      await act(async () => {});
+      expect(screen.getByText("shot.png")).toBeVisible();
+      expect(createObjectURL).not.toHaveBeenCalled();
+    });
+  });
+
   it("names the open button by its filename when the image has no alt text", async () => {
     renderMarkdown("![](/workspace/project-worktrees/worker/shot.png)");
     expect(await screen.findByRole("button", { name: "Open shot.png" })).toHaveTextContent(
