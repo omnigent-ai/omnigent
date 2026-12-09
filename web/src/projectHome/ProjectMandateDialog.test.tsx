@@ -328,14 +328,14 @@ describe("Project mandate for a shared member", () => {
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 
-  it("lets a member who is a product approver edit and accept", async () => {
+  it("lets a member who is a product approver edit and accept, whatever its letter case", async () => {
     vi.mocked(api.getProject).mockResolvedValue({
       id: "project",
       name: "Shipping",
       shared: true,
       mandate: "Only edit docs/.",
       mandate_proposals: [PROPOSAL],
-      config: { product_approvers: ["member@example.com"] },
+      config: { product_approvers: ["Member@Example.com"] },
     });
     renderDialog();
     expect(await screen.findByTestId("project-mandate-edit-tab")).toBeTruthy();

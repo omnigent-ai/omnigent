@@ -79,7 +79,7 @@ from omnigent.entities.project import (
 from omnigent.entities.project_routing import LEAD_IDENTITY_ID, choose_router
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.server.product_approval import APPROVERS_CONFIG_KEY
+from omnigent.server.product_approval import APPROVERS_CONFIG_KEY, lists_user
 from omnigent.server.project_status_cache import (
     ROLE_INPUTS,
     invalidate_after_commit,
@@ -541,10 +541,10 @@ def may_edit_project_rules(row: SqlProject, role: ProjectRole | None, user_id: s
         return True
     if role is None or user_id is None:
         return False
-    approvers = _decode_config(row.config).get("product_approvers")
-    return isinstance(approvers, list) and user_id in {
-        entry.strip() for entry in approvers if isinstance(entry, str)
-    }
+    approvers = _decode_config(row.config).get(APPROVERS_CONFIG_KEY)
+    return isinstance(approvers, list) and lists_user(
+        [entry.strip() for entry in approvers if isinstance(entry, str)], user_id
+    )
 
 
 class SqlAlchemyProjectStore(ProjectStore):

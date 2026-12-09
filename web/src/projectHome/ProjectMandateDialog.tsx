@@ -64,8 +64,12 @@ function ProposalDiff({ proposal }: { proposal: MandateProposal }) {
 /** The owner and the project's product approvers edit the mandate; other members read it. */
 export function canEditMandate(project: Project | undefined, viewerId: string | null): boolean {
   if (project === undefined || project.shared !== true) return true;
-  const approvers = project.config?.product_approvers ?? [];
-  return viewerId !== null && approvers.includes(viewerId);
+  if (viewerId === null) return false;
+  const viewer = viewerId.toLowerCase();
+  // Approvers are emails typed by hand: match them ignoring case, as the server does.
+  return (project.config?.product_approvers ?? []).some(
+    (approver) => approver.trim().toLowerCase() === viewer,
+  );
 }
 
 /** Stages follow the mandate's rule: the owner and product approvers change them. */

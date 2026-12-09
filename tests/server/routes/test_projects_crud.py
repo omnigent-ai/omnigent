@@ -2465,8 +2465,9 @@ async def test_the_project_list_counts_proposals_only_for_who_may_accept_them(
     path = f"/v1/projects/{created['id']}"
     await client.post(f"{path}/shares", json={"user_id": BOB}, headers=owner)
     first = await client.post(f"{path}/mandate/proposals", json={"text": "A."}, headers=owner)
-    await client.post(f"{path}/mandate/proposals", json={"text": "B."}, headers=owner)
+    second = await client.post(f"{path}/mandate/proposals", json={"text": "B."}, headers=owner)
     newest = (await client.get(path, headers=owner)).json()["mandate_proposals"][-1]["created_at"]
+    accept = f"{path}/mandate/proposals/{second.json()['proposal']['id']}/accept"
 
     async def waiting(headers: dict[str, str]) -> tuple[int, int | None]:
         listed = (await client.get("/v1/sessions/projects", headers=headers)).json()
@@ -2475,10 +2476,15 @@ async def test_the_project_list_counts_proposals_only_for_who_may_accept_them(
 
     assert await waiting(owner) == (2, newest)
     assert await waiting(bob) == (0, None)
-    await client.patch(path, json={"config": {"product_approvers": [BOB]}}, headers=owner)
+    assert (await client.post(accept, headers=bob)).status_code == 403
+    # An approver typed in other letter case is offered the proposals and may act on them.
+    await client.patch(path, json={"config": {"product_approvers": [BOB.upper()]}}, headers=owner)
     assert await waiting(bob) == (2, newest)
     await client.delete(f"{path}/mandate/proposals/{first.json()['proposal']['id']}", headers=bob)
     assert (await waiting(owner))[0] == 1
+    accepted = await client.post(accept, headers=bob)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["mandate"] == "B."
 
 
 async def test_side_chats_of_the_lead_and_a_persona_carry_the_role_but_not_hold_it(

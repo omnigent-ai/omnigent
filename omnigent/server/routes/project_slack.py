@@ -20,7 +20,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.product_approval import product_approvers
+from omnigent.server.product_approval import lists_user, product_approvers
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.slack_responder import (
     ANSWERING_ROLE_CONFIG_KEY,
@@ -209,7 +209,7 @@ def can_manage_slack_link(
 
     The owner, a Manager or a product approver; anyone on a server without sign-in.
     """
-    if user_id is None or user_id in product_approvers(project):
+    if user_id is None or lists_user(product_approvers(project), user_id):
         return True
     return any(
         same_user_id(share.user_id, user_id) and share.role == "manager"

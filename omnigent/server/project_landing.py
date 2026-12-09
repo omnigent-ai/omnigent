@@ -59,6 +59,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.github_pr_intake import OWNER_OK_LABEL, is_outside_requester
 from omnigent.server.product_approval import (
     PRODUCT_OK_LABEL,
+    lists_user,
     needs_product_ok,
     product_approvers,
     product_gate_problem,
@@ -651,7 +652,7 @@ class LandingQueue:
             event is not None
             and event.get("session_id") is None
             and event.get("agent_id") is None
-            and event.get("user_id") in risk_ok_givers(project)
+            and lists_user(risk_ok_givers(project), event.get("user_id"))
         )
 
     @staticmethod
@@ -661,7 +662,7 @@ class LandingQueue:
             event is not None
             and event.get("session_id") is None
             and event.get("agent_id") is None
-            and event.get("user_id") in product_approvers(project)
+            and lists_user(product_approvers(project), event.get("user_id"))
         )
 
     async def _trust(self, project: Any, event: dict[str, Any]) -> tuple[bool, bool]:

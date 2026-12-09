@@ -10,6 +10,7 @@ approver (the owner, plus the project's ``product_approvers`` config) has added
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from typing import Any
 
 from omnigent.server.board_readers import BOARD_READERS_CONFIG_KEY
@@ -43,6 +44,17 @@ def product_approvers(project: Any) -> set[str]:
     return approvers
 
 
+def lists_user(user_ids: Collection[str | None], user_id: str | None) -> bool:
+    """``user_id in user_ids``, ignoring letter case: approvers are emails typed by hand.
+
+    ``None``, a server without sign-in, matches only ``None``.
+    """
+    if user_id is None:
+        return None in user_ids
+    folded = user_id.lower()
+    return any(entry is not None and entry.lower() == folded for entry in user_ids)
+
+
 def may_accept_mandate_proposals(project: Any, user_id: str | None) -> bool:
     """Whether *user_id* may accept the project's mandate proposals: its owner or an approver."""
     if user_id is None:
@@ -50,7 +62,7 @@ def may_accept_mandate_proposals(project: Any, user_id: str | None) -> bool:
     if project.user_id is None:
         # A single-user server keeps no owner; its one user owns everything.
         return True
-    return user_id.lower() in {approver.lower() for approver in product_approvers(project)}
+    return lists_user(product_approvers(project), user_id)
 
 
 def approver_list(project: Any) -> list[str]:
@@ -305,12 +317,16 @@ def sign_offs_for(
     # Single-user servers have no user ID: there the one person is the owner.
     owner = viewer == project.user_id
     offers: list[dict[str, Any]] = []
-    if RISK_LABEL in values and RISK_OK_LABEL not in values and viewer in risk_ok_givers(project):
+    if (
+        RISK_LABEL in values
+        and RISK_OK_LABEL not in values
+        and lists_user(risk_ok_givers(project), viewer)
+    ):
         offers.append({"key": RISK_OK_LABEL, "value": None})
     if (
         needs_product_ok(project, ticket)
         and PRODUCT_OK_LABEL not in values
-        and (owner or viewer in product_approvers(project))
+        and (owner or lists_user(product_approvers(project), viewer))
     ):
         offers.append({"key": PRODUCT_OK_LABEL, "value": None})
     approved = values.get("approved")

@@ -858,7 +858,7 @@ def create_project_tickets_router(
                     or await is_approving_session(request, project_id, who)
                 )
             else:
-                allowed = who.user_id in approvers
+                allowed = product_approval.lists_user(approvers, who.user_id)
             if not allowed:
                 raise OmnigentError(
                     "Only the project's router (its Lead by default), a Reviewer persona or a "
@@ -873,12 +873,14 @@ def create_project_tickets_router(
                 )
         if is_agent:
             return
-        if product_approval.PRODUCT_OK_LABEL in changed and who.user_id not in approvers:
+        if product_approval.PRODUCT_OK_LABEL in changed and not product_approval.lists_user(
+            approvers, who.user_id
+        ):
             raise OmnigentError(
                 product_approval.approver_refusal(project), code=ErrorCode.FORBIDDEN
             )
-        if RISK_OK_LABEL in changed and who.user_id not in product_approval.risk_ok_givers(
-            project
+        if RISK_OK_LABEL in changed and not product_approval.lists_user(
+            product_approval.risk_ok_givers(project), who.user_id
         ):
             raise OmnigentError(
                 product_approval.risk_ok_refusal(project), code=ErrorCode.FORBIDDEN
