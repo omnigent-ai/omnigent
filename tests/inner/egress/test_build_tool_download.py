@@ -1,0 +1,106 @@
+"""Guard HTTPS releases and redirects against bypassing the existing authenticated L7 proxy."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+import pytest
+
+from omnigent.inner.egress.ca import ensure_ca
+from omnigent.inner.egress.certs import HostCertCache
+from omnigent.inner.egress.proxy import EgressProxy
+from omnigent.inner.egress.rules import parse_rules
+from omnigent.sandbox.build_tool_download import DownloadError, FilteredReleaseSource
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux", reason="Build-tool transport targets Linux"
+)
+
+
+# A real TLS origin and proxy prove policy enforcement even with NO_PROXY=*.
+@pytest.mark.parametrize(
+    "case", ["allowed", "blocked-redirect", "http-redirect", "loop", "bad-auth", "no-proxy"]
+)
+async def test_release_transport_policy(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cert, key = ensure_ca(cache_dir=tmp_path)
+    headers: list[bytes] = []
+
+    async def origin(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            headers.append(header)
+            path = header.split(b" ")[1]
+            if path == b"/blocked-redirect":
+                response = b"HTTP/1.1 302 Found\r\nLocation: https://blocked.example.test/tool\r\n"
+            elif path == b"/http-redirect":
+                response = b"HTTP/1.1 302 Found\r\nLocation: http://localhost/tool\r\n"
+            elif path == b"/loop":
+                response = b"HTTP/1.1 302 Found\r\nLocation: /loop\r\n"
+            else:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\npinned"
+                )
+                await writer.drain()
+                return
+            writer.write(response + b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(
+        origin, "127.0.0.1", 0, ssl=HostCertCache(cert, key).get_ssl_context("localhost")
+    )
+    port = server.sockets[0].getsockname()[1]
+    proxy = EgressProxy(
+        parse_rules(["GET localhost/**"]),
+        cert,
+        key,
+        upstream_ca_bundle=cert,
+        block_private_destinations=False,
+        auth_token="release-token",
+    )
+    path = tmp_path / "proxy.sock"
+    await proxy.start_unix(path)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "untrusted-ca"))
+    keylog = tmp_path / "ambient-keylog"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    source = FilteredReleaseSource(
+        path if case != "no-proxy" else tmp_path / "missing.sock",
+        cert,
+        "wrong" if case == "bad-auth" else "release-token",
+        timeout=3,
+    )
+
+    def fetch() -> bytes:
+        with source.open(f"https://localhost:{port}/{case}") as body:
+            return b"".join(iter(lambda: body.read(1024), b""))
+
+    try:
+        if case == "allowed":
+            assert await asyncio.to_thread(fetch) == b"pinned"
+        else:
+            with pytest.raises((DownloadError, OSError)) as error:
+                await asyncio.to_thread(fetch)
+            if case == "blocked-redirect":
+                assert "403" in str(error.value)
+            if case == "bad-auth":
+                assert "407" in str(error.value)
+            if case == "http-redirect":
+                assert "must use HTTPS" in str(error.value)
+            if case == "loop":
+                assert "redirect limit" in str(error.value)
+        if case in {"allowed", "blocked-redirect", "http-redirect", "loop"}:
+            assert headers
+        assert all(b"Proxy-Authorization:" not in header for header in headers)
+        assert not keylog.exists()
+    finally:
+        await proxy.stop()
+        server.close()
+        await server.wait_closed()
