@@ -82,7 +82,11 @@ def test_pi_incomplete_cost_does_not_become_a_resume_baseline(
         )
 
 
-def test_subagent_cost_estimates_stay_display_only(db_uri: str) -> None:
+@pytest.mark.parametrize("hide_cost", [False, True])
+def test_subagent_cost_estimates_stay_display_only(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, hide_cost: bool
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HIDE_COST", "1" if hide_cost else "0")
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation(title="claude", agent_id=_AGENT_ID)
     child = store.create_conversation(
@@ -102,11 +106,31 @@ def test_subagent_cost_estimates_stay_display_only(db_uri: str) -> None:
     assert usage["subagent_costs_usd"] == {child.id: 0.4, _OTHER_CHILD: 0.1}
     # The parent's bill already includes the child's spend; nothing adds it again.
     assert usage["total_cost_usd"] == 1.0
+    assert usage["policy_cost_usd"] == 1.2
     assert load_session_usage(parent.id, store)["total_cost_usd"] == 1.0
     tree = store.list_spawn_tree_usage(parent.id, limit=10).data
     costs = {cost.id: cost for cost in _agent_costs(tree, parent.id)}
-    assert (costs[parent.id].cost_usd, costs[parent.id].estimated_cost_usd) == (1.0, None)
-    assert (costs[child.id].cost_usd, costs[child.id].estimated_cost_usd) == (None, 0.4)
+    assert (costs[parent.id].cost_usd, costs[parent.id].estimated_cost_usd) == (
+        None if hide_cost else 1.0,
+        None,
+    )
+    assert (costs[child.id].cost_usd, costs[child.id].estimated_cost_usd) == (
+        None,
+        None if hide_cost else 0.4,
+    )
+
+    _persist_native_cumulative_usage(child.id, {"cumulative_cost_usd": 0.3}, store)
+    tree = store.list_spawn_tree_usage(parent.id, limit=10).data
+    costs = {cost.id: cost for cost in _agent_costs(tree, parent.id)}
+    assert (costs[child.id].cost_usd, costs[child.id].estimated_cost_usd) == (
+        None if hide_cost else 0.3,
+        None,
+    )
+    assert _usage(store, parent.id) == usage
+    assert _usage(store, child.id)["total_cost_usd"] == 0.3
+    totals = load_session_usage(parent.id, store)
+    assert totals["total_cost_usd"] == 1.3
+    assert totals["policy_cost_usd"] == 1.5
 
 
 @pytest.mark.parametrize(
@@ -161,6 +185,56 @@ def test_subagent_estimates_past_the_cap_keep_costs_advancing(db_uri: str) -> No
     assert _OTHER_CHILD not in usage["subagent_costs_usd"]
     # Even uncompressed, a full map stays far inside MySQL's 65,535-byte usage column.
     assert len(json.dumps(usage)) < 20_000
+
+
+@pytest.mark.parametrize(
+    ("reports", "expected_policy_costs"),
+    [
+        pytest.param(
+            [(30.0, 30.0), (30.0, 46.0), (45.0, None), (50.0, None), (60.0, 60.0)],
+            [30.0, 46.0, 46.0, 46.0, 60.0],
+            id="settled-estimate-is-not-counted-twice",
+        ),
+        pytest.param(
+            [(30.0, 90.0), (30.0, 60.0), (45.0, None), (60.0, None), (75.0, 75.0)],
+            [90.0, 90.0, 105.0, 120.0, 135.0],
+            id="lagging-reporter-keeps-display-only-growth",
+        ),
+        pytest.param([(10.0, None), (20.0, None)], [None, None], id="display-only-harness"),
+    ],
+)
+def test_policy_cost_follows_the_reporters_stream(
+    db_uri: str,
+    reports: list[tuple[float, float | None]],
+    expected_policy_costs: list[float | None],
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="claude", agent_id=_AGENT_ID)
+    policy_costs = []
+    for display_cost, policy_cost in reports:
+        report = {"cumulative_cost_usd": display_cost}
+        if policy_cost is not None:
+            report["policy_cost_usd"] = policy_cost
+        _persist_native_cumulative_usage(conv.id, report, store)
+        policy_costs.append(_usage(store, conv.id).get("policy_cost_usd"))
+    assert policy_costs == expected_policy_costs
+
+
+def test_policy_cost_ignores_a_reporter_figure_another_writer_superseded(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="claude", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_cost_usd": 30.0, "policy_cost_usd": 30.0}, store
+    )
+    # An older server raises enforcement without recording the reporter's figure.
+    store.set_session_usage(conv.id, {**_usage(store, conv.id), "policy_cost_usd": 46.0})
+
+    _persist_native_cumulative_usage(conv.id, {"cumulative_cost_usd": 45.0}, store)
+    assert _usage(store, conv.id)["policy_cost_usd"] == 46.0
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_cost_usd": 60.0, "policy_cost_usd": 60.0}, store
+    )
+    assert _usage(store, conv.id)["policy_cost_usd"] == 60.0
 
 
 def test_per_model_cost_sums_across_model_switch(db_uri: str) -> None:

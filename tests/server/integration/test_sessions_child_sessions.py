@@ -36,14 +36,24 @@ from fastapi import FastAPI
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
+from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
+from tests.server.integration.test_session_worktree_create import (
+    _HOST_ID,
+    _SOURCE_REPO,
+    RegisterHost,
+)
+from tests.server.integration.test_session_worktree_create import (
+    register_worktree_host as register_worktree_host,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -459,6 +469,182 @@ async def test_parent_session_snapshot_replays_child_pending_elicitation(
     assert prompts[0]["elicitation_id"] == "elicit_child_q1"
     assert prompts[0]["params"]["message"] == "Approve child command"
     assert prompts[0]["params"]["target_session_id"] == child.id
+
+
+async def test_session_snapshot_replays_only_visible_descendant_pending_elicitations(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A snapshot replays prompts from every visible sub-agent below the session.
+
+    Prompts are found by walking up from the pending sessions, so the walk
+    must stop where listing the sub-agent tree would: an archived sub-agent
+    hides its subtree, sessions beside or above the snapshotted one are not
+    its descendants, and neither are sessions in another tree. An
+    intermediate sub-agent with no prompt of its own still links its
+    descendants to the snapshotted session. Recording the pending sessions'
+    roots, as the ancestor mirror does, changes none of these snapshots.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    session = await _create_parent_session(client, agent_name="snapshot-nested-pending")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    def seed(title: str, parent_id: str) -> Conversation:
+        return _seed_child(
+            conv_store=conv_store,
+            parent_id=parent_id,
+            title=title,
+            agent_id=session["agent_id"],
+        )
+
+    worker = seed("researcher:worker", session["id"])
+    worker_task = seed("researcher:worker-task", worker.id)
+    archived = seed("researcher:archived", session["id"])
+    archived_task = seed("researcher:archived-task", archived.id)
+    conv_store.update_conversation(archived.id, archived=True)
+    sibling = seed("researcher:sibling", session["id"])
+    quiet = seed("researcher:quiet", session["id"])
+    quiet_task = seed("researcher:quiet-task", quiet.id)
+    other = await _create_parent_session(client, agent_name="snapshot-other-tree")
+    other_task = _seed_child(
+        conv_store=conv_store,
+        parent_id=other["id"],
+        title="researcher:other-task",
+        agent_id=other["agent_id"],
+    )
+    prompted_sessions = (
+        worker,
+        worker_task,
+        archived,
+        archived_task,
+        sibling,
+        quiet_task,
+        other_task,
+    )
+    for prompted in prompted_sessions:
+        pending_elicitations.record_publish(
+            prompted.id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": f"elicit_{prompted.id}",
+                "params": {"mode": "form", "message": f"Approve {prompted.title}"},
+            },
+        )
+
+    async def pending_prompts(session_id: str) -> list[dict[str, Any]]:
+        resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+        return resp.json()["pending_elicitations"]
+
+    async def replayed(session_id: str) -> set[str]:
+        return {
+            prompt["params"]["target_session_id"]
+            for prompt in await pending_prompts(session_id)
+            if "target_session_id" in prompt["params"]
+        }
+
+    assert await replayed(session["id"]) == {worker.id, worker_task.id, sibling.id, quiet_task.id}
+    assert await replayed(worker.id) == {worker_task.id}
+    assert await replayed(sibling.id) == set()
+    assert await replayed(worker_task.id) == set()
+    assert await replayed(quiet.id) == {quiet_task.id}
+    assert await replayed(other["id"]) == {other_task.id}
+
+    snapshotted = (session["id"], worker.id, sibling.id, worker_task.id, quiet.id, other["id"])
+    unrecorded = [await pending_prompts(session_id) for session_id in snapshotted]
+    for prompted in prompted_sessions:
+        pending_elicitations.record_root(prompted.id, prompted.root_conversation_id)
+    assert [await pending_prompts(session_id) for session_id in snapshotted] == unrecorded
+
+
+async def test_session_snapshot_skips_other_trees_pending_sessions_unread(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A snapshot doesn't read another tree's pending sessions once their roots are recorded.
+
+    Publishing a prompt records the root of its session and of every ancestor
+    the mirror reads, so a snapshot drops other trees' pending sessions before
+    its batch reads, however many sessions on the server are waiting. Nested
+    prompts in the snapshotted tree still replay, and a session whose root
+    isn't recorded yet is read as before.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param monkeypatch: Records the ids each batch read asks for.
+    """
+    session = await _create_parent_session(client, agent_name="snapshot-own-tree")
+    other = await _create_parent_session(client, agent_name="snapshot-unread-tree")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    def seed(title: str, parent_id: str) -> Conversation:
+        return _seed_child(
+            conv_store=conv_store,
+            parent_id=parent_id,
+            title=title,
+            agent_id=session["agent_id"],
+        )
+
+    worker = seed("researcher:worker", session["id"])
+    worker_task = seed("researcher:worker-task", worker.id)
+    other_worker = seed("researcher:other-worker", other["id"])
+    other_task = seed("researcher:other-task", other_worker.id)
+    unrecorded = seed("researcher:unrecorded", other["id"])
+
+    def park(prompted_id: str) -> dict[str, Any]:
+        event = {
+            "type": "response.elicitation_request",
+            "elicitation_id": f"elicit_{prompted_id}",
+            "params": {"mode": "form", "message": "Approve"},
+        }
+        session_stream.publish(prompted_id, event)
+        return event
+
+    # As every publisher does: the session's own stream, then the ancestor mirror.
+    # The other root waits on a prompt of its own.
+    for prompted_id in (worker_task.id, other_task.id, other["id"]):
+        sessions_module._publish_elicitation_request_to_ancestors(
+            conv_store, prompted_id, park(prompted_id)
+        )
+    # Parked, but its mirror hasn't recorded a root yet.
+    park(unrecorded.id)
+
+    read_ids: list[str] = []
+    get_conversations = SqlAlchemyConversationStore.get_conversations
+
+    def recording_get_conversations(
+        store: SqlAlchemyConversationStore, conversation_ids: list[str], **kwargs: Any
+    ) -> dict[str, Conversation]:
+        read_ids.extend(conversation_ids)
+        return get_conversations(store, conversation_ids, **kwargs)
+
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "get_conversations", recording_get_conversations
+    )
+
+    async def replayed(session_id: str) -> set[str]:
+        read_ids.clear()
+        resp = await client.get(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+        return {
+            prompt["params"]["target_session_id"]
+            for prompt in resp.json()["pending_elicitations"]
+            if "target_session_id" in prompt["params"]
+        }
+
+    assert await replayed(session["id"]) == {worker_task.id}
+    assert not {other["id"], other_worker.id, other_task.id} & set(read_ids)
+    assert unrecorded.id in read_ids
+
+    assert await replayed(other["id"]) == {other_task.id, unrecorded.id}
+    assert not {session["id"], worker.id, worker_task.id} & set(read_ids)
 
 
 async def test_late_ancestor_mirror_keeps_child_current_elicitation(
@@ -1873,8 +2059,15 @@ async def test_non_native_subagent_session_has_no_terminal_ui_labels(
 # ── Multipart (bundled) child creates ────────────────────
 
 
+@pytest.mark.parametrize(
+    ("role_parent", "unsafe_worktree"), [(False, False), (True, False), (True, True)]
+)
 async def test_multipart_create_with_parent_links_child(
     client: httpx.AsyncClient,
+    db_uri: str,
+    role_parent: bool,
+    unsafe_worktree: bool,
+    register_worktree_host: RegisterHost,
 ) -> None:
     """
     A multipart create with ``metadata.parent_session_id`` produces a
@@ -1886,14 +2079,41 @@ async def test_multipart_create_with_parent_links_child(
     the runner builds the orchestrator's handle from them.
     """
     parent = await _create_parent_session(client, agent_name="bundle-parent")
-    child_bundle = build_agent_bundle(name="bundle-child")
+    metadata: dict[str, Any] = {"parent_session_id": parent["id"], "title": "bundled helper"}
+    capture = None
+    if unsafe_worktree:
+        capture = register_worktree_host()
+        metadata.update(
+            host_id=_HOST_ID,
+            workspace=_SOURCE_REPO,
+            git={"branch_name": "feature/role-child", "base_branch": "main"},
+        )
+    if role_parent:
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            parent["id"], {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+        )
+        child_bundle = build_agent_bundle(
+            name="bundle-child",
+            executor={
+                "type": "omnigent",
+                "config": {"harness": "codex-native", "yolo": unsafe_worktree},
+            },
+            include_llm=False,
+        )
+    else:
+        child_bundle = build_agent_bundle(name="bundle-child")
     resp = await client.post(
         "/v1/sessions",
-        data={
-            "metadata": json.dumps({"parent_session_id": parent["id"], "title": "bundled helper"})
-        },
+        data={"metadata": json.dumps(metadata)},
         files={"bundle": ("agent.tar.gz", child_bundle, "application/gzip")},
     )
+    if unsafe_worktree:
+        assert resp.status_code == 400, resp.text
+        assert "skipping approval" in resp.text
+        assert capture is not None and not capture.create and not capture.remove
+        listing = await client.get(f"/v1/sessions/{parent['id']}/child_sessions")
+        assert listing.status_code == 200 and listing.json()["data"] == []
+        return
     assert resp.status_code == 201, resp.text
     body = resp.json()
     child_id = body["session_id"]
@@ -1908,6 +2128,12 @@ async def test_multipart_create_with_parent_links_child(
     # Parent linkage + agent binding traversed metadata → store → row.
     assert snap.json()["parent_session_id"] == parent["id"]
     assert snap.json()["agent_id"] == body["agent_id"]
+    if role_parent:
+        assert snap.json()["labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert (
+            snap.json()["terminal_launch_args"]
+            == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+        )
 
     listing = await client.get(f"/v1/sessions/{parent['id']}/child_sessions")
     assert listing.status_code == 200, listing.text

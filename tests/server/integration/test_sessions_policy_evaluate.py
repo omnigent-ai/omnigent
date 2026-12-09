@@ -33,6 +33,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.routes import sessions as sessions_routes
@@ -375,7 +376,9 @@ async def test_tool_call_deny_with_default_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Bash is blocked by admin policy."
+    assert (
+        body["reason"] == "Denied by policy 'admin__deny_bash': Bash is blocked by admin policy."
+    )
 
     # Read → ALLOW (the policy only denies Bash).
     resp2 = await client.post(
@@ -471,7 +474,10 @@ async def test_tool_result_deny_with_default_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Output contains sensitive data."
+    assert (
+        body["reason"]
+        == "Denied by policy 'admin__deny_sensitive_output': Output contains sensitive data."
+    )
 
     # Clean tool result → ALLOW.
     resp2 = await client.post(
@@ -611,7 +617,7 @@ async def test_evaluate_endpoint_passes_actor_to_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 async def test_evaluate_server_stashed_turn_actor_overrides_request_user_id(
@@ -668,7 +674,7 @@ async def test_evaluate_server_stashed_turn_actor_overrides_request_user_id(
     assert body["result"] == "POLICY_ACTION_DENY", (
         "persisted turn actor label should override the request user_id"
     )
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 async def test_evaluate_body_actor_field_is_ignored(
@@ -753,7 +759,7 @@ async def test_evaluate_falls_back_to_request_user_id_when_no_turn_actor(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 # ── Native ASK gate (URL-based elicitation) ──────────────────
@@ -844,6 +850,51 @@ async def test_scheduled_changes_require_explicit_approval_without_custom_polici
             if not task.done():
                 task.cancel()
         await asyncio.gather(drain, evaluate, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        (
+            "sys_scheduled_task_create",
+            {"name": "triage", "prompt": "Review every issue.", "permission_mode": None},
+        ),
+        ("sys_reminder_set", {"message": "Check the deploy.", "delay_seconds": 1800}),
+    ],
+)
+async def test_scheduled_changes_skip_the_review_in_a_session_whose_mode_does_not_ask(
+    client: httpx.AsyncClient,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    """A Claude Code session in auto mode schedules work as it runs its other tools.
+
+    Its launch settings reach the policy builder from the session row; no approval parks.
+    """
+    from omnigent.runtime import get_conversation_store
+
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    store = get_conversation_store()
+    await asyncio.to_thread(
+        store.update_conversation,
+        session_id,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
+    )
+    await asyncio.to_thread(
+        store.set_labels, session_id, {"omnigent.claude_native.permission_mode": "auto"}
+    )
+    # A regression that still asks would park the request; fail fast instead.
+    response = await asyncio.wait_for(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_tool_call_request(tool_name, arguments),
+        ),
+        timeout=5,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
 @pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list", "sys_scheduled_task_delete"])

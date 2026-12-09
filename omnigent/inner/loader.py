@@ -281,7 +281,7 @@ def _parse_agent_def(
     if "cancellable" in data:
         agent.cancellable = bool(data["cancellable"])
     agent.runtime = data.get("runtime", False)
-    agent.timers = data.get("timers", False)
+    agent.timers = data.get("timers", True)
     agent.spawn = data.get("spawn", False)
     agent.agent_session_sharing = data.get("agent_session_sharing", "none")
     agent.os_env = _parse_os_env_spec(data.get("os_env"))
@@ -615,7 +615,14 @@ def _parse_policy(name: str, data: YamlData | str | bool | None, *, expand_env: 
         factory: DynamicCallable | None = None
         if has_factory_params and callable_obj is not None:
             factory = callable_obj
-            factory_result = callable_obj(**factory_params)
+            try:
+                factory_result = callable_obj(**factory_params)
+            except (TypeError, ValueError) as exc:
+                if type(exc) not in (TypeError, ValueError):
+                    # Subclasses may not accept a single message; keep them untouched.
+                    raise
+                # Preserve exception types while identifying the policy.
+                raise type(exc)(f"guardrails policy {name!r} is invalid: {exc}") from exc
             if not callable(factory_result):
                 raise ValueError(
                     f"Policy factory '{callable_path}' returned non-callable: "

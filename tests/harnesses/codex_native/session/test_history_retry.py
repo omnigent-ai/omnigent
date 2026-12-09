@@ -1,4 +1,4 @@
-"""Codex resume recovers from session API throttling without losing history."""
+"""Codex resume recovers from temporary history read failures without losing items."""
 
 from __future__ import annotations
 
@@ -28,7 +28,10 @@ def retry_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return slept
 
 
-async def test_history_retries_only_the_throttled_page(retry_sleeps: list[float]) -> None:
+@pytest.mark.parametrize("failure", [429, 499, 500, 502, 503, 504, "transport"])
+async def test_history_retries_only_the_failed_page(
+    retry_sleeps: list[float], failure: int | str
+) -> None:
     requests: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -38,7 +41,10 @@ async def test_history_retries_only_the_throttled_page(retry_sleeps: list[float]
                 200, json={"data": [{"id": "first"}], "has_more": True, "last_id": "first"}
             )
         if len(requests) == 2:
-            return httpx.Response(429, headers={"Retry-After": "2"})
+            if failure == "transport":
+                raise httpx.ReadError("connection dropped", request=request)
+            assert isinstance(failure, int)
+            return httpx.Response(failure, headers={"Retry-After": "2"})
         return httpx.Response(200, json={"data": [{"id": "last"}], "has_more": False})
 
     async with httpx.AsyncClient(
@@ -49,18 +55,43 @@ async def test_history_retries_only_the_throttled_page(retry_sleeps: list[float]
     assert items == [{"id": "first"}, {"id": "last"}]
     assert [r.url.params.get("after") for r in requests] == [None, "first", "first"]
     assert all(r.url.path == "/v1/sessions/conv_codex/items" for r in requests)
-    assert retry_sleeps == [2.25]
+    assert retry_sleeps == ([0.75] if failure == "transport" else [2.25])
+
+
+async def test_transport_exhaustion_preserves_the_last_cause(retry_sleeps: list[float]) -> None:
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(503)
+        raise httpx.ReadError("connection dropped", request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        with pytest.raises(
+            codex_native._CodexResumeHistoryUnavailableError, match="connection dropped"
+        ) as error:
+            await codex_native._fetch_all_session_items_for_codex_resume(client, "conv_codex")
+
+    assert isinstance(error.value.__cause__, httpx.ReadError)
+    assert calls == 3
+    assert retry_sleeps == [0.75, 1.5]
 
 
 @pytest.mark.parametrize("local_state", ["valid", "missing", "invalid"])
+@pytest.mark.parametrize("status", [429, 499, 500, 502, 503, 504])
 @pytest.mark.parametrize(
     ("retry_after", "attempts", "delays"),
     [(None, 3, [0.75, 1.5]), ("3600", 1, [])],
 )
-async def test_persistent_throttling_uses_only_valid_local_history(
+async def test_persistent_failure_uses_only_valid_local_history(
     tmp_path: Path,
     retry_sleeps: list[float],
     local_state: str,
+    status: int,
     retry_after: str | None,
     attempts: int,
     delays: list[float],
@@ -81,7 +112,7 @@ async def test_persistent_throttling_uses_only_valid_local_history(
         nonlocal calls
         calls += 1
         return httpx.Response(
-            429,
+            status,
             headers={} if retry_after is None else {"Retry-After": retry_after},
             json={"error": "Too many requests"},
         )
@@ -101,7 +132,9 @@ async def test_persistent_throttling_uses_only_valid_local_history(
         if local_state == "valid":
             assert await resume == existing
         else:
-            with pytest.raises(codex_native._CodexResumeHistoryUnavailableError, match="429"):
+            with pytest.raises(
+                codex_native._CodexResumeHistoryUnavailableError, match=str(status)
+            ):
                 await resume
 
     assert calls == attempts
@@ -112,7 +145,7 @@ async def test_persistent_throttling_uses_only_valid_local_history(
         assert not list(codex_home.glob("sessions/**/*.jsonl"))
 
 
-@pytest.mark.parametrize("status", [401, 403, 404])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
 async def test_permanent_rejection_does_not_retry_or_fall_back(
     tmp_path: Path, retry_sleeps: list[float], status: int
 ) -> None:
@@ -148,13 +181,19 @@ async def test_permanent_rejection_does_not_retry_or_fall_back(
     assert existing.read_bytes() == before
 
 
-async def test_cancellation_during_backoff_stops_retrying(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("failure", [429, 499, 503, "transport"])
+async def test_cancellation_during_backoff_stops_retrying(
+    monkeypatch: pytest.MonkeyPatch, failure: int | str
+) -> None:
     calls = 0
 
     def handle(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(429)
+        if failure == "transport":
+            raise httpx.ReadError("connection dropped", request=request)
+        assert isinstance(failure, int)
+        return httpx.Response(failure)
 
     async def cancel(delay: float) -> None:
         raise asyncio.CancelledError
