@@ -55,7 +55,15 @@ from urllib.parse import parse_qs, urlsplit
 import filelock
 import httpx
 import pytest
-from playwright.sync_api import APIResponse, Error, Locator, Page, Route, expect
+from playwright.sync_api import (
+    APIResponse,
+    BrowserContext,
+    Error,
+    Locator,
+    Page,
+    Route,
+    expect,
+)
 
 from tests._helpers.compat import (
     COMPAT_SERVER_VERSION_ENV,
@@ -475,6 +483,41 @@ def _pw_api_request_contexts(request: pytest.FixtureRequest) -> Any:
     """
     with ui_retry_capture.configured_capture(request.config):
         return request.getfixturevalue("_pw_api_request_contexts")
+
+
+def _unroute_before_close(context: BrowserContext) -> None:
+    """Make closing ``context`` remove its pages' and its own route handlers first.
+
+    A handler can still be replaying a request when its test ends. Once the
+    context closes, reading that response fails, and Playwright raises the error
+    on the worker's next call, in another test. ``ignoreErrors`` drops such late
+    failures; ``wait`` would block on routes a test parked and never handled.
+    """
+    close = context.close
+
+    def close_after_unrouting(*args: Any, **kwargs: Any) -> None:
+        try:
+            for page in context.pages:
+                page.unroute_all(behavior="ignoreErrors")
+            context.unroute_all(behavior="ignoreErrors")
+        finally:
+            close(*args, **kwargs)
+
+    context.close = close_after_unrouting  # type: ignore[method-assign]
+
+
+@pytest.fixture
+def new_context(
+    new_context: Callable[..., BrowserContext],
+) -> Callable[..., BrowserContext]:
+    """Create pytest-playwright's contexts so that closing one unroutes it first."""
+
+    def create(**kwargs: Any) -> BrowserContext:
+        context = new_context(**kwargs)
+        _unroute_before_close(context)
+        return context
+
+    return create
 
 
 @pytest.hookimpl(tryfirst=True)
