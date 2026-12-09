@@ -74,9 +74,13 @@ together in Comments.
   their own tabs), **Open on GitHub**, **Copy GitHub link** and **Copy pull
   request number**, plus **Copy title** once the session's PR list, its overview
   or the link's card has read the PR and **Copy branch name** for the session's
-  own PR. Link is greyed out with its reason when the session already links the
-  PR, is full, or its host can't check the link. While the link has keyboard
-  focus, ⌘K offers the same actions. A side chat's link goes to the side
+  own PR. Link is greyed out with its reason when the session is full or its host
+  can't check the link. Once the session links the PR, those who may change the
+  session's PRs (its owner on a shared session) get **Remove from this session**
+  in its place, last after a separator, host offline included; it's greyed out
+  while another removal or a link of the PR is under way. Others still see Link,
+  greyed out as already linked. While the
+  link has keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
   chat's own session. A GitHub Enterprise link gets the menu only where the
   session already has a PR on that host. While its reply is still streaming in,
   a PR link stays as it was written: a click opens GitHub, and it has no menu,
