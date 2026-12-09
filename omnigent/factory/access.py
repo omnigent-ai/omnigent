@@ -7,6 +7,7 @@ owner before any Factory data is read. Shared visitors do not need their own opt
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from fastapi import Request
@@ -71,6 +72,7 @@ class FactoryAccess:
     auth_provider: AuthProvider | None
     conversation_store: ConversationStore
     permission_store: PermissionStore | None
+    announce_projects_changed: Callable[[str | None], None] | None = None
 
 
 def _source_level_cap(request: Request, source_session_id: str) -> int | None:

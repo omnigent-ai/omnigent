@@ -43,6 +43,19 @@ export function fullTextOf(
   };
 }
 
+/** Whether an added or deleted file's patch shows every line of it, so it needs no full text. */
+function patchHoldsWholeFile(fileDiff: FileDiffMetadata): boolean {
+  const added = fileDiff.type === "new";
+  if (!added && fileDiff.type !== "deleted") return false;
+  const lines = added ? fileDiff.additionLines : fileDiff.deletionLines;
+  if (fileDiff.hunks.length === 0) return lines.length === 0;
+  const [hunk] = fileDiff.hunks;
+  if (fileDiff.hunks.length !== 1 || !hunk) return false;
+  const start = added ? hunk.additionStart : hunk.deletionStart;
+  const count = added ? hunk.additionCount : hunk.deletionCount;
+  return start <= 1 && count === lines.length;
+}
+
 function shownSections(state: MarkdownPreviewState | undefined) {
   if (!state) return undefined;
   if (state.status === "ready") return state.sections;
@@ -115,7 +128,7 @@ export class MarkdownDiffStore {
     const current = () => !this.disposed && this.entries.get(path) === entry;
     const controller = new AbortController();
     entry.controller = controller;
-    if (entry.fileDiff.isPartial && !this.loadFullText) {
+    if (entry.fileDiff.isPartial && !this.loadFullText && !patchHoldsWholeFile(entry.fileDiff)) {
       // This patch's text isn't the earlier version's, so full text coming back prepares again.
       entry.text = undefined;
       this.settle(entry, { status: "unavailable", message: NO_FULL_TEXT_MESSAGE });
@@ -161,7 +174,9 @@ export class MarkdownDiffStore {
   }
 
   private async textOf(fileDiff: FileDiffMetadata) {
-    if (!fileDiff.isPartial || !this.loadFullText) return fullTextOf(fileDiff);
+    if (!fileDiff.isPartial || !this.loadFullText || patchHoldsWholeFile(fileDiff)) {
+      return fullTextOf(fileDiff);
+    }
     return fullTextOf(fileDiff, await this.loadFullText(fileDiff));
   }
 

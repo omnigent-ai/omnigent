@@ -1,7 +1,10 @@
 import {
   BellIcon,
   BellOffIcon,
+  ClockIcon,
   Columns3Icon,
+  FolderIcon,
+  HouseIcon,
   MessageCirclePlusIcon,
   MoreHorizontalIcon,
   PencilIcon,
@@ -11,6 +14,7 @@ import {
   Settings2Icon,
   ShareIcon,
   Trash2Icon,
+  UsersIcon,
   XIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -38,17 +42,24 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
-import { PROJECT_ID_PARAM, projectHomePath } from "./projectHomeNavigation";
+import {
+  PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
+  PROJECT_ID_PARAM,
+  projectHomePath,
+  projectToolSearch,
+} from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
-import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { teamAccess } from "./FactoryTeamDialog";
+import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
 
 interface ProjectComposerState {
   open: boolean;
@@ -210,28 +221,15 @@ function FactoryHeaderConnections({
   initialStage: FactoryStage | undefined;
   compact: boolean;
 }) {
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  if (settingsOpen && (!owner || !betaAvailable)) setSettingsOpen(false);
   return (
-    <>
-      <FactoryConnectionsMenu
-        projectId={projectId}
-        projectName={projectName}
-        owner={owner}
-        initialStage={initialStage}
-        slackAvailable={betaAvailable}
-        compact={compact}
-        onOpenSlackSettings={() => setSettingsOpen(true)}
-      />
-      {settingsOpen && owner && betaAvailable && (
-        <ProjectSettingsDialog
-          open
-          projectId={projectId}
-          projectName={projectName}
-          onOpenChange={setSettingsOpen}
-        />
-      )}
-    </>
+    <FactoryConnectionsMenu
+      projectId={projectId}
+      projectName={projectName}
+      owner={owner}
+      initialStage={initialStage}
+      slackAvailable={betaAvailable}
+      compact={compact}
+    />
   );
 }
 
@@ -311,6 +309,7 @@ function ProjectHomeActionsMenu({
   const navigate = useNavigate();
   const { projectId, projectName, config } = useProjectHomeConfig(routeName);
   const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
   const { actions, dialogs } = useProjectFolderMenu(
     projectName,
     projectId,
@@ -323,8 +322,17 @@ function ProjectHomeActionsMenu({
     () => navigate("/", { replace: true }),
   );
   const factory = useFactoryProject(projectName);
+  const spacesEnabled = useSpacesEnabled();
+  const unavailableTools = useUnavailableProjectTools();
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
+  const homeSpaceProjectId =
+    ownerActions &&
+    factory.betaAvailable === true &&
+    factory.homeSpaceSupported === true &&
+    spacesEnabled
+      ? factory.projectId
+      : null;
   // Everyone who reads a Factory project reads its mandate; Managers and the owner change it.
   const mandateProjectId = factory.projectId;
   const canEditMandate =
@@ -334,6 +342,9 @@ function ProjectHomeActionsMenu({
   // closes the dialog for good rather than until the access comes back.
   const [editingStages, setEditingStages] = useState<string | null>(null);
   if (editingStages !== null && editingStages !== stagesProjectId) setEditingStages(null);
+  const [editingHomeSpace, setEditingHomeSpace] = useState<string | null>(null);
+  if (editingHomeSpace !== null && editingHomeSpace !== homeSpaceProjectId)
+    setEditingHomeSpace(null);
   const [editingMandate, setEditingMandate] = useState<string | null>(null);
   if (editingMandate !== null && editingMandate !== mandateProjectId) setEditingMandate(null);
   // Only a Manager, the owner included, sees or changes who the project is shared with.
@@ -344,7 +355,7 @@ function ProjectHomeActionsMenu({
   const [sharing, setSharing] = useState<string | null>(null);
   if (sharing !== null && sharing !== shareProjectId) setSharing(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
-  const opening = useRef<"stages" | "mandate" | "share" | null>(null);
+  const opening = useRef<"stages" | "mandate" | "share" | "homeSpace" | "tool" | null>(null);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -396,6 +407,7 @@ function ProjectHomeActionsMenu({
             size="icon-sm"
             aria-label={`Project actions for ${projectName}`}
             data-testid="project-home-actions"
+            {...{ [PROJECT_ACTIONS_TRIGGER_ATTRIBUTE]: "" }}
             className={buttonClass}
           >
             <MoreHorizontalIcon className={iconClass} />
@@ -417,12 +429,54 @@ function ProjectHomeActionsMenu({
             }
             event.preventDefault();
             opening.current = null;
+            // An opened tool keeps the focus it took rather than returning it here.
+            if (dialog === "tool") return;
             if (dialog === "stages") setEditingStages(stagesProjectId);
+            else if (dialog === "homeSpace") setEditingHomeSpace(homeSpaceProjectId);
             else if (dialog === "mandate") setEditingMandate(mandateProjectId);
             else setSharing(shareProjectId);
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
+          {/* Phones have no tool rail, so the menu opens the project's tools full-screen. */}
+          {isMobile && factory.projectId !== null && (
+            <>
+              <DropdownMenuItem
+                className={itemClass}
+                onSelect={() => {
+                  // Files hides behind the composer, as it does behind a ticket.
+                  useProjectComposerStore.getState().setOpen(false);
+                  opening.current = "tool";
+                  replaceSearchParams(projectToolSearch(searchParams, "files"));
+                }}
+              >
+                <FolderIcon className="size-3.5" />
+                Files
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className={itemClass}
+                onSelect={() => {
+                  opening.current = "tool";
+                  replaceSearchParams(projectToolSearch(searchParams, "team"));
+                }}
+              >
+                <UsersIcon className="size-3.5" />
+                Team
+              </DropdownMenuItem>
+              {!unavailableTools.has("automations") && (
+                <DropdownMenuItem
+                  className={itemClass}
+                  onSelect={() => {
+                    opening.current = "tool";
+                    replaceSearchParams(projectToolSearch(searchParams, "automations"));
+                  }}
+                >
+                  <ClockIcon className="size-3.5" />
+                  Automations
+                </DropdownMenuItem>
+              )}
+            </>
+          )}
           {ownerActions && (
             <DropdownMenuItem className={itemClass} onSelect={actions.openRename}>
               <PencilIcon className="size-3.5" />
@@ -438,6 +492,18 @@ function ProjectHomeActionsMenu({
             >
               <Columns3Icon className="size-3.5" />
               Edit stages
+            </DropdownMenuItem>
+          )}
+          {homeSpaceProjectId !== null && (
+            <DropdownMenuItem
+              className={itemClass}
+              data-testid="project-home-space"
+              onSelect={() => {
+                opening.current = "homeSpace";
+              }}
+            >
+              <HouseIcon className="size-3.5" />
+              Home space
             </DropdownMenuItem>
           )}
           {mandateProjectId !== null && (
@@ -502,6 +568,19 @@ function ProjectHomeActionsMenu({
           onClose={() => setEditingStages(null)}
         />
       )}
+      {editingHomeSpace !== null && editingHomeSpace === homeSpaceProjectId && (
+        <FactoryHomeSpaceDialog
+          projectId={editingHomeSpace}
+          projectName={projectName}
+          onClose={() => setEditingHomeSpace(null)}
+          onSaved={(spaceId) => {
+            const next = new URLSearchParams(searchParams);
+            if (spaceId !== null) next.set("tab", "home");
+            else if (next.get("tab") === "home") next.delete("tab");
+            replaceSearchParams(next);
+          }}
+        />
+      )}
       {editingMandate !== null && editingMandate === mandateProjectId && (
         <FactoryMandateDialog
           projectId={editingMandate}
@@ -522,12 +601,15 @@ function ProjectHomeActionsMenu({
   );
 }
 
-/** Searching a Factory project returns from Summary or Rules to its ticket results. */
+/** Searching a Factory project returns from Home, Summary or Rules to its ticket results. */
 export function useProjectTicketSearchNavigation() {
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   return (query: string) => {
-    if (query.trim() !== "" && ["summary", "rules"].includes(searchParams.get("tab") ?? "")) {
+    if (
+      query.trim() !== "" &&
+      ["home", "summary", "rules"].includes(searchParams.get("tab") ?? "")
+    ) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
       replaceSearchParams(next);

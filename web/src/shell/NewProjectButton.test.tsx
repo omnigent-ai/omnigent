@@ -133,7 +133,7 @@ beforeEach(() => {
         }) => void;
       },
     ) => {
-      options?.onSuccess?.({ id: "new-project", name: input.name, config: input.config ?? {} });
+      options?.onSuccess?.({ id: "new-project", name: input.name, config: {} });
     },
   );
   mocks.createDirectory.mockResolvedValue("/Users/me/Garden");
@@ -1000,7 +1000,7 @@ describe("Factory during project creation", () => {
             options.onSuccess({
               id: "new-project",
               name: "Garden",
-              config: { host_id: "host_1", workspace: "/work/repo" },
+              config: {},
             });
         },
       );
@@ -1124,18 +1124,23 @@ describe("Factory during project creation", () => {
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
   });
 
-  it("blocks a host-only Factory project until a working directory is selected", () => {
+  it.each([
+    ["an explicitly selected host", [laptop, desktop], true],
+    ["the visible default host", [laptop], false],
+  ] as const)("blocks a host-only Factory project with %s", (_case, hosts, selectDesktop) => {
     mocks.serverInfo = {
       ...projectServerInfo,
       features: { ...projectServerInfo.features, factory: true },
     };
-    renderButton([laptop, desktop]);
+    renderButton([...hosts]);
     chooseName();
-    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
-      button: 0,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+    if (selectDesktop) {
+      fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
+        button: 0,
+        pointerType: "mouse",
+      });
+      fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+    }
     fireEvent.click(screen.getByTestId("new-project-confirm"));
 
     expect(screen.getByRole("alert")).toHaveTextContent(
@@ -1153,21 +1158,6 @@ describe("Factory during project creation", () => {
       "The project couldn’t be created. Try again.",
     );
     expect(screen.getByRole("alert")).not.toHaveTextContent("/private/service-state");
-  });
-
-  it("asks for a directory when the visible default host was not reselected", () => {
-    mocks.serverInfo = {
-      ...projectServerInfo,
-      features: { ...projectServerInfo.features, factory: true },
-    };
-    renderButton([laptop]);
-    chooseName();
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
-
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Choose a working directory on the selected host.",
-    );
-    expect(mocks.createProject).not.toHaveBeenCalled();
   });
 
   it("accepts a managed Factory project without a physical host path", async () => {

@@ -67,13 +67,15 @@ def require_owned_session(
     allow_inactive: bool = False,
     label_keys: tuple[str, ...] | None = None,
     min_level: int = LEVEL_OWNER,
+    conversation_cache: dict[str, Conversation | None] | None = None,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
     The caller needs at least ``min_level`` on the root the session belongs
     to; children inherit the root's grant. Other users' grants, public grants
     and project access do not count. Ownership stays the default: only a
-    destination check passes a lower level.
+    destination check passes a lower level. A conversation cache may be shared
+    within one request when every ownership check uses the same label projection.
     """
     if label_keys is not None:
         label_keys = tuple(
@@ -83,9 +85,16 @@ def require_owned_session(
         )
 
     def get(session_id: str) -> Conversation | None:
-        if label_keys is None:
-            return conversations.get_conversation(session_id)
-        return conversations.get_conversation(session_id, label_keys=label_keys)
+        if conversation_cache is not None and session_id in conversation_cache:
+            return conversation_cache[session_id]
+        result = (
+            conversations.get_conversation(session_id)
+            if label_keys is None
+            else conversations.get_conversation(session_id, label_keys=label_keys)
+        )
+        if conversation_cache is not None:
+            conversation_cache[session_id] = result
+        return result
 
     session_id = normalize_uuid(identifier)
     session = get(session_id) if session_id else None

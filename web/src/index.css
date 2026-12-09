@@ -2007,10 +2007,15 @@ html[data-electron-mac] .breadcrumb-folder {
      too. Suppressed inline (`transition: none`) while a drag is live so the
      overlay tracks the finger 1:1. */
   :is([data-ios-native], [data-android-native]) .conversations-sidebar {
-    transition-property: transform, translate;
+    transition-property: transform, translate, margin-right, opacity;
     transition-duration: 360ms;
     transition-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
     will-change: transform, translate;
+  }
+
+  /* Docked motion covers only the fixed sidebar width, so it settles faster. */
+  :is([data-ios-native], [data-android-native]) .conversations-sidebar[data-side-by-side] {
+    transition-duration: 150ms;
   }
 
   /* Leading-edge shadow so the drawer reads as a native layer lifted above the

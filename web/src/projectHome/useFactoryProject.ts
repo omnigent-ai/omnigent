@@ -71,6 +71,8 @@ export function useFactoryProject(projectName: string): {
   canEdit: boolean;
   /** Beta availability from the existing Factory settings read. */
   betaAvailable?: boolean;
+  /** Whether the server reports `home_space_id` on owner Factory settings. */
+  homeSpaceSupported?: boolean;
   /** Initial stage from the same gated settings read as projectId. */
   initialStage?: FactoryStage;
   /** The caller's level on the project, as its Factory settings report it, once read. */
@@ -125,6 +127,8 @@ export function useFactoryProject(projectName: string): {
   return {
     owner: ownProject !== undefined,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
+    homeSpaceSupported:
+      featureOn && !denied && settings.data !== undefined && "home_space_id" in settings.data,
     initialStage: featureOn && !denied ? settings.data?.stages.stages[0] : undefined,
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,
     // Session filing resolves personal project names, independently of ticket permissions.

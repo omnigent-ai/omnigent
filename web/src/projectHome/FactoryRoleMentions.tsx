@@ -87,11 +87,12 @@ type RoleMentionTextareaProps = Omit<ComponentProps<typeof Textarea>, "value" | 
   value: string;
   onValueChange: (value: string) => void;
   roles: readonly ProjectIdentity[];
+  placement?: "top" | "bottom";
 };
 
 export const RoleMentionTextarea = forwardRef<HTMLTextAreaElement, RoleMentionTextareaProps>(
   function RoleMentionTextarea(
-    { value, onValueChange, roles, onKeyDown, className, ...props },
+    { value, onValueChange, roles, onKeyDown, className, placement = "bottom", ...props },
     ref,
   ) {
     const textarea = useRef<HTMLTextAreaElement>(null);
@@ -211,7 +212,12 @@ export const RoleMentionTextarea = forwardRef<HTMLTextAreaElement, RoleMentionTe
             // Keeps focus, and so the caret, in the comment box, scrollbar included.
             onMouseDown={(event) => event.preventDefault()}
             aria-label="Roles to mention"
-            className="absolute top-full left-0 z-20 mt-1 max-h-56 min-w-48 overflow-y-auto rounded-md border bg-popover p-1 text-sm shadow-md"
+            className={cn(
+              "absolute left-0 z-20 min-w-48 overflow-y-auto rounded-md border bg-popover p-1 text-sm shadow-md",
+              placement === "top"
+                ? "bottom-full mb-1 max-h-[min(14rem,30dvh)]"
+                : "top-full mt-1 max-h-56",
+            )}
           >
             {suggestions.map((role, index) => (
               <li

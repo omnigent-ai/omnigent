@@ -1425,89 +1425,85 @@ def _pull_request_call_passes(method: str, caller: str | None, session: str) -> 
     return 503
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("session", ["conv_share", "conv_open"])
-@pytest.mark.parametrize(
-    "caller",
-    [
-        "real-owner@example.com",
-        "owner@example.com",
-        "manager@example.com",
-        "viewer@example.com",
-        "admin@example.com",
-        None,
-    ],
-    ids=["owner", "editor", "manager", "viewer", "admin", "anonymous"],
+_PR_GATE_CALLERS = (
+    "real-owner@example.com",
+    "owner@example.com",
+    "manager@example.com",
+    "viewer@example.com",
+    "admin@example.com",
+    None,
 )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "method", ["GetPullRequest", *_PR_BROWSE_READS, "ListReviewThreadComments"]
 )
 async def test_workspace_api_pull_request_reads_keep_their_rest_gates(
-    client: httpx.AsyncClient, session: str, caller: str | None, method: str
+    client: httpx.AsyncClient, method: str, subtests: Any
 ) -> None:
     """Each read has its REST route's gate; GetPullRequest is the owner's alone for now."""
-    headers = {"Content-Type": "application/json"}
-    if caller is not None:
-        headers["X-Forwarded-Email"] = caller
-    resp = await client.post(
-        f"/v1/sessions/{session}/workspace"
-        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
-        headers=headers,
-        content=b'{"prUrl": "https://github.com/example/app/pull/7"}',
-    )
+    for caller in _PR_GATE_CALLERS:
+        for session in ("conv_share", "conv_open"):
+            with subtests.test(method=method, caller=caller, session=session):
+                # Give each request its own runner call logs.
+                set_runner_router(_FakeRunnerRouter(_RecordingRunnerClient()))
+                headers = {"Content-Type": "application/json"}
+                if caller is not None:
+                    headers["X-Forwarded-Email"] = caller
+                resp = await client.post(
+                    f"/v1/sessions/{session}/workspace"
+                    f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+                    headers=headers,
+                    content=b'{"prUrl": "https://github.com/example/app/pull/7"}',
+                )
 
-    assert resp.status_code == _pull_request_call_passes(method, caller, session), resp.text
-    if resp.status_code == 503:
-        assert b"unavailable" in resp.content
+                assert resp.status_code == _pull_request_call_passes(method, caller, session), (
+                    resp.text
+                )
+                if resp.status_code == 503:
+                    assert b"unavailable" in resp.content
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session", ["conv_share", "conv_open"])
-@pytest.mark.parametrize(
-    "caller",
-    [
-        "real-owner@example.com",
-        "owner@example.com",
-        "manager@example.com",
-        "viewer@example.com",
-        "admin@example.com",
-        None,
-    ],
-    ids=["owner", "editor", "manager", "viewer", "admin", "anonymous"],
-)
 @pytest.mark.parametrize("method", sorted(_PR_OWNER_METHODS))
 async def test_workspace_api_pull_request_changes_are_the_session_owners_alone(
-    client: httpx.AsyncClient, session: str, caller: str | None, method: str
+    client: httpx.AsyncClient, method: str, subtests: Any
 ) -> None:
     """They act as the host's account, so no editor or admin makes them, as on REST."""
-    headers = {"Content-Type": "application/json"}
-    if caller is not None:
-        headers["X-Forwarded-Email"] = caller
-    fields = _PR_OWNER_METHODS[method]
-    named = "pullRequests" in fields or "prUrls" in fields or "branch" in fields
-    pr_url = {} if named else {"prUrl": "https://github.com/example/app/pull/7"}
-    body = {**pr_url, **fields}
-    content = json.dumps(body).encode()
-    expected = _pull_request_call_passes(method, caller, session)
-    if method in _PULL_REQUEST_OWNER_STREAMS:
-        content = connect_frame(content)
-        headers["Content-Type"] = "application/connect+json"
-        # A stream that got past the gate ends with its error inside a 200 answer.
-        expected = 200 if expected == 503 else expected
-    resp = await client.post(
-        f"/v1/sessions/{session}/workspace"
-        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
-        headers=headers,
-        content=content,
-    )
+    for caller in _PR_GATE_CALLERS:
+        for session in ("conv_share", "conv_open"):
+            with subtests.test(method=method, caller=caller, session=session):
+                # Give each request its own runner call logs.
+                set_runner_router(_FakeRunnerRouter(_RecordingRunnerClient()))
+                headers = {"Content-Type": "application/json"}
+                if caller is not None:
+                    headers["X-Forwarded-Email"] = caller
+                fields = _PR_OWNER_METHODS[method]
+                named = "pullRequests" in fields or "prUrls" in fields or "branch" in fields
+                pr_url = {} if named else {"prUrl": "https://github.com/example/app/pull/7"}
+                body = {**pr_url, **fields}
+                content = json.dumps(body).encode()
+                expected = _pull_request_call_passes(method, caller, session)
+                if method in _PULL_REQUEST_OWNER_STREAMS:
+                    content = connect_frame(content)
+                    headers["Content-Type"] = "application/connect+json"
+                    # A stream that got past the gate ends with its error inside a 200 answer.
+                    expected = 200 if expected == 503 else expected
+                resp = await client.post(
+                    f"/v1/sessions/{session}/workspace"
+                    f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+                    headers=headers,
+                    content=content,
+                )
 
-    assert resp.status_code == expected, resp.text
-    if method in _PULL_REQUEST_OWNER_STREAMS and expected == 200:
-        assert b"unavailable" in resp.content
-    if resp.status_code == 403:
-        assert "Only the session's owner can use this" in resp.text
-    if resp.status_code == 503:
-        assert b"unavailable" in resp.content
+                assert resp.status_code == expected, resp.text
+                if method in _PULL_REQUEST_OWNER_STREAMS and expected == 200:
+                    assert b"unavailable" in resp.content
+                if resp.status_code == 403:
+                    assert "Only the session's owner can use this" in resp.text
+                if resp.status_code == 503:
+                    assert b"unavailable" in resp.content
 
 
 @pytest.mark.asyncio

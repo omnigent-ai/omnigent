@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from connectrpc.code import Code
@@ -231,10 +232,18 @@ async def test_a_snapshot_whose_objects_went_missing_falls_back_to_committed_cha
     assert [file.path for file in recaptured.files] == ["later.txt", "new.txt"]
 
 
+@pytest.mark.parametrize(
+    "rebuild_before_reads",
+    [False, True],
+    ids=["store-not-yet-rebuilt", "store-rebuilt-before-reads"],
+)
 async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_its_changes(
-    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    snapshots_on: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rebuild_before_reads: bool,
 ) -> None:
-    """Visiting more checkouts than the host keeps stores for, then coming back."""
+    """An evicted store stays pending even if it was rebuilt before the checkout was read."""
     monkeypatch.setattr(snapshot_store, "MAX_STORES", 1)
     first = _repository(tmp_path / "first")
     (first / "new.txt").write_text("new\n")
@@ -242,13 +251,34 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
     (other / "a.txt").write_text("edited\n")
     assert (await _captured(first)).base.snapshot.commit
     await _captured(other)  # its store takes the only place, so the first checkout's goes
+    if rebuild_before_reads:
+        manager = snapshots.working_copy_snapshots()
+        assert manager is not None
+        repository = await GitRepository.discover(first, Deadline(10))
+        assert repository is not None
+        await manager._stores.store_for(repository, first, Deadline(10))
+    # The recapture the next read starts waits, so both reads see it pending.
+    release = asyncio.Event()
+    real_capture = snapshot_capture.capture
 
-    returning = await _changes(first)
-    listed = await list_branch_commits(first, _commits_request())
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        return await real_capture(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_capture, "capture", held)
+
+    if rebuild_before_reads:
+        # Read commits first: _changes' missing-object fallback would hide the stale record.
+        listed = await list_branch_commits(first, _commits_request())
+        returning = await _changes(first)
+    else:
+        returning = await _changes(first)
+        listed = await list_branch_commits(first, _commits_request())
 
     for snapshot in (returning.base.snapshot, listed.working_copy):
         assert not snapshot.commit and snapshot.captured_at_unix == 0 and snapshot.capturing
     assert list(returning.files) == []
+    release.set()
     recaptured = await _captured(first)
     assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0
     assert [file.path for file in recaptured.files] == ["new.txt"]
