@@ -3566,13 +3566,6 @@ function AppShellImpl() {
     !executionLogsOpen &&
     !filesPanelOpen,
   );
-  // Only an inline rail, or a Factory board's tools column, takes room beside the header;
-  // below md the rail is a drawer.
-  let headerRightOffset = "0px";
-  if (workspacePanelVisible && !mobileViewport) headerRightOffset = `${inlinePanelWidth}px`;
-  else if (projectHomeName !== null && projectToolsWidth !== null) {
-    headerRightOffset = projectToolsWidth;
-  }
   // ⇧⌘F and its ⌘K row: a hidden workspace opens straight into full screen.
   const toggleWorkspaceFullScreen = useCallback(() => {
     if (!workspacePanelVisible) {
@@ -3637,6 +3630,13 @@ function AppShellImpl() {
     rootSessionResolved && !warmRailSessionId,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
   );
+  // Only an inline rail, or a Factory board's tools column, takes room beside the header;
+  // below md the rail is a drawer.
+  let headerRightOffset = "0px";
+  if (workspacePanelVisible && !mobileViewport) headerRightOffset = `${inlinePanelWidth}px`;
+  else if (projectHomeName !== null && projectToolsWidth !== null) {
+    headerRightOffset = projectToolsWidth;
+  }
   rightSidebarWindowRef.current = {
     canShow: Boolean(conversationId) && hasRailContent,
     width: inlinePanelWidthInWiderWindow,
