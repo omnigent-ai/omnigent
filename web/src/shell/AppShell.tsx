@@ -3536,6 +3536,13 @@ function AppShellImpl() {
     !executionLogsOpen &&
     !filesPanelOpen,
   );
+  // Only an inline rail, or a Factory board's tools column, takes room beside the header;
+  // below md the rail is a drawer.
+  let headerRightOffset = "0px";
+  if (workspacePanelVisible && !mobileViewport) headerRightOffset = `${inlinePanelWidth}px`;
+  else if (projectHomeName !== null && projectToolsWidth !== null) {
+    headerRightOffset = projectToolsWidth;
+  }
   // ⇧⌘F and its ⌘K row: a hidden workspace opens straight into full screen.
   const toggleWorkspaceFullScreen = useCallback(() => {
     if (!workspacePanelVisible) {
@@ -3760,13 +3767,7 @@ function AppShellImpl() {
                 )}
                 style={
                   {
-                    // Only an inline rail takes room beside the header; below md it's a drawer.
-                    "--workspace-panel-offset":
-                      workspacePanelVisible && !mobileViewport
-                        ? `${inlinePanelWidth}px`
-                        : projectHomeName !== null
-                          ? (projectToolsWidth ?? "0px")
-                          : "0px",
+                    "--workspace-panel-offset": headerRightOffset,
                     "--omnigent-header-height": headerClearanceHidden ? "0px" : undefined,
                   } as CSSProperties
                 }

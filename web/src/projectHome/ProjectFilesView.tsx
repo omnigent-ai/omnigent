@@ -138,7 +138,7 @@ export function ProjectFilesView({
   const writable = canEdit && !accessLost && !unsupported;
   return (
     <section aria-label="Project files" className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
+      <header className="flex min-h-16 shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
         <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
           Files{" "}
           {!accessLost && !unsupported && files.data && (
