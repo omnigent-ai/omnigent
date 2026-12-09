@@ -11030,3 +11030,369 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+# ── find_child_conversations_by_labels ──────────────
+
+
+def _seed_labelled_children(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Conversation, Conversation]:
+    """
+    Seed two parents whose children tie on ``created_at``, repeat label values
+    and include archived rows and recovery state, plus a grandchild carrying a
+    matching label.
+    """
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.session_recovery import SessionRecovery
+
+    parent = store.create_conversation()
+    other = store.create_conversation()
+    first_child = None
+    for index in range(230):
+        # Ten children per second, so listing order falls back to the tiebreaker.
+        monkeypatch.setattr(store_mod, "now_epoch", lambda second=1_000 + index // 10: second)
+        child = store.create_conversation(
+            parent_conversation_id=(other if index % 23 == 0 else parent).id,
+            title=f"worker:{index}",
+        )
+        first_child = first_child or child
+        labels = {"native.task": f"task-{index % 40}"}
+        if index % 3 == 0:
+            labels["native.call"] = f"call-{index % 25}"
+        store.set_labels(child.id, labels)
+        if index >= 220:
+            # Newer than every task-2 child, so a match on it would displace them.
+            recovery = SessionRecovery(host_id="host-1", runner_id="runner-1", interrupted_at=1)
+            assert store.replace_session_recovery(child.id, None, recovery)
+        if index % 7 == 0:
+            store.update_conversation(child.id, archived=True)
+    assert first_child is not None
+    grandchild = store.create_conversation(parent_conversation_id=first_child.id, title="nested:1")
+    store.set_labels(grandchild.id, {"native.task": "task-1"})
+    return parent, other
+
+
+@pytest.mark.parametrize("limit", [None, 1, 3])
+def test_find_child_conversations_by_labels_matches_paging_the_listing(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int | None,
+) -> None:
+    """
+    The indexed lookup returns what paging ``list_conversations`` returns: the
+    same rows, newest first with the listing's tiebreaker, without archived
+    children, another parent's children or grandchildren.
+    """
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store import ConversationStore
+
+    parent, other = _seed_labelled_children(conversation_store, monkeypatch)
+    queries: list[dict[str, list[str]]] = [
+        {"native.task": ["task-1"]},
+        {"native.task": ["task-0", "task-7"]},
+        {"native.task": [f"task-{index}" for index in range(40)]},
+        {"native.task": ["task-3", "absent"], "native.call": ["call-3", "call-4"]},
+        {"native.call": [f"call-{index}" for index in range(25)]},
+        {"native.task": []},
+        {"absent.key": ["task-1"]},
+        {f"{RECOVERY_LABEL_PREFIX}host_id": ['"host-1"']},
+        {"native.task": ["task-2"], f"{RECOVERY_LABEL_PREFIX}host_id": ['"host-1"']},
+        # More keys than one probe holds, so the keys are probed in batches.
+        {**{f"absent.{index}": ["task-1"] for index in range(200)}, "native.task": ["task-1"]},
+    ]
+    for owner in (parent, other):
+        for labels in queries:
+            expected = ConversationStore.find_child_conversations_by_labels(
+                conversation_store, owner.id, labels, limit=limit
+            )
+            assert (
+                conversation_store.find_child_conversations_by_labels(
+                    owner.id, labels, limit=limit
+                )
+                == expected
+            )
+    # The seed exercises duplicates and archived rows rather than matching trivially.
+    duplicates = ConversationStore.find_child_conversations_by_labels(
+        conversation_store, parent.id, {"native.task": ["task-1"]}
+    )
+    assert len(duplicates) > 1
+    assert all(not child.archived for child in duplicates)
+
+
+def _record_hydration(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> list[list[str]]:
+    """Record the ids each ``get_conversations`` call hydrates."""
+    hydrated: list[list[str]] = []
+    get_conversations = store.get_conversations
+
+    def record(conversation_ids: list[str], **kwargs: Any) -> dict[str, Conversation]:
+        hydrated.append(list(conversation_ids))
+        return get_conversations(conversation_ids, **kwargs)
+
+    monkeypatch.setattr(store, "get_conversations", record)
+    return hydrated
+
+
+def test_find_child_conversations_by_labels_loads_only_the_matches(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
+    hydrated = _record_hydration(conversation_store, monkeypatch)
+    monkeypatch.setattr(
+        conversation_store, "list_conversations", MagicMock(side_effect=AssertionError("listed"))
+    )
+    [child] = conversation_store.find_child_conversations_by_labels(
+        parent.id, {"native.task": ["task-2"]}, limit=1
+    )
+    assert child.labels["native.task"] == "task-2"
+    assert hydrated == [[child.id]]
+
+
+def test_find_child_conversations_by_labels_hydrates_matches_in_batches(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import ConversationStore
+
+    parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
+    labels = {"native.task": [f"task-{index}" for index in range(40)]}
+    expected = ConversationStore.find_child_conversations_by_labels(
+        conversation_store, parent.id, labels
+    )
+    hydrated = _record_hydration(conversation_store, monkeypatch)
+    assert conversation_store.find_child_conversations_by_labels(parent.id, labels) == expected
+    assert len(expected) > 100
+    assert [len(batch) for batch in hydrated] == [100] * (len(expected) // 100) + [
+        len(expected) % 100
+    ]
+
+
+def test_find_child_conversations_by_labels_ignores_keys_that_differ_in_case(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A key that only a case-insensitive collation equates is a non-match, as in the listing."""
+    from omnigent.stores.conversation_store import ConversationStore
+
+    parent = conversation_store.create_conversation()
+    upper = conversation_store.create_conversation(
+        parent_conversation_id=parent.id, title="worker:upper"
+    )
+    conversation_store.set_labels(upper.id, {"NATIVE.TASK": "task-1"})
+    exact = conversation_store.create_conversation(
+        parent_conversation_id=parent.id, title="worker:exact"
+    )
+    conversation_store.set_labels(exact.id, {"native.task": "task-1"})
+    labels = {"native.task": ["task-1"]}
+    found = conversation_store.find_child_conversations_by_labels(parent.id, labels)
+    assert [child.id for child in found] == [exact.id]
+    assert found == ConversationStore.find_child_conversations_by_labels(
+        conversation_store, parent.id, labels
+    )
+
+
+def test_find_child_conversations_by_labels_rechecks_matches_that_change(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A match archived or relabelled before it is loaded gets the listing's answer."""
+    from omnigent.stores.conversation_store import ConversationStore
+
+    parent = conversation_store.create_conversation()
+    for index in range(3):
+        child = conversation_store.create_conversation(
+            parent_conversation_id=parent.id, title=f"worker:{index}"
+        )
+        conversation_store.set_labels(child.id, {"native.task": "task-1"})
+    labels = {"native.task": ["task-1"]}
+    first, second, third = conversation_store.find_child_conversations_by_labels(parent.id, labels)
+    get_conversations = conversation_store.get_conversations
+
+    def change_then_load(conversation_ids: list[str], **kwargs: Any) -> dict[str, Conversation]:
+        conversation_store.update_conversation(first.id, archived=True)
+        conversation_store.set_labels(second.id, {"native.task": "task-2"})
+        return get_conversations(conversation_ids, **kwargs)
+
+    monkeypatch.setattr(conversation_store, "get_conversations", change_then_load)
+    found = conversation_store.find_child_conversations_by_labels(parent.id, labels, limit=1)
+    assert [child.id for child in found] == [third.id]
+    assert found == ConversationStore.find_child_conversations_by_labels(
+        conversation_store, parent.id, labels, limit=1
+    )
+
+
+def test_child_label_lookup_runs_each_page_in_its_own_transaction(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
+    events: list[str] = []
+
+    def begin(_conn) -> None:
+        events.append("begin")
+
+    def statement(_conn, _cursor, sql, _parameters, _context, _executemany) -> None:
+        if "FROM conversations" in sql and "parent_conversation_id" in sql:
+            events.append("page")
+
+    event.listen(conversation_store._conv_engine, "begin", begin)
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", statement)
+    try:
+        # A miss reads all 220 children: three 100-row pages for two label keys.
+        conversation_store._child_conversation_ids_with_labels(
+            parent.id, {"native.task": ["absent"], "native.call": ["absent"]}
+        )
+        miss = list(events)
+        events.clear()
+        conversation_store._child_conversation_ids_with_labels(
+            parent.id, {"native.task": ["task-1"]}, limit=1
+        )
+    finally:
+        event.remove(conversation_store._conv_engine, "begin", begin)
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", statement)
+    pages = [event_name for event_name in miss if event_name == "page"]
+    assert len(pages) == 3
+    # Each page opens its own transaction rather than one spanning the walk.
+    assert [event_name for event_name in miss if event_name in ("begin", "page")] == [
+        "begin",
+        "page",
+    ] * 3
+    assert [event_name for event_name in events if event_name == "begin"] == ["begin"]
+
+
+def test_child_label_lookup_pages_through_a_timestamp_tie_group(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pages, limits and the listing's tiebreaker hold when hundreds of children share a second."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.stores.conversation_store import ConversationStore
+
+    parent = conversation_store.create_conversation()
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: 5_000)
+    for index in range(450):
+        child = conversation_store.create_conversation(
+            parent_conversation_id=parent.id, title=f"worker:{index}"
+        )
+        conversation_store.set_labels(
+            child.id, {"native.task": f"task-{index % 30}", "native.call": f"call-{index % 7}"}
+        )
+    cases = [
+        (labels, limit)
+        for labels in (
+            {"native.task": ["task-1"]},
+            {"native.task": ["task-1", "task-2"], "native.call": ["call-3"]},
+        )
+        for limit in (None, 1, 5, 40)
+    ]
+    expected = [
+        ConversationStore.find_child_conversations_by_labels(
+            conversation_store, parent.id, labels, limit=limit
+        )
+        for labels, limit in cases
+    ]
+    queries: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if "FROM conversations" in statement and "parent_conversation_id" in statement:
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        found = [
+            conversation_store.find_child_conversations_by_labels(parent.id, labels, limit=limit)
+            for labels, limit in cases
+        ]
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    assert found == expected
+    if conversation_store._conv_engine.dialect.name != "sqlite":
+        return
+    with conversation_store._conv_engine.connect() as conn:
+        plans = [
+            str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+            for statement, parameters in queries
+        ]
+    # The tied group is read in index order; nothing sorts it.
+    assert not any("TEMP B-TREE" in plan for plan in plans), plans
+    assert any("(created_at,id)<(?,?)" in "".join(plan.split()) for plan in plans), plans
+
+
+def test_child_label_lookup_seeks_the_parent_index_and_label_keys(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if conversation_store._engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query-plan assertion")
+    parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
+    queries: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        conversation_store._child_conversation_ids_with_labels(
+            parent.id, {"native.task": ["task-0"], "native.call": ["call-0"]}
+        )
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    with conversation_store._conv_engine.connect() as conn:
+        plans = [
+            str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+            for statement, parameters in queries
+        ]
+    pages = [plan for plan in plans if "idx_conversations_parent" in plan]
+    probes = [plan for plan in plans if "conversation_labels" in plan]
+    # 220 children, two label keys: three 100-row pages, each probed by primary key.
+    assert len(pages) == len(probes) == 3, plans
+    assert len(plans) == len(pages) + len(probes), plans
+    for plan in probes:
+        assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
+    assert not any("SCAN" in plan or "TEMP B-TREE" in plan for plan in plans), plans
+
+
+def test_child_label_lookup_cursor_page_seeks_past_newer_children(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later page starts at its cursor on the parent index, not at the newest child."""
+    dialect = conversation_store._conv_engine.dialect.name
+    if dialect not in ("postgresql", "mysql"):
+        pytest.skip("PostgreSQL and MySQL cursor-plan assertion")
+    parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
+    pages: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if "FROM conversations" in statement and "parent_conversation_id" in statement:
+            pages.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        conversation_store._child_conversation_ids_with_labels(
+            parent.id, {"native.task": ["task-0"], "native.call": ["call-0"]}
+        )
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    assert len(pages) == 3, pages
+    statement, parameters = pages[-1]
+    with conversation_store._conv_engine.connect() as conn:
+        if dialect == "mysql":
+            plan = "\n".join(
+                row[0] for row in conn.exec_driver_sql("EXPLAIN ANALYZE " + statement, parameters)
+            )
+            assert "Index range scan on conversations using idx_conversations_parent" in plan, plan
+            return
+        conn.exec_driver_sql("SET enable_seqscan = off")
+        conn.exec_driver_sql("SET enable_bitmapscan = off")
+        raw = conn.exec_driver_sql(
+            "EXPLAIN (ANALYZE, FORMAT JSON) " + statement, parameters
+        ).scalar_one()
+    nodes: list[dict[str, Any]] = []
+
+    def walk(node: dict[str, Any]) -> None:
+        nodes.append(node)
+        for child in node.get("Plans", []):
+            walk(child)
+
+    for entry in raw if isinstance(raw, list) else json.loads(raw):
+        walk(entry["Plan"])
+    [scan] = [node for node in nodes if node.get("Relation Name") == "conversations"]
+    assert "created_at" in scan.get("Index Cond", ""), scan
+    assert "created_at" not in scan.get("Filter", ""), scan

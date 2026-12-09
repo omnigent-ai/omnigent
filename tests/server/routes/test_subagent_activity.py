@@ -12,7 +12,11 @@ from omnigent.server.routes._sessions.orchestration import (
     _persist_external_conversation_items,
 )
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.subagent_activity import record_subagent_activity
+from omnigent.server.subagent_activity import (
+    claude_subagent_completion_markers,
+    record_claude_subagent_return,
+    record_subagent_activity,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -219,3 +223,118 @@ async def test_claude_completion_survives_retries_and_late_child_discovery(
         "title": "Inspect authentication",
         **({"status": expected} if expected else {}),
     }
+
+
+def _record_reads(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    reads: list[str] = []
+    get_conversation = store.get_conversation
+
+    def record(conversation_id: str, **kwargs: Any) -> Any:
+        reads.append(conversation_id)
+        return get_conversation(conversation_id, **kwargs)
+
+    monkeypatch.setattr(store, "get_conversation", record)
+    return reads
+
+
+@pytest.mark.asyncio
+async def test_claude_results_resolve_children_without_listing_siblings(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    children = []
+    for index in range(120):
+        # One second apart, so newest-first order doesn't depend on the id tiebreaker.
+        monkeypatch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+            lambda second=1_000 + index: second,
+        )
+        child = store.create_conversation(
+            parent_conversation_id=parent.id, title=f"Explore:agent-{index}"
+        )
+        store.set_labels(
+            child.id,
+            {
+                "omnigent.claude_native.subagent_id": f"agent-{index}",
+                "omnigent.claude_native.tool_use_id": f"tool-{index}",
+                "omnigent.claude_native.description": f"Task {index}",
+            },
+        )
+        children.append(child)
+    store.update_conversation(children[7].id, archived=True)
+    monkeypatch.setattr(store, "list_conversations", Mock(side_effect=AssertionError("listed")))
+    reads = _record_reads(store, monkeypatch)
+    text = "".join(
+        f"<task-notification>{ids}<status>{status}</status></task-notification>"
+        for ids, status in (
+            ("<task-id>agent-3</task-id>", "completed"),
+            ("<tool-use-id>tool-0</tool-use-id>", "failed"),
+            ("<task-id>agent-7</task-id>", "completed"),
+            ("<task-id>agent-110</task-id><tool-use-id>tool-110</tool-use-id>", "killed"),
+        )
+    )
+    item = NewConversationItem(
+        type="message",
+        response_id="parent-turn",
+        data=MessageData(**_message(text)),
+    )
+    await record_claude_subagent_return(parent.id, item, store)
+    returned = [
+        row.data
+        for row in store.list_items(parent.id, type="resource_event").data
+        if row.data.event_type == "session.subagent.returned"
+    ]
+    # Newest child first; the archived child gets no notice; one notice per child.
+    assert [(data.resource_id, data.resource) for data in returned] == [
+        (children[110].id, {"title": "Task 110", "status": "cancelled"}),
+        (children[3].id, {"title": "Task 3", "status": "completed"}),
+        (children[0].id, {"title": "Task 0", "status": "failed"}),
+    ]
+    assert reads == []
+
+
+@pytest.mark.asyncio
+async def test_activity_record_reuses_the_given_child(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id, title="Explore:agent-1")
+    store.set_labels(
+        child.id,
+        {
+            "omnigent.claude_native.subagent_id": "agent-1",
+            "omnigent.claude_native.description": "Inspect authentication",
+        },
+    )
+    result = NewConversationItem(
+        type="message",
+        response_id="parent-turn",
+        data=MessageData(
+            **_message(
+                "<task-notification><task-id>agent-1</task-id>"
+                "<status>completed</status></task-notification>"
+            )
+        ),
+    )
+    # The result reached the parent before the child was discovered.
+    store.append(parent.id, claude_subagent_completion_markers(result))
+    loaded = store.get_conversation(child.id)
+    reads = _record_reads(store, monkeypatch)
+    await record_subagent_activity(child.id, "delegated", store, parent_id=parent.id, child=loaded)
+    activity = [
+        row.data
+        for row in store.list_items(parent.id, type="resource_event").data
+        if row.data.event_type != "session.subagent.completion-observed"
+    ]
+    assert [(data.event_type, data.resource) for data in activity] == [
+        ("session.subagent.delegated", {"title": "Inspect authentication"}),
+        (
+            "session.subagent.returned",
+            {"title": "Inspect authentication", "status": "completed"},
+        ),
+    ]
+    assert reads == []

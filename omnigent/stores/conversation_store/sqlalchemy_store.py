@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -315,6 +315,17 @@ _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
 # bound keeps the archived-filter query's ``IN`` list small and caps the work a
 # pathological directory can impose on a delete. Hitting it answers "in use".
 _WORKSPACE_SHARER_SCAN_LIMIT = 32
+
+# Label rows one child-label probe looks up: a page of child ids times the label
+# keys asked for, each a primary-key point read.
+_CHILD_LABEL_PROBE_MAX_ROWS = 200
+
+# Matching children hydrated per get_conversations call, no more than a listing page.
+_CHILD_LABEL_HYDRATE_BATCH = 100
+
+# Both child-label statements read a bounded index range or primary-key points,
+# so the MySQL deadline only stops a plan that has gone wrong.
+_CHILD_LABEL_LOOKUP_HINT = "/*+ MAX_EXECUTION_TIME(5000) */"
 
 
 class _RowCountResult(Protocol):
@@ -1938,6 +1949,165 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).limit(limit)
                 ).all()
             ]
+
+    def find_child_conversations_by_labels(
+        self,
+        parent_conversation_id: str,
+        labels: Mapping[str, Collection[str]],
+        *,
+        limit: int | None = None,
+    ) -> list[Conversation]:
+        """Read the parent's child index and load only the matching children."""
+        child_ids = self._child_conversation_ids_with_labels(
+            parent_conversation_id, labels, limit=limit
+        )
+        found: dict[str, Conversation] = {}
+        for batch in batched(child_ids, _CHILD_LABEL_HYDRATE_BATCH):
+            found.update(self.get_conversations(list(batch)))
+        children = [found[child_id] for child_id in child_ids if child_id in found]
+        if len(children) < len(child_ids) or any(
+            child.archived
+            or not any(child.labels.get(key) in values for key, values in labels.items())
+            for child in children
+        ):
+            # A match changed after the index read, so the listing answers instead.
+            return super().find_child_conversations_by_labels(
+                parent_conversation_id, labels, limit=limit
+            )
+        return children
+
+    def _child_conversation_ids_with_labels(
+        self,
+        parent_conversation_id: str,
+        labels: Mapping[str, Collection[str]],
+        *,
+        limit: int | None = None,
+    ) -> list[str]:
+        """
+        Return the ids :meth:`find_child_conversations_by_labels` matches, in its order.
+
+        Pages the parent's children off ``idx_conversations_parent`` in index
+        order, newest ``(created_at, id)`` first, and reads only those
+        children's label rows, by primary key. Each statement reads a bounded
+        number of rows, and each page runs in its own session. Matches are then
+        sorted by the listing's tiebreaker, which on SQLite is the rowid rather
+        than the id, so a *limit* lookup reads the rest of its last match's
+        ``created_at`` before it stops.
+
+        :param parent_conversation_id: Parent conversation id.
+        :param labels: Accepted values per label key.
+        :param limit: Stop after this many matches; ``None`` collects every match.
+        :returns: Matching child ids, newest first.
+        :raises ValueError: If *limit* is not positive.
+        """
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be positive")
+        wanted = {
+            key: frozenset(values)
+            for key, values in labels.items()
+            # Hydration hides recovery labels, so no child carries one.
+            if values and not key.startswith(RECOVERY_LABEL_PREFIX)
+        }
+        if not wanted:
+            return []
+        keys_per_probe = min(len(wanted), _CHILD_LABEL_PROBE_MAX_ROWS)
+        page_size = _CHILD_LABEL_PROBE_MAX_ROWS // keys_per_probe
+        workspace_id = current_workspace_id()
+        # (created_at, listing tiebreaker, id) of each match.
+        matches: list[tuple[int, Any, str]] = []
+        cursor: tuple[int, str] | None = None
+        while True:
+            with self._conv_session("find_child_conversations_by_labels") as session:
+                page_stmt = (
+                    select(
+                        SqlConversation.id,
+                        SqlConversation.created_at,
+                        SqlConversation.archived,
+                        self._tiebreaker_col.label("tiebreaker"),
+                    )
+                    .prefix_with(_CHILD_LABEL_LOOKUP_HINT, dialect="mysql")
+                    .with_hint(
+                        SqlConversation,
+                        "FORCE INDEX (idx_conversations_parent)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.parent_conversation_id == parent_conversation_id,
+                    )
+                )
+                if cursor is not None:
+                    page_stmt = page_stmt.where(self._older_child_than(*cursor))
+                page_stmt = page_stmt.order_by(
+                    desc(SqlConversation.created_at), desc(SqlConversation.id)
+                ).limit(page_size)
+                rows = session.execute(page_stmt).all()
+                # Archived is not in the index, so it filters the page here
+                # rather than stretching the index read past the page.
+                live = {row.id: row for row in rows if not row.archived}
+                hits: set[str] = set()
+                for keys in batched(wanted, keys_per_probe) if live else ():
+                    probe = (
+                        select(
+                            SqlConversationLabel.conversation_id,
+                            SqlConversationLabel.key,
+                            SqlConversationLabel.value,
+                        )
+                        .prefix_with(_CHILD_LABEL_LOOKUP_HINT, dialect="mysql")
+                        .with_hint(
+                            SqlConversationLabel, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                        )
+                        .where(
+                            SqlConversationLabel.workspace_id == workspace_id,
+                            SqlConversationLabel.conversation_id.in_(list(live)),
+                            SqlConversationLabel.key.in_(keys),
+                        )
+                    )
+                    hits.update(
+                        child_id
+                        for child_id, key, value in session.execute(probe).all()
+                        # A case-insensitive collation also returns keys that differ only in case.
+                        if value in wanted.get(key, ())
+                    )
+            matches.extend(
+                (row.created_at, row.tiebreaker, child_id)
+                for child_id, row in live.items()
+                if child_id in hits
+            )
+            matches.sort(key=lambda match: match[:2], reverse=True)
+            done = len(rows) < page_size or (
+                # Later pages are older, except rows tied with the last one read.
+                limit is not None
+                and len(matches) >= limit
+                and rows[-1].created_at < matches[limit - 1][0]
+            )
+            if done:
+                return [child_id for _, _, child_id in matches[:limit]]
+            cursor = (rows[-1].created_at, rows[-1].id)
+
+    def _older_child_than(self, created_at: int, child_id: str) -> ColumnElement[bool]:
+        """
+        Match children after ``(created_at, child_id)`` in the parent index's order.
+
+        Written so each dialect seeks the parent index to the cursor: MySQL
+        range-scans the AND/OR form but only filters row values after an index
+        lookup, while PostgreSQL turns only row values into an index condition
+        (see :meth:`_apply_cursor`).
+
+        :param created_at: The cursor row's ``created_at``.
+        :param child_id: The cursor row's id.
+        :returns: The keyset predicate.
+        """
+        if self._conv_engine.dialect.name == "mysql":
+            return or_(
+                SqlConversation.created_at < created_at,
+                and_(SqlConversation.created_at == created_at, SqlConversation.id < child_id),
+            )
+        # Typed like _apply_cursor's bounds, so PostgreSQL compares bytea with bytea.
+        return tuple_(SqlConversation.created_at, SqlConversation.id) < tuple_(
+            literal(created_at, SqlConversation.created_at.type),
+            literal(child_id, SqlConversation.id.type),
+        )
 
     def list_project_conversation_ids_page(
         self,
