@@ -11,6 +11,7 @@ import {
   canMoveSpaceFrames,
   hideSpaceFrame,
   mountSpaceFrameParking,
+  noteSpaceFrameStarted,
   showSpaceFrame,
   spaceFrameCacheReady,
   stopSpaceFrame,
@@ -18,7 +19,7 @@ import {
   updateSpaceFrame,
 } from "./spaceFrameCache";
 
-type CachedSpaceFrameProps = Omit<SpaceFrameProps, "parked" | "onStopped"> & {
+type CachedSpaceFrameProps = Omit<SpaceFrameProps, "parked" | "onStopped" | "onStarted"> & {
   /** What the frame runs: a place asking with the same key gets the same running frame. */
   cacheKey: string;
   /**
@@ -41,22 +42,30 @@ function SpaceFrameSlot({ cacheKey, onRestored, ...props }: CachedSpaceFrameProp
   propsRef.current = props;
   const onRestoredRef = useRef(onRestored);
   onRestoredRef.current = onRestored;
+  const release = () => {
+    const id = frameIdRef.current;
+    frameIdRef.current = null;
+    if (id !== null) hideSpaceFrame(id);
+  };
   useLayoutEffect(() => {
     const slot = slotRef.current;
     // Read here, not while rendering: a cache mounting in the same commit is ready by now.
     const ready = slot !== null && spaceFrameCacheReady();
     setOwn(!ready);
-    if (!ready) return undefined;
+    if (!ready) {
+      release();
+      return;
+    }
+    // Held already: the cache coming up in the commit that mounted this place runs this twice.
+    if (frameIdRef.current !== null) return;
     const { id, used, revisionChanged } = showSpaceFrame(cacheKey, slot, propsRef.current);
     frameIdRef.current = id;
     // Told here, where the frame is handed over: a place rendered before the last one let
     // go of the frame could not have seen its state.
     if (used || revisionChanged) onRestoredRef.current?.({ used, revisionChanged });
-    return () => {
-      frameIdRef.current = null;
-      hideSpaceFrame(id);
-    };
   }, [cacheKey, cached]);
+  // The place is going: its frame is kept, or goes with it.
+  useLayoutEffect(() => release, []);
   useLayoutEffect(() => {
     if (frameIdRef.current !== null) updateSpaceFrame(frameIdRef.current, props);
   });
@@ -120,6 +129,7 @@ export function SpaceFrameCacheHost() {
               {...frame.props}
               parked={!frame.shown}
               onStopped={() => stopSpaceFrame(frame.id)}
+              onStarted={() => noteSpaceFrameStarted(frame.id)}
             />
           </RenderErrorBoundary>,
           frame.host,

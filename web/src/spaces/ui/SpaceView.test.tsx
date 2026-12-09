@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -35,6 +36,9 @@ let frameProps: SpaceFrameProps | null = null;
 vi.mock("@/spaces/host/SpaceFrame", () => ({
   SpaceFrame: (props: SpaceFrameProps) => {
     frameProps = props;
+    // Its page connects as it mounts, from when the frame cache keeps it.
+    const { onStarted } = props;
+    useEffect(() => onStarted?.(), [onStarted]);
     return (
       <div data-testid="space-frame">
         {props.content.html}

@@ -7,14 +7,16 @@ import type { SpaceFrameProps } from "./SpaceFrame";
 import { cachedSpaceFrames, resetSpaceFrameCache } from "./spaceFrameCache";
 import { installMoveBefore } from "./spaceFrameCacheTestUtils";
 
-const frameMounts = vi.hoisted(() => ({ count: 0, fail: false }));
+const frameMounts = vi.hoisted(() => ({ count: 0, fail: false, connects: true }));
 
 // The real frame is covered by its own tests; here it shows what the cache gives it.
 vi.mock("./SpaceFrame", () => ({
-  SpaceFrame: ({ app, sessionId, parked, preview }: SpaceFrameProps) => {
+  SpaceFrame: ({ app, sessionId, parked, preview, onStarted }: SpaceFrameProps) => {
     useEffect(() => {
       frameMounts.count += 1;
-    }, []);
+      if (frameMounts.connects) onStarted?.();
+      // Only as the frame mounts.
+    }, []); // eslint-disable-line react-hooks/exhaustive-deps
     if (frameMounts.fail) throw new Error("render failed");
     return (
       <div
@@ -60,6 +62,7 @@ describe("CachedSpaceFrame", () => {
   beforeEach(() => {
     frameMounts.count = 0;
     frameMounts.fail = false;
+    frameMounts.connects = true;
     uninstall = installMoveBefore();
   });
   afterEach(() => {
@@ -87,6 +90,21 @@ describe("CachedSpaceFrame", () => {
     expect(frame.dataset.parked).toBe("false");
     expect(frame.dataset.session).toBe("session-2");
     expect(frameMounts.count).toBe(1);
+  });
+
+  it("starts a new frame for a page left before its frame's page connected", () => {
+    frameMounts.connects = false;
+    const view = render(<App page={<Page />} />);
+    const frame = screen.getByTestId("frame");
+
+    view.rerender(<App page={null} />);
+    // Kept, its page would start off screen with its first reads refused.
+    expect(screen.queryByTestId("frame")).toBeNull();
+    expect(cachedSpaceFrames()).toEqual([]);
+
+    view.rerender(<App page={<Page />} />);
+    expect(screen.getByTestId("frame")).not.toBe(frame);
+    expect(frameMounts.count).toBe(2);
   });
 
   it("runs its own frame where there is no cache, and for a preview", () => {

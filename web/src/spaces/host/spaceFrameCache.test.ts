@@ -8,6 +8,7 @@ import {
   hideSpaceFrame,
   markSpaceFramesUsed,
   mountSpaceFrameParking,
+  noteSpaceFrameStarted,
   resetSpaceFrameCache,
   showSpaceFrame,
   spaceFrameCacheReady,
@@ -29,6 +30,13 @@ function propsFor(spaceId: string): SpaceFrameProps {
     content: { revision_id: "rev-1" } as SpaceFrameProps["content"],
     onRevisionChanged: () => {},
   };
+}
+
+/** Shows a frame whose page has connected: one its place can leave to be kept. */
+function showStarted(key: string, place: HTMLElement, props: SpaceFrameProps) {
+  const frame = showSpaceFrame(key, place, props);
+  noteSpaceFrameStarted(frame.id);
+  return frame;
 }
 
 function slot(): HTMLDivElement {
@@ -66,7 +74,7 @@ describe("the space frame cache", () => {
 
   it("keeps a hidden frame at its size and hands the same one to the next place that asks", () => {
     const first = slot();
-    const shown = showSpaceFrame("space-1:rev-1", first, propsFor("space-1"));
+    const shown = showStarted("space-1:rev-1", first, propsFor("space-1"));
     expect(shown.host.parentElement).toBe(first);
     vi.spyOn(shown.host, "getBoundingClientRect").mockReturnValue({
       width: 640,
@@ -81,7 +89,7 @@ describe("the space frame cache", () => {
     expect(cachedSpaceFrames()).toMatchObject([{ id: shown.id, shown: false }]);
 
     const second = slot();
-    const again = showSpaceFrame("space-1:rev-1", second, propsFor("space-1"));
+    const again = showStarted("space-1:rev-1", second, propsFor("space-1"));
     expect(again.id).toBe(shown.id);
     expect(again.host).toBe(shown.host);
     expect(again.host.parentElement).toBe(second);
@@ -90,8 +98,8 @@ describe("the space frame cache", () => {
   });
 
   it("starts a second frame while the first still shows, and keeps the last of the two shown", () => {
-    const first = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
-    const second = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const first = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
+    const second = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
     expect(second.id).not.toBe(first.id);
 
     hideSpaceFrame(first.id);
@@ -103,12 +111,12 @@ describe("the space frame cache", () => {
   });
 
   it("drops a kept frame of the space's older revision when the new one shows", () => {
-    const old = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
-    const other = showSpaceFrame("space-2:rev-1", slot(), propsFor("space-2"));
+    const old = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
+    const other = showStarted("space-2:rev-1", slot(), propsFor("space-2"));
     hideSpaceFrame(old.id);
     hideSpaceFrame(other.id);
 
-    const current = showSpaceFrame("space-1:rev-2", slot(), propsFor("space-1"));
+    const current = showStarted("space-1:rev-2", slot(), propsFor("space-1"));
 
     expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual([other.id, current.id]);
     expect(old.host.isConnected).toBe(false);
@@ -116,7 +124,7 @@ describe("the space frame cache", () => {
 
   it("keeps the most recently hidden frames, up to its limit", () => {
     const frames = Array.from({ length: SPACE_FRAME_CACHE_LIMIT + 2 }, (_unused, index) =>
-      showSpaceFrame(`space-${index}:rev-1`, slot(), propsFor(`space-${index}`)),
+      showStarted(`space-${index}:rev-1`, slot(), propsFor(`space-${index}`)),
     );
     for (const frame of frames) hideSpaceFrame(frame.id);
 
@@ -128,7 +136,7 @@ describe("the space frame cache", () => {
   });
 
   it("does not keep a frame whose page stopped", () => {
-    const shown = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const shown = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
     stopSpaceFrame(shown.id);
     // It stays where it shows, with its notice, until its place goes.
     expect(cachedSpaceFrames()).toHaveLength(1);
@@ -139,9 +147,31 @@ describe("the space frame cache", () => {
     expect(shown.host.isConnected).toBe(false);
   });
 
+  it("does not keep a frame whose page has not connected", () => {
+    // Kept, it would start off screen, where its first reads are refused and never asked again.
+    const shown = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+
+    hideSpaceFrame(shown.id);
+
+    expect(cachedSpaceFrames()).toEqual([]);
+    expect(shown.host.isConnected).toBe(false);
+  });
+
+  it("keeps a frame whose page stopped and then connected again", () => {
+    const shown = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
+    stopSpaceFrame(shown.id);
+    // Loaded again by the viewer: a working page.
+    noteSpaceFrameStarted(shown.id);
+
+    hideSpaceFrame(shown.id);
+
+    expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual([shown.id]);
+    expect(shown.host.parentElement).toBe(parking);
+  });
+
   it("drops a kept frame that stops, or learns its revision changed", () => {
-    const stopped = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
-    const outdated = showSpaceFrame("space-2:rev-1", slot(), propsFor("space-2"));
+    const stopped = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
+    const outdated = showStarted("space-2:rev-1", slot(), propsFor("space-2"));
     hideSpaceFrame(stopped.id);
     hideSpaceFrame(outdated.id);
 
@@ -153,7 +183,7 @@ describe("the space frame cache", () => {
   });
 
   it("keeps a kept frame the viewer used when it learns its revision changed", () => {
-    const shown = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const shown = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
     markSpaceFramesUsed("space-1:rev-1");
     hideSpaceFrame(shown.id);
 
@@ -170,36 +200,36 @@ describe("the space frame cache", () => {
   });
 
   it("keeps a used frame of an older revision when a newer one shows, until its viewer's access changes", () => {
-    const used = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const used = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
     markSpaceFramesUsed("space-1:rev-1");
     hideSpaceFrame(used.id);
 
     // A newer revision shows meanwhile: the page with their draft is still there to go back to.
-    const newer = showSpaceFrame("space-1:rev-2", slot(), propsFor("space-1"));
+    const newer = showStarted("space-1:rev-2", slot(), propsFor("space-1"));
     expect(usedSpaceFrameContent(propsFor("space-1").app)).toBe(used.props.content);
     hideSpaceFrame(newer.id);
 
     // With other access, what the page could do is not what they may do now: it goes.
     const reader = propsFor("space-1");
     reader.app = { ...reader.app, permissions: { ...reader.app.permissions, write_data: false } };
-    showSpaceFrame("space-1:rev-2:reader", slot(), reader);
+    showStarted("space-1:rev-2:reader", slot(), reader);
     expect(used.host.isConnected).toBe(false);
     expect(usedSpaceFrameContent(reader.app)).toBeUndefined();
   });
 
   it("no longer keeps a frame for its draft once the viewer chose to reload", () => {
-    const used = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const used = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
     markSpaceFramesUsed("space-1:rev-1");
     unmarkSpaceFramesUsed("space-1:rev-1");
     hideSpaceFrame(used.id);
 
-    showSpaceFrame("space-1:rev-2", slot(), propsFor("space-1"));
+    showStarted("space-1:rev-2", slot(), propsFor("space-1"));
 
     expect(used.host.isConnected).toBe(false);
   });
 
   it("leaves a kept frame without its last place's comment action", () => {
-    const shown = showSpaceFrame("space-1:rev-1", slot(), {
+    const shown = showStarted("space-1:rev-1", slot(), {
       ...propsFor("space-1"),
       onAddComment: () => {},
     });
@@ -209,7 +239,7 @@ describe("the space frame cache", () => {
 
   it("drops a frame whose place left the page before it could be kept", () => {
     const place = slot();
-    const shown = showSpaceFrame("space-1:rev-1", place, propsFor("space-1"));
+    const shown = showStarted("space-1:rev-1", place, propsFor("space-1"));
     place.remove();
 
     hideSpaceFrame(shown.id);
@@ -218,8 +248,8 @@ describe("the space frame cache", () => {
   });
 
   it("drops a deleted space's kept frames and leaves the others", () => {
-    const deleted = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
-    const other = showSpaceFrame("space-2:rev-1", slot(), propsFor("space-2"));
+    const deleted = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
+    const other = showStarted("space-2:rev-1", slot(), propsFor("space-2"));
     hideSpaceFrame(deleted.id);
     hideSpaceFrame(other.id);
 
@@ -229,19 +259,21 @@ describe("the space frame cache", () => {
   });
 
   it("does not keep the frame of a deleted space that a place still shows", () => {
-    const shown = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const shown = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
 
     dropSpaceFrames("space-1");
     expect(cachedSpaceFrames()).toHaveLength(1);
+    // Its page loading again does not bring the space back.
+    noteSpaceFrameStarted(shown.id);
     hideSpaceFrame(shown.id);
 
     expect(cachedSpaceFrames()).toEqual([]);
   });
 
   it("drops every frame when the parking element goes", () => {
-    const kept = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const kept = showStarted("space-1:rev-1", slot(), propsFor("space-1"));
     hideSpaceFrame(kept.id);
-    showSpaceFrame("space-2:rev-1", slot(), propsFor("space-2"));
+    showStarted("space-2:rev-1", slot(), propsFor("space-2"));
 
     unmount();
 
@@ -251,7 +283,7 @@ describe("the space frame cache", () => {
 
   it("tells its listeners of a shown frame's new props, and not of the same ones", () => {
     const props = propsFor("space-1");
-    const shown = showSpaceFrame("space-1:rev-1", slot(), props);
+    const shown = showStarted("space-1:rev-1", slot(), props);
     const listener = vi.fn();
     const unsubscribe = subscribeSpaceFrames(listener);
 

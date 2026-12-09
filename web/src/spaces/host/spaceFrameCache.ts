@@ -24,8 +24,12 @@ export interface CachedSpaceFrame {
 }
 
 interface FrameRecord extends CachedSpaceFrame {
-  /** Its page stopped or its space changed: it goes when its place does, rather than being kept. */
+  /** Its page connected. One that has not would start off screen, with its first reads refused. */
+  started: boolean;
+  /** Its page stopped: it goes when its place does, rather than being kept. */
   stopped: boolean;
+  /** Its space was deleted: it goes when its place does, whatever its page does meanwhile. */
+  gone: boolean;
   /** Orders the kept frames, least recently shown first. */
   hiddenAt: number;
 }
@@ -137,7 +141,9 @@ export function showSpaceFrame(
     host,
     props,
     shown: true,
+    started: false,
     stopped: false,
+    gone: false,
     used: false,
     revisionChanged: false,
     hiddenAt: 0,
@@ -157,15 +163,17 @@ export function updateSpaceFrame(id: string, props: SpaceFrameProps): void {
 
 /**
  * The frame's place is going: keeps the frame off screen at the size it had, so its page does
- * not lay out again when it comes back. A stopped frame, and one whose key another place still
- * shows, is dropped instead: one frame is kept for a key, the last one shown.
+ * not lay out again when it comes back. A frame whose page has not connected or has stopped,
+ * and one whose key another place still shows, is dropped instead: one frame is kept for a
+ * key, the last one shown.
  */
 export function hideSpaceFrame(id: string): void {
   const current = records.find((record) => record.id === id);
   if (current === undefined || !current.shown) return;
   const duplicate = records.some((record) => record.id !== id && record.key === current.key);
   const { width, height } = current.host.getBoundingClientRect();
-  if (current.stopped || duplicate || parking === null || !moveKeepingPage(parking, current.host)) {
+  const keepable = current.started && !current.stopped && !current.gone && !duplicate;
+  if (!keepable || parking === null || !moveKeepingPage(parking, current.host)) {
     remove(new Set([id]));
     return;
   }
@@ -246,6 +254,15 @@ export function usedSpaceFrameContent(space: SpaceViewer): SpaceFrameProps["cont
   )?.props.content;
 }
 
+/** The frame's page connected: from here its place can leave it to be kept. */
+export function noteSpaceFrameStarted(id: string): void {
+  const current = records.find((record) => record.id === id);
+  if (current === undefined) return;
+  current.started = true;
+  // A page that stopped and was loaded again is a working one.
+  current.stopped = false;
+}
+
 /** The frame can't be kept (its page stopped, or failed to render): it goes with its place, or now. */
 export function stopSpaceFrame(id: string): void {
   const current = records.find((record) => record.id === id);
@@ -262,7 +279,7 @@ export function stopSpaceFrame(id: string): void {
  * rather than being kept.
  */
 export function dropSpaceFrames(spaceId: string): void {
-  for (const record of records) if (record.spaceId === spaceId) record.stopped = true;
+  for (const record of records) if (record.spaceId === spaceId) record.gone = true;
   remove(
     new Set(
       records

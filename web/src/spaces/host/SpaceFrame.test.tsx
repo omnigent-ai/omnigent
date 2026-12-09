@@ -1626,7 +1626,9 @@ describe("SpaceFrame", () => {
 
   describe("kept off screen by the frame cache", () => {
     const SESSIONS_CONTENT = { ...CONTENT, capabilities: ["data.read", "sessions.read"] };
-    function parkable(options: { parked?: boolean; onStopped?: () => void } = {}) {
+    function parkable(
+      options: { parked?: boolean; onStopped?: () => void; onStarted?: () => void } = {},
+    ) {
       const element = (parked: boolean) => (
         <MemoryRouter>
           <SpaceFrame
@@ -1635,6 +1637,7 @@ describe("SpaceFrame", () => {
             onRevisionChanged={() => {}}
             parked={parked}
             onStopped={options.onStopped}
+            onStarted={options.onStarted}
           />
         </MemoryRouter>
       );
@@ -1680,15 +1683,28 @@ describe("SpaceFrame", () => {
       expect(connections()).toBe(2);
     });
 
-    it("starts a frame that connects while parked with its polls waiting, uncounted until shown", () => {
-      const { connect, park, visibility } = parkable({ parked: true });
-      const port = connect();
-      expect(visibility(port)).toEqual([true]);
-      expect(connections()).toBe(0);
+    it("tells its keeper when its page connects, from when it can be kept", () => {
+      const onStarted = vi.fn();
+      const { connect } = parkable({ onStarted });
+      expect(onStarted).not.toHaveBeenCalled();
 
-      park(false);
-      expect(visibility(port)).toEqual([true, false]);
-      expect(connections()).toBe(1);
+      connect();
+
+      expect(onStarted).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not start a page that says hello while parked, and tells its keeper", () => {
+      // Its first reads would be refused off screen, and nothing asks for them again.
+      const onStopped = vi.fn();
+      const onStarted = vi.fn();
+      const { frameWindow, mount } = parkable({ parked: true, onStopped, onStarted });
+
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
+
+      expect(FakeMessageChannel.created).toHaveLength(0);
+      expect(connections()).toBe(0);
+      expect(onStarted).not.toHaveBeenCalled();
+      expect(onStopped).toHaveBeenCalledTimes(1);
     });
 
     it("keeps its question about the viewer's sessions off the page they went to, and asks on return", async () => {

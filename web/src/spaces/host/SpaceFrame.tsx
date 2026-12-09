@@ -343,6 +343,8 @@ export interface SpaceFrameProps {
   parked?: boolean;
   /** Told when the frame's page can't be kept: it stopped, or never connected. */
   onStopped?: () => void;
+  /** Told when the frame's page has connected, from when it can be kept. */
+  onStarted?: () => void;
 }
 
 interface PendingConfirmation {
@@ -454,6 +456,7 @@ export function SpaceFrame({
   commentsStacked = false,
   parked = false,
   onStopped,
+  onStarted,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
   // A preview's data is seeded once, when its frame mounts; a new set of records remounts it.
@@ -483,6 +486,8 @@ export function SpaceFrame({
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
   const onStoppedRef = useRef(onStopped);
   onStoppedRef.current = onStopped;
+  const onStartedRef = useRef(onStarted);
+  onStartedRef.current = onStarted;
   // Aborted when the frame is parked, and replaced for the next time it shows.
   const leavingRef = useRef(new AbortController());
 
@@ -951,6 +956,12 @@ export function SpaceFrame({
 
   const connect = useCallback(
     (frameWindow: Window) => {
+      // A page that starts while parked would have its first reads refused, and nothing asks
+      // again: it is not kept, and the viewer's return starts a fresh one.
+      if (parkedRef.current) {
+        onStoppedRef.current?.();
+        return;
+      }
       handshakeDoneRef.current = true;
       // A new document starts without the answer UI the last one opened.
       closePendingInput();
@@ -1037,12 +1048,10 @@ export function SpaceFrame({
           }
         },
       });
-      // A frame that connects while parked starts with its polls waiting.
-      bridgeRef.current.setHidden(parkedRef.current);
+      onStartedRef.current?.();
       if (!preview) {
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
-        // A page waiting for this space's frame waits for one it can see.
-        if (!parkedRef.current) noteSpaceFrameConnected(latest.app.id);
+        noteSpaceFrameConnected(latest.app.id);
       }
       frameWindow.postMessage(
         { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: mount.frameId, nonce: mount.nonce },
