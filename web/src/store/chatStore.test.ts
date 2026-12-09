@@ -1,3 +1,7 @@
+// Guards chat transport and recovery, including request budgets across browser visibility changes.
+import { useRunnerHealth } from "@/hooks/useRunnerHealth";
+import { useSessionJournal } from "@/hooks/useSessionJournal";
+import { journalEntry, journalPage } from "@/test/journalFixtures";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
@@ -6767,6 +6771,80 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  // A real hook/store journey catches independent timers continuing after a tab hides.
+  it("pauses hidden-tab health, status and journal requests and catches up once on show", async () => {
+    const id = "conv_visible_polls";
+    let hidden = false;
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+      hidden ? "hidden" : "visible",
+    );
+    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    const show = async (nextHidden: boolean) => {
+      hidden = nextHidden;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(1);
+      });
+    };
+    seedSession(id, []);
+    const sinks = routeStreamOpens();
+    const route = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("/health?"))
+        return mockResponse({ sessions: { [id]: { runner_online: true } } });
+      if (url.includes("/journal?")) return mockResponse(journalPage([journalEntry(0)]));
+      return route(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest(id, { abortController: controller });
+    const loop = startStreamPump(id, controller, bound.set, bound.get);
+    const sessions = [{ id }];
+    const view = renderHook(
+      () => {
+        useRunnerHealth(sessions);
+        // Keep the journal fallback active independently of the chat stream.
+        return useSessionJournal("conv_journal_fallback", true);
+      },
+      {
+        wrapper: ({ children }: { children: ReactNode }) =>
+          createElement(QueryClientProvider, { client }, children),
+      },
+    );
+    onTestFinished(async () => {
+      view.unmount();
+      controller.abort();
+      for (const sink of sinks) sink.close();
+      await loop;
+      vi.restoreAllMocks();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const counts = () => {
+      const paths = fetchMock.mock.calls.map(
+        ([url]) => new URL(String(url), "http://test").pathname,
+      );
+      return ["/health", `/v1/sessions/${id}`, "/v1/sessions/conv_journal_fallback/journal"].map(
+        (path) => paths.filter((value) => value === path).length,
+      );
+    };
+    expect(counts()).toEqual([1, 0, 1]);
+    await show(true);
+    const before = counts();
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
+    });
+    expect(counts().map((count, index) => count - before[index])).toEqual([0, 0, 0]);
+    await show(false);
+    expect(counts().map((count, index) => count - before[index])).toEqual([1, 1, 1]);
+    const caughtUp = counts();
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
+    });
+    expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 2]);
   });
 
   it("reopens the stream after a transport drop, then stops on [DONE]", async () => {
