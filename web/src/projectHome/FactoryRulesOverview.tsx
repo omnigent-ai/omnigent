@@ -20,6 +20,7 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
+import { PendingProposalCount, usePendingMandateProposals } from "./FactoryMandateProposalBadges";
 
 export type RulesSectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
 
@@ -39,7 +40,7 @@ function Section({
   children,
 }: {
   title: string;
-  edit?: { label: string; open: () => void };
+  edit?: { label: string; open: () => void; badge?: ReactNode };
   children: ReactNode;
 }) {
   return (
@@ -49,6 +50,7 @@ function Section({
         {edit && (
           <Button size="sm" variant="outline" onClick={edit.open}>
             {edit.label}
+            {edit.badge}
           </Button>
         )}
       </div>
@@ -107,6 +109,11 @@ export function FactoryRulesOverview({
   });
   const identitiesKey = [...factoryKeys.identities(projectId), "rules"] as const;
   const manage = settings.permission_level >= LEVEL_MANAGE;
+  const pendingProposals = usePendingMandateProposals(
+    projectId,
+    manage,
+    settings.beta_available === true,
+  );
   // Observe Team's cache without changing its query function or starting a read.
   const teamError = useSyncExternalStore(
     (changed) => client.getQueryCache().subscribe(changed),
@@ -196,7 +203,15 @@ export function FactoryRulesOverview({
       <div hidden={selected !== "mandate"}>
         <Section
           title="Mandate"
-          edit={manage ? { label: "Edit mandate", open: onMandate } : undefined}
+          edit={
+            manage
+              ? {
+                  label: "Edit mandate",
+                  open: onMandate,
+                  badge: <PendingProposalCount count={pendingProposals} />,
+                }
+              : undefined
+          }
         >
           <h4 className="flex items-center gap-3 font-medium">
             <FileTextIcon aria-hidden className="size-5 text-brand-accent" />

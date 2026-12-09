@@ -173,9 +173,10 @@ function renderHeader({ factory = true }: { factory?: boolean } = {}) {
   return client;
 }
 
+// Names start with the entry point's own and add any waiting proposals.
 async function openMenu() {
   fireEvent.pointerDown(
-    await screen.findByRole("button", { name: "Project actions for Payments" }),
+    await screen.findByRole("button", { name: /^Project actions for Payments/ }),
     { button: 0 },
   );
 }
@@ -183,7 +184,7 @@ async function openMenu() {
 /** Opens the mandate as an editor, who starts on Write. */
 async function openMandateEditor() {
   await openMenu();
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit mandate" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: /^Edit mandate/ }));
   const dialog = await screen.findByRole("dialog", { name: "Mandate" });
   return { dialog, field: await within(dialog).findByRole("textbox", { name: "Mandate" }) };
 }
@@ -471,6 +472,68 @@ describe("mandate proposals", () => {
     ]);
   });
 
+  it("counts waiting proposals on the menu and Edit mandate, and clears them as they resolve", async () => {
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    await propose("Ship daily.");
+    await propose("Ship whenever.");
+    renderHeader();
+    const trigger = await screen.findByRole("button", {
+      name: "Project actions for Payments, 2 proposals waiting",
+    });
+    expect(within(trigger).getByTestId("mandate-proposal-dot")).toBeInTheDocument();
+    await openMenu();
+    const item = await screen.findByRole("menuitem", {
+      name: "Edit mandate, 2 proposals waiting",
+    });
+    expect(within(item).getByTestId("mandate-proposal-count")).toHaveTextContent("2");
+
+    fireEvent.click(item);
+    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+    const section = await within(dialog).findByRole("region", { name: "Proposed changes" });
+    const [first] = within(section).getAllByRole("group", { name: "Proposed mandate" });
+    fireEvent.click(within(first).getByRole("button", { name: "Dismiss" }));
+    await waitFor(() =>
+      expect(within(section).getAllByRole("group", { name: "Proposed mandate" })).toHaveLength(1),
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Project actions for Payments, 1 proposal waiting",
+        hidden: true,
+      }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      within(within(section).getByRole("group", { name: "Proposed mandate" })).getByRole("button", {
+        name: "Dismiss",
+      }),
+    );
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
+    );
+    expect(server.proposals).toEqual([]);
+    const cleared = screen.getByRole("button", {
+      name: "Project actions for Payments",
+      hidden: true,
+    });
+    expect(within(cleared).queryByTestId("mandate-proposal-dot")).toBeNull();
+  });
+
+  it("shows a shared Editor, who can't accept proposals, no count and reads none for it", async () => {
+    ownership.owned = false;
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_EDIT, betaAvailable: true });
+    await propose("Ship daily.");
+    renderHeader();
+    const trigger = await screen.findByRole("button", { name: "Project actions for Payments" });
+    expect(within(trigger).queryByTestId("mandate-proposal-dot")).toBeNull();
+    await openMenu();
+    const item = await screen.findByRole("menuitem", { name: "View mandate" });
+    expect(within(item).queryByTestId("mandate-proposal-count")).toBeNull();
+    expect(
+      server.recorded.filter(
+        ({ method, path }) => method === "GET" && path.endsWith("/mandate-proposals"),
+      ),
+    ).toEqual([]);
+  });
+
   it("waits for unsaved edits before accepting a replacement", async () => {
     serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Keep payments fast.");
@@ -645,8 +708,10 @@ describe("mandate proposals", () => {
   it("retries a failed proposals list", async () => {
     const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Ship daily.");
-    server.failListReads = 1;
     renderHeader();
+    // The menu's count has read the list; the dialog's own read fails.
+    await screen.findByRole("button", { name: "Project actions for Payments, 1 proposal waiting" });
+    server.failListReads = 1;
     const { dialog } = await openMandateEditor();
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("load proposed changes");
     fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
