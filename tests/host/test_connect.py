@@ -10005,6 +10005,69 @@ async def test_sustained_recycle_failures_fall_back_to_backoff(
     assert prompt == [0, 1, 2], f"prompt cadence must stop after the streak cap: {prompt}"
 
 
+def _rate_limited(retry_after: str | None = None) -> InvalidStatus:
+    """Build a 429 upgrade rejection, optionally carrying ``Retry-After``."""
+    headers = Headers()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return InvalidStatus(Response(429, "Too Many Requests", headers, b""))
+
+
+async def test_rate_limited_upgrades_honor_the_hint_and_keep_backing_off(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 429 waits at least its ``Retry-After``; without one the wait doubles.
+
+    An unrelated failure between limited attempts must not reset the limit's
+    backoff to its fastest rate.
+    """
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.01)
+    reset = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+    spy = _ConnectSpy(
+        [
+            _rate_limited("0.05"),
+            _rate_limited(),
+            _rate_limited(),
+            reset,
+            _rate_limited(),
+            asyncio.CancelledError(),
+        ]
+    )
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert len(waits) == 5
+    assert 0.05 <= waits[0] <= 0.05 * 1.2
+    assert 0.01 <= waits[1] <= 0.02
+    assert 0.02 <= waits[2] <= 0.04
+    assert waits[3] == 0.0
+    assert 0.04 <= waits[4] <= 0.08
+
+
+async def test_recycles_spread_reconnects_instead_of_one_instant(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Server recycles reconnect at random points of [base, 6 x base], not exactly at base."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
+    recycle = ConnectionClosedError(Close(1012, "service restart"), None)
+    spy = _ConnectSpy([recycle] * 5 + [asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert len(waits) == 5
+    assert all(0.01 <= wait_s <= 0.06 for wait_s in waits)
+    assert len(set(waits)) > 1
+
+
 @pytest.mark.parametrize("console_error", [None, BrokenPipeError, ValueError, OSError])
 async def test_silent_connect_streak_escalates_and_slows_reconnects(
     monkeypatch: pytest.MonkeyPatch,
