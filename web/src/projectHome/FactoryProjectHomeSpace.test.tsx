@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -156,10 +156,10 @@ function stubServer({
         return Response.json({ stages: [{ id: "open", count: 0, exact: true }] });
       }
       if (url.pathname === `${PROJECT}/tickets` && method === "GET") {
-        return Response.json({ items: [], next_cursor: null });
+        return Response.json({ data: [], next_cursor: null });
       }
-      if (url.pathname === `${PROJECT}/factory/identities` && method === "GET") {
-        return Response.json({ identities: [] });
+      if (url.pathname === `${PROJECT}/identities` && method === "GET") {
+        return Response.json({ data: [], next_cursor: null });
       }
       if (url.pathname.endsWith("/spend") && method === "GET") {
         return Response.json({
@@ -494,5 +494,71 @@ describe("Factory Home Space", () => {
       expect(params.get("tab")).toBeNull();
       expect(params.get("tool")).toBe("team");
     });
+  });
+
+  it("does not override navigation if the user leaves the project while saving a Home space", async () => {
+    const server = stubServer({ homeSpaceId: null });
+    let releaseSave!: () => void;
+    server.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    let leaveProject!: () => void;
+    function LeaveHarness() {
+      const navigate = useNavigate();
+      leaveProject = () => void navigate("/space");
+      return null;
+    }
+    function PathProbe() {
+      const location = useLocation();
+      return <div data-testid="current-path">{location.pathname + location.search}</div>;
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryDelay: 0 }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={serverInfo({ spaces: true })}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/projects/Payments"]}>
+              <PathProbe />
+              <LeaveHarness />
+              <Routes>
+                <Route
+                  path="/projects/:projectName"
+                  element={<ProjectHomeTitle projectName="Payments" />}
+                />
+                <Route path="/space" element={<div data-testid="space-list">Spaces</div>} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    fireEvent.click(await screen.findByTestId("project-home-space"));
+    const radios = await screen.findAllByRole("radio");
+    fireEvent.click(radios[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled());
+
+    // User leaves the project (e.g., browser Back) before the settings PATCH completes.
+    act(() => leaveProject());
+    expect(await screen.findByTestId("space-list")).toBeInTheDocument();
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/space");
+
+    releaseSave();
+    await waitFor(() =>
+      expect(server.requests).toContainEqual({
+        method: "PATCH",
+        path: `${PROJECT}/factory/settings`,
+        body: { home_space_id: "ops_2" },
+      }),
+    );
+    // Settling the stale save must not redirect back to the project.
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/space");
   });
 });

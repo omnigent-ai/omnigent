@@ -311,11 +311,19 @@ function FactoryProjectHome({
   ) {
     setHomeSpaceDialogOpen(false);
   }
+  const activeHomeProject = useRef<string | null>(projectId);
+  useEffect(() => {
+    activeHomeProject.current = projectId;
+    return () => {
+      activeHomeProject.current = null;
+    };
+  }, [projectId]);
   const unlinkHomeSpace = useMutation({
     mutationFn: () => setHomeSpace(projectId, null),
     onSuccess: (updated) => {
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      if (activeHomeProject.current !== projectId) return;
       if (searchParams.get("tab") === "home") {
         const next = new URLSearchParams(searchParams);
         next.delete("tab");

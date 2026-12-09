@@ -1,6 +1,6 @@
 // Choose or unlink the Space shown in a Factory project's Home tab (project owner only).
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, HouseIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -43,11 +43,21 @@ export function FactoryHomeSpaceDialog({
   const [chosenId, setChosenId] = useState<string | null | undefined>(undefined);
   const selectedId = chosenId === undefined ? currentId : chosenId;
 
+  const activeProject = useRef<string | null>(projectId);
+  useEffect(() => {
+    activeProject.current = projectId;
+    return () => {
+      activeProject.current = null;
+    };
+  }, [projectId]);
+
   const save = useMutation({
     mutationFn: (spaceId: string | null) => setHomeSpace(projectId, spaceId),
     onSuccess: (updated, spaceId) => {
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      // Do not navigate after the dialog unmounts or switches to another project.
+      if (activeProject.current !== projectId) return;
       onSaved?.(spaceId);
       onClose();
     },
