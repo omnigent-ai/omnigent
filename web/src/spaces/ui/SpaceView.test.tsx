@@ -14,7 +14,10 @@ import {
   resetSpaceRailRequests,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
+import { SpaceFrameCacheHost } from "@/spaces/host/CachedSpaceFrame";
 import type { SpaceFrameProps } from "@/spaces/host/SpaceFrame";
+import { cachedSpaceFrames, resetSpaceFrameCache } from "@/spaces/host/spaceFrameCache";
+import { installMoveBefore } from "@/spaces/host/spaceFrameCacheTestUtils";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceView } from "./SpaceView";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
@@ -82,6 +85,88 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllMocks();
   resetSpaceRailRequests();
+});
+
+describe("a space whose frame is kept when the viewer leaves", () => {
+  let uninstall: () => void;
+  beforeEach(() => {
+    uninstall = installMoveBefore();
+  });
+  afterEach(() => {
+    resetSpaceFrameCache();
+    uninstall();
+  });
+
+  const page = (space: Space | null, onReload = vi.fn()) => (
+    <>
+      <SpaceFrameCacheHost />
+      {space && (
+        <SpaceView
+          space={space}
+          sessionId="conv_1"
+          onReloadSpace={onReload}
+          toolbarTarget={null}
+          renderToolbar={(commentsButton) => commentsButton}
+        />
+      )}
+    </>
+  );
+
+  it("still asks before a newer version replaces a page they used, left and came back to", async () => {
+    const onReload = vi.fn();
+    const { rerender } = renderWithSpaces(page(BOARD, onReload));
+    await screen.findByTestId("space-frame");
+    const input = await useFrame();
+    fireEvent.change(input, { target: { value: "half written" } });
+
+    // Away and back: the same page, with what they typed.
+    rerender(page(null));
+    rerender(page(BOARD, onReload));
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
+      ).not.toBeNull(),
+    );
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+
+    // A newer version is published before they touch the page again: it stays, with the notice.
+    act(() => frameProps?.onRevisionChanged());
+    rerender(page({ ...BOARD, published_revision: "rev-2" }, onReload));
+    expect(onReload).not.toHaveBeenCalled();
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(input).toHaveValue("half written");
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+
+    // Reload is the viewer's own choice to give the draft up for the newer version.
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts the page again, not the kept one, when the viewer's access changed meanwhile", async () => {
+    const { rerender } = renderWithSpaces(page(BOARD));
+    await screen.findByTestId("space-frame");
+    const input = await useFrame();
+
+    rerender(page(null));
+    expect(cachedSpaceFrames()).toHaveLength(1);
+    rerender(
+      page({
+        ...BOARD,
+        permissions: { ...BOARD.permissions, write_data: !BOARD.permissions.write_data },
+      }),
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
+      ).not.toBeNull(),
+    );
+    // A new page with what they may do now; the one kept for their old access is gone.
+    expect(screen.getAllByLabelText("Frame input")).toHaveLength(1);
+    expect(screen.getByLabelText("Frame input")).not.toBe(input);
+    expect(cachedSpaceFrames()).toHaveLength(1);
+  });
 });
 
 describe("a space beside a session", () => {

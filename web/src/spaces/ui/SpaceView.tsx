@@ -11,6 +11,7 @@ import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { endSpaceOpening } from "@/lib/spaceRailTabs";
 import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
+import { markSpaceFramesUsed, usedSpaceFrameContent } from "@/spaces/host/spaceFrameCache";
 import type { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
@@ -60,7 +61,14 @@ function PublishedSpace({
 }) {
   // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
-  const [usedContent, setUsedContent] = useState<SpaceContent>();
+  // A page they used and left is kept running: coming back shows it, still counted as used.
+  const [usedContent, setUsedContent] = useState<SpaceContent | undefined>(() =>
+    usedSpaceFrameContent(
+      space.id,
+      ({ app }) =>
+        app.viewer_id === space.viewer_id && permissionsKey(app) === permissionsKey(space),
+    ),
+  );
   const pageUsed = usedContent !== undefined;
   const content = useQuery<SpaceContent, Error, SpaceContent, readonly unknown[]>({
     ...spaceContentQuery(space, usedContent?.revision_id ?? revision),
@@ -83,10 +91,18 @@ function PublishedSpace({
   // What the frame shows: the content the viewer has used, or else the query's, which is the
   // previous version while a new one loads.
   const shownContent = usedContent ?? content.data;
+  // The same space, revision, viewer and access shows the frame kept for them, as it was left.
+  const frameKey = useCallback(
+    (shown: SpaceContent) =>
+      `${space.id}:${shown.revision_id}:${space.viewer_id}:${permissionsKey(space)}`,
+    [space],
+  );
   const markPageUsed = useCallback(() => {
     if (usedContent || !content.data) return;
     setUsedContent(content.data);
-  }, [content.data, usedContent]);
+    // The kept frame carries it: this page's own note goes when the viewer leaves.
+    markSpaceFramesUsed(frameKey(content.data));
+  }, [content.data, usedContent, frameKey]);
   // Focus moving into the sandboxed frame blurs this window and leaves the frame as the active
   // element; focus events don't cross into this document, so that is how the page is seen used.
   useEffect(() => {
@@ -196,9 +212,8 @@ function PublishedSpace({
       )}
       <div ref={pageFrameRef} className="flex min-h-0 flex-1 flex-col">
         <CachedSpaceFrame
-          // A change to the viewer's access starts the page again, with what it may do now. The
-          // same space, revision, viewer and access shows the frame kept for them, as it was left.
-          cacheKey={`${space.id}:${shownContent.revision_id}:${space.viewer_id}:${permissionsKey(space)}`}
+          // A change to the viewer's access starts the page again, with what it may do now.
+          cacheKey={frameKey(shownContent)}
           app={space}
           content={shownContent}
           onRevisionChanged={onRevisionChanged}

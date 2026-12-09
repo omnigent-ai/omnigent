@@ -481,17 +481,18 @@ export function SpaceFrame({
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
   const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
-  const parkedRef = useRef(parked);
-  parkedRef.current = parked;
   const onStoppedRef = useRef(onStopped);
   onStoppedRef.current = onStopped;
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
   // reporter (see the effect below); a preview reports nothing.
   const reporterRef = useRef<FrameErrorReporter | null>(null);
+  const parkedRef = useRef(parked);
+  parkedRef.current = parked;
+  // A parked frame sends nothing, its error reports included.
   const reportFrameError = useCallback(
     (category: SpaceFrameErrorCategory, detail?: string) => {
-      if (!preview) reporterRef.current?.report(category, detail);
+      if (!preview && !parkedRef.current) reporterRef.current?.report(category, detail);
     },
     [preview],
   );
@@ -1070,7 +1071,7 @@ export function SpaceFrame({
       }
       if (isFrameErrorReportFor(data, mount)) {
         // Only enumerated values pass; the reporter checks them and the throttle.
-        if (!preview) reporterRef.current?.report(data.category, data.detail);
+        if (!preview && !parkedRef.current) reporterRef.current?.report(data.category, data.detail);
         return;
       }
       if (handshakeDoneRef.current || !isHelloFor(data, mount.frameId, mount.nonce)) {

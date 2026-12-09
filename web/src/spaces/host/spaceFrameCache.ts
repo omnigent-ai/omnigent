@@ -27,6 +27,8 @@ export interface CachedSpaceFrame {
 interface FrameRecord extends CachedSpaceFrame {
   /** Its page stopped or its space changed: it goes when its place does, rather than being kept. */
   stopped: boolean;
+  /** The viewer has used its page (typed in it, say), so nothing may replace it unasked. */
+  used: boolean;
   /** Orders the kept frames, least recently shown first. */
   hiddenAt: number;
 }
@@ -131,6 +133,7 @@ export function showSpaceFrame(
     props,
     shown: true,
     stopped: false,
+    used: false,
     hiddenAt: 0,
   };
   publish([...records, created]);
@@ -184,6 +187,30 @@ export function hideSpaceFrame(id: string): void {
   records = next;
   if (overflow.size > 0) remove(overflow);
   else publish(next);
+}
+
+/** Notes that the viewer has used the page of the frames shown for `key`. */
+export function markSpaceFramesUsed(key: string): void {
+  for (const record of records) if (record.shown && record.key === key) record.used = true;
+}
+
+/**
+ * The content of a kept frame of `spaceId` whose page the viewer has used, among those `matches`
+ * accepts (the same viewer and access). Its place shows that page again, with what they typed,
+ * and asks before a newer revision replaces it.
+ */
+export function usedSpaceFrameContent(
+  spaceId: string,
+  matches: (props: SpaceFrameProps) => boolean,
+): SpaceFrameProps["content"] | undefined {
+  return records.find(
+    (record) =>
+      !record.shown &&
+      !record.stopped &&
+      record.used &&
+      record.spaceId === spaceId &&
+      matches(record.props),
+  )?.props.content;
 }
 
 /** The frame can't be kept (its page stopped, or failed to render): it goes with its place, or now. */

@@ -1395,6 +1395,31 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
       });
 
+      it("checks at once when the page shows again after a short time off screen", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const item = { id: "a1", status: "pending", reason: null, action: "run", params: {} };
+        const progress = client.agent.watch(() => undefined, { intervalMs: 30_000 });
+        respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [item] } });
+        await vi.advanceTimersByTimeAsync(0);
+        const sentBefore = requestsOn(hostPort, 0).length;
+
+        // Off screen for a second: the next change check and progress read are still to come.
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Both ask now, rather than waiting out the times they were set before the page left.
+        expect(requestsOn(hostPort, sentBefore).map(methodOf).sort()).toEqual([
+          "agent.v1.progress",
+          "data.v1.changes",
+        ]);
+        progress.dispose();
+      });
+
       it("asks again, without failing, for a poll Omnigent turned away as the page left the screen", async () => {
         const seen: { status: string }[] = [];
         client.data.collection("cards").watch((snapshot) => seen.push(snapshot));

@@ -424,14 +424,29 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var hostHidden = false;
   var shownWaiters = [];
   function setHostHidden(hidden) {
+    var wasHidden = hostHidden;
     hostHidden = hidden;
-    if (hidden) {
+    if (hidden || !wasHidden) {
       return;
     }
     var waiters = shownWaiters;
     shownWaiters = [];
     waiters.forEach(function (waiter) {
       waiter();
+    });
+    // A poll timed before the page left still waits out its old time: what shows is checked now.
+    if (changeFeed.timer !== null) {
+      scheduleChangeCheck(0);
+    }
+    if (changeFeed.state === 'unsupported') {
+      feedWatchers.forEach(function (record) {
+        record.poll();
+      });
+    }
+    watches.forEach(function (handle) {
+      if (typeof handle.refresh === 'function') {
+        handle.refresh();
+      }
     });
   }
   // A poll's call: sent now, or once the page shows again. One sent as the page left the screen

@@ -2035,6 +2035,26 @@ describe("frame error reports and open timing", () => {
     });
   }
 
+  it("sends no report for a frame kept off screen", () => {
+    const element = (parked: boolean) => (
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} parked={parked} />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    );
+    const view = render(element(true));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+
+    report(frame, { category: "script_error", detail: "TypeError" });
+    expect(reported()).not.toHaveBeenCalled();
+
+    // Shown again, its reports go out as before.
+    view.rerender(element(false));
+    report(frame, { category: "script_error", detail: "TypeError" });
+    expect(reported()).toHaveBeenCalledTimes(1);
+  });
+
   it("sends a report from its own frame to the server, with only its enumerated values", () => {
     const { frame } = renderWithCapabilities();
 
