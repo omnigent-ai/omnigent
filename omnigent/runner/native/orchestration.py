@@ -11126,15 +11126,16 @@ async def _delete_native_bridge_dirs(
         (target, ("state.json", ("active_session_id", "conversation_id", "session_id"), (target,)))
         for target in other_targets
     )
-    # Cache candidates and deletion retain main's behavior, independently of bridge ownership.
+    # Attachment-cache deletion is independent of bridge ownership.
     cache_targets = {attachment_cache_dir(target) for target in ownership}
-    for target in targets | cache_targets:
+
+    def remove_target(target: Path) -> None:
         try:
             if not target.exists():
-                continue
+                return
             if target in cache_targets:
                 shutil.rmtree(target, ignore_errors=False)
-                continue
+                return
             record, session_keys, own_dirs = ownership[target]
             with bridge_dir_preparation_lock(target):
                 # Recheck ownership while excluding bridge preparation and Claude handoff.
@@ -11145,7 +11146,7 @@ async def _delete_native_bridge_dirs(
                     session_keys=session_keys,
                     own_dirs=own_dirs,
                 ):
-                    continue
+                    return
                 shutil.rmtree(target, ignore_errors=False)
         except FileNotFoundError:
             pass
@@ -11156,6 +11157,9 @@ async def _delete_native_bridge_dirs(
                 session_id,
                 exc,
             )
+
+    for target in targets | cache_targets:
+        await asyncio.to_thread(remove_target, target)
 
 
 async def _claude_native_bridge_id_for_session(
