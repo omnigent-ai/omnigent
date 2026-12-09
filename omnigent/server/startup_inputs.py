@@ -16,6 +16,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from starlette.datastructures import Headers
 
+from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities.conversation import (
     Conversation,
@@ -440,9 +441,10 @@ class ManagedStartupInputs:
         if len(self._factory_idle) > 1000:
             self._factory_idle.popitem(last=False)
         if self._factory_idle_task is None or self._factory_idle_task.done():
-            self._factory_idle_task = asyncio.create_task(
-                self._serve_factory_idle(app), name="factory-idle-inputs"
-            )
+            with account_authority_scope(None, None):
+                self._factory_idle_task = asyncio.create_task(
+                    self._serve_factory_idle(app), name="factory-idle-inputs"
+                )
 
     async def drain_factory_idle_once(self, app: Any) -> None:
         """Read one bounded pending-input index batch per workspace, then reuse delivery."""

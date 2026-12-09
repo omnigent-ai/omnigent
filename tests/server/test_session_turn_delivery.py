@@ -21,10 +21,12 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import project_session_levels
@@ -39,6 +41,7 @@ from omnigent.server.startup_inputs import (
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
@@ -115,9 +118,13 @@ async def test_idle_factory_drain_bounds_workspace_reads(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize(("busy", "rotate_owner"), [(False, False), (True, False), (False, True)])
 async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
-    db_uri: str, client_for: Any, monkeypatch: pytest.MonkeyPatch, busy: bool
+    db_uri: str,
+    client_for: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    busy: bool,
+    rotate_owner: bool,
 ) -> None:
     """Guard remote saves with recovery flags off, live enable and overlapping pod drains."""
     from omnigent.server.routes._sessions.helpers import _publish_status
@@ -145,6 +152,7 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
     inputs = app.state.session_inputs
     inputs.start_factory_idle_drain(app)
     sent: list[dict[str, Any]] = []
+    actors: list[str | None] = []
 
     class Heartbeats(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -155,6 +163,7 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
         if request.method == "GET":
             return httpx.Response(200, stream=Heartbeats())
         sent.append(json.loads(request.content))
+        actors.append(current_account_user())
         return httpx.Response(202, json={"queued": True})
 
     runner = install_recording_runner(monkeypatch, answer)
@@ -167,12 +176,39 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
         assert statements == [] and inputs._factory_idle_task is None
         app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
         _publish_status(session.id, "running", persist_live_status=False)
-        await asyncio.to_thread(app.state.factory.turn_end, session, None, "completed")
+        if rotate_owner:
+            accounts = SqlAlchemyAccountStore(db_uri)
+            alice = accounts.create_user_with_password("alice", "test-password-hash")
+            bob = accounts.create_user_with_password("bob", "test-password-hash")
+            first = store.create_conversation(
+                agent_id=agent["id"], runner_id=RUNNER, project_id=project
+            )
+            permissions = SqlAlchemyPermissionStore(db_uri)
+            permissions.grant("alice", first.id, LEVEL_OWNER)
+            permissions.grant("bob", session.id, LEVEL_OWNER)
+            with account_authority_scope("alice", alice.account_generation):
+                await asyncio.to_thread(app.state.factory.turn_end, first, "alice", "completed")
+            await poll_until_async(lambda: bool(inputs._factory_idle), timeout_s=5)
+            assert (
+                accounts.update_password(
+                    "alice", "replacement-password-hash", revoke_sessions=True
+                )
+                != alice.account_generation
+            )
+            with account_authority_scope("bob", bob.account_generation):
+                await asyncio.to_thread(app.state.factory.turn_end, session, "bob", "completed")
+        else:
+            await asyncio.to_thread(app.state.factory.turn_end, session, None, "completed")
+        await poll_until_async(
+            lambda: (current_workspace_id(), session.id) in inputs._factory_idle, timeout_s=5
+        )
         await poll_until_async(lambda: bool(inputs._factory_idle), timeout_s=5)
         assert inputs._factory_idle_task is not None
         with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
             await inputs.drain_factory_idle_once(app)
-        assert statements == [] and inputs._factory_idle
+        assert inputs._factory_idle
+        if not rotate_owner:
+            assert statements == []
         _publish_status(session.id, "idle", persist_live_status=False)
         if busy:
             _publish_status(session.id, "running", persist_live_status=False)
@@ -183,7 +219,7 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
                 elsewhere.state.session_inputs,
                 session,
                 "Ticket update",
-                user_id=None,
+                user_id="bob" if rotate_owner else None,
                 stable_id="9" * 32,
                 automatic="ticket_update",
             )
@@ -197,13 +233,18 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
             _publish_status(session.id, "idle", persist_live_status=False)
             await asyncio.to_thread(app.state.factory.turn_end, session, None, "completed")
             await poll_until_async(lambda: bool(inputs._factory_idle), timeout_s=5)
-        await asyncio.gather(
-            inputs.drain_factory_idle_once(app), competing.deliver_pending(app, session.id)
-        )
+        if rotate_owner:
+            await poll_until_async(lambda: bool(sent), timeout_s=25)
+        else:
+            await asyncio.gather(
+                inputs.drain_factory_idle_once(app), competing.deliver_pending(app, session.id)
+            )
         await _settled(inputs, session.id)
         await _settled(competing, session.id)
         await inputs.drain_factory_idle_once(app)
         assert len([event for event in sent if event.get("type") == "message"]) == 1
+        if rotate_owner:
+            assert actors == [None]
         assert store.list_pending_inputs(session.id) == []
     finally:
         await inputs.shutdown()
