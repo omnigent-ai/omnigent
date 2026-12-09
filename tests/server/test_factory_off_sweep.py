@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import json
 import os
@@ -112,6 +113,8 @@ async def test_factory_off_core_flows(
         "OMNIGENT_FEATURES",
         ",".join(f"-{feature.value}" for feature in Feature) if all_off else "-factory",
     )
+    # Other tests may leave workers alive; guard only work this sweep starts.
+    baseline_threads = set(threading.enumerate())
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     agents = SqlAlchemyAgentStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -137,6 +140,9 @@ async def test_factory_off_core_flows(
     starts: dict[str, list[str]] = {}
     offending: list[dict[str, Any]] = []
     factory_thread_sql: list[dict[str, Any]] = []
+    # Attribute the pass's SQL across to_thread calls without counting unrelated writers.
+    in_notification_pass = contextvars.ContextVar("in_notification_pass", default=False)
+    notification_sql: list[str] = []
     flow = "startup"
 
     def task_factory(loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any):
@@ -150,6 +156,8 @@ async def test_factory_off_core_flows(
         return task
 
     def capture_sql(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if in_notification_pass.get():
+            notification_sql.append(statement)
         if threading.current_thread().name.startswith("factory-"):
             factory_thread_sql.append(
                 {
@@ -302,8 +310,11 @@ async def test_factory_off_core_flows(
                         # The running coroutine retains the exact instance created by the lifespan.
                         notifications = notification_task.get_coro().cr_frame.f_locals["self"]
                         assert isinstance(notifications, FactoryNotifications)
-                        with recorded_statements(engines=[sa.Engine]) as notification_sql:
+                        token = in_notification_pass.set(True)
+                        try:
                             await notifications.run_pass()
+                        finally:
+                            in_notification_pass.reset(token)
                         # runtime.py:run_beta_retention skips work while its gate is closed.
                         live = [task for task in asyncio.all_tasks() if not task.done()]
                         factory_tasks = [
@@ -326,7 +337,9 @@ async def test_factory_off_core_flows(
                         threads = [
                             t.name
                             for t in threading.enumerate()
-                            if t.is_alive() and t.name.startswith("factory-")
+                            if t not in baseline_threads
+                            and t.is_alive()
+                            and t.name.startswith("factory-")
                         ]
                         observation = {
                             "all_off": all_off,
