@@ -55,7 +55,11 @@ from omnigent.server.routes._gzip_route import (
 )
 from omnigent.server.routes.sessions import _ancestor_session_ids, create_sessions_router
 from omnigent.server.schemas import SessionEventInput
-from omnigent.stores.conversation_store import DeliveryClaim
+from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
+    PENDING_INPUT_RESPONSE_ID,
+    DeliveryClaim,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
@@ -282,6 +286,22 @@ class _ConversationStore:
                 self.persisted_by_stable_id[item.stable_id] = persisted
             result.append(persisted)
         return result
+
+    def list_pending_inputs_by_status(
+        self,
+        conversation_id: str,
+        *,
+        statuses: tuple[str, ...] = ("completed", "in_progress", "incomplete"),
+        limit: int = MAX_PENDING_INPUTS,
+    ) -> list[ConversationItem]:
+        """Return saved inputs in append order, filtered by status and bounded."""
+        del conversation_id
+        limit = max(1, min(limit, MAX_PENDING_INPUTS))
+        return [
+            item
+            for item in self.appended_items
+            if item.response_id == PENDING_INPUT_RESPONSE_ID and item.status in statuses
+        ][:limit]
 
     def list_items(
         self,
@@ -9751,7 +9771,6 @@ async def test_relay_records_queued_native_messages_reported_after_a_long_prompt
     )
     store = _ConversationStore()
     # No saved startup inputs: the server's only copies were the expired ones.
-    store.list_pending_inputs = lambda _conversation_id: []  # type: ignore[attr-defined]
     parked_turn = (
         [
             _sse_frame(
@@ -9924,7 +9943,6 @@ async def test_relay_records_each_contentless_input_only_failure(
         session_stream, "publish", lambda _session_id, event: published.append(event)
     )
     store = _ConversationStore()
-    store.list_pending_inputs = lambda _conversation_id: []  # type: ignore[attr-defined]
     client = _ScriptedStreamingRunnerClient(
         [*[_sse_frame(failure) for failure in failures], "data: [DONE]\n\n"]
     )

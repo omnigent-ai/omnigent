@@ -412,13 +412,13 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
     app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
     loop = asyncio.get_running_loop()
     read_ready, release_read = asyncio.Event(), threading.Event()
-    list_pending = conversations.list_pending_inputs
+    list_pending = conversations.list_pending_inputs_by_status
     reads = 0
     sent: list[str] = []
 
-    def pause_final_read(session_id: str):
+    def pause_final_read(session_id: str, **kwargs: Any):
         nonlocal reads
-        items = list_pending(session_id)
+        items = list_pending(session_id, **kwargs)
         reads += 1
         if reads == 2:
             loop.call_soon_threadsafe(read_ready.set)
@@ -430,7 +430,7 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
         sent.append(event.data["content"][0]["text"])
         return {"queued": True}
 
-    monkeypatch.setattr(conversations, "list_pending_inputs", pause_final_read)
+    monkeypatch.setattr(conversations, "list_pending_inputs_by_status", pause_final_read)
     inputs.dispatch = dispatch
     assert await inputs.deliver_pending(app, session.id)
     drain = next(iter(inputs._drains.values()))[0]
