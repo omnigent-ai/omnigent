@@ -4119,3 +4119,142 @@ def test_databricks_setup_recovers_from_malformed_profile(
     assert "Traceback" not in result.output
     assert "private-malformed-secret" not in result.output
     assert "databricks-gemini-broken" not in _config_yaml(isolated_config).get("providers", {})
+
+
+def _drive_copilot_menu(monkeypatch, picks: list[str], prompts: list[str] | None = None):
+    """Run ``_manage_copilot_harness`` with scripted menu picks and text prompts.
+
+    :param picks: Row labels (prefix match) to choose, in order; the loop exits
+        when they run out. ``"← Back"`` is chosen implicitly at the end.
+    :param prompts: Answers for ``prompt_text`` calls, in order.
+    :returns: A list of ``(header, row labels, status)`` for each menu render.
+    """
+    from omnigent import cli_config
+
+    renders: list[tuple[str, list[str], str | None]] = []
+    queue = list(picks)
+    answers = list(prompts or [])
+
+    def fake_select(header, options, *, status=None, **_kwargs):
+        renders.append((header, list(options), status))
+        wanted = queue.pop(0) if queue else "← Back"
+        return next(i for i, label in enumerate(options) if label.startswith(wanted))
+
+    monkeypatch.setattr("omnigent.onboarding.interactive.select", fake_select)
+    monkeypatch.setattr(
+        "omnigent.onboarding.interactive.prompt_text", lambda *a, **k: answers.pop(0)
+    )
+    monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
+    monkeypatch.setattr(
+        "omnigent.onboarding.copilot_auth.gh_cli_github_token", lambda host=None: None
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.databricks_sdk_installed", lambda: True
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.list_databricks_profiles", lambda: ["ws", "other"]
+    )
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    cli_config._manage_copilot_harness()
+    return renders
+
+
+def test_copilot_menu_default_offers_databricks_and_keeps_github_rows(
+    isolated_config, monkeypatch
+) -> None:
+    """A GitHub-token user sees the unchanged header and rows plus a Databricks row."""
+    secrets.store_secret("copilot", "gho_x")
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"copilot": {"github_token_ref": "keychain:copilot"}})
+    )
+    (header, rows, _status), *_ = _drive_copilot_menu(monkeypatch, [])
+    assert header == "Copilot — GitHub token configured"
+    assert "Use Databricks (Unity Gateway)" in rows
+    assert "Replace GitHub token" in rows and "Remove GitHub token" in rows
+    assert "Use GitHub Copilot instead" in rows  # auto mode can be pinned to GitHub
+
+
+def test_copilot_menu_selects_databricks_profile_and_shows_it(
+    isolated_config, monkeypatch
+) -> None:
+    """Choosing Databricks by profile adds the provider, persists the backend, shows it."""
+    renders = _drive_copilot_menu(monkeypatch, ["Use Databricks"], prompts=["ws"])
+    cfg = load_config()
+    assert cfg["copilot"] == {"backend": "databricks", "databricks_provider": "databricks"}
+    assert cfg["providers"]["databricks"] == {"kind": "databricks", "profile": "ws"}
+    # Claude / Codex defaults are untouched.
+    assert get_default_provider(cfg, ANTHROPIC_FAMILY) is None
+    assert get_default_provider(cfg, OPENAI_FAMILY) is None
+    header, rows, status = renders[-1]
+    assert header == "Copilot — using Databricks (profile ws)"
+    assert "Change Databricks workspace" in rows
+    assert status is not None and "Copilot now uses Databricks" in status
+
+
+def test_copilot_menu_databricks_choice_notes_stored_token_is_unused(
+    isolated_config, monkeypatch
+) -> None:
+    """A stored token is kept but the header/status say Databricks is in charge."""
+    secrets.store_secret("copilot", "gho_x")
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"dbx": {"kind": "databricks", "profile": "ws"}},
+                "copilot": {
+                    "github_token_ref": "keychain:copilot",
+                    "backend": "databricks",
+                    "databricks_provider": "dbx",
+                },
+            }
+        )
+    )
+    header, rows, status = _drive_copilot_menu(monkeypatch, [])[0]
+    assert header == "Copilot — using Databricks (profile ws)"
+    assert status is not None and "not used" in status
+    assert "Remove GitHub token" in rows
+
+
+def test_copilot_menu_reuses_existing_databricks_provider(isolated_config, monkeypatch) -> None:
+    """With a Databricks provider already configured, it is picked from a list."""
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"dbx": {"kind": "databricks", "profile": "ws"}}})
+    )
+    _drive_copilot_menu(monkeypatch, ["Use Databricks", "dbx"])
+    cfg = load_config()
+    assert cfg["copilot"] == {"backend": "databricks", "databricks_provider": "dbx"}
+    assert list(cfg["providers"]) == ["dbx"]  # no duplicate provider added
+
+
+def test_copilot_menu_unknown_profile_changes_nothing(isolated_config, monkeypatch) -> None:
+    renders = _drive_copilot_menu(monkeypatch, ["Use Databricks"], prompts=["nope"])
+    assert "copilot" not in load_config()
+    assert "No profile named" in (renders[-1][2] or "")
+
+
+def test_copilot_menu_switch_back_to_github_keeps_token_and_host(
+    isolated_config, monkeypatch
+) -> None:
+    """``Use GitHub Copilot instead`` records backend github without dropping GitHub config."""
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"dbx": {"kind": "databricks", "profile": "ws"}},
+                "copilot": {
+                    "github_token_ref": "env:GH_TOKEN",
+                    "github_host": "acme.ghe.com",
+                    "backend": "databricks",
+                    "databricks_provider": "dbx",
+                },
+            }
+        )
+    )
+    renders = _drive_copilot_menu(monkeypatch, ["Use GitHub Copilot instead"])
+    assert load_config()["copilot"] == {
+        "github_token_ref": "env:GH_TOKEN",
+        "github_host": "acme.ghe.com",
+        "backend": "github",
+    }
+    header, rows, _ = renders[-1]
+    assert not header.startswith("Copilot — using Databricks")
+    assert "Use GitHub Copilot instead" not in rows

@@ -3007,14 +3007,19 @@ def _manage_copilot_harness() -> None:
         write the ``copilot:`` block of ``~/.omnigent/config.yaml`` and the
         secret store.
     """
+    from omnigent.errors import OmnigentError
     from omnigent.onboarding import secrets as secret_store
     from omnigent.onboarding.copilot_auth import (
+        COPILOT_BACKEND_GITHUB,
         COPILOT_CONFIG_KEY,
         COPILOT_SECRET_NAME,
+        copilot_backend,
+        copilot_backend_settings,
         copilot_github_host,
         copilot_github_token_configured,
         copilot_github_token_ref,
         copilot_sdk_installed,
+        copilot_selected_databricks_provider,
         copilot_token_removal_settings,
         gh_cli_github_token,
     )
@@ -3031,13 +3036,25 @@ def _manage_copilot_harness() -> None:
     while True:
         config = _load_global_config()
         token_set = copilot_github_token_configured(config)
+        backend = copilot_backend(config)
+        try:
+            picked = copilot_selected_databricks_provider(config)
+        except OmnigentError:
+            picked = None
 
-        rows: list[_HarnessMenuRow] = [
+        rows: list[_HarnessMenuRow] = []
+        if picked is not None:
+            rows.append(_HarnessMenuRow("Change Databricks workspace", action="use_databricks"))
+        else:
+            rows.append(_HarnessMenuRow("Use Databricks (Unity Gateway)", action="use_databricks"))
+        if backend != COPILOT_BACKEND_GITHUB:
+            rows.append(_HarnessMenuRow("Use GitHub Copilot instead", action="use_github"))
+        rows.append(
             _HarnessMenuRow(
                 "Replace GitHub token" if token_set else "Set GitHub token",
                 action="set_key",
             )
-        ]
+        )
         if token_set:
             rows.append(_HarnessMenuRow("Remove GitHub token", action="remove_key"))
         host = copilot_github_host(config)
@@ -3053,7 +3070,13 @@ def _manage_copilot_harness() -> None:
             rows.append(_HarnessMenuRow("Clear GitHub Enterprise host", action="clear_host"))
         rows.append(_HarnessMenuRow("← Back", action="back"))
 
-        if token_set:
+        if picked is not None:
+            header = f"Copilot — using Databricks (profile {picked.profile})"
+            if token_set:
+                status = status or (
+                    "A stored GitHub token is kept but not used while Databricks is selected."
+                )
+        elif token_set:
             header = "Copilot — GitHub token configured"
         elif gh_cli_github_token(host) is not None:
             # No stored token, but a ``gh auth login`` session works as one.
@@ -3066,7 +3089,12 @@ def _manage_copilot_harness() -> None:
         action = rows[idx].action
         if action == "back":
             return
-        if action == "set_key":
+        if action == "use_databricks":
+            status = _set_copilot_databricks()
+        elif action == "use_github":
+            _save_global_config(copilot_backend_settings(COPILOT_BACKEND_GITHUB))
+            status = "✓ Copilot now uses GitHub (Databricks routing off)"
+        elif action == "set_key":
             status = _set_copilot_github_token()
         elif action == "set_host":
             status = _set_copilot_github_host()
@@ -3090,6 +3118,100 @@ def _manage_copilot_harness() -> None:
             else:
                 _save_global_config({}, unset_keys=(COPILOT_CONFIG_KEY,))
             status = "✓ Removed Copilot GitHub token"
+
+
+def _set_copilot_databricks() -> str | None:
+    """Pick or add the Databricks workspace Copilot routes through; return a status line.
+
+    Reuses the ``kind: databricks`` providers that Claude / Codex setup creates
+    (profile-keyed, resolved from ``~/.databrickscfg``), and records the choice as
+    ``copilot.backend: databricks`` plus ``copilot.databricks_provider``. Unlike
+    Claude / Codex, Copilot needs no ``ucode configure``: its harness derives the
+    gateway from the profile. Does not change the Claude / Codex defaults.
+
+    :returns: A status string for the menu, or ``None`` if the user aborted.
+    """
+    from rich.markup import escape
+
+    from omnigent.errors import OmnigentError
+    from omnigent.onboarding.configure_models import build_databricks_provider_entry
+    from omnigent.onboarding.copilot_auth import (
+        COPILOT_BACKEND_DATABRICKS,
+        copilot_backend_settings,
+    )
+    from omnigent.onboarding.databricks_config import (
+        DATABRICKS_EXTRA_INSTALL_HINT,
+        databricks_sdk_installed,
+        list_databricks_profiles,
+        normalize_workspace_url,
+    )
+    from omnigent.onboarding.interactive import console, prompt_text, select
+    from omnigent.onboarding.provider_config import (
+        DATABRICKS_KIND,
+        load_providers,
+        provider_entry_settings,
+    )
+
+    if not databricks_sdk_installed():
+        return (
+            "✗ Databricks routing needs the databricks extra — "
+            f"{escape(DATABRICKS_EXTRA_INSTALL_HINT)}"
+        )
+    try:
+        existing = {
+            name: entry
+            for name, entry in load_providers(_load_global_config()).items()
+            if entry.kind == DATABRICKS_KIND and entry.profile
+        }
+    except OmnigentError:
+        existing = {}
+
+    chosen: str | None = None
+    if existing:
+        names = list(existing)
+        labels = [f"{n} (profile {existing[n].profile})" for n in names]
+        idx = select(
+            "Copilot — choose a Databricks workspace",
+            [*labels, "+ Add another workspace", "← Back"],
+            clear_on_exit=True,
+        )
+        if idx < 0 or idx == len(names) + 1:
+            return None
+        if idx < len(names):
+            chosen = names[idx]
+    if chosen is None:
+        profiles = list_databricks_profiles()
+        if profiles:
+            console.print(
+                f"  [dim]Profiles in ~/.databrickscfg: {escape(', '.join(profiles))}[/dim]"
+            )
+        entered = prompt_text(
+            "Databricks profile name, or workspace URL to sign in (empty to go back)"
+        ).strip()
+        if not entered:
+            return None
+        if "://" in entered or "." in entered:
+            from omnigent.onboarding.setup import login_databricks_workspace
+
+            url = entered if "://" in entered else f"https://{entered}"
+            profile = login_databricks_workspace(normalize_workspace_url(url), console=console)
+        elif entered in profiles:
+            profile = entered
+        else:
+            return f"✗ No profile named {escape(entered)!r} in ~/.databrickscfg"
+        match = next((n for n, e in existing.items() if e.profile == profile), None)
+        chosen = match or (
+            "databricks" if "databricks" not in existing else f"databricks-{profile}"
+        )
+        if match is None:
+            _save_global_config(
+                provider_entry_settings(
+                    chosen, build_databricks_provider_entry(profile), make_default=False
+                ),
+                deep_merge_keys=("providers",),
+            )
+    _save_global_config(copilot_backend_settings(COPILOT_BACKEND_DATABRICKS, chosen))
+    return f"✓ Copilot now uses Databricks ({chosen}); GitHub token, if any, is not used"
 
 
 def _set_copilot_github_host() -> str | None:

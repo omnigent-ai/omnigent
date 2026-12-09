@@ -394,3 +394,72 @@ def test_global_databricks_auth_is_a_default_provider() -> None:
 def test_no_databricks_configuration_returns_none(tmp_path: Path) -> None:
     _write_config(tmp_path, {"copilot": {"github_host": "acme.ghe.com"}})
     assert copilot_databricks_default_provider() is None
+
+
+def test_backend_selection_reads_provider_and_ignores_unknown_values(tmp_path: Path) -> None:
+    _write_config(
+        tmp_path,
+        {
+            "providers": {"dbx": {"kind": "databricks", "profile": "ws"}},
+            "copilot": {"backend": "databricks", "databricks_provider": "dbx"},
+        },
+    )
+    assert copilot_auth.copilot_backend() == "databricks"
+    selected = copilot_auth.copilot_selected_databricks_provider()
+    assert selected is not None and selected.profile == "ws"
+    # The Copilot-specific selection also feeds the default-provider lookup.
+    assert copilot_databricks_default_provider() is not None
+    _write_config(tmp_path, {"copilot": {"backend": "bogus"}})
+    assert copilot_auth.copilot_backend() is None
+
+
+def test_github_backend_opts_out_of_databricks_default() -> None:
+    config = {
+        "providers": {"dbx": {"kind": "databricks", "profile": "ws", "default": "anthropic"}},
+        "copilot": {"backend": "github"},
+    }
+    assert copilot_databricks_default_provider(config) is None
+
+
+def test_backend_choice_survives_token_host_and_removal_edits(tmp_path: Path) -> None:
+    _write_config(
+        tmp_path,
+        {
+            "copilot": {
+                "backend": "databricks",
+                "databricks_provider": "dbx",
+                "github_host": "acme.ghe.com",
+                "github_token_ref": "env:GH_TOKEN",
+            }
+        },
+    )
+    keep = {"backend": "databricks", "databricks_provider": "dbx"}
+    assert copilot_github_token_settings("keychain:copilot")["copilot"] == {
+        "github_token_ref": "keychain:copilot",
+        "github_host": "acme.ghe.com",
+        **keep,
+    }
+    assert copilot_auth.copilot_github_host_settings(None)["copilot"] == {
+        "github_token_ref": "env:GH_TOKEN",
+        **keep,
+    }
+    assert copilot_auth.copilot_token_removal_settings() == {
+        "copilot": {"github_host": "acme.ghe.com", **keep}
+    }
+
+
+def test_backend_settings_preserve_token_and_host(tmp_path: Path) -> None:
+    _write_config(
+        tmp_path,
+        {"copilot": {"github_host": "acme.ghe.com", "github_token_ref": "env:GH_TOKEN"}},
+    )
+    assert copilot_auth.copilot_backend_settings("databricks", "dbx")["copilot"] == {
+        "github_host": "acme.ghe.com",
+        "github_token_ref": "env:GH_TOKEN",
+        "backend": "databricks",
+        "databricks_provider": "dbx",
+    }
+    assert copilot_auth.copilot_backend_settings(None)["copilot"] == {
+        "github_host": "acme.ghe.com",
+        "github_token_ref": "env:GH_TOKEN",
+    }

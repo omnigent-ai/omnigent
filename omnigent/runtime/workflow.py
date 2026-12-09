@@ -2774,12 +2774,15 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
     2. ``executor.auth`` naming a provider → that provider; only a
        ``databricks``-kind provider can serve Copilot.
     3. ``executor.auth: {type: databricks}`` or a legacy ``executor.profile``.
-    4. A Copilot token stored by ``omnigent setup`` → ``None``.
-    5. The default Databricks provider (or global ``auth: databricks``), when
+    4. A backend chosen in ``omnigent setup`` (``copilot.backend``): ``github``
+       → ``None``; ``databricks`` → the picked provider (ahead of any stored
+       GitHub token) when the model is unset or a Databricks model id.
+    5. A Copilot token stored by ``omnigent setup`` → ``None``.
+    6. The default Databricks provider (or global ``auth: databricks``), when
        the model is unset or a Databricks model id; a GitHub Copilot model id
        stays on GitHub's backend.
-    6. A Databricks model id → the gateway with the default ``~/.databrickscfg``.
-    7. An unset model with no GitHub credential at all but an ambient Databricks
+    7. A Databricks model id → the gateway with the default ``~/.databrickscfg``.
+    8. An unset model with no GitHub credential at all but an ambient Databricks
        credential → that gateway too, matching host readiness.
 
     With none of these, Copilot keeps GitHub's backend and an ambient token.
@@ -2790,7 +2793,10 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
         non-Databricks provider.
     """
     from omnigent.onboarding.copilot_auth import (
+        COPILOT_BACKEND_GITHUB,
+        copilot_backend,
         copilot_databricks_default_provider,
+        copilot_selected_databricks_provider,
         resolve_copilot_github_token,
     )
 
@@ -2823,10 +2829,18 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
     legacy_profile = spec.executor.profile or spec.executor.config.get("profile")
     if legacy_profile:
         return _synthesize_databricks_provider(str(legacy_profile))
-    if resolve_copilot_github_token() is not None:
-        return None
     model = _resolve_spec_model(spec)
     databricks_model = model is not None and is_databricks_model_id(model)
+    backend = copilot_backend()
+    if backend == COPILOT_BACKEND_GITHUB:
+        return None
+    # An explicit Databricks choice from setup outranks a stored GitHub token.
+    if (model is None or databricks_model) and (
+        picked := copilot_selected_databricks_provider()
+    ) is not None:
+        return picked
+    if resolve_copilot_github_token() is not None:
+        return None
     if model is None or databricks_model:
         default = copilot_databricks_default_provider()
         if default is not None:
@@ -2843,12 +2857,16 @@ def _copilot_relies_on_ambient_databricks() -> bool:
     an unset-model launch with no GitHub credential must use it rather than fail.
     """
     from omnigent.onboarding.copilot_auth import (
+        COPILOT_BACKEND_GITHUB,
         COPILOT_TOKEN_ENV_VARS,
+        copilot_backend,
         copilot_github_host,
         gh_cli_github_token,
     )
     from omnigent.onboarding.harness_readiness import _databricks_credential_source
 
+    if copilot_backend() == COPILOT_BACKEND_GITHUB:
+        return False
     if any(os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS):
         return False
     if _databricks_credential_source() is None:

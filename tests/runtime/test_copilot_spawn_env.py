@@ -331,3 +331,78 @@ def test_provider_auth_naming_key_provider_is_rejected(tmp_path: Path) -> None:
 def test_provider_auth_naming_missing_provider_is_rejected() -> None:
     with pytest.raises(HarnessConfigurationError, match="not configured"):
         _build_copilot_spawn_env(_make_spec(auth=ProviderAuth(name="absent")))
+
+
+def _write_copilot_config(config_home: Path, copilot: dict[str, object]) -> None:
+    (config_home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"dbx": {"kind": "databricks", "profile": "oss"}},
+                "copilot": copilot,
+            }
+        )
+    )
+
+
+def test_setup_databricks_choice_outranks_stored_github_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No ``default:`` on the provider: the Copilot-specific selection alone routes.
+    _write_copilot_config(
+        tmp_path,
+        {
+            "github_token_ref": "env:GH_TOKEN",
+            "backend": "databricks",
+            "databricks_provider": "dbx",
+        },
+    )
+    monkeypatch.setenv("GH_TOKEN", "gho_stored")
+    _use_catalog_default(monkeypatch, "databricks-catalog-default")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == "true"
+    assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == "oss"
+    assert "HARNESS_COPILOT_GITHUB_TOKEN" not in env
+
+
+def test_setup_databricks_choice_keeps_github_model_on_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_copilot_config(
+        tmp_path,
+        {
+            "github_token_ref": "env:GH_TOKEN",
+            "backend": "databricks",
+            "databricks_provider": "dbx",
+        },
+    )
+    monkeypatch.setenv("GH_TOKEN", "gho_stored")
+    env = _build_copilot_spawn_env(_make_spec(model="gpt-5-mini", auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == ""
+    assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_stored"
+
+
+def test_setup_github_choice_ignores_default_databricks_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"dbx": {"kind": "databricks", "profile": "oss", "default": True}},
+                "copilot": {"backend": "github"},
+            }
+        )
+    )
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == ""
+    assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_ambient"
+
+
+def test_setup_databricks_choice_with_missing_provider_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_copilot_config(tmp_path, {"backend": "databricks", "databricks_provider": "gone"})
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == ""
+    assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_ambient"

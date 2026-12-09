@@ -288,7 +288,9 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # In-process SDK (no binary to gate on). Ready with a stored or env GitHub
         # token, a Databricks provider or credentialed profile, or a gh login.
         from omnigent.onboarding.copilot_auth import (
+            COPILOT_BACKEND_GITHUB,
             COPILOT_TOKEN_ENV_VARS,
+            copilot_backend,
             copilot_databricks_default_provider,
             copilot_github_host,
             copilot_github_token_configured,
@@ -306,7 +308,7 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
             _logger.debug(
                 "readiness: copilot databricks provider check failed (%s)", type(exc).__name__
             )
-        if _databricks_workspace_configured():
+        if copilot_backend() != COPILOT_BACKEND_GITHUB and _databricks_workspace_configured():
             return True
         # A ``gh auth login`` session is a usable Copilot credential, so a
         # logged-in user is ready without pasting a token into setup.
