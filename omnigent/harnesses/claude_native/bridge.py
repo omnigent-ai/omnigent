@@ -9699,12 +9699,14 @@ def _shell_timeout_s(name: str, arguments: _JsonObject) -> float | None:
 
     :param name: Relayed tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments, e.g. ``{"command": "make", "timeout": 900}``.
-    :returns: The ``timeout`` argument in seconds, or ``None`` when the call sets none.
+    :returns: The ``timeout`` argument in seconds, clamped to ``0`` through
+        ``_TOOL_CALL_MAX_TIMEOUT_S``, or ``None`` when the call sets none.
     """
     timeout = arguments.get("timeout") if name == "sys_os_shell" else None
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         return None
-    return float(timeout)
+    # Clamp before converting: a JSON integer can be too large for a float.
+    return float(min(max(timeout, 0), _TOOL_CALL_MAX_TIMEOUT_S))
 
 
 def _run_relay_tool(

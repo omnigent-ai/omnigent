@@ -19158,6 +19158,8 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
         ("sys_os_shell", {"timeout": 900}, 900.0),
         ("sys_os_shell", {"timeout": True}, None),
         ("sys_os_shell", {"timeout": "900"}, None),
+        ("sys_os_shell", {"timeout": 10**400}, claude_native_bridge._TOOL_CALL_MAX_TIMEOUT_S),
+        ("sys_os_shell", {"timeout": -(10**400)}, 0.0),
         ("slow__wait", {"timeout": 900}, None),
     ],
 )
