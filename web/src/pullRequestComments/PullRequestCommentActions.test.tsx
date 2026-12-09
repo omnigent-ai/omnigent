@@ -253,7 +253,10 @@ describe("the comment's time", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     render(<Conversation comment={{ ...COMMENT, url: PR_URL }} />, { wrapper: Wrapper });
     expect(screen.queryByRole("link", { name: /ago|just now/ })).toBeNull();
-    fireEvent.click(document.querySelector("time")!, { ctrlKey: true });
+    const time = document.querySelector("time")!;
+    expect(time.closest("a")).toBeNull();
+    fireEvent.click(time);
+    fireEvent.click(time, { ctrlKey: true });
     expect(open).not.toHaveBeenCalled();
   });
 });

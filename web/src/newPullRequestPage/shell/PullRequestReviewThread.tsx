@@ -202,14 +202,17 @@ function ReviewThreadComment({
             <span className="sr-only">: {PENDING_DESCRIPTION}</span>
           </Badge>
         )}
-        <CommentTimeLink
-          actions={actions}
-          dateTime={comment.created_at ?? undefined}
-          title={absoluteTime(timestamp)}
-          className="text-muted-foreground"
-        >
-          {relativeTime(timestamp)}
-        </CommentTimeLink>
+        {/* A time that can't be read shows nothing, rather than an empty link. */}
+        {Number.isFinite(timestamp) && (
+          <CommentTimeLink
+            actions={actions}
+            dateTime={comment.created_at ?? undefined}
+            title={absoluteTime(timestamp)}
+            className="text-muted-foreground"
+          >
+            {relativeTime(timestamp)}
+          </CommentTimeLink>
+        )}
         <PullRequestCommentMenu
           actions={actions}
           className="ml-auto size-5 opacity-60 group-hover/comment:opacity-100 group-focus-within/comment:opacity-100 data-[state=open]:opacity-100"

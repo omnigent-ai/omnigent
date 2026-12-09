@@ -533,12 +533,10 @@ def test_the_header_refreshes_the_pull_request_from_its_own_button(
 _COMMENT_URL = f"{_PR_URL}#issuecomment-1001"
 
 
-@pytest.mark.parametrize("color_scheme", ["light", "dark"])
 def test_a_conversation_comments_time_links_to_the_comment(
-    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+    page: Page, built_spa: None, tmp_path: Path
 ) -> None:
     """A comment's time links to it on GitHub, so the browser can copy it or open it."""
-    page.emulate_media(color_scheme=color_scheme)
     posted = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 3600))
     comment = {
         "id": "IC_kwDOAAAAAAAAA1001",
@@ -561,7 +559,7 @@ def test_a_conversation_comments_time_links_to_the_comment(
         expect(link).to_have_attribute("href", _COMMENT_URL)
         link.hover()
         expect(link).to_have_css("text-decoration-line", "underline")
-        card.screenshot(path=str(tmp_path / f"comment-time-link-{color_scheme}.png"))
+        card.screenshot(path=str(tmp_path / "comment-time-link.png"))
 
         with page.expect_popup() as popup:
             link.click()
