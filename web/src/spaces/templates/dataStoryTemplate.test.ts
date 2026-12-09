@@ -736,19 +736,64 @@ describe("data story template", () => {
     byId("refresh").click();
     emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "pending" }]);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
-    document.body.dataset.clockOffset = String(10 * 60 * 1000 + 1);
-    emitActions([]);
-    await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
-    delete document.body.dataset.clockOffset;
+    try {
+      document.body.dataset.clockOffset = String(10 * 60 * 1000 + 1);
+      emitActions([]);
+      await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
+    } finally {
+      delete document.body.dataset.clockOffset;
+    }
   });
 
   it("does not offer refresh before the first action snapshot after a remount", async () => {
-    const { load, emitActions, ready } = startStory({ noInitialActions: true });
+    const { load, emitActions, ready, requests } = startStory({ noInitialActions: true });
     await waitFor(() => expect(ready()).toBe(true));
     load({ story: STORY });
     await waitFor(() => expect(byId("refresh").hidden).toBe(false));
     expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
     expect(byId("refresh").textContent).toBe("Checking…");
+    byId("refresh").click();
+    expect(requests).toEqual([]);
+
+    load({ ideas: IDEAS });
+    await waitFor(() => expect(byId("ideas").hidden).toBe(false));
+    const ideaButtons = () => [
+      ...document.querySelectorAll<HTMLButtonElement>("#idea-list button.build"),
+    ];
+    expect(ideaButtons()).toHaveLength(2);
+    for (const button of ideaButtons()) {
+      expect(button.disabled).toBe(true);
+      button.click();
+    }
+    const customGo = byId("custom-go") as HTMLButtonElement;
+    const customText = byId("custom-text") as HTMLInputElement;
+    expect(customGo.disabled).toBe(true);
+    customText.value = "Weekly active users by plan";
+    customGo.click();
+    customText.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(requests).toEqual([]);
+
+    emitActions([]);
+    await waitFor(() => {
+      expect(ideaButtons()).toHaveLength(2);
+      expect(ideaButtons().every((button) => !button.disabled)).toBe(true);
+      expect(customGo.disabled).toBe(false);
+    });
+    ideaButtons().forEach((button) => button.click());
+    customGo.click();
+    customText.value = "Errors by service";
+    customText.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(requests).toEqual([
+      {
+        action: "build_story",
+        params: { idea_id: "signups", title: "Did the launch move signups?" },
+      },
+      { action: "build_story", params: { idea_id: "latency", title: "Slow dashboards" } },
+      { action: "build_story", params: { request: "Weekly active users by plan" } },
+      { action: "build_story", params: { request: "Errors by service" } },
+    ]);
+
+    load({ story: STORY });
     emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
     emitActions([{ id: "a1", action: "refresh_data", status: "done" }]);
