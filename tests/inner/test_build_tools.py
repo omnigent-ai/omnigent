@@ -147,11 +147,13 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
             (root / ".lock").symlink_to(sentinel)
         else:
             os.link(sentinel, root / ".lock")
-    if case == "second-release":
+    if case in {"second-release", "corrupt"}:
         extra = ToolFile("second", None, len(binary), _sha(binary))
         releases += (
             ToolRelease("v1", release.url + "-second", len(binary), _sha(binary), (extra,)),
         )
+        if case == "corrupt":
+            source.data[releases[-1].url] = binary
 
     failures = {
         "interrupted",
@@ -204,9 +206,21 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
         assert prepare_tool_cache(root, source, write_paths=[], releases=new) != first
     if case == "corrupt":
         (first / "tool").chmod(0o600)
-        (first / "tool").write_bytes(b"damaged")
+        (first / "tool").write_bytes(b"!" * len(binary))
         (first / "tool").chmod(0o500)
-        assert (prepare() / "tool").read_bytes() == binary
+        # Retained readers must never observe an in-place repair of their generation.
+        before = {
+            p.name: (p.stat().st_ino, p.stat().st_mode, p.read_bytes()) for p in first.iterdir()
+        }
+        directory = first.stat()
+        with pytest.raises(CacheError, match="failed verification"):
+            prepare()
+        assert first.stat().st_ino == directory.st_ino
+        assert first.stat().st_mode == directory.st_mode
+        assert {
+            p.name: (p.stat().st_ino, p.stat().st_mode, p.read_bytes()) for p in first.iterdir()
+        } == before
+        assert (first / "second").read_bytes() == binary
     if case.startswith("file-") or case == "extra-file":
         first.chmod(0o700)
         if case == "extra-file":

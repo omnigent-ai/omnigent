@@ -47,7 +47,9 @@ files without extracting archive paths. It verifies every selected file before
 publishing the complete generation. Reuse verifies file hashes and permissions
 again and requires no network. Failed or partial responses publish nothing and
 remove their staging directory. An abruptly killed process may leave a private
-staging directory; it is never returned or reused. Corrupt file bytes cause a
-fresh verified download; unsafe links, permissions or unexpected files refuse
-reuse. Agent activation, the trusted bootstrap and CLI acceptance are separate
-changes; no runtime load or new flag is introduced here.
+staging directory; it is never returned or reused. Corrupt generations refuse
+reuse and stay untouched, preserving any paths held by existing consumers.
+Remove a damaged generation only after its consumers have stopped. Unsafe links,
+permissions or unexpected files also refuse reuse. Agent activation, the trusted
+bootstrap and CLI acceptance are separate changes; no runtime load or new flag
+is introduced here.

@@ -1,4 +1,4 @@
-"""Unused runner-side build-tool cache; this module does not activate Docker builds."""
+"""Verify pinned runner tools and publish protected cache generations."""
 
 from __future__ import annotations
 
@@ -273,7 +273,7 @@ def prepare_tool_cache(
     write_paths: Sequence[Path],
     releases: tuple[ToolRelease, ...] = PINNED_RELEASES,
 ) -> Path:
-    """Provision trusted runner releases; no activation caller exists in this PR.
+    """Provision pinned releases into a verified, read-only cache generation.
 
     The caller supplies the protected cache root, complete agent write grants and
     an explicit filtered source. Production callers must use the pinned releases;
@@ -314,6 +314,10 @@ def prepare_tool_cache(
         target = root / key
         if _valid(target, files):
             return target
+        if os.path.lexists(target):
+            raise CacheError(
+                "Build-tool generation failed verification; remove it before retrying"
+            )
         stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=root))
         deadline = time.monotonic() + 600
         for release in releases:
@@ -331,9 +335,7 @@ def prepare_tool_cache(
         if not _valid(stage, files):
             raise CacheError("Incomplete build-tool generation")
         stage.chmod(0o500)
-        # Readers hold the same lock; no incomplete directory is ever returned.
-        if target.exists():
-            _remove_flat(target, names)
+        # The lock serializes publication; returned generations are never mutated.
         os.replace(stage, target)
         stage = None
         os.fsync(root_fd)
