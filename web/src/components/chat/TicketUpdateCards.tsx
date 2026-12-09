@@ -209,14 +209,15 @@ export function TicketUpdateCards({
       typeof ask.raised_at === "number" &&
       receivedAt != null &&
       ask.raised_at <= receivedAt &&
-      events.some(
-        ({ kind, payload, cut }) =>
-          (kind === "ask" || payload.ask === true) &&
-          (typeof (payload.question ?? payload.text) === "string"
-            ? ask.question !== null &&
-              ticketQuestionMatches(String(payload.question ?? payload.text), ask.question, cut)
-            : kind === "ask" && payload.question === null && payload.reason === ask.reason),
-      )
+      events.some(({ kind, payload, cut }) => {
+        if (kind !== "ask" && payload.ask !== true) return false;
+        const asked = payload.question ?? payload.text;
+        if (typeof asked === "string")
+          return ask.question !== null && ticketQuestionMatches(asked, ask.question, cut);
+        // A cut that lost the question defers to the live ask, raised before this message.
+        if (cut) return true;
+        return kind === "ask" && payload.question === null && payload.reason === ask.reason;
+      })
         ? (ask.question ?? "A decision is waiting on you.")
         : null;
     const stage = project.settings.stages.stages.find((entry) => entry.id === ticket?.stage_id);
