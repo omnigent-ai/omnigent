@@ -325,7 +325,7 @@ function TicketOwner({ ownerId }: { ownerId: string }) {
     <TooltipProvider delayDuration={0}>
       <Tooltip>
         <TooltipTrigger asChild>
-          <FactoryAvatar small name={personName(ownerId)} colorKey={ownerId} />
+          <FactoryAvatar name={personName(ownerId)} colorKey={ownerId} />
         </TooltipTrigger>
         <TooltipContent {...CARD_TOOLTIP_GUARDS}>{label}</TooltipContent>
       </Tooltip>

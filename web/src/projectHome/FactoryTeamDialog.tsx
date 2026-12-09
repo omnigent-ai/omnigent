@@ -663,11 +663,15 @@ function MemberHeader({
   return (
     <div className="flex flex-wrap items-center gap-3">
       {name.trim() ? (
-        <FactoryAvatar name={name} colorKey={colorKey} className="size-7" />
+        <FactoryAvatar
+          name={name}
+          colorKey={colorKey}
+          className="size-6 [&_[data-slot=avatar-fallback]]:text-xs"
+        />
       ) : (
         <span
           aria-hidden
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-dashed border-muted-foreground/50 text-muted-foreground"
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-dashed border-muted-foreground/50 text-muted-foreground"
         >
           <UserIcon className="size-3.5" />
         </span>

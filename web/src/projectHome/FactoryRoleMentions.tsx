@@ -232,7 +232,7 @@ export const RoleMentionTextarea = forwardRef<HTMLTextAreaElement, RoleMentionTe
                 onClick={() => choose(role)}
                 onMouseEnter={() => setActive(index)}
               >
-                <FactoryAvatar small name={role.name} colorKey={apiRoleId(role.id)} />
+                <FactoryAvatar name={role.name} colorKey={apiRoleId(role.id)} />
                 <span className="truncate">{role.name}</span>
               </li>
             ))}

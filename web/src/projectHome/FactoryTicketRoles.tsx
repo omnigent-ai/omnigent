@@ -221,7 +221,7 @@ function SessionCard({
       )}
     >
       {card.role ? (
-        <FactoryAvatar small name={card.role.name} colorKey={card.role.id} />
+        <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
       ) : (
         <BotIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
       )}
@@ -260,7 +260,7 @@ function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdent
       data-testid="factory-role-card"
       className="flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 group-data-[columns=1]/ticket:items-center"
     >
-      <FactoryAvatar small name={card.role.name} colorKey={card.role.id} />
+      <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
         <span className="font-medium wrap-anywhere">{card.role.name}</span>
         <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
