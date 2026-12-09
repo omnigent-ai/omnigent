@@ -20,7 +20,7 @@ import type {
   SpaceTicketSummary,
 } from "../sdk/spaceProtocol";
 
-/** How long a finished read answers identical calls for. */
+/** How long a finished read answers identical calls for, counted from when it finished. */
 export const TICKET_READ_WINDOW_MS = 5_000;
 
 /** The project a space's ticket reads are for, and the signed-in viewer whose ownership they report. */
@@ -47,13 +47,16 @@ type OwnerKeys = Map<string, string>;
  * reader's life, so a key names the same owner across pages and reads until the space reloads.
  */
 export function createSpaceTicketReader(now: () => number = Date.now): SpaceTicketReader {
-  const reads = new Map<string, { startedAt: number; result: Promise<unknown> }>();
+  // `finishedAt` is null while the read runs, so a slow read is shared however long it takes.
+  const reads = new Map<string, { finishedAt: number | null; result: Promise<unknown> }>();
   const ownerKeysByProject = new Map<string, OwnerKeys>();
   return {
     read({ projectId, viewerId }, request, signal) {
       const current = now();
       for (const [key, read] of reads) {
-        if (current - read.startedAt >= TICKET_READ_WINDOW_MS) reads.delete(key);
+        if (read.finishedAt !== null && current - read.finishedAt >= TICKET_READ_WINDOW_MS) {
+          reads.delete(key);
+        }
       }
       const key = JSON.stringify([projectId, viewerId, request]);
       let read = reads.get(key);
@@ -63,16 +66,21 @@ export function createSpaceTicketReader(now: () => number = Date.now): SpaceTick
           ownerKeys = new Map();
           ownerKeysByProject.set(projectId, ownerKeys);
         }
-        read = {
-          startedAt: current,
+        const started: { finishedAt: number | null; result: Promise<unknown> } = {
+          finishedAt: null,
           result: loadTickets({ projectId, viewerId }, request, ownerKeys),
         };
-        reads.set(key, read);
-        const kept = read;
+        read = started;
+        reads.set(key, started);
         // A failed read is dropped; the callers still receive its rejection below.
-        kept.result.catch(() => {
-          if (reads.get(key) === kept) reads.delete(key);
-        });
+        started.result.then(
+          () => {
+            started.finishedAt = now();
+          },
+          () => {
+            if (reads.get(key) === started) reads.delete(key);
+          },
+        );
       }
       return untilAborted(read.result, signal);
     },

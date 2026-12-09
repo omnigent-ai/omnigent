@@ -414,7 +414,7 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   space was opened on its own, or in a session's side panel), calls fail with `UNSUPPORTED`; show the page as
   needing a project's Home instead of retrying. `summary()` lists the stages in board order with each one's `id`,
   `name`, `outcome` (`done` or `cancelled` on an end stage, else null) and `count`. `count` is null when the server
-  could not count, and `more` is true when it stopped at 100. `list({ stageId, limit, cursor })` returns a page of
+  could not count, and `more` is true when the server stopped counting at its cap. `list({ stageId, limit, cursor })` returns a page of
   tickets, newest first, each with `id`, `number` (or null), `title`, `stageId`, `needsInput` and `updatedAt` (Unix
   seconds), `assignee` (the Factory role the ticket is assigned to, or null; a retired role still counts, and a
   free-text assignee is never shared), `ownedByViewer` (true when the viewer owns the ticket) and `ownerKey`. An

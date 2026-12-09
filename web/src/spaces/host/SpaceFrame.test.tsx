@@ -53,6 +53,10 @@ import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import * as sessionsApi from "@/lib/sessionsApi";
 
+// The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
+const ticketRead = vi.hoisted(() => vi.fn(async () => ({ items: [], nextCursor: null })));
+vi.mock("./spaceTickets", () => ({ createSpaceTicketReader: () => ({ read: ticketRead }) }));
+
 vi.mock("../api/spaceApi", async (importActual) => ({
   ...(await importActual<typeof spaceApi>()),
   reportSpaceFrameError: vi.fn(() => Promise.resolve()),
@@ -430,6 +434,61 @@ describe("SpaceFrame", () => {
 
     const standalone = initFor(undefined);
     expect(standalone.context).not.toHaveProperty("ticketProject");
+  });
+
+  it("reads tickets as the viewer known when the page asks, not when it connected", async () => {
+    ticketRead.mockClear();
+    const frameFor = (viewerId: string | null) => (
+      <MemoryRouter>
+        <SpaceFrame
+          app={APP}
+          content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+          onRevisionChanged={() => {}}
+          ticketsProject={{ id: "project-1", name: "Payments" }}
+          ticketsViewerId={viewerId}
+        />
+      </MemoryRouter>
+    );
+    // The frame connects before the viewer's identity has loaded.
+    const view = render(frameFor(null));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = (FakeMessageChannel.created.at(-1) as FakeMessageChannel).port1;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(async () => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "tickets.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+
+    await list("t1");
+    expect(ticketRead).toHaveBeenLastCalledWith(
+      { projectId: "project-1", viewerId: null },
+      expect.anything(),
+      expect.anything(),
+    );
+
+    // The identity arrives; the same connection's next read uses it.
+    view.rerender(frameFor("viewer@example.com"));
+    await list("t2");
+    expect(ticketRead).toHaveBeenLastCalledWith(
+      { projectId: "project-1", viewerId: "viewer@example.com" },
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(FakeMessageChannel.created.at(-1)?.port1).toBe(port);
   });
 
   describe("watch cache hand-off", () => {

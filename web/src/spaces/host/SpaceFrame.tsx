@@ -1029,7 +1029,8 @@ export function SpaceFrame({
           ? {
               read: (request, signal) =>
                 ticketReader.read(
-                  { projectId: ticketsBoundTo.id, viewerId: latest.ticketsViewerId },
+                  // Read when asked: the viewer's identity can resolve after the frame connects.
+                  { projectId: ticketsBoundTo.id, viewerId: latestRef.current.ticketsViewerId },
                   request,
                   signal,
                 ),

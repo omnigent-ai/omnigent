@@ -187,6 +187,30 @@ describe("createSpaceTicketReader", () => {
     expect(listProjectTickets).toHaveBeenCalledOnce();
   });
 
+  it("keeps sharing a read that is still running after the window has passed", async () => {
+    const time = clock();
+    let finish!: (page: ReturnType<typeof pageOf>) => void;
+    vi.mocked(listProjectTickets).mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const reader = createSpaceTicketReader(time.now);
+    const request = { kind: "list", limit: 20 } as const;
+
+    const first = reader.read(SCOPE, request, SIGNAL);
+    time.advance(TICKET_READ_WINDOW_MS + 1);
+    const second = reader.read(SCOPE, request, SIGNAL);
+    finish(pageOf());
+    await Promise.all([first, second]);
+    expect(listProjectTickets).toHaveBeenCalledOnce();
+
+    // The window runs from when the read finished, not from when it started.
+    time.advance(TICKET_READ_WINDOW_MS - 1);
+    await reader.read(SCOPE, request, SIGNAL);
+    expect(listProjectTickets).toHaveBeenCalledOnce();
+  });
+
   it("keeps different reads apart and does not keep a failed read", async () => {
     vi.mocked(listProjectTickets)
       .mockRejectedValueOnce(new ApiError("Server trouble", 500, null))

@@ -206,7 +206,7 @@ export interface OmnigentPendingInputChipOptions {
 export interface OmnigentTickets {
   /** False unless the space is the Home of a Factory project and the viewer's revision has `tickets.read`. */
   readonly canRead: boolean;
-  /** The project's stages with how many tickets each holds. Counts are capped at 100 (`more`). */
+  /** The project's stages with how many tickets each holds. A count the server capped has `more` set. */
   summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
   /** Newest first. `limit` is 1–50 (default 20); pass `nextCursor` as `cursor` for the next page. */
   list: (
