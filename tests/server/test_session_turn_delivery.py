@@ -472,19 +472,25 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("automatic", [None, "ticket_update"])
+@pytest.mark.parametrize(
+    ("automatic", "accounting_enabled"),
+    [(None, True), ("ticket_update", True), ("ticket_update", False)],
+    ids=["authored", "accounting-on", "accounting-off"],
+)
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
 async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visibly(
     db_uri: str,
     automatic: str | None,
+    accounting_enabled: bool,
     host_id: str | None,
     client_for: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Disabled accounting keeps the quiet drop and only main's startup-label writes."""
     from omnigent.server.startup_inputs import automatic_kind
     from omnigent.stores.automatic_updates import parse_automatic_expiry
 
-    app, client = client_for("factory,saved_message_delivery")
+    app, client = client_for("factory,saved_message_delivery" if accounting_enabled else "factory")
     conversations = SqlAlchemyConversationStore(db_uri)
     agent = await create_test_agent(client)
     session = conversations.create_conversation(
@@ -506,11 +512,41 @@ async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visib
     runner = _stub_runner(monkeypatch)
     monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
     try:
-        assert await deliver_turn(
-            app, inputs, session, "Update", user_id=None, stable_id="c" * 32, automatic=automatic
-        )
-        await _settled(inputs, session.id, sent)
+        with recorded_statements(db_uri) as statements:
+            assert await deliver_turn(
+                app,
+                inputs,
+                session,
+                "Update",
+                user_id=None,
+                stable_id="c" * 32,
+                automatic=automatic,
+            )
+            await _settled(inputs, session.id, sent)
         left = conversations.list_pending_inputs(session.id)
+        if not accounting_enabled:
+            assert conversations.get_item(session.id, "c" * 32) is None
+            assert left == []
+            assert conversations.get_automatic_expiry(session.id) is None
+            ledger_reads = [
+                statement
+                for statement in statements
+                if statement.startswith("SELECT conversation_labels.value ")
+            ]
+            label_writes = [
+                statement
+                for statement in statements
+                if statement.startswith(
+                    (
+                        "INSERT INTO conversation_labels ",
+                        "UPDATE conversation_labels ",
+                        "DELETE FROM conversation_labels ",
+                    )
+                )
+            ]
+            assert ledger_reads == []
+            assert len(label_writes) == 2, label_writes
+            return
         errors = [
             item for item in conversations.list_items(session.id).data if item.type == "error"
         ]

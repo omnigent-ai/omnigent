@@ -228,13 +228,13 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
     with scheduled_run_scope(scheduled_run_context):
         authored.append(await save("Scheduled activity"))
     for item in authored:
-        assert not await service._expire_automatic(session.id, item)
+        assert not await service._expire_automatic(app, session.id, item)
     more = await save("More ticket activity", "ticket_update")
     clock[0] += 60
     stuck = await save("Stuck tool activity", "stuck_tool_call")
     for item in (first, more, stuck):
-        assert await service._expire_automatic(session.id, item)
-        assert not await service._expire_automatic(session.id, item)
+        assert await service._expire_automatic(app, session.id, item)
+        assert not await service._expire_automatic(app, session.id, item)
         assert store.get_item(session.id, item.id) is None
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
         item.id for item in authored
@@ -271,7 +271,7 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
 
         clock[0] += 60
         second = await save("A later ticket update", "ticket_update", stable_id=first.id)
-        assert await service._expire_automatic(session.id, second)
+        assert await service._expire_automatic(app, session.id, second)
         await service._catch_up(app, session.id)
         assert len(store.list_pending_inputs(session.id)) == len(authored) + 1
         assert store.get_item(session.id, note.id) is not None

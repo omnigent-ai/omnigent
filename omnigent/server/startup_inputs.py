@@ -1300,7 +1300,7 @@ class ManagedStartupInputs:
                 item, session_id
             ) in EXPIRABLE_AUTOMATIC_KINDS:
                 try:
-                    await self._expire_automatic(session_id, item)
+                    await self._expire_automatic(app, session_id, item)
                     return
                 except Exception:
                     _logger.exception(
@@ -1362,7 +1362,7 @@ class ManagedStartupInputs:
             _logger.exception("Unable to prepare catch-up for session %s", session_id)
             return False
 
-    async def _expire_automatic(self, session_id: str, item: ConversationItem) -> bool:
+    async def _expire_automatic(self, app: Any, session_id: str, item: ConversationItem) -> bool:
         """Count an allowlisted input only after winning its pre-submission drop."""
         if automatic_kind(item, session_id) not in EXPIRABLE_AUTOMATIC_KINDS:
             return False
@@ -1375,6 +1375,8 @@ class ManagedStartupInputs:
         )
         if dropped:
             pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
+            if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+                return dropped
             try:
                 await asyncio.to_thread(
                     record_expired_automatic,
