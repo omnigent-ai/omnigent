@@ -22,7 +22,11 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
 )
 from omnigent.host import workspace_service
 from omnigent.host.frames import HostWorkspaceCallFrame, HostWorkspaceCancelFrame
-from omnigent.host.workspace_git import snapshot_capture, snapshot_subscriptions
+from omnigent.host.workspace_git import (
+    snapshot_capture,
+    snapshot_subscriptions,
+    working_copy_capture,
+)
 from omnigent.host.workspace_service import (
     WorkspaceService,
     serve_tunnel_call,
@@ -31,6 +35,7 @@ from omnigent.host.workspace_service import (
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.server.workspace_api import HostTarget, HostWorkspaceService, PullRequestRoute
 from omnigent.workspace_fs import WorkspaceReader
+from tests._helpers.connect_stream import connect_frame
 from tests._helpers.polling import poll_until_async
 from tests.host.test_workspace_git_runner import _repository
 from tests.host.test_workspace_snapshot_comparison import _changes, snapshots_on
@@ -146,17 +151,22 @@ async def test_one_session_holds_at_most_four_capture_streams_on_the_direct_sock
         )
 
     held = [opened("s1") for _ in range(4)]
-    firsts = [await _first(stream) for stream in held]
-    over = opened("s1")
-    refused = await _first(over)
-    other = await _first(opened("s2"))
-    await held[0].aclose()
-    again = await _first(opened("s1"))
+    over, elsewhere, later = opened("s1"), opened("s2"), opened("s1")
+    try:
+        firsts = [await _first(stream) for stream in held]
+        refused = await _first(over)
+        other = await _first(elsewhere)
+        await held[0].aclose()
+        again = await _first(later)
 
-    assert {each.phase for each in firsts} == {CapturePhase.CAPTURE_PHASE_QUEUED}
-    assert (refused.phase, refused.problem) == (_FAILED, CaptureProblem.CAPTURE_PROBLEM_BUSY)
-    assert other.joined and again.joined
-    release.set()
+        assert {each.phase for each in firsts} == {CapturePhase.CAPTURE_PHASE_QUEUED}
+        assert (refused.phase, refused.problem) == (_FAILED, CaptureProblem.CAPTURE_PROBLEM_BUSY)
+        assert other.joined and again.joined
+    finally:
+        # Closed here, so the next test starts with no stream counted for either session.
+        release.set()
+        for stream in [*held, over, elsewhere, later]:
+            await stream.aclose()
 
 
 def _route(session: str) -> PullRequestRoute:
@@ -220,10 +230,6 @@ async def test_a_capture_stream_whose_caller_leaves_is_cancelled_on_the_host(
     assert tunnel.cancels() == [HostWorkspaceCancelFrame(tunnel.call().request_id)]
 
 
-def _envelope(body: bytes) -> bytes:
-    return b"\0" + len(body).to_bytes(4, "big") + body
-
-
 @pytest.mark.usefixtures("snapshots_on")
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix sockets")
 async def test_the_direct_socket_counts_capture_streams_by_the_session_its_token_names(
@@ -245,6 +251,21 @@ async def test_the_direct_socket_counts_capture_streams_by_the_session_its_token
 
     transport = httpx.AsyncHTTPTransport(uds=str(listener.path))
     path = "/omnigent.api.workspace.v1alpha1.WorkspaceService/CaptureWorkingCopy"
+    try:
+        held, refused, other = await _first_messages(transport, path, bearer)
+    finally:
+        release.set()
+        await listener.stop()
+
+    assert all(b"CAPTURE_PHASE_QUEUED" in each for each in held)
+    assert b"CAPTURE_PROBLEM_BUSY" in refused
+    assert b"CAPTURE_PHASE_QUEUED" in other
+
+
+async def _first_messages(
+    transport: httpx.AsyncHTTPTransport, path: str, bearer: Any
+) -> tuple[list[bytes], bytes, bytes]:
+    """Four streams for s1, a fifth for s1 and one for s2, each to its first message."""
     async with contextlib.AsyncExitStack() as stack:
         http = await stack.enter_async_context(
             httpx.AsyncClient(transport=transport, base_url="http://workspace")
@@ -254,7 +275,7 @@ async def test_the_direct_socket_counts_capture_streams_by_the_session_its_token
 
         async def first_message(session: str) -> bytes:
             response = await stack.enter_async_context(
-                http.stream("POST", path, content=_envelope(b"{}"), headers=bearer(session))
+                http.stream("POST", path, content=connect_frame(b"{}"), headers=bearer(session))
             )
             assert response.status_code == 200
             reading.append(response.aiter_bytes())
@@ -263,12 +284,7 @@ async def test_the_direct_socket_counts_capture_streams_by_the_session_its_token
         held = [await first_message("s1") for _ in range(4)]
         refused = await first_message("s1")
         other = await first_message("s2")
-        release.set()
-    await listener.stop()
-
-    assert all(b"CAPTURE_PHASE_QUEUED" in each for each in held)
-    assert b"CAPTURE_PROBLEM_BUSY" in refused
-    assert b"CAPTURE_PHASE_QUEUED" in other
+        return held, refused, other
 
 
 @pytest.mark.usefixtures("snapshots_on")
@@ -324,3 +340,97 @@ async def test_a_call_that_ends_before_following_its_capture_leaves_no_subscript
     assert manager is not None
     assert [len(state.subscriptions) for state in manager._checkouts.values()] == [0]
     release.set()
+
+
+@pytest.mark.parametrize("phase", list(snapshot_subscriptions.CapturePhase))
+def test_every_capture_phase_has_its_wire_value(
+    phase: snapshot_subscriptions.CapturePhase,
+) -> None:
+    message = working_copy_capture._message(
+        snapshot_subscriptions.CaptureUpdate("7", phase), prefix=""
+    )
+
+    assert CapturePhase.Name(message.phase) == f"CAPTURE_PHASE_{phase.name}"
+
+
+@pytest.mark.parametrize("problem", list(snapshot_subscriptions.CaptureProblem))
+def test_every_capture_problem_has_its_wire_value(
+    problem: snapshot_subscriptions.CaptureProblem,
+) -> None:
+    update = snapshot_subscriptions.CaptureUpdate(
+        "7", snapshot_subscriptions.CapturePhase.FAILED, problem=problem
+    )
+
+    message = working_copy_capture._message(update, prefix="")
+
+    assert CaptureProblem.Name(message.problem) == f"CAPTURE_PROBLEM_{problem.name}"
+
+
+@pytest.mark.parametrize(
+    ("update", "expected"),
+    [
+        (
+            snapshot_subscriptions.CaptureUpdate(
+                "7",
+                snapshot_subscriptions.CapturePhase.FAILED,
+                problem=snapshot_subscriptions.CaptureProblem.TIMED_OUT,
+                retry_at=1_700_000_030.5,
+            ),
+            {"retry_at_ns": 1_700_000_030_500_000_000, "started": False, "snapshot": False},
+        ),
+        (
+            snapshot_subscriptions.CaptureUpdate(
+                "7",
+                snapshot_subscriptions.CapturePhase.SCANNING,
+                joined=True,
+                started_at=1_700_000_000.25,
+                still_running=True,
+            ),
+            {"joined": True, "still_running": True, "started": True, "snapshot": False},
+        ),
+        (
+            snapshot_subscriptions.CaptureUpdate(
+                "7",
+                snapshot_subscriptions.CapturePhase.DONE,
+                reused=True,
+                snapshot=snapshot_capture.WorkingCopySnapshot(
+                    head="h",
+                    commit="c",
+                    captured_at=1_700_000_010.9,
+                    skipped_files=3,
+                    index_state=None,
+                    skipped_paths=("sub/a.bin", "b.bin"),
+                ),
+            ),
+            {
+                "reused": True,
+                "started": False,
+                "snapshot": True,
+                "skipped": 2,
+                "captured_at": 1_700_000_010,
+            },
+        ),
+    ],
+    ids=["timed-out", "joined-and-running", "reused-done"],
+)
+def test_a_capture_update_keeps_its_details_on_the_wire(
+    update: snapshot_subscriptions.CaptureUpdate, expected: dict[str, Any]
+) -> None:
+    """The folder asked for is ``sub``: a file left out elsewhere doesn't count."""
+    message = working_copy_capture._message(update, prefix="sub/")
+
+    assert message.capture_id == "7"
+    assert message.joined is expected.get("joined", False)
+    assert message.reused is expected.get("reused", False)
+    assert message.still_running is expected.get("still_running", False)
+    assert message.HasField("started_at") is expected["started"]
+    assert message.HasField("snapshot") is expected["snapshot"]
+    if "retry_at_ns" in expected:
+        assert message.retry_at.ToNanoseconds() == expected["retry_at_ns"]
+    else:
+        assert not message.HasField("retry_at")
+    if expected["snapshot"]:
+        assert message.snapshot.commit == "c"
+        assert message.snapshot.captured_at_unix == expected["captured_at"]
+        # One named under sub/, and one whose path wasn't kept, which could be anywhere.
+        assert message.snapshot.skipped_files == expected["skipped"]

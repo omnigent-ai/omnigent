@@ -961,7 +961,9 @@ export declare type CaptureWorkingCopyResponse = Message<"omnigent.api.workspace
   startedAt?: Timestamp | undefined;
 
   /**
-   * On DONE: the snapshot listings now return.
+   * On DONE: the latest snapshot. A `reused` answer gives the one finished
+   * seconds ago without checking it again, so if HEAD moved or its store was
+   * removed since, the next listing reads as pending and captures again.
    *
    * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot snapshot = 5;
    */
