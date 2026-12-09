@@ -319,6 +319,21 @@ function LocationProbe({ sideChat = false }: { sideChat?: boolean }) {
   );
 }
 
+/** The project menu calls the folder menu's actions as it opens and closes. */
+function mockProjectFolderMenu() {
+  vi.mocked(useProjectFolderMenu).mockReturnValue({
+    actions: {
+      openRename: () => undefined,
+      openSettings: () => undefined,
+      openDelete: () => undefined,
+      onMenuOpen: () => undefined,
+      onMenuClose: () => undefined,
+      onCloseAutoFocus: () => undefined,
+    },
+    dialogs: null,
+  } as unknown as ReturnType<typeof useProjectFolderMenu>);
+}
+
 /** Opens the project's ⋯ menu, which `renderHome` mounts with `title`. */
 function openProjectMenu() {
   fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
@@ -344,19 +359,7 @@ function renderHome(
 ) {
   const client =
     options.client ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  // The title's project menu calls the folder menu's actions as it opens and closes.
-  if (options.title === true)
-    vi.mocked(useProjectFolderMenu).mockReturnValue({
-      actions: {
-        openRename: () => undefined,
-        openSettings: () => undefined,
-        openDelete: () => undefined,
-        onMenuOpen: () => undefined,
-        onMenuClose: () => undefined,
-        onCloseAutoFocus: () => undefined,
-      },
-      dialogs: null,
-    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+  if (options.title === true) mockProjectFolderMenu();
   const page = (
     <>
       {options.title === true && <ProjectHomeTitle projectName="Payments" />}
@@ -5367,21 +5370,6 @@ describe("Factory project automations tool", () => {
       await within(panel).findByText("No automations are filed in this project yet."),
     ).toBeInTheDocument();
   });
-
-  // The phone project menu opens a tool, and it needs the folder menu's actions to render.
-  function mockProjectFolderMenu() {
-    vi.mocked(useProjectFolderMenu).mockReturnValue({
-      actions: {
-        openRename: () => undefined,
-        openSettings: () => undefined,
-        openDelete: () => undefined,
-        onMenuOpen: () => undefined,
-        onMenuClose: () => undefined,
-        onCloseAutoFocus: () => undefined,
-      },
-      dialogs: null,
-    } as unknown as ReturnType<typeof useProjectFolderMenu>);
-  }
 
   it("opens Automations full-screen from a phone's project menu when the gate is on", async () => {
     viewport.phone = true;

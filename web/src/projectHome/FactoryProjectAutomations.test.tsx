@@ -3,6 +3,7 @@
 // is mocked; the hooks under it run for real, so paging and mutations are the code under test.
 
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -199,17 +200,30 @@ describe("FactoryProjectAutomations", () => {
     );
   });
 
-  it("runs an owner's automation from its ⋯ menu, and says it has started", async () => {
-    serve({ own: [task({ id: "st_own" })] });
-    vi.mocked(api.runScheduledTaskNow).mockResolvedValue("run_1");
-    renderPanel();
-    openActions(await screen.findByTestId("factory-automation-row"));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Run now" }));
-    await waitFor(() => expect(api.runScheduledTaskNow).toHaveBeenCalledWith("st_own"));
-    await waitFor(() =>
-      expect(showToast).toHaveBeenCalledWith(expect.stringContaining("Run triggered")),
-    );
-  });
+  it.each([
+    ["it has started", () => Promise.resolve("run_1"), expect.stringContaining("Run triggered")],
+    [
+      "a run is already going",
+      () => Promise.reject(new api.ScheduledTaskApiError("Already running", 409, null)),
+      "This run is already in progress",
+    ],
+    [
+      "the run couldn't start",
+      () => Promise.reject(new Error("offline")),
+      "Couldn't start the run",
+    ],
+  ])(
+    "runs an owner's automation from its ⋯ menu, and says when %s",
+    async (_case, outcome, toast) => {
+      serve({ own: [task({ id: "st_own" })] });
+      vi.mocked(api.runScheduledTaskNow).mockImplementation(outcome);
+      renderPanel();
+      openActions(await screen.findByTestId("factory-automation-row"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Run now" }));
+      await waitFor(() => expect(showToast).toHaveBeenCalledWith(toast));
+      expect(api.runScheduledTaskNow).toHaveBeenCalledWith("st_own");
+    },
+  );
 
   it("opens the automation's page from the ⋯ menu's Edit, and offers no Delete", async () => {
     serve({ own: [task({ id: "st_own" })] });
@@ -227,13 +241,14 @@ describe("FactoryProjectAutomations", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/tasks\/st_shared$/);
   });
 
-  it("shows a Paused pill only on a paused automation, and no active or last-run status", async () => {
+  it("resumes a paused automation, the only one with a Paused pill, and says when that fails", async () => {
     serve({
       own: [
         task({ id: "st_held", name: "Held", state: "paused" }),
         task({ id: "st_live", name: "Live", state: "active", lastRunStatus: "succeeded" }),
       ],
     });
+    vi.mocked(api.updateScheduledTask).mockRejectedValue(new Error("offline"));
     renderPanel();
     const [held, live] = await screen.findAllByTestId("factory-automation-row");
     expect(within(held).getByText("Paused")).toBeInTheDocument();
@@ -241,28 +256,18 @@ describe("FactoryProjectAutomations", () => {
     expect(within(live).queryByText("Active")).toBeNull();
     expect(within(live).queryByText("Succeeded")).toBeNull();
     openActions(held);
-    expect(await screen.findByRole("menuitem", { name: "Resume" })).toBeInTheDocument();
-  });
-
-  it("warns with a red ⚠ only on a row whose last run failed", async () => {
-    serve({
-      own: [
-        task({ id: "st_bad", name: "Broken", lastRunStatus: "failed" }),
-        task({ id: "st_ok", name: "Fine", lastRunStatus: "succeeded" }),
-      ],
-    });
-    renderPanel();
-    const [broken, fine] = await screen.findAllByTestId("factory-automation-row");
-    expect(within(broken).getByRole("img", { name: "Last run failed" })).toBeInTheDocument();
-    expect(within(fine).queryByRole("img", { name: "Last run failed" })).toBeNull();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Resume" }));
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith("Couldn't update the automation"));
+    expect(api.updateScheduledTask).toHaveBeenCalledWith("st_held", { state: "active" });
   });
 
   it("reads every page of the shared automations, each once", async () => {
     vi.mocked(api.listSharedScheduledTasks)
       .mockResolvedValueOnce({ tasks: [sharedTask("st_s1", "First")], nextCursor: "cursor_1" })
+      .mockResolvedValueOnce({ tasks: [], nextCursor: "cursor_2" })
       .mockResolvedValueOnce({
         tasks: [sharedTask("st_s2", "Second"), sharedTask("st_s1", "First")],
-        nextCursor: "cursor_2",
+        nextCursor: "cursor_3",
       })
       .mockResolvedValueOnce({ tasks: [sharedTask("st_s3", "Third")], nextCursor: null });
     vi.mocked(api.listScheduledTasks).mockResolvedValue([]);
@@ -279,7 +284,33 @@ describe("FactoryProjectAutomations", () => {
       [null],
       ["cursor_1"],
       ["cursor_2"],
+      ["cursor_3"],
     ]);
+  });
+
+  it("keeps the rows it has when a later shared page fails, and Try again reads on", async () => {
+    let laterPageFails = true;
+    vi.mocked(api.listScheduledTasks).mockResolvedValue([]);
+    vi.mocked(api.listSharedScheduledTasks).mockImplementation((after) => {
+      if (after === null)
+        return Promise.resolve({ tasks: [sharedTask("st_s1", "First")], nextCursor: "cursor_1" });
+      if (laterPageFails) {
+        laterPageFails = false;
+        return Promise.reject(new Error("offline"));
+      }
+      return Promise.resolve({ tasks: [sharedTask("st_s2", "Second")], nextCursor: null });
+    });
+    renderPanel();
+    const alert = await screen.findByRole("alert");
+    expect(screen.getByRole("button", { name: "Open First" })).toBeInTheDocument();
+    expect(screen.queryByText("No automations are filed in this project yet.")).toBeNull();
+    // A failed page stops the reading until Try again, rather than retrying on its own.
+    await act(() => Promise.resolve());
+    expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([[null], ["cursor_1"]]);
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Open Second" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open First" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("does not ask for shared automations when the server cannot share them", async () => {

@@ -364,12 +364,13 @@ the header menu), and each place is a separate entry point.
   this project. It appears only when automations are on and the server files them
   under projects (`scheduled_task_projects`). The caller's own rows come first, then
   the automations shared with them (`scheduled_task_shared_with_me`), read through
-  every page. Each row is the Automations page's row: the whole card opens the
-  automation, and a Paused pill shows only when paused. An owner's ⋯ menu runs,
-  pauses or resumes, edits and deletes it. A shared row reads **Shared by** the
-  owner and has no menu. A failed last run shows a red ⚠. Loading, empty and error
-  states apply, the owner's empty state offers **New automation**, and no cost or
-  spend is shown
+  every page. Each row is the Automations page's row: with `automations_v2` the whole
+  card opens the automation's page, and a Paused pill shows only when paused. An
+  owner's ⋯ menu runs, pauses or resumes, or edits it; Edit opens that page (the
+  Automations list without `automations_v2`), and deleting stays there. A shared row
+  reads **Shared by** the owner and has no menu. A failed last run shows a red ⚠.
+  Loading, empty and error states apply, the owner's empty state offers
+  **New automation**, and no cost or spend is shown
   (`web/src/projectHome/FactoryProjectAutomations.test.tsx`).
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
   and edits added as outputs. Editors can choose **Attach PR** in this section's
@@ -860,9 +861,10 @@ the header menu), and each place is a separate entry point.
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and
   choose **Automations**. The panel opens beside the board on desktop and full-screen
-  on a phone, and the board stays mounted. Choose a row to open its
-  automation's page. An owner's row opens its ⋯ menu for **Run now**, **Pause** or
-  **Resume**, and **Edit**, which opens that page; delete from the page. A shared
+  on a phone, and the board stays mounted. With `automations_v2` on, choose a row to
+  open its automation's page. An owner's row opens its ⋯ menu for **Run now**,
+  **Pause** or **Resume**, and **Edit**, which opens that page (the Automations list
+  without `automations_v2`); delete from the page. A shared
   row has no menu. With no automations, the owner sees
   **New automation**, which opens setup with this project chosen. The entry is
   absent when automations are off or the server does not file them under projects.
