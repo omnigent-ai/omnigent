@@ -1955,13 +1955,7 @@ async def _send_to_in_flight_child(
         )
     async with _subagent_work.in_flight_send_lock(child_session_id):
         entry = _subagent_work.get_subagent_work(child_session_id)
-        adopts_entry = (
-            entry is not None
-            and entry.status in ("running", "waiting")
-            # A follow-up tracked for another parent must report to this sender.
-            and not (entry.follow_up and entry.parent_session_id != conversation_id)
-        )
-        if entry is not None and adopts_entry:
+        if entry is not None and entry.status in ("running", "waiting"):
             # The tracked turn is still active, so the post was buffered into it.
             # Reuse the one entry so its single completion delivers under it;
             # re-stamping/replacing here is what would orphan that completion.

@@ -8813,7 +8813,6 @@ def create_runner_app(
                     loaded.append(new_item)
                     _session_histories[conversation_id] = loaded
 
-                _start_subagent_follow_up(follow_up)
                 _begin_turn_slot(conversation_id, message_body)
                 turn_started = True
                 _logger.info(
@@ -8832,8 +8831,12 @@ def create_runner_app(
                             conversation_id,
                             error=_harness_error_response_error(response),
                         )
+                        return response
+                    # Refused input is no follow-up; the stream's turn runs only after return.
+                    _start_subagent_follow_up(follow_up)
                     return response
 
+                _start_subagent_follow_up(follow_up)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(message_body, conversation_id),
                     name=f"turn-{conversation_id}",

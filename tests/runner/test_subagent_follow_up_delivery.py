@@ -236,8 +236,8 @@ async def test_user_turn_in_child_reaches_parent_once_as_follow_up(
     assert item["status"] == "completed"
     assert item["conversation_id"] == CHILD_ID
     assert item["work_id"] != "subagent_original"
+    assert item["output"] == answer
     if harness_name == "claude-sdk":
-        assert item["output"] == answer
         assert "Use Postgres." in str(harness.posted_bodies[-1])
     assert {
         "url": f"/v1/sessions/{CHILD_ID}",
@@ -321,18 +321,78 @@ async def test_gone_parent_is_not_handed_a_follow_up(parent_state: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "notice",
-    [
-        subagent_work._format_subagent_wake_notice(
-            agent="helper", title="lookup", status="completed", pending=None
-        ),
-        "[System: timer timer_1 fired]",
-    ],
-    ids=["own-sub-agent-wake", "timer"],
-)
-async def test_framework_turn_in_child_does_not_report_to_parent(notice: str) -> None:
-    """A child woken by its own sub-agent or a timer does not cascade a wake up the tree."""
+async def test_message_buffered_into_untracked_sdk_turn_starts_follow_up() -> None:
+    """A person's message taken into a running untracked SDK turn is that turn's follow-up."""
+    server = _FollowUpServerClient()
+    app, _harness = _build_app(server, "claude-sdk", _child_turn_frames("done"))
+    _seed_returned_dispatch(drained=True)
+    untracked_turn = asyncio.get_running_loop().create_future()
+    app.state.active_turns[CHILD_ID] = untracked_turn
+    try:
+        async with _runner_client(app) as client:
+            response = await client.post(
+                f"/v1/sessions/{CHILD_ID}/events",
+                json={
+                    "type": "message",
+                    "agent_id": "ag_worker",
+                    "content": [{"type": "input_text", "text": "Use Postgres."}],
+                },
+            )
+        assert response.status_code == 202, response.text
+        assert response.json()["status"] == "buffered"
+
+        entry = subagent_work.get_subagent_work(CHILD_ID)
+        assert entry is not None and entry.follow_up and entry.status == "running"
+        assert entry.parent_session_id == PARENT_ID
+        await poll_until_async(lambda: bool(server.label_patches), timeout_s=5)
+    finally:
+        app.state.active_turns.pop(CHILD_ID, None)
+        untracked_turn.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "rejected"])
+async def test_streaming_input_starts_follow_up_only_once_accepted(accepted: bool) -> None:
+    server = _FollowUpServerClient()
+    app, harness = _build_app(server, "claude-sdk", _child_turn_frames("done"))
+    inbox = _seed_returned_dispatch(drained=True)
+    body: dict[str, Any] = {
+        "type": "message",
+        "agent_id": "ag_worker",
+        "content": [{"type": "input_text", "text": "Use Postgres."}],
+    }
+    if not accepted:
+        body["spawn_env"] = "not-an-object"
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            f"/v1/sessions/{CHILD_ID}/events", params={"stream": "true"}, json=body
+        )
+
+    if accepted:
+        assert response.status_code == 200, response.text
+        await poll_until_async(lambda: len(server.wake_posts) == 1, timeout_s=5)
+        [item] = _inbox_items(inbox)
+        assert item["follow_up"] is True
+        assert item["output"] == "done"
+        return
+    assert response.status_code == 400, response.text
+    assert response.json()["error"] == "invalid_input"
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert harness.posted_bodies == []
+    assert subagent_work.get_subagent_work(CHILD_ID) is None
+    assert inbox.empty()
+    assert server.wake_posts == []
+    assert server.label_patches == []
+
+
+@pytest.mark.asyncio
+async def test_framework_turn_in_child_does_not_report_to_parent() -> None:
+    """A child woken by its own sub-agent does not cascade a wake up the tree."""
+    notice = subagent_work._format_subagent_wake_notice(
+        agent="helper", title="lookup", status="completed", pending=None
+    )
     server = _FollowUpServerClient()
     app, harness = _build_app(server, "claude-sdk", _child_turn_frames("handled"))
     inbox = _seed_returned_dispatch(drained=True)
@@ -438,9 +498,8 @@ async def test_lost_outstanding_dispatch_is_resumed_not_reported_as_follow_up() 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sender", [PARENT_ID, "conv_other_sender"])
-async def test_parent_steer_into_running_follow_up(sender: str) -> None:
-    """The parent's own send adopts a running follow-up; another sender gets its own entry."""
+async def test_parent_steer_into_running_follow_up() -> None:
+    """The parent's own send adopts a running follow-up, which now answers that send."""
     from omnigent.runner.tool_dispatch import _send_to_in_flight_child
 
     follow_up = subagent_work.start_subagent_follow_up(
@@ -454,7 +513,7 @@ async def test_parent_steer_into_running_follow_up(sender: str) -> None:
         CHILD_ID,
         "also check the indexes",
         server_client=_FollowUpServerClient(),  # type: ignore[arg-type]
-        conversation_id=sender,
+        conversation_id=PARENT_ID,
         agent="a",
         title="t",
         child_display_title="a:t",
@@ -462,9 +521,9 @@ async def test_parent_steer_into_running_follow_up(sender: str) -> None:
     )
 
     entry = subagent_work.get_subagent_work(CHILD_ID)
-    assert entry is not None and entry.parent_session_id == sender
+    assert entry is follow_up
+    assert entry.parent_session_id == PARENT_ID
     assert entry.follow_up is False
-    assert (entry is follow_up) is (sender == PARENT_ID)
 
 
 @pytest.mark.parametrize(

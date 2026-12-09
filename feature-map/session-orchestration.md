@@ -422,7 +422,7 @@ tests/runner/test_subagent_follow_up_delivery.py --reruns 0` drives a claude-sdk
   and a cursor-native child through the runner: the parent receives one
   follow-up result and wake, later turns report separately, an open dispatch
   keeps its own result, and archived/deleted parents and inbox wake notices
-  report nothing, as do framework wakes and timers. By hand, answer a sub-agent's question in its own session and
+  report nothing, as do framework wakes and refused streaming input. By hand, answer a sub-agent's question in its own session and
   check that the parent's Chat shows a new turn reading the follow-up result.
 - Live sandbox provisioning and native terminal-entered prompts require separate
   verification; local process checks do not cover them.
@@ -436,6 +436,9 @@ tests/runner/test_subagent_follow_up_delivery.py --reruns 0` drives a claude-sdk
   (Chat, the API, or an answer to the sub-agent's question card). A prompt typed
   straight into a native sub-agent's terminal, or a Chat message queued while a
   native sub-agent is still busy, is not reported to the parent as a follow-up.
+- Follow-up attribution is held in the runner's memory. If the runner restarts
+  while a follow-up turn runs, its result still reaches the parent, but reads
+  as an ordinary sub-agent result rather than a follow-up.
 - While a person runs a follow-up turn in a sub-agent, a parent that ends its own
   turn shows waiting rather than idle, because a result is on its way.
 - "Created by" records origin only: workers remain independent and have their own
