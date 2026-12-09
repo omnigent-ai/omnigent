@@ -603,6 +603,11 @@ def test_gateway_databricks_auth_is_structured_and_exclusive() -> None:
         {"type": "databricks", "workspace_host": "https://@workspace.example.com", "profile": "p"},
         {"type": "databricks", "workspace_host": "https://[workspace", "profile": "p"},
         {"type": "databricks", "workspace_host": "https://workspace.example.com", "profile": ""},
+        {
+            "type": "databricks",
+            "workspace_host": "https://workspace.example.com",
+            "profile": "profile\nforged-log-line",
+        },
     ],
 )
 def test_gateway_databricks_auth_rejects_untrusted_shapes(auth: dict[str, str]) -> None:

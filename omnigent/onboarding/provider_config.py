@@ -784,9 +784,13 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
                 code=ErrorCode.INVALID_INPUT,
             )
         assert isinstance(workspace_host, str)
-        if not isinstance(profile, str) or not profile.strip():
+        if (
+            not isinstance(profile, str)
+            or not profile.strip()
+            or any(ord(character) < 32 or ord(character) == 127 for character in profile)
+        ):
             raise OmnigentError(
-                f"{prefix}.auth.profile must be a non-empty string.",
+                f"{prefix}.auth.profile must be a non-empty string without control characters.",
                 code=ErrorCode.INVALID_INPUT,
             )
         auth = DatabricksGatewayAuth(

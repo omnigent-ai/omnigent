@@ -639,7 +639,7 @@ def test_gateway_databricks_refresh_failure_does_not_replay_stale_token(
     clock["now"] = 11.0
     with pytest.raises(
         CredentialSourceUnavailable,
-        match="Databricks profile 'security-profile' could not refresh authentication",
+        match="Credential source unavailable",
     ):
         rule.resolve_secret()
     assert calls == 2
@@ -682,5 +682,6 @@ def test_gateway_databricks_missing_auth_has_actionable_error(
 
     with pytest.raises(CredentialSourceUnavailable) as failure:
         rule.resolve_secret()
-    assert "databricks auth login --profile security-profile" in str(failure.value)
+    assert failure.value.operator_hint is not None
+    assert "databricks auth login --profile security-profile" in failure.value.operator_hint
     assert "login required" not in str(failure.value)

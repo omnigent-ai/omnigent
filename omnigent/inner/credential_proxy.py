@@ -30,6 +30,7 @@ from __future__ import annotations
 import http.client
 import os
 import secrets
+import shlex
 import socket
 import stat
 import subprocess
@@ -95,6 +96,10 @@ _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
 
 class CredentialSourceUnavailable(ValueError):
     """A credential source could not supply the requested token."""
+
+    def __init__(self, message: str, *, operator_hint: str | None = None) -> None:
+        super().__init__(message)
+        self.operator_hint = operator_hint
 
 
 def _https_origin_key(value: str) -> tuple[str, str, int]:
@@ -353,10 +358,12 @@ def prepare_credential_proxy_runtime(
                     return provider.resolve()
                 except Exception as error:
                     raise CredentialSourceUnavailable(
-                        f"Databricks profile {selected_profile!r} could not refresh "
-                        "authentication; "
-                        "run `databricks auth login --profile "
-                        f"{selected_profile}` and retry."
+                        "Credential source unavailable",
+                        operator_hint=(
+                            f"Databricks profile {selected_profile!r} could not refresh "
+                            "authentication; run `databricks auth login --profile "
+                            f"{shlex.quote(selected_profile)}` and retry."
+                        ),
                     ) from error
 
             secret_provider = resolve_databricks_profile
