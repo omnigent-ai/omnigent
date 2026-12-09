@@ -23,6 +23,7 @@ Run: uv run --no-sync pytest tests/e2e/test_turn_end_usage_keeps_server_responsi
 from __future__ import annotations
 
 import json
+import os
 import threading
 import uuid
 from collections.abc import Iterator
@@ -186,7 +187,11 @@ def test_turns_ending_while_the_usage_store_is_slow_keep_other_requests_fast(
             for poster in posters:
                 poster.join()
             assert len(turns) == _SESSIONS, turns
-            delay_file.write_text(str(_STORE_DELAY_S))
+            # Turns are already running matching statements, so swap the file in whole:
+            # a reader must never see it empty.
+            staged = delay_file.with_name(delay_file.name + ".tmp")
+            staged.write_text(str(_STORE_DELAY_S))
+            os.replace(staged, delay_file)
             started = ResponsivenessProbe.mark()
             results = [
                 poll_session_until_terminal(
