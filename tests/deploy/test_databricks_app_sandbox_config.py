@@ -269,3 +269,41 @@ def test_registry_catalog_is_applied_during_databricks_boot(
         create_app = _boot_with_config(monkeypatch, tmp_path, None)
         assert exit_codes == []
         assert list(create_app.call_args.kwargs["mcp_registry"].services) == ["tracker"]
+
+
+def test_person_stores_reach_create_app(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The entry point passes the same per-person stores as ``omnigent server``."""
+    from omnigent.cli import PersonStores
+
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    create_app = _boot_with_config(monkeypatch, tmp_path, None)
+
+    assert exit_codes == []
+    kwargs = create_app.call_args.kwargs
+    assert {name for name in PersonStores.__required_keys__ if kwargs.get(name) is None} == set()
+
+
+def test_person_stores_mount_otto_and_the_inbox(db_uri: str, tmp_path: Path) -> None:
+    """With the per-person stores, ``create_app`` serves Otto's and the Inbox's routes."""
+    from omnigent.cli import _person_stores
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        **_person_stores(db_uri),
+    )
+
+    paths = {getattr(route, "path", None) for route in app.routes}
+    assert {"/v1/assistant", "/v1/assistant/mail", "/v1/inbox/items"} <= paths

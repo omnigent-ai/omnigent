@@ -250,9 +250,13 @@ try:
     from omnigent.cli import (
         _build_routing_backends,
         _parse_native_hook_allow_cache_seconds,
+        _person_stores,
         parse_routing_settings,
     )
     from omnigent.spec import parse_default_policies, parse_server_llm
+
+    # The Inbox, Otto and the proactive agent's settings mount only with their stores.
+    person_stores = _person_stores(DB_URI)
 
     cfg = load_server_config()
     server_llm = parse_server_llm(cfg.get("llm"))
@@ -336,6 +340,7 @@ try:
         artifact_store=artifact_store,
         agent_cache=agent_cache,
         comment_store=file_comment_store,
+        **person_stores,
         permission_store=permission_store,
         policy_store=policy_store,
         project_store=project_store,

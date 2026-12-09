@@ -35,6 +35,7 @@ from typing import (
     NoReturn,
     TextIO,
     TypeAlias,
+    TypedDict,
     cast,
     get_args,
 )
@@ -145,6 +146,10 @@ if TYPE_CHECKING:
     from omnigent.server.smart_routing import LLMRoutingClient
     from omnigent.smart_routing_cli import ArmedSession
     from omnigent.spec.types import LLMConfig
+    from omnigent.stores.assistant_mail_store import AssistantMailStore
+    from omnigent.stores.assistant_profile_store import AssistantProfileStore
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
     from omnigent.update_check import _InstalledWheelInfo
 
 
@@ -427,6 +432,37 @@ def _build_local_llm_routing_client(
     from omnigent.server.smart_routing import LLMRoutingClient
 
     return LLMRoutingClient(policy_client)
+
+
+class PersonStores(TypedDict):
+    """The ``create_app`` stores behind people's Inbox, Otto and the proactive agent."""
+
+    inbox_item_store: SqlAlchemyInboxItemStore
+    assistant_mail_store: AssistantMailStore
+    proactive_agent_settings_store: ProactiveAgentSettingsStore
+    assistant_profile_store: AssistantProfileStore
+
+
+def _person_stores(db_uri: str) -> PersonStores:
+    """Build the per-person stores every server entry point passes to ``create_app``.
+
+    Without them ``create_app`` leaves the Inbox, Otto's ``/v1/assistant`` routes and the
+    proactive agent's settings unmounted, whatever the release features say.
+
+    :param db_uri: Database URI, e.g. ``"sqlite:///chat.db"``.
+    :returns: The stores, keyed by their ``create_app`` argument name.
+    """
+    from omnigent.stores.assistant_mail_store import AssistantMailStore
+    from omnigent.stores.assistant_profile_store import AssistantProfileStore
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+
+    return PersonStores(
+        inbox_item_store=SqlAlchemyInboxItemStore(db_uri),
+        assistant_mail_store=AssistantMailStore(db_uri),
+        proactive_agent_settings_store=ProactiveAgentSettingsStore(db_uri),
+        assistant_profile_store=AssistantProfileStore(db_uri),
+    )
 
 
 def _build_routing_backends(
@@ -5049,16 +5085,12 @@ def server(
         load_server_config,
     )
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-    from omnigent.stores.assistant_mail_store import AssistantMailStore
-    from omnigent.stores.assistant_profile_store import AssistantProfileStore
     from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
     from omnigent.stores.conversation_store.sqlalchemy_store import (
         SqlAlchemyConversationStore,
     )
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
     from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
-    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
     from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
 
     cfg = _load_config(config_path)
@@ -5117,10 +5149,7 @@ def server(
     file_store = SqlAlchemyFileStore(db_uri)
     conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri)
     comment_store = SqlAlchemyCommentStore(db_uri)
-    inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
-    assistant_mail_store = AssistantMailStore(db_uri)
-    proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
-    assistant_profile_store = AssistantProfileStore(db_uri)
+    person_stores = _person_stores(db_uri)
     policy_store = SqlAlchemyPolicyStore(db_uri)
     permission_store = SqlAlchemyPermissionStore(db_uri)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
@@ -5340,10 +5369,7 @@ def server(
         file_store=file_store,
         conversation_store=conversation_store,
         comment_store=comment_store,
-        inbox_item_store=inbox_item_store,
-        assistant_mail_store=assistant_mail_store,
-        proactive_agent_settings_store=proactive_agent_settings_store,
-        assistant_profile_store=assistant_profile_store,
+        **person_stores,
         policy_store=policy_store,
         artifact_store=artifact_store,
         agent_cache=agent_cache,
