@@ -1369,6 +1369,52 @@ describe("Factory project home gate", () => {
   });
 });
 
+describe("Factory ticket assignee", () => {
+  const assignee = { key: "assignee", value: "Engineer 2", identity_id: "engineer-2" };
+  it.each([
+    { who: "an editor", level: LEVEL_EDIT, labels: [assignee, { key: "kind", value: "ux" }] },
+    { who: "a viewer", level: LEVEL_READ, labels: [assignee] },
+  ])(
+    "shows $who the assignee in the Assignee row, not as a labels-row pill",
+    async ({ level, labels }) => {
+      const roster = serveRoster({ id: "engineer-2", name: "Engineer 2" });
+      serve({
+        owned: true,
+        level,
+        override: (method, path, _body, url) => {
+          if (method !== "GET") return undefined;
+          if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
+            return [200, ticket({ labels })];
+          if (
+            path === `/v1/projects/${PROJECT_ID}/tickets` &&
+            url.searchParams.get("stage_id") === "open"
+          )
+            return [200, { object: "list", data: [ticket({ labels })], next_cursor: null }];
+          return roster(method, path);
+        },
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      const details = await within(panel).findByRole("region", { name: "Ticket details" });
+      const assigneeRow = within(details).getByTestId("factory-ticket-assignee");
+      if (level === LEVEL_EDIT) {
+        await waitFor(() =>
+          expect(within(assigneeRow).getByRole("combobox", { name: "Assignee" })).toHaveTextContent(
+            "Engineer 2",
+          ),
+        );
+        const labelsRow = within(details).getByTestId("factory-ticket-labels");
+        expect(labelsRow).toHaveTextContent("kind: ux");
+        expect(labelsRow).not.toHaveTextContent("Engineer 2");
+      } else {
+        expect(assigneeRow).toHaveTextContent("Engineer 2");
+        // With the assignee as its only label, a viewer's panel has no empty labels row.
+        expect(within(details).queryByTestId("factory-ticket-labels")).toBeNull();
+      }
+    },
+  );
+});
+
 describe("Factory ticket owner", () => {
   it("pages existing people, refuses stale changes and keeps mounted drafts through handoff", async () => {
     let owner = "owner@example.com";
