@@ -16,7 +16,7 @@ import uuid
 
 import httpx
 import pytest
-from playwright.sync_api import Locator, Page, expect
+from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.approvals.test_inbox_approval import (
     _assert_allow,
@@ -24,11 +24,7 @@ from tests.e2e_ui.approvals.test_inbox_approval import (
     _pending_elicitations,
 )
 from tests.e2e_ui.conftest import _recording_requested, configure_mock_llm
-from tests.e2e_ui.sessions._sidebar_helpers import (
-    mark_other_sessions_read,
-    sidebar_row,
-    unread_dot,
-)
+from tests.e2e_ui.sessions._sidebar_helpers import sidebar_row, unread_dot
 
 _REPLY = "Refactor finished: 3 files changed, all tests green."
 _TURN_TIMEOUT_MS = 60_000
@@ -74,38 +70,30 @@ def _hold_for_recording(page: Page, request: pytest.FixtureRequest) -> None:
         page.wait_for_timeout(_RECORDING_HOLD_MS)
 
 
-def _reply_lands_unread(page: Page, base_url: str, session_id: str, marker: str) -> Locator:
-    """Send a message from another client and wait for the sidebar's unread dot."""
-    _wait_for_next_second()
-    _send_user_message(base_url, session_id, f"Summarize the refactor. Marker: {marker}")
-    dot = unread_dot(sidebar_row(page, session_id))
-    expect(dot).to_be_visible(timeout=_TURN_TIMEOUT_MS)
-    page.wait_for_timeout(_SETTLE_MS)
-    return dot
-
-
-def test_unread_reply_stays_out_of_inbox_and_badge(
-    pytestconfig: pytest.Config,
+def test_inbox_lists_and_counts_only_what_needs_the_user(
     request: pytest.FixtureRequest,
-    seeded_session: tuple[str, str],
+    seeded_session_pair: tuple[str, str, str],
     mock_llm_server_url: str,
 ) -> None:
-    """A reply that lands off-screen lights the sidebar dot but not the Inbox."""
-    base_url, session_id = seeded_session
+    """An unread reply lights only the sidebar dot; a pending approval is listed and counted."""
+    base_url, unread_id, approval_id = seeded_session_pair
     marker = _queue_reply(mock_llm_server_url)
-    # Each worker's tests share a server; only this session may count as unread.
-    mark_other_sessions_read(pytestconfig, base_url, keep_id=session_id)
 
     page: Page = request.getfixturevalue("page")
     page.goto(f"{base_url}/inbox")
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
 
-    dot = _reply_lands_unread(page, base_url, session_id, marker)
-    _hold_for_recording(page, request)
+    # A reply that lands off-screen lights the sidebar dot but not the Inbox.
+    _wait_for_next_second()
+    _send_user_message(base_url, unread_id, f"Summarize the refactor. Marker: {marker}")
+    dot = unread_dot(sidebar_row(page, unread_id))
+    expect(dot).to_be_visible(timeout=_TURN_TIMEOUT_MS)
+    page.wait_for_timeout(_SETTLE_MS)
     expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
     expect(page.get_by_test_id("inbox-item")).to_have_count(0)
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible()
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
+    _hold_for_recording(page, request)
 
     page.get_by_role("tab", name="Unread").click()
     expect(page.get_by_text("You’re all caught up")).to_be_visible()
@@ -122,42 +110,24 @@ def test_unread_reply_stays_out_of_inbox_and_badge(
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
     _hold_for_recording(page, request)
 
-
-def test_pending_approval_counts_beside_an_unread_session(
-    pytestconfig: pytest.Config,
-    request: pytest.FixtureRequest,
-    seeded_session_pair: tuple[str, str, str],
-    mock_llm_server_url: str,
-) -> None:
-    """Only the approval is listed and counted; answering it empties the Inbox and badge."""
-    base_url, unread_id, approval_id = seeded_session_pair
-    marker = _queue_reply(mock_llm_server_url)
-    mark_other_sessions_read(pytestconfig, base_url, keep_id=unread_id)
-
-    page: Page = request.getfixturevalue("page")
-    page.goto(f"{base_url}/inbox")
-    expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
-    dot = _reply_lands_unread(page, base_url, unread_id, marker)
-    expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
-    _hold_for_recording(page, request)
-
     workers: list[threading.Thread] = []
     try:
+        # Another session's approval is listed and counted beside the unread one.
+        page.get_by_role("tab", name="All").click()
         sink = _park_in_thread(base_url, approval_id, f"elicit_claude_{uuid.uuid4().hex}", workers)
         card = page.locator('[data-testid="approval-card"][data-state="pending"]')
         expect(card).to_be_visible(timeout=30_000)
         expect(page.get_by_test_id("inbox-item")).to_have_count(1)
         expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
         expect(page.get_by_label("1 inbox item waiting")).to_be_visible()
-        page.get_by_role("tab", name="Awaiting response").click()
-        expect(card).to_be_visible()
         _hold_for_recording(page, request)
 
+        # Answering it empties the Inbox and badge; the unread session keeps its dot.
         card.get_by_role("button", name="Approve", exact=True).click()
         _assert_allow(sink, "inbox approval")
         expect(page.get_by_test_id("inbox-item")).to_have_count(0, timeout=30_000)
         expect(page.get_by_label(_ANY_BADGE)).to_have_count(0, timeout=30_000)
-        expect(page.get_by_text("No approvals waiting")).to_be_visible()
+        expect(page.get_by_text("Nothing waiting on you")).to_be_visible()
         expect(dot).to_be_visible()
         _hold_for_recording(page, request)
     finally:

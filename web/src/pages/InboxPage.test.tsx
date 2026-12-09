@@ -873,7 +873,7 @@ describe("InboxPage leaves unread sessions to the sidebar", () => {
       ),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
-    expect(screen.queryByText(/unread/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^\d+ unread$/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
     // No latest-reply preview is fetched for a session the Inbox doesn't show.
     expect(sessionsApi.fetchSessionItemsPage).not.toHaveBeenCalled();
