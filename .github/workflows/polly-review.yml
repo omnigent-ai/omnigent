@@ -727,7 +727,9 @@ jobs:
             behind a default-off feature flag (`omnigent/server/feature_flags.py`). The
             flag is checked once, at a single choke point such as a loop's entry or a
             task's creation, so that with the flag off none of that load runs. Read the
-            flag where it's used, so it can be turned off at runtime.
+            flag where it's used, so it can be turned off at runtime. For a long-lived
+            loop, the check runs before each iteration's I/O, or turning the flag off
+            cancels the task.
             - This load means:
               - new or changed loops, timers, background tasks and polling;
               - work on every request, connect or message of a hot path (session create,
@@ -770,6 +772,8 @@ jobs:
             option exists, such as reverting, leaving inert code alone, or one check at
             the choke point, and name that option. Also flag the same gate checked at
             many call sites instead of once at the choke point.
+          These checks supplement the mandatory database rules. A flag doesn't waive
+          bounded-query or schema-deployment requirements.
 
           For routing changes, consider `host_id` sharding, including parent-host
           inheritance and retry affinity. Report verified bugs only under **Blocking issues**
