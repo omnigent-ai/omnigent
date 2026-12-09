@@ -525,7 +525,7 @@ jobs:
           # sections. Build the numbered list so the numbering stays contiguous
           # regardless of whether the visual item is present.
           standard_items = [
-              "**Blocking issues** — clearly evidenced unrelated changes, correctness bugs, broken contracts, missing error handling on failure paths, data loss risks, mandatory database best-practice violations.",
+              "**Blocking issues** — clearly evidenced unrelated changes, correctness bugs, broken contracts, missing error handling on failure paths, data loss risks, mandatory database best-practice violations, new load that isn't behind a default-off flag (see Load safety).",
               "**Security vulnerabilities** — injection (SQL, command, template), authentication/authorization bypasses, secret exposure, unsafe deserialization, path traversal, SSRF, and any change that weakens an existing security boundary. Flag even subtle issues.",
               "**Non-blocking notes** — scope clarification questions, design concerns or edge cases worth flagging (brief).",
               "**Approach** — is there a materially simpler or more consistent way to reach the PR's stated goal, given existing patterns in the repo (config surfaces, variables, helpers, conventions)? Name the concrete alternative briefly, or say the approach is sound. Never blocking.",
@@ -692,7 +692,7 @@ jobs:
           - Do not assume the reader has prior knowledge. Explain and provide context when needed.
           - Format multiple sub-points as a list.
 
-          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
+          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices and the Load safety gate rule), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
 
           **Reference policy** — treat new violations as blocking contract violations.
           Read `{reference_policy_path}` from the trusted checkout for the
@@ -718,6 +718,62 @@ jobs:
           conditions and exceptions; treat recommendations as contextual guidance,
           not automatic blockers. Cite the relevant section and concrete file/line
           evidence for each finding. Do not flag unchanged historical violations.
+
+          **Load safety** — code merged to `main` can reach a large deployment at any
+          release, so new load must ship turned off. Assume many server replicas, each
+          with many connected runners and sessions.
+          - **Gate new load (blocking).** New database, connection or external-service
+            load that grows with connections, sessions, runners, hosts or time must sit
+            behind a default-off feature flag (`omnigent/server/feature_flags.py`). The
+            flag is checked once, at a single choke point such as a loop's entry or a
+            task's creation, so that with the flag off none of that load runs. Read the
+            flag where it's used, so it can be turned off at runtime. For a long-lived
+            loop, the check runs before each iteration's I/O, or turning the flag off
+            cancels the task.
+            - This load means:
+              - new or changed loops, timers, background tasks and polling;
+              - work on every request, connect or message of a hot path (session create,
+                events, message post, session list, runner or host connect), or work that
+                fans out to everything a runner, host or user owns;
+              - pool, executor, concurrency and connection sizing;
+              - unbounded reads.
+              A bounded primary-key read on a path that already queries isn't new load.
+            - Code that runs only after a live check of an existing default-off flag,
+              before any I/O, is already gated. A per-owner Factory check counts, but a
+              check that only says a feature might be on doesn't. Prefer an existing flag
+              over adding a new one.
+            - Don't ask for a gate on any of these:
+              - in-memory or text changes, or validation;
+              - error or status codes, or one-off startup queries;
+              - per-process client code;
+              - tests, docs or CI;
+              - code that already does nothing while its feature is off.
+          - **Show the off path (non-blocking).** Ask for two things:
+            - a test that counts statements or calls with the flag off, and fails if the
+              gate is removed (`tests/_helpers/statements.py`);
+            - a PR description that names the flag, its default, and what runs when it's
+              on, including how often and the queries per pass.
+          - **Schema (non-blocking).** A migration can't be flagged. Ask for its deploy
+            order, and check that code reading or writing the new schema is behind the
+            flag.
+          - **Costly shapes (non-blocking, even behind a gate).** Point these out,
+            because they decide whether the flag can ever be turned on:
+            - a loop with no exit for as long as a connection lasts;
+            - a poll interval under a second;
+            - a backoff that resets to its fastest rate;
+            - per-connect work proportional to everything a runner or user owns;
+            - full-row reads where a bounded read would do;
+            - a write to another service on every message that could be coalesced;
+            - repeated lookups that don't cache "not found";
+            - scheduled work that all fires at once instead of spreading with jitter.
+            For new per-connect or per-session work, ask for its steady-state cost.
+          - **Simplicity (non-blocking).** Reliability comes from simplicity. Note any
+            change that adds a lot of code in the name of reliability when a smaller
+            option exists, such as reverting, leaving inert code alone, or one check at
+            the choke point, and name that option. Also flag the same gate checked at
+            many call sites instead of once at the choke point.
+          These checks supplement the mandatory database rules. A flag doesn't waive
+          bounded-query or schema-deployment requirements.
 
           For routing changes, consider `host_id` sharding, including parent-host
           inheritance and retry affinity. Report verified bugs only under **Blocking issues**
@@ -1042,6 +1098,7 @@ jobs:
 
       - name: Upload Polly diagnostics
         if: always() && (failure() || (steps.polly.outcome != '' && steps.polly.outcome != 'skipped'))
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: polly-review-logs-${{ github.run_id }}

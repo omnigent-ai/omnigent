@@ -237,7 +237,7 @@ def manager_state(
 
 def _manager_sharing_problem(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
     if has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
-        return "This watcher is shared; use Project Settings to repair it."
+        return "This watcher is shared; use Connections to repair it."
     return None
 
 
@@ -247,19 +247,19 @@ def _binding_problem(
     if payload.get("manager_task_id") != task.id:
         return "This watcher is no longer current; polling is stopped."
     if payload.get("desired_state", "active") != "active":
-        return "This Slack link is paused in Project Settings."
+        return "This Slack link is paused in Connections."
     if (
         payload.get("created_manager_task_id") != task.id
         or not isinstance(payload.get("channel_id"), str)
         or not matches(task, target[0], {**payload, "id": target[1]})
     ):
-        return "Use Project Settings to repair this Slack watcher."
+        return "Use Connections to repair this Slack watcher."
     problem = _manager_sharing_problem(factory, task)
     if problem is not None:
         return problem
     if task.session_id and _usable_manager_session(factory, task) is not None:
         return None
-    return "Use Project Settings to repair this Slack watcher's private session."
+    return "Use Connections to repair this Slack watcher's private session."
 
 
 def pause_unbound_manager(

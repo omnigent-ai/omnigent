@@ -58,6 +58,10 @@ class ProjectStore(ABC):
         """Whether deletion may clean up historical SQL grants and member markers."""
         return self.factory_tables_ready()
 
+    def ticket_numbers_ready(self) -> bool:
+        """Whether stable ticket-number storage may be read or cleaned up."""
+        return self.factory_tables_ready()
+
     @contextmanager
     def project_deletion_scope(self) -> Iterator[None]:
         """Allow stores with a readiness gate to snapshot it for a project deletion."""
@@ -135,6 +139,7 @@ class ProjectStore(ABC):
         user_id: str | None,
         name: str | None = None,
         config: dict[str, Any] | None = None,
+        expected_runtime_config: dict[str, Any] | None = None,
     ) -> Project | None:
         """
         Update mutable fields of an owned project.
@@ -148,6 +153,8 @@ class ProjectStore(ABC):
             non-empty, unique among the owner's projects.
         :param config: New config object to replace the stored one, or ``None``
             to leave it unchanged. An empty dict clears the stored defaults.
+        :param expected_runtime_config: If set, reject the write when the locked
+            row's Factory enabled state or runtime target no longer matches it.
         :returns: The updated :class:`Project`, or ``None`` if not found.
         :raises OmnigentError: ``ALREADY_EXISTS`` if the new name collides with
             another of the owner's projects.

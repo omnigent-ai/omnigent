@@ -7,8 +7,9 @@ marks it ready through the host, and the list's Link a PR button and ⌘K open t
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
 purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
-whose name it copies. A PR opened from the list shows full width, and the list shows beside it
-only once shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the
+whose name it copies, and a conversation comment's time links to the comment. A PR opened
+from the list shows full width, and the list shows beside it only once shown in that tab,
+which keeps it. A PR link in the chat opens a menu that shows the
 PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
 rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
@@ -114,6 +115,7 @@ def _pull_request_stack(
     head_owner: str | None = None,
     head_ref: str | None = None,
     body: str | None = None,
+    comments: list[dict[str, Any]] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -130,6 +132,7 @@ def _pull_request_stack(
     :param head_owner: The owner of the fork the PR's head branch is in.
     :param head_ref: The head branch's name as GitHub reports it.
     :param body: The PR's description, in place of the stand-in's own.
+    :param comments: The PR's conversation comments.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -166,6 +169,7 @@ def _pull_request_stack(
         head_owner=head_owner,
         head_ref=head_ref,
         body=body,
+        comments=comments,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -471,6 +475,95 @@ def test_the_overview_names_base_then_head_and_copies_the_head_branch(
         middle = branches_box["y"] + branches_box["height"] / 2
         assert abs(middle - (size_box["y"] + size_box["height"] / 2)) < 4
         expect(line).not_to_contain_text("files")
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_the_header_refreshes_the_pull_request_from_its_own_button(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """Refresh pull request sits in the header beside its menu, which no longer holds it; its
+    click runs the refresh, which waits on the page's reads and then shows the new push."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        # With room, the sections show as tabs, with the header's actions at the row's end.
+        sidebar.get_by_role("button", name="Full screen").click()
+        actions = sidebar.get_by_role("button", name="Pull request actions").filter(visible=True)
+        expect(actions).to_be_enabled(timeout=60_000)
+        page.screenshot(path=str(tmp_path / f"header-refresh-{color_scheme}.png"))
+        refresh = sidebar.get_by_role("button", name="Refresh pull request").filter(visible=True)
+        expect(refresh).to_be_enabled()
+        actions.click()
+        menu = page.get_by_role("menu")
+        expect(menu.get_by_role("menuitem", name="Open on GitHub")).to_be_visible()
+        expect(menu.get_by_role("menuitem", name="Refresh pull request")).to_have_count(0)
+        page.keyboard.press("Escape")
+
+        # The page's reads wait while the button is clicked, so only the click can start the
+        # refresh the header then shows as running; the page's own polling shows nothing.
+        held: list[Route] = []
+        holding = True
+
+        def hold_reads(route: Route) -> None:
+            if holding:
+                held.append(route)
+            else:
+                route.continue_()
+
+        reads = re.compile(r"WorkspaceService/")
+        page.route(reads, hold_reads)
+        push(session.gh_binary, _PUSHED_HEAD)
+        refresh.click()
+        status = sidebar.get_by_role("status").filter(has_text="Refreshing…")
+        expect(status).to_have_count(1)
+        expect(refresh).to_be_disabled()
+        holding = False
+        for route in held:
+            route.continue_()
+        expect(status).to_have_count(0, timeout=60_000)
+        expect(refresh).to_be_enabled()
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+        changes.click()
+        expect(sidebar.get_by_text("parser/strip.py").first).to_be_visible(timeout=60_000)
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+_COMMENT_URL = f"{_PR_URL}#issuecomment-1001"
+
+
+def test_a_conversation_comments_time_links_to_the_comment(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A comment's time links to it on GitHub, so the browser can copy it or open it."""
+    posted = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 3600))
+    comment = {
+        "id": "IC_kwDOAAAAAAAAA1001",
+        "author": {"login": "reviewer"},
+        "body": "Looks right to me.",
+        "createdAt": posted,
+        "url": _COMMENT_URL,
+        "isMinimized": False,
+    }
+    with _pull_request_stack(tmp_path, comments=[comment]) as session:
+        # The comment opens in a new tab; GitHub itself isn't reached.
+        page.context.route(
+            "https://github.com/**", lambda route: route.fulfill(status=200, body="")
+        )
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        card = sidebar.get_by_role("article", name="Comment by reviewer").filter(visible=True)
+        expect(card).to_have_count(1, timeout=60_000)
+        link = card.get_by_role("link", name="2h ago")
+        expect(link).to_have_attribute("href", _COMMENT_URL)
+        link.hover()
+        expect(link).to_have_css("text-decoration-line", "underline")
+        card.screenshot(path=str(tmp_path / "comment-time-link.png"))
+
+        with page.expect_popup() as popup:
+            link.click()
+        assert popup.value.url == _COMMENT_URL
         _assert_no_gh_call_failed(session.gh_binary)
 
 
@@ -795,10 +888,13 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
     expect(drawn_line.first).to_be_visible(timeout=60_000)
 
-    # The toolbar's first item, its file count, is a ring of the PR's files marked viewed,
-    # and counts down once a mark is cleared.
+    # The toolbar leads with its filters; the file count after them is a ring of the PR's files
+    # marked viewed, and counts down once a mark is cleared.
     toolbar = sidebar.get_by_role("toolbar", name="Diff review")
-    expect(toolbar.locator(":scope > :first-child")).to_have_attribute(
+    expect(toolbar.locator(":scope > :first-child")).to_have_accessible_name(
+        "Filter changed files"
+    )
+    expect(toolbar.locator('[data-slot="separator"] + *')).to_have_attribute(
         "data-testid", "diff-review-file-count"
     )
     viewed_count = toolbar.get_by_test_id("diff-review-file-count").get_by_role("progressbar")
@@ -1000,6 +1096,24 @@ def test_the_header_names_a_managed_users_account_and_offers_the_other(
         menu.get_by_role("menuitemradio", name=re.compile(rf"@{_OTHER_LOGIN}\b"))
     ).to_be_visible()
     page.keyboard.press("Escape")
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_the_header_says_why_it_offers_no_switch_with_one_account(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """Through a real host whose gh lists one account: the header names it as the only one."""
+    session = pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    label = sidebar.get_by_label("Changes as @contributor", exact=True)
+    expect(label).to_be_visible(timeout=60_000)
+    expect(label).to_have_attribute(
+        "aria-description", "The only GitHub account this session's host offers"
+    )
+    expect(sidebar.get_by_role("button", name=re.compile(r"^Changes as"))).to_have_count(0)
     _assert_no_gh_call_failed(session.gh_binary)
 
 

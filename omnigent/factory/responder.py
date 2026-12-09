@@ -78,6 +78,7 @@ def _ticket_text(ticket: Ticket, text: str) -> str:
     return f"Ticket title: {ticket.title}\n\n{text}"
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str:
     """The turn a session gets for a person's comment."""
     person = author or "The project owner"
@@ -106,6 +107,7 @@ BATCH_SNAPSHOT_MIN_BYTES = 128
 _TRUNCATED_SNAPSHOT = "… [truncated]"
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def ticket_batch_turn(events: list[TicketEvent]) -> str:
     """Quote snapshots within 8 KiB, or require a split to keep useful content."""
     heading = (
@@ -155,6 +157,7 @@ def ticket_batch_turn(events: list[TicketEvent]) -> str:
     return "".join(parts)
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def relay_turn(ticket: Ticket, author_session_id: str, text: str, *, to_reviewer: bool) -> str:
     """The turn that passes an agent's comment on a ticket in review to the other side."""
     role = "the ticket's worker" if to_reviewer else "the Reviewer"

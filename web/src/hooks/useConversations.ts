@@ -3401,8 +3401,15 @@ export function useDeleteProject() {
 export function useCreateProject() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ name, config }: { name: string; config?: ProjectConfig }) =>
-      apiCreateProject(name, config),
+    mutationFn: ({
+      name,
+      config,
+      factoryEnabled = false,
+    }: {
+      name: string;
+      config?: ProjectConfig;
+      factoryEnabled?: boolean;
+    }) => apiCreateProject(name, config, factoryEnabled),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },

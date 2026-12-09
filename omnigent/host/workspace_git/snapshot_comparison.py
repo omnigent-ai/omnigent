@@ -81,7 +81,7 @@ async def snapshot_changes(
         # As the live listing answers: Automatic then lists each repository's changes.
         raise ComparisonUnavailableError(COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES)
     if latest is not None and current and _usable(latest, store):
-        _finished(message, latest)
+        _finished(message, latest, repository)
         if latest.commit is not None and store is not None:
             reader, head = _store_view(store, repository), latest.commit
     committed = dataclasses.replace(base, head=head, head_is_working_copy=False)
@@ -145,7 +145,7 @@ async def working_copy_entry(
         return None  # no snapshot to offer, nor one coming
     message = SnapshotMessage(capturing=manager.capturing(repository))
     if latest is not None and latest.head == head and _usable(latest, store):
-        _finished(message, latest)
+        _finished(message, latest, repository)
     return message
 
 
@@ -158,8 +158,10 @@ def _usable(latest: WorkingCopySnapshot | None, store: GitRepository | None) -> 
     return latest is not None and (latest.commit is None or store is not None)
 
 
-def _finished(message: SnapshotMessage, latest: WorkingCopySnapshot) -> None:
-    """Describe ``latest`` in ``message`` as a finished capture."""
+def _finished(
+    message: SnapshotMessage, latest: WorkingCopySnapshot, repository: GitRepository
+) -> None:
+    """Describe ``latest`` in ``message`` as a finished capture of ``repository``'s folder."""
     message.captured_at_unix = int(latest.captured_at)
-    message.skipped_files = latest.skipped_files
+    message.skipped_files = latest.skipped_under(repository.prefix)
     message.commit = latest.commit or ""

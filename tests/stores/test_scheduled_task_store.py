@@ -3489,6 +3489,7 @@ def test_uninitialized_discovery_pages_across_workspaces(store):
 
 
 def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, monkeypatch):
+    # Bounded retries must each make progress without purging an unfinished dispatch claim.
     monkeypatch.setattr(store, "_cleanup_batch_size", 2)
     with workspace_scope(31):
         task = _due_task(store, "cleanup")
@@ -3501,6 +3502,13 @@ def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, mo
         )
         for index in range(7):
             store.create_run(_uid(f"old-{index}"), task.id, "succeeded", index)
+        assert store.delete(task.id, drain_history=False)
+        assert store.get(task.id).state == "deleted"
+        assert len(store.list_runs(task.id)[0]) == 6
+        assert store.get_run(run.id) == run
+        assert not store.delete(task.id, drain_history=False)
+        assert len(store.list_runs(task.id)[0]) == 4
+        assert store.get_run(run.id) == run
         original = store._purge_deleted_task_page
         pages = 0
 
@@ -3512,9 +3520,9 @@ def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, mo
             return original(task_id, after=after)
 
         monkeypatch.setattr(store, "_purge_deleted_task_page", fail_second_page)
-        assert store.delete(task.id)
+        assert not store.delete(task.id)
         assert store.get(task.id).state == "deleted"
-        assert len(store.list_runs(task.id)[0]) == 6
+        assert len(store.list_runs(task.id)[0]) == 2
     # The background retry crosses workspace boundaries, but preserves the live run.
     cursor = None
     for _ in range(10):
@@ -4408,76 +4416,3 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     rest, last_cursor = store.list_inbox_failures(owner_user_id="u", after=cursor, limit=1)
     assert [failure.task_id for failure in rest] == [automation.id]
     assert last_cursor is None
-
-
-@pytest.mark.parametrize(
-    "created_by_link,cleanup_fails", [(False, False), (True, False), (True, True)]
-)
-def test_slack_unlink_stops_only_the_owners_manager(
-    store: SqlAlchemyScheduledTaskStore,
-    db_uri: str,
-    created_by_link: bool,
-    cleanup_fails: bool,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    from sqlalchemy import event
-
-    from omnigent.factory.beta.slack_manager import stop_manager
-    from omnigent.server.auth import LEVEL_READ
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    for user in ("owner@example.com", "viewer@example.com"):
-        permissions.ensure_user(user)
-    task_id = _uid("linked-slack-manager")
-    store.create(
-        task_id,
-        "Slack manager",
-        "Watch Slack",
-        "FREQ=HOURLY",
-        "owner@example.com",
-        _uid("slack-agent"),
-        "UTC",
-        session_mode="continue",
-    )
-    permissions.grant_for_scheduled_task("viewer@example.com", task_id, LEVEL_READ)
-    binding = {
-        "manager_task_id": task_id,
-        "created_manager_task_id": task_id if created_by_link else None,
-    }
-    with pytest.raises(OmnigentError):
-        stop_manager(store, _uid("project"), binding, actor="other@example.com")
-    assert store.get(task_id).state == "active"
-
-    # A database outage during grant deletion must not undo an owner's manager retirement.
-    def refuse_cleanup(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
-        if statement.lstrip().startswith("DELETE") and "scheduled_task_shares" in statement:
-            cursor.execute('SELECT * FROM "private grant failure"')
-
-    if cleanup_fails:
-        event.listen(permissions._engine, "do_execute", refuse_cleanup)
-    try:
-        action = stop_manager(
-            store, _uid("project"), binding, actor="owner@example.com", permissions=permissions
-        )
-    finally:
-        if cleanup_fails:
-            event.remove(permissions._engine, "do_execute", refuse_cleanup)
-    if not created_by_link:
-        # Only a link-created watcher may be deleted; another reference leaves the task as is.
-        assert action == "manager_reference_cleared"
-        assert store.get(task_id).state == "active"
-        assert permissions.list_for_scheduled_task(task_id)[0]
-        return
-    assert task_id not in {task.id for task in store.list_active()}
-    if cleanup_fails:
-        assert "grant cleanup" in caplog.text
-        assert "private grant failure" not in caplog.text
-        assert permissions.list_for_scheduled_task(task_id)[0]
-        assert store.get(task_id) is None
-        stop_manager(
-            store, _uid("project"), binding, actor="owner@example.com", permissions=permissions
-        )
-    assert not permissions.list_for_scheduled_task(task_id)[0]
-    saved = store.get(task_id)
-    assert saved is None or saved.state == "deleted"

@@ -149,6 +149,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["scheduled_task_worktrees"] is True
     assert data["scheduled_task_default_timezone"] is True
     assert data["scheduled_task_notifications"] is True
+    assert data["factory_project_runtime_validation"] is True
     # Gates the palette's grouped session search; older servers omit it.
     assert data["session_search_scope"] is True
     assert data["session_mute"] is True

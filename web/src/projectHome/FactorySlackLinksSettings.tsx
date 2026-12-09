@@ -66,7 +66,26 @@ function OwnerSlackLinksSettings({ projectId }: { projectId: string }) {
     queryFn: () => getFactoryOptInSettings(projectId),
     retry: false,
   });
-  if (settings.data?.enabled !== true || settings.data.beta_available !== true) return null;
+  if (settings.isPending) {
+    return (
+      <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
+        <Spinner className="size-4" aria-hidden="true" /> Loading Slack channel settings…
+      </div>
+    );
+  }
+  if (settings.isError && settings.data === undefined) {
+    return (
+      <div className="flex flex-col items-start gap-2 text-sm">
+        <p role="alert">Couldn’t load Slack channel settings.</p>
+        <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+  if (settings.data?.enabled !== true || settings.data.beta_available !== true) {
+    return <p role="status">Slack channel management is unavailable for this project.</p>;
+  }
   return <EnabledSlackLinksSettings projectId={projectId} />;
 }
 
@@ -176,7 +195,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
         <p className="text-muted-foreground text-sm">
           Link channels that should belong to this project. A channel can belong to only one
           project. Linking sets up a private Slack watcher; unlinking stops it. Changes save
-          immediately, independently of the project form.
+          immediately.
         </p>
       </div>
 
