@@ -81,6 +81,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
+from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
 from tests._helpers.native_bridge import isolated_subprocess_bridge_root, write_dead_owner_marker
@@ -19151,23 +19152,20 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
 
 
 @pytest.mark.parametrize(
-    ("arguments", "expected"),
+    ("name", "arguments", "expected"),
     [
-        ({}, 300.0),
-        ({"command": "ls"}, 300.0),
-        ({"timeout": 120}, 300.0),
-        ({"timeout": 900}, 915.0),
-        ({"timeout": 0}, 300.0),
-        ({"timeout": True}, 300.0),
-        ({"timeout": "900"}, 300.0),
-        ({"timeout": 99999}, 1800.0),
+        ("sys_os_shell", {"command": "ls"}, None),
+        ("sys_os_shell", {"timeout": 900}, 900.0),
+        ("sys_os_shell", {"timeout": True}, None),
+        ("sys_os_shell", {"timeout": "900"}, None),
+        ("slow__wait", {"timeout": 900}, None),
     ],
 )
-def test_tool_call_timeout_follows_requested_timeout(
-    arguments: dict[str, object], expected: float
+def test_shell_timeout_reads_only_a_shell_command_timeout(
+    name: str, arguments: dict[str, object], expected: float | None
 ) -> None:
-    """The relay ceiling follows a tool's own ``timeout`` argument, clamped."""
-    assert claude_native_bridge._tool_call_timeout_s(arguments) == expected
+    """Only ``sys_os_shell`` defines a ``timeout`` argument as its own time limit."""
+    assert claude_native_bridge._shell_timeout_s(name, arguments) == expected
 
 
 @pytest.mark.asyncio
@@ -19178,6 +19176,8 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_MARGIN_S", 0.0)
 
     async def executor(name: str, arguments: dict[str, object]) -> object:
+        if name == "slow__wait":
+            cover_tool_call_deadline(0.5)
         await asyncio.sleep(0.2)
         return {"ok": True}
 
@@ -19188,7 +19188,11 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
     extended = await asyncio.to_thread(
         claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.5}
     )
+    covered = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "slow__wait", {}
+    )
 
     assert default["isError"]
     assert "timed out after 0.05s" in json.loads(default["content"][0]["text"])["error"]
     assert not extended.get("isError")
+    assert not covered.get("isError")
