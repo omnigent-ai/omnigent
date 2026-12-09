@@ -1,10 +1,11 @@
-// Guards card freshness and the HTTP request budget across socket disconnects using real queries.
+// Guards card freshness and request budgets without changing sidebar membership or retaining watches.
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { recentlyCreatedSessions, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { FactoryTicketRoles, useSessionReadable } from "./FactoryTicketRoles";
 
 // Only the browser transport is replaced; the socket, cache and components run together.
@@ -80,6 +81,32 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
     return new Response(JSON.stringify(body));
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const sidebarKey = ["conversations", "", false];
+  client.setQueryData<ConversationsInfiniteData>(sidebarKey, {
+    pages: [
+      {
+        data: [
+          {
+            ...row(),
+            id: "sidebar-session",
+            object: "conversation",
+            title: "Recent session",
+            status: "idle",
+            created_at: 100,
+            updated_at: 100,
+          },
+        ],
+        first_id: "sidebar-session",
+        last_id: "sidebar-session",
+        has_more: false,
+      },
+    ],
+    pageParams: [undefined],
+  });
+  const sidebarIds = () =>
+    client
+      .getQueryData<ConversationsInfiniteData>(sidebarKey)
+      ?.pages.flatMap((page) => page.data.map((item) => item.id));
   function App({ cards = true, readable = false }: { cards?: boolean; readable?: boolean }) {
     return (
       <QueryClientProvider client={client}>
@@ -99,7 +126,7 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
     await vi.advanceTimersByTimeAsync(300);
   });
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(10);
+    await vi.advanceTimersByTimeAsync(310);
   });
   expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Idle");
   const socket = CardSocket.instances.at(-1)!;
@@ -107,6 +134,8 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
     socket.open();
     socket.emit({ type: "snapshot", items: [row()] });
   });
+  expect.soft(sidebarIds()).toEqual(["sidebar-session"]);
+  expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
   const reads = () => requests.filter((path) => path === "/v1/sessions/card-session").length;
   const initialReads = reads();
   expect(initialReads).toBe(1);
@@ -165,5 +194,6 @@ it("streams off-sidebar cards without session GETs, shares readable checks, and 
     reconnect.open();
   });
   expect(reconnect.sent.at(-1)?.session_ids).not.toContain("card-session");
+  expect(sidebarIds()).toEqual(["sidebar-session"]);
   client.clear();
 });

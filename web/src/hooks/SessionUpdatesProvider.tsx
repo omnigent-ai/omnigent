@@ -112,6 +112,7 @@ function applyItemsToCache(
   activeId: string | undefined,
   viewerId: string | null | undefined,
   snapshotArchived: Map<string, boolean>,
+  ticketOnlyIds: ReadonlySet<string>,
 ): Set<string> {
   // Frames are full rows with explicit nulls; convert null → undefined so a
   // cleared field overlays the cache in the same shape GET /v1/sessions
@@ -138,6 +139,7 @@ function applyItemsToCache(
   // the session's permission changes.
   const activeItem = activeId === undefined ? undefined : itemsById.get(activeId);
   const skipInsert = (id: string) =>
+    ticketOnlyIds.has(id) ||
     isSessionDeleting(id) ||
     (id === activeId &&
       activeItem !== undefined &&
@@ -281,7 +283,12 @@ function applyItemsToCache(
   // being new; useSession covers it and ActiveChatOverride keeps it listed.
   const newRows = new Map<string, Conversation>();
   for (const item of itemsById.values()) {
-    if (item.parent_session_id != null || foundAnywhere.has(item.id) || item.id === activeId) {
+    if (
+      ticketOnlyIds.has(item.id) ||
+      item.parent_session_id != null ||
+      foundAnywhere.has(item.id) ||
+      item.id === activeId
+    ) {
       continue;
     }
     newRows.set(item.id, {
@@ -374,6 +381,8 @@ function removeIdsFromCache(queryClient: QueryClient, ids: string[]): Set<string
 export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [streamedIds, setStreamedIds] = useState<ReadonlySet<string>>(new Set());
+  const ticketOnlyIdsRef = useRef(new Set<string>());
+  const activeTicketOnlyIdsRef = useRef(new Set<string>());
   const sidebarData = useContext(SidebarDataContext);
   const identityReady = sidebarData?.identityReady ?? true;
   const sidebarIds = sidebarData?.watchedIds;
@@ -438,6 +447,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     // the open session even when it's off-sidebar.
     const active = activeIdRef.current;
     if (active && !ids.includes(active)) ids.push(active);
+    for (const id of ids) ticketOnlyIdsRef.current.delete(id);
+    const ticketOnlyIds = new Set<string>();
     // Mounted ticket cards and readable checks share fetched session rows.
     // Ignore inactive queries so leaving the board also releases its watches.
     for (const query of queryClient
@@ -451,8 +462,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         !ids.includes(id)
       ) {
         ids.push(id);
+        ticketOnlyIds.add(id);
+        ticketOnlyIdsRef.current.add(id);
       }
     }
+    activeTicketOnlyIdsRef.current = ticketOnlyIds;
     // Include all child session ids from the sub-agent tree caches so the
     // server streams status changes for them. When a child's changed frame
     // arrives below, we invalidate its parent's child_sessions query key,
@@ -464,6 +478,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       // Only ["conversation", <id>, "child_sessions"] entries carry child lists.
       if (Array.isArray(key) && key[2] === "child_sessions" && Array.isArray(childSessions)) {
         for (const child of childSessions) {
+          ticketOnlyIds.delete(child.id);
+          ticketOnlyIdsRef.current.delete(child.id);
           if (!ids.includes(child.id)) ids.push(child.id);
         }
       }
@@ -718,7 +734,18 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             activeIdRef.current,
             getCurrentUserId(),
             snapshotArchivedRef.current,
+            ticketOnlyIdsRef.current,
           );
+          // Retain exclusions until the server acknowledges an unwatch, so a
+          // snapshot already in flight cannot turn a closed card into discovery.
+          if (frame.type === "snapshot") {
+            const snapshotIds = new Set(frame.items.map((item) => item.id));
+            for (const id of ticketOnlyIdsRef.current) {
+              if (!activeTicketOnlyIdsRef.current.has(id) && !snapshotIds.has(id)) {
+                ticketOnlyIdsRef.current.delete(id);
+              }
+            }
+          }
           // Reconcile list membership when the open session's permission
           // changes (e.g. its owner shares it with the viewer directly, or
           // revokes a direct share while a link share remains), not on every
