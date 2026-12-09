@@ -334,7 +334,9 @@ becomes a pending question after about 15 seconds, so the Inbox and an
 orchestrating session see it; a sub-agent's also shows in its parent's chat and
 pending count. Its card says to answer in the terminal, offers
 **Open terminal** for the chat's own session, takes no verdict (the server
-ignores one, and Slack, the SDK and the REPL send none), and clears once it's answered.
+ignores one, and Slack, the SDK's session chat and the REPL send none), and clears once it's answered.
+If its parent agent was told it's blocked, the follow-up says only that the prompt is
+no longer shown, not that the sub-agent is continuing.
 A provider retry status is not such a prompt.
 
 **Pi Smart Routing:** enable Smart Routing for the session, then send a task

@@ -328,9 +328,12 @@ class SubagentBlockNotifier:
                 if key in self._notified or self._resolution_signals.get(key) is not signal:
                     return
                 verdict = self._verdicts.pop(signal, None)
-            await self._deliver_with_retry(
-                parent_id, child, _format_resolution_notice(child, verdict), armed_id=None
+            follow_up = (
+                _format_terminal_prompt_gone_notice(child)
+                if _is_terminal_prompt(event)
+                else _format_resolution_notice(child, verdict)
             )
+            await self._deliver_with_retry(parent_id, child, follow_up, armed_id=None)
         finally:
             with self._lock:
                 if self._resolution_signals.get(key) is signal:
@@ -459,6 +462,34 @@ def _format_resolution_notice(child: Conversation, action: str | None) -> str:
         f"{_verdict_clause(action)} and it is continuing. No action is needed "
         "on the earlier block notice — if you are waiting on its output, the "
         "result will arrive in your inbox as usual.]"
+    )
+
+
+def _is_terminal_prompt(event: dict[str, Any]) -> bool:
+    """Whether *event* asks about a dialog answered in the child's terminal, not by a verdict."""
+    params = event.get("params")
+    return isinstance(params, dict) and params.get("terminal_prompt") is True
+
+
+def _format_terminal_prompt_gone_notice(child: Conversation) -> str:
+    """
+    Build the follow-up notice sent after a woken terminal prompt's card goes.
+
+    The card goes when the dialog is answered in the terminal, and also when the
+    harness's own card replaces it or another server takes the session over.
+    Omnigent can't tell these apart or see an answer, so the notice claims
+    neither a verdict nor that the sub-agent is continuing.
+
+    :param child: The previously blocked child :class:`Conversation`,
+        used for its ``<agent>:<title>`` label.
+    :returns: A one-line ``[System: …]`` notice, e.g. ``"[System:
+        sub-agent claude_code/geo's terminal prompt is no longer shown. …]"``.
+    """
+    label = _child_label(child)
+    return (
+        f"[System: sub-agent {label}'s terminal prompt is no longer shown. Omnigent "
+        "can't see how it was answered, or whether the sub-agent is still waiting "
+        "for input; check the sub-agent before relying on the earlier block notice.]"
     )
 
 
