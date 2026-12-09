@@ -24,7 +24,8 @@ from __future__ import annotations
 import builtins
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+import uuid
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -33,10 +34,18 @@ from pydantic import TypeAdapter
 
 from omnigent.harness_availability import harness_launch_availability
 from omnigent.server.schemas import ServerStreamEvent
+from omnigent.session_host import REQUEST_HOST_EXTENSION, set_session_host
 
 from ._agent_catalog import AgentCatalogEntry, RegisteredAgent, RegisteredAgentCatalog
 from ._child_status import child_summary_busy
-from ._errors import OmnigentError, raise_for_status, require_json_object, response_body
+from ._errors import (
+    OmnigentError,
+    StaleCursorError,
+    raise_for_status,
+    require_json_object,
+    response_body,
+)
+from ._http import session_url
 from ._timeouts import _HOST_LAUNCH_READ_TIMEOUT_S, _SSE_TIMEOUT
 from ._types import PaginatedList
 
@@ -44,6 +53,10 @@ from ._types import PaginatedList
 # ``MAX_TREE_DEPTH`` and the REPL's ``_MAX_SUBAGENT_TREE_DEPTH`` so the SDK
 # rollup, the CLI ``↓`` tree, and the web Agents rail all walk the same depth.
 _DEFAULT_SUBTREE_DEPTH = 3
+# Rows asked for per ``descendants=true`` page (the server's page cap), and the
+# deepest tree the server returns that way; deeper walks go level by level.
+_DESCENDANTS_LIMIT = 1000
+_DESCENDANTS_MAX_DEPTH = 10
 
 # Adapter that validates a single SSE ``data:`` payload against the
 # typed discriminated union. Built once at module load — TypeAdapter
@@ -184,6 +197,33 @@ class Session:
         ``visibility="all", include_archived=True``. ``False`` for normal
         sessions.
     :param host_id: Host owning this session's runner, or ``None`` when unbound.
+    :param sandbox_status: Managed launch progress or failure details, when available.
+    :param sub_agent_name: For sub-agent sessions, the sub-agent type
+        name within the parent's spec tree, e.g. ``"summarizer"``.
+        ``None`` for top-level sessions.
+    :param kind: ``"default"`` for a top-level session or ``"sub_agent"``
+        for a child spawned by another session. ``"default"`` when an
+        older server omits the field.
+    :param parent_session_id: For sub-agent sessions, the parent
+        conversation's id, e.g. ``"conv_parent987"``. ``None`` for
+        top-level sessions.
+    :param root_conversation_id: Id of this session's spawn-tree root.
+        Equals ``id`` for top-level sessions; for sub-agents it points
+        at the top-level ancestor. ``None`` when the server omits it.
+    :param total_cost_usd: Cumulative LLM spend in USD for this session's
+        subtree, i.e. the session plus its sub-agents, e.g. ``0.42``.
+        It is not this session's own spend alone. ``None`` while the
+        session is unpriced (no turn has been priced yet) or when
+        ``usage_included`` is ``False``.
+    :param usage_by_model: Per-model breakdown of the same usage, keyed
+        by the raw harness model id. Each value is the server's
+        ``ModelUsage`` object as a dict (``input_tokens``,
+        ``output_tokens``, ``total_tokens``, cache buckets,
+        ``total_cost_usd``). ``None`` when nothing has been recorded or
+        when ``usage_included`` is ``False``.
+    :param usage_included: ``False`` when the snapshot was fetched with
+        ``include_usage=false``, so ``total_cost_usd`` and
+        ``usage_by_model`` are unknown rather than zero.
     """
 
     id: str
@@ -206,6 +246,14 @@ class Session:
     external_session_id: str | None = None
     archived: bool = False
     host_id: str | None = None
+    sandbox_status: dict[str, Any] | None = None
+    sub_agent_name: str | None = None
+    kind: str = "default"
+    parent_session_id: str | None = None
+    root_conversation_id: str | None = None
+    total_cost_usd: float | None = None
+    usage_by_model: dict[str, dict[str, Any]] | None = None
+    usage_included: bool = True
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Session:
@@ -222,6 +270,8 @@ class Session:
         raw_cw = raw.get("context_window")
         raw_ltt = raw.get("last_total_tokens")
         raw_updated_at = raw.get("updated_at")
+        raw_cost = raw.get("total_cost_usd")
+        usage_raw = raw.get("usage_by_model")
         return cls(
             id=str(raw["id"]),
             agent_id=str(raw["agent_id"]),
@@ -242,7 +292,15 @@ class Session:
             last_task_error=raw.get("last_task_error"),
             external_session_id=raw.get("external_session_id"),
             archived=bool(raw.get("archived", False)),
+            sub_agent_name=raw.get("sub_agent_name"),
+            kind=str(raw.get("kind") or "default"),
+            parent_session_id=raw.get("parent_session_id"),
+            root_conversation_id=raw.get("root_conversation_id"),
+            total_cost_usd=float(raw_cost) if raw_cost is not None else None,
+            usage_by_model=usage_raw if isinstance(usage_raw, dict) else None,
+            usage_included=bool(raw.get("usage_included", True)),
             host_id=raw.get("host_id"),
+            sandbox_status=raw.get("sandbox_status"),
         )
 
 
@@ -360,6 +418,10 @@ class SessionsNamespace:
     is no replay; see the module docstring for the snapshot +
     live-tail reconnect contract.
 
+    Session and elicitation ids are opaque single path segments: a
+    method raises ``ValueError`` before sending anything when a
+    caller-supplied id is empty, a dot segment, or contains ``/``.
+
     :param http: Pre-built ``httpx.AsyncClient`` shared with the
         parent :class:`OmnigentClient`. Owned by the parent;
         this namespace must NOT close it.
@@ -422,6 +484,8 @@ class SessionsNamespace:
         :param sandbox_provider: With ``host_type="managed"``, which
             configured sandbox provider to provision (e.g. ``"lakebox"``);
             ``None`` takes the server's first. Ignored for external hosts.
+            A managed create names its new host's id (see
+            :meth:`_new_managed_host_id`), so the session routes by it.
         :returns: The newly created :class:`Session` snapshot.
         :raises OmnigentError: If the server returns a non-2xx
             status.
@@ -439,15 +503,43 @@ class SessionsNamespace:
             metadata["host_type"] = host_type
         if sandbox_provider is not None:
             metadata["sandbox_provider"] = sandbox_provider
+        requested_host_id = await self._new_managed_host_id() if host_type == "managed" else None
+        extensions: dict[str, Any] = {}
+        if requested_host_id is not None:
+            metadata["host_id"] = requested_host_id
+            extensions[REQUEST_HOST_EXTENSION] = requested_host_id
         resp = await self._http.post(
             f"{self._base}/v1/sessions",
             data={"metadata": json.dumps(metadata)},
             files={"bundle": (filename, bundle, "application/gzip")},
+            extensions=extensions,
         )
         raise_for_status(resp.status_code, response_body(resp))
         created = require_json_object(resp, "POST /v1/sessions")
         session_id = str(created["session_id"])
+        if requested_host_id is not None:
+            set_session_host(session_id, requested_host_id)
         return await self.get(session_id)
+
+    async def _new_managed_host_id(self) -> str | None:
+        """
+        A fresh id for a managed create's new sandbox host, as the web client mints.
+
+        The create and every request after it then route by the host's id from the
+        start. Sent only when ``GET /v1/info`` reports
+        ``request_managed_sandbox_host_id``, since older servers reject it; an
+        unreadable report sends none, leaving the server to mint one.
+
+        :returns: A 32-hex host id, or ``None``.
+        """
+        try:
+            resp = await self._http.get(f"{self._base}/v1/info")
+            info = resp.json() if resp.status_code == 200 else None
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(info, dict) or info.get("request_managed_sandbox_host_id") is not True:
+            return None
+        return uuid.uuid4().hex
 
     async def create_from_agent_id(
         self,
@@ -458,6 +550,8 @@ class SessionsNamespace:
         reasoning_effort: str | None = None,
         workspace: str | None = None,
         host_id: str | None = None,
+        host_type: Literal["external", "managed"] = "external",
+        sandbox_provider: str | None = None,
     ) -> Session:
         """
         Create a new session bound to an already-registered agent.
@@ -480,6 +574,12 @@ class SessionsNamespace:
             the session, e.g. ``"/Users/corey/projects/myapp"``.
         :param host_id: Launch the runner on this host; read timeout is at least
             3660 seconds. Longer or unlimited client timeouts are retained.
+        :param host_type: Use ``managed`` to provision a fresh sandbox host.
+            Its optional workspace is a repository URL instead of a host path.
+            With no *host_id*, the create names the new host's id (see
+            :meth:`_new_managed_host_id`), so the session routes by it.
+        :param sandbox_provider: Explicit managed sandbox provider, e.g. ``modal``.
+            Only valid with ``host_type="managed"``; validated by the server.
         :returns: The newly created :class:`Session` snapshot.
         :raises OmnigentError: If the server returns a non-2xx status,
             or a host-targeted create times out before its outcome is known.
@@ -495,6 +595,18 @@ class SessionsNamespace:
             body["workspace"] = workspace
         if host_id is not None:
             body["host_id"] = host_id
+        if host_type != "external":
+            body["host_type"] = host_type
+        if sandbox_provider is not None:
+            body["sandbox_provider"] = sandbox_provider
+        requested_host_id = (
+            await self._new_managed_host_id()
+            if host_type == "managed" and host_id is None
+            else None
+        )
+        if requested_host_id is not None:
+            # The routing transport keys a JSON create by its body's host_id.
+            body["host_id"] = requested_host_id
         timeout = httpx.Timeout(self._http.timeout)
         if host_id is not None and timeout.read is not None:
             timeout.read = max(timeout.read, _HOST_LAUNCH_READ_TIMEOUT_S)
@@ -516,7 +628,10 @@ class SessionsNamespace:
             ) from exc
         raise_for_status(resp.status_code, response_body(resp))
         created = require_json_object(resp, "POST /v1/sessions")
-        return Session.from_dict(created)
+        session = Session.from_dict(created)
+        if requested_host_id is not None:
+            set_session_host(session.id, requested_host_id)
+        return session
 
     async def resolve_agent(self, agent_name: str) -> RegisteredAgent:
         """
@@ -774,7 +889,7 @@ class SessionsNamespace:
             registered).
         """
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"runner_id": runner_id},
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -797,7 +912,7 @@ class SessionsNamespace:
             session does not exist).
         """
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"runner_id": ""},
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -828,7 +943,7 @@ class SessionsNamespace:
         """
         wire_effort = reasoning_effort if reasoning_effort is not None else "default"
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"reasoning_effort": wire_effort},
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -873,7 +988,7 @@ class SessionsNamespace:
         if silent:
             body["silent"] = True
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json=body,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -907,7 +1022,7 @@ class SessionsNamespace:
             access, 404 when the session does not exist).
         """
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"archived": archived},
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -942,8 +1057,45 @@ class SessionsNamespace:
             exist).
         """
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"external_session_id": external_session_id},
+        )
+        raise_for_status(resp.status_code, response_body(resp))
+        return Session.from_dict(
+            require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
+        )
+
+    async def set_labels(
+        self,
+        session_id: str,
+        labels: dict[str, str],
+    ) -> Session:
+        """
+        Upsert guardrails labels on an existing session.
+
+        Calls ``PATCH /v1/sessions/{session_id}`` with
+        ``{"labels": {...}}``. The server merges rather than replaces:
+        every key in *labels* is written with its value and keys not
+        mentioned keep their current value, so a partial update never
+        drops other labels. Values are sent verbatim: an empty string is
+        stored as ``""`` rather than removing the key (the server clears
+        only its own project and pin keys on an empty value). An empty
+        mapping leaves the session unchanged.
+
+        :param session_id: Session/conversation identifier,
+            e.g. ``"conv_abc123"``.
+        :param labels: Label key/value pairs to write, e.g.
+            ``{"team": "platform"}``.
+        :returns: The updated :class:`Session` snapshot; its ``labels``
+            carry the merged result.
+        :raises OmnigentError: On non-2xx status (400 for a
+            server-reserved key, 403 for an advisor-owned
+            ``cost_control.*`` key without the bound runner's authority
+            on a multi-user server, 404 when the session does not exist).
+        """
+        resp = await self._http.patch(
+            session_url(self._base, session_id),
+            json={"labels": labels},
         )
         raise_for_status(resp.status_code, response_body(resp))
         return Session.from_dict(
@@ -984,7 +1136,7 @@ class SessionsNamespace:
         if after is not None:
             params["after"] = after
         resp = await self._http.get(
-            f"{self._base}/v1/sessions/{session_id}/items",
+            session_url(self._base, session_id, "items"),
             params=params,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -997,6 +1149,8 @@ class SessionsNamespace:
         *,
         limit: int = 100,
         after: str | None = None,
+        descendants: bool = False,
+        max_depth: int | None = None,
     ) -> PaginatedList:
         """
         List sub-agent (child) sessions under a parent session.
@@ -1013,6 +1167,11 @@ class SessionsNamespace:
         :param limit: Maximum number of children to return
             (1-1000, default 100).
         :param after: Cursor — return children after this session ID.
+        :param descendants: Ask for the whole subtree in one response
+            (breadth-first, each row's ``parent_session_id`` is its own
+            parent and ``depth`` is set). Servers without it ignore the
+            flag and return direct children, whose rows have no ``depth``.
+        :param max_depth: Levels to return with *descendants*.
         :returns: :class:`PaginatedList` with ``data``, ``has_more``,
             ``first_id``, and ``last_id``.  Pass ``result.last_id`` as
             ``after=`` to fetch the next page when ``result.has_more``.
@@ -1022,8 +1181,12 @@ class SessionsNamespace:
         params: dict[str, str | int] = {"limit": limit}
         if after is not None:
             params["after"] = after
+        if descendants:
+            params["descendants"] = "true"
+            if max_depth is not None:
+                params["max_depth"] = max_depth
         resp = await self._http.get(
-            f"{self._base}/v1/sessions/{session_id}/child_sessions",
+            session_url(self._base, session_id, "child_sessions"),
             params=params,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1036,11 +1199,16 @@ class SessionsNamespace:
         *,
         max_depth: int = _DEFAULT_SUBTREE_DEPTH,
         limit: int = 100,
+        expand: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> builtins.list[dict[str, Any]]:
         """List the whole sub-agent subtree under *session_id*, flattened.
 
-        :meth:`child_sessions` is one level deep; this recurses it breadth-first
-        to *max_depth*, mirroring web's ``useChildSessions`` per-node fetch.
+        Asks the server for the whole subtree (``descendants=true``, paged).
+        A server without that, or a spawn tree too big for it, answers with
+        one level instead; that page is reused as the first level of a
+        breadth-first walk of :meth:`child_sessions`, mirroring web's
+        ``useChildSessions`` per-node fetch. Either way the result is what
+        that walk returns, including *limit* children per parent.
         Each returned row is the raw ``ChildSessionSummary`` dict with an added
         ``parent_id`` recording the session it was queried under, so callers can
         reconstruct the hierarchy. *session_id* itself is not included.
@@ -1052,11 +1220,23 @@ class SessionsNamespace:
         :param max_depth: Levels to descend (1 = direct children only). Capped
             to match the CLI tree and the web Agents rail.
         :param limit: Per-level page size passed to :meth:`child_sessions`.
+        :param expand: Optional predicate over a returned row deciding whether
+            to fetch that row's own children. ``None`` descends into every row.
+            A poller passes one to skip subtrees it already knows have settled,
+            so their unchanged rows aren't re-fetched; *session_id* itself is
+            always expanded.
         :returns: Flattened list of child-session summary dicts, each carrying a
             ``parent_id`` key (empty when the session has no sub-agents).
         :raises OmnigentError: On non-2xx status (404 when the session does not
             exist).
         """
+        if max_depth <= 0:
+            return []
+        first: PaginatedList | None = None
+        if max_depth <= _DESCENDANTS_MAX_DEPTH:
+            rows, first = await _descendant_rows(self, session_id, max_depth)
+            if rows is not None:
+                return _limit_children_per_parent(rows, session_id, limit)
         nodes: list[dict[str, Any]] = []
         seen: set[str] = {session_id}
         frontier: list[str] = [session_id]
@@ -1064,7 +1244,12 @@ class SessionsNamespace:
         while frontier and depth < max_depth:
             next_frontier: list[str] = []
             for parent_id in frontier:
-                page = await self.child_sessions(parent_id, limit=limit)
+                if depth == 0 and first is not None:
+                    # An older server answered the descendants request with
+                    # this level; reuse it rather than asking again.
+                    page = PaginatedList(data=first.data[:limit], has_more=first.has_more)
+                else:
+                    page = await self.child_sessions(parent_id, limit=limit)
                 for row in page.data:
                     if not isinstance(row, dict):
                         continue
@@ -1072,8 +1257,10 @@ class SessionsNamespace:
                     if not isinstance(sid, str) or sid in seen:  # cycle / dupe guard
                         continue
                     seen.add(sid)
-                    nodes.append({**row, "parent_id": parent_id})
-                    next_frontier.append(sid)
+                    node = {**row, "parent_id": parent_id}
+                    nodes.append(node)
+                    if expand is None or expand(node):
+                        next_frontier.append(sid)
             frontier = next_frontier
             depth += 1
         return nodes
@@ -1106,7 +1293,15 @@ class SessionsNamespace:
         nodes = await self.child_sessions_tree(session_id, max_depth=max_depth, limit=limit)
         return any(child_summary_busy(node) for node in nodes)
 
-    async def get(self, session_id: str) -> Session:
+    async def get(
+        self,
+        session_id: str,
+        *,
+        include_items: bool = True,
+        include_liveness: bool = True,
+        include_live_status: bool = True,
+        include_usage: bool = True,
+    ) -> Session:
         """
         Fetch the current snapshot of a session.
 
@@ -1115,17 +1310,69 @@ class SessionsNamespace:
         queued inputs — clients use this on reconnect to reconcile
         state observed via :meth:`stream`.
 
+        The ``include_*`` flags let a poller that reads only a few fields
+        (status, labels) skip the snapshot's expensive parts. Only flags set to
+        ``False`` are sent, so the default request is unchanged and older
+        servers, which ignore unknown parameters, still answer.
+
         :param session_id: Session/conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param include_items: ``False`` skips the committed-items read
+            (``items`` is then empty).
+        :param include_liveness: ``False`` skips the runner/host liveness
+            lookup (``runner_online`` / ``host_online`` are then unset).
+        :param include_live_status: ``False`` reports the cached status
+            instead of probing the bound runner.
+        :param include_usage: ``False`` skips the subtree usage read.
         :returns: The current :class:`Session` snapshot.
         :raises OmnigentError: If the server returns a non-2xx
             status (404 when the session does not exist).
         """
+        flags = {
+            "include_items": include_items,
+            "include_liveness": include_liveness,
+            "include_live_status": include_live_status,
+            "include_usage": include_usage,
+        }
+        params = {name: "false" for name, enabled in flags.items() if not enabled}
         resp = await self._http.get(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
+            params=params or None,
         )
         raise_for_status(resp.status_code, response_body(resp))
         return Session.from_dict(require_json_object(resp, "GET /v1/sessions/{session_id}"))
+
+    async def delete(
+        self,
+        session_id: str,
+        *,
+        delete_branch: bool = False,
+    ) -> None:
+        """
+        Delete a session and the resources the server holds for it.
+
+        Calls ``DELETE /v1/sessions/{session_id}``. The server stops any
+        running turn, tears down runner-side resources, removes the
+        session's files and drops the conversation row, so a later
+        :meth:`get` raises a 404 :class:`OmnigentError`. Owner-only.
+
+        :param session_id: Session/conversation identifier,
+            e.g. ``"conv_abc123"``.
+        :param delete_branch: When ``True`` and the session has a
+            server-created git worktree, also remove that worktree and
+            delete its branch on the host (sent as
+            ``?delete_branch=true``). Ignored for sessions without a
+            worktree.
+        :raises OmnigentError: On non-2xx status (403 when the caller is
+            not the owner, 404 when the session does not exist, 409 when
+            ``delete_branch=True`` and the host is offline so worktree
+            cleanup cannot run).
+        """
+        resp = await self._http.delete(
+            session_url(self._base, session_id),
+            params={"delete_branch": "true"} if delete_branch else None,
+        )
+        raise_for_status(resp.status_code, response_body(resp))
 
     async def post_event(
         self,
@@ -1152,7 +1399,7 @@ class SessionsNamespace:
             status (404 when the session does not exist).
         """
         resp = await self._http.post(
-            f"{self._base}/v1/sessions/{session_id}/events",
+            session_url(self._base, session_id, "events"),
             json=event,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1191,7 +1438,7 @@ class SessionsNamespace:
             status (404 when the session does not exist).
         """
         resp = await self._http.post(
-            f"{self._base}/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            session_url(self._base, session_id, "elicitations", elicitation_id, "resolve"),
             json=result,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1236,7 +1483,7 @@ class SessionsNamespace:
         if up_to_response_id is not None:
             body["up_to_response_id"] = up_to_response_id
         resp = await self._http.post(
-            f"{self._base}/v1/sessions/{source_session_id}/fork",
+            session_url(self._base, source_session_id, "fork"),
             json=body,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1349,7 +1596,7 @@ async def _stream_session_events(
     """
     async with http.stream(
         "GET",
-        f"{base_url}/v1/sessions/{session_id}/stream",
+        session_url(base_url, session_id, "stream"),
         timeout=_SSE_TIMEOUT,
     ) as resp:
         if resp.status_code >= 400:
@@ -1451,3 +1698,74 @@ def _try_parse_envelope(raw: str) -> ServerStreamEvent | None:
         # event in arrival order.
         _log.debug("Skipping unparseable session event: %s (%s)", raw[:200], exc)
         return None
+
+
+def _limit_children_per_parent(
+    rows: list[dict[str, Any]], root_id: str, limit: int
+) -> list[dict[str, Any]]:
+    """Keep what a level-by-level walk with page size *limit* would have seen.
+
+    The walk reads the first *limit* children of each node (newest first),
+    so it never reaches children it did not read or anything below them.
+
+    :param rows: Breadth-first ``descendants=true`` rows.
+    :param root_id: Session the subtree hangs off.
+    :param limit: Children kept per parent.
+    :returns: Kept rows, each with ``parent_id`` set to its parent.
+    """
+    reached = {root_id}
+    kept_per_parent: dict[str, int] = {}
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        parent_id, child_id = row.get("parent_session_id"), row.get("id")
+        if not isinstance(parent_id, str) or not isinstance(child_id, str):
+            continue
+        if parent_id not in reached:
+            continue
+        if kept_per_parent.get(parent_id, 0) >= limit:
+            continue
+        kept_per_parent[parent_id] = kept_per_parent.get(parent_id, 0) + 1
+        reached.add(child_id)
+        kept.append({**row, "parent_id": parent_id})
+    return kept
+
+
+async def _descendant_rows(
+    sessions: SessionsNamespace, session_id: str, max_depth: int
+) -> tuple[list[dict[str, Any]] | None, PaginatedList | None]:
+    """Read the subtree with ``descendants=true``, following its pages.
+
+    :param sessions: Namespace whose :meth:`~SessionsNamespace.child_sessions` is read.
+    :param session_id: Root parent session identifier.
+    :param max_depth: Levels to return.
+    :returns: ``(rows, None)`` when the server returned the subtree;
+        ``(None, page)`` when it answered with one level instead (a server
+        without the flag, or a tree too big for it), so the caller walks
+        levels starting from *page*; or ``(None, None)`` when a later page
+        could not continue, so the caller walks from scratch.
+    """
+    page = await sessions.child_sessions(
+        session_id, limit=_DESCENDANTS_LIMIT, descendants=True, max_depth=max_depth
+    )
+    rows = [row for row in page.data if isinstance(row, dict)]
+    if any(row.get("depth") is None for row in rows):
+        return None, page
+    while page.has_more and page.last_id:
+        try:
+            page = await sessions.child_sessions(
+                session_id,
+                limit=_DESCENDANTS_LIMIT,
+                after=page.last_id,
+                descendants=True,
+                max_depth=max_depth,
+            )
+        except StaleCursorError:
+            # The tree changed past what one read covers; restart the walk.
+            return None, None
+        more = [row for row in page.data if isinstance(row, dict)]
+        # A continuation is never empty or depth-less; either means this page
+        # is not part of the same subtree, so the pages cannot be stitched.
+        if not more or any(row.get("depth") is None for row in more):
+            return None, None
+        rows.extend(more)
+    return rows, None

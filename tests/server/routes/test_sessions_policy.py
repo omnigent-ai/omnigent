@@ -32,6 +32,7 @@ from omnigent.server.routes.sessions import (
 from omnigent.server.schemas import SessionEventInput
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import Phase, PolicySpec
+from omnigent.stores.conversation_store import DeliveryClaim
 
 # ── Stub stores ──────────────────────────────────────────────
 
@@ -78,7 +79,13 @@ class _FakeConversationStore:
         """
         self.labels.update(labels)
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[ConversationItem]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[ConversationItem]:
         """Record appended items and return stubs.
 
         :param conversation_id: Session id.
@@ -860,7 +867,9 @@ async def test_input_ask_declined_denies():
     # ``None`` here would mean a declined ASK silently let the message
     # through (the dangerous direction).
     assert result["verdict"] == "deny"
-    assert result["reason"] == "Deleting files requires approval"
+    assert result["reason"] == (
+        "Denied by policy 'llm_prompt_classifier_policy': Deleting files requires approval"
+    )
 
 
 @pytest.mark.asyncio
@@ -1039,3 +1048,31 @@ def test_build_evaluation_context_request_dict_still_works() -> None:
     # ``content`` fallback also honored.
     ctx2 = _build_evaluation_context(Phase.REQUEST, {"content": "hi"}, {})
     assert ctx2.content == {"user_content": "hi", "attachments": []}
+
+
+def test_build_evaluation_context_tool_result_keeps_reported_failure() -> None:
+    """A producer's ``is_error: true`` reaches result policies.
+
+    ``detect_thrashing`` counts it as an error even when the result text
+    doesn't look like one.
+    """
+    ctx = _build_evaluation_context(
+        Phase.TOOL_RESULT,
+        {"result": "cat: /nonexistent: No such file or directory", "is_error": True},
+        {"request_data": {"name": "exec"}},
+    )
+    assert ctx.content == {
+        "result": "cat: /nonexistent: No such file or directory",
+        "is_error": True,
+    }
+
+
+@pytest.mark.parametrize("flag", [False, "true", 1])
+def test_build_evaluation_context_tool_result_drops_other_flags(flag: object) -> None:
+    """Only a boolean ``True`` passes through, so policies never see a guess."""
+    ctx = _build_evaluation_context(
+        Phase.TOOL_RESULT,
+        {"result": "ok", "is_error": flag},
+        {"request_data": {"name": "exec"}},
+    )
+    assert ctx.content == {"result": "ok"}

@@ -57,6 +57,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  OMNIGENT_CI_PIPELINE: draft-release-notes
   SOURCE_REPO: omnigent-ai/omnigent
   OMNIGENT_SKIP_WEB_UI: "true"
   UV_INDEX_URL: https://pypi.org/simple
@@ -69,7 +70,7 @@ jobs:
       github.repository == 'omnigent-ai/omnigent' &&
       (github.event_name == 'workflow_dispatch' ||
        github.event.workflow_run.conclusion == 'success')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       # --- Resolve the tag and decide whether to proceed (no code run yet) ---
@@ -238,6 +239,7 @@ jobs:
         if: steps.guard.outputs.proceed == 'true' && steps.creds.outputs.available == 'true'
         uses: ./.github/actions/run-omnigent-agent
         with:
+          pipeline: draft-release-notes
           agent: release-notes-drafter
           prompt-file: /tmp/draft_prompt.txt
           output-file: /tmp/draft_out.txt
@@ -384,6 +386,7 @@ jobs:
 
       - name: Upload logs on failure
         if: always() && steps.guard.outputs.proceed == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: draft-release-notes-${{ steps.guard.outputs.tag }}-${{ github.run_id }}

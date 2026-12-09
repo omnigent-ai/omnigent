@@ -1,0 +1,65 @@
+"""Ordinary messages to owned or directly edit-shared sessions."""
+
+from typing import Any
+
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
+from omnigent.tools.base import Tool
+
+# Sized so an automation's worker can receive long owner instructions plus the matched item.
+SESSION_MESSAGE_MAX_CHARS = 32_000
+# Servers that don't advertise session_message_max_chars deliver at most this.
+LEGACY_SESSION_MESSAGE_MAX_CHARS = 8_000
+SESSION_MESSAGE_ROUTER_ALIASES = frozenset({"lead", "orchestrator"})
+INVALID_SESSION_MESSAGE_TARGET = "Provide a valid session_id (UUID or numeric managed ID)"
+
+
+def peer_session_messaging_enabled() -> bool:
+    """Whether this process's ``OMNIGENT_FEATURES`` leaves peer messaging enabled."""
+    return resolve_feature_flags().enabled(Feature.PEER_SESSION_MESSAGING)
+
+
+class SysSessionMessageTool(Tool):
+    @classmethod
+    def name(cls) -> str:
+        return "sys_session_message"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Send a message to another session the user owns or that was shared directly "
+            "with them with edit access or higher. Use it only when the user "
+            "explicitly asks, directly or in their instructions. For your own subagents, "
+            "use sys_session_send. The receiver sees it as a user message from your "
+            "session ID, so make it self-contained. Replies are not forwarded; read them "
+            "with sys_session_get_history. `queued` means accepted, not run. Never resend "
+            "an uncertain delivery automatically. An associated Slack automation manager "
+            "may use lead (or orchestrator) to message its project's live router."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {
+                            "type": "string",
+                            "description": (
+                                "Destination session ID; an associated Slack manager may use "
+                                "lead or orchestrator."
+                            ),
+                        },
+                        "message": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": SESSION_MESSAGE_MAX_CHARS,
+                        },
+                    },
+                    "required": ["session_id", "message"],
+                    "additionalProperties": False,
+                },
+            },
+        }

@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef } from "react";
+import { useCallback, useContext, useEffect, useRef } from "react";
 import { useViewerId } from "./useViewerId";
 import { SidebarConfigContext, sidebarConfig } from "@/lib/sidebarConfig";
 import { revokePermission } from "@/lib/permissionsApi";
@@ -28,52 +28,78 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
 import {
+  conversationRowFromSession,
   filtersFromConversationQueryKey,
+  findCachedListRow,
   lastIdAfterFiltering,
   insertNewRowsIntoPages,
   markRecentlyCreated,
   mergeItemsIntoPages,
   overlayArchivedIntoCaches,
+  settleUpdatedAtIntoCaches,
   overlayTitleIntoCaches,
   PIN_WRITE_MUTATION_KEY,
   PINNED_LABEL_KEY,
-  PROJECT_FOLDER_FILTERS,
+  filtersFromProjectQueryKey,
+  parseProjectSessionsQueryKey,
   PROJECT_LABEL_KEY,
   recentlyCreatedSessions,
   removeIdsFromPages,
+  settleOpenSessionRow,
   unmarkRecentlyCreated,
   type ConversationsInfiniteData,
   type SessionListWireItem,
 } from "@/lib/sessionListCache";
 import { showToast } from "@/components/ui/toast";
 import {
+  beginMuteSave,
+  clearSessionMuteState,
+  hasMuteEntries,
+  isSessionMuted,
+  muteReadMarker,
+  MUTED_LABEL_KEY,
+  reconcileMuteLabel,
+  setMutedProjects,
+  settleMuteSave,
+} from "@/lib/sessionMute";
+import {
   conversationDisplayLabel,
+  isPinOrderUnit,
   readPinnedConversationIds,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
-import { apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
+  deleteProjectTickets,
+  clearProjectTickets,
   getProject as apiGetProject,
   listProjects as apiListProjects,
+  ProjectMembersNotMovedError,
   type ProjectConfig,
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
 } from "@/lib/projectsApi";
 import { releaseConversation, useChatStore } from "@/store/chatStore";
-import type { Session } from "@/lib/types";
+import type { Session, SessionFamily } from "@/lib/types";
+import type { SessionPullRequestSummary } from "@/hooks/useSessionPullRequests";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import { markConversationSeen } from "./useUnseenConversations";
+import { isSessionWorking } from "./useSessionState";
 
 export const CONNECTED_STREAM_REFETCH_INTERVAL_MS = 60_000;
 export const DISCONNECTED_STREAM_REFETCH_INTERVAL_MS = 45_000;
+export const PROJECTS_REFETCH_INTERVAL_MS = 60_000;
 
 /**
  * Client-side deadline for a *search* page fetch (`?search_query=`). Content
@@ -90,6 +116,69 @@ export const DISCONNECTED_STREAM_REFETCH_INTERVAL_MS = 45_000;
 export const SEARCH_FETCH_TIMEOUT_MS = 10_000;
 
 /**
+ * Client-side deadline for an ordinary session-list page fetch — plain
+ * `?after=` pagination, the pinned scopes, per page. These requests are
+ * indexed server-side and normally answer in well under a second, but a slow
+ * or stalled backend could otherwise hold the sidebar's spinner open for
+ * minutes (the fetch has no timeout of its own). Matches the search deadline:
+ * 10 s is generous headroom over the happy path while still ending a hung
+ * request, and combined with `retryListFetch`'s ≤3 retries the whole failure
+ * window stays bounded — at most four requests times the deadline plus the
+ * retry backoff, then the query settles into its normal error/retry UI.
+ * Unlike a search timeout, which is terminal (see
+ * {@link SEARCH_FETCH_TIMEOUT_MS}), a list timeout surfaces as a retryable
+ * gateway-timeout `ApiError` so a transient stall recovers through the
+ * existing retry policy.
+ */
+export const LIST_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Deadline signal for one list page fetch, layered on the query's cancellation
+ * signal: the deadline ends a hung request while the query signal still
+ * aborts a superseded or unmounted page walk. (Search pages replace the query
+ * signal with their own timeout instead, see `fetchConversationsPage`.)
+ */
+function listDeadlineSignal(requestSignal?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(LIST_FETCH_TIMEOUT_MS);
+  if (!requestSignal) return deadline;
+  // AbortSignal.any is missing on older Safari and iOS, so forward both aborts
+  // by hand (same workaround as the sign-in probe in chatStore).
+  const combined = new AbortController();
+  const forwardRequestAbort = () => combined.abort(requestSignal.reason);
+  const forwardDeadline = () => combined.abort(deadline.reason);
+  if (requestSignal.aborted) forwardRequestAbort();
+  else requestSignal.addEventListener("abort", forwardRequestAbort, { once: true });
+  deadline.addEventListener("abort", forwardDeadline, { once: true });
+  return combined.signal;
+}
+
+/**
+ * Re-raise a list page's deadline abort as a gateway-timeout `ApiError`.
+ * `retryListFetch` treats the search timeout's `TimeoutError` as terminal, but
+ * a list page that blows its deadline is an ordinary transient failure and
+ * must go through the same retry policy as a 5xx.
+ */
+function listTimeoutError(): ApiError {
+  return new ApiError(
+    `Session list request timed out after ${LIST_FETCH_TIMEOUT_MS / 1000}s`,
+    504,
+    null,
+  );
+}
+
+/**
+ * Convert a list page's deadline aborts into the retryable `ApiError`. Applied
+ * to both halves of a page read — the fetch (headers) and the `res.json()`
+ * body stream: the deadline signal governs both, so a deadline that fires
+ * while a slow body is still streaming must surface the same way as one that
+ * fires on the headers. The search path never converts — its TimeoutError is
+ * terminal.
+ */
+function rethrowListTimeout(error: unknown, convert: boolean): void {
+  if (convert && isAbortTimeout(error)) throw listTimeoutError();
+}
+
+/**
  * True for the DOMException a fetch raises when its `AbortSignal.timeout`
  * fires. Used to keep the query layer from retrying a client-side search
  * timeout: retrying would just re-arm the same slow request three more times
@@ -98,6 +187,20 @@ export const SEARCH_FETCH_TIMEOUT_MS = 10_000;
  */
 function isAbortTimeout(error: unknown): boolean {
   return error instanceof DOMException && error.name === "TimeoutError";
+}
+
+/**
+ * Retry policy for session-list fetches: up to 3 retries, and only for failures
+ * a retry can fix. A client-side search timeout and a stale cursor are
+ * terminal, and so is a 4xx the same request would hit again.
+ */
+export function retryListFetch(failureCount: number, error: unknown): boolean {
+  return (
+    failureCount < 3 &&
+    !isAbortTimeout(error) &&
+    !isStaleCursorError(error) &&
+    isRetryableRequestError(error)
+  );
 }
 
 /**
@@ -110,9 +213,11 @@ function isAbortTimeout(error: unknown): boolean {
  * mutations that actually change archived membership or a project label
  * invalidate this key explicitly instead.
  */
-const ARCHIVED_PROJECT_NAMES_KEY = ["archived-project-names"] as const;
+export const ARCHIVED_PROJECT_NAMES_KEY = ["archived-project-names"] as const;
 
 export type SessionSortBy = "updated_at" | "created_at";
+/** `?search_scope=`: `title` and `content` are disjoint groups of one search. */
+export type SessionSearchScope = "all" | "title" | "content";
 
 export interface UseConversationsOptions {
   sortBy?: SessionSortBy;
@@ -150,8 +255,10 @@ export class BulkConversationMutationError extends Error {
 
 /** Mirrors the server's `SessionListItem` / `ConversationObject` shape. */
 export interface Conversation {
+  family?: SessionFamily | null;
   id: string;
-  object: "conversation";
+  /** Set on rows the client builds; `GET /v1/sessions` rows don't carry it. */
+  object?: "conversation";
   title: string | null;
   created_at: number;
   updated_at: number;
@@ -172,8 +279,27 @@ export interface Conversation {
   agent_id?: string;
   /** Human-readable name of the bound agent, e.g. ``"research-agent"``. */
   agent_name?: string | null;
+  /** Effective harness, including any per-session override. */
+  harness?: string | null;
   /** Outstanding approval prompts — powers the sidebar "needs attention" badge. */
   pending_elicitations_count?: number;
+  /**
+   * Changes on every park and resolve of the session's prompts, even when the
+   * count reads the same. Absent from servers that predate it.
+   */
+  pending_elicitations_revision?: number;
+  /**
+   * Work outlives the session's ended turn, such as a background shell or a
+   * Codex goal. The sidebar shows the session as working; `status` stays as
+   * reported.
+   */
+  background_work_running?: boolean;
+  /**
+   * Why a running session's agent is parked on a terminal prompt, e.g.
+   * `"permission prompt"`. The sidebar shows the session as needing input even
+   * when no web card exists for the prompt.
+   */
+  blocked_on?: string | null;
   status?: "idle" | "running" | "failed";
   /**
    * Whether the session's runner is reachable, matching `GET /health`.
@@ -215,6 +341,10 @@ export interface Conversation {
    * `/v1/sessions/temp:*`. Never set on a server row.
    */
   provisional?: boolean;
+  /** Client-only composer destination before a nested draft is submitted. */
+  nested_draft_source_id?: string;
+  /** Client-only project whose new-session composer this ghost row reopens. */
+  project_draft_name?: string;
   /**
    * Total review comments (any status) on this session. Together with
    * `comments_updated_at` it forms a change fingerprint: an add or edit
@@ -229,6 +359,22 @@ export interface Conversation {
    * detection only — never displayed. See `comments_count`.
    */
   comments_updated_at?: number | null;
+  /**
+   * The session's first linked pull request as the server last stored it, so
+   * list surfaces show it while the host is offline. Absent on older servers.
+   */
+  pull_request?: SessionPullRequestSummary | null;
+  /**
+   * Whether the server has imported the session's PRs from its host, so a
+   * missing `pull_request` means "none" rather than "not known yet". Absent on
+   * older servers.
+   */
+  pull_requests_synced?: boolean | null;
+  /**
+   * Whether the viewer owns this session and has shared it with anyone else.
+   * Absent for non-owners and on older servers; treat absent as "not shared".
+   */
+  shared_with_others?: boolean | null;
   /**
    * The requesting user's "last seen" wall-clock baseline (seconds) for
    * this session, or null/undefined when they've never seen it. Per-viewer,
@@ -271,6 +417,8 @@ export interface ConversationsPage {
   first_id: string | null;
   last_id: string | null;
   has_more: boolean;
+  /** Primary page boundary, before family expansion; absent on older servers. */
+  page_boundary?: Pick<Conversation, "id" | "created_at" | "updated_at"> | null;
 }
 
 // ── Deleting-session tombstones ───────────────────────────────────────
@@ -367,27 +515,102 @@ export function isSessionArchiving(id: string): boolean {
   return archivingSessions.has(id);
 }
 
+// ── Moving-session tombstones ─────────────────────────────────────────
+//
+// Preserve optimistic membership across stale fetches and frames until the
+// server confirms the move.
+interface MoveTombstone {
+  family?: Conversation["family"];
+  /** Target folder name; `null` unfiles. */
+  project: string | null;
+  projectId: string | null;
+  /** Legacy label a label-only target is shown through until the PATCH lands. */
+  projectLabel?: string;
+}
+
+const movingSessions = new Map<string, MoveTombstone>();
+
+function markSessionMoving(id: string, entry: MoveTombstone): void {
+  movingSessions.set(id, entry);
+}
+
+function unmarkSessionMoving(id: string, entry?: MoveTombstone): void {
+  if (entry === undefined || movingSessions.get(id) === entry) movingSessions.delete(id);
+}
+
+/** Give a fetched or streamed row the membership of its in-flight move. */
+export function withMoveTombstone<
+  T extends {
+    id: string;
+    project_id?: string | null;
+    labels?: Record<string, string>;
+    family?: Conversation["family"];
+  },
+>(row: T): T {
+  const entry = movingSessions.get(row.id);
+  if (entry === undefined) return row;
+  const label = row.labels?.[PROJECT_LABEL_KEY] || undefined;
+  if (
+    (row.project_id ?? null) === entry.projectId &&
+    label === entry.projectLabel &&
+    (entry.family === undefined || row.family === entry.family)
+  )
+    return row;
+  const labels = Object.fromEntries(
+    Object.entries(row.labels ?? {}).filter(([key]) => key !== PROJECT_LABEL_KEY),
+  );
+  if (entry.projectLabel !== undefined) labels[PROJECT_LABEL_KEY] = entry.projectLabel;
+  return {
+    ...row,
+    project_id: entry.projectId,
+    labels,
+    ...(entry.family !== undefined ? { family: entry.family } : {}),
+  };
+}
+
 /** Wipe module-level tombstones between tests. */
 export function clearSessionTombstones(): void {
   unmarkSessionsDeleting();
   unmarkSessionsArchiving();
+  for (const id of [...movingSessions.keys()]) unmarkSessionMoving(id);
+  clearSessionMuteState();
 }
 
 /**
- * Apply optimistic delete/archive state to a freshly fetched page.
+ * Apply optimistic delete/archive/move state, and the viewer's recorded mute
+ * preferences, to a freshly fetched page.
+ *
+ * @param readMarker - {@link muteReadMarker} captured before the page was requested.
+ * @param project - The folder the page is scoped to; rows moving out of it are dropped.
  */
 function applySessionTombstones(
   page: ConversationsPage,
+  readMarker: number,
   dropArchiving = false,
   originalPage = page,
+  project?: string,
 ): ConversationsPage {
-  if (deletingSessionIds.size === 0 && archivingSessions.size === 0) return page;
+  if (
+    deletingSessionIds.size === 0 &&
+    archivingSessions.size === 0 &&
+    movingSessions.size === 0 &&
+    !hasMuteEntries()
+  )
+    return page;
   let changed = false;
-  let lastArchivingId: string | null = null;
+  let lastDroppedId: string | null = null;
   const data: Conversation[] = [];
-  for (const conv of page.data) {
-    if (isSessionDeleting(conv.id)) {
+  for (const fetched of page.data) {
+    if (isSessionDeleting(fetched.id)) {
       changed = true;
+      continue;
+    }
+    const conv = reconcileMuteLabel(withMoveTombstone(fetched), readMarker);
+    if (conv !== fetched) changed = true;
+    const move = movingSessions.get(conv.id);
+    if (project && move !== undefined && move.project !== project) {
+      changed = true;
+      lastDroppedId = conv.id;
       continue;
     }
     if (!isSessionArchiving(conv.id)) {
@@ -396,7 +619,7 @@ function applySessionTombstones(
     }
     changed = true;
     if (dropArchiving) {
-      lastArchivingId = conv.id;
+      lastDroppedId = conv.id;
     } else {
       data.push(conv.archived === true ? conv : { ...conv, archived: true });
     }
@@ -407,7 +630,7 @@ function applySessionTombstones(
     data,
     first_id: data[0]?.id ?? null,
     // Archived anchors remain valid on legacy row-ID backends.
-    last_id: lastIdAfterFiltering(originalPage, data, lastArchivingId),
+    last_id: lastIdAfterFiltering(originalPage, data, lastDroppedId),
   };
 }
 
@@ -434,8 +657,10 @@ function withRecentlyCreated(
   queryClient: QueryClient,
   visibility?: "mine" | "shared" | "archived",
 ): ConversationsPage {
-  // Recently-created sessions are always owned (active, not archived), so skip
-  // injection for "shared" and "archived" filters where they would not belong.
+  // Kept-alive rows are active (never archived): your own creates/forks and
+  // sessions newly shared with you. Shared fetches skip injection so a share
+  // that has since ended can't be restored over the server's answer, and the
+  // "mine" tab takes only the viewer's own rows.
   if (
     after !== undefined ||
     searchQuery ||
@@ -446,6 +671,7 @@ function withRecentlyCreated(
   ) {
     return page;
   }
+  const viewerId = visibility ? getCurrentUserId() : null;
   const present = new Set(page.data.map((c) => c.id));
   const inject: Conversation[] = [];
   for (const [id, snapshot] of recentlyCreatedSessions) {
@@ -458,52 +684,11 @@ function withRecentlyCreated(
     // isn't reverted by re-injecting stale data.
     const row = findCachedConversationRow(queryClient, id) ?? snapshot;
     if (row.archived && !includeArchived) continue;
+    if (visibility === "mine" && sessionVisibility(row, viewerId) !== "mine") continue;
     inject.push(row);
   }
   if (inject.length === 0) return page;
   return { ...page, data: [...inject, ...page.data], first_id: inject[0].id };
-}
-
-/**
- * Fetch a single session as a sidebar-shaped ``Conversation`` object.
- *
- * Used to backfill pinned sessions that fall outside the paginated
- * window. Returns ``null`` on 404 (session deleted) so the caller
- * can silently drop stale pins.
- */
-export async function fetchConversationById(id: string): Promise<Conversation | null> {
-  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`);
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  const wire = await res.json();
-  // Seed the session→host map on this pin-backfill path too, not just the list
-  // seed / `sessionFromWire`: a pinned session outside the paginated window can
-  // enter client state only through here, and terminal-attach / session-scoped
-  // requests key their slice off this map — so record the host before returning
-  // the row, or those requests fall back to the modal and can miss the replica.
-  setSessionHost(wire.id, sessionRoutingHostId(wire.host_id, wire.labels));
-  setSessionParent(wire.id, wire.parent_session_id, wire.labels);
-  return {
-    id: wire.id,
-    object: "conversation",
-    title: wire.title ?? null,
-    created_at: wire.created_at,
-    updated_at: wire.updated_at ?? wire.created_at,
-    labels: wire.labels ?? {},
-    permission_level: wire.permission_level ?? null,
-    owner: wire.owner ?? null,
-    runner_id: wire.runner_id ?? null,
-    host_id: wire.host_id ?? null,
-    workspace: wire.workspace ?? null,
-    agent_id: wire.agent_id,
-    agent_name: wire.agent_name ?? null,
-    pending_elicitations_count: wire.pending_elicitations_count ?? 0,
-    status: wire.status ?? "idle",
-    runner_online: wire.runner_online ?? undefined,
-    host_online: wire.host_online ?? undefined,
-    git_branch: wire.git_branch ?? null,
-    archived: wire.archived ?? false,
-  };
 }
 
 export async function fetchConversationsPage({
@@ -516,9 +701,11 @@ export async function fetchConversationsPage({
   signal: requestSignal,
   limit = sidebarConfig.sessionPageSize,
   sortBy = "updated_at",
+  searchScope = "all",
 }: {
   after?: string;
   searchQuery: string;
+  searchScope?: SessionSearchScope;
   includeArchived: boolean;
   project?: string;
   visibility?: "mine" | "shared" | "archived";
@@ -533,9 +720,11 @@ export async function fetchConversationsPage({
     sort_by: sortBy,
     limit: String(limit),
     visibility: visibility ?? "all",
+    ...(!searchQuery ? { expand_families: "true" } : {}),
   });
   if (after) params.set("after", after);
   if (searchQuery) params.set("search_query", searchQuery);
+  if (searchQuery && searchScope !== "all") params.set("search_scope", searchScope);
   // Only request archived rows when the toggle is on, so the default
   // sidebar never pays to fetch them. The server excludes archived
   // sessions unless include_archived=true.
@@ -545,16 +734,49 @@ export async function fetchConversationsPage({
   // query key (which drops `project`) and the cache-membership check. This
   // list never requests the server's "unfiled" (`project=`) slice.
   if (project) params.set("project", project);
-  // Bound search fetches with a client-side deadline (see
-  // SEARCH_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
-  // hang, and the palette shows "Searching…" for the whole in-flight window.
-  // Plain list pagination is indexed/fast, so it keeps no timeout.
-  const signal = searchQuery ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) : requestSignal;
-  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own, shorter-than-server timeout
+  // (terminal on expiry, so the abort re-raises untouched); plain list
+  // pagination layers the list deadline on the query's cancellation signal and
+  // retries a timeout like any other transient failure.
+  const url = `/v1/sessions?${params.toString()}`;
+  const readMarker = muteReadMarker();
+  // Taken before the request, so a stream report that arrives while it is in flight can
+  // be told apart from the state this response describes.
+  const sinceOrder = currentPendingOrder();
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own timeout (terminal on expiry);
+  // plain list pagination layers the list deadline on the query's cancellation
+  // signal and converts an expiry into a retryable gateway-timeout error.
+  let res: Response;
+  try {
+    res = await authenticatedFetch(url, {
+      signal: searchQuery
+        ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS)
+        : listDeadlineSignal(requestSignal),
+    });
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
-  const page = (await res.json()) as ConversationsPage;
+  // The deadline signal also governs the body stream; a mid-body expiry is
+  // converted the same way as the headers.
+  let wirePage: ConversationsPage;
+  try {
+    wirePage = (await res.json()) as ConversationsPage;
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
+  // Main list reads preserve newer streamed pending fields; pinned and project-folder reads are not guarded.
+  const page = keepNewerPendingState(wirePage, sinceOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
   // modal-host pick (`resolveModalHost`, latched on this query's first settle)
@@ -578,8 +800,10 @@ export async function fetchConversationsPage({
       queryClient,
       visibility,
     ),
+    readMarker,
     !includeArchived && visibility !== "archived",
     page,
+    project,
   );
 }
 
@@ -606,6 +830,38 @@ export async function fetchConversationsPage({
 // none of which are the user "open the list" action. A module-scoped flag times
 // exactly one fetch regardless of observer count, then stays latched.
 let initialListLoadTimed = false;
+
+/**
+ * Keep the newer pending state of rows a list read returned.
+ *
+ * A list read can finish after a stream frame that changed a row it also read, and
+ * then restore the older count. A stream report keeps its place over the read only
+ * when it arrived after the read started and carries a newer revision. A report from
+ * before the read started loses, so a server that reset its revisions still wins.
+ *
+ * @param page - The page a list read just returned.
+ * @param sinceOrder - The stream order taken when the read started.
+ * @returns The page, with rows' pending fields replaced where a newer stream report exists.
+ */
+export function keepNewerPendingState(
+  page: ConversationsPage,
+  sinceOrder: number,
+): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const fetchedRevision = row.pending_elicitations_revision;
+    if (fetchedRevision === undefined) return row;
+    const streamed = streamPendingStateSince(row.id, sinceOrder);
+    if (streamed === undefined || streamed.revision <= fetchedRevision) return row;
+    changed = true;
+    return {
+      ...row,
+      pending_elicitations_count: streamed.count,
+      pending_elicitations_revision: streamed.revision,
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
 
 export async function timeInitialConversationLoad(
   pageParam: unknown,
@@ -663,7 +919,9 @@ export function useConversations(
           : ["conversations", searchQuery, includeArchived];
   const query = useInfiniteQuery({
     queryKey,
-    queryFn: async ({ pageParam }) => {
+    // `signal` aborts a superseded or unmounted list fetch and its remaining page
+    // walk. Searches keep their own timeout signal instead (fetchConversationsPage).
+    queryFn: async ({ pageParam, signal }) => {
       const fetchPage = () =>
         fetchConversationsPage({
           after: pageParam as string | undefined,
@@ -674,6 +932,7 @@ export function useConversations(
           queryClient,
           limit: sessionPageSize,
           sortBy,
+          signal,
         });
       return timeInitialConversationLoad(pageParam, visibility, fetchPage);
     },
@@ -695,13 +954,11 @@ export function useConversations(
         }
       : {}),
     // A client-side search timeout is terminal — retrying would just re-arm the
-    // same slow request (default 3×) and prolong the spinner. Any other failure
-    // keeps React Query's default retry behaviour.
+    // same slow request (default 3×) and prolong the spinner.
     // A stale cursor is terminal for that page param too: the row it names is
     // gone, so a retry reissues the same doomed cursor. The restart below
     // recovers it instead.
-    retry: (failureCount, error) =>
-      !isAbortTimeout(error) && !isStaleCursorError(error) && failureCount < 3,
+    retry: retryListFetch,
     refetchInterval: options.snapshot
       ? false
       : (options.refreshIntervalMs ??
@@ -723,6 +980,45 @@ export function useConversations(
   });
   // A session deleted between two scroll pages kills the cursor; reload the
   // list from page 1 rather than replacing the sidebar with the raw 400.
+  useRestartOnStaleCursor(queryKey);
+  return query;
+}
+
+/**
+ * One palette search group; keyed outside `["conversations"]`, which patches rows
+ * live. Dropped once unobserved, so a later search never shows a stale row.
+ * Matches archived sessions too unless ``includeArchived`` is false.
+ */
+export function useSessionSearch(
+  searchQuery: string,
+  searchScope: SessionSearchScope,
+  {
+    enabled = true,
+    limit = 10,
+    includeArchived = true,
+  }: { enabled?: boolean; limit?: number; includeArchived?: boolean } = {},
+) {
+  const queryClient = useQueryClient();
+  const queryKey = ["session-search", searchQuery, searchScope, limit, includeArchived];
+  const query = useInfiniteQuery({
+    queryKey,
+    queryFn: ({ pageParam }) =>
+      fetchConversationsPage({
+        after: pageParam,
+        searchQuery,
+        searchScope,
+        includeArchived,
+        queryClient,
+        limit,
+      }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) =>
+      lastPage.has_more ? (lastPage.last_id ?? undefined) : undefined,
+    staleTime: 0,
+    gcTime: 0,
+    retry: retryListFetch,
+    enabled: enabled && searchQuery !== "",
+  });
   useRestartOnStaleCursor(queryKey);
   return query;
 }
@@ -907,21 +1203,53 @@ export function useRenameConversation() {
 interface ArchiveListsSnapshot {
   lists: [readonly unknown[], ConversationsInfiniteData | undefined][];
   pinned: PinnedConversationsResult | undefined;
+  family: boolean;
+  /** The archived sessions' own fetched rows, such as the sidebar's open-session row. */
+  backfill: [string, Conversation | null | undefined][];
 }
 
-function snapshotArchiveLists(queryClient: QueryClient): ArchiveListsSnapshot {
+function snapshotArchiveLists(
+  queryClient: QueryClient,
+  ids: readonly string[],
+): ArchiveListsSnapshot {
   return {
+    family: ids.some((id) => !!findCachedConversationRow(queryClient, id)?.family),
     lists: [
       ...queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: ["conversations"] }),
       ...queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: ["project-sessions"] }),
     ],
     pinned: queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY),
+    backfill: ids.map((id) => [
+      id,
+      queryClient.getQueryData<Conversation | null>(["conversation-backfill", id]),
+    ]),
   };
 }
 
 function restoreArchiveLists(queryClient: QueryClient, snapshot: ArchiveListsSnapshot): void {
   for (const [key, data] of snapshot.lists) queryClient.setQueryData(key, data);
   queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, snapshot.pinned);
+  for (const [id, row] of snapshot.backfill) restoreOpenSessionRow(queryClient, id, row);
+}
+
+/**
+ * Put back a fetched open-session row that a failed write overlaid. A removal
+ * that landed meanwhile sticks: a local delete or leave drops the entry, and a
+ * remote one (`SessionUpdatesProvider`) leaves it `null`.
+ *
+ * @param queryClient - The app QueryClient.
+ * @param id - Session whose `["conversation-backfill", id]` row to restore.
+ * @param row - The row snapshotted before the write.
+ */
+function restoreOpenSessionRow(
+  queryClient: QueryClient,
+  id: string,
+  row: Conversation | null | undefined,
+): void {
+  const key = ["conversation-backfill", id];
+  if (row && queryClient.getQueryData<Conversation | null>(key)) {
+    queryClient.setQueryData<Conversation | null>(key, row);
+  }
 }
 
 /**
@@ -943,10 +1271,15 @@ async function paintConversationsArchived(
   await Promise.all([
     queryClient.cancelQueries({ queryKey: ["conversations"] }),
     queryClient.cancelQueries({ queryKey: ["project-sessions"] }),
+    queryClient.cancelQueries({ queryKey: PINNED_CONVERSATIONS_KEY }),
+    // Cancelling a first fetch would leave the row empty with nothing to refetch it.
+    ...ids
+      .filter((id) => queryClient.getQueryData(["conversation-backfill", id]) !== undefined)
+      .map((id) => queryClient.cancelQueries({ queryKey: ["conversation-backfill", id] })),
   ]);
   const marked = archived ? markSessionsArchiving(ids) : undefined;
   if (!archived) unmarkSessionsArchiving(ids);
-  const snapshot = snapshotArchiveLists(queryClient);
+  const snapshot = snapshotArchiveLists(queryClient, ids);
   for (const id of ids) overlayArchivedIntoCaches(queryClient, id, archived);
   if (archived) dropFromPinnedCache(queryClient, ids);
   return { snapshot, marked };
@@ -988,9 +1321,12 @@ export function useArchiveConversation() {
       queryClient.setQueryData<Session>(["session", updated.id], (old) =>
         old ? { ...old, archived } : old,
       );
+      settleUpdatedAtIntoCaches(queryClient, updated.id, updated.updated_at);
+      settleOpenSessionRow(queryClient, updated.id, { archived });
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, [updated.id]);
       }
+      if (context?.snapshot.family) invalidateFamilyLists(queryClient);
       // Archiving/unarchiving the last (or first) non-archived member of a
       // project removes/restores it from the server's project list, and adds
       // or drops it from that project folder's own paginated list. These read
@@ -1045,10 +1381,7 @@ function reapplyLiveSessionTombstones(queryClient: QueryClient): void {
 }
 
 /** Every cached list touched by an optimistic delete, as it was before. */
-interface DeletedListsSnapshot {
-  lists: [readonly unknown[], ConversationsInfiniteData | undefined][];
-  pinned: PinnedConversationsResult | undefined;
-}
+type DeletedListsSnapshot = ArchiveListsSnapshot;
 
 /**
  * Paint a delete before the server confirms it: hide the sessions from
@@ -1069,14 +1402,9 @@ async function paintConversationsDeleted(
   await Promise.all([
     queryClient.cancelQueries({ queryKey: ["conversations"] }),
     queryClient.cancelQueries({ queryKey: ["project-sessions"] }),
+    queryClient.cancelQueries({ queryKey: PINNED_CONVERSATIONS_KEY }),
   ]);
-  const snapshot: DeletedListsSnapshot = {
-    lists: [
-      ...queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: ["conversations"] }),
-      ...queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: ["project-sessions"] }),
-    ],
-    pinned: queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY),
-  };
+  const snapshot = snapshotArchiveLists(queryClient, ids);
   removeConversationsFromLists(queryClient, new Set(ids));
   return snapshot;
 }
@@ -1121,12 +1449,17 @@ function restoreDeletedConversations(
  * @param queryClient - The app QueryClient.
  * @param ids - Conversation ids the server confirmed deleted.
  */
-function finalizeDeletedConversations(queryClient: QueryClient, ids: readonly string[]): void {
+function finalizeDeletedConversations(
+  queryClient: QueryClient,
+  ids: readonly string[],
+  snapshot?: DeletedListsSnapshot,
+): void {
   for (const id of ids) {
     queryClient.removeQueries({ queryKey: ["conversation-backfill", id] });
     queryClient.removeQueries({ queryKey: ["session", id] });
   }
   expireSessionsDeleting([...ids]);
+  if (snapshot?.family) invalidateFamilyLists(queryClient);
   // Deleting the last member of a project empties it, so refresh the
   // project list to drop the now-empty folder. Unlike the conversations
   // list, /v1/sessions/projects reads the DB directly (no search-index
@@ -1219,8 +1552,8 @@ export function useStopAndDeleteConversation() {
       // only hint for what to do next.
       showToast(deleteFailedToast(context?.label, err), { duration: 0 });
     },
-    onSuccess: (_data, { id }) => {
-      finalizeDeletedConversations(queryClient, [id]);
+    onSuccess: (_data, { id }, context) => {
+      finalizeDeletedConversations(queryClient, [id], context?.snapshot);
     },
   });
 }
@@ -1248,6 +1581,9 @@ export function useLeaveSession() {
     mutationFn: ({ id, viewerId }: { id: string; viewerId: string }) =>
       revokePermission(id, viewerId),
     onSuccess: (_data, { id }) => {
+      // The left session may still be readable by link, so no removed frame is
+      // guaranteed; stop the keep-alive from re-injecting it.
+      unmarkRecentlyCreated(id);
       const ids = new Set([id]);
       for (const queryKey of [["conversations"], ["project-sessions"]]) {
         for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
@@ -1358,8 +1694,10 @@ export function useBulkArchiveConversations() {
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, ids);
       }
+      for (const id of ids) settleOpenSessionRow(queryClient, id, { archived });
     },
-    onSettled: () => {
+    onSettled: (_data, _error, _variables, context) => {
+      if (context?.snapshot.family) invalidateFamilyLists(queryClient);
       // Project caches read the DB directly (no search-index lag), so unlike
       // ["conversations"] they can be refreshed on every settle without
       // racing the reindex and resurrecting an archived row.
@@ -1453,6 +1791,7 @@ export async function undoArchiveConversations(
       );
     }
   } finally {
+    if (conversations.some((row) => row.family)) invalidateFamilyLists(queryClient);
     void queryClient.invalidateQueries({ queryKey: ["projects"] });
     void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
     void queryClient.invalidateQueries({ queryKey: ARCHIVED_PROJECT_NAMES_KEY });
@@ -1509,8 +1848,8 @@ export function useBulkDeleteConversations() {
       return { succeeded, failed };
     },
     onMutate: ({ ids }) => paintConversationsDeleted(queryClient, ids),
-    onSuccess: (_data, { ids }) => {
-      finalizeDeletedConversations(queryClient, ids);
+    onSuccess: (_data, { ids }, context) => {
+      finalizeDeletedConversations(queryClient, ids, context);
     },
     onError: (error, { ids }, snapshot) => {
       // Partial failure: the sessions that did delete stay gone; the rest
@@ -1519,7 +1858,7 @@ export function useBulkDeleteConversations() {
       const failed = bulk ? bulk.failed : [...ids];
       const succeeded = bulk ? bulk.succeeded : [];
       restoreDeletedConversations(queryClient, snapshot, failed, succeeded);
-      if (succeeded.length > 0) finalizeDeletedConversations(queryClient, succeeded);
+      if (succeeded.length > 0) finalizeDeletedConversations(queryClient, succeeded, snapshot);
       showToast(
         failed.length === 1
           ? "Couldn't delete 1 session — it's back in the sidebar."
@@ -1610,8 +1949,8 @@ export { PINNED_LABEL_KEY };
 export const PINNED_CONVERSATIONS_KEY = ["pinned-conversations"] as const;
 
 /**
- * Result of the pinned-session query. `conversations` is the viewer's pinned
- * sessions; `filterHonored` says whether the server actually applied the
+ * Result of the pinned-session query. `conversations` includes authorized
+ * family context; `filterHonored` says whether the server actually applied the
  * `?pinned=true` filter (see {@link fetchPinnedConversations}).
  */
 export interface PinnedConversationsResult {
@@ -1626,6 +1965,17 @@ export interface PinnedConversationsResult {
    */
   filterHonored: boolean;
   filterHonoredByScope?: { mine: boolean; shared?: boolean };
+  /**
+   * True when at least one requested scope failed (its fetch errored or blew
+   * its deadline). The rows from the scope that succeeded are still returned —
+   * a failed scope is never reported as an empty pin list. Consumers that
+   * act on the whole set destructively (the one-time localStorage pin
+   * migration, pin reorder) must stay inert while this is set, and the query
+   * keeps refetching until a complete result lands. Absent on a fully
+   * successful result; when every requested scope fails, the promise rejects
+   * instead so the query's retry policy and error UI apply.
+   */
+  partial?: boolean;
 }
 
 /**
@@ -1634,7 +1984,7 @@ export interface PinnedConversationsResult {
  * window. Pins now live on the server (a session label) so they follow the
  * user across devices; this query is the source of truth for which sessions
  * are pinned and supplies the rows for any pin that sits outside the loaded
- * list. Each enabled scope fetches one page bounded by the configured pin cap.
+ * list. Family members can fill a page, so each scope follows all pinned pages.
  *
  * A pre-upgrade server doesn't know the `pinned` param and silently ignores
  * it (FastAPI drops unknown query params), returning an ordinary session page.
@@ -1653,11 +2003,46 @@ async function fetchPinnedScope(
     limit: String(limit),
     visibility,
     pinned: "true",
+    expand_families: "true",
   });
-  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`);
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  const rows = applySessionTombstones((await res.json()) as ConversationsPage, true).data;
-  const conversations = rows.filter((c) => c.labels?.[PINNED_LABEL_KEY] != null);
+  const byId = new Map<string, Conversation>();
+  let after: string | undefined;
+  for (;;) {
+    if (after) params.set("after", after);
+    // Each page advances the raw session cursor, including members of large
+    // families. Bounded by the list deadline like the sidebar's pages (see
+    // LIST_FETCH_TIMEOUT_MS) — an unbounded pin page would stall the whole
+    // pinned query.
+    const readMarker = muteReadMarker();
+    let wirePage: ConversationsPage;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+        signal: listDeadlineSignal(),
+      });
+      // eslint-disable-next-line no-await-in-loop
+      if (!res.ok) throw await apiErrorFromResponse(res);
+      // eslint-disable-next-line no-await-in-loop
+      wirePage = (await res.json()) as ConversationsPage;
+    } catch (error) {
+      rethrowListTimeout(error, true);
+      throw error;
+    }
+    const page = applySessionTombstones(wirePage, readMarker, true);
+    for (const row of page.data) byId.set(row.id, row);
+    if (
+      !page.has_more ||
+      !page.last_id ||
+      page.last_id === after ||
+      page.data.some((row) => row.labels?.[PINNED_LABEL_KEY] == null && !row.family)
+    )
+      break;
+    after = page.last_id;
+  }
+  const rows = [...byId.values()];
+  const conversations = rows.filter(
+    (c) => c.labels?.[PINNED_LABEL_KEY] != null || c.family?.pinned,
+  );
   // Honored iff the server returned nothing, or everything it returned is
   // actually pinned. An old server returns unfiltered rows (none pinned), so a
   // non-empty raw page with fewer pinned rows means the filter was ignored.
@@ -1672,7 +2057,9 @@ async function fetchPinnedScope(
   // (not cleared) — so no pin is lost even in this corner. Closing the window
   // fully would need a server capability flag; deferred since pins haven't
   // shipped yet.
-  const filterHonored = rows.length === 0 || conversations.length === rows.length;
+  const filterHonored =
+    rows.length === 0 ||
+    rows.every((row) => row.labels?.[PINNED_LABEL_KEY] != null || !!row.family);
   // Keep ownership-dependent filtering in the reactive query selector.
   return { conversations, filterHonored };
 }
@@ -1681,24 +2068,49 @@ export async function fetchPinnedConversations(
   sharedEnabled = true,
   limit = sidebarConfig.pinCap,
 ): Promise<PinnedConversationsResult> {
-  const [mine, shared] = await Promise.all([
+  // The scopes settle independently: one slow or failed scope must not hide or
+  // delay the other scope's pins. A rejected scope's rows are unknown — never
+  // an empty pin list — so the surviving scope's rows are returned with
+  // `partial: true`. Only when every requested scope fails does this reject,
+  // leaving the query's retry policy and error state in charge.
+  const [mineSettled, sharedSettled] = await Promise.allSettled([
     fetchPinnedScope("mine", limit),
     sharedEnabled ? fetchPinnedScope("shared", limit) : Promise.resolve(undefined),
   ]);
+  // Nothing succeeded — reject with the mine scope's failure (the shared scope's,
+  // if any, is equally terminal).
+  if (
+    mineSettled.status === "rejected" &&
+    (sharedSettled.status === "rejected" || !sharedEnabled)
+  ) {
+    throw mineSettled.reason;
+  }
+  const mine = mineSettled.status === "fulfilled" ? mineSettled.value : undefined;
+  const shared = sharedSettled.status === "fulfilled" ? sharedSettled.value : undefined;
+  const partial = mine === undefined || (sharedEnabled && shared === undefined);
   const byId = new Map(
-    [...mine.conversations, ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
+    [...(mine?.conversations ?? []), ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
   );
   return {
     conversations: [...byId.values()].sort(
       (a, b) =>
-        Number(b.labels[PINNED_LABEL_KEY]) - Number(a.labels[PINNED_LABEL_KEY]) ||
+        Number(b.family?.pinned_at ?? b.labels[PINNED_LABEL_KEY] ?? 0) -
+          Number(a.family?.pinned_at ?? a.labels[PINNED_LABEL_KEY] ?? 0) ||
         b.id.localeCompare(a.id),
     ),
-    filterHonored: mine.filterHonored && (shared?.filterHonored ?? true),
+    // `filterHonored` means "the server applies the pinned filter" — a
+    // capability question, not a completeness one — so it is computed from the
+    // scopes that answered and assumed for a scope that failed (the caller
+    // gates the destructive localStorage migration and pin reorder on
+    // `partial` instead; a genuinely old server shows up in the scopes that
+    // DID answer).
+    filterHonored:
+      (mine?.filterHonored ?? true) && (sharedEnabled ? (shared?.filterHonored ?? true) : true),
     filterHonoredByScope: {
-      mine: mine.filterHonored,
-      ...(shared ? { shared: shared.filterHonored } : {}),
+      mine: mine?.filterHonored ?? true,
+      ...(sharedEnabled ? { shared: shared?.filterHonored ?? true } : {}),
     },
+    ...(partial ? { partial: true } : {}),
   };
 }
 
@@ -1707,6 +2119,7 @@ export function usePinnedConversations(sharedEnabled = true, limit = sidebarConf
   const viewerId = useViewerId();
   const query = useQuery<PinnedConversationsResult>({
     queryKey: PINNED_CONVERSATIONS_KEY,
+    retry: retryListFetch,
     queryFn: () => fetchPinnedConversations(sharedEnabled, limit),
     select: (data) =>
       sharedEnabled
@@ -1716,6 +2129,10 @@ export function usePinnedConversations(sharedEnabled = true, limit = sidebarConf
             conversations: filterSessionScope(data.conversations, "mine", viewerId),
           },
     staleTime: 30_000,
+    // A partial result is a success with a scope missing, so the retry policy
+    // never ran for the failed scope — keep refetching (briefly paused) until
+    // the full set lands, instead of silently hiding that scope's pins.
+    refetchInterval: (q) => (q.state.data?.partial ? 5_000 : false),
   });
   const { refetch } = query;
   const previousSharedEnabled = useRef(sharedEnabled);
@@ -1761,14 +2178,7 @@ function findCachedConversationRow(queryClient: QueryClient, id: string): Conver
     queryClient
       .getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)
       ?.conversations.find((c) => c.id === id) ??
-    queryClient
-      .getQueriesData<ConversationsInfiniteData>({ queryKey: ["conversations"] })
-      .flatMap(([, data]) => data?.pages.flatMap((p) => p.data) ?? [])
-      .find((c) => c.id === id) ??
-    queryClient
-      .getQueriesData<ConversationsInfiniteData>({ queryKey: ["project-sessions"] })
-      .flatMap(([, data]) => data?.pages.flatMap((p) => p.data) ?? [])
-      .find((c) => c.id === id) ??
+    findCachedListRow(queryClient, id) ??
     queryClient.getQueryData<Conversation | null>(["conversation-backfill", id]) ??
     cachedSessionRow(queryClient, id)
   );
@@ -1776,18 +2186,13 @@ function findCachedConversationRow(queryClient: QueryClient, id: string): Conver
 
 function cachedSessionRow(queryClient: QueryClient, id: string): Conversation | undefined {
   const session = queryClient.getQueryData<Session>(["session", id]);
-  if (!session) return undefined;
-  return {
-    id,
-    object: "conversation",
-    title: session.title,
-    created_at: session.createdAt,
-    updated_at: session.createdAt,
-    labels: session.labels ?? {},
-    permission_level: session.permissionLevel,
-    agent_id: session.agentId,
-    archived: session.archived,
-  };
+  return session ? conversationRowFromSession(session) : undefined;
+}
+
+function invalidateFamilyLists(queryClient: QueryClient) {
+  for (const queryKey of [["conversations"], ["project-sessions"], PINNED_CONVERSATIONS_KEY]) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
 }
 
 // Pin, unpin, and reorder writes share a mutation key, and a new one is refused
@@ -1804,31 +2209,7 @@ function refuseOverlappingPinWrite(queryClient: QueryClient) {
 
 // Restore only the pin label across rendered caches (each row's own copy).
 function restorePinLabelInCaches(queryClient: QueryClient, id: string, pin: string | undefined) {
-  const withPin = (labels: Record<string, string> | undefined) => {
-    const rest = Object.fromEntries(
-      Object.entries(labels ?? {}).filter(([k]) => k !== PINNED_LABEL_KEY),
-    );
-    return pin === undefined ? rest : { ...rest, [PINNED_LABEL_KEY]: pin };
-  };
-  for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
-    queryKey: ["conversations"],
-  })) {
-    const row = data?.pages.flatMap((p) => p.data).find((c) => c.id === id);
-    if (!row) continue;
-    const { data: next } = mergeItemsIntoPages(
-      data,
-      new Map([[id, { id, labels: withPin(row.labels) } satisfies SessionListWireItem]]),
-      filtersFromConversationQueryKey(key),
-      undefined,
-    );
-    if (next !== data) queryClient.setQueryData(key, next);
-  }
-  queryClient.setQueryData<Conversation | null>(["conversation-backfill", id], (old) =>
-    old ? { ...old, labels: withPin(old.labels) } : old,
-  );
-  queryClient.setQueryData<Session>(["session", id], (old) =>
-    old ? { ...old, labels: withPin(old.labels) } : old,
-  );
+  overlayLabelIntoCaches(queryClient, id, PINNED_LABEL_KEY, pin);
 }
 
 // Apply a pin/unpin to every cache that renders the row. `labels` is the
@@ -1854,7 +2235,6 @@ function patchPinnedCaches(
       data,
       itemsById,
       filtersFromConversationQueryKey(key),
-      undefined,
     );
     if (next !== data) queryClient.setQueryData(key, next);
   }
@@ -1976,6 +2356,7 @@ export function useTogglePinnedConversation() {
         queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
       const pinIds = new Set([
         ...(cachedPins?.conversations
+          .filter(isPinOrderUnit)
           .filter((row) => includeShared || sessionVisibility(row, viewerId) === "mine")
           .map((row) => row.id) ?? []),
         ...readPinnedConversationIds().filter((pinId) => {
@@ -1994,22 +2375,39 @@ export function useTogglePinnedConversation() {
       const labels: Record<string, string> = pinned
         ? { ...base, [PINNED_LABEL_KEY]: String(pinnedAt ?? Date.now()) }
         : Object.fromEntries(Object.entries(base).filter(([k]) => k !== PINNED_LABEL_KEY));
-      patch(id, labels, pinned);
+      if (!existing?.family) patch(id, labels, pinned);
       return { prevPinned, prevPin: base[PINNED_LABEL_KEY] };
     },
     onError: (_err, { id, pinned }, ctx) => {
       // No context: `onMutate` refused the write and already said why.
       if (!ctx) return;
-      // Roll back only the pin key (other labels may have changed meanwhile),
-      // then restore the pinned section's own snapshot.
+      // Restore this row's pin and membership without reverting other preferences.
       restorePinLabelInCaches(queryClient, id, ctx.prevPin);
       if (ctx.prevPinned !== undefined) {
-        queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, ctx.prevPinned);
+        const previousPinned = ctx.prevPinned;
+        const previousIndex = previousPinned.conversations.findIndex((row) => row.id === id);
+        const previousRow = previousPinned.conversations[previousIndex];
+        const restoredRow = findRow(id) ?? previousRow;
+        queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, (current) => {
+          const conversations = (current?.conversations ?? []).filter((row) => row.id !== id);
+          if (previousRow && restoredRow) {
+            conversations.splice(Math.min(previousIndex, conversations.length), 0, restoredRow);
+          }
+          return {
+            filterHonored: current?.filterHonored ?? previousPinned.filterHonored,
+            conversations,
+          };
+        });
       }
       // The row snaps back, so say why (e.g. an Undo re-pin that didn't save).
       showToast(pinned ? "Couldn't pin the session." : "Couldn't unpin the session.");
     },
     onSuccess: (updated, { pinned }) => {
+      if (updated.family || findRow(updated.id)?.family) {
+        invalidateFamilyLists(queryClient);
+        return;
+      }
+
       // No `markConversationSeen` here: a pin PATCH writes only the label row,
       // never conversations.updated_at (unlike rename/archive/move, which bump
       // it and need the anchor to suppress that self-bump). Anchoring here would
@@ -2093,6 +2491,110 @@ export function useReorderPinnedConversations() {
       if (results.some((r) => r.status === "rejected")) {
         showToast("Couldn't save the pinned order.");
       }
+      if (writes.some(({ id }) => findCachedConversationRow(queryClient, id)?.family)) {
+        invalidateFamilyLists(queryClient);
+      }
+    },
+  });
+}
+
+// ── Mute hooks ────────────────────────────────────────────────────────────────
+
+/**
+ * Set or clear one label on every cached copy of a session row, leaving its
+ * other labels as each cache has them.
+ */
+function overlayLabelIntoCaches(
+  queryClient: QueryClient,
+  id: string,
+  key: string,
+  value: string | undefined,
+) {
+  const withLabel = (labels: Record<string, string> | undefined) => {
+    const rest = Object.fromEntries(Object.entries(labels ?? {}).filter(([k]) => k !== key));
+    return value === undefined ? rest : { ...rest, [key]: value };
+  };
+  for (const [listKey, filtersOf] of [
+    [["conversations"], filtersFromConversationQueryKey],
+    [["project-sessions"], filtersFromProjectQueryKey],
+  ] as const) {
+    for (const [cacheKey, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+      queryKey: listKey,
+    })) {
+      const row = data?.pages.flatMap((page) => page.data).find((c) => c.id === id);
+      if (!row) continue;
+      const { data: next } = mergeItemsIntoPages(
+        data,
+        new Map([[id, { id, labels: withLabel(row.labels) } satisfies SessionListWireItem]]),
+        filtersOf(cacheKey),
+      );
+      if (next !== data) queryClient.setQueryData(cacheKey, next);
+    }
+  }
+  queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, (old) =>
+    old
+      ? {
+          ...old,
+          conversations: old.conversations.map((c) =>
+            c.id === id ? { ...c, labels: withLabel(c.labels) } : c,
+          ),
+        }
+      : old,
+  );
+  queryClient.setQueryData<Conversation | null>(["conversation-backfill", id], (old) =>
+    old ? { ...old, labels: withLabel(old.labels) } : old,
+  );
+  queryClient.setQueryData<Session>(["session", id], (old) =>
+    old ? { ...old, labels: withLabel(old.labels) } : old,
+  );
+}
+
+/**
+ * Mute / unmute a session for the viewer via `PATCH /v1/sessions/{id}` (the
+ * `omnigent.muted` label; an empty value deletes it). The preference is
+ * recorded in the mute store (see `@/lib/sessionMute`) and painted into the
+ * cached rows; a failed save restores the previous preference. Like a pin, the
+ * write leaves `updated_at` alone, so it never changes the row's read state.
+ */
+export function useSetConversationMuted() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ id, muted }: { id: string; muted: boolean }) => {
+      const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ labels: { [MUTED_LABEL_KEY]: muted ? "1" : "" } }),
+      });
+      if (!res.ok) throw await apiErrorFromResponse(res);
+      return (await res.json()) as { labels?: Record<string, string> };
+    },
+    onMutate: ({ id, muted }) => {
+      const previous = isSessionMuted({
+        id,
+        labels: findCachedConversationRow(queryClient, id)?.labels,
+      });
+      // Serialize each session's writes so a rollback restores a saved value.
+      if (!beginMuteSave(id, muted)) {
+        const message = "Still saving. Try again in a moment.";
+        showToast(message);
+        throw new Error(message);
+      }
+      overlayLabelIntoCaches(queryClient, id, MUTED_LABEL_KEY, muted ? "1" : undefined);
+      return { previous };
+    },
+    onError: (_err, { muted }, ctx) => {
+      // No context: `onMutate` refused the write and already said why.
+      if (!ctx) return;
+      showToast(muted ? "Couldn't mute the session." : "Couldn't unmute the session.");
+    },
+    onSettled: (saved, error, { id, muted }, ctx) => {
+      if (!ctx) return;
+      // A failure restores the previous value; otherwise the server's echo wins.
+      let value = muted;
+      if (error) value = ctx.previous;
+      else if (saved?.labels) value = !!saved.labels[MUTED_LABEL_KEY];
+      settleMuteSave(id, value);
+      overlayLabelIntoCaches(queryClient, id, MUTED_LABEL_KEY, value ? "1" : undefined);
     },
   });
 }
@@ -2103,6 +2605,12 @@ export function useReorderPinnedConversations() {
 // module (see sessionListCache) so the cache membership checks can read it
 // without a value import cycle; re-exported here for the existing consumers.
 export { PROJECT_LABEL_KEY };
+
+/** Whether automations are enabled for the caller; false while server info loads. */
+export function useAutomationsEnabled(): boolean {
+  const serverInfo = useServerInfo();
+  return serverInfo !== "loading" && serverInfo.automations_enabled !== false;
+}
 
 /**
  * A sidebar project folder. During the label→first-class transition a folder
@@ -2118,6 +2626,8 @@ export interface ProjectSummary {
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
+  /** Whether the viewer muted every session in the project (`config.muted`). */
+  muted?: boolean;
 }
 
 /**
@@ -2125,7 +2635,10 @@ export interface ProjectSummary {
  * dual-reads first-class projects (with id, incl. empty ones) and legacy
  * label-projects (id=null), unioned by name and sorted.
  */
-export function useProjects() {
+export function useProjects({
+  enabled = true,
+  subscribed = true,
+}: { enabled?: boolean; subscribed?: boolean } = {}) {
   return useQuery<ProjectSummary[]>({
     queryKey: ["projects"],
     queryFn: async ({ signal }) => {
@@ -2134,7 +2647,22 @@ export function useProjects() {
       return (await res.json()) as ProjectSummary[];
     },
     staleTime: 30_000,
+    // A `projects_changed` push reaches only the updates streams on the replica
+    // that handled the write, so this poll picks up projects made elsewhere.
+    refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
+    enabled,
+    subscribed,
   });
+}
+
+/** Feed the viewer's muted projects to the mute store every mute check reads. */
+export function useSyncMutedProjects(): void {
+  const { data } = useProjects();
+  const viewerId = useViewerId();
+  useEffect(() => {
+    // Mounted at the app root, so an unexpected reply must not throw.
+    if (Array.isArray(data)) setMutedProjects(data, viewerId);
+  }, [data, viewerId]);
 }
 
 /**
@@ -2150,8 +2678,10 @@ export function useProjects() {
  * collect the distinct `omni_project` labels present on archived rows.
  *
  * Exported for direct unit testing.
+ *
+ * @param signal - Aborts the walk, e.g. when a newer reconcile supersedes it.
  */
-export async function fetchAllArchivedProjectNames(): Promise<string[]> {
+export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promise<string[]> {
   const names = new Set<string>();
   // First-class memberships to resolve to names once the scan is done.
   const memberProjectIds = new Set<string>();
@@ -2169,7 +2699,7 @@ export async function fetchAllArchivedProjectNames(): Promise<string[]> {
     // Sequential by necessity: each page's request needs the previous page's
     // cursor (`after`), so these awaits can't be parallelized.
     // eslint-disable-next-line no-await-in-loop
-    const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`);
+    const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     // eslint-disable-next-line no-await-in-loop
     const page = (await res.json()) as ConversationsPage;
@@ -2210,7 +2740,7 @@ export async function fetchAllArchivedProjectNames(): Promise<string[]> {
 export function useArchivedProjectNames() {
   return useQuery<string[]>({
     queryKey: ARCHIVED_PROJECT_NAMES_KEY,
-    queryFn: fetchAllArchivedProjectNames,
+    queryFn: ({ signal }) => fetchAllArchivedProjectNames(signal),
     staleTime: 60_000,
   });
 }
@@ -2244,6 +2774,22 @@ export async function resolveOrCreateProjectId(name: string): Promise<string> {
 }
 
 /**
+ * {@link resolveOrCreateProjectId}, then refresh the cached project list so
+ * pickers and the sidebar show a project it just created.
+ */
+export function useResolveOrCreateProjectId(): (name: string) => Promise<string> {
+  const queryClient = useQueryClient();
+  return useCallback(
+    async (name: string) => {
+      const id = await resolveOrCreateProjectId(name);
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      return id;
+    },
+    [queryClient],
+  );
+}
+
+/**
  * File a session into a project (by name) or unfile it (`project === ""`), via
  * the first-class `project_id` membership on `PATCH /v1/sessions/{id}`. A
  * non-empty name is resolved to its project id (creating the row on demand for
@@ -2270,6 +2816,118 @@ export async function moveConversationToProject(
   });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return (await res.json()) as Conversation;
+}
+
+/** Move one session while shielding its optimistic membership from stale frames. */
+export function useMoveToNest() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ id, destination }: { id: string; destination: Conversation | null }) => {
+      const response = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nest_source_id: destination?.id ?? null }),
+      });
+      if (!response.ok) throw await apiErrorFromResponse(response);
+      return (await response.json()) as Conversation;
+    },
+    onMutate: async ({ id, destination }) => {
+      await Promise.all(
+        ["conversations", "project-sessions"].map((key) =>
+          queryClient.cancelQueries({ queryKey: [key] }),
+        ),
+      );
+      const row = findCachedConversationRow(queryClient, id);
+      if (!row) return;
+      const projectId = destination ? (destination.project_id ?? null) : (row.project_id ?? null);
+      const projectLabel = (destination ?? row).labels[PROJECT_LABEL_KEY];
+      const project =
+        queryClient.getQueryData<ProjectSummary[]>(["projects"])?.find((p) => p.id === projectId)
+          ?.name ??
+        projectLabel ??
+        null;
+      const move: MoveTombstone = {
+        project,
+        projectId,
+        projectLabel,
+        family: destination?.family ?? null,
+      };
+      markSessionMoving(id, move);
+      const moved = withMoveTombstone(row);
+      const queries = ["conversations", "project-sessions"].flatMap((key) =>
+        queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [key] }),
+      );
+      const backfill = queryClient.getQueryData<Conversation | null>(["conversation-backfill", id]);
+      const pins = queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
+      for (const [key, data] of queries) {
+        const inProject = key[0] === "project-sessions";
+        const scope = inProject ? parseProjectSessionsQueryKey(key) : null;
+        const globallyVisible = queries.some(
+          ([windowKey, window]) =>
+            windowKey[0] === "conversations" &&
+            (windowKey[5] ?? "updated_at") === scope?.sortBy &&
+            scope?.archived === (row.archived === true) &&
+            window?.pages.some((page) => page.data.some((item) => item.id === id)),
+        );
+        const targetLoaded = queries.some(
+          ([targetKey, target]) =>
+            targetKey[0] === "project-sessions" &&
+            targetKey[1] === project &&
+            target &&
+            parseProjectSessionsQueryKey(targetKey).sortBy === scope?.sortBy &&
+            parseProjectSessionsQueryKey(targetKey).archived === scope?.archived,
+        );
+        if (inProject && key[1] !== project && !globallyVisible && !targetLoaded) continue;
+        const filters = inProject
+          ? filtersFromProjectQueryKey(key)
+          : filtersFromConversationQueryKey(key);
+        const items = new Map([[id, moved]]);
+        let next = mergeItemsIntoPages(data, items, filters).data;
+        if (inProject && key[1] === project && !globallyVisible)
+          next = insertNewRowsIntoPages(next, items, filters).data;
+        if (next !== data) queryClient.setQueryData(key, next);
+      }
+      queryClient.setQueryData(["conversation-backfill", id], backfill ? moved : backfill);
+      if (pins)
+        queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
+          ...pins,
+          conversations: pins.conversations.map((c) => (c.id === id ? moved : c)),
+        });
+      return { queries, backfill, pins, move };
+    },
+    onError: (error, { id }, previous) => {
+      showToast(error.message);
+      if (!previous) return;
+      unmarkSessionMoving(id, previous.move);
+      for (const [key, data] of previous.queries) if (data) queryClient.setQueryData(key, data);
+      restoreOpenSessionRow(queryClient, id, previous.backfill);
+      queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, previous.pins);
+    },
+    onSuccess: (updated, _variables, previous) => {
+      if (!previous) return;
+      previous.move.family = updated.family ?? null;
+      previous.move.projectId = updated.project_id ?? null;
+      previous.move.projectLabel = updated.labels?.[PROJECT_LABEL_KEY] || undefined;
+      previous.move.project =
+        queryClient
+          .getQueryData<ProjectSummary[]>(["projects"])
+          ?.find((project) => project.id === updated.project_id)?.name ??
+        previous.move.projectLabel ??
+        null;
+    },
+    onSettled: async (_data, _error, { id }, previous) => {
+      await Promise.all(
+        [
+          ["conversations"],
+          ["project-sessions"],
+          ["projects"],
+          ["session", id],
+          PINNED_CONVERSATIONS_KEY,
+        ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+      );
+      if (previous) unmarkSessionMoving(id, previous.move);
+    },
+  });
 }
 
 /**
@@ -2313,8 +2971,8 @@ export function useMoveToProject() {
     const itemsById = new Map<string, SessionListWireItem>([
       [id, { id, project_id: projectId, labels }],
     ]);
-    // Each sort has its own loaded window; the inactive sort may hold different rows.
-    const windowSorts = new Set<SessionSortBy>();
+    // Sort and archive slices have independent loaded windows.
+    const windowScopes = new Set<string>();
     for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
       queryKey: ["conversations"],
     })) {
@@ -2322,29 +2980,33 @@ export function useMoveToProject() {
         data,
         itemsById,
         filtersFromConversationQueryKey(key),
-        undefined,
       );
-      if (found.has(id)) windowSorts.add(key[5] === "created_at" ? "created_at" : "updated_at");
+      if (found.has(id) && next?.pages.some((page) => page.data.some((c) => c.id === id))) {
+        windowScopes.add(
+          `${key[5] === "created_at" ? "created_at" : "updated_at"}:${row.archived === true}`,
+        );
+      }
       if (next !== data) queryClient.setQueryData(key, next);
     }
     // Target folder cache: overlay the row's fields if already present, and
     // insert a deep row (outside the flat window) into the first page.
-    const visibleSorts = new Set(windowSorts);
+    const visibleScopes = new Set(windowScopes);
     if (targetProjectName !== null) {
       for (const [targetKey, targetData] of queryClient.getQueriesData<ConversationsInfiniteData>({
         queryKey: ["project-sessions", targetProjectName],
       })) {
         if (!targetData) continue;
-        const sortBy = targetKey[2] === "created_at" ? "created_at" : "updated_at";
-        const { data: merged, found } = mergeItemsIntoPages(
-          targetData,
-          itemsById,
-          PROJECT_FOLDER_FILTERS,
-          undefined,
-        );
+        const { sortBy, archived } = parseProjectSessionsQueryKey(targetKey);
+        const filters = filtersFromProjectQueryKey(targetKey);
+        const scope = `${sortBy}:${archived}`;
+        const { data: merged, found } = mergeItemsIntoPages(targetData, itemsById, filters);
+        if (filters.includeArchived !== (row.archived === true)) {
+          if (merged !== targetData) queryClient.setQueryData(targetKey, merged);
+          continue;
+        }
         let next = merged ?? targetData;
         const [first, ...rest] = next.pages;
-        if (!found.has(id) && !windowSorts.has(sortBy) && first) {
+        if (!found.has(id) && !windowScopes.has(scope) && first) {
           next = {
             ...next,
             pages: [
@@ -2354,14 +3016,15 @@ export function useMoveToProject() {
           };
         }
         if (next !== targetData) queryClient.setQueryData(targetKey, next);
-        if (found.has(id) || first !== undefined) visibleSorts.add(sortBy);
+        if (found.has(id) || first !== undefined) visibleScopes.add(scope);
       }
     }
     for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
       queryKey: ["project-sessions"],
     })) {
-      const sortBy = key[2] === "created_at" ? "created_at" : "updated_at";
-      if (key[1] === targetProjectName || !visibleSorts.has(sortBy)) continue;
+      const { project, sortBy, archived } = parseProjectSessionsQueryKey(key);
+      const scope = `${sortBy}:${archived}`;
+      if (project === targetProjectName || !visibleScopes.has(scope)) continue;
       const { data: next, removed } = removeIdsFromPages(data, new Set([id]));
       if (removed) queryClient.setQueryData(key, next);
     }
@@ -2391,7 +3054,7 @@ export function useMoveToProject() {
         queryClient.cancelQueries({ queryKey: ["project-sessions"] }),
       ]);
       const row = findCachedConversationRow(queryClient, id);
-      if (!row) return undefined;
+      if (!row || row.family) return undefined;
       // Wholesale snapshots for rollback: the overlay also drops the row from
       // other folders' pages, which a field-level revert couldn't restore.
       const previous = {
@@ -2414,18 +3077,23 @@ export function useMoveToProject() {
           ? { ...baseLabels, [PROJECT_LABEL_KEY]: project }
           : baseLabels;
       overlayMembership(row, target?.id ?? null, labels, project === "" ? null : project);
-      return previous;
+      const move: MoveTombstone = {
+        project: project === "" ? null : project,
+        projectId: target?.id ?? null,
+        projectLabel: labels[PROJECT_LABEL_KEY],
+      };
+      markSessionMoving(id, move);
+      return { ...previous, move };
     },
     onError: (_err, { id }, previous) => {
       if (previous === undefined) return;
+      unmarkSessionMoving(id, previous.move);
       for (const [key, data] of [...previous.conversations, ...previous.projectSessions]) {
         if (data !== undefined) queryClient.setQueryData(key, data);
       }
-      if (previous.backfill !== undefined) {
-        queryClient.setQueryData(["conversation-backfill", id], previous.backfill);
-      }
+      restoreOpenSessionRow(queryClient, id, previous.backfill);
     },
-    onSuccess: (updated, { project }) => {
+    onSuccess: (updated, { id, project }, previous) => {
       markConversationSeen(updated.id, updated.updated_at);
       // Filing can promote a label-only folder to first-class inside the
       // mutation. Seed the confirmed id into the cached projects list before
@@ -2439,10 +3107,20 @@ export function useMoveToProject() {
           old?.map((p) => (p.name === project && p.id === null ? { ...p, id: confirmedId } : p)),
         );
       }
-      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      // Reads issued from here on postdate the commit, so the guard holds the
+      // confirmed membership only until the lists below have refetched.
+      if (previous !== undefined) {
+        previous.move.projectId = confirmedId ?? null;
+        previous.move.projectLabel = undefined;
+      }
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["conversations"] }),
+        // Moving into/out of a project changes both folders' paginated lists.
+        queryClient.invalidateQueries({ queryKey: ["project-sessions"] }),
+      ]).finally(() => {
+        if (previous !== undefined) unmarkSessionMoving(id, previous.move);
+      });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
-      // Moving into/out of a project changes both folders' paginated lists.
-      void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
       // Moving an archived session relabels which project owns it, shifting the
       // archived-view picker's option set.
       void queryClient.invalidateQueries({ queryKey: ARCHIVED_PROJECT_NAMES_KEY });
@@ -2455,8 +3133,8 @@ export function useMoveToProject() {
  * server-side `?project=` filter (archived included). Used by "Delete project"
  * so it removes ALL members, not just those in the loaded sidebar window.
  */
-async function fetchAllProjectSessionIds(project: string): Promise<string[]> {
-  const ids: string[] = [];
+async function fetchAllProjectSessions(project: string): Promise<Conversation[]> {
+  const members = new Map<string, Conversation>();
   let after: string | undefined;
   for (;;) {
     const params = new URLSearchParams({
@@ -2475,11 +3153,11 @@ async function fetchAllProjectSessionIds(project: string): Promise<string[]> {
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     // eslint-disable-next-line no-await-in-loop
     const page = (await res.json()) as ConversationsPage;
-    for (const conv of page.data) ids.push(conv.id);
+    for (const conv of page.data) members.set(conv.id, conv);
     if (!page.has_more || !page.last_id) break;
     after = page.last_id;
   }
-  return ids;
+  return [...members.values()];
 }
 
 /**
@@ -2504,34 +3182,53 @@ export async function fetchProjectSessionIds(project: string, limit = 2): Promis
   return page.data.map((conv) => conv.id);
 }
 
-/** One page of the viewer's active sessions in a project, newest-first. */
+/** One page of the viewer's sessions in a project, newest-first. */
 async function fetchProjectSessionsPage(
   project: string,
   after?: string,
   limit = 20,
   sortBy: SessionSortBy = "updated_at",
+  archived = false,
+  signal?: AbortSignal,
 ): Promise<ConversationsPage> {
   const params = new URLSearchParams({
     order: "desc",
     sort_by: sortBy,
     limit: String(limit),
-    visibility: "mine",
+    visibility: archived ? "all" : "mine",
     project,
+    expand_families: "true",
   });
+  // The all+project path resolves owned first-class projects on older servers too.
+  if (archived) params.set("include_archived", "true");
   if (after) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`);
-  // Carries the server's `code`, so a dead cursor stays recognizable.
-  if (!res.ok) throw await apiErrorFromResponse(res);
-  return applySessionTombstones((await res.json()) as ConversationsPage, true);
+  // Requests are sequential because each page supplies the next cursor.
+  for (;;) {
+    const readMarker = muteReadMarker();
+    // eslint-disable-next-line no-await-in-loop
+    const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
+    // Carries the server's code, so a dead cursor stays recognizable.
+    // eslint-disable-next-line no-await-in-loop
+    if (!res.ok) throw await apiErrorFromResponse(res);
+    // eslint-disable-next-line no-await-in-loop
+    const fetched = (await res.json()) as ConversationsPage;
+    const page = applySessionTombstones(fetched, readMarker, !archived, fetched, project);
+    if (!archived) return page;
+    const data = page.data.filter((row) => row.archived === true);
+    if (data.length || !page.has_more || !page.last_id) return { ...page, data };
+    // Skip live-only pages so an empty folder can still reach later archives.
+    params.set("after", page.last_id);
+  }
 }
 
 /**
  * Cursor-paginated list of the sessions filed under one project, fetched
  * server-side via `?project=` so a folder shows ALL its members regardless of
- * how far the global sidebar list has been scrolled. Archived sessions are
- * excluded (they leave the active sidebar). `enabled` gates the fetch so a
+ * how far the global sidebar list has been scrolled. `archived` selects the
+ * archived slice in its own cache. `enabled` gates the fetch so a
  * collapsed folder costs nothing — pass the folder's expanded state.
  *
+ * Archived pages filter a compatible mixed slice, advancing past live-only pages.
  * Folders keep their own 20-row pages and infinite-scroll sentinel,
  * independently of the global list's configured page size.
  */
@@ -2539,16 +3236,25 @@ export function useProjectSessions(
   project: string,
   enabled: boolean,
   sortBy: SessionSortBy = "updated_at",
+  archived = false,
 ) {
-  const queryKey = ["project-sessions", project, ...(sortBy === "created_at" ? [sortBy] : [])];
+  const queryKey = ["project-sessions", project, sortBy, archived];
   const query = useInfiniteQuery({
     queryKey,
-    queryFn: ({ pageParam }) =>
-      fetchProjectSessionsPage(project, pageParam as string | undefined, 20, sortBy),
+    // `signal` aborts a superseded refetch and its remaining page walk.
+    queryFn: ({ pageParam, signal }) =>
+      fetchProjectSessionsPage(
+        project,
+        pageParam as string | undefined,
+        20,
+        sortBy,
+        archived,
+        signal,
+      ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) =>
       lastPage.has_more ? (lastPage.last_id ?? undefined) : undefined,
-    retry: (failureCount, error) => !isStaleCursorError(error) && failureCount < 3,
+    retry: retryListFetch,
     enabled,
   });
   // A session deleted mid-scroll kills the folder's cursor; reload the folder
@@ -2571,6 +3277,11 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
   return (await res.json()) as Conversation;
 }
 
+export type DeleteProjectResult =
+  | { status: "deleted"; succeeded: string[]; failed: string[] }
+  | { status: "needs_running_confirmation"; runningCount: number }
+  | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
+
 /**
  * Delete a project: archive AND unfile every member session, then delete the
  * first-class `projects` row (when the folder has one). Sessions are never
@@ -2580,13 +3291,55 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
  * `?project=`), `id` deletes the container (skipped for a label-only folder,
  * which has none). Throws a `BulkConversationMutationError` if any member
  * failed (e.g. a shared session the user can't modify), leaving those in place.
+ *
+ * Archiving a working member stops its agent, so unless `stopRunning` is set
+ * a project with working members is left untouched and the result reports how
+ * many are working, for the caller to confirm (as every other archive path
+ * does through `useArchivePrompt`).
  */
 export function useDeleteProject() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({ id, name }: ProjectSummary) => {
-      const ids = await fetchAllProjectSessionIds(name);
-      const results = await Promise.allSettled(ids.map((sid) => archiveAndUnfileConversation(sid)));
+    mutationFn: async ({
+      id,
+      name,
+      stopRunning = false,
+      deleteTickets = false,
+      onTicketProgress,
+    }: Pick<ProjectSummary, "id" | "name"> & {
+      stopRunning?: boolean;
+      deleteTickets?: boolean;
+      onTicketProgress?: (remaining: number) => void;
+    }): Promise<DeleteProjectResult> => {
+      const members = await fetchAllProjectSessions(name);
+      if (!stopRunning) {
+        const runningCount = members.filter(isSessionWorking).length;
+        if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
+      }
+      const preview = id !== null ? await deleteProjectTickets(id, true) : null;
+      if (!deleteTickets && preview && (preview.remaining === "unknown" || preview.remaining > 0)) {
+        return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
+      }
+      const ids = members.map((member) => member.id);
+      const representatives = new Map(
+        members
+          .filter(
+            (member) =>
+              !member.family?.representative_id || member.family.representative_id === member.id,
+          )
+          .map((member) => [member.id, archiveAndUnfileConversation(member.id)]),
+      );
+      const results = await Promise.allSettled(
+        members.map(async (member) => {
+          const representativeId = member.family?.representative_id ?? member.id;
+          const unfile = representatives.get(representativeId);
+          if (!unfile) throw new Error("Family representative is unavailable");
+          const representative = await unfile;
+          return member.id === representativeId
+            ? representative
+            : archiveConversation(member.id, true);
+        }),
+      );
       const succeeded: string[] = [];
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
@@ -2610,10 +3363,24 @@ export function useDeleteProject() {
       // All members detached — remove the first-class container if present.
       // (A label-only folder has no row; clearing the labels above already
       // makes it vanish from the project list.)
-      if (id !== null) await apiDeleteProject(id);
-      return { succeeded, failed };
+      if (id !== null) {
+        if (deleteTickets && preview?.remaining !== "unknown") {
+          await clearProjectTickets(id, onTicketProgress);
+        }
+        await apiDeleteProject(id);
+      }
+      return { status: "deleted", succeeded, failed };
     },
-    onSettled: () => {
+    onSettled: (result, _error, variables) => {
+      // Nothing was written while the caller is still confirming.
+      if (
+        result?.status === "needs_running_confirmation" ||
+        result?.status === "needs_ticket_confirmation"
+      )
+        return;
+      if (variables.deleteTickets && variables.id !== null) {
+        void queryClient.invalidateQueries({ queryKey: ["factory", variables.id] });
+      }
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -2634,8 +3401,15 @@ export function useDeleteProject() {
 export function useCreateProject() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ name, icon }: { name: string; icon?: string }) =>
-      apiCreateProject(name, icon ? { icon } : undefined),
+    mutationFn: ({
+      name,
+      config,
+      factoryEnabled = false,
+    }: {
+      name: string;
+      config?: ProjectConfig;
+      factoryEnabled?: boolean;
+    }) => apiCreateProject(name, config, factoryEnabled),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },
@@ -2680,28 +3454,40 @@ export function useRenameProject() {
       // omni_project label; re-file each onto project_id and clear that label so
       // the rename is coherent for both membership representations and nothing
       // is left behind in an oldName folder.
-      const memberIds = await fetchAllProjectSessionIds(oldName);
+      // The name is saved by now, so callers can tell this failure from a refused rename.
+      const membersNotMoved = (error: unknown): never => {
+        throw new ProjectMembersNotMovedError(
+          error instanceof Error ? error.message : String(error),
+        );
+      };
+      const members = await fetchAllProjectSessions(oldName).catch(membersNotMoved);
       await Promise.all(
-        memberIds.map(async (sid) => {
-          const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sid)}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              project_id: projectId,
-              labels: { [PROJECT_LABEL_KEY]: "" },
-            }),
-          });
-          // Surface a failed re-file: a resolved-but-4xx/5xx response would
-          // otherwise report success while leaving members behind.
-          if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-        }),
-      );
+        members
+          .filter(
+            (member) =>
+              !member.family?.representative_id || member.family.representative_id === member.id,
+          )
+          .map(async ({ id: sid }) => {
+            const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sid)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                project_id: projectId,
+                labels: { [PROJECT_LABEL_KEY]: "" },
+              }),
+            });
+            // Surface a failed re-file: a resolved-but-4xx/5xx response would
+            // otherwise report success while leaving members behind.
+            if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+          }),
+      ).catch(membersNotMoved);
       // Return the resolved id so a caller promoting a label-only folder can
       // target the just-created row for a follow-up write instead of passing
       // the stale `null` and re-creating it (which 409s on the duplicate name).
       return projectId;
     },
-    onSuccess: () => {
+    // A failed re-file can follow a successful rename, so refetch either way.
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
@@ -2759,7 +3545,12 @@ export function useUpdateProjectConfig() {
       // config to `{}` and drop the saved defaults on that first visit.
       queryClient.setQueryData<ProjectSummary[]>(["projects"], (prev) => {
         if (!prev) return prev;
-        const summary = { id: project.id, name: project.name, icon: project.config?.icon };
+        const summary = {
+          id: project.id,
+          name: project.name,
+          icon: project.config?.icon,
+          muted: project.config?.muted === true,
+        };
         return prev.some((p) => p.name === project.name)
           ? prev.map((p) => (p.name === project.name ? summary : p))
           : [...prev, summary];

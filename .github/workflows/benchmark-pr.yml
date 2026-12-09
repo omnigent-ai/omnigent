@@ -43,7 +43,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write # posts the results comment
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     outputs:
       flagged: ${{ steps.compare.outputs.flagged }}
@@ -222,6 +222,7 @@ jobs:
           fi
 
       - name: Upload candidate results
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -261,7 +262,7 @@ jobs:
     if: ${{ !cancelled() && needs.benchmark-pr.outputs.flagged == 'true' }}
     permissions:
       pull-requests: write # updates the results comment
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       # A missing artifact must still end in a posted verdict, not a stale comment.

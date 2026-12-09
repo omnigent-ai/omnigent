@@ -6,27 +6,28 @@
 //
 // Wire protocol (mirrors `omnigent/server/routes/terminal_attach.py`):
 //   - Server → client: binary pane output → `term.write`; text frames for
-//     JSON control messages (currently tmux clipboard writes).
+//     JSON control messages (tmux clipboard writes and the queries tmux
+//     answers itself).
 //   - Client → server: binary frames for keystrokes (`term.onData`);
 //     text frames for JSON control messages (currently only resize).
 
 import { FitAddon } from "@xterm/addon-fit";
+import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { type FontWeight, type ITheme, Terminal } from "@xterm/xterm";
+import { type FontWeight, type IBufferCell, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { withBasePath } from "@/lib/basePath";
+import type { DraftTerminal, TerminalScreen } from "@/lib/claudeTerminalDraft";
 import { type CodeFont, codeFontFamilyForEditor, readCodeFont } from "@/lib/codeFontPreferences";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
+import { fixedTerminalSurfaceColors, type TerminalSurfaceColors } from "@/lib/terminalPalette";
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
+import { TERMINAL_FIND_LIMIT, type TerminalFindResults } from "./terminalFind";
+import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
 
-// Card background colors derived from the app's CSS palette.
-// Light: --card: oklch(1.000 0 0) = pure white.
-// Dark:  --card: oklch(0.195 0.004 240) ≈ rgb(19, 21, 23) via OKLab → sRGB.
-const CARD_LIGHT = "#ffffff";
-const CARD_DARK = "#131517";
 const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
 
 function terminalFontOptions({ sizePx, family, weight }: CodeFont) {
@@ -45,26 +46,34 @@ function terminalFontOptions({ sizePx, family, weight }: CodeFont) {
 export const WS_CLOSE_WRONG_REPLICA = 4400;
 
 /**
- * Return an xterm `ITheme` object matched to the app's light or dark palette.
+ * Return an xterm `ITheme` in the given appearance, drawn in `colors`: the fixed terminal
+ * colors unless the caller passes the theme's.
  */
-export function terminalTheme(isDark: boolean): ITheme {
-  const bg = isDark ? CARD_DARK : CARD_LIGHT;
+export function terminalTheme(
+  isDark: boolean,
+  colors: TerminalSurfaceColors = fixedTerminalSurfaceColors(isDark),
+): ITheme {
+  const { background: bg, foreground, selection, selectionForeground } = colors;
+  // Without a selected-text color, xterm keeps each selected cell's own color.
+  const selectedText = selectionForeground === undefined ? {} : { selectionForeground };
   return isDark
     ? {
         background: bg,
-        foreground: "#e4e4e7",
+        foreground,
         cursor: "#22d3ee",
         cursorAccent: bg,
-        selectionBackground: "#22d3ee33",
+        selectionBackground: selection,
+        ...selectedText,
         black: "#09090b",
         brightBlack: "#71717a",
       }
     : {
         background: bg,
-        foreground: "#18181b",
+        foreground,
         cursor: "#0891b2",
         cursorAccent: bg,
-        selectionBackground: "#0891b233",
+        selectionBackground: selection,
+        ...selectedText,
         black: "#18181b",
         brightBlack: "#e4e4e7",
         // CLIs that assume a dark terminal paint primary text with ANSI
@@ -143,13 +152,23 @@ export function openTerminalLink(
     const target = withBasePath(sameOriginSessionPath);
     const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (target !== currentPath) {
-      window.history.pushState(null, "", target);
+      window.history.pushState(nextRouterHistoryState(), "", target);
       window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
     }
     return;
   }
   if (!parseHttpUrl(uri)) return;
   window.open(uri, "_blank", "noopener,noreferrer");
+}
+
+/**
+ * A history entry in React Router's format, one past the current one, so the router
+ * (and Back's first-entry boundary) still know where this entry sits.
+ */
+function nextRouterHistoryState(): { usr: null; key: string; idx: number } | null {
+  const index = (window.history.state as { idx?: unknown } | null)?.idx;
+  if (typeof index !== "number") return null;
+  return { usr: null, key: Math.random().toString(36).slice(2, 10), idx: index + 1 };
 }
 
 function sameOriginSessionLink(uri: string): string | null {
@@ -622,6 +641,15 @@ export function touchScrollPayload(
 }
 
 /**
+ * The width the fit holds back for the scrollbar, as xterm's fit addon reckons it: none without
+ * scrollback, else the overview ruler's width or 14px.
+ */
+export function terminalFitReserveWidth(term: Pick<Terminal, "options">): number {
+  if (term.options.scrollback === 0) return 0;
+  return term.options.overviewRuler?.width || 14;
+}
+
+/**
  * One xterm ↔ tmux WebSocket bridge tied to a single DOM container.
  *
  * The constructor performs all the setup synchronously — open the
@@ -632,9 +660,12 @@ export function touchScrollPayload(
  * disconnect the observer, dispose the xterm data subscription,
  * close the WS, dispose the terminal.
  */
-export class TerminalSession {
+export class TerminalSession implements DraftTerminal {
+  private readonly container: HTMLElement;
   private readonly term: Terminal;
   private readonly fit: FitAddon;
+  /** Finds text in the scrollback and highlights the matches. */
+  private readonly search: SearchAddon;
   /** WebGL renderer addon, or ``null`` when WebGL is unavailable. */
   private readonly webgl: WebglAddon | null;
   private readonly ws: WebSocket;
@@ -642,6 +673,8 @@ export class TerminalSession {
   private readonly resizeObserver: ResizeObserver;
   private readonly dataDispose: { dispose: () => void };
   private readonly osc52Dispose: { dispose: () => void };
+  /** Drops xterm's replies to the queries tmux answers, once the runner lists them. */
+  private queryReplies: { dispose: () => void } | null = null;
   private readonly codexPalette: CodexTerminalPalette | null;
   private readonly onClipboardRequest?: TerminalClipboardListener;
   /** Whether this visible, interactive attach may write the local clipboard. */
@@ -655,6 +688,8 @@ export class TerminalSession {
   private focusOnConnect: boolean;
   /** ``performance.now()`` of the last keystroke; gates clipboard writes. */
   private lastUserInputAt = 0;
+  /** ``performance.now()`` of the last output parsed onto the screen. */
+  private lastOutputAt = 0;
   /** Guards {@link dispose} so calling it twice is a safe no-op. */
   private disposed = false;
   /**
@@ -693,6 +728,7 @@ export class TerminalSession {
    * :param onClipboardRequest: Authorizes browser selections and validated tmux copies.
    * :param focusOnConnect: Whether to grab keyboard focus on WS-open.
    * :param onFileLink: Handles OSC 8 local-file links inside the app.
+   * :param surfaceColors: The colors to draw in; omitted, the fixed terminal colors.
    */
   constructor(
     container: HTMLElement,
@@ -706,7 +742,9 @@ export class TerminalSession {
     focusOnConnect = true,
     adaptCodexPalette = false,
     onFileLink?: TerminalFileLinkListener,
+    surfaceColors?: TerminalSurfaceColors,
   ) {
+    this.container = container;
     this.codexPalette = adaptCodexPalette ? new CodexTerminalPalette() : null;
     this.clipboardEnabled = clipboardEnabled;
     this.focusOnConnect = focusOnConnect;
@@ -721,7 +759,7 @@ export class TerminalSession {
       ...terminalFontOptions(readCodeFont()),
       scrollback: 20000,
       cursorBlink: true,
-      theme: this.theme(isDark),
+      theme: this.theme(isDark, surfaceColors),
       // Keep fixed-color CLI text readable against each cell's background
       // without replacing its syntax palette.
       minimumContrastRatio: 4.5,
@@ -737,6 +775,8 @@ export class TerminalSession {
     this.osc52Dispose = this.term.parser.registerOscHandler(52, () => true);
     this.fit = new FitAddon();
     this.term.loadAddon(this.fit);
+    this.search = new SearchAddon({ highlightLimit: TERMINAL_FIND_LIMIT });
+    this.term.loadAddon(this.search);
     // Turn bare URLs in terminal output into clickable links; xterm alone
     // renders them as plain text.
     this.term.registerLinkProvider(new TerminalLinkProvider(this.term, activateLink));
@@ -807,6 +847,11 @@ export class TerminalSession {
         } else if (typeof ev.data === "string") {
           const text = parseTerminalClipboardMessage(ev.data);
           if (text !== null) this.requestClipboardWrite(text);
+          const tmuxAnswers = parseTmuxRepliesMessage(ev.data);
+          if (tmuxAnswers !== null) {
+            this.queryReplies?.dispose();
+            this.queryReplies = suppressRepliesTmuxSends(this.term, tmuxAnswers);
+          }
           // Unknown text frames stay ignored for protocol forward compatibility.
         }
       },
@@ -816,6 +861,7 @@ export class TerminalSession {
     this.ws.addEventListener(
       "close",
       (ev) => {
+        this.clearFittedSize();
         onState({ kind: "closed", reason: ev.reason || `code ${ev.code}`, code: ev.code });
       },
       { signal },
@@ -828,6 +874,10 @@ export class TerminalSession {
       },
       { signal },
     );
+
+    this.term.onWriteParsed(() => {
+      this.lastOutputAt = performance.now();
+    });
 
     this.dataDispose = this.term.onData((d) => {
       onInput?.();
@@ -960,12 +1010,12 @@ export class TerminalSession {
    * Update the terminal's color theme without reconnecting the WebSocket.
    * Safe to call at any point after construction.
    */
-  setTheme(isDark: boolean): void {
-    this.term.options.theme = this.theme(isDark);
+  setTheme(isDark: boolean, surfaceColors?: TerminalSurfaceColors): void {
+    this.term.options.theme = this.theme(isDark, surfaceColors);
   }
 
-  private theme(isDark: boolean): ITheme {
-    const theme = terminalTheme(isDark);
+  private theme(isDark: boolean, surfaceColors?: TerminalSurfaceColors): ITheme {
+    const theme = terminalTheme(isDark, surfaceColors);
     return this.codexPalette ? codexTerminalTheme(theme, isDark) : theme;
   }
 
@@ -982,6 +1032,116 @@ export class TerminalSession {
    */
   focus(): void {
     this.term.focus();
+  }
+
+  /**
+   * Select the next or previous match of `query` in the scrollback, highlighting every match.
+   * A changed query keeps the selected match while it still matches; the first search starts
+   * from the newest output. Output that arrives later updates the matches.
+   */
+  find(query: string, options: ISearchOptions, direction: "next" | "previous"): void {
+    if (this.disposed) return;
+    if (direction === "next") this.search.findNext(query, options);
+    else this.search.findPrevious(query, options);
+  }
+
+  /** Remove find's highlights; the selected match stays selected. */
+  clearFind(): void {
+    if (this.disposed) return;
+    this.search.clearDecorations();
+  }
+
+  /** Call `listener` with the selected match and the match count after each search. */
+  onFindResults(listener: (results: TerminalFindResults) => void): () => void {
+    const subscription = this.search.onDidChangeResults(({ resultIndex, resultCount }) =>
+      listener({ index: resultIndex, count: resultCount }),
+    );
+    return () => subscription.dispose();
+  }
+
+  /** The visible rows, and the same rows with faint (dim) text such as TUI hints blanked out. */
+  readScreen(): TerminalScreen {
+    const buffer = this.term.buffer.active;
+    const rows: string[] = [];
+    const typedRows: string[] = [];
+    let cell: IBufferCell | undefined;
+    for (let y = buffer.baseY; y < buffer.baseY + this.term.rows; y++) {
+      const line = buffer.getLine(y);
+      let row = "";
+      let typedRow = "";
+      for (let x = 0; x < (line?.length ?? 0); x++) {
+        cell = line?.getCell(x, cell);
+        if (!cell || cell.getWidth() === 0) continue;
+        const chars = cell.getChars() || " ";
+        row += chars;
+        typedRow += cell.isDim() ? " ".repeat(chars.length) : chars;
+      }
+      rows.push(row);
+      typedRows.push(typedRow);
+    }
+    return { rows, typedRows };
+  }
+
+  /** Send *data* as typed input; false while disconnected. */
+  sendInput(data: string): boolean {
+    if (this.disposed || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(INPUT_ENCODER.encode(data));
+    return true;
+  }
+
+  /** When this attach last sent input and last drew output, in `performance.now()` time (0 for never). */
+  lastActivity(): { inputAt: number; outputAt: number } {
+    return { inputAt: this.lastUserInputAt, outputAt: this.lastOutputAt };
+  }
+
+  /** Call *listener* each time output has been written to the screen. */
+  onScreenWrite(listener: () => void): () => void {
+    const subscription = this.term.onWriteParsed(listener);
+    return () => subscription.dispose();
+  }
+
+  /** Paste without Enter, waiting briefly for safe multiline input support. */
+  pasteCommand(text: string, onResult: (error: string | null) => void): () => void {
+    const command = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
+    const hasControlCharacters = Array.from(command).some((char) => {
+      const code = char.charCodeAt(0);
+      return (code < 32 && code !== 9 && code !== 10) || (code >= 127 && code <= 159);
+    });
+    if (hasControlCharacters || this.disposed || this.ws.readyState !== WebSocket.OPEN) {
+      onResult(
+        hasControlCharacters
+          ? "This command contains terminal control characters."
+          : "The shell is not connected. Nothing was sent.",
+      );
+      return () => {};
+    }
+    let finished = false;
+    let listener: { dispose: () => void } | undefined;
+    let timer: number | undefined;
+    const cancel = () => {
+      finished = true;
+      listener?.dispose();
+      window.clearTimeout(timer);
+      this.listenerCtl.signal.removeEventListener("abort", cancel);
+    };
+    const tryPaste = () => {
+      if (finished || (/[\n\t]/.test(command) && !this.term.modes.bracketedPasteMode)) return;
+      cancel();
+      if (this.ws.readyState !== WebSocket.OPEN) {
+        onResult("The shell disconnected. Nothing was sent.");
+        return;
+      }
+      this.term.paste(command);
+      onResult(null);
+    };
+    listener = this.term.onWriteParsed(tryPaste);
+    timer = window.setTimeout(() => {
+      cancel();
+      onResult("The shell is not ready to safely paste this command. Nothing was sent.");
+    }, 5000);
+    this.listenerCtl.signal.addEventListener("abort", cancel, { once: true });
+    tryPaste();
+    return cancel;
   }
 
   /**
@@ -1012,8 +1172,10 @@ export class TerminalSession {
     this.disposed = true;
     this.listenerCtl.abort();
     this.resizeObserver.disconnect();
+    this.clearFittedSize();
     this.dataDispose.dispose();
     this.osc52Dispose.dispose();
+    this.queryReplies?.dispose();
     try {
       this.ws.close();
     } catch {
@@ -1069,6 +1231,13 @@ export class TerminalSession {
     };
   }
 
+  /** A closed or disposed session has no fitted size to say. */
+  private clearFittedSize(): void {
+    delete this.container.dataset.terminalCols;
+    delete this.container.dataset.terminalRows;
+    delete this.container.dataset.terminalFitReserveWidth;
+  }
+
   private sendResize(): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     try {
@@ -1077,6 +1246,10 @@ export class TerminalSession {
       return;
     }
     const { cols, rows } = this.term;
+    // The container says its fitted size in cells, so a layout around it can measure in cells.
+    this.container.dataset.terminalCols = String(cols);
+    this.container.dataset.terminalRows = String(rows);
+    this.container.dataset.terminalFitReserveWidth = String(terminalFitReserveWidth(this.term));
     // Skip a no-op resize: the WS-open handler and the ResizeObserver both
     // call this on mount, and a transient re-fit can land the same size. On
     // the control transport an unchanged size is a wasted round-trip (tmux

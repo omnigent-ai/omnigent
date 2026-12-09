@@ -6,13 +6,17 @@ import asyncio
 import base64
 import contextlib
 import functools
+import json
 import mimetypes
 import ntpath
+import posixpath
+import re
+import time
 import urllib.parse
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import httpx
 from fastapi import (
@@ -26,20 +30,28 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.entities import (
     Conversation,
     StoredFile,
 )
-from omnigent.entities.session_resources import session_resource_view_to_dict
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.entities.session_resources import (
+    DEFAULT_ENVIRONMENT_ID,
+    session_resource_view_to_dict,
+)
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.host.frames import PullRequestVouch
+from omnigent.host.workspace_tokens import mint_token
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id
+from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.session_prs import ASSOCIATION_REPLY
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -48,6 +60,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -55,20 +68,40 @@ from omnigent.server.auth import (
     AuthProvider,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
-from omnigent.server.host_registry import HostRegistry
+from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
+from omnigent.server.pull_request_viewers import (
+    OWNER_ONLY_CHANGES_MESSAGE,
+    PullRequestViewer,
+    info_for_viewer,
+    review_comments_for_viewer,
+    review_read_params,
+    review_threads_for_viewer,
+)
+from omnigent.server.read_only_code_hosts import (
+    READ_ONLY_CODE_HOST_MESSAGE,
+    is_read_only_pull_request,
+    mark_read_only,
+    parse_patterns,
+    refuses_change,
+    selected_pull_request,
+)
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
+)
+from omnigent.server.routes._auth_helpers import (
+    is_session_owner as _is_session_owner,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
 from omnigent.server.routes._content_type import (
     require_json_content_type,
+    require_octet_stream_content_type,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._gzip_route import GZipFileContentRoute, skip_gzip
-from omnigent.server.routes._host_launch import resolve_host_owner
+from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.common import (
     _logger,
@@ -104,16 +137,59 @@ from omnigent.server.schemas import (
     CopiedFile,
     CopyFilesRequest,
     CopyFilesResponse,
+    ErrorResponse,
+    SessionPullRequestList,
+    SessionRepositoryBranchList,
     SessionResourceObject,
     SessionResourcePaginatedList,
+    TerminalShellState,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
+from omnigent.terminals.shell_inspection import ShellInspection
 
 if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
+
+
+def _runner_resource_write_payload(
+    response: httpx.Response, *, session_id: str, method: str
+) -> dict[str, Any]:
+    """Reject unreadable mutation replies without replaying an uncertain operation."""
+    try:
+        payload = response.json()
+    except (ValueError, RecursionError):
+        kind = "invalid_json" if response.content else "empty"
+    else:
+        if isinstance(payload, dict):
+            return payload
+        kind = "non_object"
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type not in {"application/json", "text/plain", "text/html", ""}:
+        content_type = "other"
+    request_id = response.headers.get("x-request-id", "")
+    _logger.error(
+        "Runner resource mutation returned an unreadable response",
+        extra=debug_event(
+            "runner_resource_response_invalid",
+            session_id=session_id,
+            method=method,
+            http_status=response.status_code,
+            response_kind=kind,
+            response_bytes=len(response.content),
+            content_type=content_type or "missing",
+            server_request_id=request_id
+            if re.fullmatch(r"[0-9a-fA-F-]{16,64}", request_id)
+            else None,
+        ),
+    )
+    raise HTTPException(
+        status_code=response.status_code if response.is_error else 502,
+        detail="runner resource endpoint returned an invalid response; operation may have completed",
+    )
 
 
 class _RunnerStreamResponse(StreamingResponse):
@@ -129,7 +205,7 @@ class _RunnerStreamResponse(StreamingResponse):
     """
 
     def __init__(self, upstream: httpx.Response, *, headers: Mapping[str, str]) -> None:
-        super().__init__(upstream.aiter_raw(), headers=headers)
+        super().__init__(upstream.aiter_raw(), status_code=upstream.status_code, headers=headers)
         self._upstream = upstream
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -143,11 +219,29 @@ class _RunnerStreamResponse(StreamingResponse):
 # budget for all of its ``gh`` calls, so a slow edit that GitHub applied is not
 # reported as failed.
 _PR_EDIT_PROXY_TIMEOUT_S = 20.0
+# A terminal resource id as the runner builds it, checked before it goes into a runner path.
+_TERMINAL_RESOURCE_ID_RE = re.compile(r"terminal_[A-Za-z0-9_.-]{1,200}")
+# The shell route's answer when the session's runner is offline or unreachable.
+_SHELL_RUNNER_OFFLINE = "This session's runner isn't available right now."
+# The whole runner call, since a tunneled runner's transport doesn't enforce httpx's timeout.
+_SHELL_PROXY_TIMEOUT_S = 1.0
 # Runner wait for a PR attachment upload, above the runner's 110-second budget for it.
 _PR_ATTACHMENT_PROXY_TIMEOUT_S = 120.0
 # The largest PR attachment, a video; the runner checks each type's limit. Both
 # the runner and host tunnels carry it base64-encoded (a third larger) in one frame.
 _MAX_PR_ATTACHMENT_BYTES = 70 * 1024 * 1024
+# Room in a workspace API upload's body for its URL, name and protobuf framing.
+_UPLOAD_FIELDS_MARGIN_BYTES = 64 * 1024
+
+# Automatic previews can require this acknowledgement when talking to older servers.
+_WORKSPACE_FILE_SCOPE_HEADERS = {
+    "X-Omnigent-File-Scope": "workspace",
+    "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
+}
+_FAMILY_FILE_SCOPE_HEADERS = {
+    "X-Omnigent-File-Scope": "family",
+    "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
+}
 
 # Admission gate bounding how many image uploads hold their raw bytes in memory
 # and decode/re-encode at once. Created lazily on first use so it binds to the
@@ -192,11 +286,12 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
     )
     if policy == DEFAULT_FILESYSTEM_ATTACHMENT_POLICY:
         return (
-            f"{detail}, or use Claude Code or Codex for archives, Office documents, and databases."
+            f"{detail}, or use a supported native coding agent for archives, "
+            "Office documents, databases, and MP4, MOV, and WebM videos."
         )
     if policy.extensions:
         extensions = ", ".join(sorted(policy.extensions))
-        return f"{detail}, or use Claude Code or Codex for {extensions} files."
+        return f"{detail}, or use a supported native coding agent for {extensions} files."
     return f"{detail}."
 
 
@@ -212,8 +307,31 @@ def register_resources_routes(
     permission_store: PermissionStore | None = None,
     host_registry: HostRegistry | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
+    pull_request_refresher: server_prs.PullRequestRefresher | None = None,
+    read_only_code_hosts: Sequence[str] = (),
 ) -> None:
-    """Register the resources routes on router."""
+    """Register the resources routes on router.
+
+    :param read_only_code_hosts: Host patterns whose pull requests are served read-only,
+        from the server config's ``read_only_code_hosts``.
+    """
+    pull_request_store = server_prs.open_store(conversation_store)
+    read_only_patterns = parse_patterns(list(read_only_code_hosts))
+
+    def _refuse_read_only_write(params: dict[str, Any]) -> None:
+        """Refuse a write to a pull request on a read-only host before it reaches the host.
+
+        :param params: The write's parameters: the PR it names, else the server's first.
+        """
+        target = params.get("pr_url") or params.get("default_pr_url")
+        if refuses_change(target, read_only_patterns):
+            raise OmnigentError(READ_ONLY_CODE_HOST_MESSAGE, code=ErrorCode.FORBIDDEN)
+
+    def _marked_read_only(info: dict[str, Any]) -> dict[str, Any]:
+        """An overview whose selected PR is on a read-only host, with its writes turned off."""
+        if is_read_only_pull_request(selected_pull_request(info), read_only_patterns):
+            return mark_read_only(info)
+        return info
 
     async def _require_filesystem_attachment_support(
         request: Request, conv: Conversation, filename: str, capability: str
@@ -247,6 +365,7 @@ def register_resources_routes(
                 session_id=conv.id,
                 conv=conv,
                 app_state=request.app.state,
+                request=request,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
             )
@@ -408,14 +527,14 @@ def register_resources_routes(
         conversation: Conversation,
         runner_path: str,
     ) -> Response:
-        """Stream a file download from the runner without buffering it.
+        """Resume an idle runner if needed and stream a file without buffering it.
 
         The runner serves the bytes straight from disk; forwarding them
         chunk by chunk keeps the server's memory flat however large the
         file is. There is no host fallback: the host tunnel's filesystem
         op answers in a single message, so it cannot stream a file.
 
-        :param request: The incoming request, for the gzip opt-out.
+        :param request: The incoming request, including any media byte range.
         :param session_id: Session/conversation identifier.
         :param conversation: Conversation loaded during authorization.
         :param runner_path: Runner-relative URL carrying ``download=true``.
@@ -426,10 +545,30 @@ def register_resources_routes(
             predates downloads.
         :raises HTTPException: 502 when no runner can be reached.
         """
-        runner_client = await _get_runner_client_for_resource_access(
-            session_id,
-            conversation=conversation,
-        )
+        try:
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id,
+                conversation=conversation,
+            )
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
+                raise
+            # Restarting a runner needs edit access, even when its files are
+            # shared with read-only viewers. Live downloads keep the read gate.
+            conversation = await _validate_session(session_id, request, LEVEL_EDIT)
+            _, conversation = await ensure_runner_connected(
+                session_id=session_id,
+                conv=conversation,
+                app_state=request.app.state,
+                request=request,
+                conversation_store=conversation_store,
+                runner_router=runner_router or get_server_runner_router(),
+                raise_host_refusal=True,
+            )
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id,
+                conversation=conversation,
+            )
         if runner_client is None:
             raise HTTPException(
                 status_code=502,
@@ -437,7 +576,16 @@ def register_resources_routes(
             )
         try:
             resp = await runner_client.send(
-                runner_client.build_request("GET", runner_path, timeout=_download_timeout),
+                runner_client.build_request(
+                    "GET",
+                    runner_path,
+                    headers={
+                        name: request.headers[name]
+                        for name in ("range", "if-range")
+                        if name in request.headers
+                    },
+                    timeout=_download_timeout,
+                ),
                 stream=True,
             )
         except (httpx.HTTPError, ConnectionError) as exc:
@@ -445,7 +593,9 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner download endpoint unavailable",
             ) from exc
-        if resp.status_code == 200 and "content-disposition" in resp.headers:
+        if (resp.status_code in (200, 206) and "content-disposition" in resp.headers) or (
+            resp.status_code == 416 and "content-range" in resp.headers
+        ):
             skip_gzip(request)
             forwarded = {
                 name: resp.headers[name]
@@ -454,6 +604,8 @@ def register_resources_routes(
                     "content-length",
                     "content-encoding",
                     "content-disposition",
+                    "accept-ranges",
+                    "content-range",
                     "cache-control",
                     "x-content-type-options",
                 )
@@ -490,6 +642,8 @@ def register_resources_routes(
         params: dict[str, str] | None = None,
         timeout: float = 10.0,
         unsupported_endpoint_message: str | None = None,
+        *,
+        for_control: bool = False,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
 
@@ -500,16 +654,22 @@ def register_resources_routes(
             e.g. ``{"order": "asc"}``. ``None`` sends no query string.
         :param timeout: Seconds to wait for the runner response.
         :param unsupported_endpoint_message: Upgrade guidance for an unregistered runner route.
+        :param for_control: Read registry metadata without admitting execution.
         :returns: Parsed JSON response body.
         :raises OmnigentError: ``runner_unavailable`` (503) for an unsupported endpoint;
             typed ``not_found`` (404) or
             ``session_agent_missing`` (410) re-derived from the runner body.
-        :raises HTTPException: 502 on any other runner failure.
+        :raises HTTPException: The runner's 400 with its detail when it rejects the request;
+            502 on any other runner failure.
         """
-        runner_client = await _get_runner_client_for_resource_access(
-            session_id,
-            conversation=conversation,
-        )
+        if for_control:
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conversation, for_control=True
+            )
+        else:
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conversation
+            )
         if runner_client is None:
             raise HTTPException(
                 status_code=502,
@@ -547,11 +707,18 @@ def register_resources_routes(
             # Re-derive the typed session-lifecycle 410 (agent deleted or
             # rebound) instead of flattening it to a generic 502.
             _raise_if_runner_session_agent_missing(resp)
+            # A runner 400 is a rejected request (bad SHA, moved PR), so its detail reaches the caller.
+            if (
+                resp.status_code == 400
+                and isinstance(response_payload, dict)
+                and isinstance(response_payload.get("detail"), str)
+            ):
+                raise HTTPException(status_code=400, detail=response_payload["detail"])
+            msg = "runner resource endpoint failed"
             if isinstance(response_payload, dict):
-                error = response_payload.get("error", {})
-                msg = error.get("message") or "runner resource endpoint failed"
-            else:
-                msg = "runner resource endpoint failed"
+                error = response_payload.get("error")
+                if isinstance(error, dict) and isinstance(error.get("message"), str):
+                    msg = error["message"] or msg
             raise HTTPException(status_code=502, detail=msg)
         if not isinstance(response_payload, dict):
             raise HTTPException(
@@ -585,7 +752,8 @@ def register_resources_routes(
         :param op: Host-side op name — ``"list_or_read"`` / ``"changes"``
             / ``"diff"`` / ``"search"`` / ``"github_info"`` /
             ``"github_changes"`` / ``"github_diff"`` / ``"github_pr_diff"`` /
-            ``"github_labels"`` / ``"github_merge_options"`` / ``"github_reviewers"``.
+            ``"github_labels"`` / ``"github_merge_options"`` / ``"github_reviewers"`` /
+        ``"github_review_threads"`` / ``"github_review_thread_comments"``.
             The ``github_*`` ops serve every git provider; their names are
             stable wire ids.
         :param host_params: Op-specific args for the host reader.
@@ -635,8 +803,34 @@ def register_resources_routes(
             raise runner_offline
         return payload
 
+    async def _session_host(
+        conv: Conversation, request: Request
+    ) -> tuple[str | None, HostConnection | None, str | None]:
+        """Return the host a session runs on, its tunnel here, and the session's workspace.
+
+        Side chats and sub-agents run on the host of the session that owns them,
+        but keep their own workspace; like the runner, fall back to the owner's
+        workspace only when the session has none. The tunnel is ``None`` when the
+        host isn't connected here; a host live on another replica raises
+        :class:`WrongReplicaError`, so the client re-addresses.
+
+        :param conv: The authorized session.
+        :param request: The incoming request, for the app's host store.
+        :returns: ``(host id, local host connection or None, workspace)``.
+        """
+        owner = await asyncio.to_thread(routing_host_session, conv, conversation_store) or conv
+        host_id = owner.host_id
+        host = host_registry.get(host_id) if host_registry is not None and host_id else None
+        host_store = getattr(request.app.state, "host_store", None)
+        if host is None and host_id and host_store is not None:
+            record = await asyncio.to_thread(host_store.get_host, host_id)
+            absent = host_absent_error(record) if record is not None else None
+            if isinstance(absent, WrongReplicaError):
+                raise absent
+        return host_id, host, conv.workspace or owner.workspace
+
     async def _environment_reach_for_session(
-        conversation: Conversation,
+        conversation: Conversation, workspace: str | None = None
     ) -> tuple[list[Any], bool, str] | None:
         """Compute a session's browse reach without consulting the runner.
 
@@ -647,12 +841,15 @@ def register_resources_routes(
         the decision has to be made here.
 
         :param conversation: Conversation loaded during authorization.
+        :param workspace: The workspace to resolve against, when it isn't the
+            conversation's own (a sub-agent inheriting its runner's).
         :returns: ``(roots, unconfined, workspace)``, or ``None`` when the
             session has no workspace or spec to resolve.
         """
-        from omnigent.inner.sandbox import is_unconfined, reachable_roots, resolve_sandbox
+        from omnigent.inner.sandbox import declared_filesystem_reach
 
-        if not conversation.workspace:
+        workspace = workspace or conversation.workspace
+        if not workspace:
             return None
         spec = await asyncio.to_thread(
             _load_agent_spec_for_session,
@@ -662,13 +859,8 @@ def register_resources_routes(
         spec_os_env = getattr(spec, "os_env", None) if spec is not None else None
         if spec_os_env is None:
             return None
-        root = Path(conversation.workspace)
-        policy = resolve_sandbox(spec_os_env, root)
-        return (
-            reachable_roots(root, policy),
-            is_unconfined(policy),
-            conversation.workspace,
-        )
+        roots, unconfined = declared_filesystem_reach(Path(workspace), spec_os_env)
+        return roots, unconfined, workspace
 
     def _runner_environment_segment(environment_id: str) -> str:
         """Preserve an environment identifier as one runner URL segment."""
@@ -908,6 +1100,88 @@ def register_resources_routes(
             return True, "/" + client_path.lstrip("/")
         return False, client_path
 
+    def _family_workspace_match(
+        source: Conversation, absolute_path: str
+    ) -> tuple[str, str] | None:
+        """Pick the same-host family member whose workspace holds *absolute_path*.
+
+        :param source: The displayed session.
+        :param absolute_path: Canonical host-absolute path.
+        :returns: ``(member_session_id, path_relative_to_its_workspace)``, or
+            ``None`` when no other member qualifies.
+        """
+        try:
+            family = conversation_store.get_session_family(source.id)
+        except NotImplementedError:
+            return None
+        host_owner = routing_host_session(source, conversation_store)
+        # Without a known host nothing shows that a member's files share this
+        # session's filesystem, and without a known workspace the own-workspace
+        # exclusion below cannot be applied.
+        source_workspace = source.workspace or (host_owner.workspace if host_owner else None)
+        if host_owner is None or host_owner.host_id is None or not source_workspace:
+            return None
+        source_host_id = host_owner.host_id
+        # The displayed session reads its own workspace with ``scope=workspace``,
+        # so a member rooted at the same or an enclosing directory never serves it.
+        # A "/" workspace holds every path.
+        source_root = source_workspace.rstrip("/")
+        if not source_root.startswith("/") or absolute_path.startswith(f"{source_root}/"):
+            return None
+        match: tuple[str, str] | None = None
+        matched_root_length = -1
+        for member in family:
+            # A "/" workspace would hold every host path, so it never matches.
+            root = (member.workspace or "").rstrip("/")
+            if member.id == source.id or not root.startswith("/"):
+                continue
+            if not absolute_path.startswith(f"{root}/") or len(root) <= matched_root_length:
+                continue
+            # The reply cites a path on the displayed session's host; a member on
+            # another host may record the same path for different files, and its
+            # reads route through another host's tunnel.
+            if routing_host_id(member, conversation_store) != source_host_id:
+                continue
+            match = (member.id, absolute_path[len(root) + 1 :])
+            matched_root_length = len(root)
+        return match
+
+    async def _family_workspace_target(
+        source: Conversation, absolute_path: str
+    ) -> tuple[str, str]:
+        """Find the family session whose recorded workspace holds an absolute path.
+
+        Lets a reply show a file a nested worker saved in its own workspace
+        (e.g. a sibling git worktree) without reading anywhere that is not some
+        session's workspace. Only members on the displayed session's host count,
+        and the deepest matching workspace wins, so a worktree nested inside
+        another member's workspace resolves to its own session.
+
+        :param source: The displayed session, already authorized for browsing.
+        :param absolute_path: Canonical host-absolute path, e.g.
+            ``"/home/u/repo-worktrees/fix/shot.png"``.
+        :returns: ``(member_session_id, path_relative_to_its_workspace)``.
+        :raises HTTPException: 400 for a non-canonical path, 404 when no other
+            same-host family member's workspace contains it.
+        """
+        if posixpath.normpath(absolute_path) != absolute_path or absolute_path.startswith("//"):
+            raise HTTPException(status_code=400, detail="Family scope requires a canonical path")
+        match = await asyncio.to_thread(_family_workspace_match, source, absolute_path)
+        if match is None:
+            raise _family_path_not_found()
+        return match
+
+    def _family_path_not_found() -> HTTPException:
+        """The one answer for a family path with no readable member workspace.
+
+        A matching member the caller cannot browse gets this same answer, so it
+        does not reveal where an unshared sibling's workspace is.
+        """
+        return HTTPException(
+            status_code=404,
+            detail="No session in this family has a readable workspace holding that path",
+        )
+
     async def _authorize_absolute_browse(
         conversation: Conversation,
         absolute_path: str,
@@ -976,7 +1250,9 @@ def register_resources_routes(
         except HostFsUnavailableError:
             return None
         except HostFsError as exc:
-            if exc.status == 404:
+            # An older host rejects an op it lacks with a 400; report it as a missing route.
+            is_unknown_op = exc.status == 400 and exc.message.startswith("unknown fs op")
+            if exc.status == 404 or is_unknown_op:
                 raise OmnigentError(exc.message, code=ErrorCode.NOT_FOUND) from exc
             if exc.status == 400:
                 # Invalid path is a client error; surface it verbatim like the
@@ -992,6 +1268,7 @@ def register_resources_routes(
         op: str,
         host_params: dict[str, Any],
         timeout: float | None = None,
+        uncertain_failure_detail: str | None = None,
     ) -> dict[str, Any] | None:
         """Serve a workspace-mutating op over the session's host tunnel.
 
@@ -1001,10 +1278,13 @@ def register_resources_routes(
         :param op: Host-side write op — ``"github_set_preference"``,
             ``"github_prs_update"``, ``"github_labels_update"``,
             ``"github_reviewers_update"``, ``"github_details_update"``,
-            ``"github_attachment_upload"``, ``"github_merge"``, or
+            ``"github_comment_create"``, ``"github_attachment_upload"``, ``"github_merge"``,
+            ``"github_merge_as"``, or
             ``"github_disable_auto_merge"``.
         :param host_params: Op-specific args for the host writer.
         :param timeout: Seconds to wait for the host; the tunnel's default when ``None``.
+        :param uncertain_failure_detail: Report a dispatched write's unavailable result
+            as 502 with this detail instead of treating it as an offline host.
         :returns: The refreshed payload, or ``None`` when no host is bound /
             connected / reachable (caller re-raises the runner-offline error).
         :raises HTTPException: On host-reported failures, reproducing the runner's
@@ -1033,12 +1313,56 @@ def register_resources_routes(
                 params=host_params,
                 **({"timeout": timeout} if timeout is not None else {}),
             )
-        except HostFsUnavailableError:
+        except HostFsUnavailableError as exc:
+            if uncertain_failure_detail is not None:
+                raise HTTPException(status_code=502, detail=uncertain_failure_detail) from exc
             return None
         except HostFsError as exc:
             if exc.status == 400:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
             raise HTTPException(status_code=502, detail=exc.message) from exc
+
+    async def _caller_is_session_owner(conv: Conversation, request: Request) -> bool:
+        """Whether the caller holds the owner grant on the session's root; admins don't count."""
+        return await asyncio.to_thread(
+            _is_session_owner,
+            _get_user_id(request, auth_provider),
+            conv,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        )
+
+    async def _require_pull_request_owner(conv: Conversation, request: Request) -> None:
+        """Refuse a change to the session's pull requests to anyone but its owner.
+
+        Called right after the route's own access check, before anything is stored or sent:
+        every change runs as the host's code-host account, which is the owner's.
+        """
+        if not await _caller_is_session_owner(conv, request):
+            raise OmnigentError(OWNER_ONLY_CHANGES_MESSAGE, code=ErrorCode.FORBIDDEN)
+
+    async def _pull_request_viewer(conv: Conversation, request: Request) -> PullRequestViewer:
+        """Who reads the session's pull request info; the least trusted when unsure."""
+        try:
+            if await _caller_is_session_owner(conv, request):
+                return PullRequestViewer.OWNER
+            if permission_store is not None and await asyncio.to_thread(
+                check_session_access,
+                _get_user_id(request, auth_provider),
+                conv.id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+                conv,
+            ):
+                return PullRequestViewer.EDITOR
+        except Exception:
+            _logger.warning(
+                "Could not decide who reads a session's pull requests",
+                exc_info=True,
+                extra={"session_id": conv.id},
+            )
+        return PullRequestViewer.VIEWER
 
     async def _post_pr_edit(
         session_id: str,
@@ -1048,14 +1372,18 @@ def register_resources_routes(
         host_op: str,
         params: dict[str, Any],
         failure_detail: str,
+        non_idempotent: bool = False,
     ) -> dict[str, Any]:
         """POST a PR edit to the runner, or to the host tunnel when the runner is offline.
 
         :param host_op: Host-side write op, e.g. ``"github_merge"``.
         :param failure_detail: Error detail when the runner's refusal carries none.
+        :param non_idempotent: Preserve uncertainty when the host loses a write result.
         :returns: The runner's or host's result.
         :raises HTTPException: With the runner's status and ``detail`` when it refuses.
         """
+        params = await _github_params(session_id, params)
+        _refuse_read_only_write(params)
         try:
             status, result = await _proxy_post_to_runner(
                 session_id, runner_path, params, conv, timeout=_PR_EDIT_PROXY_TIMEOUT_S
@@ -1064,7 +1392,11 @@ def register_resources_routes(
             if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                 raise
             payload = await _write_workspace_via_host(
-                session_id, conv, op=host_op, host_params=params
+                session_id,
+                conv,
+                op=host_op,
+                host_params=params,
+                uncertain_failure_detail=failure_detail if non_idempotent else None,
             )
             if payload is None:
                 raise
@@ -1089,7 +1421,7 @@ def register_resources_routes(
         :param conversation: Conversation loaded during authorization.
         :param timeout: Seconds to wait for the runner's response.
         :returns: Tuple of (status_code, parsed_json_body).
-        :raises HTTPException: 502 on transport failure.
+        :raises HTTPException: On transport failure or an unreadable runner reply.
         """
         runner_client = await _get_runner_client_for_resource_access(
             session_id,
@@ -1111,12 +1443,16 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
-        return resp.status_code, resp.json()
+        return resp.status_code, _runner_resource_write_payload(
+            resp, session_id=session_id, method="POST"
+        )
 
     async def _proxy_delete_to_runner(
         session_id: str,
         path: str,
         conversation: Conversation,
+        *,
+        for_control: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """Proxy a DELETE request to the runner and return status + JSON.
 
@@ -1124,12 +1460,16 @@ def register_resources_routes(
         :param path: Runner-relative URL path.
         :param conversation: Conversation loaded during authorization.
         :returns: Tuple of (status_code, parsed_json_body).
-        :raises HTTPException: 502 on transport failure.
+        :raises HTTPException: On transport failure or an unreadable runner reply.
         """
-        runner_client = await _get_runner_client_for_resource_access(
-            session_id,
-            conversation=conversation,
-        )
+        if for_control:
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conversation, for_control=True
+            )
+        else:
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conversation
+            )
         if runner_client is None:
             raise HTTPException(
                 status_code=502,
@@ -1142,7 +1482,9 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
-        return resp.status_code, resp.json()
+        return resp.status_code, _runner_resource_write_payload(
+            resp, session_id=session_id, method="DELETE"
+        )
 
     async def _proxy_put_to_runner(
         session_id: str,
@@ -1157,7 +1499,7 @@ def register_resources_routes(
         :param body: JSON body to forward.
         :param conversation: Conversation loaded during authorization.
         :returns: Tuple of (status_code, parsed_json_body).
-        :raises HTTPException: 502 on transport failure.
+        :raises HTTPException: On transport failure or an unreadable runner reply.
         """
         runner_client = await _get_runner_client_for_resource_access(
             session_id,
@@ -1179,7 +1521,9 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
-        return resp.status_code, resp.json()
+        return resp.status_code, _runner_resource_write_payload(
+            resp, session_id=session_id, method="PUT"
+        )
 
     async def _proxy_patch_to_runner(
         session_id: str,
@@ -1194,7 +1538,7 @@ def register_resources_routes(
         :param body: JSON body to forward.
         :param conversation: Conversation loaded during authorization.
         :returns: Tuple of (status_code, parsed_json_body).
-        :raises HTTPException: 502 on transport failure.
+        :raises HTTPException: On transport failure or an unreadable runner reply.
         """
         runner_client = await _get_runner_client_for_resource_access(
             session_id,
@@ -1216,7 +1560,9 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
-        return resp.status_code, resp.json()
+        return resp.status_code, _runner_resource_write_payload(
+            resp, session_id=session_id, method="PATCH"
+        )
 
     # Typed collection routes registered BEFORE /{resource_id} so
     # "environments", "terminals", "files" are not captured as ids.
@@ -1354,6 +1700,7 @@ def register_resources_routes(
             path,
             conv,
             params=forwarded or None,
+            for_control=True,
         )
         await _annotate_direct_attach(page, session_id, request)
         return page
@@ -1414,7 +1761,7 @@ def register_resources_routes(
         resolver = get_runner_direct_attach_resolver()
         if resolver is None:
             return
-        endpoint = resolver(session_id)
+        endpoint = await asyncio.to_thread(resolver, session_id)
         if endpoint is None:
             return
         if not await _caller_owns_session(session_id, request):
@@ -1465,9 +1812,9 @@ def register_resources_routes(
         synthesize-from-body path and predate the gate. The markers
         are client-controlled, so the exemption is narrowed to the
         exact shape those wrappers send — a registered native terminal
-        name with ``session_key`` ``"main"`` — anything else carrying a
-        marker still goes through the declared-name gate (it would
-        otherwise be an arbitrary-terminal bypass).
+        name with ``session_key`` ``"main"`` from a session owner.
+        Other callers still pass the declared-name gate, because the
+        bootstrap path may synthesize a terminal from the request body.
 
         :param session_id: Session/conversation identifier.
         :param request: JSON body with ``terminal`` and
@@ -1477,12 +1824,14 @@ def register_resources_routes(
             declared by the agent spec (or the agent has no
             ``terminals:`` block at all).
         """
+        timings = StageTimings()
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         body = await request.json()
         is_native_bootstrap = (
             bool(body.get("ensure_native_terminal") or body.get("bridge_inject_dir"))
             and native_coding_agent_for_terminal_name(body.get("terminal")) is not None
             and body.get("session_key") == "main"
+            and await _caller_owns_session(session_id, request)
         )
         if not is_native_bootstrap:
             spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
@@ -1509,6 +1858,7 @@ def register_resources_routes(
                     ),
                     code=ErrorCode.INVALID_INPUT,
                 )
+        timings.mark("authorize")
         # A session whose runner merely went to sleep (host still up, or a
         # resumable managed sandbox) is transparently reconnected here, so
         # opening a shell from the web wakes it instead of dead-ending on a
@@ -1522,18 +1872,32 @@ def register_resources_routes(
             session_id=session_id,
             conv=conv,
             app_state=request.app.state,
+            request=request,
             conversation_store=conversation_store,
             runner_router=runner_router or get_server_runner_router(),
         )
+        timings.mark("ensure_runner")
         path = f"/v1/sessions/{session_id}/resources/terminals"
         router = runner_router or get_server_runner_router()
         if router is not None:
-            await asyncio.to_thread(router.require_mcp_registry_support, conv)
+            await asyncio.to_thread(router.require_runtime_support, conv)
         status, payload = await _proxy_post_to_runner(
             session_id,
             path,
             body,
             conv,
+        )
+        timings.mark("runner_launch")
+        _logger.info(
+            "Terminal create finished",
+            extra=debug_event(
+                "terminal_create_finished",
+                session_id=session_id,
+                terminal=body.get("terminal"),
+                native_bootstrap=is_native_bootstrap,
+                status_code=status,
+                **timings.attributes(),
+            ),
         )
         if status >= 400:
             error = payload.get("error", {})
@@ -1571,7 +1935,80 @@ def register_resources_routes(
         """
         conv = await _validate_session(session_id, request, LEVEL_READ)
         path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}"
-        return await _proxy_get_to_runner(session_id, path, conv)
+        return await _proxy_get_to_runner(session_id, path, conv, for_control=True)
+
+    @router.get(
+        "/sessions/{session_id}/resources/terminals/{terminal_id}/shell",
+        response_model=TerminalShellState,
+        responses={
+            403: {"model": ErrorResponse, "description": "The caller can't close this terminal"},
+            404: {
+                "model": ErrorResponse,
+                "description": "No such running terminal in a session the caller can see",
+            },
+            502: {"description": "The runner failed to inspect the terminal"},
+            503: {
+                "model": ErrorResponse,
+                "description": "The runner is offline, or too old to inspect terminals",
+            },
+        },
+    )
+    async def get_session_terminal_shell(
+        request: Request,
+        session_id: str,
+        terminal_id: str,
+    ) -> dict[str, Any]:
+        """
+        Whether a terminal runs anything besides its login shell, so closing it can skip asking.
+
+        Only a caller who may close the terminal may ask: edit access, as deleting it needs.
+        Every miss answers one fixed 404, and runner failures become fixed messages: the
+        runner's text never reaches the caller, and its answer is rebuilt field by field. A
+        runner tunnel on another replica keeps its routing error, so the client can resend.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
+        :returns: ``{"state", "foreground", "background_jobs"}``.
+        """
+        not_found = OmnigentError("Terminal not found", code=ErrorCode.NOT_FOUND)
+        if _TERMINAL_RESOURCE_ID_RE.fullmatch(terminal_id) is None:
+            raise not_found
+        try:
+            conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.NOT_FOUND:
+                raise not_found from None
+            raise
+        path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/shell"
+        older_runner = "This session's runner can't inspect terminals."
+        try:
+            async with asyncio.timeout(_SHELL_PROXY_TIMEOUT_S):
+                payload = await _proxy_get_to_runner(
+                    session_id,
+                    path,
+                    conv,
+                    timeout=_SHELL_PROXY_TIMEOUT_S,
+                    unsupported_endpoint_message=older_runner,
+                    for_control=True,
+                )
+        except TimeoutError:
+            # A runner that stops answering fails the same way as one that answers badly.
+            raise HTTPException(status_code=502, detail="Couldn't inspect the terminal.") from None
+        except WrongReplicaError:
+            # Its host id tells the client where to resend; it carries no runner text.
+            raise
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.NOT_FOUND:
+                raise not_found from None
+            if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
+                # An older runner and an offline one both ask before closing, but read apart.
+                message = older_runner if exc.message == older_runner else _SHELL_RUNNER_OFFLINE
+                raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE) from None
+            raise HTTPException(status_code=502, detail="Couldn't inspect the terminal.") from None
+        except HTTPException:
+            raise HTTPException(status_code=502, detail="Couldn't inspect the terminal.") from None
+        return ShellInspection.from_untrusted(payload).to_dict()
 
     @router.get("/sessions/{session_id}/sign-in-link", response_model=None)
     async def get_session_sign_in_link(request: Request, session_id: str) -> dict[str, Any]:
@@ -1631,6 +2068,7 @@ def register_resources_routes(
                 "'target_session_id' is required",
                 code=ErrorCode.INVALID_INPUT,
             )
+        await require_session_scope(request, target_session_id)
         await _validate_session(target_session_id, request, LEVEL_OWNER)
 
         user_id = _get_user_id(request, auth_provider)
@@ -1732,6 +2170,7 @@ def register_resources_routes(
             session_id,
             path,
             conv,
+            for_control=True,
         )
         if status == 404:
             error = payload.get("error", {})
@@ -2212,6 +2651,7 @@ def register_resources_routes(
         # the parent_conversation_id chain. A session may not name itself
         # as the source — the contract is "copy files down from a parent",
         # and a top-level session has no lineage to copy from.
+        await require_session_scope(request, body.source_session_id, "read")
         if body.source_session_id not in set(
             _ancestor_session_ids(conversation_store, session_id)
         ):
@@ -2409,6 +2849,7 @@ def register_resources_routes(
                     session_id=session_id,
                     conv=conv,
                     app_state=request.app.state,
+                    request=request,
                     conversation_store=conversation_store,
                     runner_router=runner_router or get_server_runner_router(),
                     raise_host_refusal=True,
@@ -2489,23 +2930,27 @@ def register_resources_routes(
     )
     async def list_environment_root(
         request: Request,
+        response: Response,
         session_id: str,
         environment_id: str,
         limit: int = Query(default=20, ge=1, le=1000),
         after: str | None = Query(default=None),
         before: str | None = Query(default=None),
         order: str = Query(default="desc", pattern="^(asc|desc)$"),
+        scope: Literal["workspace"] | None = None,
     ) -> Any:
         """
         List root directory of an environment.
 
         :param request: The incoming FastAPI request (for auth).
+        :param response: The response carrying the enforced file scope.
         :param session_id: Session/conversation identifier.
         :param environment_id: Environment resource id.
         :param limit: Maximum number of entries to return (1-1000, default 20).
         :param after: Cursor entry id for forward pagination.
         :param before: Cursor entry id for backward pagination.
         :param order: Sort order, ``"asc"`` or ``"desc"``.
+        :param scope: ``workspace`` confines the read to the workspace root.
         :returns: PaginatedList of filesystem entries.
         """
         # A host-absolute browse of the filesystem root reaches here: its path
@@ -2519,6 +2964,7 @@ def register_resources_routes(
         if request.query_params.get("base") == "host":
             return await read_or_list_environment_path(
                 request,
+                response,
                 session_id,
                 environment_id,
                 "/",
@@ -2526,6 +2972,7 @@ def register_resources_routes(
                 after=after,
                 before=before,
                 order=order,
+                scope=scope,
             )
         params: dict[str, str] = {"limit": str(limit), "order": order}
         if after is not None:
@@ -2538,6 +2985,8 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/filesystem?{qs}"
         )
         conv = await _authorize_browse_read(session_id, request)
+        if scope == "workspace":
+            response.headers.update(_WORKSPACE_FILE_SCOPE_HEADERS)
         return _skip_gzip_for_binary(
             request,
             await _fs_get_with_host_fallback(
@@ -2592,6 +3041,164 @@ def register_resources_routes(
                 "Session runner does not support content search; update the host and restart the session"
             ),
         )
+
+    @router.post(
+        "/sessions/{session_id}/workspace/direct-access",
+        response_model=None,
+        dependencies=[Depends(require_trusted_origin)],
+    )
+    async def create_workspace_direct_access(request: Request, session_id: str) -> dict[str, Any]:
+        """Give the session owner a short-lived token for its host's workspace socket.
+
+        The owner's desktop app, on the same machine as the host, uses it to call
+        the workspace API without a server round trip. Unconfined sessions only:
+        the host reads the workspace itself and applies no sandbox's hidden paths.
+        Any refusal leaves the client on the server route.
+        """
+        flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+        if not flags.enabled(Feature.WORKSPACE_DIRECT_ACCESS):
+            raise HTTPException(status_code=404, detail="Workspace direct access is disabled")
+        conv, is_owner = await _authorize_browse_read_with_owner(session_id, request)
+        if not is_owner:
+            raise HTTPException(
+                status_code=403, detail="Only the session owner can read its workspace directly"
+            )
+        host_id, host, workspace = await _session_host(conv, request)
+        if host_id is None or host is None:
+            raise HTTPException(status_code=404, detail="The session's host is not connected")
+        socket_path = host.hello.workspace_socket
+        key = host.hello.workspace_token_key
+        if not socket_path or not key:
+            raise HTTPException(
+                status_code=404, detail="The session's host offers no direct access"
+            )
+        # The session's own spec decides confinement, even on an inherited host.
+        reach = await _environment_reach_for_session(conv, workspace)
+        if reach is None or not reach[1]:
+            raise HTTPException(
+                status_code=404, detail="Direct access serves unconfined sessions only"
+            )
+        token, expires_at = mint_token(
+            key, host_id=host_id, session_id=session_id, workspace=reach[2]
+        )
+        return {
+            "host_id": host_id,
+            "socket_path": socket_path,
+            "token": token,
+            "expires_at": expires_at,
+        }
+
+    @router.post("/sessions/{session_id}/workspace/{service}/{method}", response_model=None)
+    async def call_workspace_api(
+        request: Request, session_id: str, service: str, method: str
+    ) -> Response:
+        """Serve the workspace API to any client, answered by the session's host.
+
+        Each method has its gate (:mod:`omnigent.server.workspace_access`): the file
+        methods the file routes' read gate, the pull request reads their REST routes'
+        gates, the pull request changes the session owner's, and an unknown method a
+        404. A change from an untrusted ``Origin`` is refused before any other work.
+        The API never takes absolute paths.
+        Side chats and sub-agents use the host and workspace of the session that
+        owns them. Unconfined sessions only, because the host applies no sandbox's
+        hidden paths. A host on another replica gets the REST wrong-replica error,
+        so the client's fetch re-addresses it; other refusals are Connect errors.
+        """
+        flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+        if not flags.enabled(Feature.WORKSPACE_API_SERVER_ACCESS):
+            raise HTTPException(status_code=404, detail="The workspace API is disabled")
+        try:
+            from connectrpc.code import Code
+        except ImportError:
+            raise HTTPException(
+                status_code=501, detail="The workspace API needs `omnigent[workspace-api]`"
+            ) from None
+        from connectrpc.errors import ConnectError
+        from connectrpc.server import DEFAULT_READ_MAX_BYTES
+
+        from omnigent.api.workspace.v1alpha1.workspace_connect import (
+            WorkspaceServiceASGIApplication,
+        )
+        from omnigent.host.frames import CAP_WORKSPACE_API
+        from omnigent.host.workspace_methods import WORKSPACE_METHODS
+        from omnigent.host.workspace_pull_request_input import MAX_ATTACHMENT_BYTES
+        from omnigent.server.workspace_access import WorkspaceGate, callable_methods, gate_for
+        from omnigent.server.workspace_api import (
+            VIEWER_SHAPED_METHODS,
+            ConnectCallResponse,
+            HostTarget,
+            HostWorkspaceService,
+            PullRequestRoute,
+        )
+
+        gate = gate_for(method)
+        if gate is None:
+            raise HTTPException(status_code=404, detail="Unknown workspace method")
+        # As on REST's multipart route: a page on another site never makes a change.
+        described = WORKSPACE_METHODS[method]
+        if described.pull_request and not described.no_side_effects:
+            require_trusted_origin(request)
+        if gate is WorkspaceGate.BROWSE:
+            conv = await _authorize_browse_read(session_id, request)
+        else:
+            conv = await _validate_session(session_id, request, LEVEL_READ)
+        # The owner grant itself, with no admin pass: only the owner acts as the host's account.
+        # Only an owner-gated method and GetCapabilities, which lists them, need it.
+        if gate is WorkspaceGate.SESSION_OWNER or method == "GetCapabilities":
+            session_owner = await _caller_is_session_owner(conv, request)
+        elif method in VIEWER_SHAPED_METHODS:
+            # The thread reads show the host account's rights to the owner alone; as on REST,
+            # a failed lookup reads them as anyone else would rather than failing the read.
+            viewer = await _pull_request_viewer(conv, request)
+            session_owner = viewer is PullRequestViewer.OWNER
+        else:
+            session_owner = False
+        if gate is WorkspaceGate.SESSION_OWNER and not session_owner:
+            raise OmnigentError(
+                "Only the session's owner can use this through the workspace API",
+                code=ErrorCode.FORBIDDEN,
+            )
+        _host_id, host, workspace = await _session_host(conv, request)
+        # The session's own spec decides confinement, even on an inherited host.
+        reach = await _environment_reach_for_session(conv, workspace) if host is not None else None
+        target: HostTarget | ConnectError
+        if host is None or host_registry is None:
+            target = ConnectError(Code.UNAVAILABLE, "The session's host is not connected")
+        elif CAP_WORKSPACE_API not in host.hello.capabilities:
+            target = ConnectError(Code.UNIMPLEMENTED, "The session's host needs an update")
+        elif reach is None or not reach[1]:
+            target = ConnectError(
+                Code.FAILED_PRECONDITION, "The workspace API serves unconfined sessions only"
+            )
+        else:
+            target = HostTarget(host_registry, host, reach[2])
+        forwarder = HostWorkspaceService(
+            target,
+            content_search=flags.enabled(Feature.WORKSPACE_CONTENT_SEARCH),
+            pull_requests=PullRequestRoute(
+                session_id,
+                vouch=lambda pr_url: _workspace_pull_request_vouch(session_id, pr_url),
+                overview=lambda payload, sent_at: _with_server_pull_requests(
+                    session_id, payload, sent_at
+                ),
+                viewer=PullRequestViewer.OWNER if session_owner else PullRequestViewer.VIEWER,
+                read_only_code_hosts=read_only_patterns,
+            ),
+            # Only GetCapabilities lists methods, and it needs the browse gate.
+            callable_methods=callable_methods(
+                browse=gate is WorkspaceGate.BROWSE, session_owner=session_owner
+            ),
+        )
+        # An upload may be as large as an attachment, but only once the owner gate has passed;
+        # every other call, and anyone else's, keeps connectrpc's default read limit.
+        read_max_bytes = (
+            MAX_ATTACHMENT_BYTES + _UPLOAD_FIELDS_MARGIN_BYTES
+            if method == "UploadAttachment" and session_owner
+            else DEFAULT_READ_MAX_BYTES
+        )
+        app = WorkspaceServiceASGIApplication(forwarder, read_max_bytes=read_max_bytes)
+        # connectrpc types ASGI with asgiref's TypedDicts; Starlette's are plain mappings.
+        return ConnectCallResponse(cast("ASGIApp", app), f"/{service}/{method}")
 
     @router.get(
         "/sessions/{session_id}/resources/environments/{environment_id}/search",
@@ -2809,6 +3416,8 @@ def register_resources_routes(
         request: Request,
         session_id: str,
         pr_url: str | None = None,
+        head_sha: str | None = None,
+        base_sha: str | None = None,
     ) -> Any:
         """
         Return the whole PR as one unified diff patch.
@@ -2822,13 +3431,94 @@ def register_resources_routes(
         :returns: JSON with the ``patch`` text.
         """
         conv = await _authorize_browse_read(session_id, request)
+        params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
+        if head_sha:
+            params["head_sha"] = head_sha
+        if base_sha:
+            params["base_sha"] = base_sha
         return await _fs_get_with_host_fallback(
             session_id,
             conv,
             op="github_pr_diff",
-            host_params={"pr_url": pr_url} if pr_url else {},
-            runner_params={"pr_url": pr_url} if pr_url else None,
+            host_params=params,
+            runner_params=params or None,
             runner_path=f"/v1/sessions/{session_id}/resources/github/diff",
+        )
+
+    @file_read_router.get(
+        "/sessions/{session_id}/resources/github/commit-diff",
+        # Internal (UI GitHub commit view) — hidden from the public API reference.
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def read_github_commit_diff(
+        request: Request,
+        session_id: str,
+        pr_url: str | None = None,
+        commit_sha: str | None = None,
+    ) -> Any:
+        """
+        Return one commit of the selected PR as a unified diff patch.
+
+        A dedicated route rather than a parameter on ``/diff``: a peer that predates
+        it answers 404 instead of silently returning the whole-PR patch. Falls back
+        to the host tunnel when the runner is offline.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param commit_sha: A full commit id of the selected PR.
+        :returns: JSON with the ``patch`` text.
+        """
+        conv = await _authorize_browse_read(session_id, request)
+        params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
+        if commit_sha is not None:
+            params["commit_sha"] = commit_sha
+        return await _fs_get_with_host_fallback(
+            session_id,
+            conv,
+            op="github_commit_diff",
+            host_params=params,
+            runner_params=params or None,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/commit-diff",
+        )
+
+    @file_read_router.get(
+        "/sessions/{session_id}/resources/github/compare-diff",
+        # Internal (UI "Changes since" view) — hidden from the public API reference.
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def read_github_compare_diff(
+        request: Request,
+        session_id: str,
+        pr_url: str | None = None,
+        head_sha: str | None = None,
+        from_sha: str | None = None,
+    ) -> Any:
+        """
+        Return the selected PR's changes after one of its commits, up to its head.
+
+        Falls back to the host tunnel when the runner is offline.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param head_sha: The PR head the panel shows, a full commit id.
+        :param from_sha: One of the PR's commits, a full commit id.
+        :returns: JSON with the ``patch`` text.
+        """
+        conv = await _authorize_browse_read(session_id, request)
+        params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
+        if head_sha is not None:
+            params["head_sha"] = head_sha
+        if from_sha is not None:
+            params["from_sha"] = from_sha
+        return await _fs_get_with_host_fallback(
+            session_id,
+            conv,
+            op="github_compare_diff",
+            host_params=params,
+            runner_params=params or None,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/compare-diff",
         )
 
     @file_read_router.get(
@@ -2880,6 +3570,7 @@ def register_resources_routes(
             if value is not None
         }
         encoded = _runner_path_segment(relative_path, absolute=relative_path.startswith("/"))
+        params = await _github_params(session_id, params)
         return await _fs_get_with_host_fallback(
             session_id,
             conv,
@@ -2909,6 +3600,7 @@ def register_resources_routes(
     )
     async def read_or_list_environment_path(
         request: Request,
+        response: Response,
         session_id: str,
         environment_id: str,
         relative_path: str,
@@ -2919,11 +3611,13 @@ def register_resources_routes(
         # A plain default, not ``Query(...)``: the root listing calls this
         # function directly, and a ``Query`` object is truthy.
         download: bool = False,
+        scope: Literal["workspace", "family"] | None = None,
     ) -> Any:
         """
         Read a file or list a directory in an environment.
 
         :param request: The incoming FastAPI request (for auth).
+        :param response: The response carrying the enforced file scope.
         :param session_id: Session/conversation identifier.
         :param environment_id: Environment resource id.
         :param relative_path: Path relative to environment root.
@@ -2935,6 +3629,9 @@ def register_resources_routes(
         :param download: When ``True``, stream the complete file as an
             attachment with no size cap instead of the capped JSON
             envelope. A directory rejects it with 400.
+        :param scope: ``workspace`` also confines owner reads, including symlinks.
+            ``family`` takes a host-absolute path and reads it from the family
+            session whose workspace holds it, confined like ``workspace``.
         :returns: File content or directory listing, or the raw file.
         """
         params: dict[str, str] = {"limit": str(limit), "order": order}
@@ -2948,24 +3645,61 @@ def register_resources_routes(
         # shared context, everything past it is the owner's own machine. See
         # `_mutating_level` for why anything weaker would make this route a
         # way around the owner-scoped host filesystem endpoint.
+        requested_path = relative_path
         absolute, relative_path = _resolve_browse_path(request, relative_path)
-        conv, owner = await _authorize_browse_read_with_owner(session_id, request, relative_path)
+        family_scope = scope == "family"
+        if family_scope:
+            # ``base=host`` with the path's leading slash dropped, as the client sends
+            # it; checked before browse normalization collapses extra leading slashes.
+            # Matching uses recorded workspaces, which root the primary environment;
+            # a terminal environment may be rooted elsewhere.
+            if (
+                not absolute
+                or download
+                or requested_path.startswith("/")
+                or environment_id != DEFAULT_ENVIRONMENT_ID
+            ):
+                raise HTTPException(
+                    status_code=400, detail="Family scope reads an absolute file path"
+                )
+            source = await _authorize_browse_read(session_id, request)
+            # From here on this is an ordinary workspace-scoped read of the member
+            # session, under that session's own browse authorization.
+            session_id, relative_path = await _family_workspace_target(source, relative_path)
+            absolute, scope = False, "workspace"
+            try:
+                conv, owner = await _authorize_browse_read_with_owner(
+                    session_id, request, relative_path
+                )
+            except OmnigentError as exc:
+                raise _family_path_not_found() from exc
+        else:
+            conv, owner = await _authorize_browse_read_with_owner(
+                session_id, request, relative_path
+            )
+        if scope == "workspace" and (absolute or ntpath.isabs(relative_path)):
+            raise HTTPException(status_code=400, detail="Workspace scope requires a relative path")
 
         # The owner may browse a workspace symlink's outside target by absolute
         # path already, so the runner is told it may follow the link; everyone
         # else keeps the workspace boundary. The root itself is never a link.
-        reach = {"scope": "reach"} if owner and not absolute and relative_path else {}
-        qs = urllib.parse.urlencode({**params, **reach})
+        scope_params = {"scope": "workspace"} if scope == "workspace" else {}
+        if scope is None and owner and not absolute and relative_path:
+            scope_params["scope"] = "reach"
+        qs = urllib.parse.urlencode({**params, **scope_params})
         runner_rel = _runner_path_segment(relative_path, absolute=absolute)
         if download:
-            return await _stream_download_from_runner(
+            download_response = await _stream_download_from_runner(
                 request,
                 session_id,
                 conv,
                 f"/v1/sessions/{session_id}/resources/environments"
                 f"/{_runner_environment_segment(environment_id)}/filesystem/{runner_rel}?"
-                + urllib.parse.urlencode({"download": "true", **reach}),
+                + urllib.parse.urlencode({"download": "true", **scope_params}),
             )
+            if scope == "workspace" and download_response.status_code in (200, 206):
+                download_response.headers.update(_WORKSPACE_FILE_SCOPE_HEADERS)
+            return download_response
         path = (
             f"/v1/sessions/{session_id}/resources/environments"
             f"/{_runner_environment_segment(environment_id)}/filesystem/{runner_rel}?{qs}"
@@ -2979,6 +3713,10 @@ def register_resources_routes(
             if absolute
             else None
         )
+        if scope == "workspace":
+            response.headers.update(
+                _FAMILY_FILE_SCOPE_HEADERS if family_scope else _WORKSPACE_FILE_SCOPE_HEADERS
+            )
         # The session is already validated above at the browse level, which is
         # stricter than main's plain LEVEL_READ for an absolute path.
         return _skip_gzip_for_binary(
@@ -3141,78 +3879,203 @@ def register_resources_routes(
             publish_invalidation=False,
         )
 
-    # ── GitHub integration (read-only) ───────────────────────────
-    # Registered BEFORE the generic ``/{resource_id}`` lookup so
-    # ``/resources/github`` is not captured as a resource id. The diff route
-    # lives on ``file_read_router`` (gzip) above.
+    # ── Pull requests (stored on the server) ──────────────────────
+    # The server owns which PRs belong to a session. The runner or host fetches
+    # every PR from its forge, for the PR the server vouches for, and the server
+    # keeps the list and last states so the tab shows them while both are offline.
 
-    @router.get(
-        "/sessions/{session_id}/resources/github",
-        response_model=None,
-    )
-    async def get_session_github(
-        request: Request,
-        session_id: str,
-        pr_url: str | None = None,
+    async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Vouch for the PR a GitHub request targets, so the runner or host serves it.
+
+        :raises HTTPException: 400 when the request names a PR the session doesn't link.
+        """
+        if pull_request_store is None:
+            return params
+        try:
+            stored = await asyncio.to_thread(pull_request_store.read, session_id)
+        except Exception:  # Storage trouble must not break the live panel.
+            _logger.warning(
+                "Could not read session pull requests",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return params
+        try:
+            return {**params, **server_prs.vouch(stored, params.get("pr_url"))}
+        except server_prs.NotAssociatedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def _workspace_pull_request_vouch(
+        session_id: str, pr_url: str
+    ) -> PullRequestVouch | None:
+        """The server's vouch for a workspace API pull request read, as REST gives it.
+
+        :returns: ``None`` until the server stores the session's PRs, so the host's own
+            record decides.
+        :raises ConnectError: FAILED_PRECONDITION for a PR the session doesn't link.
+        """
+        from connectrpc.code import Code
+        from connectrpc.errors import ConnectError
+
+        try:
+            params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
+        except HTTPException as exc:
+            raise ConnectError(Code.FAILED_PRECONDITION, str(exc.detail)) from exc
+        if params.get("server_tracked") is not True:
+            return None
+        default_pr_url = params.get("default_pr_url")
+        return PullRequestVouch(
+            server_tracked=True,
+            default_pr_url=default_pr_url if isinstance(default_pr_url, str) else None,
+        )
+
+    async def _with_server_pull_requests(
+        session_id: str, info: dict[str, Any], requested_at: float
     ) -> dict[str, Any]:
-        """
-        Return GitHub context (repo, branch, base ref, PR) for a session.
+        """Store a runner or host payload's PRs, then answer with the server's list.
 
-        Proxies to the runner, which shells out to ``gh``/``git`` in the
-        workspace. Returns an ``available: false`` payload (200) when ``gh`` is
-        missing or the workspace is not a git repo.
-
-        :param request: The incoming FastAPI request (for auth).
-        :param session_id: Session/conversation identifier.
-        :returns: The ``session.github.info`` object.
+        :param requested_at: Epoch seconds the server sent the request ``info`` answers.
         """
-        conv = await _validate_session(session_id, request, LEVEL_READ)
-        return await _fs_get_with_host_fallback(
+        if pull_request_store is None:
+            return _marked_read_only(info)
+        try:
+            stored = await asyncio.to_thread(
+                server_prs.ingest_info,
+                pull_request_store,
+                session_id,
+                info,
+                requested_at=requested_at,
+            )
+        except Exception:  # Storage trouble must not break the live panel.
+            _logger.warning(
+                "Could not store session pull requests",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return _marked_read_only(info)
+        # A reply with only the session's links read no PR states.
+        if pull_request_refresher is not None and info.get("reply") != ASSOCIATION_REPLY:
+            pull_request_refresher.note_read(session_id, requested_at)
+        return _marked_read_only(server_prs.answer(info, stored))
+
+    async def _record_attached(session_id: str, info: dict[str, Any]) -> None:
+        """Link the PR a successful attach selected, clearing an earlier unlink.
+
+        :raises HTTPException: 409 when the session has no room for it.
+        """
+        selected = info.get("selected_pr_url")
+        if pull_request_store is None or not isinstance(selected, str):
+            return
+        report = next(
+            (item for item in server_prs.parse_reports(info.get("prs")) if item.url == selected),
+            None,
+        )
+        if report is None:
+            return
+        try:
+            await asyncio.to_thread(pull_request_store.attach, session_id, report)
+        except SessionPullRequestLimitError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception:  # The host linked it; storage trouble must not fail the request.
+            _logger.warning(
+                "Could not store a linked pull request",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+
+    async def _store_unlink(session_id: str, url: str) -> None:
+        """Record an unlink the runner or host accepted; storage trouble is logged."""
+        if pull_request_store is None:
+            return
+        try:
+            await asyncio.to_thread(pull_request_store.remove, session_id, url)
+        except Exception:
+            _logger.warning(
+                "Could not store a pull request unlink",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+
+    async def _github_info(
+        session_id: str,
+        conv: Conversation,
+        pr_url: str | None = None,
+        *,
+        allow_cached: bool = False,
+        viewer: PullRequestViewer | None = None,
+    ) -> dict[str, Any]:
+        """Read PR context through the runner or host and store what it reports.
+
+        :param allow_cached: The client polls again soon, so the runner may answer
+            from its previous read.
+        :param viewer: Who reads it; only the owner's read asks for the host account's rights,
+            and a background refresh, with no reader, never does.
+        """
+        params = await _github_params(
+            session_id,
+            {
+                **({"pr_url": pr_url} if pr_url else {}),
+                **({"allow_cached": True} if allow_cached else {}),
+            },
+        )
+        if viewer is not None:
+            params = review_read_params(params, viewer)
+        requested_at = time.time()
+        info = await _fs_get_with_host_fallback(
             session_id,
             conv,
             op="github_info",
-            host_params={"pr_url": pr_url} if pr_url else {},
-            runner_params={"pr_url": pr_url} if pr_url else None,
+            host_params=params,
+            runner_params=params or None,
             runner_path=f"/v1/sessions/{session_id}/resources/github",
         )
+        # A runner or host may answer from a read that began before this request.
+        age = info.pop("cache_age_s", 0)
+        if isinstance(age, int | float) and age > 0:
+            requested_at -= age
+        return await _with_server_pull_requests(session_id, info, requested_at)
 
-    @router.get(
-        "/sessions/{session_id}/resources/github/changes",
-        response_model=None,
-    )
-    async def list_session_github_changes(
-        request: Request,
+    async def _update_host_pull_requests(
         session_id: str,
-        pr_url: str | None = None,
+        conv: Conversation,
+        url: str,
+        action: str,
+        *,
+        store_unlink: bool = False,
+        associations_only: bool = False,
     ) -> dict[str, Any]:
-        """
-        List the PR's changed files (empty when the branch has no PR).
+        """Link or unlink a PR in the runner's or host's session registry, and store the result.
 
-        :param request: The incoming FastAPI request (for auth).
-        :param session_id: Session/conversation identifier.
-        :returns: Flat list of changed files with ``status`` and line counts.
+        Linking checks the session has room before the host is asked to link the PR.
+
+        :param store_unlink: Record a ``remove`` on the server once the host accepts it.
+        :param associations_only: Ask for only the session's links back, which a link reads
+            with its access check and an unlink with no provider call. An older runner or host
+            ignores it and answers with a full read.
+        :raises OmnigentError: ``RUNNER_UNAVAILABLE`` when neither can answer.
+        :raises HTTPException: 409 when the session has no room for another PR.
         """
-        conv = await _authorize_browse_read(session_id, request)
-        return await _fs_get_with_host_fallback(
+        if action == "attach" and pull_request_store is not None:
+            try:
+                await asyncio.to_thread(pull_request_store.check_room, session_id, url)
+            except SessionPullRequestLimitError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except Exception:  # The attach below still records what it can.
+                _logger.warning(
+                    "Could not check the session's pull request limit",
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+        params = await _github_params(
             session_id,
-            conv,
-            op="github_changes",
-            host_params={"pr_url": pr_url} if pr_url else {},
-            runner_params={"pr_url": pr_url} if pr_url else None,
-            runner_path=f"/v1/sessions/{session_id}/resources/github/changes",
+            {
+                "url": url,
+                "action": action,
+                "session_id": session_id,
+                **({"reply": ASSOCIATION_REPLY} if associations_only else {}),
+            },
         )
-
-    @router.post("/sessions/{session_id}/resources/github/prs", response_model=None)
-    async def update_session_github_pr(request: Request, session_id: str) -> dict[str, Any]:
-        conv = await _validate_session(session_id, request, LEVEL_EDIT)
-        body = await request.json()
-        if not isinstance(body, dict) or not isinstance(body.get("url"), str):
-            raise HTTPException(status_code=400, detail="Expected a pull request URL")
-        params = {
-            "url": body["url"],
-            "action": body.get("action", "attach"),
-            "session_id": session_id,
-        }
+        requested_at = time.time()
         try:
             status, result = await _proxy_post_to_runner(
                 session_id,
@@ -3228,12 +4091,345 @@ def register_resources_routes(
             )
             if payload is None:
                 raise
-            return payload
-        if status >= 400:
-            raise HTTPException(
-                status_code=status, detail=result.get("detail", "Cannot update pull requests")
+            result = payload
+        else:
+            if status >= 400:
+                raise HTTPException(
+                    status_code=status,
+                    detail=result.get("detail", "Cannot update pull requests"),
+                )
+        if action == "attach":
+            await _record_attached(session_id, result)
+        elif store_unlink:
+            await _store_unlink(session_id, url)
+        return await _with_server_pull_requests(session_id, result, requested_at)
+
+    def _tunnel_is_local(conv: Conversation) -> bool:
+        """Whether this replica holds the session's runner or host tunnel."""
+        from omnigent.runtime import get_runner_router
+
+        routing = get_runner_router()
+        if (
+            conv.runner_id is not None
+            and routing is not None
+            and routing.runner_is_online(conv.runner_id)
+        ):
+            return True
+        return (
+            conv.host_id is not None
+            and host_registry is not None
+            and host_registry.get(conv.host_id) is not None
+        )
+
+    async def _refresh_session_pull_requests(session_id: str) -> None:
+        """Read a session's PR info from its runner or host, which stores what it reports."""
+        conv = await _validate_session(session_id)
+        if not _tunnel_is_local(conv):
+            return
+        stored = (
+            await asyncio.to_thread(pull_request_store.read, session_id)
+            if pull_request_store is not None
+            else None
+        )
+        # Outside a git checkout, a synced session without PRs has none to refresh.
+        if conv.git_branch is None and stored is not None and stored.synced and not stored.entries:
+            return
+        await _github_info(session_id, conv)
+
+    if pull_request_refresher is not None and pull_request_store is not None:
+        pull_request_refresher.bind(_refresh_session_pull_requests)
+
+    @router.get("/sessions/{session_id}/pull-requests", response_model=SessionPullRequestList)
+    async def list_session_pull_requests(
+        request: Request,
+        session_id: str,
+        limit: int = Query(default=100, ge=1, le=100),
+        after: str | None = Query(default=None, max_length=2048),
+    ) -> SessionPullRequestList:
+        """
+        List the session's linked pull requests from the server.
+
+        Never contacts the runner or host, so it answers while both are
+        offline. Each entry carries the state the host last fetched, and
+        ``synced`` says whether the server has imported the session's PRs yet.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param limit: The most PRs to return.
+        :param after: The ``last_id`` (PR URL) of the previous page.
+        :returns: A page of linked PRs in display order.
+        """
+        await _validate_session(session_id, request, LEVEL_READ)
+        if pull_request_store is None:
+            return SessionPullRequestList()
+        try:
+            page = await asyncio.to_thread(
+                pull_request_store.list_page, session_id, limit=limit, after_url=after
             )
-        return result
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=400, detail="`after` is not a pull request linked to this session"
+            ) from exc
+        return server_prs.list_page(page)
+
+    @router.delete("/sessions/{session_id}/pull-requests", response_model=SessionPullRequestList)
+    async def unlink_session_pull_request(
+        request: Request,
+        session_id: str,
+        url: str = Query(max_length=2048),
+    ) -> SessionPullRequestList:
+        """
+        Unlink a pull request from the session, whether or not its host is online.
+
+        The server's unlink stands on its own; it is also passed to the runner
+        or host when one is reachable, so its local list stops reporting the PR.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param url: The linked PR's URL.
+        :returns: The first page of the session's remaining linked PRs.
+        """
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        if pull_request_store is None:
+            raise OmnigentError(
+                "Pull request storage is unavailable", code=ErrorCode.INTERNAL_ERROR
+            )
+        await asyncio.to_thread(pull_request_store.remove, session_id, url)
+        try:
+            await _update_host_pull_requests(
+                session_id, conv, url, "remove", associations_only=True
+            )
+        except OmnigentError as exc:
+            # The client re-addresses to the replica holding the host; repeating is safe.
+            if exc.code == ErrorCode.WRONG_REPLICA:
+                raise
+            _logger.debug(
+                "Unlink not forwarded to the session host",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+        except HTTPException:  # The stored unlink stands either way.
+            _logger.debug(
+                "Unlink not forwarded to the session host",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+        page = await asyncio.to_thread(pull_request_store.list_page, session_id, limit=100)
+        return server_prs.list_page(page)
+
+    # ── GitHub integration (read-only) ───────────────────────────
+    # Registered BEFORE the generic ``/{resource_id}`` lookup so
+    # ``/resources/github`` is not captured as a resource id. The diff route
+    # lives on ``file_read_router`` (gzip) above.
+
+    @router.get(
+        "/sessions/{session_id}/resources/repository-branches",
+        response_model=SessionRepositoryBranchList,
+    )
+    async def get_session_repository_branches(request: Request, session_id: str) -> dict[str, Any]:
+        """Suggest fork branches without waking or modifying the source sandbox."""
+        from omnigent.onboarding.sandboxes.types import clone_dir_names
+        from omnigent.server.managed_hosts import (
+            parse_repo_workspace,
+            read_managed_repo_workspaces,
+        )
+
+        conversation = await _validate_session(session_id, request, LEVEL_READ)
+        workspaces = read_managed_repo_workspaces(conversation.labels)
+        try:
+            repositories = [parse_repo_workspace(workspace) for workspace in workspaces]
+        except ValueError:
+            return {"repositories": []}
+        unknown = {
+            "repositories": [
+                {"url": repository.url, "branch": None, "pushed": None}
+                for repository in repositories
+            ]
+        }
+        if not repositories or not conversation.workspace:
+            return unknown
+        targets = [
+            {"url": repository.url, "path": name if len(repositories) > 1 else ""}
+            for repository, name in zip(repositories, clone_dir_names(repositories), strict=True)
+        ]
+        try:
+            async with asyncio.timeout(7.0):
+                return await _fs_get_with_host_fallback(
+                    session_id,
+                    conversation,
+                    op="repository_branches",
+                    host_params={"repositories": targets},
+                    runner_path=f"/v1/sessions/{session_id}/resources/repository-branches",
+                    runner_params={"repositories": json.dumps(targets)},
+                    runner_timeout=7.0,
+                )
+        except TimeoutError:
+            return unknown
+        except OmnigentError as exc:
+            if exc.code not in {
+                ErrorCode.RUNNER_UNAVAILABLE,
+                ErrorCode.CONFLICT,
+                ErrorCode.NOT_FOUND,
+                ErrorCode.SESSION_AGENT_MISSING,
+            }:
+                raise
+        except HTTPException as exc:
+            if exc.status_code not in {400, 404, 410, 502, 503, 504}:
+                raise
+        return unknown
+
+    @router.get(
+        "/sessions/{session_id}/resources/github",
+        response_model=None,
+    )
+    async def get_session_github(
+        request: Request,
+        session_id: str,
+        pr_url: str | None = None,
+        allow_cached: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Return GitHub context (repo, branch, base ref, PR) for a session.
+
+        Proxies to the runner, which shells out to ``gh``/``git`` in the
+        workspace. Returns an ``available: false`` payload (200) when ``gh`` is
+        missing or the workspace is not a git repo.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param allow_cached: Set by a client that polls again soon: the answer may
+            come from the runner's previous read, at most a minute old.
+        :returns: The ``session.github.info`` object.
+        """
+        conv = await _validate_session(session_id, request, LEVEL_READ)
+        viewer = await _pull_request_viewer(conv, request)
+        info = await _github_info(
+            session_id, conv, pr_url, allow_cached=allow_cached, viewer=viewer
+        )
+        # Applied here, not in _github_info: background refreshes have no caller.
+        return info_for_viewer(info, viewer)
+
+    @router.get(
+        "/sessions/{session_id}/resources/github/changes",
+        response_model=None,
+    )
+    async def list_session_github_changes(
+        request: Request,
+        session_id: str,
+        pr_url: str | None = None,
+        head_sha: str | None = None,
+        base_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        List the PR's changed files (empty when the branch has no PR).
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param head_sha: With ``base_sha``, the revision of the displayed patch;
+            the list is rejected when the PR moved off it.
+        :returns: Flat list of changed files with ``status`` and line counts.
+        """
+        conv = await _authorize_browse_read(session_id, request)
+        params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
+        if head_sha:
+            params["head_sha"] = head_sha
+        if base_sha:
+            params["base_sha"] = base_sha
+        return await _fs_get_with_host_fallback(
+            session_id,
+            conv,
+            op="github_changes",
+            host_params=params,
+            runner_params=params or None,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/changes",
+        )
+
+    @router.get(
+        "/sessions/{session_id}/resources/github/commits",
+        response_model=None,
+    )
+    async def list_session_github_commits(
+        request: Request,
+        session_id: str,
+        pr_url: str | None = None,
+        head_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        List the PR's commits, oldest first, at the displayed head.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param head_sha: The full head commit id the panel shows; rejected when the PR moved.
+        :returns: ``list`` of ``session.github.commit`` objects with ``has_more``.
+        """
+        conv = await _authorize_browse_read(session_id, request)
+        params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
+        if head_sha:
+            params["head_sha"] = head_sha
+        return await _fs_get_with_host_fallback(
+            session_id,
+            conv,
+            op="github_commits",
+            host_params=params,
+            runner_params=params or None,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/commits",
+        )
+
+    @router.post(
+        "/sessions/{session_id}/resources/github/prs/orchestrated",
+        response_model=None,
+        include_in_schema=False,
+    )
+    @router.post("/sessions/{session_id}/resources/github/prs", response_model=None)
+    async def update_session_github_pr(request: Request, session_id: str) -> dict[str, Any]:
+        """
+        Link a pull request the session's host can read, or unlink one.
+
+        Both need the runner or host online: linking verifies the PR with its
+        provider account, and the server records an unlink once the host accepts
+        it. ``DELETE /pull-requests`` unlinks while they are offline.
+
+        :param request: JSON body with ``url``, ``action`` (``attach`` or ``remove``) and an
+            optional ``reply`` of ``"association"``, which answers with only the session's
+            links. The orchestrated route, which agents call, always answers that way.
+        :param session_id: Session/conversation identifier.
+        :returns: The refreshed ``session.github.info`` object.
+        """
+        from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+        from omnigent.server.session_orchestration import require_orchestration_source
+
+        if request.url.path.endswith("/prs/orchestrated") and not request.headers.get(
+            ORCHESTRATION_SOURCE_HEADER
+        ):
+            raise OmnigentError(
+                "PR linking requires an orchestration source", code=ErrorCode.FORBIDDEN
+            )
+        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+            if not request.app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS):
+                raise OmnigentError("Scripted sessions are disabled", code=ErrorCode.FORBIDDEN)
+            await asyncio.to_thread(
+                require_orchestration_source,
+                request,
+                _get_user_id(request, auth_provider),
+                conversation_store,
+                permission_store,
+            )
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("url"), str):
+            raise HTTPException(status_code=400, detail="Expected a pull request URL")
+        action = body.get("action", "attach")
+        orchestrated = ORCHESTRATION_SOURCE_HEADER in request.headers
+        return await _update_host_pull_requests(
+            session_id,
+            conv,
+            body["url"],
+            action,
+            store_unlink=action == "remove",
+            associations_only=orchestrated or body.get("reply") == ASSOCIATION_REPLY,
+        )
 
     @router.post(
         "/sessions/{session_id}/resources/github/preferences",
@@ -3258,10 +4454,13 @@ def register_resources_routes(
         :returns: The refreshed ``session.github.info`` object.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
         body = await request.json()
         params = {"account": body.get("account"), "remote": body.get("remote")}
         if body.get("pr_url"):
             params.update(pr_url=body["pr_url"], session_id=session_id)
+        params = await _github_params(session_id, params)
+        requested_at = time.time()
         try:
             status, result = await _proxy_post_to_runner(
                 session_id,
@@ -3278,14 +4477,14 @@ def register_resources_routes(
             )
             if payload is None:
                 raise
-            return payload
+            return await _with_server_pull_requests(session_id, payload, requested_at)
         if status >= 400:
             error = result.get("error", {})
             raise OmnigentError(
                 error.get("message", f"GitHub preference update failed (HTTP {status})"),
                 code=error.get("code", ErrorCode.INTERNAL_ERROR),
             )
-        return result
+        return await _with_server_pull_requests(session_id, result, requested_at)
 
     @router.get(
         "/sessions/{session_id}/resources/github/labels",
@@ -3308,12 +4507,14 @@ def register_resources_routes(
         :returns: A list of ``{name, color, description}`` with ``has_more``.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        params = await _github_params(session_id, {"pr_url": pr_url})
         return await _fs_get_with_host_fallback(
             session_id,
             conv,
             op="github_labels",
-            host_params={"pr_url": pr_url},
-            runner_params={"pr_url": pr_url},
+            host_params=params,
+            runner_params=params,
             runner_path=f"/v1/sessions/{session_id}/resources/github/labels",
             runner_timeout=_PR_EDIT_PROXY_TIMEOUT_S,
         )
@@ -3334,6 +4535,7 @@ def register_resources_routes(
         :returns: A ``session.github.pr_labels`` with the PR's resulting labels.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
@@ -3371,12 +4573,14 @@ def register_resources_routes(
         :returns: A ``session.github.merge_options`` with ``methods`` and ``default``.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        params = await _github_params(session_id, {"pr_url": pr_url})
         return await _fs_get_with_host_fallback(
             session_id,
             conv,
             op="github_merge_options",
-            host_params={"pr_url": pr_url},
-            runner_params={"pr_url": pr_url},
+            host_params=params,
+            runner_params=params,
             runner_path=f"/v1/sessions/{session_id}/resources/github/merge-options",
             runner_timeout=_PR_EDIT_PROXY_TIMEOUT_S,
         )
@@ -3399,6 +4603,7 @@ def register_resources_routes(
         :returns: A ``session.github.pr_merge``.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
@@ -3411,6 +4616,45 @@ def register_resources_routes(
                 "pr_url": body["pr_url"],
                 "merge_method": body.get("merge_method"),
                 "expected_head": body.get("expected_head"),
+            },
+            failure_detail="Cannot merge the pull request",
+        )
+
+    @router.post(
+        "/sessions/{session_id}/resources/github/merge-as",
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def merge_session_github_pr_as(request: Request, session_id: str) -> dict[str, Any]:
+        """
+        Merge the selected PR as the account the merge dialog showed.
+
+        A route apart from ``/merge``, so a server, runner, or host that can't
+        bind the account refuses the request instead of merging as the saved one.
+
+        :param request: JSON body with the ``/merge`` fields and ``account``, the
+            login the merge runs as.
+        :param session_id: Session/conversation identifier.
+        :returns: A ``session.github.pr_merge``.
+        """
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
+            raise HTTPException(status_code=400, detail="Expected a pull request URL")
+        account = body.get("account")
+        if not isinstance(account, str) or not account.strip():
+            raise HTTPException(status_code=400, detail="Expected an account to merge as")
+        return await _post_pr_edit(
+            session_id,
+            conv,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/merge-as",
+            host_op="github_merge_as",
+            params={
+                "pr_url": body["pr_url"],
+                "merge_method": body.get("merge_method"),
+                "expected_head": body.get("expected_head"),
+                "account": account,
             },
             failure_detail="Cannot merge the pull request",
         )
@@ -3433,6 +4677,7 @@ def register_resources_routes(
         :returns: A ``session.github.pr_merge``.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
@@ -3466,12 +4711,14 @@ def register_resources_routes(
         :returns: A list of ``{login, kind, name}`` with ``has_more``.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        params = await _github_params(session_id, {"pr_url": pr_url})
         return await _fs_get_with_host_fallback(
             session_id,
             conv,
             op="github_reviewers",
-            host_params={"pr_url": pr_url},
-            runner_params={"pr_url": pr_url},
+            host_params=params,
+            runner_params=params,
             runner_path=f"/v1/sessions/{session_id}/resources/github/reviewers",
             runner_timeout=_PR_EDIT_PROXY_TIMEOUT_S,
         )
@@ -3494,6 +4741,7 @@ def register_resources_routes(
         :returns: A ``session.github.pr_reviewers`` with the PR's resulting reviewers.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
@@ -3508,6 +4756,145 @@ def register_resources_routes(
                 "remove": body.get("remove", []),
             },
             failure_detail="Cannot update reviewers",
+        )
+
+    @router.get("/sessions/{session_id}/resources/github/review-threads", response_model=None)
+    async def get_session_review_threads(
+        request: Request,
+        session_id: str,
+        pr_url: str,
+        after: str = "",
+        head_sha: str = "",
+        base_sha: str = "",
+    ) -> dict[str, Any]:
+        """Read review conversations, with code excerpts subject to file sharing."""
+        conv = await _authorize_browse_read(session_id, request)
+        params = await _github_params(
+            session_id,
+            {
+                "pr_url": pr_url,
+                "after": after,
+                "head_sha": head_sha,
+                "base_sha": base_sha,
+            },
+        )
+        # The host account's rights in each conversation are the owner's to see.
+        viewer = await _pull_request_viewer(conv, request)
+        params = review_read_params(params, viewer)
+        threads = await _fs_get_with_host_fallback(
+            session_id,
+            conv,
+            op="github_review_threads",
+            host_params=params,
+            runner_params=params,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/review-threads",
+        )
+        return review_threads_for_viewer(threads, viewer)
+
+    @router.get(
+        "/sessions/{session_id}/resources/github/review-threads/{thread_id}/comments",
+        response_model=None,
+    )
+    async def get_session_review_thread_comments(
+        request: Request,
+        session_id: str,
+        thread_id: str,
+        pr_url: str,
+        after: str,
+    ) -> dict[str, Any]:
+        """Load additional replies in a published PR review conversation."""
+        conv = await _validate_session(session_id, request, LEVEL_READ)
+        params = await _github_params(session_id, {"pr_url": pr_url, "after": after})
+        viewer = await _pull_request_viewer(conv, request)
+        params = review_read_params(params, viewer)
+        comments = await _fs_get_with_host_fallback(
+            session_id,
+            conv,
+            op="github_review_thread_comments",
+            host_params={**params, "thread_id": thread_id},
+            runner_params=params,
+            runner_path=(
+                f"/v1/sessions/{session_id}/resources/github/review-threads/"
+                f"{urllib.parse.quote(thread_id, safe='')}/comments"
+            ),
+        )
+        return review_comments_for_viewer(comments, viewer)
+
+    @router.post(
+        "/sessions/{session_id}/resources/github/review-threads",
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def create_session_review_thread(request: Request, session_id: str) -> dict[str, Any]:
+        """Publish a new line conversation with the host's selected GitHub account."""
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
+            raise HTTPException(status_code=400, detail="Expected a pull request URL")
+        return await _post_pr_edit(
+            session_id,
+            conv,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/review-threads",
+            host_op="github_review_thread_create",
+            non_idempotent=True,
+            params={
+                "pr_url": body["pr_url"],
+                "body": body.get("body"),
+                "anchor": body.get("anchor"),
+            },
+            failure_detail="Could not confirm comment posting. Check GitHub before retrying.",
+        )
+
+    @router.post(
+        "/sessions/{session_id}/resources/github/review-threads/{thread_id}/replies",
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def reply_to_session_review_thread(
+        request: Request,
+        session_id: str,
+        thread_id: str,
+    ) -> dict[str, Any]:
+        """Publish one reply with the host's selected GitHub account."""
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
+            raise HTTPException(status_code=400, detail="Expected a pull request URL")
+        return await _post_pr_edit(
+            session_id,
+            conv,
+            runner_path=(
+                f"/v1/sessions/{session_id}/resources/github/review-threads/"
+                f"{urllib.parse.quote(thread_id, safe='')}/replies"
+            ),
+            host_op="github_review_thread_reply",
+            non_idempotent=True,
+            params={"pr_url": body["pr_url"], "thread_id": thread_id, "body": body.get("body")},
+            failure_detail="Could not confirm comment posting. Check GitHub before retrying.",
+        )
+
+    @router.post(
+        "/sessions/{session_id}/resources/github/comments",
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def create_session_github_comment(request: Request, session_id: str) -> dict[str, Any]:
+        """Post a top-level comment using the host's selected GitHub account."""
+        conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
+            raise HTTPException(status_code=400, detail="Expected a pull request URL")
+        return await _post_pr_edit(
+            session_id,
+            conv,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/comments",
+            host_op="github_comment_create",
+            non_idempotent=True,
+            params={"pr_url": body["pr_url"], "body": body.get("body")},
+            failure_detail="Could not confirm comment posting. Check GitHub before retrying.",
         )
 
     @router.post(
@@ -3528,6 +4915,7 @@ def register_resources_routes(
         :returns: A ``session.github.pr_details`` with the PR's resulting title and body.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
@@ -3571,10 +4959,13 @@ def register_resources_routes(
         :returns: A ``session.github.pr_attachment`` with the ``url`` to embed.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
+        await _require_pull_request_owner(conv, request)
+        _refuse_read_only_write({"pr_url": pr_url})
         content = await _read_upload_capped(file, _MAX_PR_ATTACHMENT_BYTES)
         name = file.filename or ""
+        tracking = await _github_params(session_id, {"pr_url": pr_url})
         try:
-            resp = await _post_attachment_to_runner(session_id, conv, pr_url, name, content)
+            resp = await _post_attachment_to_runner(session_id, conv, name, content, tracking)
         except OmnigentError as exc:
             if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                 raise
@@ -3583,7 +4974,7 @@ def register_resources_routes(
                 conv,
                 op="github_attachment_upload",
                 host_params={
-                    "pr_url": pr_url,
+                    **tracking,
                     "name": name,
                     "content_base64": base64.b64encode(content).decode("ascii"),
                 },
@@ -3605,9 +4996,15 @@ def register_resources_routes(
         return result
 
     async def _post_attachment_to_runner(
-        session_id: str, conv: Conversation, pr_url: str, name: str, content: bytes
+        session_id: str,
+        conv: Conversation,
+        name: str,
+        content: bytes,
+        tracking: dict[str, Any],
     ) -> httpx.Response:
         """Forward an attachment's raw bytes to the runner.
+
+        :param tracking: ``pr_url`` and the server's vouching for it, as query params.
 
         :raises OmnigentError: ``runner_unavailable`` when the runner is offline.
         :raises HTTPException: 502 when the runner cannot be reached otherwise.
@@ -3618,7 +5015,7 @@ def register_resources_routes(
         try:
             return await runner_client.post(
                 f"/v1/sessions/{session_id}/resources/github/attachments",
-                params={"pr_url": pr_url, "name": name},
+                params={**tracking, "name": name},
                 content=content,
                 headers={"Content-Type": "application/octet-stream"},
                 timeout=_PR_ATTACHMENT_PROXY_TIMEOUT_S,
@@ -3627,6 +5024,138 @@ def register_resources_routes(
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint unavailable"
             ) from exc
+
+    @router.post(
+        "/sessions/{session_id}/resources/terminals/{terminal_id}/files",
+        response_model=None,
+        # Raw bytes aren't CORS-safelisted, and the Origin check covers what's left.
+        dependencies=[
+            Depends(require_trusted_origin),
+            Depends(require_octet_stream_content_type),
+        ],
+    )
+    async def stage_session_terminal_file(
+        request: Request, session_id: str, terminal_id: str
+    ) -> dict[str, Any]:
+        """Send one file to the host of a session's terminal; answer where it was staged.
+
+        Owner only, and never typed: the page types the path into the terminal its
+        own drop or paste is bound to. Every header check runs before the body is
+        read, and the bytes are held in memory only while they go to the session's
+        own runner, which looks the terminal up under this session again.
+
+        :param request: The file's bytes as ``application/octet-stream``, its name
+            percent-encoded in ``X-Omnigent-Filename``.
+        :param session_id: Session/conversation identifier.
+        :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
+        :returns: ``{"path"}``, the staged file's absolute path on the host.
+        """
+        from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
+        from omnigent.server import terminal_file_upload
+        from omnigent.server.routes._agent_origin import is_agent_connection
+        from omnigent.server.terminal_file_upload import (
+            RUNNER_REFUSALS,
+            declared_length,
+            read_body,
+            refused,
+            runner_stage_deadline_s,
+            terminal_file_cap,
+            upload_slots,
+        )
+        from omnigent.terminals.file_names import parse_filename_header
+
+        flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+        if not flags.enabled(Feature.TERMINAL_FILE_UPLOAD):
+            raise refused(404, "feature_off")
+        conv = await _validate_session(session_id, request, LEVEL_OWNER)
+        # Defense in depth only: an agent acting as the owner gains nothing here.
+        if is_agent_connection(request):
+            raise refused(403, "agent_request")
+        if _TERMINAL_RESOURCE_ID_RE.fullmatch(terminal_id) is None:
+            raise refused(404, "not_found")
+        encoded_name = request.headers.get("x-omnigent-filename", "")
+        name = parse_filename_header(encoded_name)
+        if name is None:
+            raise refused(400, "invalid_name")
+        cap = terminal_file_cap(name, _filesystem_attachment_policy(request.app.state))
+        if cap is None:
+            raise refused(415, "unsupported_type")
+        length = declared_length(request, cap)
+        runner_path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files"
+        try:
+            # Control routing, as the other terminal routes: an old runner then gets the probe.
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conv, for_control=True
+            )
+        except WrongReplicaError:
+            # Its host id tells the client where to resend the file.
+            raise
+        except OmnigentError as exc:
+            raise refused(503, "runner_unavailable") from exc
+        if runner_client is None:
+            raise refused(503, "runner_unavailable")
+
+        def runner_refusal(resp: httpx.Response) -> HTTPException:
+            try:
+                error = resp.json().get("error")
+            except (ValueError, AttributeError):
+                error = None
+            code = error.get("code") if isinstance(error, dict) else None
+            if resp.status_code == 404 and code is None:
+                return refused(404, "runner_outdated")
+            if isinstance(code, str) and code in RUNNER_REFUSALS:
+                return refused(resp.status_code if resp.status_code >= 400 else 502, code)
+            return refused(502, "failed")
+
+        with upload_slots().hold(session_id, _get_user_id(request, auth_provider)):
+            probe_deadline = terminal_file_upload.RUNNER_PROBE_DEADLINE_S
+            # Past a deadline the file is dropped from the tunnel, not delivered late.
+            abandonable = {CANCEL_ON_ABANDON: True}
+            try:
+                # Asked before any body byte is read: an old runner has no such route.
+                async with asyncio.timeout(probe_deadline):
+                    probe = await runner_client.get(
+                        runner_path, timeout=probe_deadline, extensions=abandonable
+                    )
+            except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
+                raise refused(503, "runner_unavailable") from exc
+            if probe.status_code != 200:
+                raise runner_refusal(probe)
+            content = await read_body(request, length)
+            stage_deadline = runner_stage_deadline_s(length)
+            try:
+                async with asyncio.timeout(stage_deadline):
+                    resp = await runner_client.post(
+                        runner_path,
+                        content=content,
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                            "X-Omnigent-Filename": encoded_name,
+                        },
+                        timeout=stage_deadline,
+                        extensions=abandonable,
+                    )
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                raise refused(504, "runner_timeout") from exc
+            except (httpx.HTTPError, ConnectionError) as exc:
+                raise refused(503, "runner_unavailable") from exc
+            finally:
+                del content
+        _logger.info(
+            "terminal file sent to runner: session=%s bytes=%d status=%d",
+            session_id,
+            length,
+            resp.status_code,
+        )
+        if resp.status_code != 200:
+            raise runner_refusal(resp)
+        try:
+            path = resp.json().get("path")
+        except (ValueError, AttributeError):
+            path = None
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise refused(502, "failed")
+        return {"path": path}
 
     # Generic single-resource lookup — registered AFTER typed
     # collections so "environments", "terminals", "files" are not

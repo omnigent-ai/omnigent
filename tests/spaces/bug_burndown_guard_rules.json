@@ -1,0 +1,470 @@
+{
+  "collections": {
+    "queues": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "stage"
+      ],
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "suggested",
+            "user"
+          ]
+        },
+        "stage": {
+          "type": "string",
+          "enum": [
+            "new",
+            "evaluating",
+            "planned",
+            "not_feasible",
+            "draining",
+            "paused",
+            "done"
+          ]
+        },
+        "query": {
+          "type": "object",
+          "properties": {
+            "repository": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "filter": {
+              "type": "string",
+              "maxLength": 1000
+            }
+          }
+        },
+        "feasibility": {
+          "type": "object",
+          "properties": {
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "feasible",
+                "caveats",
+                "not_feasible"
+              ]
+            },
+            "summary": {
+              "type": "string",
+              "maxLength": 4000
+            },
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "maxItems": 20
+            },
+            "check_details": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "label",
+                  "status"
+                ],
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "pass",
+                      "warn",
+                      "fail"
+                    ]
+                  },
+                  "note": {
+                    "type": "string",
+                    "maxLength": 1000
+                  }
+                }
+              },
+              "maxItems": 20
+            }
+          }
+        },
+        "plan": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "number",
+              "minimum": 1
+            },
+            "summary": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "markdown": {
+              "type": "string",
+              "maxLength": 12000
+            },
+            "interval_s": {
+              "type": "number",
+              "minimum": 120,
+              "maximum": 1000000
+            },
+            "parallelism": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "behavior_change": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "priority": {
+              "type": "string",
+              "maxLength": 1000
+            }
+          }
+        },
+        "feedback": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "text"
+            ],
+            "properties": {
+              "text": {
+                "type": "string",
+                "maxLength": 4000
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "feedback",
+                  "go",
+                  "context",
+                  "agent"
+                ]
+              },
+              "at": {
+                "type": "string",
+                "maxLength": 40
+              },
+              "by": {
+                "type": "string",
+                "maxLength": 200
+              }
+            }
+          },
+          "maxItems": 50
+        },
+        "status_note": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "owner_session_id": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "owner_space_id": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "queue_timer_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "stall_timer_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "updated_at": {
+          "type": "string",
+          "maxLength": 40
+        }
+      }
+    },
+    "suggestions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "status"
+      ],
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "query": {
+          "type": "object",
+          "properties": {
+            "repository": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "filter": {
+              "type": "string",
+              "maxLength": 1000
+            }
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "open",
+            "dismissed"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "maxItems": 10
+        },
+        "updated_at": {
+          "type": "string",
+          "maxLength": 40
+        }
+      }
+    },
+    "issues": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "queue_id",
+        "reference",
+        "title",
+        "stage",
+        "open"
+      ],
+      "properties": {
+        "queue_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "reference": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "stage": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "reproducing",
+            "cannot_reproduce",
+            "test_written",
+            "fixing",
+            "pr_open",
+            "in_review",
+            "merge_ready",
+            "done",
+            "skipped"
+          ]
+        },
+        "open": {
+          "type": "boolean"
+        },
+        "reproduction": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "test_path": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "pr_url": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "behavior_change": {
+          "type": "boolean"
+        },
+        "updated_at": {
+          "type": "string",
+          "maxLength": 40
+        }
+      }
+    },
+    "tasks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "queue_id",
+        "title",
+        "status"
+      ],
+      "properties": {
+        "queue_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "issue_id": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "reproduce",
+            "test",
+            "fix",
+            "review",
+            "behavior_change",
+            "comment",
+            "merge",
+            "other"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "todo",
+            "running",
+            "needs_approval",
+            "needs_input",
+            "blocked",
+            "done",
+            "failed",
+            "skipped"
+          ]
+        },
+        "ask": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "session_id": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "result": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "order": {
+          "type": "number"
+        },
+        "updated_at": {
+          "type": "string",
+          "maxLength": 40
+        }
+      }
+    }
+  },
+  "constraints": [
+    {
+      "name": "one_queue",
+      "kind": "max_records",
+      "collection": "queues",
+      "max": 1
+    },
+    {
+      "name": "open_suggestions",
+      "kind": "max_records",
+      "collection": "suggestions",
+      "max": 30,
+      "where": {
+        "status": "open"
+      }
+    },
+    {
+      "name": "retained_suggestions",
+      "kind": "max_records",
+      "collection": "suggestions",
+      "max": 100
+    },
+    {
+      "name": "open_issues",
+      "kind": "max_records",
+      "collection": "issues",
+      "max": 40,
+      "where": {
+        "open": true
+      }
+    },
+    {
+      "name": "retained_issues",
+      "kind": "max_records",
+      "collection": "issues",
+      "max": 200
+    },
+    {
+      "name": "retained_tasks",
+      "kind": "max_records",
+      "collection": "tasks",
+      "max": 200
+    },
+    {
+      "name": "one_record_per_issue",
+      "kind": "unique",
+      "collection": "issues",
+      "fields": [
+        "queue_id",
+        "reference"
+      ]
+    },
+    {
+      "name": "issue_queue",
+      "kind": "reference",
+      "collection": "issues",
+      "field": "queue_id",
+      "target": "queues",
+      "on_delete": "cascade"
+    },
+    {
+      "name": "task_queue",
+      "kind": "reference",
+      "collection": "tasks",
+      "field": "queue_id",
+      "target": "queues",
+      "on_delete": "cascade"
+    },
+    {
+      "name": "task_issue",
+      "kind": "reference",
+      "collection": "tasks",
+      "field": "issue_id",
+      "target": "issues",
+      "on_delete": "restrict"
+    }
+  ]
+}

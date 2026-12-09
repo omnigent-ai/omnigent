@@ -1,0 +1,132 @@
+# Factory inline ticket creation and media
+
+Create tickets beside the board and include image or video context in their
+descriptions and comments, with recoverable drafts and authenticated previews.
+
+API and agent-tool creation accept an optional `external_ref` HTTP or HTTPS URL, up to
+2,048 characters: `{"title":"Investigate the report","external_ref":"https://tracker.example.test/issues/7"}`.
+The ticket's activity shows it as an external link; each create still files a new ticket.
+
+## Sub-features
+
+- `inline-creation`: Header and empty-lane New ticket actions open one panel beside
+  the mounted board (`ticket=new`). Expand, restore, close and phone layouts use
+  the existing ticket layout. Files and Summary URL state remains available on close.
+- `media-editors`: Creation, description edits and comments accept picked, pasted
+  or dropped images and supported videos. Uploads use the existing Factory file
+  routes and size caps. Uploaded references live in the existing text drafts;
+  pending selections can be cancelled and failed selections retried or removed
+  across panel navigation. Cancelled late responses never insert a draft link.
+- `authenticated-previews`: Ticket Markdown and draft previews resolve only this
+  project's Factory files. Metadata and content reads retain project permissions;
+  image decoding uses the existing safe image loader and video uses controls.
+- `recovery`: Pending or failed uploads block submission, including command-enter.
+  Save failures preserve text and media links. Retrying a save does not reupload
+  media or create an extra ticket. Removing a reference does not delete a file
+  that another draft or comment may still use. Refused ticket/project reads drop
+  the matching draft scope, including outstanding media selections.
+- `completed-result`: Completed tickets show their current final update below the
+  description, with loading, absent, unavailable and retry states; reopening hides it.
+
+## How to get to it (user POV)
+
+Open a Factory project as an Editor and choose New ticket from the header or an
+empty stage lane. Add a title, description
+and media, then Create ticket. On an existing ticket, choose the title or its pencil
+in the ticket body to edit its title, or choose Edit description. The title in the
+compact top bar is read-only. The title pencil focuses the Title input; Escape
+cancels idle edits and returns focus to that title button. You can also use the
+comment composer. Viewers can read existing media but cannot upload or edit.
+Videos also open from the project's Files view using its existing file viewer.
+
+### Completed-ticket final update
+
+From the project's Board, select a completed ticket's card to open its panel.
+When the board groups end stages in a folded **Finished** strip, open that strip
+first. Alternatively, open the direct link,
+`/projects/<project-name>?ticket=<ticket-id>`. Board search results, related-ticket
+links, ticket links in Files and ticket links in Factory chat cards (router
+activity, and comments routed to a role or relayed in review) open the same
+panel. Chat card links retain the project ID so projects with the same
+name open the correct board and ticket. For a completed ticket,
+each entry point shows the latest final update directly below the description.
+It includes the full Markdown, timestamp and authenticated project
+images or videos. File links use the author's readable session, falling back to
+the project's readable Lead session. The section does not answer an open question
+or clear an unsent draft.
+
+The pin belongs to the current completion: reopening hides it, and completing the
+ticket again requires a final update for that interval. Reclassifying a retained
+stage as active hides the pin; restoring identical completion settings restores
+the same result. The settings response and final-result read share the server's
+completion fingerprint, so old responses cannot restore a stale pin.
+
+A missing final is reported as absent. Truncated or unreadable history is reported
+as unavailable, since damaged activity may hide a reopening boundary. Temporary
+errors allow retry after the server's delay. Choose **Try again** in the Final
+update section to retry; a settings mismatch also refreshes project settings,
+while keeping the open question and drafts. Older settings responses without the
+fingerprint omit this optional section and keep the ordinary panel available.
+
+## Driving it with the repro environment
+
+Preconditions: a Factory project with Editor access, and supported images or short
+videos under 50 MB. Reuse the existing project's ticket when verifying edits.
+
+- `web/src/projectHome/FactoryTicketBoard.test.tsx`: Existing inline creation,
+  draft, permissions and navigation scenarios, plus the three-editor media matrix.
+- `web/src/projectHome/factoryTicketMediaFormat.test.ts`: Type/size validation and
+  Markdown references, including code literals and project boundaries.
+- `tests/server/routes/test_factory_file_routes.py`: Existing upload validation
+  and attachment scenarios cover bounded video, permission checks and safe download headers.
+- Real server: attach an image and a short video in the inline panel, save it,
+  edit the description and comment with media; reload and verify both previews.
+
+For `completed-result`, use a disposable ticket in a project with an active stage
+and at least two end stages so one can be reclassified without removing the last:
+
+1. Move the ticket into Done with its Stage selector. Post the following text with
+   the ticket-comment tool using `final: true`:
+
+   > Release verified. The completed ticket now shows its final update beneath
+   > the description. Reopening hides it, while existing questions and unsent
+   > drafts remain available. The checks passed, and there are no unresolved
+   > issues for this verification.
+
+   Open the **Finished** strip, select its board card and confirm that Final update
+   shows the entire quoted message and a timestamp below the description. Open its
+   direct link in another tab and confirm the same result.
+
+2. Choose Reopen on the ticket. Confirm that Final update disappears, while
+   any open question and unsent draft remain. Move it to Done again: it now says
+   no final has been posted for this completion. Post a new final update and
+   confirm that the new text replaces the old completion's result.
+3. Keep the completed ticket open. In another tab, open **Edit stages**, make
+   its Done stage active and save. Reload the ticket tab: the pin
+   disappears. Restore Done as an end stage and reload the ticket tab again:
+   the same final returns. Reloading gets fresh settings; it does not exercise
+   recovery from stale cached settings.
+4. For deterministic stale-settings recovery, run this existing component journey
+   from `web/`: `pnpm exec vitest run src/projectHome/FactoryTicketBoard.test.tsx -t ticket-reopen`.
+   It retains old cached settings, serves a newer result fingerprint, then chooses
+   **Try again** in Final update and verifies the result returns with drafts intact.
+   This journey is the evidence for that timing-sensitive recovery branch.
+
+The pinned-result journey in `web/src/projectHome/FactoryTicketBoard.test.tsx`
+covers direct-link opening, these lifecycle/settings states, author-session
+navigation, late responses, questions and drafts. Its scenario
+"names ticket %s and preserves navigation through expansion" covers ordinary card
+navigation. The completed-card route to Final update is covered by manual step 1;
+search results, related tickets and Files links lead to the same panel.
+`test_pinned_result_read_grid` in `tests/factory/test_ticket_journeys.py` covers the bounded read, current completion
+interval, encrypted history and query budget.
+
+## Gotchas
+
+Each file is capped at 50 MB; descriptions remain 3000 characters and comments
+2000, including Markdown references. Media picked before a ticket exists is saved
+in the project's Files and referenced by its description. Uploading does not
+create a ticket. Failed local selections survive panel navigation in the same
+window/query client; after a full reload they must be selected again. Completed
+uploads remain recoverable as saved draft links. Shared chat upload policy and
+Factory activation are unchanged.

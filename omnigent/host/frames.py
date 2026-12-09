@@ -19,21 +19,34 @@ see.
 
 from __future__ import annotations
 
+import base64
+import importlib.util
 import json
+import math
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from os import PathLike
 from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
-from omnigent.harness_availability import HarnessAvailability, is_harness_availability
+from omnigent.entities.scheduled_task import ScheduledRunLogContext
+from omnigent.harness_accounts import HarnessAccounts, normalize_harness_accounts
+from omnigent.harness_availability import (
+    HARNESS_CLI_UNRESPONSIVE,
+    HARNESS_TMUX_UNAVAILABLE,
+    HARNESS_VERSION_TOO_LOW,
+    HarnessAvailability,
+    is_harness_availability,
+)
 from omnigent.host.harness_startup import HarnessStartup
 from omnigent.inner.native_attachments import (
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_FILESYSTEM_ATTACHMENTS,
 )
+from omnigent.scheduled_context import parse_scheduled_run
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
 
@@ -45,8 +58,8 @@ from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
 HARNESS_NOT_CONFIGURED_ERROR_CODE = "harness_not_configured"
 
 # when the host refuses a launch because the session's workspace directory
-# does not exist on the host (e.g. the worktree was deleted). Shared by the
-# daemon (producer) and server (consumer) so both can handle it structurally.
+# does not exist on the host and could not be recreated. Shared by the daemon
+# (producer) and server (consumer) so both can handle it structurally.
 WORKSPACE_MISSING_ERROR_CODE = "workspace_missing"
 
 # when the host's launch handler raised before any runner process was spawned
@@ -65,28 +78,129 @@ RUNNER_LOG_TAIL_HEADING = "--- runner log tail ---"
 # feature simply omits the token (older hosts send no ``capabilities`` at all).
 # The runner intercepts codex ``/side`` and forks an ephemeral side-chat thread:
 CAP_CODEX_SIDE_CHAT = "codex_side_chat"
+CAP_CODEX_SIDE_CHAT_RESUME = "codex_side_chat_resume"
+# The runner starts a codex-native session whose collaboration-mode label is
+# ``plan`` (armed on the New Session screen) in Codex Plan mode:
+CAP_CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
 # The host answers ``host.mcp_servers`` with its user-level MCP inventory:
 CAP_MCP_INVENTORY = "mcp_inventory"
 CAP_HARNESS_STARTUP = "harness_startup"
 CAP_PLUGINS = "plugins"
 CAP_SKILL_CONTENT = "skill_content"
+CAP_WORKFLOWS = "workflows"
 CAP_MCP_TOOLS = "mcp_tools"
+CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
+CAP_HARNESS_ACCOUNTS = "harness_accounts"
+CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
+CAP_TCP_EGRESS = "tcp_egress"
+# The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
+CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
+# The host clones a git repository into a new directory (``host.clone_repository``):
+CAP_CLONE_REPOSITORY = "clone_repository"
+# The host answers ``host.workspace_call`` (the workspace API through the server).
+CAP_WORKSPACE_API = "workspace_api"
+# The host's runners accept session messages up to ``SESSION_MESSAGE_MAX_CHARS``
+# (32,000) instead of 8,000, so automations can send long instructions:
+CAP_LONG_SESSION_MESSAGES = "long_session_messages"
+# The host's runners ship the ``import-memory`` framework skill, so the server may
+# list it; an older runner cannot load its content:
+CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# The host accepts ``host.chrome_profile_setup_settings`` and passes the setting
+# to its runners' Chrome browser tab:
+CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
+# The host runs ``host.chrome_profile_setup*`` and ``host.chrome_profile_reset``
+# for its host-owned Chrome:
+CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
     CAP_CODEX_SIDE_CHAT,
+    CAP_CODEX_SIDE_CHAT_RESUME,
+    CAP_CODEX_PLAN_AT_LAUNCH,
     CAP_FILESYSTEM_ATTACHMENTS,
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_PLUGINS,
     CAP_SKILL_CONTENT,
+    CAP_WORKFLOWS,
     CAP_MCP_TOOLS,
+    CAP_MCP_SERVER_ENABLED,
     CAP_MCP_REGISTRY,
+    CAP_TCP_EGRESS,
     CAP_MCP_INVENTORY,
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
+    CAP_WORKTREE_CREATE_BUDGET,
+    CAP_HARNESS_ACCOUNTS,
+    CAP_HARNESS_LOGIN,
+    CAP_CLONE_REPOSITORY,
+    CAP_LONG_SESSION_MESSAGES,
+    CAP_MEMORY_IMPORT_SKILL,
+    CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_FLOW,
 ]
+# The workspace API needs the optional `omnigent[workspace-api]` extra.
+if importlib.util.find_spec("connectrpc") is not None:
+    HOST_CAPABILITIES.append(CAP_WORKSPACE_API)
+
+# Server capabilities, advertised on the tunnel's WebSocket upgrade response (the
+# server sends no frame before the host's hello). Older servers send no header.
+SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
+# The server accepts ``"tmux-unavailable"`` readiness. An older server's live
+# readiness decoder rejects the whole frame for it, so hosts down-map it to True.
+SERVER_CAP_TMUX_READINESS = "tmux_readiness"
+SERVER_CAP_DISK_STATUS = "disk_status"
+SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_DISK_STATUS]
+
+
+def parse_server_capabilities(header_value: str | None) -> frozenset[str]:
+    """Parse the comma-separated :data:`SERVER_CAPABILITIES_HEADER` value.
+
+    :param header_value: Raw header value, e.g. ``"tmux_readiness"``, or ``None``.
+    :returns: The advertised capability tokens; empty for an older server.
+    """
+    if not header_value:
+        return frozenset()
+    return frozenset(token.strip() for token in header_value.split(",") if token.strip())
+
+
+def frame_for_server(frame: HostFrame, server_capabilities: frozenset[str]) -> HostFrame:
+    """Down-map readiness states the connected server can't decode.
+
+    ``"tmux-unavailable"`` only replaces ``True``, so the older server gets the
+    readiness it saw before tmux was checked. ``False`` would make it offer the
+    CLI installer for a CLI that is already installed; with ``True`` the launch
+    fails with the terminal's own "install tmux" error instead.
+
+    :param frame: Any host frame; only frames with a readiness map change.
+    :param server_capabilities: Tokens from :func:`parse_server_capabilities`.
+    :returns: *frame*, or a copy whose ``"tmux-unavailable"`` entries read
+        ``True`` for a server without :data:`SERVER_CAP_TMUX_READINESS`.
+    """
+    if not isinstance(
+        frame,
+        HostHelloFrame
+        | HostHarnessReadinessFrame
+        | HostInstallHarnessResultFrame
+        | HostRefreshHarnessesResultFrame
+        | HostHarnessLoginCompletedFrame
+        | HostHarnessLogoutResultFrame
+        | HostStoreSecretResultFrame,
+    ):
+        return frame
+    configured = frame.configured_harnesses
+    if (
+        not configured
+        or SERVER_CAP_TMUX_READINESS in server_capabilities
+        or HARNESS_TMUX_UNAVAILABLE not in configured.values()
+    ):
+        return frame
+    downgraded: dict[str, HarnessAvailability] = {
+        harness: True if availability == HARNESS_TMUX_UNAVAILABLE else availability
+        for harness, availability in configured.items()
+    }
+    return replace(frame, configured_harnesses=downgraded)
 
 
 def workspace_missing_message(workspace: str | PathLike[str] | None) -> str:
@@ -136,9 +250,11 @@ def classify_launch_refusal(
 class HostFrameKind(str, Enum):
     """All host frame kinds; the value is the JSON wire string."""
 
+    RECOVER_SESSIONS = "host.recover_sessions"
     HELLO = "host.hello"
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
+    DISK_STATUS = "host.disk_status"
     LAUNCH_RUNNER = "host.launch_runner"
     LAUNCH_RUNNER_RESULT = "host.launch_runner_result"
     STOP_RUNNER = "host.stop_runner"
@@ -158,16 +274,30 @@ class HostFrameKind(str, Enum):
     LIST_WORKTREES_RESULT = "host.list_worktrees_result"
     CREATE_DIR = "host.create_dir"
     CREATE_DIR_RESULT = "host.create_dir_result"
+    CLONE_REPOSITORY = "host.clone_repository"
+    CLONE_REPOSITORY_RESULT = "host.clone_repository_result"
     INSTALL_HARNESS = "host.install_harness"
     INSTALL_HARNESS_RESULT = "host.install_harness_result"
     REFRESH_HARNESSES = "host.refresh_harnesses"
     REFRESH_HARNESSES_RESULT = "host.refresh_harnesses_result"
+    PROBE_HARNESS_ACCOUNTS = "host.probe_harness_accounts"
+    PROBE_HARNESS_ACCOUNTS_RESULT = "host.probe_harness_accounts_result"
+    HARNESS_LOGIN = "host.harness_login"
+    HARNESS_LOGIN_RESULT = "host.harness_login_result"
+    HARNESS_LOGIN_CANCEL = "host.harness_login_cancel"
+    HARNESS_LOGIN_CANCEL_RESULT = "host.harness_login_cancel_result"
+    HARNESS_LOGIN_COMPLETED = "host.harness_login_completed"
+    HARNESS_LOGOUT = "host.harness_logout"
+    HARNESS_LOGOUT_RESULT = "host.harness_logout_result"
     STORE_SECRET = "host.store_secret"
     STORE_SECRET_RESULT = "host.store_secret_result"
     DETECT_CREDENTIALS = "host.detect_credentials"
     DETECT_CREDENTIALS_RESULT = "host.detect_credentials_result"
     FS_REQUEST = "host.fs_request"
     FS_RESULT = "host.fs_result"
+    WORKSPACE_CALL = "host.workspace_call"
+    WORKSPACE_REPLY = "host.workspace_reply"
+    WORKSPACE_CANCEL = "host.workspace_cancel"
     FS_WRITE_REQUEST = "host.fs_write_request"
     MODEL_OPTIONS = "host.model_options"
     MODEL_OPTIONS_RESULT = "host.model_options_result"
@@ -177,6 +307,8 @@ class HostFrameKind(str, Enum):
     PLUGINS_RESULT = "host.plugins_result"
     SKILL_CONTENT = "host.skill_content"
     SKILL_CONTENT_RESULT = "host.skill_content_result"
+    SET_MCP_SERVER_ENABLED = "host.set_mcp_server_enabled"
+    SET_MCP_SERVER_ENABLED_RESULT = "host.set_mcp_server_enabled_result"
     MCP_TOOLS = "host.mcp_tools"
     MCP_TOOLS_RESULT = "host.mcp_tools_result"
     HARNESS_STARTUP = "host.harness_startup"
@@ -188,6 +320,16 @@ class HostFrameKind(str, Enum):
     IMPORT_LOCAL_SESSION = "host.import_local_session"
     IMPORT_LOCAL_SESSION_CHUNK = "host.import_local_session_chunk"
     IMPORT_LOCAL_DONE = "host.import_local_done"
+    CHROME_PROFILE_SETUP_SETTINGS = "host.chrome_profile_setup_settings"
+    CHROME_PROFILE_SETUP = "host.chrome_profile_setup"
+    CHROME_PROFILE_SETUP_RESULT = "host.chrome_profile_setup_result"
+    CHROME_PROFILE_SETUP_CANCEL = "host.chrome_profile_setup_cancel"
+    CHROME_PROFILE_SETUP_CANCEL_RESULT = "host.chrome_profile_setup_cancel_result"
+    CHROME_PROFILE_SETUP_COMPLETED = "host.chrome_profile_setup_completed"
+    CHROME_PROFILE_SETUP_STATUS = "host.chrome_profile_setup_status"
+    CHROME_PROFILE_SETUP_STATUS_RESULT = "host.chrome_profile_setup_status_result"
+    CHROME_PROFILE_RESET = "host.chrome_profile_reset"
+    CHROME_PROFILE_RESET_RESULT = "host.chrome_profile_reset_result"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -228,6 +370,12 @@ class HostHelloFrame:
         supported" without a version check.
     :param connection_id: Host-minted identifier for this socket, shared with
         server diagnostics. Absent from older hosts.
+    :param workspace_socket: Path of the host's workspace API socket, e.g.
+        ``"/tmp/omnigent-workspace-ab12/workspace.sock"``. ``None`` when the host
+        serves no direct workspace access.
+    :param workspace_token_key: Key the server signs direct-access tokens with
+        (see :mod:`omnigent.host.workspace_tokens`). Sent with
+        ``workspace_socket``; never logged.
     """
 
     version: str
@@ -235,12 +383,23 @@ class HostHelloFrame:
     name: str
     runners: list[str] = field(default_factory=list)
     configured_harnesses: dict[str, HarnessAvailability] | None = None
+    harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
     interactive_shells: list[str] | None = None
     telemetry_opt_out: bool = False
     installation_id: str | None = None
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
+    workspace_socket: str | None = None
+    workspace_token_key: str | None = field(default=None, repr=False)
+    recover_interrupted_sessions: bool = False
+
+
+@dataclass
+class HostRecoverSessionsFrame:
+    """Host requests reconciliation after its provider has restored local state."""
+
+    runners: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -272,7 +431,33 @@ class HostHarnessReadinessFrame:
     """
 
     configured_harnesses: dict[str, HarnessAvailability]
+    harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+
+
+@dataclass
+class HostDiskVolume:
+    """Free space on one filesystem the host writes to.
+
+    :param path: The filesystem's mount point, e.g. ``"/home"``.
+    :param free_bytes: Bytes the host's user can still write.
+    :param total_bytes: The filesystem's size in bytes.
+    """
+
+    path: str
+    free_bytes: int
+    total_bytes: int
+
+
+@dataclass
+class HostDiskStatusFrame:
+    """Host → server: free space on the filesystems holding its home, data and temp dirs.
+
+    Sent on connect and every few minutes, only to a server advertising
+    :data:`SERVER_CAP_DISK_STATUS`.
+    """
+
+    volumes: list[HostDiskVolume]
 
 
 @dataclass
@@ -296,11 +481,16 @@ class HostLaunchRunnerFrame:
         :data:`HARNESS_NOT_CONFIGURED_ERROR_CODE` when not.
         ``None`` (older server, or no resolvable harness) skips
         the check — fail open.
+    :param mcp_disabled_servers_active_harnesses: Harness families whose MCP preferences
+        apply to this launch. Absent on older servers or while the feature is disabled.
     :param superseded_runner_ids: Runners this launch replaces, which the
         host stops once the new runner is alive. ``None`` (an older server)
         falls back to stopping every runner launched for ``session_id``; an
         empty tuple stops none, e.g. after /clear moved the old runner to
         another session.
+    :param session_env_handoff_id: Opaque ID of the launching CLI's local
+        forwarded-environment handoff, e.g. ``"3qA0x_7Kp2..."``. ``None`` when
+        no CLI handed values to this launch, as for a server-driven restart.
     """
 
     request_id: str
@@ -310,6 +500,10 @@ class HostLaunchRunnerFrame:
     harness: str | None = None
     inference_config: dict[str, Any] | None = None
     superseded_runner_ids: tuple[str, ...] | None = None
+    scheduled_run: ScheduledRunLogContext | None = None
+    mcp_disabled_servers_active_harnesses: list[str] | None = None
+    session_env_handoff_id: str | None = None
+    recovery: bool = False
 
 
 @dataclass
@@ -331,6 +525,10 @@ class HostLaunchRunnerResultFrame:
         :data:`WORKSPACE_MISSING_ERROR_CODE`. ``None`` for uncategorized
         failures and on success (and always from older hosts that don't
         send it).
+    :param workspace_recreated: ``True`` when the host found the session
+        workspace missing and recreated it as an empty directory before
+        spawning the runner, so the server can tell the user. ``False`` on
+        failure and from older hosts that don't send it.
     """
 
     request_id: str
@@ -338,6 +536,7 @@ class HostLaunchRunnerResultFrame:
     runner_id: str | None = None
     error: str | None = None
     error_code: str | None = None
+    workspace_recreated: bool = False
 
 
 @dataclass
@@ -610,6 +809,9 @@ class HostCreateWorktreeFrame:
     :param existing_branch: When ``True``, check out the pre-existing
         ``branch_name`` into a fresh worktree (the deleted-worktree
         recreate path) instead of creating a new branch.
+    :param timeout_s: Seconds the host may spend on this create; the
+        server waits a margin longer. ``None`` on frames from an older
+        server, whose shorter deadline the host must then stay within.
     """
 
     request_id: str
@@ -617,6 +819,7 @@ class HostCreateWorktreeFrame:
     branch_name: str
     base_branch: str | None = None
     existing_branch: bool = False
+    timeout_s: float | None = None
 
 
 @dataclass
@@ -771,6 +974,46 @@ class HostCreateDirResultFrame:
 
 
 @dataclass
+class HostCloneRepositoryFrame:
+    """Server → host: clone a git repository into a new directory.
+
+    Backs ``POST /v1/hosts/{id}/repositories/clone``. The host refuses any
+    existing path at ``path`` so a clone never overwrites user files.
+
+    :param request_id: Correlates the result, e.g. ``"req_clone_1"``.
+    :param url: Clone URL, e.g. ``"https://git.example.com/team/app.git"``.
+    :param path: Absolute or tilde-prefixed destination, e.g.
+        ``"~/code/app"``. Its parent must already exist.
+    :param branch: Branch to check out, or ``None`` for the remote default.
+    """
+
+    request_id: str
+    url: str
+    path: str
+    branch: str | None = None
+
+
+@dataclass
+class HostCloneRepositoryResultFrame:
+    """Host → server: outcome of a clone-repository request.
+
+    :param request_id: Correlates to the :class:`HostCloneRepositoryFrame`.
+    :param status: ``"ok"`` or ``"failed"``.
+    :param path: Absolute path of the new checkout on success.
+    :param error: Human-readable failure message, ``None`` on success.
+    :param error_code: Stable failure class: ``"invalid_input"``,
+        ``"clone_destination_conflict"``, ``"clone_timeout"``, or
+        ``"clone_failed"`` for any other git failure.
+    """
+
+    request_id: str
+    status: str
+    path: str | None = None
+    error: str | None = None
+    error_code: str | None = None
+
+
+@dataclass
 class HostInstallHarnessFrame:
     """Server → host: install a harness CLI on the host.
 
@@ -825,6 +1068,7 @@ class HostInstallHarnessResultFrame:
     request_id: str
     status: str
     configured_harnesses: dict[str, HarnessAvailability] | None = None
+    harness_accounts: HarnessAccounts | None = None
     version: str | None = None
     gateway_inference: dict[str, bool] | None = None
     error: str | None = None
@@ -844,7 +1088,96 @@ class HostRefreshHarnessesResultFrame:
     request_id: str
     status: str
     configured_harnesses: dict[str, HarnessAvailability] | None = None
+    harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    error: str | None = None
+
+
+@dataclass
+class HostProbeAccountsFrame:
+    """Server → host: probe non-secret harness account metadata."""
+
+    request_id: str
+    refresh_codex: bool = False
+
+
+@dataclass
+class HostProbeAccountsResultFrame:
+    """Host → server: result of an on-demand account probe."""
+
+    request_id: str
+    status: str
+    harness_accounts: HarnessAccounts | None = None
+    error: str | None = None
+
+
+@dataclass
+class HostHarnessLoginFrame:
+    """Server → host: begin a Codex device-code login."""
+
+    request_id: str
+    harness: str
+    login_id: str
+
+
+@dataclass
+class HostHarnessLoginResultFrame:
+    """Host → server: device-code details for a newly started login."""
+
+    request_id: str
+    status: str
+    login_id: str | None = None
+    verification_url: str | None = None
+    user_code: str | None = None
+    expires_at: int | None = None
+    error: str | None = None
+
+
+@dataclass
+class HostHarnessLoginCancelFrame:
+    """Server → host: cancel an active device-code login."""
+
+    request_id: str
+    login_id: str
+
+
+@dataclass
+class HostHarnessLoginCancelResultFrame:
+    """Host → server: acknowledgement of a login cancellation."""
+
+    request_id: str
+    status: str
+    error: str | None = None
+
+
+@dataclass
+class HostHarnessLoginCompletedFrame:
+    """Host → server: unsolicited completion of a device-code login."""
+
+    login_id: str
+    success: bool
+    expired: bool = False
+    error: str | None = None
+    configured_harnesses: dict[str, HarnessAvailability] | None = None
+    harness_accounts: HarnessAccounts | None = None
+
+
+@dataclass
+class HostHarnessLogoutFrame:
+    """Server → host: sign the selected harness out."""
+
+    request_id: str
+    harness: str
+
+
+@dataclass
+class HostHarnessLogoutResultFrame:
+    """Host → server: logout result plus freshly probed readiness."""
+
+    request_id: str
+    status: str
+    configured_harnesses: dict[str, HarnessAvailability] | None = None
+    harness_accounts: HarnessAccounts | None = None
     error: str | None = None
 
 
@@ -919,6 +1252,7 @@ class HostStoreSecretResultFrame:
     request_id: str
     status: str
     configured_harnesses: dict[str, HarnessAvailability] | None = None
+    harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
     error: str | None = None
 
@@ -968,7 +1302,8 @@ class HostFsRequestFrame:
 
     :param request_id: Correlates the result, e.g. ``"req_fs_1"``.
     :param op: Operation name — one of ``"list_or_read"``, ``"changes"``,
-        ``"diff"``, ``"search"``.
+        ``"diff"``, ``"search"``, or PR resources including ``"github_info"``,
+        ``"github_review_threads"`` and ``"github_review_thread_comments"``.
     :param workspace: Absolute path to the session's workspace on the
         host, e.g. ``"/Users/alice/project"``.
     :param session_id: Session id, forwarded to the change registry.
@@ -994,9 +1329,11 @@ class HostFsWriteFrame:
     preference (``op="github_set_preference"``), PR attach/remove
     (``op="github_prs_update"``), label edits (``op="github_labels_update"``),
     reviewer edits (``op="github_reviewers_update"``), title and description edits
-    (``op="github_details_update"``), description attachment uploads
+    (``op="github_details_update"``), comments (``op="github_comment_create"``),
+    review replies (``op="github_review_thread_reply"``), description attachment uploads
     (``op="github_attachment_upload"``, the file base64-encoded in
-    ``content_base64``), merges (``op="github_merge"``),
+    ``content_base64``), merges (``op="github_merge"``, or ``op="github_merge_as"``
+    with ``account``),
     and disabling auto-merge (``op="github_disable_auto_merge"``), for every git
     provider; the op names are
     stable wire ids. The host runs the mutation against
@@ -1006,8 +1343,9 @@ class HostFsWriteFrame:
     :param request_id: Correlates the result, e.g. ``"req_fsw_1"``.
     :param op: Write op name — ``"github_set_preference"``,
         ``"github_prs_update"``, ``"github_labels_update"``,
-        ``"github_reviewers_update"``, ``"github_details_update"``,
-        ``"github_attachment_upload"``, ``"github_merge"``, or
+        ``"github_reviewers_update"``, ``"github_details_update"``, ``"github_comment_create"``,
+        ``"github_review_thread_reply"``, ``"github_review_thread_create"``,
+        ``"github_attachment_upload"``, ``"github_merge"``, ``"github_merge_as"``, or
         ``"github_disable_auto_merge"``.
     :param workspace: Absolute path to the session's workspace on the host.
     :param session_id: Session id, for parity with the read frame.
@@ -1020,6 +1358,78 @@ class HostFsWriteFrame:
     workspace: str
     session_id: str
     params: _JsonObject = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PullRequestVouch:
+    """The server's word for the pull request a call reads, from the PRs it stores.
+
+    :param server_tracked: The server stores the session's PRs and the call's PR is one of
+        them, so the host serves it even if it never recorded it.
+    :param default_pr_url: The PR a call that names none reads, e.g.
+        ``"https://github.com/example/app/pull/7"``.
+    """
+
+    server_tracked: bool = False
+    default_pr_url: str | None = None
+
+
+@dataclass
+class HostWorkspaceCallFrame:
+    """Server → host: one workspace API call (``omnigent.api.workspace.v1alpha1``).
+
+    :param request_id: Correlates the call's replies.
+    :param workspace: The session's workspace on the host, chosen by the server.
+    :param method: Method name, e.g. ``"ReadFile"``.
+    :param request: The serialized request message.
+    :param session_id: The session the caller was authorized for, on pull request calls.
+        Only the server sets it; a host serves no pull request call without it.
+    :param vouch: The server's vouch for a pull request call's PR, or ``None`` when the
+        server stores none of the session's PRs yet, so the host's own record decides.
+    :param account_rights: Whether a review read may include what the host's account may do
+        and did. The server asks only for the session's owner; an older one never asks.
+    """
+
+    request_id: str
+    workspace: str
+    method: str
+    request: bytes = b""
+    session_id: str | None = None
+    vouch: PullRequestVouch | None = None
+    account_rights: bool = False
+
+
+@dataclass
+class HostWorkspaceCancelFrame:
+    """Server → host: the caller of a streaming read left, so its work can stop.
+
+    Sent only for methods in ``CANCELLABLE_STREAMS``; an older host ignores the kind.
+
+    :param request_id: The call to stop.
+    """
+
+    request_id: str
+
+
+@dataclass
+class HostWorkspaceReplyFrame:
+    """Host → server: one response message of a workspace call, or its end.
+
+    :param request_id: The call this answers.
+    :param message: A serialized response message, or ``None``.
+    :param done: Whether this is the call's last frame.
+    :param error_code: On a failed call's last frame, its Connect code, e.g. ``"not_found"``.
+    :param error_message: The failure's message.
+    :param error_reason: A refused pull request call's machine-readable reason, e.g.
+        ``"comment_changed"``; ``None`` otherwise, and from hosts that send none.
+    """
+
+    request_id: str
+    message: bytes | None = None
+    done: bool = False
+    error_code: str | None = None
+    error_message: str | None = None
+    error_reason: str | None = None
 
 
 @dataclass
@@ -1086,6 +1496,7 @@ class HostSkillsFrame:
     agent_version: str | None = None
     sub_agent_name: str | None = None
     skills_filter: str | list[str] = "all"
+    workflows_enabled: bool = False
 
 
 @dataclass
@@ -1099,6 +1510,8 @@ class HostSkillsResultFrame:
     error_code: str | None = None
     session_id: str | None = None
     agent_id: str | None = None
+    # Sources the host could not read; non-empty means ``skills`` is incomplete.
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1126,7 +1539,7 @@ class HostMcpServersFrame:
 
 @dataclass
 class HostMcpServersResultFrame:
-    """Host → server: MCP server names and metadata, never env, args, or URLs."""
+    """Host → server: MCP server metadata and account state; no env, args, or server URLs."""
 
     request_id: str
     status: str
@@ -1172,6 +1585,29 @@ class HostSkillContentResultFrame:
 
 
 @dataclass
+class HostSetMcpServerEnabledFrame:
+    """Server → host: save an Omnigent-only MCP launch preference."""
+
+    request_id: str
+    harness: str
+    server: str
+    enabled: bool
+    plugin: str | None = None
+    source_id: str | None = None
+
+
+@dataclass
+class HostSetMcpServerEnabledResultFrame:
+    """Host → server: saved server summary or a stable failure code."""
+
+    request_id: str
+    status: str
+    server: dict[str, str] | None = None
+    error: str | None = None
+    error_code: str | None = None
+
+
+@dataclass
 class HostMcpToolsFrame:
     """Server → host: probe one configured MCP server, only on demand."""
 
@@ -1206,6 +1642,8 @@ class HostImportedLocalSession:
         server synthesize one from the first user message.
     :param source: Harness this session came from, e.g. ``"claude"``. Carried
         per session so an "all harnesses" request can mix sources in one batch.
+    :param archived: Whether the harness had archived this session; the server
+        archives the imported conversation too. Absent from older hosts.
     """
 
     external_session_id: str
@@ -1213,6 +1651,7 @@ class HostImportedLocalSession:
     items: list[_JsonObject]
     title: str | None = None
     source: str = ""
+    archived: bool = False
 
 
 @dataclass
@@ -1318,10 +1757,134 @@ class HostImportLocalDoneFrame:
     failures: list[_JsonObject] = field(default_factory=list)
 
 
+@dataclass
+class HostChromeProfileSetupSettingsFrame:
+    """Server → host, once on connect: the deployment's Chrome browser profile setup.
+
+    Sent only to hosts advertising :data:`CAP_CHROME_PROFILE_SETUP`, and only
+    when the server has a setting. It replaces any setting from the host's own
+    environment for runners spawned afterwards.
+
+    :param profile_setup: The ``ChromeBrowserProfileSetup`` fields, e.g.
+        ``{"setup_start_url": "https://sso.example.com/", ...}``.
+    """
+
+    profile_setup: _JsonObject
+
+
+@dataclass
+class HostChromeProfileSetupFrame:
+    """Server → host: start signing the host-owned Chrome's profile in.
+
+    :param request_id: Correlates the result, e.g. ``"9f2c41d0a7b3e6c5"``.
+    :param setup_id: Server-assigned id the completion frame carries back.
+    :param session_id: The session whose owner asked, e.g. ``"conv_abc123"``.
+    """
+
+    request_id: str
+    setup_id: str
+    session_id: str
+
+
+@dataclass
+class HostChromeProfileSetupResultFrame:
+    """Host → server: whether setup started.
+
+    :param status: ``"started"``, ``"already_running"`` (*setup_id* names the
+        running one), ``"rate_limited"`` or ``"unavailable"``.
+    :param error: A fixed, user-facing reason when it didn't start.
+    """
+
+    request_id: str
+    status: str
+    setup_id: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupCancelFrame:
+    """Server → host: stop a running setup and relaunch Chrome as it was.
+
+    :param setup_id: The setup to stop; ``None`` stops whichever is running.
+    """
+
+    request_id: str
+    setup_id: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupCancelResultFrame:
+    """Host → server: ``"ok"`` or ``"not_found"``."""
+
+    request_id: str
+    status: str
+    error: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupCompletedFrame:
+    """Host → server, unsolicited: how a setup ended.
+
+    :param reason: A fixed failure code when *success* is false, e.g.
+        ``"abandoned"`` or ``"window_closed"``; never a page URL.
+    :param message: The user-facing text for *reason*.
+    """
+
+    setup_id: str
+    success: bool
+    reason: str | None = None
+    message: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupStatusFrame:
+    """Server → host: report the host's current setup state."""
+
+    request_id: str
+
+
+@dataclass
+class HostChromeProfileSetupStatusResultFrame:
+    """Host → server: the running setup, if any, and the host's state file's setup state.
+
+    :param state: ``"idle"``, ``"setting_up"`` or ``"setup_failed"``.
+    :param message: The fixed, user-facing text for *state*, if any.
+    :param setup_completed_at: ISO-8601 UTC time setup last finished.
+    """
+
+    request_id: str
+    status: str
+    setup_id: str | None = None
+    state: str | None = None
+    started_by_session: str | None = None
+    message: str | None = None
+    setup_completed_at: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class HostChromeProfileResetFrame:
+    """Server → host: delete the host-owned Chrome's profile and relaunch it signed out."""
+
+    request_id: str
+    session_id: str
+
+
+@dataclass
+class HostChromeProfileResetResultFrame:
+    """Host → server: ``"ok"``, ``"busy"`` (setup is running) or ``"unavailable"``."""
+
+    request_id: str
+    status: str
+    error: str | None = None
+
+
 HostFrame = (
-    HostHelloFrame
+    HostRecoverSessionsFrame
+    | HostHelloFrame
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
+    | HostDiskStatusFrame
     | HostLaunchRunnerFrame
     | HostLaunchRunnerResultFrame
     | HostStopRunnerFrame
@@ -1341,16 +1904,30 @@ HostFrame = (
     | HostListWorktreesResultFrame
     | HostCreateDirFrame
     | HostCreateDirResultFrame
+    | HostCloneRepositoryFrame
+    | HostCloneRepositoryResultFrame
     | HostInstallHarnessFrame
     | HostInstallHarnessResultFrame
     | HostRefreshHarnessesFrame
     | HostRefreshHarnessesResultFrame
+    | HostProbeAccountsFrame
+    | HostProbeAccountsResultFrame
+    | HostHarnessLoginFrame
+    | HostHarnessLoginResultFrame
+    | HostHarnessLoginCancelFrame
+    | HostHarnessLoginCancelResultFrame
+    | HostHarnessLoginCompletedFrame
+    | HostHarnessLogoutFrame
+    | HostHarnessLogoutResultFrame
     | HostStoreSecretFrame
     | HostStoreSecretResultFrame
     | HostDetectCredentialsFrame
     | HostDetectCredentialsResultFrame
     | HostFsRequestFrame
     | HostFsResultFrame
+    | HostWorkspaceCallFrame
+    | HostWorkspaceCancelFrame
+    | HostWorkspaceReplyFrame
     | HostFsWriteFrame
     | HostModelOptionsFrame
     | HostModelOptionsResultFrame
@@ -1360,6 +1937,8 @@ HostFrame = (
     | HostPluginsResultFrame
     | HostSkillContentFrame
     | HostSkillContentResultFrame
+    | HostSetMcpServerEnabledFrame
+    | HostSetMcpServerEnabledResultFrame
     | HostMcpToolsFrame
     | HostMcpToolsResultFrame
     | HostHarnessStartupFrame
@@ -1371,10 +1950,52 @@ HostFrame = (
     | HostImportLocalSessionFrame
     | HostImportLocalSessionChunkFrame
     | HostImportLocalDoneFrame
+    | HostChromeProfileSetupSettingsFrame
+    | HostChromeProfileSetupFrame
+    | HostChromeProfileSetupResultFrame
+    | HostChromeProfileSetupCancelFrame
+    | HostChromeProfileSetupCancelResultFrame
+    | HostChromeProfileSetupCompletedFrame
+    | HostChromeProfileSetupStatusFrame
+    | HostChromeProfileSetupStatusResultFrame
+    | HostChromeProfileResetFrame
+    | HostChromeProfileResetResultFrame
 )
 
 
 # ── Encode / decode ──────────────────────────────────────
+
+
+# Older servers reject a readiness frame holding a state they don't know, so an
+# unresponsive CLI travels as "version-too-low" plus this list for newer servers.
+_CLI_UNRESPONSIVE_HARNESSES_KEY = "cli_unresponsive_harnesses"
+
+
+def _encode_configured_harnesses(
+    configured_harnesses: dict[str, HarnessAvailability] | None,
+) -> _JsonObject:
+    """Return the wire fields for a readiness map that older servers accept.
+
+    :param configured_harnesses: Readiness keyed by harness, or ``None``.
+    :returns: ``configured_harnesses`` limited to states older servers decode,
+        plus ``cli_unresponsive_harnesses`` when any harness is in that state.
+    """
+    if configured_harnesses is None:
+        return {"configured_harnesses": None}
+    unresponsive = [
+        harness
+        for harness, availability in configured_harnesses.items()
+        if availability == HARNESS_CLI_UNRESPONSIVE
+    ]
+    if not unresponsive:
+        return {"configured_harnesses": configured_harnesses}
+    return {
+        "configured_harnesses": {
+            harness: HARNESS_VERSION_TOO_LOW if harness in unresponsive else availability
+            for harness, availability in configured_harnesses.items()
+        },
+        _CLI_UNRESPONSIVE_HARNESSES_KEY: unresponsive,
+    }
 
 
 def _encode_payload(payload: _JsonObject) -> str:
@@ -1410,6 +2031,13 @@ def encode_host_frame(frame: HostFrame) -> str:
     :returns: JSON string for the WebSocket text message.
     :raises TypeError: If ``frame`` is not a known host frame type.
     """
+    if isinstance(frame, HostRecoverSessionsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.RECOVER_SESSIONS.value,
+                "runners": list(frame.runners),
+            }
+        )
     if isinstance(frame, HostHelloFrame):
         return _encode_payload(
             {
@@ -1418,13 +2046,17 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "frame_protocol_version": frame.frame_protocol_version,
                 "name": frame.name,
                 "runners": list(frame.runners),
-                "configured_harnesses": frame.configured_harnesses,
+                **_encode_configured_harnesses(frame.configured_harnesses),
+                "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "interactive_shells": frame.interactive_shells,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
                 "capabilities": list(frame.capabilities),
                 "connection_id": frame.connection_id,
+                "workspace_socket": frame.workspace_socket,
+                "workspace_token_key": frame.workspace_token_key,
+                "recover_interrupted_sessions": frame.recover_interrupted_sessions,
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -1440,8 +2072,19 @@ def encode_host_frame(frame: HostFrame) -> str:
         return _encode_payload(
             {
                 "kind": HostFrameKind.HARNESS_READINESS.value,
-                "configured_harnesses": frame.configured_harnesses,
+                **_encode_configured_harnesses(frame.configured_harnesses),
+                "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+            }
+        )
+    if isinstance(frame, HostDiskStatusFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.DISK_STATUS.value,
+                "volumes": [
+                    {"path": v.path, "free_bytes": v.free_bytes, "total_bytes": v.total_bytes}
+                    for v in frame.volumes
+                ],
             }
         )
     if isinstance(frame, HostLaunchRunnerFrame):
@@ -1453,7 +2096,16 @@ def encode_host_frame(frame: HostFrame) -> str:
             "session_id": frame.session_id,
             "harness": frame.harness,
             "inference_config": frame.inference_config,
+            "session_env_handoff_id": frame.session_env_handoff_id,
         }
+        if frame.mcp_disabled_servers_active_harnesses is not None:
+            payload["mcp_disabled_servers_active_harnesses"] = (
+                frame.mcp_disabled_servers_active_harnesses
+            )
+        if frame.scheduled_run is not None:
+            payload["scheduled_run"] = frame.scheduled_run.model_dump()
+        if frame.recovery:
+            payload["recovery"] = True
         if frame.superseded_runner_ids is not None:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         return _encode_payload(payload)
@@ -1466,6 +2118,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "runner_id": frame.runner_id,
                 "error": frame.error,
                 "error_code": frame.error_code,
+                "workspace_recreated": frame.workspace_recreated,
             }
         )
     if isinstance(frame, HostStopRunnerFrame):
@@ -1570,6 +2223,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "branch_name": frame.branch_name,
                 "base_branch": frame.base_branch,
                 "existing_branch": frame.existing_branch,
+                "timeout_s": frame.timeout_s,
             }
         )
     if isinstance(frame, HostCreateWorktreeResultFrame):
@@ -1640,6 +2294,27 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "error": frame.error,
             }
         )
+    if isinstance(frame, HostCloneRepositoryFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CLONE_REPOSITORY.value,
+                "request_id": frame.request_id,
+                "url": frame.url,
+                "path": frame.path,
+                "branch": frame.branch,
+            }
+        )
+    if isinstance(frame, HostCloneRepositoryResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CLONE_REPOSITORY_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "path": frame.path,
+                "error": frame.error,
+                "error_code": frame.error_code,
+            }
+        )
     if isinstance(frame, HostInstallHarnessFrame):
         return _encode_payload(
             {
@@ -1654,7 +2329,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "kind": HostFrameKind.INSTALL_HARNESS_RESULT.value,
                 "request_id": frame.request_id,
                 "status": frame.status,
-                "configured_harnesses": frame.configured_harnesses,
+                **_encode_configured_harnesses(frame.configured_harnesses),
+                "harness_accounts": frame.harness_accounts,
                 "version": frame.version,
                 "gateway_inference": frame.gateway_inference,
                 "error": frame.error,
@@ -1673,8 +2349,97 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "kind": HostFrameKind.REFRESH_HARNESSES_RESULT.value,
                 "request_id": frame.request_id,
                 "status": frame.status,
-                "configured_harnesses": frame.configured_harnesses,
+                **_encode_configured_harnesses(frame.configured_harnesses),
+                "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostProbeAccountsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PROBE_HARNESS_ACCOUNTS.value,
+                "request_id": frame.request_id,
+                "refresh_codex": frame.refresh_codex,
+            }
+        )
+    if isinstance(frame, HostProbeAccountsResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PROBE_HARNESS_ACCOUNTS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "harness_accounts": frame.harness_accounts,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostHarnessLoginFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_LOGIN.value,
+                "request_id": frame.request_id,
+                "harness": frame.harness,
+                "login_id": frame.login_id,
+            }
+        )
+    if isinstance(frame, HostHarnessLoginResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_LOGIN_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "login_id": frame.login_id,
+                "verification_url": frame.verification_url,
+                "user_code": frame.user_code,
+                "expires_at": frame.expires_at,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostHarnessLoginCancelFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_LOGIN_CANCEL.value,
+                "request_id": frame.request_id,
+                "login_id": frame.login_id,
+            }
+        )
+    if isinstance(frame, HostHarnessLoginCancelResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_LOGIN_CANCEL_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostHarnessLoginCompletedFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_LOGIN_COMPLETED.value,
+                "login_id": frame.login_id,
+                "success": frame.success,
+                "expired": frame.expired,
+                "error": frame.error,
+                **_encode_configured_harnesses(frame.configured_harnesses),
+                "harness_accounts": frame.harness_accounts,
+            }
+        )
+    if isinstance(frame, HostHarnessLogoutFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_LOGOUT.value,
+                "request_id": frame.request_id,
+                "harness": frame.harness,
+            }
+        )
+    if isinstance(frame, HostHarnessLogoutResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_LOGOUT_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                **_encode_configured_harnesses(frame.configured_harnesses),
+                "harness_accounts": frame.harness_accounts,
                 "error": frame.error,
             }
         )
@@ -1698,7 +2463,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "kind": HostFrameKind.STORE_SECRET_RESULT.value,
                 "request_id": frame.request_id,
                 "status": frame.status,
-                "configured_harnesses": frame.configured_harnesses,
+                **_encode_configured_harnesses(frame.configured_harnesses),
+                "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "error": frame.error,
             }
@@ -1738,6 +2504,47 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace": frame.workspace,
                 "session_id": frame.session_id,
                 "params": frame.params,
+            }
+        )
+    if isinstance(frame, HostWorkspaceCallFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.WORKSPACE_CALL.value,
+                "request_id": frame.request_id,
+                "workspace": frame.workspace,
+                "method": frame.method,
+                "request": base64.b64encode(frame.request).decode(),
+                # Older hosts ignore these keys, and serve no pull request call.
+                **({"session_id": frame.session_id} if frame.session_id is not None else {}),
+                **(
+                    {
+                        "vouch": {
+                            "server_tracked": frame.vouch.server_tracked,
+                            "default_pr_url": frame.vouch.default_pr_url,
+                        }
+                    }
+                    if frame.vouch is not None
+                    else {}
+                ),
+                **({"account_rights": True} if frame.account_rights else {}),
+            }
+        )
+    if isinstance(frame, HostWorkspaceCancelFrame):
+        return _encode_payload(
+            {"kind": HostFrameKind.WORKSPACE_CANCEL.value, "request_id": frame.request_id}
+        )
+    if isinstance(frame, HostWorkspaceReplyFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.WORKSPACE_REPLY.value,
+                "request_id": frame.request_id,
+                "message": None
+                if frame.message is None
+                else base64.b64encode(frame.message).decode(),
+                "done": frame.done,
+                "error_code": frame.error_code,
+                "error_message": frame.error_message,
+                **({"error_reason": frame.error_reason} if frame.error_reason else {}),
             }
         )
     if isinstance(frame, HostFsResultFrame):
@@ -1783,6 +2590,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "agent_version": frame.agent_version,
                 "sub_agent_name": frame.sub_agent_name,
                 "skills_filter": frame.skills_filter,
+                "workflows_enabled": frame.workflows_enabled,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -1796,6 +2604,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "error_code": frame.error_code,
                 "session_id": frame.session_id,
                 "agent_id": frame.agent_id,
+                "warnings": frame.warnings,
             }
         )
     if isinstance(frame, HostPluginsFrame):
@@ -1830,6 +2639,29 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "skill": frame.skill,
                 "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostSetMcpServerEnabledFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.SET_MCP_SERVER_ENABLED.value,
+                "request_id": frame.request_id,
+                "harness": frame.harness,
+                "server": frame.server,
+                "enabled": frame.enabled,
+                "plugin": frame.plugin,
+                "source_id": frame.source_id,
+            }
+        )
+    if isinstance(frame, HostSetMcpServerEnabledResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.SET_MCP_SERVER_ENABLED_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "server": frame.server,
+                "error": frame.error,
+                "error_code": frame.error_code,
             }
         )
     if isinstance(frame, HostMcpToolsFrame):
@@ -1936,6 +2768,97 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "failures": frame.failures,
             }
         )
+    if isinstance(frame, HostChromeProfileSetupSettingsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS.value,
+                "profile_setup": frame.profile_setup,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP.value,
+                "request_id": frame.request_id,
+                "setup_id": frame.setup_id,
+                "session_id": frame.session_id,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "setup_id": frame.setup_id,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupCancelFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CANCEL.value,
+                "request_id": frame.request_id,
+                "setup_id": frame.setup_id,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupCancelResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CANCEL_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupCompletedFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_COMPLETED.value,
+                "setup_id": frame.setup_id,
+                "success": frame.success,
+                "reason": frame.reason,
+                "message": frame.message,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupStatusFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_STATUS.value,
+                "request_id": frame.request_id,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupStatusResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_STATUS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "setup_id": frame.setup_id,
+                "state": frame.state,
+                "started_by_session": frame.started_by_session,
+                "message": frame.message,
+                "setup_completed_at": frame.setup_completed_at,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeProfileResetFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_RESET.value,
+                "request_id": frame.request_id,
+                "session_id": frame.session_id,
+            }
+        )
+    if isinstance(frame, HostChromeProfileResetResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_RESET_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "error": frame.error,
+            }
+        )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
 
 
@@ -1947,6 +2870,7 @@ def _imported_local_session_payload(session: HostImportedLocalSession) -> _JsonO
         "items": session.items,
         "title": session.title,
         "source": session.source,
+        "archived": session.archived,
     }
 
 
@@ -2166,6 +3090,10 @@ def _decode_known_host_frame(
     :raises ValueError: If the kind is unexpectedly unhandled.
     """
     match kind:
+        case HostFrameKind.RECOVER_SESSIONS:
+            return HostRecoverSessionsFrame(
+                runners=_optional_str_list(msg, "runners"),
+            )
         case HostFrameKind.HELLO:
             return _decode_host_hello(msg)
         case HostFrameKind.CONNECTION_ERROR:
@@ -2174,6 +3102,8 @@ def _decode_known_host_frame(
                 error=_required_str(msg, "error"),
                 retryable=_required_bool(msg, "retryable"),
             )
+        case HostFrameKind.DISK_STATUS:
+            return _decode_disk_status(msg)
         case HostFrameKind.HARNESS_READINESS:
             return _decode_harness_readiness(msg)
         case HostFrameKind.LAUNCH_RUNNER:
@@ -2214,6 +3144,10 @@ def _decode_known_host_frame(
             return _decode_create_dir(msg)
         case HostFrameKind.CREATE_DIR_RESULT:
             return _decode_create_dir_result(msg)
+        case HostFrameKind.CLONE_REPOSITORY:
+            return _decode_clone_repository(msg)
+        case HostFrameKind.CLONE_REPOSITORY_RESULT:
+            return _decode_clone_repository_result(msg)
         case HostFrameKind.INSTALL_HARNESS:
             return _decode_install_harness(msg)
         case HostFrameKind.INSTALL_HARNESS_RESULT:
@@ -2222,6 +3156,69 @@ def _decode_known_host_frame(
             return HostRefreshHarnessesFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.REFRESH_HARNESSES_RESULT:
             return _decode_refresh_harnesses_result(msg)
+        case HostFrameKind.PROBE_HARNESS_ACCOUNTS:
+            return HostProbeAccountsFrame(
+                request_id=_required_str(msg, "request_id"),
+                refresh_codex=(
+                    _required_bool(msg, "refresh_codex") if "refresh_codex" in msg else False
+                ),
+            )
+        case HostFrameKind.PROBE_HARNESS_ACCOUNTS_RESULT:
+            return HostProbeAccountsResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.HARNESS_LOGIN:
+            return HostHarnessLoginFrame(
+                request_id=_required_str(msg, "request_id"),
+                harness=_required_str(msg, "harness"),
+                login_id=_required_str(msg, "login_id"),
+            )
+        case HostFrameKind.HARNESS_LOGIN_RESULT:
+            return HostHarnessLoginResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                login_id=_optional_nullable_str(msg, "login_id"),
+                verification_url=_optional_nullable_str(msg, "verification_url"),
+                user_code=_optional_nullable_str(msg, "user_code"),
+                expires_at=_optional_nullable_int(msg, "expires_at"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.HARNESS_LOGIN_CANCEL:
+            return HostHarnessLoginCancelFrame(
+                request_id=_required_str(msg, "request_id"),
+                login_id=_required_str(msg, "login_id"),
+            )
+        case HostFrameKind.HARNESS_LOGIN_CANCEL_RESULT:
+            return HostHarnessLoginCancelResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.HARNESS_LOGIN_COMPLETED:
+            return HostHarnessLoginCompletedFrame(
+                login_id=_required_str(msg, "login_id"),
+                success=_required_bool(msg, "success"),
+                expired=_required_bool(msg, "expired") if "expired" in msg else False,
+                error=_optional_nullable_str(msg, "error"),
+                configured_harnesses=_decode_configured_harnesses(msg),
+                harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
+            )
+        case HostFrameKind.HARNESS_LOGOUT:
+            return HostHarnessLogoutFrame(
+                request_id=_required_str(msg, "request_id"),
+                harness=_required_str(msg, "harness"),
+            )
+        case HostFrameKind.HARNESS_LOGOUT_RESULT:
+            return HostHarnessLogoutResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                configured_harnesses=_decode_configured_harnesses(msg),
+                harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
+                error=_optional_nullable_str(msg, "error"),
+            )
         case HostFrameKind.STORE_SECRET:
             return _decode_store_secret(msg)
         case HostFrameKind.STORE_SECRET_RESULT:
@@ -2234,6 +3231,28 @@ def _decode_known_host_frame(
             return _decode_fs_request(msg)
         case HostFrameKind.FS_RESULT:
             return _decode_fs_result(msg)
+        case HostFrameKind.WORKSPACE_CALL:
+            return HostWorkspaceCallFrame(
+                request_id=_required_str(msg, "request_id"),
+                workspace=_required_str(msg, "workspace"),
+                method=_required_str(msg, "method"),
+                request=base64.b64decode(_optional_nullable_str(msg, "request") or ""),
+                session_id=_optional_nullable_str(msg, "session_id"),
+                vouch=_optional_pull_request_vouch(msg, "vouch"),
+                account_rights=_optional_bool(msg, "account_rights"),
+            )
+        case HostFrameKind.WORKSPACE_CANCEL:
+            return HostWorkspaceCancelFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.WORKSPACE_REPLY:
+            message = _optional_nullable_str(msg, "message")
+            return HostWorkspaceReplyFrame(
+                request_id=_required_str(msg, "request_id"),
+                message=None if message is None else base64.b64decode(message),
+                done=_optional_bool(msg, "done"),
+                error_code=_optional_nullable_str(msg, "error_code"),
+                error_message=_optional_nullable_str(msg, "error_message"),
+                error_reason=_optional_nullable_str(msg, "error_reason"),
+            )
         case HostFrameKind.FS_WRITE_REQUEST:
             return _decode_fs_write_request(msg)
         case HostFrameKind.MODEL_OPTIONS:
@@ -2258,6 +3277,7 @@ def _decode_known_host_frame(
                 agent_version=_optional_nullable_str(msg, "agent_version"),
                 sub_agent_name=_optional_nullable_str(msg, "sub_agent_name"),
                 skills_filter=skills_filter,
+                workflows_enabled=msg.get("workflows_enabled") is True,
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
@@ -2290,6 +3310,30 @@ def _decode_known_host_frame(
             )
         case HostFrameKind.SKILL_CONTENT_RESULT:
             return _decode_skill_content_result(msg)
+        case HostFrameKind.SET_MCP_SERVER_ENABLED:
+            return HostSetMcpServerEnabledFrame(
+                request_id=_required_str(msg, "request_id"),
+                harness=_required_str(msg, "harness"),
+                server=_required_str(msg, "server"),
+                enabled=_required_bool(msg, "enabled"),
+                plugin=_optional_nullable_str(msg, "plugin"),
+                source_id=_optional_nullable_str(msg, "source_id"),
+            )
+        case HostFrameKind.SET_MCP_SERVER_ENABLED_RESULT:
+            raw_server = msg.get("server")
+            servers = _decode_mcp_servers_result(
+                {
+                    **msg,
+                    "mcp_servers": [raw_server] if raw_server is not None else [],
+                }
+            ).mcp_servers
+            return HostSetMcpServerEnabledResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                server=servers[0] if servers else None,
+                error=_optional_nullable_str(msg, "error"),
+                error_code=_optional_nullable_str(msg, "error_code"),
+            )
         case HostFrameKind.MCP_TOOLS:
             return HostMcpToolsFrame(
                 request_id=_required_str(msg, "request_id"),
@@ -2310,6 +3354,66 @@ def _decode_known_host_frame(
             return _decode_import_local_session_chunk(msg)
         case HostFrameKind.IMPORT_LOCAL_DONE:
             return _decode_import_local_done(msg)
+        case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
+            profile_setup = msg.get("profile_setup")
+            if not isinstance(profile_setup, dict):
+                raise ValueError("'profile_setup' must be an object")
+            return HostChromeProfileSetupSettingsFrame(profile_setup=profile_setup)
+        case HostFrameKind.CHROME_PROFILE_SETUP:
+            return HostChromeProfileSetupFrame(
+                request_id=_required_str(msg, "request_id"),
+                setup_id=_required_str(msg, "setup_id"),
+                session_id=_required_str(msg, "session_id"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_RESULT:
+            return HostChromeProfileSetupResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                setup_id=_optional_nullable_str(msg, "setup_id"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL:
+            return HostChromeProfileSetupCancelFrame(
+                request_id=_required_str(msg, "request_id"),
+                setup_id=_optional_nullable_str(msg, "setup_id"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL_RESULT:
+            return HostChromeProfileSetupCancelResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_COMPLETED:
+            return HostChromeProfileSetupCompletedFrame(
+                setup_id=_required_str(msg, "setup_id"),
+                success=_required_bool(msg, "success"),
+                reason=_optional_nullable_str(msg, "reason"),
+                message=_optional_nullable_str(msg, "message"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_STATUS:
+            return HostChromeProfileSetupStatusFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.CHROME_PROFILE_SETUP_STATUS_RESULT:
+            return HostChromeProfileSetupStatusResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                setup_id=_optional_nullable_str(msg, "setup_id"),
+                state=_optional_nullable_str(msg, "state"),
+                started_by_session=_optional_nullable_str(msg, "started_by_session"),
+                message=_optional_nullable_str(msg, "message"),
+                setup_completed_at=_optional_nullable_str(msg, "setup_completed_at"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_PROFILE_RESET:
+            return HostChromeProfileResetFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+            )
+        case HostFrameKind.CHROME_PROFILE_RESET_RESULT:
+            return HostChromeProfileResetResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+            )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 
 
@@ -2324,7 +3428,8 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         frame_protocol_version=_required_int(msg, "frame_protocol_version"),
         name=_required_str(msg, "name"),
         runners=_optional_str_list(msg, "runners"),
-        configured_harnesses=_optional_str_availability_map(msg, "configured_harnesses"),
+        configured_harnesses=_decode_configured_harnesses(msg),
+        harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
         interactive_shells=(
             _optional_str_list(msg, "interactive_shells")
@@ -2335,6 +3440,9 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         installation_id=_optional_nullable_str(msg, "installation_id"),
         capabilities=_optional_str_list(msg, "capabilities"),
         connection_id=_optional_nullable_str(msg, "connection_id"),
+        workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
+        workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
+        recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
     )
 
 
@@ -2343,17 +3451,50 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
     raw = msg.get("configured_harnesses")
     if not isinstance(raw, dict):
         raise ValueError("harness readiness frame requires a configured_harnesses object")
-    configured_harnesses = _optional_str_availability_map(msg, "configured_harnesses")
+    # Unknown states from a newer host drop per entry (that harness reads as not
+    # ready) so the frame's other readiness, account and gateway updates still apply.
+    configured_harnesses = _decode_configured_harnesses(msg)
     if configured_harnesses is None:
         raise ValueError("harness readiness frame requires a configured_harnesses object")
-    if len(configured_harnesses) != len(raw):
-        raise ValueError("harness readiness frame contains an unsupported availability state")
     if not configured_harnesses:
         raise ValueError("harness readiness frame requires a non-empty configured_harnesses map")
     return HostHarnessReadinessFrame(
         configured_harnesses=configured_harnesses,
+        harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
     )
+
+
+DISK_STATUS_MAX_VOLUMES = 64
+_DISK_STATUS_MAX_PATH_CHARS = 4096
+_DISK_STATUS_MAX_BYTES = 2**63 - 1
+
+
+def _decode_disk_status(msg: _JsonObject) -> HostDiskStatusFrame:
+    """Decode a host.disk_status frame."""
+    raw = msg.get("volumes")
+    if not isinstance(raw, list) or len(raw) > DISK_STATUS_MAX_VOLUMES:
+        raise ValueError(f"disk status frame requires at most {DISK_STATUS_MAX_VOLUMES} volumes")
+    volumes = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("disk status volume must be an object")
+        volume = HostDiskVolume(
+            path=_required_str(entry, "path").encode("utf-8", errors="replace").decode("utf-8"),
+            free_bytes=_required_int(entry, "free_bytes"),
+            total_bytes=_required_int(entry, "total_bytes"),
+        )
+        if (
+            not 0 <= volume.free_bytes <= volume.total_bytes <= _DISK_STATUS_MAX_BYTES
+            or volume.total_bytes <= 0
+        ):
+            raise ValueError(
+                "disk status volume sizes must fit signed int64 with a positive total"
+            )
+        if len(volume.path) > _DISK_STATUS_MAX_PATH_CHARS:
+            raise ValueError("disk status volume path is too long")
+        volumes.append(volume)
+    return HostDiskStatusFrame(volumes=volumes)
 
 
 def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
@@ -2367,17 +3508,25 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         raise ValueError("inference_config must be an object or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
+        recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),
         workspace=_required_str(msg, "workspace"),
         session_id=_optional_nullable_str(msg, "session_id"),
         harness=_optional_nullable_str(msg, "harness"),
         inference_config=inference_config,
+        scheduled_run=parse_scheduled_run(msg.get("scheduled_run")),
+        mcp_disabled_servers_active_harnesses=(
+            _optional_str_list(msg, "mcp_disabled_servers_active_harnesses")
+            if "mcp_disabled_servers_active_harnesses" in msg
+            else None
+        ),
         # Absent (an older server) is distinct from an empty list.
         superseded_runner_ids=(
             tuple(_optional_str_list(msg, "superseded_runner_ids"))
             if "superseded_runner_ids" in msg
             else None
         ),
+        session_env_handoff_id=_optional_nullable_str(msg, "session_env_handoff_id"),
     )
 
 
@@ -2395,6 +3544,7 @@ def _decode_launch_runner_result(
         runner_id=_optional_nullable_str(msg, "runner_id"),
         error=_optional_nullable_str(msg, "error"),
         error_code=_optional_nullable_str(msg, "error_code"),
+        workspace_recreated=_optional_bool(msg, "workspace_recreated"),
     )
 
 
@@ -2576,6 +3726,7 @@ def _decode_create_worktree(msg: _JsonObject) -> HostCreateWorktreeFrame:
         branch_name=_required_str(msg, "branch_name"),
         base_branch=_optional_nullable_str(msg, "base_branch"),
         existing_branch=existing_branch is True,
+        timeout_s=_optional_positive_float(msg, "timeout_s"),
     )
 
 
@@ -2691,6 +3842,35 @@ def _decode_create_dir_result(msg: _JsonObject) -> HostCreateDirResultFrame:
     )
 
 
+def _decode_clone_repository(msg: _JsonObject) -> HostCloneRepositoryFrame:
+    """Decode a host.clone_repository request frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.clone_repository frame.
+    """
+    return HostCloneRepositoryFrame(
+        request_id=_required_str(msg, "request_id"),
+        url=_required_str(msg, "url"),
+        path=_required_str(msg, "path"),
+        branch=_optional_nullable_str(msg, "branch"),
+    )
+
+
+def _decode_clone_repository_result(msg: _JsonObject) -> HostCloneRepositoryResultFrame:
+    """Decode a host.clone_repository_result frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.clone_repository_result frame.
+    """
+    return HostCloneRepositoryResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        path=_optional_nullable_str(msg, "path"),
+        error=_optional_nullable_str(msg, "error"),
+        error_code=_optional_nullable_str(msg, "error_code"),
+    )
+
+
 def _decode_install_harness(msg: _JsonObject) -> HostInstallHarnessFrame:
     """Decode a host.install_harness request frame.
 
@@ -2712,7 +3892,8 @@ def _decode_install_harness_result(msg: _JsonObject) -> HostInstallHarnessResult
     return HostInstallHarnessResultFrame(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
-        configured_harnesses=_optional_str_availability_map(msg, "configured_harnesses"),
+        configured_harnesses=_decode_configured_harnesses(msg),
+        harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         version=_optional_nullable_str(msg, "version"),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
         error=_optional_nullable_str(msg, "error"),
@@ -2724,7 +3905,8 @@ def _decode_refresh_harnesses_result(msg: _JsonObject) -> HostRefreshHarnessesRe
     return HostRefreshHarnessesResultFrame(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
-        configured_harnesses=_optional_str_availability_map(msg, "configured_harnesses"),
+        configured_harnesses=_decode_configured_harnesses(msg),
+        harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
         error=_optional_nullable_str(msg, "error"),
     )
@@ -2757,7 +3939,8 @@ def _decode_store_secret_result(msg: _JsonObject) -> HostStoreSecretResultFrame:
     return HostStoreSecretResultFrame(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
-        configured_harnesses=_optional_str_availability_map(msg, "configured_harnesses"),
+        configured_harnesses=_decode_configured_harnesses(msg),
+        harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
         error=_optional_nullable_str(msg, "error"),
     )
@@ -2910,11 +4093,48 @@ def _decode_skills_result(msg: _JsonObject) -> HostSkillsResultFrame:
         error_code=_optional_nullable_str(msg, "error_code"),
         session_id=_optional_nullable_str(msg, "session_id"),
         agent_id=_optional_nullable_str(msg, "agent_id"),
+        # Absent from older hosts, which never reported partial catalogs.
+        warnings=_optional_str_list(msg, "warnings"),
     )
 
 
 _MCP_SERVER_FIELDS = ("name", "harness", "transport", "scope")
-_MCP_SERVER_OPTIONAL_FIELDS = ("plugin", "url_host", "source_id")
+_MCP_SERVER_OPTIONAL_FIELDS = ("plugin", "url_host", "source_id", "managed", "enabled", "locked")
+#: Account states a host may report. Anything else is dropped rather than rejected, so a
+#: newer host reporting a state this build does not know degrades to "no state reported".
+MCP_AUTH_STATUSES = ("connected", "sign_in_required")
+
+
+def mcp_account_fields(auth_status: object, sign_in_url: object) -> dict[str, str]:
+    """Validate one server's reported account state, the only account data hosts send.
+
+    Shared by the reporting host and the decoding server, so the rule lives in one place.
+
+    :param auth_status: Reported state; only :data:`MCP_AUTH_STATUSES` survive.
+    :param sign_in_url: Reported sign-in page; kept only while sign-in is due and only
+        when it is an absolute ``http(s)`` URL a browser can open.
+    :returns: The fields to publish, empty when nothing valid was reported.
+    """
+    if auth_status not in MCP_AUTH_STATUSES:
+        return {}
+    fields = {"auth_status": str(auth_status)}
+    if auth_status == "sign_in_required" and isinstance(sign_in_url, str):
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sign_in_url):
+            return fields
+        try:
+            parts = urlsplit(sign_in_url)
+        except ValueError:
+            return fields
+        # Credentials in the URL would be published to the browser and sit in the
+        # DOM, so a page that carries them is not worth opening.
+        if (
+            parts.scheme in ("http", "https")
+            and parts.hostname
+            and not parts.username
+            and not parts.password
+        ):
+            fields["sign_in_url"] = sign_in_url
+    return fields
 
 
 def _decode_mcp_servers_result(msg: _JsonObject) -> HostMcpServersResultFrame:
@@ -2931,6 +4151,7 @@ def _decode_mcp_servers_result(msg: _JsonObject) -> HostMcpServersResultFrame:
             value = _optional_nullable_str(server, key)
             if value is not None:
                 summary[key] = value
+        summary.update(mcp_account_fields(server.get("auth_status"), server.get("sign_in_url")))
         servers.append(summary)
     return HostMcpServersResultFrame(
         request_id=_required_str(msg, "request_id"),
@@ -3081,6 +4302,7 @@ def _decode_imported_local_session(raw: object) -> HostImportedLocalSession:
         items=items,
         title=title,
         source=source,
+        archived=_required_bool(raw, "archived") if "archived" in raw else False,
     )
 
 
@@ -3153,6 +4375,16 @@ def _required_int(msg: _JsonObject, key: str) -> int:
     return val
 
 
+def _optional_nullable_int(msg: _JsonObject, key: str) -> int | None:
+    """Return an optional nullable integer field."""
+    val = msg.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise ValueError(f"frame field must be an int or null: {key!r}")
+    return val
+
+
 def _required_bool(msg: _JsonObject, key: str) -> bool:
     """Return a required boolean field.
 
@@ -3164,6 +4396,22 @@ def _required_bool(msg: _JsonObject, key: str) -> bool:
     val = msg.get(key)
     if not isinstance(val, bool):
         raise ValueError(f"frame missing required bool field: {key!r}")
+    return val
+
+
+def _optional_bool(msg: _JsonObject, key: str) -> bool:
+    """Extract an optional boolean field, ``False`` when absent or null.
+
+    :param msg: Decoded frame object.
+    :param key: Field name.
+    :returns: The boolean value, or ``False`` for an older peer that omits it.
+    :raises ValueError: If the field is present and not a bool.
+    """
+    val = msg.get(key)
+    if val is None:
+        return False
+    if not isinstance(val, bool):
+        raise ValueError(f"frame field must be a bool: {key!r}")
     return val
 
 
@@ -3202,6 +4450,22 @@ def _optional_str_availability_map(
     return {k: v for k, v in val.items() if isinstance(k, str) and is_harness_availability(v)}
 
 
+def _decode_configured_harnesses(msg: _JsonObject) -> dict[str, HarnessAvailability] | None:
+    """Decode ``configured_harnesses``, restoring states sent in compatible form.
+
+    :param msg: Decoded frame object.
+    :returns: The readiness map, or ``None`` when absent or malformed.
+    """
+    configured_harnesses = _optional_str_availability_map(msg, "configured_harnesses")
+    unresponsive = msg.get(_CLI_UNRESPONSIVE_HARNESSES_KEY)
+    if configured_harnesses is None or not isinstance(unresponsive, list):
+        return configured_harnesses
+    for harness in unresponsive:
+        if isinstance(harness, str) and harness in configured_harnesses:
+            configured_harnesses[harness] = HARNESS_CLI_UNRESPONSIVE
+    return configured_harnesses
+
+
 def optional_str_bool_map(msg: _JsonObject, key: str) -> dict[str, bool] | None:
     """Return an optional string→bool mapping field.
 
@@ -3225,6 +4489,29 @@ def optional_str_bool_map(msg: _JsonObject, key: str) -> dict[str, bool] | None:
     return {k: v for k, v in val.items() if isinstance(k, str) and isinstance(v, bool)}
 
 
+def _optional_pull_request_vouch(msg: _JsonObject, key: str) -> PullRequestVouch | None:
+    """Return a workspace call's vouch, typed strictly: it decides which PRs ``gh`` reads.
+
+    :param msg: Decoded frame object.
+    :param key: Field name, ``"vouch"``.
+    :returns: The vouch, or ``None`` when absent or null. Unknown keys are ignored.
+    :raises ValueError: If it isn't an object, ``server_tracked`` isn't a boolean, or
+        ``default_pr_url`` isn't a string or null.
+    """
+    val = msg.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, dict):
+        raise ValueError(f"frame field must be an object or null: {key!r}")
+    server_tracked = val.get("server_tracked", False)
+    if not isinstance(server_tracked, bool):
+        raise ValueError("frame field must be a boolean: 'vouch.server_tracked'")
+    default_pr_url = val.get("default_pr_url")
+    if default_pr_url is not None and not isinstance(default_pr_url, str):
+        raise ValueError("frame field must be a string or null: 'vouch.default_pr_url'")
+    return PullRequestVouch(server_tracked=server_tracked, default_pr_url=default_pr_url or None)
+
+
 def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:
     """Return an optional nullable string field.
 
@@ -3240,3 +4527,26 @@ def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:
     if not isinstance(val, str):
         raise ValueError(f"frame field must be a string or null: {key!r}")
     return val
+
+
+def _optional_positive_float(msg: _JsonObject, key: str) -> float | None:
+    """Return an optional positive number field as a float.
+
+    :param msg: Decoded frame object.
+    :param key: Field name, e.g. ``"timeout_s"``.
+    :returns: The value as a float, or ``None`` when absent or null.
+    :raises ValueError: If the field is present but not a positive,
+        finite number.
+    """
+    val = msg.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"frame field must be a number: {key!r}")
+    try:
+        number = float(val)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"frame field must be positive and finite: {key!r}")
+    return number

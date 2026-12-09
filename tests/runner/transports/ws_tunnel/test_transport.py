@@ -13,12 +13,16 @@ import pytest
 
 from omnigent.runner.transports.ws_tunnel.frames import (
     HelloFrame,
+    RequestCancelFrame,
+    RequestFrame,
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
+    decode_frame,
 )
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runner.transports.ws_tunnel.transport import (
+    CANCEL_ON_ABANDON,
     WSTunnelTransport,
     _TunneledByteStream,
 )
@@ -130,6 +134,12 @@ async def test_handle_async_request_returns_response() -> None:
 
     response = await task
     assert response.status_code == 200
+    assert response.extensions["omnigent_runner_connection"] == {
+        "runner_id": "r1",
+        "runner_version": session.hello.runner_version,
+        "connection_id": session.hello.connection_id,
+        "generation": session.generation,
+    }
 
     # Drain the streaming body.
     body = b""
@@ -139,6 +149,9 @@ async def test_handle_async_request_returns_response() -> None:
 
     # After iteration, the request should be closed.
     assert req_id not in session.in_flight
+    replacement = reg.register("r1", _NoopWS(), _hello())
+    assert response.extensions["omnigent_runner_connection"]["generation"] == session.generation
+    assert replacement.generation != session.generation
 
 
 @pytest.mark.asyncio
@@ -251,3 +264,144 @@ async def test_transport_aclose_is_noop() -> None:
     reg = TunnelRegistry()
     transport = WSTunnelTransport(reg, "r1")
     await transport.aclose()  # Should not raise.
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "reported"),
+    [
+        pytest.param("POST", "/v1/sessions/conv_1/events", True, id="session-event"),
+        pytest.param("GET", "/v1/sessions/conv_1/events", False, id="read"),
+        pytest.param("POST", "/v1/sessions/conv_1/resources", False, id="other-post"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_session_event_sends_report_work_dispatched(
+    method: str, path: str, reported: bool
+) -> None:
+    """Only a session event sent to the runner counts as new work for keepalive."""
+    dispatched: list[str] = []
+    reg = TunnelRegistry(on_work_dispatched=dispatched.append)
+    reg.register("r1", _NoopWS(), _hello())
+    frame_sent = asyncio.Event()
+    send_text = reg.send_text
+
+    async def _send_text(*args: object, **kwargs: object) -> None:
+        await send_text(*args, **kwargs)  # type: ignore[arg-type]
+        frame_sent.set()
+
+    reg.send_text = _send_text  # type: ignore[method-assign]
+    task = asyncio.create_task(
+        WSTunnelTransport(reg, "r1").handle_async_request(_make_request(method, path))
+    )
+    try:
+        # The hook runs right after the request frame is handed to the tunnel.
+        await asyncio.wait_for(frame_sent.wait(), timeout=1)
+        await asyncio.sleep(0)
+        assert dispatched == (["r1"] if reported else [])
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_failing_work_dispatched_hook_does_not_fail_the_request() -> None:
+    def _boom(_runner_id: str) -> None:
+        raise RuntimeError("keepalive down")
+
+    reg = TunnelRegistry(on_work_dispatched=_boom)
+    reg.register("r1", _NoopWS(), _hello())
+    task = asyncio.create_task(
+        WSTunnelTransport(reg, "r1").handle_async_request(
+            _make_request("POST", "/v1/sessions/conv_1/events")
+        )
+    )
+    async with asyncio.timeout(1):
+        while not (session := reg.get("r1")) or not session.in_flight:
+            await asyncio.sleep(0.001)
+    req_id = next(iter(session.in_flight))
+    reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=202, headers=[]))
+    reg.route_response_frame("r1", ResponseEndFrame(id=req_id))
+    assert (await task).status_code == 202
+
+
+# ── A request abandoned before its head ─────────────────
+
+
+class _RecordingWS:
+    """The server's end of a tunnel that keeps every frame it writes."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_text(self, data: str) -> None:
+        self.sent.append(data)
+
+    async def receive_text(self) -> str:
+        return await asyncio.Future()
+
+
+async def _abandon_post(
+    transport: WSTunnelTransport, body: bytes, *, cancel_on_abandon: bool = True
+) -> None:
+    """A POST whose caller gives up before the runner answers, as a deadline does."""
+    extensions = {CANCEL_ON_ABANDON: True} if cancel_on_abandon else {}
+    request = httpx.Request("POST", "http://runner/files", content=body, extensions=extensions)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await transport.handle_async_request(request)
+
+
+@pytest.mark.asyncio
+async def test_a_request_abandoned_while_queued_is_never_written_and_frees_its_body() -> None:
+    """A slow tunnel mustn't keep an abandoned upload's bytes, or still deliver them."""
+    from omnigent.server.routes.runner_tunnel import _sender_loop
+
+    ws = _RecordingWS()
+    reg = TunnelRegistry()
+    session = reg.register("r1", ws, _hello())
+    transport = WSTunnelTransport(reg, "r1")
+
+    await _abandon_post(transport, b"x" * 1_000_000)
+
+    assert session.in_flight == {}
+    queued = [session.outbound_queue.get_nowait() for _ in range(session.outbound_queue.qsize())]
+    # The request's frame is emptied in the queue; only the cancel is left to write.
+    assert len(queued) == 2 and queued[0].data == ""
+    for frame in [*queued, None]:
+        session.outbound_queue.put_nowait(frame)
+    await _sender_loop(ws, session)  # type: ignore[arg-type]
+    assert [type(decode_frame(sent)) for sent in ws.sent] == [RequestCancelFrame]
+
+
+@pytest.mark.asyncio
+async def test_a_request_abandoned_after_it_was_written_asks_the_runner_to_stop() -> None:
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+
+    async def take_the_request() -> str:
+        return (await session.outbound_queue.get()).data
+
+    written = asyncio.create_task(take_the_request())
+    await _abandon_post(transport, b"png")
+
+    request_frame = decode_frame(await written)
+    cancel = decode_frame(session.outbound_queue.get_nowait().data)
+    assert isinstance(request_frame, RequestFrame)
+    assert isinstance(cancel, RequestCancelFrame)
+    assert cancel.id == request_frame.id
+    assert session.in_flight == {}
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_didnt_ask_is_still_delivered_after_its_caller_gives_up() -> None:
+    """A session event given up on the server must still reach the runner, as before."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+
+    await _abandon_post(transport, b"event", cancel_on_abandon=False)
+
+    queued = [session.outbound_queue.get_nowait() for _ in range(session.outbound_queue.qsize())]
+    assert [type(decode_frame(frame.data)) for frame in queued] == [RequestFrame]
+    assert session.in_flight == {}

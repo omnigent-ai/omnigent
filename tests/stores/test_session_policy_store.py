@@ -271,6 +271,29 @@ def test_update_changes_name(
     assert updated.updated_at > 0
 
 
+def test_update_replaces_factory_params_in_one_write(
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    store.create(
+        policy_id="5f2b8c1d9e0a4b7c8d6e5f4a3b2c1d0e",
+        session_id=session_id,
+        name="capped",
+        type="python",
+        handler="mod.func",
+        factory_params={"max_cost_usd": 2.0},
+    )
+
+    updated = store.update(
+        "5f2b8c1d9e0a4b7c8d6e5f4a3b2c1d0e", session_id, factory_params={"max_cost_usd": 5.0}
+    )
+
+    assert updated is not None and updated.factory_params == {"max_cost_usd": 5.0}
+    assert store.get("5f2b8c1d9e0a4b7c8d6e5f4a3b2c1d0e", session_id).factory_params == {
+        "max_cost_usd": 5.0
+    }
+
+
 def test_update_duplicate_name_raises(
     store: SqlAlchemyPolicyStore,
     session_id: str,
@@ -317,6 +340,75 @@ def test_update_same_name_different_sessions_ok(
     updated = store.update("4fa04f5b9b516d3eb06b7c8d9e0f1a2b", session_id, name="shared")
     assert updated is not None
     assert updated.name == "shared"
+
+
+def test_session_name_checks_ignore_default_policies(
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    """A default policy holding a name blocks neither a session create nor a rename onto it."""
+    for policy_id, name in (
+        ("5ab15a6cac627e4fc17c8d9e0f1a2b3c", "guard"),
+        ("6bc26b7dbd738f50d28d9e0f1a2b3c4d", "audit"),
+    ):
+        store.create_default(policy_id=policy_id, name=name, type="python", handler="mod.f")
+
+    created = store.create(
+        policy_id="7cd37c8ece849061e39e0f1a2b3c4d5e",
+        session_id=session_id,
+        name="guard",
+        type="python",
+        handler="mod.f",
+    )
+    assert created.name == "guard"
+    store.create(
+        policy_id="8de48d9fdf95a172f4af1a2b3c4d5e6f",
+        session_id=session_id,
+        name="local",
+        type="python",
+        handler="mod.f",
+    )
+    renamed = store.update("8de48d9fdf95a172f4af1a2b3c4d5e6f", session_id, name="audit")
+    assert renamed is not None and renamed.name == "audit"
+
+
+def test_session_name_checks_ignore_other_workspaces(
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    """The same session id and name in another workspace blocks neither a create nor a rename."""
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    with workspace_scope(current_workspace_id() + 1):
+        for policy_id, name in (
+            ("9ef59eafe0a6b283a5b02b3c4d5e6f70", "guard"),
+            ("aff6afb0f1b7c394b6c13c4d5e6f7081", "audit"),
+        ):
+            store.create(
+                policy_id=policy_id,
+                session_id=session_id,
+                name=name,
+                type="python",
+                handler="mod.f",
+            )
+
+    created = store.create(
+        policy_id="b0a7b0c102c8d4a5c7d24d5e6f708192",
+        session_id=session_id,
+        name="guard",
+        type="python",
+        handler="mod.f",
+    )
+    assert created.name == "guard"
+    store.create(
+        policy_id="c1b8c1d213d9e5b6d8e35e6f708192a3",
+        session_id=session_id,
+        name="local",
+        type="python",
+        handler="mod.f",
+    )
+    renamed = store.update("c1b8c1d213d9e5b6d8e35e6f708192a3", session_id, name="audit")
+    assert renamed is not None and renamed.name == "audit"
 
 
 def test_update_changes_enabled(

@@ -27,19 +27,24 @@ open on both axes.
 
 from __future__ import annotations
 
+import configparser
 import logging
 import os
+import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import omnigent.onboarding.kimi_auth as _kimi_auth
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+from omnigent.errors import OmnigentError
 from omnigent.harness_aliases import HARNESS_ALIASES, NATIVE_HARNESSES, canonicalize_harness
 from omnigent.harness_availability import (
     CODEX_CANONICAL_HARNESSES,
     HARNESS_BINARY_MISSING,
+    HARNESS_CLI_UNRESPONSIVE,
     HARNESS_NEEDS_AUTH,
+    HARNESS_TMUX_UNAVAILABLE,
     HARNESS_VERSION_TOO_LOW,
     HarnessAvailability,
 )
@@ -75,6 +80,7 @@ from omnigent.onboarding.provider_config import (
     default_provider_for_harness,
     load_config,
 )
+from omnigent.util.tmux_compat import tmux_unavailable_reason
 
 # In-process SDK harnesses: no CLI binary to gate on. The launch gate never
 # blocks them (spec-level auth is invisible here), but the picker map reports
@@ -280,15 +286,13 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
 
         return cursor_api_key_configured() or bool(os.environ.get("CURSOR_API_KEY"))
     if canonical == COPILOT_KEY:
-        # Copilot runs in-process via the ``github-copilot-sdk`` package (the
-        # SDK bundles the CLI binary it drives, so there is no separate binary to
-        # gate on) and authenticates against GitHub's Copilot backend with a
-        # GitHub token. So, like cursor, readiness is whether a token is
-        # resolvable — one stored by ``omnigent setup`` (the ``copilot:`` config
-        # block — see :mod:`omnigent.onboarding.copilot_auth`) or inherited from
-        # the environment. A bad / Copilot-less token surfaces at run time.
+        # In-process SDK (no binary to gate on). Ready with a stored or env GitHub
+        # token, a Databricks provider or credentialed profile, or a gh login.
         from omnigent.onboarding.copilot_auth import (
+            COPILOT_BACKEND_GITHUB,
             COPILOT_TOKEN_ENV_VARS,
+            copilot_backend,
+            copilot_databricks_default_provider,
             copilot_github_host,
             copilot_github_token_configured,
             gh_cli_github_token,
@@ -297,6 +301,15 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         if copilot_github_token_configured() or any(
             os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
         ):
+            return True
+        try:
+            if copilot_databricks_default_provider() is not None:
+                return True
+        except OmnigentError as exc:
+            _logger.debug(
+                "readiness: copilot databricks provider check failed (%s)", type(exc).__name__
+            )
+        if copilot_backend() != COPILOT_BACKEND_GITHUB and _databricks_workspace_configured():
             return True
         # A ``gh auth login`` session is a usable Copilot credential, so a
         # logged-in user is ready without pasting a token into setup.
@@ -322,12 +335,12 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
     # command) require both the binary AND a stored credential. The ``agy`` CLI
     # falls into this category: it has no ``agy login`` subcommand and writes
     # OAuth creds on the first interactive browser run instead.
-    if availability is not True:
+    if availability is not True and availability != HARNESS_CLI_UNRESPONSIVE:
         return availability
     credential_check = _FAMILY_CREDENTIAL_CHECK.get(install_key)
-    if credential_check is not None:
-        return credential_check()
-    return True
+    if credential_check is not None and not credential_check():
+        return False
+    return availability
 
 
 # Native CLI harnesses that authenticate via their own login command and can
@@ -609,8 +622,50 @@ def _claude_code_login_configured() -> bool:
         return False
 
 
-def _databricks_file_has_credentialed_profile(path: str) -> bool:
-    """Whether a Databricks config file declares a locally usable profile.
+def _databricks_section_usable(section: configparser.SectionProxy) -> bool:
+    """Whether one config section names a workspace plus usable auth material."""
+    if not section.get("host", "").strip():
+        return False
+    has_pat = bool(section.get("token", "").strip())
+    has_oauth = bool(
+        section.get("client_id", "").strip() and section.get("client_secret", "").strip()
+    )
+    has_basic = bool(section.get("username", "").strip() and section.get("password", "").strip())
+    auth_type = section.get("auth_type", "").strip().lower()
+    if not auth_type:
+        if has_pat or has_oauth or has_basic:
+            return True
+        return False
+    # An explicit auth_type selects ONE method; require that method's
+    # locally stored material rather than trusting the declaration.
+    if auth_type == "pat":
+        if has_pat:
+            return True
+        return False
+    if auth_type == "basic":
+        if has_basic:
+            return True
+        return False
+    if auth_type in ("oauth-m2m", "oauth"):
+        if has_oauth:
+            return True
+        return False
+    if auth_type == "azure-client-secret":
+        if (
+            section.get("azure_client_id", "").strip()
+            and section.get("azure_client_secret", "").strip()
+            and section.get("azure_tenant_id", "").strip()
+        ):
+            return True
+        return False
+    # Externally resolved methods (databricks-cli, external-browser,
+    # metadata-service, github-oidc, azure-cli, …) keep their material
+    # outside this file; the declaration is the local signal.
+    return True
+
+
+def _databricks_file_credentialed_profile(path: str) -> str | None:
+    """Return the first locally usable Databricks profile in a config file.
 
     Checks the locally required configuration fields rather than section or
     file existence: a profile counts only when it names a workspace ``host``
@@ -628,67 +683,79 @@ def _databricks_file_has_credentialed_profile(path: str) -> bool:
     override. Local file read only, no network requests; never raises.
 
     :param path: The config file path to inspect.
-    :returns: ``True`` when the file parses and declares at least one profile
-        carrying a workspace host plus authentication material.
+    :returns: The matching profile name, or ``None`` when none carries a
+        workspace host plus authentication material.
     """
-    import configparser
-
     try:
         if not os.path.exists(path):
-            return False
+            return None
         parser = configparser.ConfigParser()
         parser.read(path)
         section_names = list(parser.sections())
         if parser.defaults():
             section_names.append(parser.default_section)
+        # An explicit ambient selector names the profile the SDK/CLI will use, so
+        # report it (when usable) ahead of the first credentialed section.
+        selected = os.environ.get("DATABRICKS_CONFIG_PROFILE", "").strip()
+        if selected and selected in section_names and _databricks_section_usable(parser[selected]):
+            return selected
         for name in section_names:
-            section = parser[name]
-            if not section.get("host", "").strip():
-                continue
-            has_pat = bool(section.get("token", "").strip())
-            has_oauth = bool(
-                section.get("client_id", "").strip() and section.get("client_secret", "").strip()
-            )
-            has_basic = bool(
-                section.get("username", "").strip() and section.get("password", "").strip()
-            )
-            auth_type = section.get("auth_type", "").strip().lower()
-            if not auth_type:
-                if has_pat or has_oauth or has_basic:
-                    return True
-                continue
-            # An explicit auth_type selects ONE method; require that method's
-            # locally stored material rather than trusting the declaration.
-            if auth_type == "pat":
-                if has_pat:
-                    return True
-                continue
-            if auth_type == "basic":
-                if has_basic:
-                    return True
-                continue
-            if auth_type in ("oauth-m2m", "oauth"):
-                if has_oauth:
-                    return True
-                continue
-            if auth_type == "azure-client-secret":
-                if (
-                    section.get("azure_client_id", "").strip()
-                    and section.get("azure_client_secret", "").strip()
-                    and section.get("azure_tenant_id", "").strip()
-                ):
-                    return True
-                continue
-            # Externally resolved methods (databricks-cli, external-browser,
-            # metadata-service, github-oidc, azure-cli, …) keep their material
-            # outside this file; the declaration is the local signal.
-            return True
-        return False
+            if _databricks_section_usable(parser[name]):
+                return name
+        return None
     except Exception as exc:
         # Log only the exception class: configparser errors can embed the
         # offending file's contents, which may include credential material.
         _logger.debug("readiness: databricks config parse failed (%s)", type(exc).__name__)
-        return False
+        return None
+
+
+def _databricks_file_has_credentialed_profile(path: str) -> bool:
+    """Whether a Databricks config file declares a locally usable profile."""
+    return _databricks_file_credentialed_profile(path) is not None
+
+
+def _databricks_credential_source() -> str | None:
+    """Describe the ambient Databricks credential source that actually matched."""
+    if os.environ.get("DATABRICKS_HOST", "").strip():
+        if os.environ.get("DATABRICKS_TOKEN", "").strip():
+            return "Databricks environment variables"
+        if (
+            os.environ.get("DATABRICKS_CLIENT_ID", "").strip()
+            and os.environ.get("DATABRICKS_CLIENT_SECRET", "").strip()
+        ):
+            return "Databricks environment variables"
+    config_override = os.environ.get("DATABRICKS_CONFIG_FILE", "").strip()
+    if config_override:
+        profile = _databricks_file_credentialed_profile(config_override)
+        if profile is not None:
+            return f"Databricks profile {profile}"
+    try:
+        from omnigent.onboarding.databricks_config import _DATABRICKSCFG_PATH
+
+        profile = _databricks_file_credentialed_profile(str(_DATABRICKSCFG_PATH))
+        return f"Databricks profile {profile}" if profile is not None else None
+    except Exception as exc:
+        # Class-only: the config path/parse error may embed credential material.
+        _logger.debug("readiness: databricks profile check failed (%s)", type(exc).__name__)
+        return None
+
+
+def _databricks_credentialed_profile_name() -> str | None:
+    """Return the named profile behind the ambient Databricks credential, if any.
+
+    Mirrors :func:`_databricks_credential_source`: environment credentials win
+    and carry no profile name, so only a config-file profile is returned.
+
+    :returns: The credentialed ``~/.databrickscfg`` (or
+        ``DATABRICKS_CONFIG_FILE``) profile that made readiness pass, or
+        ``None`` when the source is the environment or nothing resolves.
+    """
+    source = _databricks_credential_source()
+    prefix = "Databricks profile "
+    if source is None or not source.startswith(prefix):
+        return None
+    return source[len(prefix) :]
 
 
 def _databricks_workspace_configured() -> bool:
@@ -708,25 +775,7 @@ def _databricks_workspace_configured() -> bool:
     :returns: ``True`` when an ambient Databricks credential source is
         resolvable.
     """
-    if os.environ.get("DATABRICKS_HOST", "").strip():
-        if os.environ.get("DATABRICKS_TOKEN", "").strip():
-            return True
-        if (
-            os.environ.get("DATABRICKS_CLIENT_ID", "").strip()
-            and os.environ.get("DATABRICKS_CLIENT_SECRET", "").strip()
-        ):
-            return True
-    config_override = os.environ.get("DATABRICKS_CONFIG_FILE", "").strip()
-    if config_override and _databricks_file_has_credentialed_profile(config_override):
-        return True
-    try:
-        from omnigent.onboarding.databricks_config import _DATABRICKSCFG_PATH
-
-        return _databricks_file_has_credentialed_profile(str(_DATABRICKSCFG_PATH))
-    except Exception as exc:
-        # Class-only: the config path/parse error may embed credential material.
-        _logger.debug("readiness: databricks profile check failed (%s)", type(exc).__name__)
-        return False
+    return _databricks_credential_source() is not None
 
 
 def _adc_file_carries_credentials(path: Path) -> bool:
@@ -892,10 +941,17 @@ def _binary_availability_reason(install_key: str) -> HarnessAvailability:
     Distinguishes a genuinely missing CLI from a selected executable that is
     outside the version range the native harness requires. The latter is
     exposed to the web UI as ``"version-too-low"`` so the user sees a prompt
-    to upgrade rather than "binary-missing".
+    to upgrade rather than "binary-missing". A resolved executable whose
+    ``--version`` probe times out reports ``"cli-unresponsive"``: its version
+    is unknown, not outdated.
     """
-    if harness_cli_installed(install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S):
-        return True
+    try:
+        if harness_cli_installed(
+            install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S, raise_on_timeout=True
+        ):
+            return True
+    except subprocess.TimeoutExpired:
+        return HARNESS_CLI_UNRESPONSIVE
     if harness_cli_binary(install_key) is not None:
         return HARNESS_VERSION_TOO_LOW
     return HARNESS_BINARY_MISSING
@@ -906,6 +962,7 @@ def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailab
 
     :returns: ``"binary-missing"`` when the CLI isn't installed,
         ``"version-too-low"`` when the CLI is present but too old,
+        ``"cli-unresponsive"`` when its version probe timed out,
         ``"needs-auth"`` when installed but neither a configured provider
         credential nor a CLI login is present, else ``True``.
     """
@@ -913,9 +970,8 @@ def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailab
     if binary_state is not True:
         return binary_state
     if install_key == OPENCODE_KEY:
-        from omnigent.onboarding.opencode_auth import opencode_auth_summary
-
-        return True if opencode_auth_summary().has_provider else "needs-auth"
+        # OpenCode's built-in free models run without any provider sign-in.
+        return True
     # claude: ready when EITHER an omnigent-managed provider serves the family
     # (an API key / gateway the user set, incl. from the UI) OR the harness's
     # own subscription login is present (`claude auth status`, a subprocess —
@@ -1001,7 +1057,8 @@ def harness_is_configured(harness: str) -> bool:
 
     The check is binary-only: an installed-but-not-logged-in CLI still
     returns ``True`` because auth failures surface at run time rather than
-    blocking dispatch.
+    blocking dispatch. A resolved CLI whose ``--version`` probe timed out
+    also returns ``True``; the launch, not this probe, reports a real failure.
 
     :param harness: A harness id, e.g. ``"claude-native"``, ``"codex"``,
         ``"openai-agents"``, ``"agents_sdk"``, ``"kiro-native"``, ``"pi"``,
@@ -1010,7 +1067,13 @@ def harness_is_configured(harness: str) -> bool:
         daemon doesn't gate); ``False`` when the binary is missing or on
         an unsupported version.
     """
-    return _harness_availability_core(harness) is True
+    availability = _harness_availability_core(harness)
+    if availability == HARNESS_CLI_UNRESPONSIVE:
+        _logger.warning(
+            "harness %r CLI did not respond to --version; launching unverified", harness
+        )
+        return True
+    return availability is True
 
 
 def _is_codex_family_harness(canonical: str) -> bool:
@@ -1018,6 +1081,21 @@ def _is_codex_family_harness(canonical: str) -> bool:
     return (
         canonical in CODEX_CANONICAL_HARNESSES and _HARNESS_FAMILY.get(canonical) == OPENAI_FAMILY
     )
+
+
+def _with_tmux_requirement(
+    canonical: str, availability: HarnessAvailability, tmux_usable: bool
+) -> HarnessAvailability:
+    """Report a ready native harness as blocked on an unusable tmux.
+
+    Every other state keeps precedence and is fixed first. ``needs-auth``
+    stays so sign-in status stays visible. Because only ``True`` is replaced,
+    ``"tmux-unavailable"`` also means the CLI is installed and signed in, and
+    an older server can be sent ``True`` in its place.
+    """
+    if tmux_usable or canonical not in NATIVE_HARNESSES or availability is not True:
+        return availability
+    return HARNESS_TMUX_UNAVAILABLE
 
 
 def configured_harness_map() -> dict[str, HarnessAvailability]:
@@ -1029,7 +1107,9 @@ def configured_harness_map() -> dict[str, HarnessAvailability]:
     harnesses map to ``True``; CLI wrappers report local binary/auth readiness; SDK
     harnesses report ``"needs-auth"`` when no local credential source is
     visible. Codex entries distinguish ``"binary-missing"`` from
-    ``"needs-auth"``.
+    ``"needs-auth"``. Ready native (tmux-backed) harnesses report
+    ``"tmux-unavailable"`` when this host's tmux is missing or too old; tmux is
+    probed once per call.
 
     :returns: Mapping of harness spelling to readiness, e.g.
         ``{"claude-native": False, "codex-native": "needs-auth",
@@ -1079,13 +1159,18 @@ def configured_harness_map() -> dict[str, HarnessAvailability]:
         max_workers=min(_READINESS_PROBE_MAX_WORKERS, len(canonical_by_cache_key)),
         thread_name_prefix="harness-readiness",
     ) as executor:
+        # Windows natives already report False, so there is no tmux to probe.
+        tmux_future = None if IS_WINDOWS else executor.submit(tmux_unavailable_reason)
         futures = {
             cache_key: executor.submit(_harness_availability, canonical)
             for cache_key, canonical in canonical_by_cache_key.items()
         }
         availability_cache = {cache_key: future.result() for cache_key, future in futures.items()}
+        tmux_usable = tmux_future is None or tmux_future.result() is None
 
     return {
-        spelling: availability_cache[cache_key]
+        spelling: _with_tmux_requirement(
+            _canonical_harness(spelling), availability_cache[cache_key], tmux_usable
+        )
         for spelling, cache_key in cache_key_by_spelling.items()
     }

@@ -151,6 +151,35 @@ def test_cancelled_lifecycle_is_drained_as_interrupted_not_missing() -> None:
     assert interrupted.reason_code == "response_cancelled"
 
 
+@pytest.mark.parametrize("mismatch", [None, "session", "pending", "attempt", "stable", "missing"])
+def test_lifecycle_without_client_id_requires_its_exact_delivery_attempt(
+    mismatch: str | None,
+) -> None:
+    first = pending_inputs.record("conv", [_text_block("first")])
+    second = pending_inputs.record("conv", [_text_block("second")])
+    identity = pending_inputs.delivery_attributes_for("conv", first)
+    attempt = str(identity["delivery_attempt_id"])
+
+    matched = pending_inputs.mark_lifecycle(
+        "other" if mismatch == "session" else "conv",
+        "a" * 32 if mismatch == "stable" else None,
+        pending_id=second if mismatch == "pending" else first,
+        delivery_attempt_id=(
+            "b" * 32 if mismatch == "attempt" else None if mismatch == "missing" else attempt
+        ),
+        stage="native_turn_completed",
+    )
+
+    assert matched == (first if mismatch is None else None)
+    assert pending_inputs.delivery_attributes_for("conv", first)["last_delivery_stage"] == (
+        "native_turn_completed" if mismatch is None else "server_queued"
+    )
+    assert (
+        pending_inputs.delivery_attributes_for("conv", second)["last_delivery_stage"]
+        == "server_queued"
+    )
+
+
 @pytest.fixture(autouse=True)
 def _clean_pending_inputs_index() -> Iterator[None]:
     """
@@ -196,20 +225,32 @@ def test_record_then_snapshot_preserves_order_and_content() -> None:
     assert snap[1]["content"] == [_text_block("second")]
 
 
-def test_snapshot_returns_deep_copies() -> None:
+@pytest.mark.parametrize("content_source", ["enqueue", "snapshot", "held_drain"])
+def test_snapshot_returns_deep_copies(content_source: str) -> None:
     """
-    Mutating a snapshot entry must not corrupt the stored content.
+    Mutating caller-owned or returned content must not corrupt the queue.
 
     The snapshot is serialized onto the wire; a shallow copy would let
     a caller's mutation leak back into the index and poison a later
     replay. Asserts the stored content is unchanged after mutation.
     """
-    pending_inputs.record("conv_a", [_text_block("orig")])
-    snap = pending_inputs.snapshot_for("conv_a")
-    snap[0]["content"][0]["text"] = "mutated"
+    content = [_text_block("orig"), {"type": "input_image", "file_id": "file_original"}]
+    pending_id = pending_inputs.record("conv_a", content)
+    if content_source == "snapshot":
+        content = pending_inputs.snapshot_for("conv_a")[0]["content"]
+    elif content_source == "held_drain":
+        pending = pending_inputs.resolve_oldest("conv_a", hold=True)
+        assert pending is not None
+        content = pending.content
+    content[0]["text"] = "mutated"
+    content[1]["file_id"] = "file_replaced"
+    content.append(_text_block("added later"))
 
     # Re-read: the index still holds the original text, not "mutated".
-    assert pending_inputs.snapshot_for("conv_a")[0]["content"] == [_text_block("orig")]
+    expected = [_text_block("orig"), {"type": "input_image", "file_id": "file_original"}]
+    assert pending_inputs.snapshot_for("conv_a")[0]["content"] == expected
+    drained = pending_inputs.resolve("conv_a", pending_id)
+    assert drained is not None and drained.content == expected
 
 
 def test_resolve_oldest_drains_fifo_and_returns_entry() -> None:
@@ -361,6 +402,24 @@ def test_resolve_removes_entry_idempotently() -> None:
     assert pending_inputs.resolve("conv_a", drop) is None
     assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [keep]
 
+    # A late duplicate acknowledgement must not remove a newer attempt at the same stable id.
+    original = pending_inputs.record("conv_a", [_text_block("retry")], stable_id="a" * 32)
+    attempt = str(
+        pending_inputs.delivery_attributes_for("conv_a", original)["delivery_attempt_id"]
+    )
+    assert pending_inputs.resolve("conv_a", original) is not None
+    replacement = pending_inputs.record("conv_a", [_text_block("retry")], stable_id="a" * 32)
+    assert replacement == original
+    before = pending_inputs.snapshot_for("conv_a")
+    assert pending_inputs.resolve("conv_a", original, delivery_attempt_id=attempt) is None
+    assert pending_inputs.snapshot_for("conv_a") == before
+    current = str(
+        pending_inputs.delivery_attributes_for("conv_a", replacement)["delivery_attempt_id"]
+    )
+    assert current != attempt
+    assert pending_inputs.resolve("conv_a", replacement, delivery_attempt_id=current) is not None
+    assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [keep]
+
 
 def test_entries_are_scoped_per_conversation() -> None:
     """
@@ -470,6 +529,204 @@ def test_stale_entries_evicted_after_ttl(monkeypatch: pytest.MonkeyPatch) -> Non
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+def test_runner_hold_reports_renew_only_the_held_entrys_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    stable_id = "a" * 32
+    held = pending_inputs.record("conv", [_text_block("held")], stable_id=stable_id)
+    pending_inputs.record("conv", [_text_block("idle")])
+    assert pending_inputs.seconds_since_delivery_held("conv", held) is None
+
+    clock[0] += pending_inputs._TTL_S - 1
+    assert pending_inputs.mark_delivery_held("conv", stable_id) == held
+    clock[0] += 2
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")] == [held]
+    assert pending_inputs.seconds_since_delivery_held("conv", held) == 2
+
+    clock[0] += pending_inputs._TTL_S
+    assert pending_inputs.snapshot_for("conv") == []
+    assert pending_inputs.mark_delivery_held("conv", stable_id) is None
+
+
+@pytest.mark.parametrize(
+    "text,stage,interrupted,retained",
+    [
+        ("!ls", "forward_accepted", False, True),
+        ("!ls", "native_turn_started", False, True),
+        ("!ls", "native_turn_completed", False, True),
+        ("!ls", "native_turn_failed", False, True),
+        ("!ls", "native_turn_cancelled", False, False),
+        ("!ls", "forward_requested", False, False),
+        ("plain prompt", "forward_accepted", False, False),
+        ("!ls", "forward_accepted", True, False),
+    ],
+)
+def test_only_forwarded_uncancelled_shells_survive_pending_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    stage: str,
+    interrupted: bool,
+    retained: bool,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    pid = pending_inputs.record("conv_a", [_text_block(text)], stable_id="a" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", pid, "forward_requested")
+    if stage == "forward_accepted":
+        pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
+    elif stage.startswith("native_turn_"):
+        pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage=stage)  # type: ignore[arg-type]
+    if interrupted:
+        pending_inputs.mark_interrupted("conv_a", [pid])
+    now[0] += pending_inputs._TTL_S + 1
+    assert pending_inputs.pending_id_for_stable_id("conv_a", "a" * 32) == (
+        pid if retained else None
+    )
+    assert not pending_inputs.has_pending("conv_a")
+    assert pending_inputs.snapshot_for("conv_a") == []
+    assert pending_inputs.pending_ids("conv_a") == []
+    assert pending_inputs.resolve_oldest("conv_a") is None
+    if retained:
+        # A later prompt must not drain correlation retained for a shell mirror.
+        later = pending_inputs.record("conv_a", [_text_block("next prompt")])
+        matched = pending_inputs.resolve_matching_text("conv_a", "next prompt")
+        assert matched.matched is not None and matched.matched.pending_id == later
+        assert matched.skipped == [] and matched.uncertain == []
+        assert pending_inputs.pending_id_for_stable_id("conv_a", "a" * 32) == pid
+        # A retry remains the same logical submission even after its active lease.
+        assert pending_inputs.record("conv_a", [_text_block(text)], stable_id="a" * 32) == pid
+        shell = pending_inputs.resolve_shell_command("conv_a", "ls")
+        assert shell is not None and shell.pending_id == pid
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_shell_failure_and_rollback_do_not_reactivate_retained_correlation(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: bool,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    first = pending_inputs.record("conv_a", [_text_block("!ls")], stable_id="a" * 32)
+    second = pending_inputs.record("conv_a", [_text_block("!pwd")], stable_id="b" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", first, "forward_accepted")
+    pending_inputs.mark_delivery_stage("conv_a", second, "forward_accepted")
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_failed")
+    assert pending_inputs.has_pending("conv_a")
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [second]
+    assert pending_inputs.pending_ids("conv_a") == [second]
+    # A delayed progress/acceptance report cannot undo terminal evidence.
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_started")
+    pending_inputs.mark_delivery_stage("conv_a", first, "forward_accepted")
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [second]
+    drained = pending_inputs.resolve_shell_command("conv_a", "ls", hold=hold)
+    assert drained is not None and drained.pending_id == first
+    now[0] += pending_inputs._TTL_S + 1
+    pending_inputs.restore("conv_a", drained)
+    assert not pending_inputs.has_pending("conv_a")
+    assert pending_inputs.snapshot_for("conv_a") == []
+    assert pending_inputs.pending_ids("conv_a") == []
+    assert pending_inputs.resolve_oldest("conv_a") is None
+    replay = pending_inputs.resolve_shell_command("conv_a", "ls")
+    assert replay is not None and replay.pending_id == first
+
+
+@pytest.mark.parametrize("hold", [False, True])
+@pytest.mark.parametrize("intervening_prompt", [False, True])
+@pytest.mark.parametrize("elapsed_s", [0.0, 601.0])
+def test_retired_shell_yields_to_live_identical_send(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: bool,
+    intervening_prompt: bool,
+    elapsed_s: float,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    retired = pending_inputs.record("conv_a", [_text_block("!ls")], stable_id="a" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", retired, "forward_accepted")
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_failed")
+    now[0] += elapsed_s
+    prompt = (
+        pending_inputs.record("conv_a", [_text_block("next prompt")])
+        if intervening_prompt
+        else None
+    )
+    live = pending_inputs.record("conv_a", [_text_block("!ls")], stable_id="b" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", live, "forward_accepted")
+
+    matched = pending_inputs.resolve_matching_text("conv_a", "ls", shell_command=True, hold=hold)
+    assert matched.matched is not None and matched.matched.pending_id == live
+    assert matched.skipped == [] and matched.uncertain == []
+    if hold:
+        # An append in progress must not expose retired fallback to another mirror.
+        assert pending_inputs.resolve_shell_command("conv_a", "ls") is None
+        pending_inputs.restore("conv_a", matched.matched)
+        replay = pending_inputs.resolve_shell_command("conv_a", "ls", hold=True)
+        assert replay is not None and replay.pending_id == live
+        pending_inputs.release("conv_a", replay)
+
+    expected_pending = [prompt] if prompt is not None else []
+    assert pending_inputs.pending_ids("conv_a") == expected_pending
+    assert [
+        entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")
+    ] == expected_pending
+    assert pending_inputs.has_pending("conv_a") is intervening_prompt
+    assert pending_inputs.pending_id_for_stable_id("conv_a", "a" * 32) == retired
+    delayed = pending_inputs.resolve_shell_command("conv_a", "ls")
+    assert delayed is not None and delayed.pending_id == retired
+    assert pending_inputs.pending_ids("conv_a") == expected_pending
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_restoring_expired_shell_preserves_its_active_lease(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: bool,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    pid = pending_inputs.record("conv_a", [_text_block("!ls")], stable_id="a" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
+    drained = pending_inputs.resolve_shell_command("conv_a", "ls", hold=hold)
+    assert drained is not None
+    now[0] += pending_inputs._TTL_S + 1
+    pending_inputs.restore("conv_a", drained)
+    assert not pending_inputs.has_pending("conv_a")
+    assert pending_inputs.snapshot_for("conv_a") == []
+    assert pending_inputs.pending_id_for_stable_id("conv_a", "a" * 32) == pid
+
+
+def test_shell_failure_during_held_append_survives_restore() -> None:
+    pid = pending_inputs.record("conv_a", [_text_block("!ls")], stable_id="a" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
+    drained = pending_inputs.resolve_shell_command("conv_a", "ls", hold=True)
+    assert drained is not None
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_failed")
+    pending_inputs.restore("conv_a", drained)
+    assert not pending_inputs.has_pending("conv_a")
+    assert pending_inputs.snapshot_for("conv_a") == []
+    mirrored = pending_inputs.resolve_shell_command("conv_a", "ls")
+    assert mirrored is not None and mirrored.pending_id == pid
+
+
+def test_shell_turn_completion_only_confirms_terminal_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    pid = pending_inputs.record("conv_a", [_text_block("!ls")], stable_id="a" * 32)
+    pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
+    # Claude completes the runner turn after typing, before queued execution.
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_completed")
+    assert pending_inputs.has_pending("conv_a")
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [pid]
+    now[0] += pending_inputs._TTL_S + 1
+    assert not pending_inputs.has_pending("conv_a")
+    assert pending_inputs.snapshot_for("conv_a") == []
+    mirrored = pending_inputs.resolve_shell_command("conv_a", "ls")
+    assert mirrored is not None and mirrored.pending_id == pid
+
+
 def test_restore_returns_a_drained_entry_to_the_front() -> None:
     """A restored entry reclaims the head of the FIFO.
 
@@ -477,7 +734,7 @@ def test_restore_returns_a_drained_entry_to_the_front() -> None:
     belongs to the NEXT user message): the entry was the oldest when
     drained, so it must come back ahead of everything queued after it.
     """
-    first = pending_inputs.record("conv_r", [_text_block("first")])
+    first = pending_inputs.record("conv_r", [_text_block("first")], origin="loop")
     second = pending_inputs.record("conv_r", [_text_block("second")])
 
     drained = pending_inputs.resolve_oldest("conv_r")
@@ -487,9 +744,9 @@ def test_restore_returns_a_drained_entry_to_the_front() -> None:
     order = [e["pending_id"] for e in pending_inputs.snapshot_for("conv_r")]
     assert order == [first, second]
 
-    # The restored entry drains again as the oldest.
+    # The restored entry drains again as the oldest, with what sent it intact.
     redrained = pending_inputs.resolve_oldest("conv_r")
-    assert redrained is not None and redrained.pending_id == first
+    assert redrained is not None and (redrained.pending_id, redrained.origin) == (first, "loop")
 
 
 def test_interrupted_flag_survives_nonheld_resolve_and_restore() -> None:
@@ -589,10 +846,16 @@ def test_stable_id_dedup_scoped_per_conversation() -> None:
     assert id_a != id_b
 
 
-def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap() -> None:
+@pytest.mark.parametrize("shell", [False, True])
+def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(shell: bool) -> None:
     """The queue is bounded: recording past the cap drops the oldest entry."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
-    ids = [pending_inputs.record("conv_a", [_text_block(f"m{i}")]) for i in range(cap + 2)]
+    ids = []
+    for i in range(cap + 2):
+        pid = pending_inputs.record("conv_a", [_text_block(f"{'!' if shell else ''}m{i}")])
+        if shell:
+            pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
+        ids.append(pid)
 
     snapshot = pending_inputs.snapshot_for("conv_a")
 
@@ -765,6 +1028,33 @@ def test_mark_uncertain_keeps_jumped_over_entries_out_of_the_undelivered_set() -
     assert matched.matched is not None and matched.matched.pending_id == third
     assert matched.skipped == []
     assert [entry.pending_id for entry in matched.uncertain] == [second]
+    assert pending_inputs.snapshot_for("conv_a") == []
+
+
+@pytest.mark.parametrize("hold", [False, True])
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_restoring_a_removed_entry_preserves_its_missing_record_disposition(
+    hold: bool, uncertain: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An eviction or non-held drain must not turn an ambiguous receipt into a loss."""
+    now = [100.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    first = pending_inputs.record("conv_a", [_text_block("first")])
+    if uncertain:
+        pending_inputs.mark_uncertain("conv_a")
+    drained = pending_inputs.resolve_oldest("conv_a", hold=hold)
+    assert drained is not None
+    if hold:
+        now[0] += pending_inputs._TTL_S + 1
+    assert pending_inputs.snapshot_for("conv_a") == []
+
+    pending_inputs.restore("conv_a", drained)
+    later = pending_inputs.record("conv_a", [_text_block("later")])
+    matched = pending_inputs.resolve_matching_text("conv_a", "later")
+
+    assert matched.matched is not None and matched.matched.pending_id == later
+    assert [entry.pending_id for entry in matched.uncertain] == ([first] if uncertain else [])
+    assert [entry.pending_id for entry in matched.skipped] == ([] if uncertain else [first])
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
@@ -1054,3 +1344,49 @@ def test_interrupted_entries_expire_with_the_ttl(monkeypatch: pytest.MonkeyPatch
 
     clock["t"] = 1000.0 + pending_inputs._TTL_S + 0.1
     assert pending_inputs.pending_ids("conv_a") == []
+
+
+@pytest.mark.parametrize("command", ["/probe-cmd", "!git status", "exit", "QUIT", ":wq"])
+def test_queued_command_recorded_after_a_plain_follow_up_is_not_lost(command: str) -> None:
+    """
+    A command queued before a plain prompt can be recorded after it, or never.
+
+    Claude folds the plain prompt in at the next tool call but holds a "/" or
+    "!" command until the turn ends; an exit word quits without a record. So
+    the older entry is not known lost.
+    """
+    pending_inputs.record("conv", [_text_block(command)], stable_id="a" * 32)
+    pending_inputs.record("conv", [_text_block("plain follow-up")], stable_id="b" * 32)
+
+    match = pending_inputs.resolve_matching_text("conv", "plain follow-up", claude_commands=True)
+
+    assert match.matched is not None
+    assert match.skipped == []
+    [uncertain] = match.uncertain
+    assert uncertain.content == [_text_block(command)]
+
+
+@pytest.mark.parametrize(
+    ("older", "claude_commands"),
+    [
+        ("first plain", True),
+        ("exit the loop early", True),
+        # Only Claude Code runs these itself; another harness records them in order.
+        ("!git status", False),
+        ("exit", False),
+    ],
+)
+def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
+    older: str, claude_commands: bool
+) -> None:
+    """A plain older entry jumped over is still reported as lost."""
+    pending_inputs.record("conv", [_text_block(older)], stable_id="a" * 32)
+    pending_inputs.record("conv", [_text_block("second plain")], stable_id="b" * 32)
+
+    match = pending_inputs.resolve_matching_text(
+        "conv", "second plain", claude_commands=claude_commands
+    )
+
+    [skipped] = match.skipped
+    assert skipped.content == [_text_block(older)]
+    assert match.uncertain == []

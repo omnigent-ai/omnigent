@@ -8,6 +8,7 @@ unreachable on the desktop viewport these tests run at.
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from collections.abc import Iterator
@@ -17,9 +18,11 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests.e2e_ui._shell_states import wait_until_shells_read
 from tests.e2e_ui.conftest import (
     _TERMINAL_PANEL_FILE,
     _TERMINAL_PANEL_FILE_CONTENT,
+    configure_mock_llm,
     open_right_rail,
 )
 
@@ -51,12 +54,11 @@ def test_workspace_tab_hover_tooltip(
     tab.hover()
     tip = page.get_by_role("tooltip")
     expect(tip).to_contain_text(tooltip)
+    # ⌃digit on macOS; Alt+digit elsewhere, where Ctrl+digit opens sidebar sessions.
     keycaps = tip.locator('[data-slot="kbd"]')
-    expect(keycaps).to_have_count(4)
-    expect(keycaps.nth(0)).to_have_text("⌘" if sys.platform == "darwin" else "Ctrl")
-    expect(keycaps.nth(1)).to_have_text("⌥" if sys.platform == "darwin" else "Alt")
-    expect(keycaps.nth(2)).to_have_text("]")
-    expect(keycaps.nth(3)).to_have_text(shortcut)
+    expect(keycaps).to_have_count(2)
+    expect(keycaps.nth(0)).to_have_text("⌃" if sys.platform == "darwin" else "Alt")
+    expect(keycaps.nth(1)).to_have_text(shortcut)
     expect(tab).to_have_attribute("data-state", expected_state)
 
 
@@ -95,8 +97,8 @@ def test_right_panel_terminals_and_file_viewer(
     session bound to it. We send ``spin up zsh``, then verify:
 
     - the agent-launched shell appears as a closable soft tab in the rail,
-      its xterm connects inline when the tab is opened, and closing the tab
-      (after the confirm) kills the terminal;
+      its xterm connects inline when the tab is opened, and closing the idle
+      shell's tab kills the terminal without asking;
     - the Files tab can open a workspace file and the file viewer renders
       its contents.
 
@@ -165,12 +167,12 @@ def test_right_panel_terminals_and_file_viewer(
         expect(
             page.locator('[data-testid="main-terminal-view"][data-visible="true"]')
         ).to_have_count(0)
-        # Closing the tab kills the terminal, so its "x" confirms first; after
-        # confirming the xterm unmounts and the rail returns to its default
-        # (files) view for the Files steps below.
+        # Closing the tab kills the terminal; once the runner reads the shell idle
+        # at its prompt, its "x" closes it without asking and the xterm unmounts.
+        # The rail stays open on its page for the Files steps below.
+        wait_until_shells_read(base_url, session_id, ["idle"])
         rail.get_by_role("button", name="Close zsh · main", exact=True).click()
-        page.get_by_role("button", name="Close shell").click()
-        expect(terminal_view).to_have_count(0)
+        expect(terminal_view).to_have_count(0, timeout=30_000)
 
         # Switch to the Files tab and open the seeded file. The
         # changed-file row renders two buttons carrying the filename: the
@@ -205,6 +207,53 @@ def test_right_panel_terminals_and_file_viewer(
         workspace_file.unlink(missing_ok=True)
         if test_file.exists():
             test_file.unlink()
+
+
+@pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "mobile"])
+def test_agent_opens_workspace_file(
+    page: Page,
+    seeded_session: tuple[str, str],
+    mock_llm_server_url: str,
+    request: pytest.FixtureRequest,
+    width: int,
+) -> None:
+    """A real tool dispatch opens the existing viewer through the session stream."""
+    base_url, session_id = seeded_session
+    page.set_viewport_size({"width": width, "height": 900})
+    filesystem = f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem"
+    listing = page.request.get(filesystem)
+    assert listing.status == 200, listing.text()
+    name = f"ui-open-{session_id}.md"
+    target = Path(listing.json()["base"]) / name
+    target.write_text("# Agent opened this file\n\nWorkspace preview.\n")
+    request.addfinalizer(lambda: target.unlink(missing_ok=True))
+    prompt = f"Show my file {session_id}"
+    configure_mock_llm(
+        mock_llm_server_url,
+        [
+            {
+                "tool_calls": [
+                    {
+                        "call_id": "open_file",
+                        "name": "ui_open_file",
+                        "arguments": json.dumps({"path": name}),
+                    }
+                ]
+            },
+            {"text": "Requested the file preview."},
+        ],
+        match=prompt,
+        required_tools=["ui_open_file"],
+    )
+    page.goto(f"{base_url}/c/{session_id}")
+    composer = page.get_by_placeholder("Send a message…")
+    expect(composer).to_be_visible(timeout=30_000)
+    composer.fill(prompt)
+    page.get_by_role("button", name="Send", exact=True).click()
+    viewer = page.locator('[data-testid="file-viewer"]:visible')
+    expect(viewer).to_be_visible(timeout=60_000)
+    expect(viewer.get_by_text("Agent opened this file", exact=True)).to_be_visible()
+    expect(page).to_have_url(re.compile(r"[?&]file=" + re.escape(name)))
 
 
 @pytest.mark.parametrize("file_name", ["big-download.txt", "big-download.md"])
