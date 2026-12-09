@@ -45,6 +45,7 @@ from omnigent.runner._entry import (
     _DEFAULT_RUNNER_IDLE_TIMEOUT_S,
     _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS,
     AgentSpecFetchError,
+    RunnerAuthRateLimitedError,
     _agent_cache_dest,
     _AgentSpecCache,
     _apply_host_interactive_shells,
@@ -1308,6 +1309,197 @@ def test_managed_mint_factory_snapshot_pairs_token_with_declined(
     assert factory.call_with_declined() == (None, True)
     factory.reset_decline()
     assert factory.call_with_declined() == ("jwt-snap", False)
+
+
+class _SettableMonotonicTime:
+    """Stand-in for the ``time`` module: a settable monotonic clock and real wall time."""
+
+    def __init__(self) -> None:
+        self.monotonic_s = 1000.0
+
+    def monotonic(self) -> float:
+        return self.monotonic_s
+
+    def time(self) -> float:
+        return time.time()
+
+
+def _rate_limited_mint(mint_url: str, retry_after: str | None = None) -> httpx.HTTPStatusError:
+    """Build the error a mint answered with 429 raises."""
+    request = httpx.Request("POST", mint_url)
+    headers = {"Retry-After": retry_after} if retry_after is not None else None
+    return httpx.HTTPStatusError(
+        "too many requests",
+        request=request,
+        response=httpx.Response(429, headers=headers, request=request),
+    )
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "minimum_wait_s"), [("3", 3.0), (None, 1.0)], ids=["retry-after", "no-hint"]
+)
+def test_managed_mint_factory_waits_out_a_rate_limited_mint(
+    monkeypatch: pytest.MonkeyPatch,
+    retry_after: str | None,
+    minimum_wait_s: float,
+) -> None:
+    """A 429 mint is retried no sooner than its Retry-After, or the first backoff.
+
+    A rate limit is neither a refusal nor an auth failure, so nothing latches.
+    Until the retry time the factory sends no mint, and callbacks fail fast
+    with the time left instead of re-minting on every request.
+
+    :param monkeypatch: Pytest patch fixture for the mint and the clock.
+    :param retry_after: The 429's ``Retry-After`` header, if any.
+    :param minimum_wait_s: The least wait the factory may choose.
+    :returns: None.
+    """
+    clock = _SettableMonotonicTime()
+    monkeypatch.setattr("omnigent.runner._entry.time", clock)
+    calls: list[int] = []
+
+    def _limited_then_mint(
+        mint_url: str, server_url: str, binding_token: str, **_kw: object
+    ) -> tuple[str, float]:
+        """Rate-limit the first mint, then mint."""
+        calls.append(1)
+        if len(calls) == 1:
+            raise _rate_limited_mint(mint_url, retry_after)
+        return "jwt-after-limit", time.time() + 1800
+
+    monkeypatch.setattr("omnigent.runner._entry._mint_managed_owner_token", _limited_then_mint)
+    factory = _ManagedMintTokenFactory(
+        "https://s.example.com/v1/runners/r/token", "https://s.example.com", "btok"
+    )
+
+    assert factory() is None
+    assert (factory.declined, factory.proxy_auth_failed) == (False, False)
+    limited = factory.rate_limit()
+    assert limited is not None
+    wait_s, limited_for_s = limited
+    assert minimum_wait_s <= wait_s <= 2 * minimum_wait_s
+    assert limited_for_s == 0.0
+
+    clock.monotonic_s += wait_s - 0.25
+    assert factory() is None
+    request = httpx.Request("GET", "http://server/v1/sessions/conv_1/agent/contents")
+    with pytest.raises(RunnerAuthRateLimitedError) as raised:
+        next(_RunnerDatabricksAuth(factory).auth_flow(request))
+    assert raised.value.retry_after_s == pytest.approx(0.25)
+    assert raised.value.limited_for_s == pytest.approx(wait_s - 0.25)
+    assert len(calls) == 1
+
+    clock.monotonic_s += 0.25
+    assert factory() == "jwt-after-limit"
+    assert len(calls) == 2
+    assert factory.rate_limit() is None
+
+
+def test_managed_mint_factory_rate_limit_backoff_resets_only_after_a_mint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Consecutive hintless 429s double the wait; a successful mint resets it.
+
+    The run of 429s is measured from its first one, so callbacks can bound
+    how long they wait for the mint.
+
+    :param monkeypatch: Pytest patch fixture for the mint and the clock.
+    :returns: None.
+    """
+    clock = _SettableMonotonicTime()
+    monkeypatch.setattr("omnigent.runner._entry.time", clock)
+    outcomes = ["429", "429", "429", "mint", "429"]
+
+    def _scripted_mint(
+        mint_url: str, server_url: str, binding_token: str, **_kw: object
+    ) -> tuple[str, float]:
+        """Answer each mint with the next scripted outcome."""
+        if outcomes.pop(0) == "429":
+            raise _rate_limited_mint(mint_url)
+        return "jwt", time.time() + 1800
+
+    monkeypatch.setattr("omnigent.runner._entry._mint_managed_owner_token", _scripted_mint)
+    factory = _ManagedMintTokenFactory(
+        "https://s.example.com/v1/runners/r/token", "https://s.example.com", "btok"
+    )
+
+    started = clock.monotonic_s
+    for least_wait_s in (1.0, 2.0, 4.0):
+        assert factory() is None
+        limited = factory.rate_limit()
+        assert limited is not None
+        wait_s, limited_for_s = limited
+        assert least_wait_s <= wait_s <= 2 * least_wait_s
+        assert limited_for_s == pytest.approx(clock.monotonic_s - started)
+        clock.monotonic_s += wait_s
+    assert factory() == "jwt"
+    assert factory.rate_limit() is None
+    assert factory.invalidate()
+    assert factory() is None
+    limited = factory.rate_limit()
+    assert limited is not None and 1.0 <= limited[0] <= 2.0 and limited[1] == 0.0
+    assert outcomes == []
+
+
+class _RateLimitedMintFactory:
+    """Token factory whose mint stays rate limited for its first ``limited_calls`` calls."""
+
+    declined = False
+
+    def __init__(self, limited_calls: int) -> None:
+        self.limited_calls = limited_calls
+        self.calls = 0
+        self.started = time.monotonic()
+
+    def __call__(self) -> str | None:
+        self.calls += 1
+        return None if self.calls <= self.limited_calls else "jwt"
+
+    def rate_limit(self) -> tuple[float, float] | None:
+        if self.calls > self.limited_calls:
+            return None
+        return 0.01, time.monotonic() - self.started
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limited_calls", [2, 10**6], ids=["limit-lifts", "limit-outlasts-wait"])
+async def test_runner_auth_waits_out_a_rate_limited_mint(
+    monkeypatch: pytest.MonkeyPatch,
+    limited_calls: int,
+) -> None:
+    """An async callback waits while the token mint is rate limited, for a bounded time.
+
+    Nothing is sent while the mint is limited. The request goes out once a token
+    is available; a limit outlasting the wait fails the request as before.
+
+    :param monkeypatch: Pytest patch fixture for the wait bound and environment.
+    :param limited_calls: How many token requests the mint stays limited for.
+    :returns: None.
+    """
+    monkeypatch.setattr("omnigent.runner._entry._MINT_RATE_LIMIT_CALLBACK_WAIT_S", 0.2)
+    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
+    sent: list[str | None] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("Authorization"))
+        return httpx.Response(200, json={"data": []})
+
+    factory = _RateLimitedMintFactory(limited_calls)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        auth=_RunnerDatabricksAuth(factory),
+        base_url="http://server.test",
+    ) as client:
+        if limited_calls > 2:
+            with pytest.raises(RunnerAuthRateLimitedError):
+                await client.get("/v1/sessions/conv_test/items")
+            assert sent == []
+            return
+        response = await client.get("/v1/sessions/conv_test/items")
+
+    assert response.status_code == 200
+    assert sent == ["Bearer jwt"]
+    assert factory.calls == 3
 
 
 def test_declined_latch_from_definitive_refusal_is_not_reset_on_rejection(

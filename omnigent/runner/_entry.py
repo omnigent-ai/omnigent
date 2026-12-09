@@ -22,7 +22,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import mkdtemp
 from typing import TYPE_CHECKING, cast
@@ -80,6 +80,13 @@ _GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S = 15.0
 # expires, so a live session's HTTP callbacks never present an expired
 # token. Well under the server-side token TTL.
 _MANAGED_MINT_REFRESH_SKEW_S = 300.0
+# A rate-limited mint waits at least the server's Retry-After, else a jittered
+# backoff that doubles per consecutive 429 from this start up to the cap.
+_MINT_RATE_LIMIT_INITIAL_BACKOFF_S = 1.0
+_MINT_RATE_LIMIT_MAX_DELAY_S = 60.0
+# Callbacks wait for a rate-limited mint until it has been limited this long, then
+# fail as before. Under the server's 60s wait for the runner to take a message.
+_MINT_RATE_LIMIT_CALLBACK_WAIT_S = 45.0
 _logger = logging.getLogger(__name__)
 
 # Module-level singleton set once at runner startup. All later
@@ -401,6 +408,22 @@ async def _run_inactivity_monitor(
         await asyncio.sleep(min(poll_interval_s, idle_timeout_s - elapsed_s))
 
 
+class RunnerAuthRateLimitedError(httpx.RequestError):
+    """The runner's token mint is rate limited, so the request was not sent.
+
+    :param retry_after_s: Seconds until the mint may be retried, e.g. ``3.4``.
+    :param limited_for_s: How long the mint has been rate limited, e.g. ``12.0``.
+    """
+
+    def __init__(self, retry_after_s: float, limited_for_s: float) -> None:
+        super().__init__(
+            f"runner token mint rate limited for {limited_for_s:.1f}s; "
+            f"retry in {retry_after_s:.1f}s"
+        )
+        self.retry_after_s = retry_after_s
+        self.limited_for_s = limited_for_s
+
+
 class _RunnerDatabricksAuth(ThreadedAuth):
     """httpx Auth that mints a fresh Databricks OAuth token per request.
 
@@ -431,6 +454,38 @@ class _RunnerDatabricksAuth(ThreadedAuth):
         self._factory = factory
         self._server_url = server_url or os.environ.get(_RUNNER_SERVER_URL_ENV_VAR)
 
+    async def async_auth_flow(
+        self,
+        request: httpx.Request,
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        """Run :meth:`auth_flow`, first waiting out a rate-limited token mint.
+
+        Nothing is sent while the mint is rate limited: the request waits until
+        the mint may be retried. Once the mint has been limited for
+        ``_MINT_RATE_LIMIT_CALLBACK_WAIT_S`` the request fails as before.
+
+        :param request: The outgoing httpx request.
+        :yields: The authenticated request, then any retry :meth:`auth_flow` makes.
+        """
+        while True:
+            flow = super().async_auth_flow(request)
+            try:
+                next_request = await anext(flow)
+                break
+            except RunnerAuthRateLimitedError as error:
+                wait_left_s = _MINT_RATE_LIMIT_CALLBACK_WAIT_S - error.limited_for_s
+                if wait_left_s <= 0:
+                    raise
+                await asyncio.sleep(min(error.retry_after_s, wait_left_s))
+        try:
+            while True:
+                response = yield next_request
+                next_request = await flow.asend(response)
+        except StopAsyncIteration:
+            return
+        finally:
+            await flow.aclose()
+
     def auth_flow(
         self,
         request: httpx.Request,
@@ -455,8 +510,10 @@ class _RunnerDatabricksAuth(ThreadedAuth):
         :param request: The outgoing httpx request.
         :yields: The request with the auth header set, or
             unmodified when no factory is configured.
+        :raises RunnerAuthRateLimitedError: When the factory has no token
+            because its mint is rate limited.
         :raises httpx.RequestError: When the factory is configured
-            but returns no token.
+            but returns no token for another reason.
         """
         # Workspace routing: name the workspace or the request routes to the
         # account (the forwarder's POST /events otherwise 403s). Empty when
@@ -489,6 +546,10 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                         request.headers["Authorization"] = f"Bearer {token}"
                         yield request
                     return
+                rate_limit = getattr(self._factory, "rate_limit", None)
+                limited = rate_limit() if callable(rate_limit) else None
+                if limited is not None:
+                    raise RunnerAuthRateLimitedError(*cast("tuple[float, float]", limited))
                 raise httpx.RequestError("Databricks token refresh returned no token")
             request.headers["Authorization"] = f"Bearer {token}"
         response = yield request
@@ -1034,6 +1095,10 @@ class _ManagedMintTokenFactory:
     it), so callers should re-resolve SDK/OIDC rather than send bare requests.
     A bearer-less 401/403 may precede session binding, so it latches a
     recoverable :attr:`declined` and :attr:`declined_without_proxy_bearer`.
+
+    A 429 is neither a refusal nor an auth failure: no mint is sent again
+    until the server's ``Retry-After`` (or a jittered backoff that resets only
+    after a successful mint) has passed. See :meth:`rate_limit`.
     """
 
     def __init__(
@@ -1075,6 +1140,11 @@ class _ManagedMintTokenFactory:
         # True when ``declined`` was latched by a 401/403 sent without a proxy
         # bearer; recoverable via :meth:`reset_decline` like a 5xx decline.
         self.declined_without_proxy_bearer = False
+        # While the mint is rate limited: the monotonic times before which no mint is
+        # sent, and of the first 429 in this run. Both None otherwise.
+        self._rate_limited_until: float | None = None
+        self._rate_limited_since: float | None = None
+        self._rate_limit_backoff_s = _MINT_RATE_LIMIT_INITIAL_BACKOFF_S
 
     def __call__(self) -> str | None:
         """Return a fresh owner JWT, or ``None``.
@@ -1083,8 +1153,8 @@ class _ManagedMintTokenFactory:
             definitive server decline, a 5xx with no prior successful mint,
             or a 401/403 with no proxy bearer (sets :attr:`declined`), after
             a mint 401/403 with no still-valid cached token (sets
-            :attr:`proxy_auth_failed`), or on a transient mint failure with
-            no still-valid cached token.
+            :attr:`proxy_auth_failed`), or on a transient mint failure (a 429
+            included) with no still-valid cached token.
         """
         with self._lock:
             return self._call_locked()
@@ -1102,6 +1172,10 @@ class _ManagedMintTokenFactory:
             and now < self._cached_expires_at - _MANAGED_MINT_REFRESH_SKEW_S
         ):
             return self._cached_token
+        if self._rate_limited_until is not None and time.monotonic() < self._rate_limited_until:
+            return self._still_valid_cached_token(now)
+        rate_limited_since = self._rate_limited_since
+        self._rate_limited_until = self._rate_limited_since = None
         try:
             token, expires_at = _mint_managed_owner_token(
                 self._mint_url,
@@ -1111,6 +1185,9 @@ class _ManagedMintTokenFactory:
             )
         except httpx.HTTPStatusError as exc:
             response = exc.response
+            if response.status_code == 429:
+                self._hold_after_rate_limit(response, rate_limited_since)
+                return self._still_valid_cached_token(now)
             if (
                 response.status_code in (400, 404)
                 or response.is_server_error
@@ -1152,6 +1229,7 @@ class _ManagedMintTokenFactory:
             return self._still_valid_cached_token(now)
         self._cached_token = token
         self._cached_expires_at = expires_at
+        self._rate_limit_backoff_s = _MINT_RATE_LIMIT_INITIAL_BACKOFF_S
         # Promote the minted JWT to proxy bearer so subsequent refreshes
         # through the Apps proxy are authenticated with a valid credential.
         self._proxy_bearer = token
@@ -1166,6 +1244,37 @@ class _ManagedMintTokenFactory:
         """
         with self._lock:
             return self._call_locked(), self.declined
+
+    def rate_limit(self) -> tuple[float, float] | None:
+        """Report a rate-limited mint.
+
+        :returns: ``(retry_after_s, limited_for_s)``: seconds until the next mint
+            may be sent (``0.0`` once due) and how long the mint has been rate
+            limited, or ``None`` when the last mint was not rate limited.
+        """
+        with self._lock:
+            if self._rate_limited_until is None or self._rate_limited_since is None:
+                return None
+            now = time.monotonic()
+            return max(0.0, self._rate_limited_until - now), now - self._rate_limited_since
+
+    def _hold_after_rate_limit(self, response: httpx.Response, since: float | None) -> None:
+        """Hold the next mint until ``Retry-After``, else a jittered backoff that grows per 429.
+
+        :param response: The mint's 429 response.
+        :param since: When this run of 429s began, or ``None`` for its first.
+        """
+        from omnigent.util.http_retry import jittered_retry_delay
+
+        delay = jittered_retry_delay(
+            response, backoff=self._rate_limit_backoff_s, max_delay=_MINT_RATE_LIMIT_MAX_DELAY_S
+        )
+        now = time.monotonic()
+        self._rate_limited_since = now if since is None else since
+        self._rate_limited_until = now + (_MINT_RATE_LIMIT_MAX_DELAY_S if delay is None else delay)
+        self._rate_limit_backoff_s = min(
+            self._rate_limit_backoff_s * 2, _MINT_RATE_LIMIT_MAX_DELAY_S
+        )
 
     def reset_decline(self) -> None:
         """Clear the ``declined`` latch so the next call re-attempts a mint.
