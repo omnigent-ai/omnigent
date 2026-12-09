@@ -4644,6 +4644,59 @@ describe("Factory board cursor and draft handling", () => {
     expect(draft).toHaveValue("Next unsent comment");
   });
 
+  it("keeps the description's attachments usable while only the title saves", async () => {
+    let current = ticket();
+    let release = () => {};
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (method, path, body) => {
+        if (path !== ticketPath) return undefined;
+        if (method === "PATCH") {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          current = { ...current, ...(body as object) };
+        }
+        return [200, current];
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const description = within(panel).getByRole("textbox", { name: "Description" });
+    const form = description.closest("form")!;
+    const attachControls = () => [
+      within(form).getByRole("button", { name: "Attach media" }),
+      within(form).getByLabelText("Attach images or videos"),
+    ];
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    const title = within(panel).getByRole("textbox", { name: "Title" });
+    fireEvent.change(title, { target: { value: "Renamed while describing" } });
+    fireEvent.keyDown(title, { key: "Enter" });
+    await waitFor(() =>
+      expect(recorded.filter((request) => request.method === "PATCH")).toHaveLength(1),
+    );
+    for (const control of attachControls()) expect(control).toBeEnabled();
+    await act(async () => release());
+    expect(
+      await within(panel).findByRole("heading", { name: "Renamed while describing" }),
+    ).toBeInTheDocument();
+
+    // A description save in flight still locks them.
+    fireEvent.change(description, { target: { value: "A new description" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(recorded.filter((request) => request.method === "PATCH")).toHaveLength(2),
+    );
+    for (const control of attachControls()) expect(control).toBeDisabled();
+    await act(async () => release());
+    await waitFor(() =>
+      expect(within(panel).queryByRole("textbox", { name: "Description" })).toBeNull(),
+    );
+  });
+
   it("edits the title only from its pencil; leaving the field saves, Escape and ✕ cancel", async () => {
     let current = ticket();
     const recorded = serve({
