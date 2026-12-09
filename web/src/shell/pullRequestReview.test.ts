@@ -11,6 +11,8 @@ import {
   firstMatchAtOrBelow,
   pullRequestFileUrl,
   pullRequestRepoUrl,
+  repositoryBranchUrl,
+  sessionCodeHostLinks,
   refreshedMatchIndex,
   selectVisibleFiles,
   type Match,
@@ -325,6 +327,91 @@ describe("pullRequestRepoUrl", () => {
     [null, "https://github.com/acme/app/pull/7", null],
   ])("derives the repository for %s from %s", (provider, prUrl, expected) => {
     expect(pullRequestRepoUrl(provider, prUrl)).toBe(expected);
+  });
+});
+
+describe("repositoryBranchUrl", () => {
+  it.each([
+    [
+      "github",
+      "https://github.com/acme/app",
+      "feat/a b",
+      "https://github.com/acme/app/tree/feat/a%20b",
+    ],
+    [
+      "gitlab",
+      "https://gitlab.com/acme/app",
+      "feat/x",
+      "https://gitlab.com/acme/app/-/tree/feat/x",
+    ],
+    [
+      "azure_devops",
+      "https://dev.azure.com/acme/web/_git/app",
+      "feat/x",
+      "https://dev.azure.com/acme/web/_git/app?version=GBfeat%2Fx",
+    ],
+    ["unknown", "https://example.com/acme/app", "main", null],
+    [null, "https://github.com/acme/app", "main", null],
+  ])("links %s branch pages", (provider, repoUrl, branch, expected) => {
+    expect(repositoryBranchUrl(provider, repoUrl, branch)).toBe(expected);
+  });
+});
+
+describe("sessionCodeHostLinks", () => {
+  const PR_URL = "https://github.com/acme/app/pull/7";
+  const UPSTREAM = "https://github.com/acme/app";
+  const openPr = { state: "OPEN", head_ref: "feat/x", head_repository_url: UPSTREAM };
+  it.each([
+    { case: "an open PR", pullRequest: openPr, branchUrl: `${UPSTREAM}/tree/feat/x` },
+    {
+      case: "an open fork PR",
+      pullRequest: { ...openPr, head_repository_url: "https://github.com/someone/app" },
+      branchUrl: "https://github.com/someone/app/tree/feat/x",
+    },
+    {
+      case: "an open PR from a host without the source repository",
+      pullRequest: { state: "OPEN", head_ref: "feat/x" },
+      branchUrl: `${UPSTREAM}/tree/feat/x`,
+    },
+    {
+      case: "an open PR whose fork is gone",
+      pullRequest: { ...openPr, head_repository_url: null },
+      branchUrl: null,
+    },
+    {
+      case: "an open PR from another branch",
+      pullRequest: { ...openPr, head_ref: "feat/remote" },
+      branchUrl: null,
+    },
+    { case: "a merged PR", pullRequest: { ...openPr, state: "MERGED" }, branchUrl: null },
+    { case: "a PR not read yet", pullRequest: null, branchUrl: null },
+  ])("links the repository and branch of $case", ({ pullRequest, branchUrl }) => {
+    expect(
+      sessionCodeHostLinks({
+        provider: "github",
+        pullRequestUrl: PR_URL,
+        pullRequest,
+        checkoutRepository: { name_with_owner: "other/checkout" },
+        branch: "feat/x",
+      }),
+    ).toEqual({ repoUrl: UPSTREAM, branchUrl });
+  });
+
+  it.each([
+    {
+      provider: "github",
+      checkoutRepository: { name_with_owner: "acme/app", host: "ghe.example.com" },
+      repoUrl: "https://ghe.example.com/acme/app",
+    },
+    { provider: "gitlab", checkoutRepository: { name_with_owner: "acme/app" }, repoUrl: null },
+    { provider: "github", checkoutRepository: null, repoUrl: null },
+  ])("without a PR, links a $provider checkout's repository and branch", (input) => {
+    expect(
+      sessionCodeHostLinks({ ...input, pullRequestUrl: null, pullRequest: null, branch: "feat/x" }),
+    ).toEqual({
+      repoUrl: input.repoUrl,
+      branchUrl: input.repoUrl && `${input.repoUrl}/tree/feat/x`,
+    });
   });
 });
 

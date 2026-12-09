@@ -1,7 +1,7 @@
 // Pure helpers for the pull request Changes tab's review navigation.
 
 import type { FileDiffMetadata } from "@pierre/diffs";
-import type { PullRequestChangedFile } from "@/hooks/usePullRequests";
+import type { PullRequest, PullRequestChangedFile, PullRequestRepo } from "@/hooks/usePullRequests";
 
 /** Files whose path or previous path contains `query`, ignoring case and slash direction. */
 export function filterChangedPaths(
@@ -195,6 +195,67 @@ export function pullRequestRepoUrl(provider: string | null, prUrl: string): stri
   const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = new RegExp(`^(https?://.+)${escaped}\\d+(?:[/?#].*)?$`).exec(prUrl);
   return match ? match[1] : null;
+}
+
+const pathSegments = (branch: string) => branch.split("/").map(encodeURIComponent).join("/");
+const BRANCH_PAGES: Record<string, (branch: string) => string> = {
+  github: (branch) => `/tree/${pathSegments(branch)}`,
+  gitlab: (branch) => `/-/tree/${pathSegments(branch)}`,
+  azure_devops: (branch) => `?version=GB${encodeURIComponent(branch)}`,
+};
+
+/** The web page of `branch` in the repository at `repoUrl`, or null for an unknown provider. */
+export function repositoryBranchUrl(
+  provider: string | null,
+  repoUrl: string,
+  branch: string,
+): string | null {
+  const page = provider && Object.hasOwn(BRANCH_PAGES, provider) ? BRANCH_PAGES[provider] : null;
+  return page ? `${repoUrl}${page(branch)}` : null;
+}
+
+/**
+ * Where a session's repository and branch open on the code host, or null where that's unknown.
+ * The repository is its PR's, else the checkout's GitHub repository. The branch links only where
+ * it's known to exist under the name shown: an open PR's head, in its source repository (a fork's
+ * for a fork PR), or, with no PR, in the checkout's. A merged or closed PR, a PR whose head is
+ * another branch, or one known only by its URL leaves it unlinked.
+ */
+export function sessionCodeHostLinks({
+  provider,
+  pullRequestUrl,
+  pullRequest,
+  checkoutRepository,
+  branch,
+}: {
+  provider: string | null;
+  /** The session's PR, read or not. */
+  pullRequestUrl: string | null;
+  /** That PR as its code host reported it; null until read. */
+  pullRequest: Pick<PullRequest, "state" | "head_ref" | "head_repository_url"> | null;
+  checkoutRepository: PullRequestRepo | null | undefined;
+  branch: string | null;
+}): { repoUrl: string | null; branchUrl: string | null } {
+  const repoUrl =
+    (pullRequestUrl ? pullRequestRepoUrl(provider, pullRequestUrl) : null) ??
+    (provider === "github" && checkoutRepository?.name_with_owner
+      ? `https://${checkoutRepository.host ?? "github.com"}/${checkoutRepository.name_with_owner}`
+      : null);
+  let branchRepoUrl: string | null = null;
+  if (pullRequest) {
+    if (pullRequest.state.toUpperCase() === "OPEN" && pullRequest.head_ref === branch) {
+      // A host that predates the field means the PR's own repository.
+      branchRepoUrl =
+        pullRequest.head_repository_url === undefined ? repoUrl : pullRequest.head_repository_url;
+    }
+  } else if (!pullRequestUrl) {
+    branchRepoUrl = repoUrl;
+  }
+  return {
+    repoUrl,
+    branchUrl:
+      branchRepoUrl && branch ? repositoryBranchUrl(provider, branchRepoUrl, branch) : null,
+  };
 }
 
 function patchFileStatus(
