@@ -1696,6 +1696,21 @@ describe("omnigent SDK runtime", () => {
       expect(client.agent.starting()).toBe(false);
     });
 
+    it("preserves cancellation for an action while the session is starting", async () => {
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      await vi.advanceTimersByTimeAsync(0);
+      const controller = new AbortController();
+      controller.abort();
+      await expect(
+        client.agent.request("run_card", {}, { signal: controller.signal }),
+      ).rejects.toMatchObject({ code: "CANCELLED" });
+      expect(requestsWithMethod(hostPort, "agent.v1.request")).toHaveLength(0);
+      client.dispose();
+      await expect(client.agent.request("run_card", {})).rejects.toMatchObject({
+        code: "DISPOSED",
+      });
+    });
+
     it("releases session starting when a refreshed watch times out", async () => {
       const watch = client.agent.watch(() => undefined);
       hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });

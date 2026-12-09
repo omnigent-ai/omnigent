@@ -437,6 +437,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (options.signal && options.signal.aborted) {
       return rejected('CANCELLED', 'The call was cancelled', operationId);
     }
+    if (method === 'agent.v1.request' && agentStarting) {
+      return rejected('UNAVAILABLE', 'Your space session is starting. Try again once it has.', operationId);
+    }
     if (pending.size >= LIMITS.maxInFlightRequests) {
       return rejected('RESOURCE_EXHAUSTED', 'Too many calls in flight', operationId);
     }
@@ -1836,7 +1839,6 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // A retry passes the failed call's key (error.operationId, or its own
           // idempotencyKey) and gets the first request's receipt, never a second action.
           var operationId = operationIdFrom(options);
-          if (agentStarting) return rejected('UNAVAILABLE', 'Your space session is starting. Try again once it has.', operationId);
           var submitted = call('agent.v1.request', { action: action, params: params || {}, operationId: operationId }, options, operationId);
           // Wake at submission: the host can hold the response until delivery, and the server may record the action even if the response fails.
           lastActionSubmittedAt = Date.now();
