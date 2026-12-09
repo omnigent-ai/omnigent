@@ -282,6 +282,8 @@ class FactoryRuntime:
         The server shares the project store's readiness snapshot. None means True.
     :param sql_grants_ready: Whether deletion may clean up SQL grants and member markers.
         None follows factory_tables_ready.
+    :param ticket_numbers_ready: Whether stable ticket-number storage is ready.
+        None follows factory_tables_ready.
     :param register_session_delete_hook: Register where this process owns session deletes.
     """
 
@@ -308,12 +310,14 @@ class FactoryRuntime:
         session_ids: Callable[[], SessionIdCodec] | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
+        ticket_numbers_ready: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
     ) -> None:
         self._storage_location = storage_location
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
+        self._ticket_numbers_ready = ticket_numbers_ready or self.tables_ready
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
@@ -1690,7 +1694,9 @@ class FactoryRuntime:
         return self._store(
             "tickets",
             lambda: SqlAlchemyProjectTicketStore(
-                self._storage_location, session_ids=self._session_ids()
+                self._storage_location,
+                session_ids=self._session_ids(),
+                ticket_numbers_ready=self._ticket_numbers_ready,
             ),
         )
 
