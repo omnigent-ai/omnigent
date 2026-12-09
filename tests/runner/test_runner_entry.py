@@ -1588,7 +1588,6 @@ async def test_runner_auth_gives_up_on_time_while_a_retry_mint_is_still_running(
             elapsed_s = time.monotonic() - started
     finally:
         factory.release.set()
-    await asyncio.sleep(0.05)
 
     assert factory.calls == 2
     assert elapsed_s < 3.0
