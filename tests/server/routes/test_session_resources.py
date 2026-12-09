@@ -1605,27 +1605,22 @@ async def test_get_resource_by_id_rejects_non_mapping_runner_json(
 
 
 @pytest.fixture
-def bash_terminal_spec(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Resolve the session's agent spec to one declaring a ``bash`` terminal.
-
-    The terminal-create route gates user-initiated creates on the
-    names in the spec's ``terminals:`` block. These route tests run
-    with a stub agent store (no real bundle to load), so the module's
-    spec loader is patched to return a minimal spec declaring
-    ``bash`` — the name the create tests request.
-
-    :param monkeypatch: Pytest monkeypatch fixture.
-    :returns: None.
-    """
-    from omnigent.inner.datamodel import TerminalEnvSpec
-    from omnigent.server.routes import sessions as sessions_module
-    from omnigent.spec.types import AgentSpec
-
-    spec = AgentSpec(spec_version=1, terminals={"bash": TerminalEnvSpec(command="bash")})
-    monkeypatch.setattr(
-        sessions_module,
-        "_load_agent_spec_for_session",
-        lambda conv, agent_store: spec,
+def bash_terminal_spec(app: FastAPI) -> None:
+    """Bind the canned session to a host advertising ``bash``."""
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    conv = app.state.test_conversation_store._conversations[session_id]
+    conv.host_id = "host_bash_default"
+    conv.workspace = "/workspace"
+    app.state.test_host_registry.register(
+        conv.host_id,
+        object(),  # type: ignore[arg-type]
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="bash-host",
+            interactive_shells=["bash"],
+        ),
+        owner=None,
     )
 
 

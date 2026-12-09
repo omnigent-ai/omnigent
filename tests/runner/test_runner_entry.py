@@ -123,6 +123,10 @@ def test_host_interactive_shells_from_env_normalizes_inventory(
     )
     assert _host_interactive_shells_from_env() == ["zsh", "bash"]
 
+    # Explicit empty list means the host opted out of interactive shells.
+    monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, "[]")
+    assert _host_interactive_shells_from_env() == []
+
 
 def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     monkeypatch: pytest.MonkeyPatch,

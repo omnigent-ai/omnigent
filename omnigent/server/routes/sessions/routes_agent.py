@@ -195,24 +195,20 @@ def register_agent_routes(
             conversation_store,
             conversation=conv,
         )
-        terminals_override = None
-        if (
-            conv.host_id is not None
-            and host_registry is not None
-            and native_coding_agent_for_agent_name(agent.name) is not None
-        ):
-            normalized = host_interactive_shells_for_request(
+        # Interactive shells are controlled solely by the session's bound host.
+        host_shells: list[str] = []
+        if conv.host_id is not None and host_registry is not None:
+            host_shells = host_interactive_shells_for_request(
                 conv.host_id,
                 host_registry=host_registry,
                 runner_router=runner_router or get_server_runner_router(),
             )
-            terminals_override = normalized or None
         # On a cache miss the spec load reads the bundle from the artifact store.
         result = await asyncio.to_thread(
             _to_agent_object,
             agent,
             agent_cache,
-            terminals_override=terminals_override,
+            terminals_override=host_shells,
             mcp_servers_editable=mcp_servers_editable,
             mcp_selection=conv.labels,
         )

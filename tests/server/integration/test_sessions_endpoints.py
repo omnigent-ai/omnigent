@@ -4652,7 +4652,31 @@ async def test_session_agent_terminals_follow_selected_host(
 
     custom_response = await client.get(f"/v1/sessions/{custom_session['id']}/agent")
     assert custom_response.status_code == 200, custom_response.text
-    assert custom_response.json()["terminals"] == ["bash"]
+    # Host shell inventory is the sole source of truth, even for custom agents.
+    assert custom_response.json()["terminals"] == ["zsh", "bash"]
+
+    # A host that opts out of interactive shells (interactive_shells=[]) exposes
+    # no terminals even when the agent spec declares them.
+    disabled_host_id = "d15ab1ed" * 4
+    HostStore(db_uri).upsert_on_connect(disabled_host_id, "no-shells-host", "owner@example.com")
+    app.state.host_registry.register(
+        disabled_host_id,
+        AsyncMock(),
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="no-shells-host",
+            interactive_shells=[],
+        ),
+        owner="owner@example.com",
+    )
+    disabled_session = await _create_session(client, native_agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        disabled_session["id"], host_id=disabled_host_id, workspace="/tmp/disabled"
+    )
+    disabled_response = await client.get(f"/v1/sessions/{disabled_session['id']}/agent")
+    assert disabled_response.status_code == 200, disabled_response.text
+    assert disabled_response.json()["terminals"] == []
 
 
 @pytest.mark.parametrize("cached_inventory", [False, True])
@@ -4719,8 +4743,8 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
         custom_session["id"], host_id=host_id, workspace="/tmp/custom"
     )
     custom_response = await client.get(f"/v1/sessions/{custom_session['id']}/agent")
-    assert custom_response.status_code == 200
-    assert custom_response.json()["terminals"] == ["zsh"]
+    assert custom_response.status_code == 400
+    assert custom_response.json()["error"]["code"] == "wrong_replica"
 
 
 async def test_claude_native_session_discoverable_with_terminal_metadata(

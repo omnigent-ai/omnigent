@@ -1431,6 +1431,7 @@ class HostProcess:
         server_url: str,
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
+        allow_shells: bool | None = None,
         server_still_ours: Callable[[], bool] | None = None,
         chrome_browser: ChromeBrowserHost | None = None,
     ) -> None:
@@ -1480,13 +1481,24 @@ class HostProcess:
         # files). Each entry remembers the repository root it was built for.
         self._fs_readers: OrderedDict[str, tuple[Path | None, WorkspaceReader]] = OrderedDict()
         self._fs_readers_lock = threading.Lock()
-        self._interactive_shells = normalize_interactive_shells(
-            interactive_shells
-            if interactive_shells is not None
-            else installed_interactive_shells()
+        from omnigent.onboarding.provider_config import load_config
+
+        host_config = load_config().get("host", {})
+        self._allow_shells = (
+            allow_shells
+            if allow_shells is not None
+            else not (isinstance(host_config, dict) and host_config.get("allow_shells") is False)
         )
-        if not self._interactive_shells:
-            self._interactive_shells = ["bash"]
+        if self._allow_shells:
+            self._interactive_shells = normalize_interactive_shells(
+                interactive_shells
+                if interactive_shells is not None
+                else installed_interactive_shells()
+            )
+            if not self._interactive_shells:
+                self._interactive_shells = ["bash"]
+        else:
+            self._interactive_shells = []
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
         self._disk_paths: set[Path] = set()
@@ -1499,9 +1511,6 @@ class HostProcess:
 
         self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
         self._chrome_profile_setup_save_lock = asyncio.Lock()
-        from omnigent.onboarding.provider_config import load_config
-
-        host_config = load_config().get("host", {})
         self._recover_interrupted_sessions = (
             isinstance(host_config, dict)
             and host_config.get("recover_interrupted_sessions") is True

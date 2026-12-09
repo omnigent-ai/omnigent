@@ -13901,3 +13901,19 @@ async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
     assert all(isinstance(frame, HostRecoverSessionsFrame) for frame in sent)
     assert sent[0].runners == ["surviving"]
     assert sent[-1].runners == []
+
+
+async def test_host_allow_shells_config_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Setting host.allow_shells=false advertises an empty shell inventory."""
+    monkeypatch.setattr(
+        "omnigent.onboarding.provider_config.load_config",
+        lambda: {"host": {"allow_shells": False}},
+    )
+    host = _make_host_process()
+    try:
+        assert host._allow_shells is False
+        assert host._interactive_shells == []
+    finally:
+        _cleanup_host(host)
