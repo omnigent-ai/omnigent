@@ -7,6 +7,8 @@ import {
   movedHeads,
   pullRequestListStatsCell,
   pullRequestListStatsKey,
+  pullRequestReportedListStats,
+  reportedListStats,
   snapshotFingerprint,
   type PullRequestListStats,
   type PullRequestListStatsGap,
@@ -178,6 +180,65 @@ describe("pullRequestListStats", () => {
       dispatchedAt: 0,
       extended: false,
     });
+  });
+});
+
+describe("pullRequestReportedListStats", () => {
+  it("reads a row's diff size and update time from its PR's own read", () => {
+    expect(
+      pullRequestReportedListStats(
+        {
+          additions: 120,
+          deletions: 7,
+          changed_files: 4,
+          updated_at: "2026-11-07T10:00:00Z",
+          head_sha: "head",
+        },
+        42,
+      ),
+    ).toEqual({
+      additions: 120,
+      deletions: 7,
+      changedFiles: 4,
+      updatedAt: Date.parse("2026-11-07T10:00:00Z"),
+      headSha: "head",
+      dispatchedAt: 42,
+      extended: false,
+    });
+  });
+
+  it("has none from a host whose PR read doesn't report them", () => {
+    expect(pullRequestReportedListStats({ head_sha: "head" }, 42)).toBeUndefined();
+    expect(
+      pullRequestReportedListStats({ additions: null, updated_at: "not a date" }, 42),
+    ).toBeUndefined();
+  });
+});
+
+describe("reportedListStats", () => {
+  const known = (additions: number): PullRequestListStats => ({
+    additions,
+    deletions: 1,
+    changedFiles: undefined,
+    updatedAt: 1_000,
+    headSha: undefined,
+    dispatchedAt: 0,
+    extended: false,
+  });
+
+  it("gives a row its PR read's stats, and the caller's known stats over them", () => {
+    const byUrl = reportedListStats(
+      [
+        { url: "a", pr: { additions: 120, deletions: 7 }, readAt: 5 },
+        { url: "b", pr: { additions: 3, deletions: 1 }, readAt: 5 },
+        { url: "c", pr: {}, readAt: 5 },
+        { url: "d", pr: undefined, readAt: 5 },
+      ],
+      new Map([["b", known(9)]]),
+    );
+    expect(byUrl.get("a")).toMatchObject({ additions: 120, deletions: 7, dispatchedAt: 5 });
+    expect(byUrl.get("b")?.additions).toBe(9);
+    expect([...byUrl.keys()].sort()).toEqual(["a", "b"]);
   });
 });
 

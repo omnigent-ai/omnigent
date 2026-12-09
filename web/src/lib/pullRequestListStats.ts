@@ -1,6 +1,6 @@
-// Diff size, last-update time and status for the Pull Requests list. The host's PR
-// payload doesn't carry them, so they're read in batches: one request per source per
-// chunk of the visible list. A source is the session's host itself where it serves
+// Diff size, last-update time and status for the Pull Requests list. A newer host's PR
+// payload carries the size and update time, which rows show first; all of them are read in
+// batches too: one request per source per chunk of the visible list. A source is the session's host itself where it serves
 // them, else the desktop shell's GitHub fast track as the host's account.
 
 import type { QueryClient } from "@tanstack/react-query";
@@ -163,6 +163,58 @@ export function pullRequestListStats(
   const ciHeadSha = text(entry.ci_head_sha);
   if (ciHeadSha) stats.ciHeadSha = ciHeadSha;
   return stats;
+}
+
+/** The diff size and update time a PR's own read reports, which newer hosts include. */
+export interface PullRequestReportedStats {
+  additions?: number | null;
+  deletions?: number | null;
+  changed_files?: number | null;
+  updated_at?: string | null;
+  head_sha?: string | null;
+}
+
+/** A row's stats from its PR's own read, read at `readAt`; undefined where the read has none. */
+export function pullRequestReportedListStats(
+  pr: PullRequestReportedStats,
+  readAt: number,
+): PullRequestListStats | undefined {
+  const stats = pullRequestListStats(
+    {
+      repository: "",
+      number: 0,
+      additions: pr.additions ?? null,
+      deletions: pr.deletions ?? null,
+      changed_files: pr.changed_files ?? null,
+      updated_at: pr.updated_at ?? null,
+      head_sha: pr.head_sha ?? null,
+    },
+    readAt,
+  );
+  const reported =
+    stats &&
+    (stats.additions !== undefined ||
+      stats.deletions !== undefined ||
+      stats.changedFiles !== undefined ||
+      stats.updatedAt !== undefined);
+  return reported ? stats : undefined;
+}
+
+/**
+ * The stats rows already have before the list's stats read answers: each row's from its PR's
+ * own read, then `known`, the caller's, which win. The stats read wins over both once it does.
+ */
+export function reportedListStats(
+  rows: readonly { url: string; pr: PullRequestReportedStats | undefined; readAt: number }[],
+  known: ReadonlyMap<string, PullRequestListStats> | undefined,
+): Map<string, PullRequestListStats> {
+  const byUrl = new Map<string, PullRequestListStats>();
+  for (const { url, pr, readAt } of rows) {
+    const reported = pr && pullRequestReportedListStats(pr, readAt);
+    if (reported) byUrl.set(url, reported);
+  }
+  for (const [url, stats] of known ?? []) byUrl.set(url, stats);
+  return byUrl;
 }
 
 const isCount = (value: unknown): value is number =>

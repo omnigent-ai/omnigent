@@ -10,7 +10,7 @@ import {
 } from "@/hooks/usePullRequestListStats";
 import { githubCooldownKey, githubCooldowns } from "@/lib/githubCooldown";
 import { githubReadBudgets } from "@/lib/githubReadBudget";
-import type { PullRequestListStatsTarget } from "@/lib/pullRequestListStats";
+import { reportedListStats, type PullRequestListStatsTarget } from "@/lib/pullRequestListStats";
 
 const ENTRY = {
   repository: "acme/app",
@@ -168,6 +168,25 @@ describe("withKnownStats", () => {
     headSha: undefined,
     dispatchedAt,
     extended: false,
+  });
+
+  it("shows a row's own PR read's stats until the stats read answers, which wins", () => {
+    const fromPullRequest = reportedListStats(
+      [{ url: "a", pr: { additions: 120, deletions: 7, updated_at: null }, readAt: 0 }],
+      undefined,
+    );
+    const pending = withKnownStats(
+      { status: "loading", byUrl: new Map(), gaps: new Map() },
+      fromPullRequest,
+    );
+    // The rows can sort by size as soon as their own reads answer.
+    expect(pending.status).toBe("ready");
+    expect(pending.byUrl.get("a")?.additions).toBe(120);
+    const answered = withKnownStats(
+      { status: "ready", byUrl: new Map([["a", known(121)]]), gaps: new Map() },
+      fromPullRequest,
+    );
+    expect(answered.byUrl.get("a")?.additions).toBe(121);
   });
 
   it("fills rows no read answered, so the size and update-time orders work", () => {
