@@ -5653,7 +5653,7 @@ async def test_factory_role_keepalive_gates(
                     frame_protocol_version=1,
                     name=app.state.host_store.get_host(connected_host_id).name,
                     configured_harnesses={"claude-native": False, "claude-sdk": True}
-                    if gate == "crash-replicas"
+                    if gate == "crash-replicas" or gate.startswith("exit-budget")
                     else {"claude-native": False},
                 )
                 await tunnel.send_input(
@@ -5707,12 +5707,18 @@ async def test_factory_role_keepalive_gates(
                             project_id=pid,
                             labels={
                                 PROJECT_IDENTITY_LABEL_KEY: _role
-                                if index == 0
+                                if index == 47
                                 else LEAD_IDENTITY_UUID
-                            },
+                            }
+                            if index != 0
+                            else {},
                         )
                         store.set_session_live_status(row.id, "running")
                         rows.append(row)
+                    if not short_page:
+                        factory.identities.set_active_session(pid, _role, rows[-1].id)
+                        app.state.permission_store.grant(ALICE, rows[-1].id, LEVEL_OWNER)
+                        original = rows[-1].id
                     keeper._crashed.clear()
                     if gate.endswith("-off"):
                         monkeypatch.setattr(app.state, "factory_background_gate", lambda: False)
@@ -5775,7 +5781,7 @@ async def test_factory_role_keepalive_gates(
                     expected_crashes = (
                         {}
                         if gate.endswith("-off")
-                        else {(0, pid, _role): (rows[0].id, runner, host_id)}
+                        else {(0, pid, _role): (rows[-1].id, runner, host_id)}
                     )
                     assert dict(keeper._crashed) == expected_crashes
                     for index, row in enumerate(rows):
@@ -5791,6 +5797,13 @@ async def test_factory_role_keepalive_gates(
                     assert (
                         factory.identities.get_identity(pid, _role).active_session_id == original
                     )
+                    if not gate.endswith("-off"):
+                        clock[0] += 61
+                        factory.wake_role_sessions(pid)
+                        await keeper.run_pass()
+                        replacement = factory.identities.get_identity(pid, _role).active_session_id
+                        assert replacement and replacement != original
+                        assert store.get_conversation(original).archived
                     return
                 # Tunnel provenance protects another owner's cache, grace timer and role binding.
                 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame

@@ -6016,6 +6016,8 @@ def create_app(
                 owners = (
                     await asyncio.to_thread(resolve_owners, page)
                     if factory_on and after is None
+                    else {conv.id: conv for conv in page if conv.host_id == host_id}
+                    if factory_on
                     else {}
                 )
                 affected = [
