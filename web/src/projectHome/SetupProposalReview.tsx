@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -17,10 +17,14 @@ import {
   applySetupProposal,
   dismissSetupProposal,
   getSetupProposal,
+  rejectSetupProposal,
+  type ApplySetupInput,
+  type RejectSetupInput,
   type SetupApplyResult,
   type SetupProposal,
 } from "@/lib/projectsApi";
 import { cn } from "@/lib/utils";
+import { TextLineDiff } from "./TextLineDiff";
 import { projectRecordKey, useProjectRecord } from "./useProjectAgentSession";
 import { projectIdentitiesKey } from "./useProjectIdentities";
 
@@ -70,6 +74,26 @@ function proposedParts(proposal: SetupProposal): SetupPart[] {
   return (["description", "mandate", "stages"] as const).filter((part) => proposal[part] !== null);
 }
 
+/** Whether *proposal* is the Lead's live setup, decided part by part, not an owner's import. */
+export function isLiveSetup(proposal: SetupProposal): boolean {
+  return proposal.proposed_by.session_id !== null;
+}
+
+/** How many of *proposal*'s roles and parts wait for the owner. */
+export function setupWaiting(proposal: SetupProposal): number {
+  return proposal.roles.length + proposedParts(proposal).length;
+}
+
+/** A mandate's headings, e.g. "Goal · Approvals", as its one-line preview. */
+export function mandateHeadings(mandate: string): string {
+  return mandate
+    .split("\n")
+    .filter((line) => /^#{1,6}\s/.test(line))
+    .map((line) => line.replace(/^#+\s*/, "").trim())
+    .filter(Boolean)
+    .join(" · ");
+}
+
 /** "3 roles · mandate · stages", what a setup proposal covers. */
 export function setupSummary(proposal: SetupProposal): string {
   const roles = proposal.roles.length;
@@ -79,7 +103,10 @@ export function setupSummary(proposal: SetupProposal): string {
   ].join(" · ");
 }
 
-/** A card that opens the review of the Lead's pending setup; shown to the owner only. */
+/**
+ * The owner's view of a pending setup: the Lead's live setup part by part, or a card that
+ * opens the review of a copied one.
+ */
 export function SetupProposalBanner({
   projectId,
   className,
@@ -99,7 +126,15 @@ export function SetupProposalBanner({
   if (projectId === null) return null;
   return (
     <>
-      {latest !== null && (
+      {latest !== null && isLiveSetup(latest) && (
+        <LiveSetup
+          projectId={projectId}
+          proposal={latest}
+          onReview={() => setReviewing(latest)}
+          className={className}
+        />
+      )}
+      {latest !== null && !isLiveSetup(latest) && (
         <section
           aria-label="Proposed setup"
           data-testid="setup-proposal-banner"
@@ -110,7 +145,7 @@ export function SetupProposalBanner({
         >
           <SparklesIcon aria-hidden className="size-4 text-brand-accent" />
           <span className="min-w-0 flex-1">
-            <span className="font-medium">The Lead proposed a setup</span>
+            <span className="font-medium">A setup is waiting for you</span>
             <span className="text-muted-foreground"> · {setupSummary(latest)}</span>
           </span>
           <Button size="sm" onClick={() => setReviewing(latest)}>
@@ -130,6 +165,257 @@ export function SetupProposalBanner({
         />
       )}
     </>
+  );
+}
+
+type LiveItem = { kind: "role"; name: string } | { kind: "part"; part: SetupPart };
+
+function liveItemLabel(item: LiveItem): string {
+  return item.kind === "role" ? item.name : PART_LABELS[item.part];
+}
+
+/** What accepting just *item* sends: that role or part, nothing else. */
+function liveItemPick(item: LiveItem): ApplySetupInput {
+  if (item.kind === "role")
+    return { roles: [item.name], description: false, mandate: false, stages: false };
+  return {
+    roles: [],
+    description: item.part === "description",
+    mandate: item.part === "mandate",
+    stages: item.part === "stages",
+  };
+}
+
+function liveItemRejection(item: LiveItem): RejectSetupInput {
+  return item.kind === "role" ? { roles: [item.name] } : { [item.part]: true };
+}
+
+/**
+ * The Lead's live setup, for the owner: each proposed role and part with Accept and Reject.
+ * The Lead hears every decision, so the interview carries on from it.
+ */
+function LiveSetup({
+  projectId,
+  proposal,
+  onReview,
+  className,
+}: {
+  projectId: string;
+  proposal: SetupProposal;
+  onReview: () => void;
+  className?: string;
+}) {
+  const client = useQueryClient();
+  const currentMandate = useProjectRecord(projectId).data?.mandate ?? "";
+  const [shown, setShown] = useState(true);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const parts = proposedParts(proposal);
+  const waiting = setupWaiting(proposal);
+  const ready = (part: SetupPart) => parts.includes(part) && !proposal.stale.includes(part);
+  const refresh = () => {
+    void client.invalidateQueries({ queryKey: setupProposalKey(projectId) });
+    void client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) });
+    void client.invalidateQueries({ queryKey: projectRecordKey(projectId) });
+  };
+  const reportFailures = (results: SetupApplyResult[]) => {
+    const failed = results.filter(
+      (result) => result.status === "failed" || result.status === "stale",
+    );
+    setProblem(
+      failed.length
+        ? failed
+            .map((result) => {
+              const label =
+                result.item === "role" ? (result.name ?? "Role") : PART_LABELS[result.item];
+              return `${label}: ${RESULT_LABELS[result.status]}${result.detail ? ` (${result.detail})` : ""}`;
+            })
+            .join(". ")
+        : null,
+    );
+  };
+  const decide = useMutation({
+    mutationFn: async ({ item, accept }: { item: LiveItem; accept: boolean }) =>
+      accept
+        ? (await applySetupProposal(projectId, proposal.id, liveItemPick(item))).results
+        : (await rejectSetupProposal(projectId, proposal.id, liveItemRejection(item)), []),
+    onSuccess: reportFailures,
+    onError: (error) => setProblem(error.message),
+    onSettled: refresh,
+  });
+  const acceptAll = useMutation({
+    mutationFn: async () =>
+      (
+        await applySetupProposal(projectId, proposal.id, {
+          description: ready("description"),
+          mandate: ready("mandate"),
+          stages: ready("stages"),
+        })
+      ).results,
+    onSuccess: reportFailures,
+    onError: (error) => setProblem(error.message),
+    onSettled: refresh,
+  });
+  const end = useMutation({
+    mutationFn: () => dismissSetupProposal(projectId, proposal.id),
+    onError: (error) => setProblem(error.message),
+    onSettled: refresh,
+  });
+  const busy = decide.isPending || acceptAll.isPending || end.isPending;
+  const row = (item: LiveItem, summary: string, detail: ReactNode, detailLabel: string) => {
+    const label = liveItemLabel(item);
+    const stale = item.kind === "part" && proposal.stale.includes(item.part);
+    const key = item.kind === "role" ? `role:${item.name}` : item.part;
+    return (
+      <li
+        key={key}
+        className="flex flex-col gap-1 rounded-md border bg-background p-2"
+        data-testid="live-setup-item"
+      >
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <span className="block font-medium">{label}</span>
+            {summary && (
+              <span className="line-clamp-2 block text-xs text-muted-foreground">{summary}</span>
+            )}
+            {stale && (
+              <span role="note" className="block text-xs text-destructive">
+                It changed since the Lead proposed this. Reject it, or ask the Lead for a new one.
+              </span>
+            )}
+          </div>
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-label={`Reject ${label}`}
+            disabled={busy}
+            onClick={() => decide.mutate({ item, accept: false })}
+          >
+            Reject
+          </Button>
+          <Button
+            size="xs"
+            aria-label={`Accept ${label}`}
+            disabled={busy || stale}
+            onClick={() => decide.mutate({ item, accept: true })}
+          >
+            Accept
+          </Button>
+        </div>
+        {detail && (
+          <>
+            <Button
+              variant="link"
+              size="xs"
+              className="h-auto self-start p-0 text-xs"
+              aria-expanded={expanded === key}
+              onClick={() => setExpanded(expanded === key ? null : key)}
+            >
+              {expanded === key ? "Hide" : detailLabel}
+            </Button>
+            {expanded === key && <div className="max-h-64 overflow-y-auto text-xs">{detail}</div>}
+          </>
+        )}
+      </li>
+    );
+  };
+  return (
+    <section
+      aria-label="Setup with the Lead"
+      data-testid="live-setup"
+      className={cn(
+        "flex flex-col gap-2 rounded-lg border border-brand-accent/40 bg-brand-accent/5 p-3 text-sm",
+        className,
+      )}
+    >
+      <div className="flex items-center gap-2">
+        <SparklesIcon aria-hidden className="size-4 text-brand-accent" />
+        <span className="min-w-0 flex-1 font-medium">
+          Setting up with the Lead
+          {waiting > 0 && (
+            <span className="font-normal text-muted-foreground"> · {waiting} waiting for you</span>
+          )}
+        </span>
+        {waiting > 0 && (
+          <Button variant="ghost" size="xs" aria-expanded={shown} onClick={() => setShown(!shown)}>
+            {shown ? "Hide" : "Show"}
+          </Button>
+        )}
+      </div>
+      {waiting === 0 ? (
+        <p className="text-muted-foreground">
+          The Lead is asking about your project in its chat. What it proposes shows up here for you
+          to accept or reject.
+        </p>
+      ) : (
+        shown && (
+          <ul className="flex max-h-[50dvh] flex-col gap-2 overflow-y-auto">
+            {proposal.roles.map((role) =>
+              row(
+                { kind: "role", name: role.name },
+                role.summary,
+                <p className="whitespace-pre-wrap text-muted-foreground">{role.instructions}</p>,
+                "Show persona",
+              ),
+            )}
+            {proposal.mandate !== null &&
+              row(
+                { kind: "part", part: "mandate" },
+                mandateHeadings(proposal.mandate) || (proposal.mandate ? "" : "Clears the mandate"),
+                <TextLineDiff
+                  before={currentMandate}
+                  after={proposal.mandate}
+                  testId="live-setup-mandate-diff"
+                />,
+                "Show changes",
+              )}
+            {proposal.stages !== null &&
+              row(
+                { kind: "part", part: "stages" },
+                (proposal.stages.stages ?? []).map((stage) => stage.name).join(" → "),
+                null,
+                "",
+              )}
+            {proposal.description !== null &&
+              row(
+                { kind: "part", part: "description" },
+                proposal.description || "Clears the description",
+                null,
+                "",
+              )}
+          </ul>
+        )
+      )}
+      {problem && (
+        <p role="alert" className="text-xs text-destructive">
+          {problem}
+        </p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {waiting > 1 && (
+          <Button size="xs" disabled={busy} onClick={() => acceptAll.mutate()}>
+            Accept all
+          </Button>
+        )}
+        {waiting > 0 && (
+          <Button size="xs" variant="outline" disabled={busy} onClick={onReview}>
+            Review and edit
+          </Button>
+        )}
+        <Button
+          size="xs"
+          variant="ghost"
+          className="ml-auto"
+          disabled={busy}
+          onClick={() => end.mutate()}
+        >
+          End setup
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Roles start when you accept them. The Lead hears each decision.
+      </p>
+    </section>
   );
 }
 

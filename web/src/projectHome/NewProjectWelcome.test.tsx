@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AnyBlock } from "@/lib/blocks";
-import type { ProjectIdentity } from "@/lib/projectsApi";
+import type { ProjectIdentity, SetupProposal } from "@/lib/projectsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { postEvent, sendUserMessage } from "@/lib/sessionsApi";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -14,7 +14,9 @@ const state = vi.hoisted(() => ({
   project: { id: "p1", name: "P", main_session_id: "lead-session" } as Record<string, unknown>,
   team: [] as Partial<ProjectIdentity>[],
   harness: "claude-native",
+  setup: null as Partial<SetupProposal> | null,
 }));
+vi.mock("./SetupProposalReview", () => ({ useOwnersPendingSetup: () => state.setup }));
 vi.mock("./useProjectAgentSession", () => ({
   useProjectRecord: () => ({ data: state.project }),
 }));
@@ -58,6 +60,7 @@ afterEach(() => {
   state.project = { id: "p1", name: "P", main_session_id: "lead-session" };
   state.team = [];
   state.harness = "claude-native";
+  state.setup = null;
 });
 
 describe("a new project's welcome", () => {
@@ -161,8 +164,33 @@ describe("a new project's welcome", () => {
     expect(screen.getByRole("button", { name: "Set up the team" })).toBeEnabled();
   });
 
+  it("keeps the offer away once the request shows, until the Lead opens its setup", async () => {
+    state.team = [lead];
+    const chat = conversationRegistry.acquire("lead-session");
+    chat.setState({ blocks: [greeting] });
+    renderWelcome();
+    fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull(),
+    );
+    const request: AnyBlock = {
+      type: "user_message",
+      ctx,
+      content: [{ type: "input_text", text: "/project-setup" }],
+    };
+    act(() => chat.setState({ blocks: [greeting, request] }));
+    expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull();
+  });
+
+  it("never offers setup again while one is under way", () => {
+    state.team = [lead];
+    // The Lead's live setup, even with nothing proposed yet.
+    state.setup = { id: "setup-1", roles: [] };
+    renderWelcome();
+    expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull();
+  });
+
   it.each([
-    ["the request", { type: "user_message", ctx, content: [{ type: "input_text", text: "/x" }] }],
     ["a turn error", { type: "error", ctx, message: "Skill failed", source: "runner", code: "" }],
   ] satisfies [string, AnyBlock][])(
     "hands back to the team's own state once the Lead chat shows %s",

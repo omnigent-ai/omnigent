@@ -27,7 +27,7 @@ import { cn } from "@/lib/utils";
 import { personaPanelPath, withoutProjectTool } from "./projectHomeNavigation";
 import { usePendingIdentityProposals } from "./IdentityProposalCards";
 import { ProjectTeamDialog } from "./ProjectTeamDialog";
-import { SetupProposalBanner, useOwnersPendingSetup } from "./SetupProposalReview";
+import { SetupProposalBanner, setupWaiting, useOwnersPendingSetup } from "./SetupProposalReview";
 import { TeamImportDialog, TeamSetupCard, useTeamImport } from "./TeamSetupPrompt";
 import { projectIdentitiesKey, useProjectIdentities } from "./useProjectIdentities";
 
@@ -78,7 +78,10 @@ export function ProjectIdentityRoster({
   const pendingSetup = useOwnersPendingSetup(projectId);
   const teamImport = useTeamImport();
   // Persona proposals and a pending setup both wait on the owner.
-  const proposed = usePendingIdentityProposals(projectId) + (pendingSetup ? 1 : 0);
+  // The Lead's live setup counts only while something in it waits for the owner.
+  const proposed =
+    usePendingIdentityProposals(projectId) +
+    (pendingSetup && setupWaiting(pendingSetup) > 0 ? 1 : 0);
   const open = useMutation({
     mutationFn: (identity: ProjectIdentity) =>
       openProjectIdentitySession(projectId as string, identity.id, identity.active_session_id),
