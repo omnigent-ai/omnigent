@@ -115,23 +115,24 @@ async def test_stdio_mcp_shutdown_does_not_log_cancel_scope_error(
 
 
 @pytest.mark.asyncio
-async def test_stdio_mcp_subprocess_never_sees_runner_binding_token(
+async def test_stdio_mcp_subprocess_never_sees_runner_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The runner-auth secret is stripped from the spawned MCP server env.
+    """The runner-auth secret and Databricks profile are stripped from the MCP server env.
 
     A stdio MCP server command is spec-author-provided code.
     When ``config.env`` is non-empty the runner overlays it on
     ``os.environ`` to spawn the subprocess — the exact branch that
-    leaked the runner tunnel binding token. This drives the real
-    subprocess: the probe tool reports the token as ``"<unset>"`` (it
-    was stripped) while the benign overlay var survives (the env was
-    still forwarded, just minus the secret).
+    leaked the runner tunnel binding token and the runner's
+    ``DATABRICKS_CONFIG_PROFILE``. This drives the real subprocess: the
+    probe tool reports both as ``"<unset>"`` while the benign overlay var
+    survives (the env was still forwarded, just minus the runner identity).
 
-    :param monkeypatch: Seeds the binding token into the runner process
-        ``os.environ`` so the merge branch would otherwise inherit it.
+    :param monkeypatch: Seeds the binding token and profile into the runner
+        process ``os.environ`` so the merge branch would otherwise inherit them.
     """
     monkeypatch.setenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, "bug-binding-token-secret")
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "runner-profile")
     # Non-empty ``config.env`` forces the ``dict(os.environ) | config.env``
     # merge branch — the vulnerable path. The overlay marker proves the
     # subprocess still receives forwarded env (so the strip is targeted,
@@ -154,6 +155,9 @@ async def test_stdio_mcp_subprocess_never_sees_runner_binding_token(
         token_view = await manager.call_tool(
             spec, "env-probe__read_env", {"name": RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR}
         )
+        profile_view = await manager.call_tool(
+            spec, "env-probe__read_env", {"name": "DATABRICKS_CONFIG_PROFILE"}
+        )
         overlay_view = await manager.call_tool(
             spec, "env-probe__read_env", {"name": "MCP_OVERLAY_MARKER"}
         )
@@ -162,6 +166,10 @@ async def test_stdio_mcp_subprocess_never_sees_runner_binding_token(
         # the runner against the control-plane tunnel.
         assert token_view == "<unset>", (
             f"binding token leaked into the MCP subprocess env: {token_view!r}"
+        )
+        # The Databricks SDK would merge this profile into the server's clients.
+        assert profile_view == "<unset>", (
+            f"runner profile leaked into the MCP subprocess env: {profile_view!r}"
         )
         # Overlay survived — proves the env was forwarded, so the
         # assertion above is about the secret specifically, not an
