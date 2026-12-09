@@ -168,6 +168,10 @@ vi.mock("@/hooks/usePullRequestCommits", async (importOriginal) => {
     },
   };
 });
+// The list's rows read nothing ahead here; usePullRequestRowReadAhead.test.tsx covers that.
+vi.mock("@/pullRequestList/usePullRequestRowReadAhead", () => ({
+  usePullRequestRowReadAhead: () => null,
+}));
 // Reading a stack ahead has its own suite; here it reads nothing, so each test counts its own reads.
 vi.mock("@/pullRequestPage/usePullRequestStackWarmup", () => ({
   usePullRequestStackWarmup: vi.fn(() => () => null),
