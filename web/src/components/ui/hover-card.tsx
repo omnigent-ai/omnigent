@@ -4,36 +4,8 @@ import * as HoverCardPrimitive from "radix-ui/hover-card";
 import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
 
-function HoverCard({
-  onOpenChange,
-  ...props
-}: React.ComponentProps<typeof HoverCardPrimitive.Root>) {
-  const reportOpenChange = useMountedOpenChange(onOpenChange);
-  return (
-    <HoverCardPrimitive.Root data-slot="hover-card" onOpenChange={reportOpenChange} {...props} />
-  );
-}
-
-/**
- * `onOpenChange`, dropped once the card unmounts. Radix keeps only the last open timer, so a
- * trigger that is pointed at and then focused leaves the first one to fire after unmount.
- */
-function useMountedOpenChange(
-  onOpenChange: ((open: boolean) => void) | undefined,
-): ((open: boolean) => void) | undefined {
-  const mounted = React.useRef(false);
-  const latest = React.useRef(onOpenChange);
-  latest.current = onOpenChange;
-  React.useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-  const report = React.useCallback((open: boolean) => {
-    if (mounted.current) latest.current?.(open);
-  }, []);
-  return onOpenChange ? report : undefined;
+function HoverCard({ ...props }: React.ComponentProps<typeof HoverCardPrimitive.Root>) {
+  return <HoverCardPrimitive.Root data-slot="hover-card" {...props} />;
 }
 
 function HoverCardTrigger({ ...props }: React.ComponentProps<typeof HoverCardPrimitive.Trigger>) {
