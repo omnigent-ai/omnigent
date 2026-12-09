@@ -210,10 +210,25 @@ def build_subagent_recovery(
             native=native,
         )
 
-    async def _stamp_follow_up_dispatch(entry: _SubagentWorkEntry) -> None:
-        """Stamp a follow-up's id like a dispatch so restart recovery and receipts agree."""
+    # Latest follow-up stamp per child; each waits for the one before it.
+    _follow_up_stamp_tails: dict[str, asyncio.Task[None]] = {}
+
+    async def _stamp_follow_up_dispatch(
+        entry: _SubagentWorkEntry, previous: asyncio.Task[None] | None
+    ) -> None:
+        """
+        Stamp a follow-up's id like a dispatch so restart recovery and receipts agree.
+
+        Stamps for one child commit in order, so a stalled older write cannot
+        land after a newer follow-up's id and hide its result from recovery.
+
+        :param entry: The follow-up whose id is written.
+        :param previous: The child's preceding stamp, awaited before writing.
+        """
         from omnigent.runner.tool_dispatch import _patch_subagent_label
 
+        if previous is not None:
+            await asyncio.wait({previous})
         if get_subagent_work(entry.child_session_id) is not entry:
             return
         try:
@@ -246,9 +261,19 @@ def build_subagent_recovery(
             return None
         entry = start_subagent_follow_up(target)
         if entry is not None and entry.follow_up:
-            stamp = asyncio.get_running_loop().create_task(_stamp_follow_up_dispatch(entry))
+            child_id = entry.child_session_id
+            stamp = asyncio.get_running_loop().create_task(
+                _stamp_follow_up_dispatch(entry, _follow_up_stamp_tails.get(child_id))
+            )
+            _follow_up_stamp_tails[child_id] = stamp
             _background_tasks.add(stamp)
             stamp.add_done_callback(_background_tasks.discard)
+
+            def _forget_tail(done: asyncio.Task[None]) -> None:
+                if _follow_up_stamp_tails.get(child_id) is done:
+                    del _follow_up_stamp_tails[child_id]
+
+            stamp.add_done_callback(_forget_tail)
         return entry
 
     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:

@@ -25,6 +25,7 @@ from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests._helpers.polling import poll_until_async
 from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient, _sse
 from tests.runner.helpers import NullServerClient
+from tests.runner.test_app_sessions_native_workflow_messages import _HandshakeHarnessClient
 
 PARENT_ID = "conv_follow_up_parent"
 CHILD_ID = "conv_follow_up_child"
@@ -71,6 +72,9 @@ class _FollowUpServerClient(NullServerClient):
         self.child_labels = child_labels or {}
         self.wake_posts: list[dict[str, Any]] = []
         self.label_patches: list[dict[str, Any]] = []
+        # When set, the next dispatch-id write waits on this before it commits.
+        self.stall_next_stamp: asyncio.Event | None = None
+        self.stamp_stalled = asyncio.Event()
 
     async def get(self, url: str, **kwargs: Any) -> Any:
         """Return the child or parent session snapshot."""
@@ -89,6 +93,15 @@ class _FollowUpServerClient(NullServerClient):
                     "created_at": 0,
                 },
             )
+        if url.endswith(f"/v1/sessions/{PARENT_ID}/child_sessions"):
+            child = {
+                "id": CHILD_ID,
+                "current_task_status": "completed",
+                "labels": dict(self.child_labels),
+                "tool": "researcher",
+                "session_name": "migration",
+            }
+            return httpx.Response(200, json={"data": [child], "has_more": False})
         if url.rstrip("/").endswith(f"/v1/sessions/{PARENT_ID}"):
             if self.parent_state == "deleted":
                 return httpx.Response(404, json={"detail": "not found"})
@@ -112,8 +125,16 @@ class _FollowUpServerClient(NullServerClient):
         return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
     async def patch(self, url: str, **kwargs: Any) -> Any:
-        """Record runner-owned label writes."""
+        """Commit runner-owned label writes to the child, in the order they land."""
+        labels = kwargs["json"]["labels"]
+        gate = self.stall_next_stamp
+        if gate is not None and subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY in labels:
+            self.stall_next_stamp = None
+            self.stamp_stalled.set()
+            await gate.wait()
         self.label_patches.append({"url": url, **kwargs["json"]})
+        if url.rstrip("/").endswith(f"/v1/sessions/{CHILD_ID}"):
+            self.child_labels.update(labels)
         return httpx.Response(200, json={})
 
 
@@ -127,9 +148,12 @@ def _child_turn_frames(text: str) -> list[str]:
 
 
 def _build_app(
-    server: _FollowUpServerClient, harness_name: str, frames: list[str]
+    server: _FollowUpServerClient,
+    harness_name: str,
+    frames: list[str],
+    harness: _ScriptedHarnessClient | None = None,
 ) -> tuple[Any, _ScriptedHarnessClient]:
-    harness = _ScriptedHarnessClient(frames)
+    harness = harness or _ScriptedHarnessClient(frames)
 
     async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
         del agent_id, session_id
@@ -322,10 +346,10 @@ async def test_gone_parent_is_not_handed_a_follow_up(parent_state: str) -> None:
 
 @pytest.mark.asyncio
 async def test_message_buffered_into_untracked_sdk_turn_starts_follow_up() -> None:
-    """A person's message taken into a running untracked SDK turn is that turn's follow-up."""
+    """A person's queued message is the follow-up of the turn that takes it, not the one before."""
     server = _FollowUpServerClient()
-    app, _harness = _build_app(server, "claude-sdk", _child_turn_frames("done"))
-    _seed_returned_dispatch(drained=True)
+    app, harness = _build_app(server, "claude-sdk", _child_turn_frames("done"))
+    inbox = _seed_returned_dispatch(drained=True)
     untracked_turn = asyncio.get_running_loop().create_future()
     app.state.active_turns[CHILD_ID] = untracked_turn
     try:
@@ -340,14 +364,117 @@ async def test_message_buffered_into_untracked_sdk_turn_starts_follow_up() -> No
             )
         assert response.status_code == 202, response.text
         assert response.json()["status"] == "buffered"
+        assert subagent_work.get_subagent_work(CHILD_ID) is None
 
-        entry = subagent_work.get_subagent_work(CHILD_ID)
-        assert entry is not None and entry.follow_up and entry.status == "running"
-        assert entry.parent_session_id == PARENT_ID
-        await poll_until_async(lambda: bool(server.label_patches), timeout_s=5)
+        # The preceding framework turn fails; its error is not the person's follow-up.
+        app.state.on_proxy_stream_end(
+            CHILD_ID, error={"code": "harness_error", "message": "preceding turn crashed"}
+        )
+        await poll_until_async(lambda: len(server.wake_posts) == 1, timeout_s=5)
+        await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
     finally:
         app.state.active_turns.pop(CHILD_ID, None)
         untracked_turn.cancel()
+
+    assert "Use Postgres." in str(harness.posted_bodies[-1])
+    [item] = _inbox_items(inbox)
+    assert item["follow_up"] is True
+    assert item["status"] == "completed"
+    assert item["output"] == "done"
+    await poll_until_async(lambda: bool(server.label_patches), timeout_s=5)
+    assert server.child_labels[subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY] == item["work_id"]
+
+
+@pytest.mark.asyncio
+async def test_message_steered_into_untracked_sdk_turn_starts_follow_up_when_consumed() -> None:
+    """A person's message the running turn takes mid-turn makes that turn the follow-up."""
+    consumed_gate, completion_gate = asyncio.Event(), asyncio.Event()
+    server = _FollowUpServerClient()
+    harness = _HandshakeHarnessClient(consumed_gate, completion_gate)
+    app, _harness = _build_app(server, "claude-sdk", [], harness=harness)
+    inbox = _seed_returned_dispatch(drained=True)
+    wake = subagent_work._format_subagent_wake_notice(
+        agent="helper", title="lookup", status="completed", pending=None
+    )
+
+    try:
+        async with _runner_client(app) as client:
+            await _send_user_message(client, wake)
+            await poll_until_async(lambda: CHILD_ID in app.state.live_response_id, timeout_s=5)
+            await _send_user_message(client, "Use Postgres.")
+            assert len(harness.patched_events) == 1
+            assert subagent_work.get_subagent_work(CHILD_ID) is None
+
+            consumed_gate.set()
+            await poll_until_async(
+                lambda: not app.state.session_message_buffers.get(CHILD_ID), timeout_s=5
+            )
+            entry = subagent_work.get_subagent_work(CHILD_ID)
+            assert entry is not None and entry.follow_up and entry.status == "running"
+            completion_gate.set()
+            await poll_until_async(lambda: len(server.wake_posts) == 1, timeout_s=5)
+            await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
+    finally:
+        consumed_gate.set()
+        completion_gate.set()
+
+    # The steered message ran in the framework turn; no second turn was started for it.
+    assert len(harness.posted_bodies) == 1
+    [item] = _inbox_items(inbox)
+    assert item["follow_up"] is True
+    assert item["work_id"] == entry.work_id
+    assert item["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_stalled_older_stamp_cannot_hide_a_later_follow_up_from_recovery() -> None:
+    """Follow-up stamps commit in order, so restart recovery still finds the newest result."""
+    stamp_key = subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY
+    server = _FollowUpServerClient()
+    release_first_stamp = asyncio.Event()
+    server.stall_next_stamp = release_first_stamp
+    app, _harness = _build_app(server, "claude-sdk", _child_turn_frames("done"))
+    inbox = _seed_returned_dispatch(drained=True)
+
+    async with _runner_client(app) as client:
+        await _send_user_message(client, "follow-up A")
+        await poll_until_async(lambda: inbox.qsize() == 1, timeout_s=5)
+        await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
+        await asyncio.wait_for(server.stamp_stalled.wait(), timeout=5)
+        [first] = _inbox_items(inbox)
+        # The parent reads A, which records A's receipt while A's stamp is still stalled.
+        await _drain_inbox(inbox, server_client=server, conversation_id=PARENT_ID)  # type: ignore[arg-type]
+        assert (
+            server.child_labels[subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY] == first["work_id"]
+        )
+
+        await _send_user_message(client, "follow-up B")
+        await poll_until_async(lambda: inbox.qsize() == 1, timeout_s=5)
+        await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
+        [second] = _inbox_items(inbox)
+        release_first_stamp.set()
+        await poll_until_async(
+            lambda: sum(stamp_key in patch["labels"] for patch in server.label_patches) == 2,
+            timeout_s=5,
+        )
+
+    assert server.child_labels[stamp_key] == second["work_id"]
+    # A restarted runner rebuilds B's undrained result from the child's labels.
+    for registry in (
+        subagent_work._subagent_work_by_child,
+        subagent_work._subagent_work_by_parent,
+        subagent_work._drained_delivered_subagent_children,
+    ):
+        registry.clear()
+    recovered: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_ID] = recovered
+    await subagent_work._recover_subagent_results_from_server(
+        server_client=server,  # type: ignore[arg-type]
+        parent_id=PARENT_ID,
+        schedule_wake=lambda entry: None,
+    )
+    [item] = _inbox_items(recovered)
+    assert item["work_id"] == second["work_id"]
 
 
 @pytest.mark.asyncio

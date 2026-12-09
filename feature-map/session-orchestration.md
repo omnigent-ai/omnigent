@@ -214,9 +214,11 @@ MCP independent creation.
   and wakes it, like a dispatched result. The parent's `sys_read_inbox` line and
   wake notice say it was a follow-up turn started in the sub-agent's own
   session. Each later turn reports separately; a message sent while the parent's
-  dispatch is still running is not reported on its own. An archived or deleted
-  parent is not woken, and a turn the framework starts in the sub-agent (its own
-  sub-agent's result, a timer) is not reported upward.
+  dispatch is still running is not reported on its own. A parent already
+  archived or deleted when the message arrives is not woken, and a turn the
+  framework starts in the sub-agent (its own sub-agent's result, a timer) is not
+  reported upward. A message queued behind a running turn is reported by the turn
+  that takes it.
 - `refusal`: disabled orchestration, a destination the caller neither owns
   nor can edit, edit-shared sender or wrong runner binding
   refuses the operation. Unsupported servers reject independent creation without

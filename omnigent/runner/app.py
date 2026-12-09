@@ -22,7 +22,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -5821,6 +5821,7 @@ def create_runner_app(
                     _sdk_compact_inprogress.add(session_id)
                 _begin_turn_slot(session_id, next_body, inputs=all_bodies)
                 _publish_turn_status(session_id, "running")
+                _start_queued_follow_ups(all_bodies)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(next_body, session_id),
                     name=f"turn-cont-{session_id}",
@@ -6131,6 +6132,13 @@ def create_runner_app(
     _start_subagent_recovery = _subagent_recovery.start_subagent_recovery
     _resolve_subagent_follow_up = _subagent_recovery.resolve_subagent_follow_up
     _start_subagent_follow_up = _subagent_recovery.start_subagent_follow_up
+
+    def _start_queued_follow_ups(bodies: Iterable[Mapping[str, Any]]) -> None:
+        """Start the follow-ups of queued messages a turn has now taken, once each."""
+        for body in bodies:
+            if isinstance(body, _TurnMessage) and body.subagent_follow_up is not None:
+                target, body.subagent_follow_up = body.subagent_follow_up, None
+                _start_subagent_follow_up(target)
 
     def _subagent_work_id_for_session(conv_id: str) -> str | None:
         entry = get_subagent_work(conv_id)
@@ -7886,6 +7894,7 @@ def create_runner_app(
                                             _m for _m in _buf if _m.get("injection_id") != _inj_id
                                         ]
                                         _session_message_buffers[conv_id] = _remaining
+                                        _start_queued_follow_ups(_consumed)
                                         for _m in _consumed:
                                             _remember_taken_input(conv_id, _m, active=True)
                                             _pending_id = _m.get("pending_id")
@@ -8714,8 +8723,8 @@ def create_runner_app(
                         extra={"session_id": conversation_id},
                     )
                     if not _native:
-                        # A native pane's running turn may not be this message's turn.
-                        _start_subagent_follow_up(follow_up)
+                        # Started by the turn that takes it; a native pane's queue is excluded.
+                        message_body.subagent_follow_up = follow_up
                     _session_message_buffers.setdefault(
                         conversation_id,
                         [],
