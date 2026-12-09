@@ -5,7 +5,7 @@ import logging
 from collections.abc import Sequence
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy.orm import Session
@@ -23,7 +23,6 @@ from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_ID,
     ProjectIdentity,
-    identity_key,
     retired_identities,
 )
 from omnigent.factory.module import gate
@@ -85,6 +84,7 @@ class PlacementChoices:
         identities: Sequence[ProjectIdentity],
         *,
         agent_after: str | None = None,
+        identity_next_after: str | None = None,
         list_server_agents: bool = True,
     ) -> None:
         self.factory = factory
@@ -102,6 +102,7 @@ class PlacementChoices:
         if self.project_agent is not None:
             self.agents[self.project_agent.id] = self.project_agent
         self.agent_next_after: str | None = None
+        self.identity_next_after = identity_next_after
         self.placements: list[dict[str, Any]] = [
             {"choice": {"from": "project"}, "label": "Use the project's settings"}
         ]
@@ -232,6 +233,7 @@ class PlacementChoices:
             **placement,
             "agent_name": label if agent is not None else None,
             "agent_next_after": self.agent_next_after,
+            "identity_next_after": self.identity_next_after,
             "expected": _own(self.identity),
             "unavailable": unavailable,
             "choices": {"placement": self.placements, "agent": self.agent_choices},
@@ -346,26 +348,33 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(path)
     async def get_placement(
-        request: Request, identity_id: str, caller: person, agent_after: str | None = None
+        request: Request,
+        identity_id: str,
+        caller: person,
+        agent_after: str | None = None,
+        identity_after: str | None = None,
+        identity_limit: int = Query(
+            default=IDENTITY_MAX_COUNT + 1, ge=1, le=IDENTITY_MAX_COUNT + 1
+        ),
     ) -> dict[str, Any]:
         factory = factory_for(request, caller.project.user_id)
 
         def read() -> dict[str, Any]:
-            identities = factory.identities.list_identities(
-                caller.project.id, limit=IDENTITY_MAX_COUNT + 1
-            ).items
-            parsed = identity_key(identity_id)
-            identity = next((item for item in identities if item.id == parsed), None)
+            identity = factory.identities.get_identity(caller.project.id, identity_id)
             if identity is None:
                 raise not_found()
+            identities = factory.identities.list_identities(
+                caller.project.id, limit=identity_limit, after=identity_after
+            )
             return PlacementChoices(
                 request,
                 factory,
                 caller.project,
                 caller,
                 identity,
-                identities,
+                identities.items,
                 agent_after=agent_after,
+                identity_next_after=identities.next_cursor,
             ).view()
 
         return await asyncio.to_thread(read)

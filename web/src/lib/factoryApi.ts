@@ -128,6 +128,7 @@ export interface IdentityPlacementView {
   base_branch: string | null;
   agent_name: string | null;
   agent_next_after: string | null;
+  identity_next_after: string | null;
   expected: IdentityPlacementValues;
   unavailable: Record<string, string>;
   can_edit: ("placement" | "agent")[];
@@ -148,10 +149,14 @@ export function getIdentityPlacement(
   projectId: string,
   identityId: string,
   agentAfter?: string,
+  identityAfter?: string,
 ): Promise<IdentityPlacementView> {
+  const search = new URLSearchParams();
+  if (agentAfter) search.set("agent_after", agentAfter);
+  if (identityAfter) search.set("identity_after", identityAfter);
   return request(
     projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`) +
-      (agentAfter ? `?agent_after=${encodeURIComponent(agentAfter)}` : ""),
+      (search.size ? `?${search}` : ""),
   );
 }
 

@@ -821,6 +821,7 @@ function IdentityPane({
   const canEdit = access.canManage;
   const formId = useId();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [placementUnsaved, setPlacementUnsaved] = useState(false);
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
   const [overrides, setOverrides] = useState<SessionOverrides>(identity.session_overrides);
@@ -912,7 +913,7 @@ function IdentityPane({
         owner={access.owner}
         manager={access.canManage}
         leadSessionControls={leadSessionControls}
-        hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
+        hasUnsavedChanges={Object.keys(edit).length > 0 || busy || placementUnsaved}
       />
       <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
         <InstructionsField
@@ -945,6 +946,7 @@ function IdentityPane({
               projectId={projectId}
               identityId={identity.id}
               onSaved={refresh}
+              onUnsavedChange={setPlacementUnsaved}
             />
           )}
           <IdentitySessionSettings

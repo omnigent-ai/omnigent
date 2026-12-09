@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
   getIdentityPlacement,
@@ -12,10 +12,12 @@ export function FactoryIdentityPlacement({
   projectId,
   identityId,
   onSaved,
+  onUnsavedChange,
 }: {
   projectId: string;
   identityId: string;
   onSaved: () => Promise<unknown>;
+  onUnsavedChange: (unsaved: boolean) => void;
 }) {
   const [refused, setRefused] = useState<number | null>(null);
   const [saved, setSaved] = useState(false);
@@ -58,6 +60,7 @@ export function FactoryIdentityPlacement({
         view={placement.data}
         reload={() => placement.refetch()}
         refuse={setRefused}
+        onUnsavedChange={onUnsavedChange}
         onSaved={async () => {
           await onSaved();
           await placement.refetch();
@@ -75,6 +78,7 @@ function PlacementForm({
   reload,
   refuse,
   onSaved,
+  onUnsavedChange,
 }: {
   projectId: string;
   identityId: string;
@@ -82,43 +86,57 @@ function PlacementForm({
   reload: () => Promise<unknown>;
   refuse: (status: number) => void;
   onSaved: () => Promise<unknown>;
+  onUnsavedChange: (unsaved: boolean) => void;
 }) {
   const [placement, setPlacement] = useState("");
   const [agent, setAgent] = useState("");
-  const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [message, setMessage] = useState("");
   const [agentChoices, setAgentChoices] = useState(view.choices.agent);
+  const [placementChoices, setPlacementChoices] = useState(view.choices.placement);
   const [agentNextAfter, setAgentNextAfter] = useState(view.agent_next_after);
-  const [loadingAgents, setLoadingAgents] = useState(false);
-  async function loadMoreAgents() {
-    if (!agentNextAfter) return;
-    setLoadingAgents(true);
+  const [identityNextAfter, setIdentityNextAfter] = useState(view.identity_next_after);
+  const [loadingChoices, setLoadingChoices] = useState(false);
+  const saving = useMutation({
+    mutationKey: ["factory", projectId, "identity-write", identityId],
+    mutationFn: save,
+  });
+  const busy = saving.isPending;
+  useEffect(() => {
+    onUnsavedChange(placement !== "" || agent !== "" || busy);
+  }, [placement, agent, busy, onUnsavedChange]);
+  useEffect(() => () => onUnsavedChange(false), [onUnsavedChange]);
+  async function loadMore(kind: "agent" | "identity") {
+    const after = kind === "agent" ? agentNextAfter : identityNextAfter;
+    if (!after) return;
+    setLoadingChoices(true);
     setMessage("");
     try {
-      const page = await getIdentityPlacement(projectId, identityId, agentNextAfter);
-      setAgentChoices((previous) => {
-        const choices = new Map(previous.map((item) => [JSON.stringify(item.choice), item]));
-        for (const item of page.choices.agent) choices.set(JSON.stringify(item.choice), item);
-        return [...choices.values()];
-      });
-      setAgentNextAfter(page.agent_next_after);
+      const page = await getIdentityPlacement(
+        projectId,
+        identityId,
+        kind === "agent" ? after : undefined,
+        kind === "identity" ? after : undefined,
+      );
+      setAgentChoices((previous) => mergeChoices(previous, page.choices.agent));
+      setPlacementChoices((previous) => mergeChoices(previous, page.choices.placement));
+      if (kind === "agent") setAgentNextAfter(page.agent_next_after);
+      else setIdentityNextAfter(page.identity_next_after);
     } catch (error) {
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         refuse(error.status);
       } else {
-        setMessage("Couldn't load more agents. Try again.");
+        setMessage("Couldn't load more choices. Try again.");
       }
     } finally {
-      setLoadingAgents(false);
+      setLoadingChoices(false);
     }
   }
   async function save() {
-    setBusy(true);
     setMessage("");
     try {
       await updateIdentityPlacement(projectId, identityId, {
-        ...(placement !== "" && { placement: view.choices.placement[Number(placement)].choice }),
+        ...(placement !== "" && { placement: placementChoices[Number(placement)].choice }),
         ...(agent !== "" && { agent: agentChoices[Number(agent)].choice }),
         expected: view.expected,
       });
@@ -134,8 +152,6 @@ function PlacementForm({
       } else {
         setMessage(error instanceof Error ? error.message : "Couldn't save placement.");
       }
-    } finally {
-      setBusy(false);
     }
   }
   return (
@@ -170,7 +186,7 @@ function PlacementForm({
           disabled={busy || conflict || !view.can_edit.includes("placement")}
         >
           <option value="">Keep the current placement</option>
-          {view.choices.placement.map((item, index) => (
+          {placementChoices.map((item, index) => (
             <option key={JSON.stringify(item.choice)} value={index}>
               {item.label}
               {item.host_name ? ` · ${item.host_name}` : ""}
@@ -201,16 +217,26 @@ function PlacementForm({
         <Button
           type="button"
           variant="outline"
-          onClick={loadMoreAgents}
-          disabled={busy || conflict || loadingAgents}
+          onClick={() => loadMore("agent")}
+          disabled={busy || conflict || loadingChoices}
         >
-          {loadingAgents ? "Loading more agents…" : "Load more agents"}
+          Load more agents
+        </Button>
+      )}
+      {identityNextAfter && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => loadMore("identity")}
+          disabled={busy || conflict || loadingChoices}
+        >
+          Load more role choices
         </Button>
       )}
       <Button
         type="button"
-        onClick={save}
-        disabled={busy || conflict || loadingAgents || (placement === "" && agent === "")}
+        onClick={() => saving.mutate()}
+        disabled={busy || conflict || loadingChoices || (placement === "" && agent === "")}
       >
         Save placement and agent
       </Button>
@@ -222,4 +248,10 @@ function PlacementForm({
       {message && <p role="status">{message}</p>}
     </section>
   );
+}
+
+function mergeChoices<Choice extends { choice: unknown }>(previous: Choice[], next: Choice[]) {
+  const choices = new Map(previous.map((item) => [JSON.stringify(item.choice), item]));
+  for (const item of next) choices.set(JSON.stringify(item.choice), item);
+  return [...choices.values()];
 }

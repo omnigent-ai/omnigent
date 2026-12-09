@@ -131,6 +131,32 @@ async def test_choice_resource_grid_and_sparse_copy(
     assert unused_owner_host not in str(view) and "Do not disclose" not in str(view)
     assert "Owner private name" not in str(view)
     assert any(item["label"] == "The Engineer's agent" for item in view["choices"]["agent"])
+    role_page = (await client.get(url, headers=AS_BOB, params={"identity_limit": 1})).json()
+    assert role_page["identity_next_after"] is not None
+    role_choices = list(role_page["choices"]["placement"][1:])
+    while role_page["identity_next_after"]:
+        role_page = (
+            await client.get(
+                url,
+                headers=AS_BOB,
+                params={
+                    "identity_limit": 1,
+                    "identity_after": role_page["identity_next_after"],
+                },
+            )
+        ).json()
+        assert role_page["expected"] == view["expected"]
+        role_choices.extend(role_page["choices"]["placement"][1:])
+    assert any(item["choice"].get("identity_id") == source.id for item in role_choices)
+    empty_page = (
+        await client.get(
+            url,
+            headers=AS_BOB,
+            params={"identity_after": "9223372036854775807:" + uuid.uuid4().hex},
+        )
+    ).json()
+    assert empty_page["expected"] == view["expected"]
+    assert len(empty_page["choices"]["placement"]) == 1
     expected = view["expected"]
     invalid = [
         {"placement": {"from": "identity", "identity_id": foreign.id}},
