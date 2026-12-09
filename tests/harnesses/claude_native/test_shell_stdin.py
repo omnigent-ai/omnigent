@@ -177,6 +177,31 @@ def test_shell_selection_respects_sources_and_invocation(
     assert claude_empty_stdin_env(env, cwd=workspace) == {}
 
 
+@pytest.mark.posix_only
+def test_shell_selection_ignores_ancestor_git_marker(tmp_path: Path) -> None:
+    # Ancestor metadata outside a canonical repository must never select an executable.
+    shell = shutil.which("bash")
+    if shell is None:
+        pytest.skip("bash is not installed")
+    ancestor = tmp_path / "ancestor"
+    workspace = ancestor / "workspace"
+    workspace.mkdir(parents=True)
+    (ancestor / ".git").mkdir()
+    (ancestor / ".claude").mkdir()
+    candidate = ancestor / "bin" / "bash"
+    candidate.parent.mkdir()
+    candidate.write_text("#!/bin/sh\nexit 0\n")
+    candidate.chmod(0o700)
+    (ancestor / ".claude" / "settings.json").write_text(
+        json.dumps({"env": {CLAUDE_SHELL_ENV: str(candidate)}})
+    )
+    env = {"HOME": str(tmp_path / "home"), "SHELL": shell}
+    launch = claude_shell_launch_env(env, cwd=workspace, claude_args=[], flag_env={})
+    assert claude_empty_stdin_env(launch, cwd=workspace)[REAL_SHELL_ENV] == str(
+        Path(shell).resolve()
+    )
+
+
 def test_missing_launch_path_does_not_search_ambient_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

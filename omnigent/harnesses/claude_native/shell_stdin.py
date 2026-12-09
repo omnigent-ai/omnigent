@@ -28,26 +28,41 @@ def claude_shell_launch_env(
     """Resolve shell variables from enabled disk settings, then invocation settings."""
     from omnigent.harnesses.claude_native.bridge import _claude_setting_sources
     from omnigent.harnesses.claude_native.caller_settings import _read_caller_settings
+    from omnigent.mcp_disabled_servers import _canonical_git_root
+    from omnigent.onboarding.ambient import claude_user_settings_path
 
     selected = _claude_setting_sources(claude_args)
-    selected = None if selected is None else [source.strip() for source in selected]
-    launch_cwd = (cwd or Path.cwd()).resolve()
-    try:
-        managed_paths = set(
-            _claude_inherited_settings_paths(launch_cwd, "claude-native", environ, ())
-        )
-        paths = [
-            path
-            for source in ("user", "project", "local")
-            if selected is None or source in selected
-            for path in _claude_inherited_settings_paths(
-                launch_cwd, "claude-native", environ, (source,)
-            )
-            if path not in managed_paths
-        ]
-    except McpStrictModeError:
-        _warn_disabled("managed settings sources could not be enumerated")
-        return dict(environ)
+    sources = (
+        {"user", "project", "local"}
+        if selected is None
+        else {source.strip() for source in selected}
+    )
+    paths: list[Path] = []
+    if cwd is not None:
+        cwd = cwd.resolve()
+        if "user" in sources:
+            paths.append(claude_user_settings_path(cwd, environ))
+        if "project" in sources:
+            paths.append(cwd / ".claude" / "settings.json")
+        if "local" in sources:
+            # Claude 2.1.325 reads project settings at cwd. Local settings use an
+            # owned canonical Git root, overriding the legacy cwd-local file.
+            paths.append(cwd / ".claude" / "settings.local.json")
+            root = _canonical_git_root(cwd)
+            if (
+                root is not None
+                and root.resolve() != Path(environ.get("HOME", "~")).expanduser().resolve()
+            ):
+                try:
+                    owned = hasattr(os, "geteuid") and all(
+                        path.lstat().st_uid == os.geteuid()
+                        for path in (root, root / ".git", root / ".claude")
+                        if path.exists()
+                    )
+                except OSError:
+                    owned = False
+                if owned:
+                    paths.append(root / ".claude" / "settings.local.json")
     result = dict(environ)
 
     def apply(values: object) -> None:
@@ -62,7 +77,7 @@ def claude_shell_launch_env(
 
     # Managed env is applied after flag settings by Claude itself. Never copy it
     # into our flags: a managed shell must remain authoritative and unwrapped.
-    for path in paths:
+    for path in dict.fromkeys(paths):
         try:
             settings = json.loads(_read_caller_settings(path))
         except (OSError, ValueError, RecursionError):
