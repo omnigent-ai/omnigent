@@ -28,7 +28,7 @@ def create_session(client, *, guardrails=None):
 
 
 @pytest.fixture
-def setup_app(tmp_path, monkeypatch, request):
+def setup_app(tmp_path, monkeypatch, request, db_uri):
     import omnigent.server.app as app_module
 
     # Tests add API routes after create_app; the SPA catch-all would hide them.
@@ -63,7 +63,9 @@ def setup_app(tmp_path, monkeypatch, request):
 
     monkeypatch.setattr(app_module, "create_app", capture)
     monkeypatch.delenv("OMNIGENT_OIDC_ISSUER", raising=False)
-    yield_from = _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
+    yield_from = _build_accounts_app(
+        tmp_path, monkeypatch, init_admin_password="admin-pw-12345", db_uri=db_uri
+    )
     client = next(yield_from)
     try:
         admin = _login(client, "admin", "admin-pw-12345")

@@ -956,6 +956,7 @@ def _build_accounts_app(
     monkeypatch: pytest.MonkeyPatch,
     *,
     init_admin_password: str | None,
+    db_uri: str | None = None,
 ) -> Iterator[TestClient]:
     """Build a production-shaped accounts-mode app + TestClient.
 
@@ -969,6 +970,7 @@ def _build_accounts_app(
     :param init_admin_password: When set, bootstrap creates the admin
         with it (admin exists, no setup pending). When ``None``, no
         admin is created and ``/v1/info`` reports ``needs_setup``.
+    :param db_uri: An isolated database, or None to migrate a fresh SQLite file.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
@@ -990,7 +992,7 @@ def _build_accounts_app(
     # Don't auto-open the browser during tests.
     monkeypatch.setenv("OMNIGENT_ACCOUNTS_AUTO_OPEN", "0")
 
-    db_url = f"sqlite:///{tmp_path}/test.db"
+    db_url = db_uri or f"sqlite:///{tmp_path}/test.db"
     from omnigent.db.utils import get_or_create_engine
     from omnigent.runtime import init as init_runtime
     from omnigent.runtime import telemetry
@@ -1052,12 +1054,22 @@ def _build_accounts_app(
 
 
 @pytest.fixture
-def accounts_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+def accounts_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> Iterator[TestClient]:
     """Accounts-mode app with the admin pre-seeded (``admin`` / ``admin-pw-12345``).
 
     The common case for route tests — an admin already exists, so
     ``/v1/info`` reports ``needs_setup=false`` and ``_login`` works.
     """
+    yield from _build_accounts_app(
+        tmp_path, monkeypatch, init_admin_password="admin-pw-12345", db_uri=db_uri
+    )
+
+
+@pytest.fixture
+def accounts_app_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    """Keep the setup lockout check on a newly migrated database."""
     yield from _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
 
 
@@ -2101,19 +2113,19 @@ def test_setup_writes_loopback_cli_token(
     assert cli_auth.load_token(base_url) is not None
 
 
-def test_setup_409_once_an_admin_exists(accounts_app: TestClient) -> None:
+def test_setup_409_once_an_admin_exists(accounts_app_fresh: TestClient) -> None:
     """/auth/setup hard-locks the instant any account exists.
 
     This is the gate that stops the unauthenticated route from being
     used to escalate or add a second admin after first-run. The
-    ``accounts_app`` fixture pre-seeds an admin, so setup must 409.
+    ``accounts_app_fresh`` fixture pre-seeds an admin, so setup must 409.
     """
-    resp = accounts_app.post(
+    resp = accounts_app_fresh.post(
         "/auth/setup", json={"username": "mallory", "password": "mallory-pw-12345"}
     )
     assert resp.status_code == 409, resp.text
     # And no account was created by the rejected call.
-    assert accounts_app.get("/v1/info").json()["needs_setup"] is False
+    assert accounts_app_fresh.get("/v1/info").json()["needs_setup"] is False
 
 
 def test_setup_is_single_use(accounts_app_needs_setup: TestClient) -> None:
