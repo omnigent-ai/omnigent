@@ -5065,7 +5065,7 @@
             "title": "Scope"
           },
           "status": {
-            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, or `\"disabled\"`; other harness values pass through.",
+            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, `\"disabled\"`, or `\"enabled\"` (on, connection unknown); other harness values pass through.",
             "title": "Status",
             "type": "string"
           }
@@ -12316,7 +12316,7 @@
           },
           "partial": {
             "default": false,
-            "description": "`True` when `servers` lists only servers in a known non-default state, e.g. claude-native's disabled ones; an omitted server is then enabled with no known connection state, not unloaded.",
+            "description": "`True` when `servers` lists only some servers, e.g. claude-native's disabled ones and those it has already seen enabled; an omitted server is then enabled with no known connection state, not unloaded.",
             "title": "Partial",
             "type": "boolean"
           },

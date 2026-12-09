@@ -15,7 +15,7 @@ import { apiErrorFromResponse } from "@/lib/sessionsApi";
 export interface LiveMcpServer {
   /** The harness's name for it; plugin servers read `plugin:<plugin>:<server>`. */
   name: string;
-  /** `connected`, `failed`, `needs-auth`, `pending`, or `disabled`; others pass through. */
+  /** `connected`, `failed`, `needs-auth`, `pending`, `disabled`, or `enabled`; others pass through. */
   status: string;
   error?: string | null;
   scope?: string | null;
@@ -27,7 +27,7 @@ export interface SessionLiveMcpServers {
   reason?: "not_running" | "unsupported" | "unavailable" | null;
   detail?: string | null;
   servers: LiveMcpServer[];
-  /** Only disabled servers are listed; an omitted server is enabled, connection unknown. */
+  /** Only some servers are listed; an omitted one is enabled, connection unknown. */
   partial?: boolean;
   /** The harness can enable and disable servers in this session. */
   can_toggle?: boolean;
@@ -127,11 +127,13 @@ export function useSessionLiveMcpServers(sessionId: string | null, enabled: bool
 /**
  * Run one live MCP action per session and keep each session's last failure.
  * The response is the harness's snapshot, which replaces the cached read.
+ * The returned call, pending target and error are scoped to `sessionId`.
  */
 function useLiveMcpServerAction<
   Target extends LiveMcpTarget,
   Failure extends LiveMcpReconnectError,
 >(
+  sessionId: string | null,
   mutationKey: readonly string[],
   post: (target: Target) => Promise<SessionLiveMcpServers>,
   failure: (target: Target, message: string | null) => Failure,
@@ -172,18 +174,27 @@ function useLiveMcpServerAction<
     filters: { mutationKey, status: "pending" },
     select: (pending) => pending.state.variables as Target | undefined,
   });
-  const clearError = useCallback(
-    (sessionId: string | null) => {
-      if (sessionId !== null) setError(sessionId, null);
+  const run = useCallback(
+    (action: Omit<Target, "sessionId">) => {
+      if (sessionId !== null) mutate({ ...action, sessionId } as Target);
     },
-    [setError],
+    [mutate, sessionId],
   );
-  return { mutate, pendingTargets, errors, clearError };
+  const clearError = useCallback(() => {
+    if (sessionId !== null) setError(sessionId, null);
+  }, [setError, sessionId]);
+  return {
+    run,
+    pending: pendingTargets.find((target) => target?.sessionId === sessionId) ?? null,
+    error: (sessionId !== null && errors.get(sessionId)) || null,
+    clearError,
+  };
 }
 
 /** Reconnect one of the session harness's MCP servers; the panel shows the outcome. */
 export function useReconnectLiveMcpServer(sessionId: string | null) {
-  const action = useLiveMcpServerAction(
+  const { run, pending, error, clearError } = useLiveMcpServerAction(
+    sessionId,
     LIVE_MCP_RECONNECT_MUTATION_KEY,
     ({ sessionId: target, name }: LiveMcpTarget) =>
       postLiveMcpAction(target, "reconnect", { name }),
@@ -192,29 +203,14 @@ export function useReconnectLiveMcpServer(sessionId: string | null) {
       message: message ?? "Couldn’t reconnect. Try again.",
     }),
   );
-  const { mutate, clearError: clearSessionError } = action;
-  const reconnect = useCallback(
-    (name: string) => {
-      if (sessionId !== null) mutate({ sessionId, name });
-    },
-    [mutate, sessionId],
-  );
-  const clearError = useCallback(
-    () => clearSessionError(sessionId),
-    [clearSessionError, sessionId],
-  );
-  const pending = action.pendingTargets.find((target) => target?.sessionId === sessionId);
-  return {
-    reconnect,
-    reconnectingName: pending?.name ?? null,
-    error: (sessionId !== null && action.errors.get(sessionId)) || null,
-    clearError,
-  };
+  const reconnect = useCallback((name: string) => run({ name }), [run]);
+  return { reconnect, reconnectingName: pending?.name ?? null, error, clearError };
 }
 
 /** Enable or disable one of the session harness's MCP servers. */
 export function useSetLiveMcpServerEnabled(sessionId: string | null) {
-  const action = useLiveMcpServerAction(
+  const { run, pending, error, clearError } = useLiveMcpServerAction(
+    sessionId,
     LIVE_MCP_TOGGLE_MUTATION_KEY,
     ({ sessionId: target, name, enabled }: LiveMcpToggleTarget) =>
       postLiveMcpAction(target, "enabled", { name, enabled }),
@@ -224,22 +220,11 @@ export function useSetLiveMcpServerEnabled(sessionId: string | null) {
       message: message ?? "Couldn’t change it. Try again.",
     }),
   );
-  const { mutate, clearError: clearSessionError } = action;
-  const setEnabled = useCallback(
-    (name: string, enabled: boolean) => {
-      if (sessionId !== null) mutate({ sessionId, name, enabled });
-    },
-    [mutate, sessionId],
-  );
-  const clearError = useCallback(
-    () => clearSessionError(sessionId),
-    [clearSessionError, sessionId],
-  );
-  const pending = action.pendingTargets.find((target) => target?.sessionId === sessionId);
+  const setEnabled = useCallback((name: string, enabled: boolean) => run({ name, enabled }), [run]);
   return {
     setEnabled,
     pending: pending ? { name: pending.name, enabled: pending.enabled } : null,
-    error: (sessionId !== null && action.errors.get(sessionId)) || null,
+    error,
     clearError,
   };
 }

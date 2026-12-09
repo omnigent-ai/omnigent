@@ -14,13 +14,13 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from omnigent.harnesses.claude_native.bridge import (
     _read_json_file,
+    _transcript_timestamp,
     _write_json_file,
     claude_global_config_path,
-    count_transcript_lines,
     inject_slash_command,
     read_transcript_path,
 )
@@ -33,6 +33,8 @@ McpAction = Literal["enable", "disable", "reconnect"]
 MCP_LAUNCH_CONTEXT_FILE = "mcp-launch-context.json"
 _MAX_SERVER_NAME_LENGTH = 256
 _RESULT_POLL_S = 0.2
+# Tolerates Claude Code's timestamps lagging the runner's clock on the same host.
+_COMMAND_CLOCK_SKEW_S = 2.0
 
 
 class McpServerNameInvalid(ValueError):
@@ -144,7 +146,10 @@ def run_mcp_command(
     """
     validate_mcp_server_name(name)
     transcript_path = read_transcript_path(bridge_dir)
-    offset = count_transcript_lines(transcript_path) if transcript_path is not None else 0
+    # Without a known transcript (e.g. before Claude's first hook), a resumed
+    # session's older identical command is told apart by its timestamp instead.
+    offset = _transcript_size(transcript_path) if transcript_path is not None else 0
+    not_before = None if transcript_path is not None else time.time() - _COMMAND_CLOCK_SKEW_S
     inject_slash_command(
         bridge_dir,
         command=f"/mcp {action} {name}",
@@ -153,10 +158,11 @@ def run_mcp_command(
     )
     deadline = time.monotonic() + reply_timeout_s
     while True:
-        # Claude reports the transcript path once its first hook runs.
         transcript_path = transcript_path or read_transcript_path(bridge_dir)
         if transcript_path is not None:
-            reply = find_mcp_command_reply(transcript_path, f"{action} {name}", offset=offset)
+            reply = find_mcp_command_reply(
+                transcript_path, f"{action} {name}", offset=offset, not_before=not_before
+            )
             if reply is not None:
                 return reply
         if time.monotonic() >= deadline:
@@ -164,29 +170,47 @@ def run_mcp_command(
         time.sleep(_RESULT_POLL_S)
 
 
+def _transcript_size(transcript_path: Path) -> int:
+    try:
+        return transcript_path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
 def find_mcp_command_reply(
-    transcript_path: Path, arguments: str, *, offset: int
+    transcript_path: Path,
+    arguments: str,
+    *,
+    offset: int,
+    not_before: float | None = None,
 ) -> McpCommandReply | None:
-    """Find the reply to ``/mcp <arguments>`` recorded after line *offset*.
+    """Find the reply to ``/mcp <arguments>`` recorded after byte *offset*.
 
     :param transcript_path: Claude transcript JSONL path.
     :param arguments: The typed arguments, e.g. ``"disable docs"``.
-    :param offset: Transcript line count before the command was typed.
+    :param offset: Transcript size in bytes before the command was typed.
+    :param not_before: When set, ignore command records timestamped earlier,
+        as a Unix time, e.g. ``1779922393.2``.
     :returns: The reply, or ``None`` when it is not recorded yet.
     """
     try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()[offset:]
+        with transcript_path.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
     except FileNotFoundError:
         return None
     command_seen = False
-    for line in lines:
-        content = _record_text(line)
-        if content is None:
+    # Records end in ``\n`` only; ``str.splitlines`` would also split inside them.
+    for raw_line in data.split(b"\n"):
+        record = _record(raw_line)
+        content = None if record is None else _record_content(record)
+        if record is None or content is None:
             continue
         if not command_seen:
             command_seen = (
                 "<command-name>/mcp</command-name>" in content
                 and f"<command-args>{arguments}</command-args>" in content
+                and _recorded_since(record, not_before)
             )
             continue
         start = content.find("<local-command-stdout>")
@@ -196,13 +220,22 @@ def find_mcp_command_reply(
     return None
 
 
-def _record_text(line: str) -> str | None:
+def _record(raw_line: bytes) -> dict[str, Any] | None:
     try:
-        record = json.loads(line)
-    except json.JSONDecodeError:
+        record = json.loads(raw_line)
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not isinstance(record, dict):
-        return None
+    return record if isinstance(record, dict) else None
+
+
+def _recorded_since(record: dict[str, Any], not_before: float | None) -> bool:
+    if not_before is None:
+        return True
+    timestamp = _transcript_timestamp(record.get("timestamp"))
+    return timestamp is not None and timestamp >= not_before
+
+
+def _record_content(record: dict[str, Any]) -> str | None:
     # Idle local commands are ``user`` records; some versions write ``system`` ones.
     content = record.get("content")
     message = record.get("message")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -28,7 +29,8 @@ from tests.e2e_ui.chat.test_claude_skills_menu_terminal_parity import _host_comm
 _WORKING_SERVER = "docs"
 # Exits at startup, so Claude Code cannot connect it.
 _BROKEN_SERVER = "broken"
-_HOLD_MS = 1_500
+# Holds each state on screen for a recording; ordinary runs need only the waits.
+_HOLD_MS = 1_500 if os.environ.get("OMNIGENT_E2E_RECORD_DIR") else 0
 _STDIO_SERVER = """\
 from mcp.server.fastmcp import FastMCP
 

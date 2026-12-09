@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,14 +22,25 @@ from omnigent.harnesses.claude_native.mcp_controls import (
 )
 
 
-def _command_record(arguments: str, *, system: bool = False) -> dict[str, Any]:
+def _command_record(
+    arguments: str, *, system: bool = False, timestamp: str = "2026-05-27T22:53:13.245Z"
+) -> dict[str, Any]:
     content = (
         "<command-name>/mcp</command-name>\n            <command-message>mcp</command-message>\n"
         f"            <command-args>{arguments}</command-args>"
     )
     if system:
-        return {"type": "system", "subtype": "local_command", "content": content}
-    return {"type": "user", "message": {"role": "user", "content": content}}
+        return {
+            "type": "system",
+            "subtype": "local_command",
+            "content": content,
+            "timestamp": timestamp,
+        }
+    return {
+        "type": "user",
+        "message": {"role": "user", "content": content},
+        "timestamp": timestamp,
+    }
 
 
 def _stdout_record(text: str, *, system: bool = False) -> dict[str, Any]:
@@ -42,9 +54,10 @@ def _stdout_record(text: str, *, system: bool = False) -> dict[str, Any]:
 
 
 def _append(path: Path, *records: dict[str, Any]) -> None:
+    # Like Claude Code's JSON.stringify, keep non-ASCII text (e.g. U+2028) unescaped.
     with path.open("a", encoding="utf-8") as handle:
         for record in records:
-            handle.write(json.dumps(record) + "\n")
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 @pytest.mark.parametrize("system", [False, True], ids=["user-records", "system-records"])
@@ -54,10 +67,11 @@ def test_find_reply_matches_only_the_command_typed_after_the_offset(
     transcript = tmp_path / "session.jsonl"
     _append(
         transcript,
+        {"type": "user", "message": {"role": "user", "content": "line\u2028separator\x1cinside"}},
         _command_record("disable docs", system=system),
         _stdout_record('MCP server "docs" disabled', system=system),
     )
-    offset = 2
+    offset = transcript.stat().st_size
     assert find_mcp_command_reply(transcript, "disable docs", offset=offset) is None
 
     _append(
@@ -82,6 +96,29 @@ def test_find_reply_matches_only_the_command_typed_after_the_offset(
         False,
     )
     assert find_mcp_command_reply(tmp_path / "missing.jsonl", "disable docs", offset=0) is None
+
+
+def test_find_reply_without_a_baseline_ignores_commands_recorded_before_it_was_typed(
+    tmp_path: Path,
+) -> None:
+    transcript = tmp_path / "session.jsonl"
+    _append(
+        transcript,
+        _command_record("disable docs", timestamp="2026-05-27T22:50:00.000Z"),
+        _stdout_record('MCP server "docs" disabled'),
+    )
+    typed_at = 1779922393.0  # 2026-05-27T22:53:13Z
+    assert (
+        find_mcp_command_reply(transcript, "disable docs", offset=0, not_before=typed_at) is None
+    )
+
+    _append(
+        transcript,
+        _command_record("disable docs", timestamp="2026-05-27T22:53:13.500Z"),
+        _stdout_record('MCP server "docs" not found'),
+    )
+    reply = find_mcp_command_reply(transcript, "disable docs", offset=0, not_before=typed_at)
+    assert reply is not None and reply.unknown_server
 
 
 @pytest.mark.parametrize("name", ["", " docs", "docs ", "do\ncs", "do\x1bcs", "x" * 257])
@@ -216,3 +253,38 @@ def test_run_mcp_command_without_a_recorded_reply_is_unconfirmed(
     with pytest.raises(McpServerNameInvalid):
         run_mcp_command(bridge_dir, "disable", "do\ncs", reply_timeout_s=0.05, ready_timeout_s=1.0)
     assert typed == ["/mcp disable docs"]
+
+
+def test_run_mcp_command_on_a_transcript_reported_late_skips_its_older_identical_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    transcript = tmp_path / "resumed.jsonl"
+    _append(transcript, _command_record("disable docs"), _stdout_record("from an earlier run"))
+    fresh_timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+    def fake_inject(_target: Path, **_kwargs: Any) -> None:
+        # Claude's first hook reports the resumed transcript only after the command is typed.
+        (bridge_dir / "state.json").write_text(json.dumps({"transcript_path": str(transcript)}))
+
+    monkeypatch.setattr(mcp_controls, "inject_slash_command", fake_inject)
+    monkeypatch.setattr(mcp_controls, "_RESULT_POLL_S", 0.01)
+    with pytest.raises(McpCommandUnconfirmed):
+        run_mcp_command(bridge_dir, "disable", "docs", reply_timeout_s=0.05, ready_timeout_s=1.0)
+
+    (bridge_dir / "state.json").unlink()
+
+    def fake_inject_with_reply(target: Path, **kwargs: Any) -> None:
+        fake_inject(target, **kwargs)
+        _append(
+            transcript,
+            _command_record("disable docs", timestamp=fresh_timestamp),
+            _stdout_record('MCP server "docs" disabled'),
+        )
+
+    monkeypatch.setattr(mcp_controls, "inject_slash_command", fake_inject_with_reply)
+    reply = run_mcp_command(
+        bridge_dir, "disable", "docs", reply_timeout_s=2.0, ready_timeout_s=1.0
+    )
+    assert reply.text == 'MCP server "docs" disabled'

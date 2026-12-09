@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import weakref
 from collections.abc import Callable
 from pathlib import Path
@@ -26,9 +25,8 @@ from omnigent.runner.native import (
     _claude_native_bridge_id_for_session,
     _readvertise_live_claude_tmux_target,
 )
+from omnigent.runner.native_controls import _claude_pane_blocked_detail, _claude_waits_on_person
 from omnigent.runner.resource_registry import SessionResourceRegistry
-
-_logger = logging.getLogger("omnigent.runner.app")
 
 CLAUDE_NATIVE_HARNESS = "claude-native"
 # Under the server's 70 s forward timeout; a reconnect waits on the server's own connect.
@@ -63,6 +61,9 @@ class ClaudeNativeMcpControls:
         self._server_client = server_client
         # Weak values drop idle sessions, so a holder must keep its lock in a local.
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # Servers this session has listed or confirmed, kept after they are re-enabled
+        # because the host inventory omits project servers.
+        self._known_servers: dict[str, set[str]] = {}
 
     def handles(self, session_id: str) -> bool:
         return self._session_harness_name(session_id) == CLAUDE_NATIVE_HARNESS
@@ -70,8 +71,9 @@ class ClaudeNativeMcpControls:
     async def status(self, session_id: str) -> Response:
         bridge_dir = await self._live_bridge_dir(session_id)
         if bridge_dir is None:
+            self._known_servers.pop(session_id, None)
             return JSONResponse({"running": False, "servers": []})
-        return await self._snapshot(bridge_dir)
+        return await self._snapshot(session_id, bridge_dir)
 
     async def reconnect(self, session_id: str, name: str) -> Response:
         return await self._run(session_id, "reconnect", name)
@@ -110,31 +112,44 @@ class ClaudeNativeMcpControls:
             except McpCommandUnconfirmed:
                 reply = None
             except (RuntimeError, ValueError, OSError) as exc:
+                safe_detail = _client_safe_error_detail(
+                    exc, context=f"claude-native /mcp {action}"
+                )
                 return JSONResponse(
                     {
                         "error": f"mcp_{action}_failed",
-                        "detail": _client_safe_error_detail(
-                            exc, context=f"claude-native /mcp {action}"
-                        ),
+                        "detail": _claude_pane_blocked_detail(exc, retry="try again")
+                        or safe_detail,
+                        **({"waiting_on_person": True} if _claude_waits_on_person(exc) else {}),
                     },
                     status_code=503,
                 )
-            return await self._answer(bridge_dir, action, name, reply)
+            return await self._answer(session_id, bridge_dir, action, name, reply)
 
     async def _answer(
-        self, bridge_dir: Path, action: McpAction, name: str, reply: McpCommandReply | None
+        self,
+        session_id: str,
+        bridge_dir: Path,
+        action: McpAction,
+        name: str,
+        reply: McpCommandReply | None,
     ) -> Response:
+        known = self._known_servers.setdefault(session_id, set())
         if reply is not None and reply.unknown_server:
+            known.discard(name)
             return JSONResponse({"error": "mcp_server_unknown"}, status_code=404)
+        if reply is not None:
+            known.add(name)
         if action == "reconnect":
             if reply is None:
                 return JSONResponse({"error": "mcp_reconnect_timeout"}, status_code=504)
             refusal = None if reply.reconnected else reply.text or "Reconnect failed."
-            return await self._snapshot(bridge_dir, reconnect_error=refusal)
+            return await self._snapshot(session_id, bridge_dir, reconnect_error=refusal)
         disabled = await asyncio.to_thread(read_disabled_mcp_servers, bridge_dir)
         # The saved choice is the outcome; the reply only explains a refusal.
         if disabled is not None and (name in disabled) == (action == "disable"):
-            return _snapshot_response(disabled)
+            known.add(name)
+            return _snapshot_response(disabled, known)
         if reply is None:
             return JSONResponse({"error": f"mcp_{action}_timeout"}, status_code=504)
         return JSONResponse(
@@ -142,14 +157,18 @@ class ClaudeNativeMcpControls:
             status_code=502,
         )
 
-    async def _snapshot(self, bridge_dir: Path, *, reconnect_error: str | None = None) -> Response:
+    async def _snapshot(
+        self, session_id: str, bridge_dir: Path, *, reconnect_error: str | None = None
+    ) -> Response:
         disabled = await asyncio.to_thread(read_disabled_mcp_servers, bridge_dir)
         if disabled is None:
             body: dict[str, Any] = {"running": True, "servers": [], "status_unavailable": True}
             if reconnect_error is not None:
                 body["reconnect_error"] = reconnect_error
             return JSONResponse(body)
-        return _snapshot_response(disabled, reconnect_error=reconnect_error)
+        known = self._known_servers.setdefault(session_id, set())
+        known |= disabled
+        return _snapshot_response(disabled, known, reconnect_error=reconnect_error)
 
     async def _live_bridge_dir(self, session_id: str) -> Path | None:
         """Return the session's bridge directory when its Claude pane is alive, else ``None``."""
@@ -178,15 +197,18 @@ class ClaudeNativeMcpControls:
 
 
 def _snapshot_response(
-    disabled: frozenset[str], *, reconnect_error: str | None = None
+    disabled: frozenset[str], known: set[str], *, reconnect_error: str | None = None
 ) -> JSONResponse:
-    # Claude Code reports no connection state outside its menu, so only the
-    # disabled servers are listed and every other server it loaded is on.
+    # Claude Code reports no connection state outside its menu, so the answer lists
+    # disabled and already-seen servers, and every omitted server it loaded is on.
     body: dict[str, Any] = {
         "running": True,
         "partial": True,
         "can_toggle": True,
-        "servers": [{"name": name, "status": "disabled"} for name in sorted(disabled)],
+        "servers": [
+            {"name": name, "status": "disabled" if name in disabled else "enabled"}
+            for name in sorted(known | disabled)
+        ],
     }
     if reconnect_error is not None:
         body["reconnect_error"] = reconnect_error

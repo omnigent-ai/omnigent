@@ -721,6 +721,19 @@ describe("/mcp panel connection state", () => {
       within(screen.getByTestId("mcp-server-row-search")).getByRole("alert"),
     ).toHaveTextContent("Enable failed: Wait until it is idle.");
     expect(within(screen.getByTestId("mcp-server-row-docs")).queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("mcp-toggle-error")).toBeNull();
+
+    // A refusal that leaves the session without live rows still shows for the panel.
+    rerender(
+      panel({
+        mcpServers: [],
+        mcpToggleError: { name: "docs", enabled: false, message: "The agent is not running." },
+      }),
+    );
+    expect(screen.getByTestId("mcp-toggle-error")).toHaveTextContent(
+      "Disabling docs failed: The agent is not running.",
+    );
+    expect(screen.queryByText("No MCP servers enabled for this session.")).toBeNull();
   });
 
   it("offers no Reconnect or Disable to a read-only viewer", () => {

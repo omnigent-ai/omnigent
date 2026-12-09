@@ -6172,6 +6172,30 @@ describe("Composer MCP status command", () => {
     fireEvent.click(screen.getByTestId("mcp-reconnect-docs"));
     expect(reconnect).toHaveBeenCalledWith("docs");
 
+    // The host inventory omits project servers, so the enabled answer keeps project-db's row.
+    fireEvent.click(screen.getByTestId("mcp-toggle-project-db"));
+    expect(setEnabled).toHaveBeenCalledWith("project-db", true);
+    liveMcpQueryMock.mockReturnValue({
+      data: {
+        live: true,
+        partial: true,
+        can_toggle: true,
+        servers: [
+          { name: "plugin:tools:search", status: "disabled" },
+          { name: "project-db", status: "enabled" },
+        ],
+      },
+      isError: false,
+    });
+    rerender(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [] })} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("mcp-live-status-project-db")).toHaveTextContent("Enabled");
+    expect(screen.getByTestId("mcp-toggle-project-db")).toHaveTextContent("Disable");
+    expect(screen.getByTestId("mcp-reconnect-project-db")).toBeInTheDocument();
+
     // Without the harness's toggle support the rows show state but offer no switch.
     liveMcpQueryMock.mockReturnValue({
       data: { ...liveMcpQueryMock().data!, can_toggle: false },

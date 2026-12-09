@@ -134,11 +134,12 @@ def _claude_waits_on_person(exc: BaseException) -> bool:
     return isinstance(exc, ClaudeSignInPending | ClaudeTerminalDialog | ClaudeUserPromptPending)
 
 
-def _claude_model_change_blocked_detail(exc: BaseException) -> str | None:
+def _claude_pane_blocked_detail(exc: BaseException, *, retry: str) -> str | None:
     """
-    Return a model-switch next step when the terminal is waiting on the person, else ``None``.
+    Return a next step when the terminal is waiting on the person, else ``None``.
 
-    :param exc: The exception the prompt wait or ``/model`` injection raised.
+    :param exc: The exception the prompt wait or command injection raised.
+    :param retry: What the person does once the pane is free, e.g. ``"switch models again"``.
     :returns: Client-facing detail ending with the pane tail the bridge
         captured, or ``None`` for failures with no person-actionable cause.
     """
@@ -153,24 +154,23 @@ def _claude_model_change_blocked_detail(exc: BaseException) -> str | None:
 
     if isinstance(exc, ClaudeSignInPending):
         # The bridge's remediation targets the chat card's live link, which this reply lacks.
-        return f"{exc.title}. Finish the sign-in in the terminal, then switch models again."
+        return f"{exc.title}. Finish the sign-in in the terminal, then {retry}."
     if isinstance(exc, ClaudeUserPromptPending):
         next_step = (
-            "Claude is waiting for an answer to a question or prompt. "
-            "Answer it, then switch models again."
+            f"Claude is waiting for an answer to a question or prompt. Answer it, then {retry}."
         )
     elif isinstance(exc, ClaudeTerminalDialog):
         next_step = (
             "Claude Code's terminal is showing a prompt or dialog. Open the terminal, "
-            "answer or dismiss it, then switch models again."
+            f"answer or dismiss it, then {retry}."
         )
     elif isinstance(exc, ClaudeTerminalExited):
-        next_step = "The Claude Code terminal has exited. Relaunch it, then switch models again."
+        next_step = f"The Claude Code terminal has exited. Relaunch it, then {retry}."
     elif isinstance(exc, ClaudePromptTimeout):
         # Also raised for a slow boot or a startup crash, so hint rather than prescribe.
         next_step = (
             "Claude Code's input box never appeared. It may still be starting, or waiting "
-            "on a prompt such as a password. Check the terminal, then switch models again."
+            f"on a prompt such as a password. Check the terminal, then {retry}."
         )
     else:
         return None
@@ -1513,7 +1513,8 @@ def build_native_controls(
                 status_code=503,
                 content={
                     "error": "claude_native_model_failed",
-                    "detail": _claude_model_change_blocked_detail(exc) or safe_detail,
+                    "detail": _claude_pane_blocked_detail(exc, retry="switch models again")
+                    or safe_detail,
                     **({"waiting_on_person": True} if _claude_waits_on_person(exc) else {}),
                 },
             )

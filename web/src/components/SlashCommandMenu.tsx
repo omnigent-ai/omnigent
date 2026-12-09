@@ -360,6 +360,9 @@ function McpReconnectAction({
   );
 }
 
+const MCP_DISABLE_LABELS = { idle: "Disable", pending: "Disabling…" };
+const MCP_ENABLE_LABELS = { idle: "Enable", pending: "Enabling…" };
+
 function McpToggleAction({
   liveName,
   name,
@@ -376,7 +379,8 @@ function McpToggleAction({
   disabled: boolean;
   onSetEnabled: (liveName: string, enabled: boolean) => void;
 }) {
-  const label = enabled ? (toggling ? "Disabling…" : "Disable") : toggling ? "Enabling…" : "Enable";
+  const labels = enabled ? MCP_DISABLE_LABELS : MCP_ENABLE_LABELS;
+  const label = toggling ? labels.pending : labels.idle;
   return (
     <button
       type="button"
@@ -471,14 +475,14 @@ function McpServerRows({
   toggleError,
 }: McpServerRowsProps) {
   // The harness takes one control command at a time.
-  const actionPending = Boolean(reconnectingName) || toggling != null;
+  const actionPending = Boolean(reconnectingName) || Boolean(toggling);
   // With live status unavailable no row carries the harness's name, so the
   // refusal shows for the panel rather than being lost.
-  const unmatchedReconnectError =
-    reconnectError && !servers?.some((server) => server.liveName === reconnectError.name)
-      ? reconnectError
-      : null;
-  if (!servers?.length && !status && !unmatchedReconnectError) {
+  const unmatched = <Failure extends { name: string }>(failure: Failure | null | undefined) =>
+    failure && !servers?.some((server) => server.liveName === failure.name) ? failure : null;
+  const unmatchedReconnectError = unmatched(reconnectError);
+  const unmatchedToggleError = unmatched(toggleError);
+  if (!servers?.length && !status && !unmatchedReconnectError && !unmatchedToggleError) {
     return (
       <div role="status" className="px-2 py-2 text-ui text-muted-foreground">
         No MCP servers enabled for this session.
@@ -594,6 +598,16 @@ function McpServerRows({
           className="break-words px-2 py-1 text-xs leading-4 text-destructive"
         >
           Reconnecting {unmatchedReconnectError.name} failed: {unmatchedReconnectError.message}
+        </div>
+      )}
+      {unmatchedToggleError && (
+        <div
+          role="alert"
+          data-testid="mcp-toggle-error"
+          className="break-words px-2 py-1 text-xs leading-4 text-destructive"
+        >
+          {unmatchedToggleError.enabled ? "Enabling" : "Disabling"} {unmatchedToggleError.name}{" "}
+          failed: {unmatchedToggleError.message}
         </div>
       )}
       {status && (
