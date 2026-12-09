@@ -5034,6 +5034,11 @@ class _CodexAppServerSession:
                 {"id": message["id"], "error": {"code": -32602, "message": str(exc)}}
             )
             return
+        if not request.is_blocking:
+            # Waiting on an optional question's card would stop this loop reading the turn.
+            body = request.build_response(ElicitationResult(action="decline"))
+            await self._send_message({"id": request.request_id, "result": body})
+            return
         result = await self.elicitation_handler(f"elicit_{secrets.token_hex(16)}", request.params)
         try:
             body = request.build_response(result)
