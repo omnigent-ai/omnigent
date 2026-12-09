@@ -651,3 +651,19 @@ async def test_disconnect_during_failed_send_leaves_no_unretrieved_future_error(
     await asyncio.sleep(0)
     assert dispatcher._pending == {}
     assert not reported
+
+
+async def test_tunnel_connection_numbers_each_open_connection() -> None:
+    dispatcher = RunnerEventDispatcher()
+
+    async def send(_text: str) -> None:
+        return None
+
+    assert dispatcher.tunnel_connection is None
+    dispatcher.connected(send)
+    dispatcher.ready(send)
+    assert dispatcher.tunnel_connection == 1
+    dispatcher.disconnected()
+    assert dispatcher.tunnel_connection is None
+    dispatcher.connected(send)
+    assert dispatcher.tunnel_connection == 2

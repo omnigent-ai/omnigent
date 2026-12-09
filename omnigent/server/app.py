@@ -2434,7 +2434,10 @@ def create_app(
             )
 
     from omnigent.runner.routing import RunnerRouter
-    from omnigent.runner.transports.ws_tunnel.frames import RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON,
+        RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+    )
     from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
     from omnigent.server.host_registry import HostRegistry, RunnerExitReports
     from omnigent.server.routes._host_launch import configure_host_sharding
@@ -5377,6 +5380,7 @@ def create_app(
         reference_stamp: int | None,
         *,
         idle_shutdown: bool = False,
+        credentials_rejected: bool = False,
         evidence: DisconnectEvidence | None = None,
     ) -> None:
         """Reconcile a dropped runner's sessions once the liveness lease expires.
@@ -5414,6 +5418,10 @@ def create_app(
         :param idle_shutdown: Whether the runner closed with
             ``RUNNER_IDLE_SHUTDOWN_CLOSE_REASON``. Its idle watchdog found no
             active work, so a stale mid-turn status is settled like a Stop.
+        :param credentials_rejected: Whether the runner closed with
+            ``RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON``. It is exiting and
+            cannot return until its host signs in again, so its turns fail at
+            once with sign-in steps instead of waiting for it.
         """
         from omnigent.server.routes.sessions import (
             HOST_OFFLINE_HOLD_S,
@@ -5430,7 +5438,7 @@ def create_app(
         # registry check, matching the sleep(0) behavior tests pin.
         interrupted_at = reference_stamp if reference_stamp is not None else int(time.time())
         reconnected = await tunnel_registry.wait_for_runner(
-            runner_id, timeout_s=RUNNER_DISCONNECT_GRACE_S
+            runner_id, timeout_s=0.0 if credentials_rejected else RUNNER_DISCONNECT_GRACE_S
         )
         if shutdown_state.server_shutting_down():
             _logger.info(
@@ -5485,8 +5493,39 @@ def create_app(
             code="runner_disconnected",
             message="Runner disconnected unexpectedly.",
         )
+        if credentials_rejected:
+            from omnigent.cli_invocation import cli_invocation
+            from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
+
+            cause = "The server kept rejecting the credentials of this session's runner."
+            remediation = (
+                f"Run `{cli_invocation()} login <server-url>` with this server's URL "
+                "on the host, then resume the session."
+            )
+            error = ErrorDetail(
+                code=RUNNER_PROCESS_CRASH,
+                message=f"The host's sign-in expired. {cause} {remediation}",
+                title="The host's sign-in expired",
+                cause=cause,
+                remediation=remediation,
+            )
+            if host_session_recoverer is not None:
+                # Recovery could not run the turn either until the host signs in again.
+                for conv in affected:
+                    try:
+                        await asyncio.to_thread(
+                            host_session_recoverer.stop_recovery, conv, only_pending=True
+                        )
+                    except Exception:
+                        _logger.warning(
+                            "Cannot stop host recovery for session %s", conv.id, exc_info=True
+                        )
         hold_started = time.monotonic()
-        held = None if idle_shutdown else await _hold_for_offline_host(runner_id, affected)
+        held = (
+            None
+            if idle_shutdown or credentials_rejected
+            else await _hold_for_offline_host(runner_id, affected)
+        )
         hold = held.outcome if held is not None else None
         hold_s = None if hold is None else time.monotonic() - hold_started
         relaunch_host_id: str | None = None
@@ -5882,6 +5921,9 @@ def create_app(
         from omnigent.server.routes.sessions import _note_runner_idle_shutdown
 
         idle_shutdown = connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+        credentials_rejected = (
+            connection.peer_close_reason == RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON
+        )
         _logger.info(
             "Runner disconnected",
             extra=debug_event(
@@ -5919,6 +5961,7 @@ def create_app(
                 runner_id,
                 reference_stamp,
                 idle_shutdown=idle_shutdown,
+                credentials_rejected=credentials_rejected,
                 evidence=DisconnectEvidence.from_session(connection),
             ),
             name=f"runner-disconnect-grace-{runner_id}",
