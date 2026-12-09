@@ -145,7 +145,7 @@ def test_a_space_tab_left_for_another_tab_comes_back_as_it_was(
 ) -> None:
     base = tabs_spaces_server
     name = f"Kept board {secrets.token_hex(3)}"
-    _space_id, session_id = kept_page_space(base, name)
+    space_id, session_id = kept_page_space(base, name)
     page.set_viewport_size(_DESKTOP)
 
     page.goto(f"{base}/c/{session_id}")
@@ -163,6 +163,22 @@ def test_a_space_tab_left_for_another_tab_comes_back_as_it_was(
     expect(parked_space_frames(page)).to_have_count(1, timeout=_UI_MS)
 
     tab.click()
+    expect(space_frame(page).get_by_label("Draft")).to_have_value(
+        "half written thought", timeout=_UI_MS
+    )
+    expect(space_frame(page).locator("#loaded")).to_have_text(first_load)
+    expect(parked_space_frames(page)).to_have_count(0)
+
+    # Another page takes the whole sidebar away, and the frame is kept the same way.
+    page.get_by_test_id("spaces-nav").click()
+    expect(page.get_by_test_id("spaces-list")).to_be_visible(timeout=_UI_MS)
+    expect(parked_space_frames(page)).to_have_count(1, timeout=_UI_MS)
+
+    # Back from the Spaces list, where it opens full screen: the same page, with the draft.
+    page.get_by_test_id("spaces-list").get_by_test_id("space-row").filter(
+        has_text=name
+    ).get_by_role("button", name=f"Open {name}").click()
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
     expect(space_frame(page).get_by_label("Draft")).to_have_value(
         "half written thought", timeout=_UI_MS
     )

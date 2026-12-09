@@ -63,9 +63,9 @@ def test_a_space_left_for_another_page_comes_back_as_it_was_and_asks_nothing_mea
     expect(page.get_by_test_id("spaces-list")).to_be_visible(timeout=_UI_MS)
     expect(parked_space_frames(page)).to_have_count(1, timeout=_UI_MS)
     # A poll already on its way may still land; after that the page asks the server nothing.
-    page.wait_for_timeout(1_500)
+    page.wait_for_timeout(1_500)  # custom-lint: disable=sleep-then-assert -- settles first
     polls_before = len(polls)
-    page.wait_for_timeout(_QUIET_MS)
+    page.wait_for_timeout(_QUIET_MS)  # custom-lint: disable=sleep-then-assert -- absence
     assert len(polls) == polls_before, polls[polls_before:]
 
     # Back from the Spaces list: the same page, with the draft, polling again.
