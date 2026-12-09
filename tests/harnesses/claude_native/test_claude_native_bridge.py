@@ -19174,7 +19174,7 @@ def test_tool_call_timeout_follows_requested_timeout(
 async def test_budget_follows_requested_timeout(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A relay timeout yields with budget needs to follow the requested timeout."""
+    """A call that asks for a longer timeout outlives the default budget."""
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_MAX_TIMEOUT_S", 1.0)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_MARGIN_S", 0.0)

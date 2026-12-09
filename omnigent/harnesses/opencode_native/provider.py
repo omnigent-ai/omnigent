@@ -456,8 +456,8 @@ def build_opencode_omnigent_mcp_server(
         "command": [command, *args],
         # Relay tools keep their names so each call raises its own permission.asked.
         "codemode": False,
-        # Execution deadline in ms: longer than the bridge's outer relay hop so the
-        # relay's own timeout error arrives before opencode kills the call.
+        # Execution deadline in ms: longer than the relay's largest per-call budget
+        # so the relay's own timeout error arrives before opencode kills the call.
         "timeout": {"execution": int((_TOOL_CALL_MAX_TIMEOUT_S + 30.0) * 1000)},
     }
     env_value = server.get("env")

@@ -35,7 +35,7 @@ from omnigent.harnesses.opencode_native.provider import (
 
 # ---------------------------------------------------------------------------
 # Facet 1: build_opencode_omnigent_mcp_server must emit a timeout large enough
-# to cover the relay's own _TOOL_CALL_MAX__TIMEOUT_S budget (300 s).
+# to cover the relay's own _TOOL_CALL_MAX__TIMEOUT_S budget (1800 s).
 # ---------------------------------------------------------------------------
 
 

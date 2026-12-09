@@ -324,7 +324,7 @@ _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
 # Default ceiling, Active dispatch budget; each call excludes its own bounded
 # approval waits.
 _TOOL_CALL_TIMEOUT_S = 300.0
-# Hard cap n the per-call timeout ceiling
+# Hard cap on the per-call timeout ceiling
 _TOOL_CALL_MAX_TIMEOUT_S = 1800.0
 # Margin added to a requested tool timeout
 _TOOL_CALL_TIMEOUT_MARGIN_S = 15.0
@@ -343,7 +343,7 @@ def _tool_call_timeout_s(arguments: _JsonObject) -> float:
     If a tool takes a timeout, we add a margin here, else we just give a
     default timeout.
 
-    :para arguments: Decoded tool arguments
+    :param arguments: Decoded tool arguments
     :returns: Seconds to wait for the dispatch
     """
     requested = arguments.get("timeout")
