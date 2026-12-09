@@ -3956,9 +3956,11 @@ def test_reap_orphaned_terminals_reaps_only_dead_owner_dirs(
     assert unmarked_dir.exists()
 
 
+@pytest.mark.parametrize("socket_parent", [".", "control"], ids=["legacy", "isolated"])
 def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    socket_parent: str,
 ) -> None:
     """
     A dead-owner instance with a socket gets ``tmux kill-server``.
@@ -3986,7 +3988,8 @@ def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
         SimpleNamespace(run=_record_run, TimeoutExpired=TimeoutError),
     )
     dead_dir = _write_instance_dir(tmp_path, "omnigent-terminal-dead2", _dead_pid())
-    socket_path = dead_dir / "tmux.sock"
+    socket_path = dead_dir / socket_parent / "tmux.sock"
+    socket_path.parent.mkdir(exist_ok=True)
     socket_path.touch()
 
     reaped = terminal_mod.reap_orphaned_terminals()
@@ -4087,28 +4090,27 @@ def test_reap_orphaned_terminals_logs_reap_when_socket_is_already_gone(
     sys.platform not in ("linux", "darwin"),
     reason="sandbox backends only resolve on Linux (bwrap) or macOS (seatbelt)",
 )
+@pytest.mark.parametrize("symlinked_tools", [False, True], ids=["system-bin", "symlinked-bin"])
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is unavailable")
 def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_writable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    symlinked_tools: bool,
 ) -> None:
-    """
-    A sandboxed terminal keeps its ``private_dir`` writable yet denies
-    the pane access to the tmux control socket inside it.
-
-    The socket must stay at ``private_dir/tmux.sock`` so the
-    orphan-reaper (which kills ``<instance-dir>/tmux.sock``) still
-    works, and ``private_dir`` must remain a write root so a forked
-    workspace is usable. The escape is closed instead by adding the
-    socket to ``deny_unix_socket_paths`` — bwrap masks it with
-    /dev/null and seatbelt emits a unix-socket deny. We assert all
-    three facts on the resolved policy at once because they are
-    co-dependent: dropping any one re-opens the escape or breaks
-    usability.
-    """
-    import shutil
-
-    # Construction enforces tmux compatibility but does not launch tmux.
-    monkeypatch.setattr(terminal_mod, "_require_supported_tmux", lambda: None)
+    """Guard socket isolation and resolved tool grants without hiding writable terminal state."""
+    tool_bin = tmp_path / "bin"
+    tool_bin.mkdir()
+    real_bin = tmp_path / "runtime"
+    real_bin.mkdir()
+    executable_paths = []
+    for tool in ("git", "gh", "claude", "codex"):
+        executable = (real_bin if symlinked_tools else tool_bin) / tool
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        if symlinked_tools:
+            (tool_bin / tool).symlink_to(executable)
+        executable_paths.append(executable)
+    monkeypatch.setenv("PATH", f"{tool_bin}{os.pathsep}{os.environ['PATH']}")
 
     backend_type = "linux_bwrap" if sys.platform == "linux" else "darwin_seatbelt"
     spec = TerminalEnvSpec(
@@ -4123,10 +4125,12 @@ def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_wr
     result = create_terminal_instance(name="bash", session_key="s1", spec=spec)
     instance = result.instance
     try:
-        assert instance.socket_path.parent == instance.private_dir, (
-            "socket must live inside private_dir so reap_orphaned_terminals "
-            "(which kills <instance-dir>/tmux.sock) can still reach it"
+        expected_socket_dir = (
+            instance.private_dir / "control"
+            if backend_type == "linux_bwrap"
+            else instance.private_dir
         )
+        assert instance.socket_path.parent == expected_socket_dir
         policy = instance.sandbox_policy
         assert policy is not None and policy.active, "expected an active sandbox policy"
 
@@ -4142,6 +4146,13 @@ def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_wr
             "private_dir dropped from write roots — a forked workspace would "
             "become read-only inside the pane"
         )
+        if backend_type == "linux_bwrap":
+            assert policy.mask_paths is not None
+            assert expected_socket_dir in policy.mask_paths
+            assert policy.read_roots is not None
+            assert set(executable_paths).issubset(policy.read_roots)
+            assert tool_bin not in policy.read_roots
+            assert real_bin not in policy.read_roots
     finally:
         shutil.rmtree(instance.private_dir, ignore_errors=True)
 
