@@ -971,7 +971,7 @@ def test_files_hides_git_ignored_folders_where_other_folders_rules_are_slow_to_r
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
     _open_app(page, sidebar, "Files")
     page.get_by_role("button", name="Full screen", exact=True).click()
-    # The listing waits for the ignore check, which gives up after 10 seconds.
+    # An ignore check reading every folder's rules would block on the FIFO and list `build`.
     expect(sidebar.get_by_role("treeitem", name="docs", exact=True)).to_be_visible(timeout=30_000)
     for scheme in ("light", "dark"):
         page.emulate_media(color_scheme=scheme)
