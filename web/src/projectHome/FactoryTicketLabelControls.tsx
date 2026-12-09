@@ -28,7 +28,7 @@ import {
 } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience } from "./factoryTicketDecision";
+import { askAudience, askNeedsViewer } from "./factoryTicketDecision";
 import {
   ASSIGNEE_LABEL,
   NEEDS_HUMAN_LABEL,
@@ -63,9 +63,9 @@ function needsChip(
   viewerId: string | null,
 ): { text: string; mine: boolean } {
   if (!ask) return { text: "Needs a person", mine: false };
+  if (askNeedsViewer(ask, viewerId)) return { text: "Needs you", mine: true };
   const audience = askAudience(ask, viewerId);
-  if (audience.kind === "you") return { text: "Needs you", mine: true };
-  if (audience.kind === "none") return { text: "Needs a person", mine: false };
+  if (audience.kind !== "others") return { text: "Needs a person", mine: false };
   const [first, ...rest] = audience.names;
   return { text: rest.length ? `Needs ${first} +${rest.length}` : `Needs ${first}`, mine: false };
 }
@@ -151,6 +151,19 @@ export function TicketLabelChips({
   );
 }
 
+const stopAtTooltip = (event: { stopPropagation: () => void }) => event.stopPropagation();
+
+/**
+ * A card tooltip's content is portaled, but its React events still bubble to the card: these
+ * keep a click from opening the ticket and a press from starting a drag.
+ */
+export const CARD_TOOLTIP_GUARDS = {
+  onPointerDown: stopAtTooltip,
+  onMouseDown: stopAtTooltip,
+  onTouchStart: stopAtTooltip,
+  onClick: stopAtTooltip,
+};
+
 /** Each provider keeps an open tooltip from blocking a neighboring label's hover. */
 function CompactLabel({
   label,
@@ -183,10 +196,7 @@ function CompactLabel({
         </TooltipTrigger>
         <TooltipContent
           className="max-w-72 whitespace-pre-wrap wrap-anywhere"
-          onPointerDown={(event) => event.stopPropagation()}
-          onMouseDown={(event) => event.stopPropagation()}
-          onTouchStart={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
+          {...CARD_TOOLTIP_GUARDS}
         >
           {text}
         </TooltipContent>
