@@ -73,6 +73,17 @@ describe("the page's rate-limit window", () => {
     expect(rateLimitWaitMs()).toBe(stretched(2 * RATE_LIMIT_BASE_MS));
   });
 
+  it("keeps growing the wait when every 429 asks for only a second", () => {
+    // The platform proxy's 429 says `Retry-After: 1` however long its limit lasts.
+    const waits: number[] = [];
+    for (let refusal = 0; refusal < 6; refusal += 1) {
+      vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
+      noteRateLimited(1_000);
+      waits.push(rateLimitWaitMs());
+    }
+    expect(waits).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000].map(stretched));
+  });
+
   it("starts the backoff over after a success", () => {
     noteRateLimited(null);
     vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
@@ -97,8 +108,7 @@ describe("the page's rate-limit window", () => {
       observeServerResponse(async () =>
         Promise.resolve(new Response('{"error_code":"REQUEST_LIMIT_EXCEEDED"}', { status: 429 })),
       );
-    await platform429();
-    vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
+    // Refused again after the first window passed: the backoff has doubled.
     await platform429();
     expect(rateLimitWaitMs()).toBe(stretched(2 * RATE_LIMIT_BASE_MS));
 

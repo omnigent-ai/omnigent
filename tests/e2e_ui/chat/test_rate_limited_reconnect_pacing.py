@@ -7,8 +7,9 @@ time each retry from the browser's side:
 
 - With a ``Retry-After`` (the server's own limits), no stream reopen or panel
   retry comes sooner than the server asked.
-- Without one (the platform proxy's 429 carries none), the waits keep growing
-  past the reconnect backoff's 5 s cap instead of retrying at that cap forever.
+- Under a platform proxy's 429, which carries no hint or only ``Retry-After: 1``,
+  the waits keep growing past the reconnect backoff's 5 s cap instead of
+  retrying at that cap, or every second, forever.
 - A session-updates socket closed with 1013 and a ``retry_after_s`` reason
   waits that long before it reconnects.
 """
@@ -22,6 +23,7 @@ import time
 from collections.abc import Callable
 from urllib.parse import urlparse
 
+import pytest
 from playwright.sync_api import Page, Route, WebSocketRoute
 
 _COMPOSER = "Send a message…"
@@ -44,8 +46,9 @@ _PLATFORM_LIMIT_BODY = {
 class _RateLimiter:
     """Answer every API request with 429 and record when each one arrived."""
 
-    def __init__(self, retry_after_s: int | None) -> None:
+    def __init__(self, retry_after_s: int | None, body: dict[str, object]) -> None:
         self.retry_after_s = retry_after_s
+        self.body = body
         self.requests: list[tuple[float, str]] = []
         self.socket_opens: list[float] = []
         self.unanswered_sockets: list[WebSocketRoute] = []
@@ -53,11 +56,9 @@ class _RateLimiter:
     def answer(self, route: Route) -> None:
         self.requests.append((time.monotonic(), urlparse(route.request.url).path))
         headers = {"content-type": "application/json"}
-        body = _PLATFORM_LIMIT_BODY
         if self.retry_after_s is not None:
             headers["retry-after"] = str(self.retry_after_s)
-            body = _SERVER_LIMIT_BODY
-        route.fulfill(status=429, headers=headers, body=json.dumps(body))
+        route.fulfill(status=429, headers=headers, body=json.dumps(self.body))
 
     def refuse_socket(self, ws: WebSocketRoute) -> None:
         self.socket_opens.append(time.monotonic())
@@ -102,7 +103,7 @@ def test_retries_wait_out_retry_after(page: Page, seeded_session: tuple[str, str
     :param seeded_session: ``(base_url, session_id)`` for a server-backed session.
     """
     base_url, session_id = seeded_session
-    limiter = _RateLimiter(retry_after_s=10)
+    limiter = _RateLimiter(retry_after_s=10, body=_SERVER_LIMIT_BODY)
     started = _open_rate_limited(page, base_url, session_id, limiter)
     stream_path = f"/v1/sessions/{session_id}/stream"
     _wait_until(
@@ -126,16 +127,18 @@ def test_retries_wait_out_retry_after(page: Page, seeded_session: tuple[str, str
     )
 
 
-def test_retries_keep_backing_off_without_retry_after(
-    page: Page, seeded_session: tuple[str, str]
+@pytest.mark.parametrize("retry_after_s", [None, 1], ids=["no-retry-after", "retry-after-1s"])
+def test_retries_keep_backing_off_under_a_platform_limit(
+    page: Page, seeded_session: tuple[str, str], retry_after_s: int | None
 ) -> None:
-    """Without a Retry-After, waits grow past the 5 s reconnect cap.
+    """Under a proxy's 429, with no hint or a 1 s one, waits grow past the 5 s reconnect cap.
 
     :param page: Playwright page fixture.
     :param seeded_session: ``(base_url, session_id)`` for a server-backed session.
+    :param retry_after_s: The proxy's ``Retry-After``, which stays short however long it limits.
     """
     base_url, session_id = seeded_session
-    limiter = _RateLimiter(retry_after_s=None)
+    limiter = _RateLimiter(retry_after_s=retry_after_s, body=_PLATFORM_LIMIT_BODY)
     _open_rate_limited(page, base_url, session_id, limiter)
     stream_path = f"/v1/sessions/{session_id}/stream"
 

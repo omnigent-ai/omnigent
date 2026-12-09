@@ -369,25 +369,20 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (document.hidden || !this.started) return;
     if (this.reconnectTimer !== null && this.ws === null && this.hiddenRetryPending) {
       clearTimeout(this.reconnectTimer);
-      this.redialOutsideRateLimit();
+      this.reconnectTimer = null;
+      this.hiddenRetryPending = false;
+      // Skip the hidden stretch, but not the page's rate-limit window.
+      const waitMs = rateLimitWaitMs();
+      if (waitMs > 0) this.reconnectTimer = setTimeout(this.redial, waitMs);
+      else this.connect();
     }
   };
 
-  /**
-   * Redial now, or after what's left of the page's rate-limit window. A later
-   * 429 can extend the window while a redial waits; it defers once, so other
-   * panels' 429s can't hold the socket back forever.
-   */
-  private redialOutsideRateLimit(mayDefer = true): void {
-    const waitMs = mayDefer ? rateLimitWaitMs() : 0;
-    this.hiddenRetryPending = false;
-    if (waitMs > 0) {
-      this.reconnectTimer = setTimeout(() => this.redialOutsideRateLimit(false), waitMs);
-      return;
-    }
+  private readonly redial = (): void => {
     this.reconnectTimer = null;
+    this.hiddenRetryPending = false;
     if (this.started) this.connect();
-  }
+  };
 
   /**
    * @param afterHealthyConnection - The closed socket stayed open for
@@ -400,7 +395,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
     const delay = nextReconnectDelay(this.failedAttempts, hidden);
-    this.reconnectTimer = setTimeout(() => this.redialOutsideRateLimit(), delay);
+    this.reconnectTimer = setTimeout(this.redial, delay);
   }
 
   private sendWatch(): void {

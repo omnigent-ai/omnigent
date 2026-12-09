@@ -6,11 +6,7 @@ import {
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
 } from "./reconnectBackoff";
-import {
-  RATE_LIMIT_WAIT_JITTER,
-  noteRateLimited,
-  resetRateLimitWindowForTests,
-} from "./throttleWindow";
+import { RATE_LIMIT_WAIT_JITTER, resetRateLimitWindowForTests } from "./throttleWindow";
 import {
   HEALTHY_CONNECTION_MS,
   HEARTBEAT_WATCHDOG_MS,
@@ -495,21 +491,6 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     latestWs().close(1013, '{"code":"rate_limited","limit":"ws_messages","retry_after_s":8}');
     const waitMs = 8_000 * (1 + 0.5 * RATE_LIMIT_WAIT_JITTER);
     vi.advanceTimersByTime(waitMs - 1);
-    expect(FakeWebSocket.instances.length).toBe(dials);
-    vi.advanceTimersByTime(1);
-    expect(FakeWebSocket.instances.length).toBe(dials + 1);
-  });
-
-  it("holds a scheduled redial while a later 429 extends the rate-limit window", () => {
-    vi.spyOn(Math, "random").mockReturnValue(0);
-    sessionUpdatesSocket.start();
-    latestWs().open();
-    latestWs().close();
-    const dials = FakeWebSocket.instances.length;
-
-    // The redial was due within the base delay; a 429 elsewhere now asks for 8 s.
-    noteRateLimited(8_000);
-    vi.advanceTimersByTime(8_000 - 1);
     expect(FakeWebSocket.instances.length).toBe(dials);
     vi.advanceTimersByTime(1);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);

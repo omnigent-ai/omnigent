@@ -1,12 +1,12 @@
-// One rate-limit window per page. Every 429 opens or extends it: for the
-// response's Retry-After when it sends one, otherwise for a jittered backoff
-// that doubles each time a retry is turned away again and starts over after a
-// success. Query retries and stream and socket reconnects wait it out, so the
-// page's panels back off together instead of each on its own short clock.
+// One rate-limit window per page. Every 429 opens or extends it for the
+// longer of the response's Retry-After and a jittered backoff that doubles
+// each time a retry is turned away again and starts over after a success.
+// Query retries and stream and socket reconnects wait it out, so the page's
+// panels back off together instead of each on its own short clock.
 
-/** First wait for a 429 without a Retry-After, before jitter. */
+/** First backoff after a 429, before jitter. */
 export const RATE_LIMIT_BASE_MS = 1_000;
-/** Longest wait for a 429 without a Retry-After, before jitter. */
+/** Longest backoff after 429s in a row, before jitter. */
 export const RATE_LIMIT_MAX_MS = 30_000;
 /** Longest Retry-After honored; a larger hint is capped here. */
 export const RETRY_AFTER_MAX_MS = 60_000;
@@ -14,7 +14,7 @@ export const RETRY_AFTER_MAX_MS = 60_000;
 export const RATE_LIMIT_WAIT_JITTER = 0.25;
 
 let limitedUntil = 0;
-// 429s without a Retry-After that each came after the previous window passed.
+// 429s that each came after the previous window passed.
 let refusals = 0;
 
 const IMF_FIXDATE =
@@ -64,17 +64,14 @@ export function closeReasonRetryAfterMs(reason: string): number | null {
  */
 export function noteRateLimited(retryAfterMs: number | null): void {
   const now = Date.now();
-  let waitMs: number;
-  if (retryAfterMs !== null && retryAfterMs > 0) {
-    waitMs = Math.min(retryAfterMs, RETRY_AFTER_MAX_MS);
-  } else {
-    // A 429 inside the open window belongs to the same burst; only a retry
-    // that is turned away again lengthens the wait.
-    if (now >= limitedUntil) refusals += 1;
-    const base = Math.min(RATE_LIMIT_BASE_MS * 2 ** (refusals - 1), RATE_LIMIT_MAX_MS);
-    waitMs = base / 2 + Math.random() * base;
-  }
-  limitedUntil = Math.max(limitedUntil, now + waitMs);
+  // A 429 inside the open window belongs to the same burst; only a retry
+  // that is turned away again lengthens the wait, with or without a hint.
+  if (now >= limitedUntil) refusals += 1;
+  const base = Math.min(RATE_LIMIT_BASE_MS * 2 ** (refusals - 1), RATE_LIMIT_MAX_MS);
+  const backoffMs = base / 2 + Math.random() * base;
+  // A short hint (a proxy's `Retry-After: 1`) can't undercut the backoff.
+  const hintMs = retryAfterMs !== null ? Math.min(retryAfterMs, RETRY_AFTER_MAX_MS) : 0;
+  limitedUntil = Math.max(limitedUntil, now + Math.max(hintMs, backoffMs));
 }
 
 /** A request got through, so a 429 after the window starts the backoff over. */

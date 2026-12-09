@@ -54,24 +54,15 @@ export function awaitReconnectDelay(failedAttempts: number, signal: AbortSignal)
       if (hidden) document.removeEventListener("visibilitychange", onVisibilityChange);
       resolve();
     };
-    // A later 429 can extend the rate-limit window while this waits. Wait out
-    // the rest once, so other panels' 429s can't hold the stream back forever.
-    let deferred = false;
-    const finishOutsideRateLimit = (): void => {
-      const waitMs = deferred ? 0 : rateLimitWaitMs();
-      deferred = true;
-      if (waitMs > 0) timer = setTimeout(finishOutsideRateLimit, waitMs);
-      else finish();
-    };
     const onVisibilityChange = (): void => {
       if (document.hidden) return;
       // Every waiting pump wakes on this one event; a short jittered delay
       // keeps them from redialing a just-failing server in the same tick.
       document.removeEventListener("visibilitychange", onVisibilityChange);
       clearTimeout(timer);
-      timer = setTimeout(finishOutsideRateLimit, nextReconnectDelay(1, false));
+      timer = setTimeout(finish, nextReconnectDelay(1, false));
     };
-    let timer = setTimeout(finishOutsideRateLimit, nextReconnectDelay(failedAttempts, hidden));
+    let timer = setTimeout(finish, nextReconnectDelay(failedAttempts, hidden));
     signal.addEventListener("abort", finish, { once: true });
     if (hidden) document.addEventListener("visibilitychange", onVisibilityChange);
     // Register first, then re-check: an abort that fired before the listener
