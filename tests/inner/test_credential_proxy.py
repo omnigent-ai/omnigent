@@ -507,6 +507,33 @@ def test_gateway_databricks_source_rejects_ambient_credentials(
     factory.assert_not_called()
 
 
+def test_gateway_databricks_source_rejects_direct_oidc_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_databricks_auth_env(monkeypatch)
+    monkeypatch.setenv("DATABRICKS_OIDC_TOKEN", "ambient-token")
+    factory = Mock()
+    monkeypatch.setattr("omnigent.inner.credential_proxy.DatabricksProfileTokenProvider", factory)
+    spec = CredentialProxySpec(
+        entries=[
+            CredentialProxyEntry(
+                host="gateway.example.com",
+                scheme="bearer",
+                source=CredentialSourceSpec(
+                    kind="databricks_profile",
+                    databricks_profile="security-profile",
+                    workspace_host="https://workspace.example.com",
+                ),
+                inject_env=[CODEX_GATEWAY_TOKEN_ENV],
+            )
+        ]
+    )
+
+    with pytest.raises(OmnigentError, match="DATABRICKS_OIDC_TOKEN"):
+        prepare_credential_proxy_runtime(spec, parent_env={}, allow_managed_codex_gateway=True)
+    factory.assert_not_called()
+
+
 def test_gateway_databricks_source_allows_matching_selected_profile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
