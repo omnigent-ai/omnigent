@@ -2,7 +2,7 @@
 // listing messages queued while the agent is busy. It's a pure prop-driven
 // component (no store access), so we exercise it with plain props.
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -292,6 +292,43 @@ describe("QueuedMessagesStrip", () => {
     expect(after).toBeDisabled();
     fireEvent.click(before!);
     expect(onSteer).not.toHaveBeenCalled();
+  });
+
+  it("counts down a rate-limited message's resend and holds the queue meanwhile", () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const onEdit = vi.fn();
+      render(
+        <TooltipProvider>
+          <QueuedMessagesStrip
+            messages={[
+              {
+                ...msg("q_1", "held"),
+                rateLimit: { resends: 1, since: 1_000_000, resendAt: 1_002_500 },
+              },
+              msg("q_2", "after"),
+            ]}
+            onDelete={vi.fn()}
+            onEdit={onEdit}
+            onSteer={vi.fn()}
+          />
+        </TooltipProvider>,
+      );
+      const label = screen.getByTestId("queued-message-rate-limited");
+      expect(label).toHaveTextContent("Rate limited, sending in 3s");
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(label).toHaveTextContent("Rate limited, sending in 2s");
+      act(() => vi.advanceTimersByTime(2_000));
+      expect(label).toHaveTextContent("Rate limited, sending…");
+      for (const steer of screen.getAllByRole("button", { name: "Send queued message now" })) {
+        expect(steer).toBeDisabled();
+      }
+      // Editing is how the user cancels the wait: the text goes back to the composer.
+      fireEvent.click(screen.getAllByRole("button", { name: "Edit queued message" })[0]!);
+      expect(onEdit).toHaveBeenCalledWith("q_1");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("marks failed messages and offers an explicit retry", () => {

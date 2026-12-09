@@ -117,7 +117,11 @@ import { randomUUID } from "@/lib/randomUUID";
 import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
-import { describeSendFailure } from "@/lib/sendFailure";
+import {
+  describeSendFailure,
+  rateLimitedResendAt,
+  type RateLimitedResends,
+} from "@/lib/sendFailure";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
 import {
@@ -314,6 +318,11 @@ export interface SendOptions {
   external?: boolean;
   /** An external send resending one the server refused, so an item under its id proves nothing. */
   retriesRefused?: boolean;
+  /**
+   * A queued message's resends after 429s. With `onError` set, a 429 still holds
+   * the send for an automatic resend only when this is given.
+   */
+  rateLimitResends?: RateLimitedResends;
   /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
   beforePost?: () => Promise<string | null>;
   /**
@@ -792,6 +801,11 @@ export interface QueuedMessage {
   requiresRetry?: boolean;
   /** The session's host was offline; held until it reconnects, then sent. */
   waitingForHost?: boolean;
+  /**
+   * The server rate limited this message's send (429). Held until `resendAt`
+   * (epoch ms; `null` once released), then sent again like any queued message.
+   */
+  rateLimit?: RateLimitedResends & { resendAt: number | null };
   /**
    * Queued beside the session on screen (a side chat), whose composer takes no
    * text back after a reload.
@@ -2754,7 +2768,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const agentId = target?.agentId ?? s.boundAgentId;
     if (target === undefined || agentId === null) return;
     if (sideChatSettingsPending(target.conversationId)) return;
-    if (waitsForHost(s.queuedMessages, target.conversationId)) return;
+    if (holdsQueue(s.queuedMessages, target.conversationId)) return;
     if (target.command === "compact" && rejectBusyCompact(target.conversationId)) return;
     // Nothing can be steered past a first message still held for startup; it stays queued.
     const targetState = setterForState(target.conversationId);
@@ -2768,7 +2782,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     if (sideChatSettingsPending(conversationId)) return;
     const s = get();
     const own = s.queuedMessages.filter((m) => m.conversationId === conversationId);
-    if (own.length === 0 || waitsForHost(own, conversationId)) return;
+    if (own.length === 0 || holdsQueue(own, conversationId)) return;
     const state = setterForState(conversationId);
     if (state !== null && holdsInitialDraft(state)) return;
     // When the first one will be held for startup, the rest stay queued behind it.
@@ -2934,7 +2948,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (cooldownUntil !== undefined && cooldownUntil > now) continue;
       const head = get().queuedMessages.find((m) => m.conversationId === conversationId);
       if (head === undefined || head.requiresRetry) continue;
-      if (waitsForHost(get().queuedMessages, conversationId)) continue;
+      if (holdsQueue(get().queuedMessages, conversationId)) continue;
       const compactAgentId = head.agentId ?? local?.boundAgentId;
       if (head.command === "compact" && !compactAgentId) continue;
 
@@ -3574,9 +3588,41 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...(sentOnScreen ? {} : { offScreen: true }),
         });
       }
-      const callerHandlesError = heldForHost || opts?.onError !== undefined;
+      // A 429 refused the POST before the session saw it, so a resend can't duplicate it: the
+      // composer's and the queue's sends wait in the queue and go again on their own. Past the
+      // resend budget they fail as usual, back into the composer as the only copy left.
+      const rateLimitedHere =
+        throttled === true &&
+        posting &&
+        !opts?.external &&
+        !heldForHost &&
+        holdTarget !== null &&
+        !(initialDraft !== undefined && !initialDispatched) &&
+        (opts?.onError === undefined || opts?.rateLimitResends !== undefined);
+      const rateLimitHold =
+        rateLimitedHere && err instanceof ApiError
+          ? rateLimitedResendAt(err, opts?.rateLimitResends)
+          : null;
+      if (rateLimitHold !== null && holdTarget !== null) {
+        holdRateLimitedSend(
+          holdTarget,
+          {
+            text,
+            stableId,
+            ...(opts?.command ? { command: opts.command } : {}),
+            ...(agentId ? { agentId } : {}),
+            ...(files && files.length > 0 ? { files } : {}),
+            ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+            ...(sentOnScreen ? {} : { offScreen: true }),
+          },
+          rateLimitHold,
+        );
+      }
+      const rateLimitGaveUp = rateLimitedHere && rateLimitHold === null;
+      const callerHandlesError =
+        heldForHost || rateLimitHold !== null || (opts?.onError !== undefined && !rateLimitGaveUp);
       // An external send hears of the failure below, once it's known.
-      if (!heldForHost && !opts?.external) opts?.onError?.(message);
+      if (!heldForHost && !rateLimitedHere && !opts?.external) opts?.onError?.(message);
       // Hand the failed message back to the composer so the user can retry it —
       // a failed send has no server-side record, so nothing else would restore
       // it. Keyed by the session it was meant for, so it lands in the right
@@ -3684,6 +3730,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             serverRefused,
             ...(unsettled ? { unsettled: true } : {}),
             ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+            // It waited in the queue, so the composer may hold newer input; add it after that.
+            ...(rateLimitGaveUp ? { recovered: true } : {}),
           },
         });
       }
@@ -4753,6 +4801,15 @@ function waitsForHost(queuedMessages: QueuedMessage[], conversationId: string | 
   return queuedMessages.some((m) => m.conversationId === conversationId && m.waitingForHost);
 }
 
+/** Whether a conversation's queue is held: for its offline host, or out a rate limit's wait. */
+function holdsQueue(queuedMessages: QueuedMessage[], conversationId: string | null): boolean {
+  return queuedMessages.some(
+    (m) =>
+      m.conversationId === conversationId &&
+      (m.waitingForHost === true || (m.rateLimit?.resendAt ?? null) !== null),
+  );
+}
+
 /** The conversation's queued message that sends as soon as its session is free, if any. */
 export function sendableQueuedHead(
   queuedMessages: QueuedMessage[],
@@ -4760,7 +4817,7 @@ export function sendableQueuedHead(
 ): QueuedMessage | null {
   const head = queuedMessages.find((m) => m.conversationId === conversationId);
   if (head === undefined || head.requiresRetry) return null;
-  return waitsForHost(queuedMessages, head.conversationId) ? null : head;
+  return holdsQueue(queuedMessages, head.conversationId) ? null : head;
 }
 
 /** Await a send's POST, marking its pending bubble once the POST is slow to answer. */
@@ -4817,6 +4874,38 @@ function holdSendForHost(
   });
 }
 
+/**
+ * Queue a send the server rate limited (429) at the head of its conversation's
+ * queue, which waits until `resendAt`. The release then lets the queue's flush
+ * send it again. Editing or removing it meanwhile cancels the resend.
+ */
+function holdRateLimitedSend(
+  conversationId: string,
+  message: Omit<QueuedMessage, "queueId" | "conversationId">,
+  rateLimit: { resendAt: number; resends: number; since: number },
+): void {
+  queueSeq += 1;
+  const queueId = `q_${queueSeq}`;
+  setActive((s) => {
+    const at = s.queuedMessages.findIndex((m) => m.conversationId === conversationId);
+    const index = at === -1 ? s.queuedMessages.length : at;
+    const held: QueuedMessage = { ...message, queueId, conversationId, rateLimit };
+    return {
+      queuedMessages: [...s.queuedMessages.slice(0, index), held, ...s.queuedMessages.slice(index)],
+    };
+  });
+  setTimeout(
+    () =>
+      setActive((s) => {
+        const held = s.queuedMessages.find((m) => m.queueId === queueId);
+        if (held?.rateLimit === undefined) return {};
+        const released = { ...held, rateLimit: { ...held.rateLimit, resendAt: null } };
+        return { queuedMessages: s.queuedMessages.map((m) => (m === held ? released : m)) };
+      }),
+    Math.max(0, rateLimit.resendAt - Date.now()),
+  );
+}
+
 function queuedSendOptions(
   message: QueuedMessage,
   batchOrder?: ReadonlyMap<string, number>,
@@ -4827,6 +4916,7 @@ function queuedSendOptions(
     replyDraft: message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
+    rateLimitResends: message.rateLimit ?? { resends: 0 },
     onError: (error) => {
       setActive((s) => {
         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};

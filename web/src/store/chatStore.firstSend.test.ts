@@ -13,6 +13,7 @@ import {
   promoteSessionDraft,
   setSessionDraft,
 } from "@/lib/sessionDrafts";
+import { RATE_LIMITED_RESENDS_MAX } from "@/lib/sendFailure";
 import { latestActivityErrorState } from "@/lib/sessionError";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import {
@@ -50,6 +51,7 @@ import {
   showHandedOffPrompt,
   useChatStore,
   type PendingUserMessage,
+  type QueuedMessage,
 } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import { setStreamSlotManagerForTest } from "./streamSlots";
@@ -1260,35 +1262,137 @@ describe("chatStore — send (first-send ordering)", () => {
     });
   });
 
-  it("answers a throttled send (429) with a notice, not an error, and restores the draft", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "idle",
-      blocks: [],
-      pendingUserMessages: [],
-    });
-    fetchMock.mockImplementation((input, init) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse(
-          { error: { code: "rate_limited", message: "Too many requests" } },
-          { ok: false, status: 429 },
-        );
-      }
-      return defaultFetchHandler(input, init);
+  describe("a rate-limited send (429)", () => {
+    const rateLimited = () =>
+      new Response(
+        JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        },
+      );
+
+    function idleSession(queuedMessages: QueuedMessage[] = []) {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        boundAgentId: "agent_xyz",
+        abortController: new AbortController(),
+        status: "idle",
+        sessionStatus: "idle",
+        blocks: [],
+        pendingUserMessages: [],
+        queuedMessages,
+      });
+    }
+
+    /** Answer the session's message POSTs from *answers* in turn, recording each. */
+    function answerPosts(answers: (() => Response)[]): unknown[] {
+      const posts: unknown[] = [];
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+          posts.push(JSON.parse(String(init?.body)));
+          return Promise.resolve(answers[posts.length - 1]!());
+        }
+        return defaultFetchHandler(input, init);
+      });
+      return posts;
+    }
+
+    it("waits in the queue and resends under the same id on its own", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => vi.useRealTimers());
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      const posts = answerPosts([
+        rateLimited,
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: "item_1" }),
+      ]);
+
+      await useChatStore.getState().send("hi", "agent_xyz");
+
+      let state = useChatStore.getState();
+      expect(state.queuedMessages).toEqual([
+        expect.objectContaining({
+          text: "hi",
+          rateLimit: expect.objectContaining({ resends: 1, resendAt: expect.any(Number) }),
+        }),
+      ]);
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([]);
+      expect(state.failedSendDraft).toBeFalsy();
+      // Held: an idle flush sends nothing before the wait is over.
+      useChatStore.getState().maybeFlushQueuedHead();
+      expect(posts).toHaveLength(1);
+
+      // Held until its wait is over; ChatPage's level-triggered flush effect runs on the release.
+      const passWait = async (waitMs: number) => {
+        await vi.advanceTimersByTimeAsync(waitMs - 1);
+        useChatStore.getState().maybeFlushQueuedHead();
+        expect(useChatStore.getState().queuedMessages[0]?.rateLimit?.resendAt).not.toBeNull();
+        await vi.advanceTimersByTimeAsync(1);
+        useChatStore.getState().maybeFlushQueuedHead();
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      // Retry-After 1 s outlasts the first backoff (0.5 s here); the second waits the backoff's 1 s.
+      await passWait(1_000);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      await passWait(1_000);
+      await vi.waitFor(() => expect(posts).toHaveLength(3));
+      state = useChatStore.getState();
+      expect(state.queuedMessages).toEqual([]);
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([]);
+      const ids = posts.map((post) => (post as { data: { stable_id: string } }).data.stable_id);
+      expect(new Set(ids).size).toBe(1);
     });
 
-    await useChatStore.getState().send("hi", "agent_xyz");
+    it("gives up at once when the limiter's wait outlasts the budget", async () => {
+      idleSession();
+      answerPosts([
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "120" },
+          }),
+      ]);
 
-    const state = useChatStore.getState();
-    const message = "Rate limited: not sent. Try again shortly.";
-    expect(state.blocks.filter((b) => b.type === "error")).toEqual([
-      expect.objectContaining({ level: "info", title: message, message, code: "rate_limited" }),
-    ]);
-    expect(latestActivityErrorState(state.blocks)).toBeNull();
-    expect(state.failedSendDraft).toMatchObject({ conversationId: "conv_existing", text: "hi" });
-    expect(state.status).toBe("idle");
+      await useChatStore.getState().send("hi", "agent_xyz");
+
+      const state = useChatStore.getState();
+      const message = "Rate limited: not sent. Try again in 2m.";
+      expect(state.queuedMessages).toEqual([]);
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([
+        expect.objectContaining({ level: "info", title: message, message, code: "rate_limited" }),
+      ]);
+      expect(latestActivityErrorState(state.blocks)).toBeNull();
+      expect(state.failedSendDraft).toMatchObject({ conversationId: "conv_existing", text: "hi" });
+      expect(state.status).toBe("idle");
+    });
+
+    it("hands a queued message back to the composer once its resends run out", async () => {
+      idleSession([
+        {
+          queueId: "q_held",
+          text: "hi",
+          conversationId: "conv_existing",
+          agentId: "agent_xyz",
+          stableId: "a".repeat(32),
+          rateLimit: { resends: RATE_LIMITED_RESENDS_MAX, since: Date.now(), resendAt: null },
+        },
+      ]);
+      const posts = answerPosts([rateLimited]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).toBeTruthy());
+      const state = useChatStore.getState();
+      expect(posts).toHaveLength(1);
+      expect(state.queuedMessages).toEqual([]);
+      expect(state.failedSendDraft).toMatchObject({ text: "hi", recovered: true });
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([
+        expect.objectContaining({ level: "info", code: "rate_limited" }),
+      ]);
+    });
   });
 
   it("holds a send whose host is offline and sends it once released", async () => {

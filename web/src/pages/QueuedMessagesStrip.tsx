@@ -22,6 +22,7 @@ import {
   PencilIcon,
   XIcon,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import { ARROW_UP_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
 import { Badge } from "@/components/ui/badge";
@@ -29,6 +30,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { QueuedMessage } from "@/store/chatStore";
 import { attachmentFilename } from "@/lib/attachments";
+import { formatDuration } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 
 /** Keep touch targets large without enlarging the visible glyphs. */
@@ -91,6 +93,31 @@ interface QueuedMessagesStripProps {
   widthClassName?: string;
 }
 
+/** When a message the server rate limited sends again on its own, or `null` when it isn't held. */
+function rateLimitResendAt(message: QueuedMessage): number | null {
+  return message.rateLimit?.resendAt ?? null;
+}
+
+/** "Rate limited, sending in 8s", counting down to a held message's automatic resend. */
+function RateLimitCountdown({ resendAt }: { resendAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = Math.ceil((resendAt - now) / 1_000);
+  return (
+    <span
+      data-testid="queued-message-rate-limited"
+      className="shrink-0 text-xs text-muted-foreground"
+    >
+      {seconds > 0
+        ? `Rate limited, sending in ${formatDuration(seconds)}`
+        : "Rate limited, sending…"}
+    </span>
+  );
+}
+
 /** A single queued-message row, draggable by its grip when reordering is on. */
 function QueuedRow({
   message,
@@ -105,7 +132,7 @@ function QueuedRow({
   onDelete: (queueId: string) => void;
   onEdit: (queueId: string) => void;
   onSteer?: (queueId: string) => void;
-  /** The conversation waits for its host, so nothing can be sent now. */
+  /** The conversation waits for its host or out a rate limit, so nothing can be sent now. */
   steerBlocked: boolean;
   reorderable: boolean;
   /** Whether an empty composer's ↑ edits this row. */
@@ -133,6 +160,7 @@ function QueuedRow({
     setDropRef(node);
   };
   const hasText = message.text.trim().length > 0;
+  const resendAt = rateLimitResendAt(message);
   const files = message.files ?? [];
   const attachmentNames = files.map(attachmentFilename);
   const AttachmentIcon = files.every((file) => file.type.startsWith("image/"))
@@ -214,6 +242,7 @@ function QueuedRow({
       {message.waitingForHost && !message.requiresRetry && (
         <span className="shrink-0 text-xs text-muted-foreground">Waiting for host</span>
       )}
+      {resendAt !== null && <RateLimitCountdown resendAt={resendAt} />}
       {/* Always visible (not hover-gated) so the actions are discoverable;
           they brighten on hover/focus. */}
       <span className="flex shrink-0 items-center gap-0">
@@ -312,7 +341,7 @@ export function QueuedMessagesStrip({
     onReorder(String(active.id), beforeQueueId);
   };
 
-  const steerBlocked = messages.some((m) => m.waitingForHost);
+  const steerBlocked = messages.some((m) => m.waitingForHost || rateLimitResendAt(m) !== null);
   const rows = messages.map((message) => (
     <QueuedRow
       key={message.queueId}
