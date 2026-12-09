@@ -101,6 +101,7 @@ function LabelChip({
       >
         {!label.removed && (
           <FactoryAvatar
+            small
             name={label.value}
             colorKey={label.identity_id && apiRoleId(label.identity_id)}
             className="-ml-1.5 size-4"
@@ -366,7 +367,7 @@ export function TicketAssigneePicker({
           <SelectValue placeholder={placeholder}>
             {shown && (
               <span className="flex min-w-0 items-center gap-1.5">
-                <FactoryAvatar name={shown.name} colorKey={shown.id} className="size-4" />
+                <FactoryAvatar small name={shown.name} colorKey={shown.id} />
                 <span className="truncate">
                   {value === UNASSIGNED ? `${shown.name} (default)` : shown.name}
                 </span>
@@ -378,11 +379,7 @@ export function TicketAssigneePicker({
           {defaultRole && (
             <SelectItem value={UNASSIGNED}>
               <span className="flex items-center gap-1.5">
-                <FactoryAvatar
-                  name={defaultRole.name}
-                  colorKey={defaultRole.id}
-                  className="size-4"
-                />
+                <FactoryAvatar small name={defaultRole.name} colorKey={defaultRole.id} />
                 {defaultRole.name} (default)
               </span>
             </SelectItem>
@@ -390,7 +387,7 @@ export function TicketAssigneePicker({
           {roles.map((role) => (
             <SelectItem key={role.id} value={role.id}>
               <span className="flex items-center gap-1.5">
-                <FactoryAvatar name={role.name} colorKey={role.id} className="size-4" />
+                <FactoryAvatar small name={role.name} colorKey={role.id} />
                 {role.name}
               </span>
             </SelectItem>
