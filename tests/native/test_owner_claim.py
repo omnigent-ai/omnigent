@@ -77,35 +77,3 @@ def test_unreadable_linux_namespace_remains_unknown(
     assert owner_claim.current_pid_namespace() is None
     owner_claim.write_owner_claim(tmp_path)
     assert owner_claim.read_owner_claim(tmp_path) is None
-
-
-@pytest.mark.parametrize("hidden", [None, "unreadable", "no-namespace-field"])
-def test_nested_pid_scan_requires_complete_visibility(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden: str | None
-) -> None:
-    # One hidden status can conceal the legacy PID that would veto deletion.
-    for pid, text in (("1", "NSpid:\t1\n"), ("2", "NSpid:\t2\t7\t9\n")):
-        directory = tmp_path / pid
-        directory.mkdir()
-        (directory / "status").write_text(text)
-    if hidden is not None:
-        directory = tmp_path / "3"
-        directory.mkdir()
-        if hidden == "unreadable":
-            (directory / "status").mkdir()
-        else:
-            (directory / "status").write_text("Name:\tmasked\n")
-    result = owner_claim.nested_namespace_pids(tmp_path)
-    assert result == (frozenset({7, 9}) if hidden is None else None)
-    # Legacy deletion depends on controlled evidence, not this host's /proc churn.
-    monkeypatch.setattr(owner_claim, "IS_LINUX", True)
-    monkeypatch.setattr(
-        owner_claim.os, "readlink", lambda _path: owner_claim.INITIAL_PID_NAMESPACE
-    )
-    for pid, gone in ((11, hidden is None), (9, False)):
-        assert (
-            owner_claim.legacy_owner_is_gone(
-                pid, process_alive=lambda _pid: False, nested_pids=lambda: result
-            )
-            is gone
-        )

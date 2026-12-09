@@ -26,7 +26,6 @@ canonical process-liveness predicate.
 from __future__ import annotations
 
 import contextlib
-import functools
 import importlib
 import json
 import logging
@@ -154,8 +153,8 @@ def prune_orphaned_dirs(
     *bridge_root* and removes each immediate child dir whose ``owner.pid``
     claim names a process that no longer exists in this sweep's PID namespace
     and boot. A claim from another namespace or boot proves nothing here, so
-    its dir is left. An older version's bare-PID marker is checked only from the
-    host's own namespace (see ``owner_claim.legacy_owner_is_gone``). A harness may
+    its dir is left. An older version's bare-PID marker cannot establish ownership
+    across namespaces, so its dir is always kept by orphan sweeps. A harness may
     provide an additional eligibility predicate, such as a minimum inactivity
     period. Conservative in the dangerous direction — a reused/foreign pid
     reads as alive and is left.
@@ -185,22 +184,6 @@ def prune_orphaned_dirs(
     from omnigent.inner.terminal import _process_alive
 
     pruned = 0
-    # One /proc scan per sweep, and only when an older version's marker needs it.
-    nested_pids = functools.cache(owner_claim.nested_namespace_pids)
-
-    def owner_gone(claim: owner_claim.OwnerClaim | None, legacy_pid: int | None) -> bool:
-        if claim is not None:
-            return owner_claim.owner_is_gone(claim, process_alive=_process_alive)
-        return legacy_pid is not None and owner_claim.legacy_owner_is_gone(
-            legacy_pid, process_alive=_process_alive, nested_pids=nested_pids
-        )
-
-    def read_owner(entry: Path) -> tuple[owner_claim.OwnerClaim | None, int | None]:
-        claim = owner_claim.read_owner_claim(entry, filename=OWNER_PID_FILENAME)
-        if claim is not None:
-            return claim, None
-        return None, owner_claim.read_legacy_owner_pid(entry, filename=OWNER_PID_FILENAME)
-
     for entry in bridge_root.iterdir():
         if not entry.is_dir() or entry.name == _LOCK_DIR_NAME:
             continue
@@ -208,14 +191,13 @@ def prune_orphaned_dirs(
             if not acquired:
                 continue
             marker = entry / OWNER_PID_FILENAME
-            claim, legacy_pid = read_owner(entry)
-            owned = claim is not None or legacy_pid is not None
-            if not owned:
+            claim = owner_claim.read_owner_claim(entry, filename=OWNER_PID_FILENAME)
+            if claim is None:
                 # No owner to prove dead: an unreadable marker is kept, and an
                 # unmarked dir follows the harness's retention policy.
                 if should_prune is None or marker.exists():
                     continue
-            elif not owner_gone(claim, legacy_pid):
+            elif not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
                 continue
             if should_prune is not None:
                 try:
@@ -226,9 +208,13 @@ def prune_orphaned_dirs(
                 if not eligible:
                     continue
             # A runner that reclaimed the dir meanwhile wrote a new claim.
-            if read_owner(entry) != (claim, legacy_pid) or (not owned and marker.exists()):
+            if owner_claim.read_owner_claim(entry, filename=OWNER_PID_FILENAME) != claim or (
+                claim is None and marker.exists()
+            ):
                 continue
-            if owned and not owner_gone(claim, legacy_pid):
+            if claim is not None and not owner_claim.owner_is_gone(
+                claim, process_alive=_process_alive
+            ):
                 continue
             cache_dir = attachment_cache_dir(entry)
             shutil.rmtree(entry, ignore_errors=True)

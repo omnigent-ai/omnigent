@@ -498,6 +498,7 @@ def test_sweep_qualified_and_legacy_ownership_grid(tmp_path: Path) -> None:
         + "\n",
         "foreign_boot": raw + "boot=another-boot\n",
         "legacy_live": str(os.getpid()),
+        "legacy_dead": raw.splitlines()[0],
         "unknown": "unknown owner",
     }.items():
         directory = root / name
@@ -510,10 +511,11 @@ def test_sweep_qualified_and_legacy_ownership_grid(tmp_path: Path) -> None:
         "foreign_namespace",
         "foreign_boot",
         "legacy_live",
+        "legacy_dead",
         "unknown",
         "oversized",
     }
-    assert pruned == 7 - len(expected)
+    assert pruned == 1
     assert {p.name for p in root.iterdir() if p.is_dir() and p.name != ".locks"} == expected
 
 
@@ -563,7 +565,8 @@ async def test_session_cleanup_ownership_grid(
         (directory / record).write_text(
             "broken" if record_owner == "unreadable" else json.dumps(payload)
         )
-    native_bridge_common.write_owner_pid_marker(directory)
+    # Explicit cleanup can remove its own legacy-marked folder even with a live PID.
+    (directory / "owner.pid").write_text(str(os.getpid()))
     label = "omnigent." + harness + "_native.bridge_id"
     transport = httpx.MockTransport(
         lambda request: httpx.Response(200, json={"labels": {label: "rotated"}})
