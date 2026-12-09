@@ -1045,6 +1045,7 @@ it.each([
   { mode: "oss", route: "still-wrong" },
   { mode: "oss", route: "unrelated" },
   { mode: "oss", route: "caller-keyed" },
+  { mode: "oss", route: "retry-disabled" },
 ])("routes a discovered Factory host across replicas ($mode, $route)", async ({ mode, route }) => {
   vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
   vi.stubEnv("VITE_DATABRICKS_WORKSPACE", mode === "workspace" ? "true" : "false");
@@ -1081,9 +1082,10 @@ it.each([
   const { authenticatedFetch } = await import("./identity");
   const response = await authenticatedFetch(url, {
     method: "POST",
+    ...(route === "retry-disabled" && { retryRouting: false }),
     ...(route === "caller-keyed" && { headers: { "X-Databricks-Omnigent-Slice-Key": "caller" } }),
   });
-  const retry = !["unrelated", "caller-keyed"].includes(route);
+  const retry = !["unrelated", "caller-keyed", "retry-disabled"].includes(route);
   expect(response.status).toBe(
     ["keyed", "keyless", "discovered-keyless"].includes(route) ? 200 : 400,
   );

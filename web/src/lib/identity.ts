@@ -801,7 +801,7 @@ async function fetchWithIdentity(
   );
 
   // Discovery may first name a host key, then a legacy tunnel's keyless replica.
-  if (!callerKeyed && isHostRoutingEnabled() && isFactoryRoleStart(url, init)) {
+  if (retryRouting && !callerKeyed && isHostRoutingEnabled() && isFactoryRoleStart(url, init)) {
     const attemptedKeys = new Set<string | null>([headers.get(SLICE_KEY_HEADER)]);
     const retryRoleStart = async (): Promise<boolean> => {
       const remedy = await _wrongReplicaError(res);
