@@ -184,10 +184,11 @@ AvailabilityProbe = Callable[[], "tuple[bool, str | None]"]
 EngineFactory = Callable[[], DictationEngine]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _EngineEntry:
     factory: EngineFactory
     available: AvailabilityProbe
+    instance: DictationEngine | None = None
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- static engine-name registry
@@ -289,6 +290,14 @@ def _selected_engine_name() -> str:
     return os.environ.get(ENGINE_ENV, "").strip() or _DEFAULT_ENGINE
 
 
+def get_engine_availability_by_name(name: str) -> tuple[bool, str | None]:
+    """Report availability for a specific registered engine *name* without loading models."""
+    entry = _ENGINE_REGISTRY.get(name)
+    if entry is None:
+        return False, REASON_UNKNOWN_ENGINE
+    return entry.available()
+
+
 def engine_availability() -> tuple[bool, str | None]:
     """Report whether dictation can serve, without loading any model.
 
@@ -298,41 +307,37 @@ def engine_availability() -> tuple[bool, str | None]:
     :returns: ``(available, reason)`` where *reason* is ``None`` when
         available, else a machine-readable ``REASON_*`` string.
     """
-    entry = _ENGINE_REGISTRY.get(_selected_engine_name())
-    if entry is None:
-        return False, REASON_UNKNOWN_ENGINE
-    return entry.available()
+    return get_engine_availability_by_name(_selected_engine_name())
 
 
 _engine_lock = threading.Lock()
-_engine: DictationEngine | None = None
 
 
-def get_engine() -> DictationEngine:
+def get_engine(name: str | None = None) -> DictationEngine:
     """Return the process-wide engine, loading models on first use.
 
-    The configured engine name is resolved once, on the first successful
-    load — a failed load caches nothing, so a server that gains models
-    later serves the next take without a restart. Tests never hit this:
-    they inject an engine through the router's ``engine_provider``.
+    Each registered engine is cached once on its first successful load — a
+    failed load caches nothing, so a server that gains models later serves
+    the next take without a restart. Tests never hit this: they inject an
+    engine through the router's ``engine_provider``.
 
+    :param name: Optional registered engine name; defaults to
+        ``OMNIGENT_DICTATION_ENGINE``.
     :raises RuntimeError: When the configured engine is unknown or
         unavailable (check :func:`engine_availability` first), or the
         model fails to load.
     """
-    global _engine
+    selected = name or _selected_engine_name()
     with _engine_lock:
-        if _engine is not None:
-            return _engine
-        name = _selected_engine_name()
-        entry = _ENGINE_REGISTRY.get(name)
+        entry = _ENGINE_REGISTRY.get(selected)
         if entry is None:
-            raise RuntimeError(f"unknown dictation engine: {name!r}")
-        available, reason = entry.available()
-        if not available:
-            raise RuntimeError(f"dictation unavailable: {reason}")
-        _engine = entry.factory()
-        return _engine
+            raise RuntimeError(f"unknown dictation engine: {selected!r}")
+        if entry.instance is None:
+            available, reason = entry.available()
+            if not available:
+                raise RuntimeError(f"dictation unavailable: {reason}")
+            entry.instance = entry.factory()
+        return entry.instance
 
 
 class SherpaDictationEngine:
@@ -647,8 +652,8 @@ def _build_remote_engine() -> RemoteDictationEngine:
     if not url:
         raise RuntimeError(f"dictation unavailable: {REASON_REMOTE_URL_MISSING}")
     fallback = (
-        (lambda: SherpaDictationEngine(_asr_dir(), _punct_dir()))
-        if _sherpa_available()[0]
+        (lambda: get_engine(ENGINE_SHERPA))
+        if get_engine_availability_by_name(ENGINE_SHERPA)[0]
         else None
     )
     return RemoteDictationEngine(url, fallback_factory=fallback)

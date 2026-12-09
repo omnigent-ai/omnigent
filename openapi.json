@@ -17779,6 +17779,191 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "VoiceSettingsPayload": {
+        "additionalProperties": false,
+        "description": "Per-user non-secret voice preferences.",
+        "properties": {
+          "cloud_opt_in": {
+            "default": false,
+            "title": "Cloud Opt In",
+            "type": "boolean"
+          },
+          "stt_keyterms": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50,
+            "title": "Stt Keyterms",
+            "type": "array"
+          },
+          "stt_language": {
+            "anyOf": [
+              {
+                "maxLength": 24,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stt Language"
+          },
+          "stt_model": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stt Model"
+          },
+          "stt_profile": {
+            "default": "local",
+            "maxLength": 128,
+            "title": "Stt Profile",
+            "type": "string"
+          },
+          "stt_provider": {
+            "default": "auto",
+            "maxLength": 64,
+            "title": "Stt Provider",
+            "type": "string"
+          },
+          "tts_model": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tts Model"
+          },
+          "tts_profile": {
+            "default": "local",
+            "maxLength": 128,
+            "title": "Tts Profile",
+            "type": "string"
+          },
+          "tts_provider": {
+            "default": "browser",
+            "maxLength": 64,
+            "title": "Tts Provider",
+            "type": "string"
+          },
+          "tts_speed": {
+            "default": 1.0,
+            "format": "double",
+            "maximum": 2.0,
+            "minimum": 0.5,
+            "title": "Tts Speed",
+            "type": "number"
+          },
+          "tts_voice": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tts Voice"
+          }
+        },
+        "title": "VoiceSettingsPayload",
+        "type": "object"
+      },
+      "VoiceTTSRequestBody": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /v1/voice/tts`.",
+        "properties": {
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "speed": {
+            "anyOf": [
+              {
+                "format": "double",
+                "maximum": 2.0,
+                "minimum": 0.5,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speed"
+          },
+          "text": {
+            "maxLength": 12000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "voice": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "VoiceTTSRequestBody",
+        "type": "object"
+      },
       "WorkflowDeleted": {
         "description": "Response for `DELETE /v1/workflows/{workflow_id}`.",
         "properties": {
@@ -30214,6 +30399,72 @@
         ]
       }
     },
+    "/v1/settings/voice": {
+      "get": {
+        "description": "Read the caller's saved non-secret voice preferences.",
+        "operationId": "get_voice_settings_v1_settings_voice_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Voice Settings V1 Settings Voice Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Voice Settings",
+        "tags": [
+          "voice"
+        ]
+      },
+      "put": {
+        "description": "Save the caller's non-secret voice preferences.",
+        "operationId": "save_voice_settings_v1_settings_voice_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoiceSettingsPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Save Voice Settings V1 Settings Voice Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Voice Settings",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
     "/v1/sharing": {
       "get": {
         "description": "Report every setting, whether each is editable here, and the options.",
@@ -32314,6 +32565,200 @@
         "summary": "Get Usage",
         "tags": [
           "usage"
+        ]
+      }
+    },
+    "/v1/voice/capabilities": {
+      "get": {
+        "description": "Return sanitized voice capabilities and server-authorized profiles.",
+        "operationId": "get_voice_capabilities_v1_voice_capabilities_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Voice Capabilities V1 Voice Capabilities Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Voice Capabilities",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
+    "/v1/voice/providers/{provider}/credential": {
+      "delete": {
+        "description": "Delete a stored cloud voice provider API key from the server secret store.",
+        "operationId": "remove_provider_credential_v1_voice_providers__provider__credential_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "title": "Provider",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Remove Provider Credential V1 Voice Providers  Provider  Credential Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Provider Credential",
+        "tags": [
+          "voice"
+        ]
+      },
+      "put": {
+        "description": "Store a cloud voice provider API key write-only on the server.",
+        "operationId": "save_provider_credential_v1_voice_providers__provider__credential_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "title": "Provider",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "Write-only API key update payload for a cloud voice provider.",
+                "properties": {
+                  "api_key": {
+                    "maxLength": 512,
+                    "minLength": 8,
+                    "title": "Api Key",
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "api_key"
+                ],
+                "title": "VoiceCredentialPayload",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Save Provider Credential V1 Voice Providers  Provider  Credential Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Provider Credential",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
+    "/v1/voice/tts": {
+      "post": {
+        "description": "Stream synthesized audio for read-aloud without creating an agent turn.",
+        "operationId": "synthesize_speech_v1_voice_tts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoiceTTSRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "audio/mpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "audio/wav": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "X-Omnigent-TTS-Truncated": {
+                "description": "Present when playback includes the truncation notice.",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Synthesize Speech",
+        "tags": [
+          "voice"
         ]
       }
     },

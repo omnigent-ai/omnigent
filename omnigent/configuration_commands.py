@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -25,6 +24,7 @@ from omnigent.configuration_profile import (
     PluginOptOuts,
     PortableConfiguration,
 )
+from omnigent.util.private_file import write_private_file as _write_private
 from omnigent.util.server_url import ServerUrl
 
 _ROUTE = "/v1/preferences/configuration"
@@ -32,20 +32,6 @@ _ROUTE = "/v1/preferences/configuration"
 
 def _read(path: Path) -> bytes | None:
     return path.read_bytes() if path.exists() else None
-
-
-def _write_private(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _local(plugin_path: Path | None) -> PortableConfiguration:

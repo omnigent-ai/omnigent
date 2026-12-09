@@ -108,6 +108,70 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
   return value === "current_host_or_new_sandbox" ? value : "current_host";
 }
 
+export interface VoiceVoiceOption {
+  id: string;
+  label: string;
+}
+
+export interface VoiceProviderCapability {
+  id: string;
+  label: string;
+  roles: string[];
+  available: boolean;
+  unavailable_reason: string | null;
+  external_data: boolean;
+  data_destination: string;
+  streaming: boolean;
+  models: string[];
+  default_model: string | null;
+  allows_custom_models?: boolean;
+  voices: VoiceVoiceOption[];
+  default_voice: string | null;
+  allows_custom_voices?: boolean;
+  supports_language: boolean;
+  supports_keyterms: boolean;
+  supports_speed: boolean;
+  min_speed?: number;
+  max_speed?: number;
+  transport?: string;
+  turn_modes?: string[];
+  supports_barge_in?: boolean;
+  supports_delegation?: boolean;
+  credential_source?: "keychain" | "env" | "config" | "unavailable" | "none";
+  has_stored_credential?: boolean;
+  can_manage_credentials?: boolean;
+}
+
+export interface VoiceRoleCapability {
+  provider: string;
+  model?: string;
+  voice?: string;
+  language?: string;
+  keyterms?: string[];
+  speed?: number;
+  turn_detection?: string;
+}
+
+export interface VoiceProfileCapability {
+  id: string;
+  label: string;
+  transcription: VoiceRoleCapability | null;
+  synthesis: VoiceRoleCapability | null;
+  conversation?: VoiceRoleCapability | null;
+}
+
+export interface VoiceCapabilities {
+  enabled: boolean;
+  allow_cloud: boolean;
+  custom_cloud_allowed: boolean;
+  default_profile: string;
+  default_dictation_engine: string;
+  profiles: VoiceProfileCapability[];
+  transcription_providers: VoiceProviderCapability[];
+  synthesis_providers: VoiceProviderCapability[];
+  conversation_providers?: VoiceProviderCapability[];
+}
+
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
@@ -261,11 +325,8 @@ export interface ServerInfo {
    */
   installable_harnesses: string[];
   /**
-   * True when the server can transcribe dictation audio
-   * (``WS /v1/dictation/stream``; the ``dictation`` extra plus models
-   * are installed). Gates the composer mic button's server
-   * speech-to-text fallback where the browser Web Speech API has no
-   * backend (Electron, Firefox/Chromium).
+   * Whether automatic dictation can use the server's default engine.
+   * Explicit provider selections use the voice capabilities.
    */
   dictation_available: boolean;
   /**
@@ -428,9 +489,9 @@ export interface ServerInfo {
   space_sharing?: boolean;
   /** The server makes copies of spaces (``/v1/spaces/{id}/copy``); absent on older servers (off). */
   space_copy?: boolean;
-  /** The viewer's own templates and those shared with them, under New space (``/v1/spaces/templates``); absent on older servers (off). */
+  /** Spaces can be shared as templates (``/v1/spaces/templates``); absent on older servers (off). */
   space_templates?: boolean;
-  /** Template links (`/v1/spaces/templates/<id>`); off while space sharing is off. Absent on older servers. */
+  /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
   space_template_links?: boolean;
   /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
   space_template_sample_data?: boolean;
@@ -774,6 +835,148 @@ function parseSandboxProviderCapabilities(
       ];
     }),
   );
+}
+
+function parseVoiceProvider(raw: unknown): VoiceProviderCapability | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.id !== "string" || !item.id.trim()) return null;
+  const voices = Array.isArray(item.voices)
+    ? item.voices.flatMap((v): VoiceVoiceOption[] => {
+        if (v === null || typeof v !== "object" || Array.isArray(v)) return [];
+        const entry = v as Record<string, unknown>;
+        if (typeof entry.id !== "string" || !entry.id.trim()) return [];
+        return [
+          {
+            id: entry.id,
+            label: typeof entry.label === "string" && entry.label.trim() ? entry.label : entry.id,
+          },
+        ];
+      })
+    : [];
+  return {
+    id: item.id,
+    label: typeof item.label === "string" && item.label.trim() ? item.label : item.id,
+    roles: Array.isArray(item.roles)
+      ? item.roles.filter((r): r is string => typeof r === "string")
+      : [],
+    available: item.available === true,
+    unavailable_reason:
+      typeof item.unavailable_reason === "string" ? item.unavailable_reason : null,
+    external_data: item.external_data === true,
+    data_destination: typeof item.data_destination === "string" ? item.data_destination : "",
+    streaming: item.streaming === true,
+    models: Array.isArray(item.models)
+      ? item.models.filter((m): m is string => typeof m === "string")
+      : [],
+    default_model: typeof item.default_model === "string" ? item.default_model : null,
+    allows_custom_models: item.allows_custom_models === true,
+    voices,
+    default_voice: typeof item.default_voice === "string" ? item.default_voice : null,
+    allows_custom_voices: item.allows_custom_voices === true,
+    supports_language: item.supports_language === true,
+    supports_keyterms: item.supports_keyterms === true,
+    supports_speed: item.supports_speed === true,
+    min_speed:
+      typeof item.min_speed === "number" && Number.isFinite(item.min_speed)
+        ? item.min_speed
+        : undefined,
+    max_speed:
+      typeof item.max_speed === "number" && Number.isFinite(item.max_speed)
+        ? item.max_speed
+        : undefined,
+    transport: typeof item.transport === "string" ? item.transport : undefined,
+    turn_modes: Array.isArray(item.turn_modes)
+      ? item.turn_modes.filter((m): m is string => typeof m === "string")
+      : undefined,
+    supports_barge_in: item.supports_barge_in === true,
+    supports_delegation: item.supports_delegation === true,
+    credential_source:
+      item.credential_source === "keychain" ||
+      item.credential_source === "env" ||
+      item.credential_source === "config" ||
+      item.credential_source === "unavailable" ||
+      item.credential_source === "none"
+        ? item.credential_source
+        : undefined,
+    has_stored_credential: item.has_stored_credential === true,
+    can_manage_credentials: item.can_manage_credentials === true,
+  };
+}
+
+function parseVoiceRole(raw: unknown): VoiceRoleCapability | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.provider !== "string" || !item.provider.trim()) return null;
+  return {
+    provider: item.provider,
+    model: typeof item.model === "string" ? item.model : undefined,
+    voice: typeof item.voice === "string" ? item.voice : undefined,
+    language: typeof item.language === "string" ? item.language : undefined,
+    keyterms: Array.isArray(item.keyterms)
+      ? item.keyterms.filter((k): k is string => typeof k === "string")
+      : undefined,
+    speed: typeof item.speed === "number" ? item.speed : undefined,
+    turn_detection: typeof item.turn_detection === "string" ? item.turn_detection : undefined,
+  };
+}
+
+export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const data = raw as Record<string, unknown>;
+  if (
+    typeof data.enabled !== "boolean" ||
+    !Array.isArray(data.profiles) ||
+    !Array.isArray(data.transcription_providers) ||
+    !Array.isArray(data.synthesis_providers)
+  )
+    return null;
+  const profiles = Array.isArray(data.profiles)
+    ? data.profiles.flatMap((p): VoiceProfileCapability[] => {
+        if (p === null || typeof p !== "object" || Array.isArray(p)) return [];
+        const entry = p as Record<string, unknown>;
+        if (typeof entry.id !== "string" || !entry.id.trim()) return [];
+        return [
+          {
+            id: entry.id,
+            label: typeof entry.label === "string" && entry.label.trim() ? entry.label : entry.id,
+            transcription: parseVoiceRole(entry.transcription),
+            synthesis: parseVoiceRole(entry.synthesis),
+            conversation: parseVoiceRole(entry.conversation),
+          },
+        ];
+      })
+    : [];
+  const transcription_providers = Array.isArray(data.transcription_providers)
+    ? data.transcription_providers.flatMap((p) => {
+        const parsed = parseVoiceProvider(p);
+        return parsed ? [parsed] : [];
+      })
+    : [];
+  const synthesis_providers = Array.isArray(data.synthesis_providers)
+    ? data.synthesis_providers.flatMap((p) => {
+        const parsed = parseVoiceProvider(p);
+        return parsed ? [parsed] : [];
+      })
+    : [];
+  const conversation_providers = Array.isArray(data.conversation_providers)
+    ? data.conversation_providers.flatMap((p) => {
+        const parsed = parseVoiceProvider(p);
+        return parsed ? [parsed] : [];
+      })
+    : [];
+  return {
+    enabled: data.enabled !== false,
+    allow_cloud: data.allow_cloud === true,
+    custom_cloud_allowed: data.custom_cloud_allowed === true,
+    default_profile: typeof data.default_profile === "string" ? data.default_profile : "local",
+    default_dictation_engine:
+      typeof data.default_dictation_engine === "string" ? data.default_dictation_engine : "sherpa",
+    profiles,
+    transcription_providers,
+    synthesis_providers,
+    conversation_providers,
+  };
 }
 
 function parseProviderAutomationNotices(value: unknown): Record<string, string> {
