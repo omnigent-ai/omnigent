@@ -4636,6 +4636,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "remote-host",
         "revoked-owner",
         "crash-backoff",
+        "crash-during-start",
         "crash-replicas",
         "exit-budget",
         "exit-budget-off",
@@ -4748,6 +4749,53 @@ async def test_factory_role_keepalive_gates(
             assert not keeper._pending and not keeper._retry and not keeper._crashed
             assert not factory._role_finishers
             assert not factory.conversation_store.get_conversation(session.id).archived
+            return
+        if gate in {"crash-during-start", "launch-failed"}:
+            from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
+
+            clock = [0.0]
+            monkeypatch.setattr(factory, "_monotonic", lambda: clock[0])
+            store = factory.conversation_store
+            answer = app.state.host_registry.send_text
+            launches = []
+
+            def settle_launch(connection, payload):
+                frame = decode_host_frame(payload)
+                session = (
+                    store.get_conversation(frame.session_id)
+                    if isinstance(frame, HostLaunchRunnerFrame)
+                    else None
+                )
+                if session is not None and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == _role:
+                    launches.append(session.id)
+                    if len(launches) == 1:
+                        if gate == "launch-failed":
+                            connection.pending_launches[frame.request_id].set_result(
+                                {"status": "failed", "error": "Synthetic spawn failure"}
+                            )
+                            return
+                        factory.role_session_ended(session, crashed=True)
+                answer(connection, payload)
+
+            monkeypatch.setattr(app.state.host_registry, "send_text", settle_launch)
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            assert len(launches) == 1
+            original = factory.identities.get_identity(pid, _role).active_session_id
+            if gate == "crash-during-start":
+                assert keeper._crashed[(0, pid, _role)][0] == original
+            else:
+                assert original is None
+            assert keeper.status(pid, _role)["state"] == "waiting"
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            assert len(launches) == 1
+            clock[0] += 61
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            replacement = factory.identities.get_identity(pid, _role).active_session_id
+            assert replacement and replacement != original
+            assert len(launches) == 2
             return
         if gate == "factory-off":
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})

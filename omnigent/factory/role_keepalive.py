@@ -429,7 +429,9 @@ class FactoryRoleKeepalive:
                             required_host_id=host_id,
                         )
                 state.error = None
-                self._crashed.pop(state_key, None)
+                with self._lock:
+                    if self._crashed.get(state_key) is crash:
+                        self._crashed.pop(state_key, None)
             except Exception as exc:
                 if isinstance(exc, WrongReplicaError):
                     continue
