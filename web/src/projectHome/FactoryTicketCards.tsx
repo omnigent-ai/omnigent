@@ -216,6 +216,7 @@ export function TicketCard({
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
   const statusContext = useCardStatus();
+  const numbered = ticket.number != null;
   // A question for the viewer shows once, as the hand mark, not also as a label chip.
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
   const chipAsk = statusContext.enabled ? ticket.ask : undefined;
@@ -271,8 +272,9 @@ export function TicketCard({
           </span>
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
-        {needsYou && <NeedsYouMark />}
-        <TicketCardActivity status={ticket.card_status} />
+        {/* Numbered cards drop the marks to the title's first line, below the number. */}
+        {needsYou && <NeedsYouMark className={numbered ? "mt-4" : undefined} />}
+        <TicketCardActivity status={ticket.card_status} className={numbered ? "mt-5" : undefined} />
       </span>
       {labels.length > 0 && (
         <TicketLabelChips
@@ -366,7 +368,7 @@ function TicketOwner({ ownerId }: { ownerId: string }) {
 }
 
 /** The card's question waits on the viewer: the hand in the theme's accent, on a tint of it. */
-function NeedsYouMark() {
+function NeedsYouMark({ className }: { className?: string }) {
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>
@@ -375,7 +377,10 @@ function NeedsYouMark() {
             role="img"
             aria-label="Needs your input"
             data-testid="factory-card-needs-you"
-            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-full bg-brand-accent/15 text-brand-accent pointer-coarse:w-auto pointer-coarse:px-2"
+            className={cn(
+              "inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-full bg-brand-accent/15 text-brand-accent pointer-coarse:w-auto pointer-coarse:px-2",
+              className,
+            )}
           >
             <HandIcon aria-hidden className="size-[15px]" />
             {/* Touch has no tooltip, so phones read the words beside the hand. */}
