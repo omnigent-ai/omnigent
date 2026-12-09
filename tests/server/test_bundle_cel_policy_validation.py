@@ -110,3 +110,29 @@ def test_non_cel_policy_arguments_are_not_dry_run(shape: str) -> None:
     bundle = _make_bundle_bytes({"config.yaml": yaml.safe_dump(config)})
     spec = validate_agent_bundle(bundle, validate_policy_params=True)
     assert spec.name == "review_agent"
+
+
+def _directory_bundle(arguments: object) -> bytes:
+    function: dict[str, object] = {"path": _CEL}
+    if arguments is not None:
+        function["arguments"] = arguments
+    config = {
+        "spec_version": 1,
+        "name": "review_agent",
+        "prompt": "hello",
+        "executor": {"type": "omnigent", "config": {"harness": "claude-sdk"}},
+        "guardrails": {"policies": {"block_rm": {"type": "function", "function": function}}},
+    }
+    return _make_bundle_bytes({"config.yaml": yaml.safe_dump(config)})
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{1: "x", "other": "y"}, {"expression": GUARDED, 2: "x"}, {}, None],
+    ids=["mixed-key-types", "int-key", "empty", "missing"],
+)
+def test_malformed_cel_arguments_are_invalid_input_not_server_errors(arguments: object) -> None:
+    with pytest.raises(OmnigentError) as raised:
+        validate_agent_bundle(_directory_bundle(arguments), validate_policy_params=True)
+    assert raised.value.code == ErrorCode.INVALID_INPUT
+    assert "block_rm" in str(raised.value)

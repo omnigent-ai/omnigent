@@ -169,14 +169,23 @@ def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
         if not isinstance(policy, FunctionPolicySpec) or policy.function is None:
             continue
         handler, params = resolve_function_policy(policy.function.path, policy.function.arguments)
-        if handler != _CEL_POLICY_HANDLER or params is None:
+        if handler != _CEL_POLICY_HANDLER:
             continue
-        error = validate_factory_params(handler, dict(params))
-        if error is not None:
+        invalid = f"guardrails policy {policy.name!r} is invalid: "
+        if params is not None and not all(isinstance(key, str) for key in params):
             raise OmnigentError(
-                f"guardrails policy {policy.name!r} is invalid: {error}",
+                f"{invalid}parameter names must be strings",
                 code=ErrorCode.INVALID_INPUT,
             )
+        try:
+            error = validate_factory_params(handler, None if params is None else dict(params))
+        except (TypeError, ValueError) as exc:
+            raise OmnigentError(
+                f"{invalid}parameters could not be validated ({type(exc).__name__})",
+                code=ErrorCode.INVALID_INPUT,
+            ) from None
+        if error is not None:
+            raise OmnigentError(f"{invalid}{error}", code=ErrorCode.INVALID_INPUT)
     for sub in spec.sub_agents:
         _reject_uploaded_invalid_policy_params(sub)
 
