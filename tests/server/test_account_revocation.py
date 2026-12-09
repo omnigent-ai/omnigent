@@ -10,6 +10,12 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 
 from tests.server.helpers import build_agent_bundle
+
+# Import the helper's app factory before setup_app temporarily replaces it.
+from tests.server.integration.test_session_host_launch import (
+    _serve_one_launch,
+    _websocket_scope,
+)
 from tests.server.test_accounts import _build_accounts_app, _login
 
 
@@ -1328,10 +1334,6 @@ async def test_existing_session_transfers_between_hosts(setup_app, workflow):
     from omnigent.host.daemon_launch import launch_or_reuse_daemon_runner
     from omnigent.host.frames import HostHelloFrame, encode_host_frame
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
-    from tests.server.integration.test_session_host_launch import (
-        _serve_one_launch,
-        _websocket_scope,
-    )
 
     admin, alice, stores, _ = setup_app
     app = admin.app
