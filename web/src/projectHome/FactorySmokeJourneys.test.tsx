@@ -452,6 +452,9 @@ function serve({
       state.links = state.links.filter((link) => link.id !== path.slice(LINKS.length + 1));
       return json({ deleted: true });
     }
+    // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
+    if (path === `${PROJECT}/factory/mandate-proposals` && method === "GET")
+      return json({ items: [], next_cursor: null });
     unhandled.push(`${method} ${path}`);
     return json(
       { error: { code: "not_found", message: `Unexpected request: ${method} ${path}` } },

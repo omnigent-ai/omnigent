@@ -517,23 +517,6 @@ describe("mandate proposals", () => {
     expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
   });
 
-  it("shows a shared Editor, who can't accept proposals, no count and reads none for it", async () => {
-    ownership.owned = false;
-    const server = serve({ mandate: "Ship weekly.", level: LEVEL_EDIT, betaAvailable: true });
-    await propose("Ship daily.");
-    renderHeader();
-    const trigger = await screen.findByRole("button", { name: "Project actions for Payments" });
-    expect(within(trigger).queryByTestId("attention-dot")).toBeNull();
-    await openMenu();
-    const item = await screen.findByRole("menuitem", { name: "View mandate" });
-    expect(within(item).queryByTestId("attention-count")).toBeNull();
-    expect(
-      server.recorded.filter(
-        ({ method, path }) => method === "GET" && path.endsWith("/mandate-proposals"),
-      ),
-    ).toEqual([]);
-  });
-
   it("waits for unsaved edits before accepting a replacement", async () => {
     serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Keep payments fast.");
@@ -557,13 +540,24 @@ describe("mandate proposals", () => {
     });
     await propose("Keep payments fast.");
     renderHeader();
+    // Someone who can't accept proposals gets no count and reads none until the dialog opens.
+    const trigger = await screen.findByRole("button", { name: "Project actions for Payments" });
+    expect(within(trigger).queryByTestId("attention-dot")).toBeNull();
     await openMenu();
-    fireEvent.click(await screen.findByRole("menuitem", { name: "View mandate" }));
+    const item = await screen.findByRole("menuitem", { name: "View mandate" });
+    expect(within(item).queryByTestId("attention-count")).toBeNull();
+    const proposalReads = () =>
+      server.recorded.filter(
+        ({ method, path }) => method === "GET" && path.endsWith("/mandate-proposals"),
+      );
+    expect(proposalReads()).toEqual([]);
+    fireEvent.click(item);
     const dialog = await screen.findByRole("dialog", { name: "Mandate" });
     const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
     expect(within(dialog).getByRole("region", { name: "Proposed changes" })).toHaveTextContent(
       "only once a Manager or the project owner accepts it.",
     );
+    expect(proposalReads()).toHaveLength(1);
     expect(within(card).queryByRole("button")).toBeNull();
     expect(writes(server.recorded)).toHaveLength(1);
   });

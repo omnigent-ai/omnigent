@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { factoryKeys, listMandateProposals } from "@/lib/factoryApi";
+import { ApiError } from "@/lib/sessionsApi";
 
 /** Proposals arrive from agents with no live event, so the count re-reads this often. */
 const REFRESH_MS = 60_000;
@@ -21,10 +22,15 @@ export function usePendingMandateProposals(
     queryFn: () => listMandateProposals(projectId as string),
     enabled,
     staleTime: 30_000,
-    // A server without the proposal routes, or a failing one, stops the re-reads.
-    refetchInterval: (query) => (query.state.error ? false : REFRESH_MS),
+    // A server without the proposal routes, or lost access, stops the re-reads; a passing
+    // failure doesn't.
+    refetchInterval: (query) => (lastingRefusal(query.state.error) ? false : REFRESH_MS),
   });
   return enabled ? (proposals.data?.items.length ?? 0) : 0;
+}
+
+function lastingRefusal(error: unknown): boolean {
+  return error instanceof ApiError && [401, 403, 404].includes(error.status);
 }
 
 /** How a waiting count reads to assistive tech, after the entry point's own name. */
