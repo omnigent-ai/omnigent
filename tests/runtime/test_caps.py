@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
 from unittest.mock import Mock, sentinel
@@ -260,3 +263,31 @@ def test_execution_timeout_resolution(
     # Failure means the dataclass fields don't hold the values passed
     # to their constructors, which would break the runtime's clamping.
     assert resolved == expected
+
+
+def test_runner_session_init_caps_do_not_import_the_database_layer() -> None:
+    """Default caps, as a runner's session init builds them, stay free of ``omnigent.db``.
+
+    A runner records the server's routing answer during session init, which creates the
+    default caps and their :class:`~omnigent.server.routing_settings.RoutingSettings`. The
+    runner never uses the database layer; importing it there (SQLAlchemy and every ORM model)
+    adds hundreds of milliseconds before the relaunched runner's first request. Runs in a
+    fresh subprocess so another test's imports can't mask the regression.
+    """
+    probe = (
+        "import sys\n"
+        "import omnigent.runner.app\n"
+        "from omnigent import runtime\n"
+        "runtime.set_remote_routing_available(True)\n"
+        "runtime.routing_stamp()\n"
+        "loaded = sorted(m for m in ('omnigent.db', 'sqlalchemy') if m in sys.modules)\n"
+        "assert not loaded, f'session-init caps imported {loaded}'\n"
+    )
+    # Hand the child this process's import roots so ``omnigent`` resolves to the code under test.
+    child_env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+
+    result = subprocess.run(
+        [sys.executable, "-c", probe], env=child_env, capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, result.stderr

@@ -34,6 +34,12 @@ from omnigent.models.model_fallbacks import (
     SMART_ROUTING_TASK_V1_CODEX_ARMS,
 )
 from omnigent.models.model_metadata import ModelCostTier, ModelIntent, ModelWireAPI
+from omnigent.server.routing_settings import (
+    _MODEL_ROUTE_PREFIX,
+    DEFAULT_ROUTER_NAME,
+    MODEL_ID_PREFIXES,
+    RoutingSettings,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -891,17 +897,6 @@ def router_permanently_disabled(status_code: int, body: str) -> bool:
 # expects to be offered, how a pick maps back to a servable catalog id, and
 # which harness can run it. Callers never see router vocabulary.
 
-DEFAULT_ROUTER_NAME = "task_v1"
-
-# Catalog ids carry these prefixes; the router keys ids bare. A deployment with
-# different ones sets ``routing.model_prefix``. Kept in sync with
-# ``claude_model_vocabulary._CATALOG_PREFIXES``, which the hook path uses
-# because it cannot read server config.
-# The prefix a gateway model ROUTE carries (as opposed to a serving endpoint's
-# ``databricks-`` prefix); also how a servable alias below is spelled.
-_MODEL_ROUTE_PREFIX = "system.ai."
-MODEL_ID_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
-
 
 def strip_catalog_prefix(model: str, prefixes: Sequence[str]) -> str:
     """Strip the first matching *prefixes* entry from a catalog model id.
@@ -1050,50 +1045,6 @@ def task_v1_claude_arms() -> tuple[str, ...]:
     if menus is None:
         return _TASK_V1_CLAUDE_ARMS
     return tuple(menus.get("cc", _TASK_V1_CLAUDE_ARMS))
-
-
-@dataclass(frozen=True)
-class RoutingSettings:
-    """Deployment routing knobs, parsed from the server ``routing:`` block.
-
-    Hung on :attr:`~omnigent.runtime.caps.RuntimeCaps.routing_settings` so
-    every consumer reads one value object instead of re-parsing config.
-
-    The four table fields carry facts probed against ONE gateway's catalog. They
-    are overridable so a managed deployment fronting a different menu configures
-    it instead of forking this module; ``None`` on any of them keeps the
-    module-level constant, which stays the single definition of the default.
-
-    :param router_name: Router strategy to invoke, e.g. ``"task_v1"``.
-    :param selection_model: Model the router should use for its own
-        extraction call, sent as ``route_selector.config.model``. ``None``
-        leaves the router's frozen default in place — which a workspace may
-        not serve, making every ``routes:select`` 404 until one is pinned.
-    :param model_prefixes: Prefixes this deployment's catalog attaches to
-        model ids that the router keys bare; see :data:`MODEL_ID_PREFIXES`.
-    :param menus: Scenario key (``cc`` / ``codex`` / ``both``) → the full arm
-        menu the router requires when that scenario is inferred. ``None`` uses
-        :data:`TASK_V1_MENUS` for ``task_v1`` and no menu for any other router.
-    :param servable_aliases: Bare model id → the exact id this gateway serves
-        it as, for models whose catalog spelling is not the served one.
-        ``None`` uses :data:`_SERVABLE_ALIASES`.
-    :param current_generation_models: Harness family → the router's own current
-        arms, offered as candidates so a routed arm resolves to its own
-        endpoint. ``None`` uses :data:`_CURRENT_GENERATION_MODELS`.
-    :param model_effort_caps: Per-model reasoning-effort ceilings this
-        gateway imposes. ``None`` uses
-        :data:`~omnigent.util.reasoning_effort.DEFAULT_MODEL_EFFORT_CAPS`. The
-        provider ladders themselves are not configurable — they are the wire
-        APIs' own vocabularies, not a deployment fact.
-    """
-
-    router_name: str = DEFAULT_ROUTER_NAME
-    selection_model: str | None = None
-    model_prefixes: tuple[str, ...] = MODEL_ID_PREFIXES
-    menus: Mapping[str, Sequence[str]] | None = None
-    servable_aliases: Mapping[str, str] | None = None
-    current_generation_models: Mapping[str, Sequence[str]] | None = None
-    model_effort_caps: ModelEffortCaps | None = None
 
 
 def _string_list(raw: Any) -> tuple[str, ...] | None:  # type: ignore[explicit-any]  # parsed YAML
