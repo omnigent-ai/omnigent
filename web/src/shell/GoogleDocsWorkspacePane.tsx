@@ -1,5 +1,5 @@
-import { useId, useState } from "react";
-import { ExternalLink, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { useId, useRef, useState } from "react";
+import { ExternalLink, MoreHorizontal, Plus, Trash2, WandSparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -17,6 +17,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { classifyGoogleDocsUrl } from "@/lib/googleDocs";
 import { LEVEL_READ } from "@/lib/permissionsApi";
+import { requestGoogleDocReview } from "@/lib/googleDocsRequests";
+import { AgentReviewButton } from "./AgentReviewButton";
 import { GoogleDocsSessionProvider, useGoogleDocsSession } from "./GoogleDocsSessionContext";
 
 export interface GoogleDocsWorkspacePaneProps {
@@ -33,6 +35,28 @@ function PaneContent({ visible = true }: GoogleDocsWorkspacePaneProps) {
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
   const inputId = useId();
+  const latest = useRef(state);
+  latest.current = state;
+  const reviewing = useRef(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  async function requestReview() {
+    if (!displayed || !canEdit || reviewing.current || !state.isCurrent()) return;
+    const captured = state;
+    const current = () => captured.isCurrent() && latest.current.canEdit;
+    reviewing.current = true;
+    setReviewBusy(true);
+    setReviewError(null);
+    try {
+      await requestGoogleDocReview(state.sessionId, displayed.originalUrl, current);
+    } catch (reason) {
+      if (current())
+        setReviewError(reason instanceof Error ? reason.message : "Could not request review.");
+    } finally {
+      reviewing.current = false;
+      if (captured.isCurrent()) setReviewBusy(false);
+    }
+  }
   const active = entries.find((entry) => {
     const link = classifyGoogleDocsUrl(entry.documentUrl);
     return link.kind === "embed" && link.reference.documentId === displayed?.documentId;
@@ -116,6 +140,16 @@ function PaneContent({ visible = true }: GoogleDocsWorkspacePaneProps) {
                 Open in Google Docs
               </a>
             </Button>
+            <AgentReviewButton
+              className="hidden @min-[36rem]/google-docs:inline-flex"
+              disabled={!canEdit || busy || reviewBusy}
+              title={
+                !canEdit ? "Session edit access is required to request agent review" : undefined
+              }
+              onClick={() => void requestReview()}
+            >
+              Request agent review
+            </AgentReviewButton>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -128,12 +162,24 @@ function PaneContent({ visible = true }: GoogleDocsWorkspacePaneProps) {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                <DropdownMenuItem
+                  disabled={!canEdit || busy || reviewBusy}
+                  onSelect={() => void requestReview()}
+                >
+                  <WandSparklesIcon className="size-3.5" />
+                  Request agent review
+                </DropdownMenuItem>
                 <DropdownMenuItem asChild>{external}</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           </>
         )}
       </div>
+      {reviewError && (
+        <p role="alert" className="p-2 text-sm text-destructive">
+          {reviewError}
+        </p>
+      )}
       {(state.loadError || state.error) && (
         <div role="alert" className="p-2 text-sm text-destructive">
           {state.error ?? state.loadError}{" "}

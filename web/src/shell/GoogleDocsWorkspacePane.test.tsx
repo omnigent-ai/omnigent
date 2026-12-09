@@ -2,9 +2,13 @@
 import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
+import { initChatStore, useChatStore } from "@/store/chatStore";
+import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity, setSessionHostResolver } from "@/lib/identity";
+import { classifyGoogleDocsUrl } from "@/lib/googleDocs";
 import { GoogleDocsWorkspacePane } from "./GoogleDocsWorkspacePane";
 import {
   GoogleDocsSessionProvider,
@@ -35,13 +39,18 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+// Like the server, share only the canonical URL.
+function canonical(url: string): string {
+  const link = classifyGoogleDocsUrl(url);
+  return link.kind === "embed" ? link.reference.canonicalUrl : url;
+}
 async function server(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const id = decodeURIComponent(String(input).split("/sessions/")[1].split("/")[0]);
   if (init?.method === "POST") {
     const url = JSON.parse(init.body as string).url as string;
     const doc = url.split("/d/")[1].split(/[/?#]/)[0];
     if (!entries.some((entry) => entry.document_url.includes(`/d/${doc}/`)))
-      entries = [{ document_url: url, added_at: 30 }, ...entries];
+      entries = [{ document_url: canonical(url), added_at: 30 }, ...entries];
   }
   if (init?.method === "DELETE") {
     const doc = String(input).split("/").at(-1)!;
@@ -359,6 +368,21 @@ it("adds from the empty state and offers Open in Google Docs in the compact menu
   );
 });
 
+it("shows the server's canonical entry after adding a link with account parameters", async () => {
+  entries = [];
+  render(tree());
+  await waitFor(() => expect(screen.queryByText("Loading session documents…")).toBeNull());
+  const shared = "https://docs.google.com/document/d/C/edit?tab=t.x";
+  fireEvent.change(screen.getByLabelText("Google Docs URL"), {
+    target: { value: "https://docs.google.com/document/d/C/edit?usp=sharing&authuser=1#tab=t.x" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Add to session" }));
+  const editor = await screen.findByTitle("Google Docs editor");
+  expect(editor).toHaveAttribute("src", shared + "&embedded=true");
+  expect(screen.getByRole("combobox", { name: "Session document" })).toHaveTextContent(shared);
+  expect(screen.queryByText(/not linked/)).toBeNull();
+});
+
 it("keeps its children mounted when a session appears or goes away", async () => {
   const mounts = vi.fn();
   function Probe() {
@@ -445,6 +469,77 @@ it("rejects captured intents after leaving and returning to the same session", a
   expect(staleOpen(B)).toBe(false);
   expect(fetchMock).toHaveBeenCalledTimes(before);
   expect(frame()).toHaveAttribute("src", canonicalA);
+});
+
+describe("Request agent review", () => {
+  beforeEach(() => {
+    writeAlwaysSteer(false);
+    initChatStore(new QueryClient({ defaultOptions: { queries: { retry: false } } }));
+    useChatStore.setState({
+      conversationId: sessionId,
+      boundAgentId: "agent",
+      abortController: new AbortController(),
+      blocks: [],
+      pendingUserMessages: [],
+      queuedMessages: [],
+      status: "idle",
+      sessionStatus: "idle",
+      startupPending: false,
+    });
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input).endsWith("/events")
+        ? Response.json({ queued: true, item_id: "review_input" })
+        : server(input, init),
+    );
+  });
+  afterEach(() => {
+    useChatStore.getState().abortController?.abort();
+  });
+  const posts = () =>
+    fetchMock.mock.calls.filter(
+      ([input, init]) => String(input).endsWith("/events") && init?.method === "POST",
+    );
+
+  it("says the agent is busy instead of queueing a review", async () => {
+    useChatStore.setState({ status: "streaming", sessionStatus: "running" });
+    render(tree());
+    const editor = await screen.findByTitle("Google Docs editor");
+    fireEvent.click(screen.getByRole("button", { name: "Request agent review" }));
+    await screen.findByText("The agent is busy. Request review once it finishes.");
+    expect(useChatStore.getState().queuedMessages).toEqual([]);
+    expect(posts()).toHaveLength(0);
+    expect(frame()).toBe(editor);
+  });
+
+  it("provides the same captured review action in the compact menu and disables it for readers", async () => {
+    const view = render(tree(sessionId, 1));
+    await screen.findByTitle("Google Docs editor");
+    expect(screen.getByRole("button", { name: "Request agent review" })).toBeDisabled();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Document actions" }));
+    expect(screen.getByRole("menuitem", { name: "Request agent review" })).toHaveAttribute(
+      "data-disabled",
+    );
+    await user.keyboard("{Escape}");
+    view.rerender(tree());
+    await user.click(screen.getByRole("button", { name: "Document actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "Request agent review" }));
+    await waitFor(() => expect(posts()).toHaveLength(1));
+    expect(String(posts()[0][1]?.body)).toContain(
+      "https://docs.google.com/document/d/A/edit?tab=t.one",
+    );
+  });
+
+  it("surfaces policy denial without replacing the iframe", async () => {
+    render(tree());
+    const editor = await screen.findByTitle("Google Docs editor");
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input).endsWith("/events") ? Response.json({ denied: true }) : server(input, init),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Request agent review" }));
+    await screen.findByText("The session’s policy blocked the document review request.");
+    expect(frame()).toBe(editor);
+  });
 });
 
 it("rejects captured mutation callbacks after session edit access is revoked", async () => {
