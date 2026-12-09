@@ -1945,7 +1945,7 @@ async def test_http_role_create_preserves_revoked_account_authority(
 
 
 @pytest.mark.parametrize(
-    "routing", ["keyed", "unkeyed", "changed", "public-keyed", "public-unkeyed"]
+    "routing", ["keyed", "unkeyed", "changed", "public-keyed", "public-unkeyed", "public-template"]
 )
 async def test_http_role_create_routes_to_the_saved_host(
     client_for: Any, db_uri: str, routing: str, monkeypatch: pytest.MonkeyPatch
@@ -1972,7 +1972,17 @@ async def test_http_role_create_routes_to_the_saved_host(
                 config={**factory.project(project_id).config, "host_id": host_id},
             )
             monkeypatch.setattr(_host_launch, "_host_sharded", True)
-            keyed = routing == "public-keyed"
+            conversations = SqlAlchemyConversationStore(db_uri)
+            template = None
+            if routing == "public-template":
+                template = conversations.create_conversation(
+                    project_id=project_id,
+                    agent_id=NATIVE_AGENT_ID,
+                    labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
+                )
+                left._transport.app.state.permission_store.grant(ALICE, template.id, LEVEL_OWNER)
+                factory.identities.set_active_session(project_id, identity_id, template.id)
+            keyed = routing != "public-unkeyed"
             headers = HEADERS if keyed else {**HEADERS, OMNIGENT_SLICE_KEY_HEADER: host_id}
             refusal = await _start(left, project_id, identity_id, headers)
             assert refusal.status_code == 400, refusal.text
@@ -1980,6 +1990,12 @@ async def test_http_role_create_routes_to_the_saved_host(
             assert error["code"] == ErrorCode.WRONG_REPLICA
             assert error["slice_key_header"] == OMNIGENT_SLICE_KEY_HEADER
             assert error["slice_key"] == (host_id if keyed else None)
+            if template is not None:
+                assert not conversations.get_conversation(template.id).archived
+                assert (
+                    factory.identities.get_identity(project_id, identity_id).active_session_id
+                    == template.id
+                )
             if routing == "public-unkeyed":
                 assert SqlAlchemyConversationStore(db_uri).list_conversations().data == []
                 assert (
@@ -1996,6 +2012,12 @@ async def test_http_role_create_routes_to_the_saved_host(
                 started.json()["session_id"]
             )
             assert session and session.host_id == host_id
+            if template is not None:
+                assert conversations.get_conversation(template.id).archived
+                assert (
+                    factory.identities.get_identity(project_id, identity_id).active_session_id
+                    == session.id
+                )
             return
 
         class RoutedPlane(httpx.AsyncBaseTransport):

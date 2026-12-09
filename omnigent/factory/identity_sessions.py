@@ -478,6 +478,7 @@ async def _start_identity_session(
         if factory._sessions is not None and snapshot.active_session_id
         else None
     )
+    retained_template = None
     if (
         host_id is not None
         and existing is not None
@@ -486,11 +487,15 @@ async def _start_identity_session(
         and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
         and await asyncio.to_thread(unplaced_native_role_session, factory, existing)
     ):
-        archived = await request.app.state.session_archive(
-            request, caller.user_id, existing.id, expected_runner=existing
+        retained_template = existing
+
+    def replaces_template(session: Conversation) -> bool:
+        return (
+            retained_template is not None
+            and session.id == retained_template.id
+            and session.host_id is None
+            and session.runner_id is None
         )
-        if not archived:
-            raise OmnigentError("The role's runner changed; retry", code=ErrorCode.CONFLICT)
 
     def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
         start, agent = factory.identity_session_settings(
@@ -550,6 +555,7 @@ async def _start_identity_session(
             and not is_session_closed(existing.labels, existing.title)
             and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
+            and not replaces_template(existing)
         ):
             return None
         settings = settings_for(snapshot)
@@ -587,6 +593,7 @@ async def _start_identity_session(
             and not is_session_closed(existing.labels, existing.title)
             and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
+            and not replaces_template(existing)
         ):
             return identity.active_session_id, RoleSessionReply(
                 session_id=existing.id, joined=True
@@ -656,6 +663,29 @@ async def _start_identity_session(
         role_sessions = request.app.state.role_sessions
         pending = asyncio.create_task(role_sessions.create(create_request))
 
+        async def adopt_created_role(ready: RoleSessionReply) -> RoleSessionReply:
+            adopted = await _adopt_role_session(
+                factory,
+                role_sessions,
+                project.id,
+                snapshot.id,
+                expected,
+                ready,
+                automatic=automatic,
+            )
+            if retained_template is not None and adopted.session_id != retained_template.id:
+                archived = await request.app.state.session_archive(
+                    request,
+                    caller.user_id,
+                    retained_template.id,
+                    expected_runner=retained_template,
+                )
+                if not archived:
+                    raise OmnigentError(
+                        "The role's runner changed; retry", code=ErrorCode.CONFLICT
+                    )
+            return adopted
+
         async def finish_pending() -> None:
             remote = isinstance(role_sessions, HttpRoleSessions)
             while True:
@@ -675,15 +705,7 @@ async def _start_identity_session(
                             raise
             if remote and not automatic:
                 ready = ready.model_copy(update={"joined": True})
-            await _adopt_role_session(
-                factory,
-                role_sessions,
-                project.id,
-                snapshot.id,
-                expected,
-                ready,
-                automatic=automatic,
-            )
+            await adopt_created_role(ready)
 
         try:
             async with asyncio.timeout(
@@ -714,15 +736,7 @@ async def _start_identity_session(
                 "The role session is still starting; retry the request",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
-        started = await _adopt_role_session(
-            factory,
-            role_sessions,
-            project.id,
-            snapshot.id,
-            expected,
-            started,
-            automatic=automatic,
-        )
+        started = await adopt_created_role(started)
     return {
         "object": "project.identity.session",
         "identity_id": api_identity_id(snapshot.id),
