@@ -14497,29 +14497,39 @@ async def _create_session_from_existing_agent(
             }
         )
         with creation_stage("create_persistence_ms"):
-            conv = conversation_store.create_conversation(
-                agent_id=agent.id,
-                title=_created_session_title(body, workflow),
-                parent_conversation_id=body.parent_session_id,
-                runner_id=inherited_runner_id,
-                kind="sub_agent" if body.parent_session_id else "default",
-                sub_agent_name=body.sub_agent_name,
-                host_id=body.host_id,
-                workspace=canonical_workspace,
-                git_branch=git_branch,
-                terminal_launch_args=validated_launch_args,
-                project_id=project_id,
-                labels=initial_labels or None,
-                model_override=model_override,
-                reasoning_effort=reasoning_effort,
-                cost_control_mode_override=cost_control_mode_override,
-                subagent_routing_override=subagent_routing_override,
-                harness_override=harness_override,
-                **snapshot_kwargs,
+            # The insert is two write transactions, so it runs off the event loop.
+            insert = asyncio.ensure_future(
+                asyncio.to_thread(
+                    conversation_store.create_conversation,
+                    agent_id=agent.id,
+                    title=_created_session_title(body, workflow),
+                    parent_conversation_id=body.parent_session_id,
+                    runner_id=inherited_runner_id,
+                    kind="sub_agent" if body.parent_session_id else "default",
+                    sub_agent_name=body.sub_agent_name,
+                    host_id=body.host_id,
+                    workspace=canonical_workspace,
+                    git_branch=git_branch,
+                    terminal_launch_args=validated_launch_args,
+                    project_id=project_id,
+                    labels=initial_labels or None,
+                    model_override=model_override,
+                    reasoning_effort=reasoning_effort,
+                    cost_control_mode_override=cost_control_mode_override,
+                    subagent_routing_override=subagent_routing_override,
+                    harness_override=harness_override,
+                    **snapshot_kwargs,
+                )
             )
-            persisted = conv
-            if on_persisted is not None:
-                on_persisted(conv.id, conv, remove_created_worktree)
+            try:
+                conv = await await_joined(insert)
+            finally:
+                # A request cancelled during the insert still waits for it, and the
+                # caller's undo needs the session it stored.
+                if insert.done() and not insert.cancelled() and insert.exception() is None:
+                    persisted = insert.result()
+                    if on_persisted is not None:
+                        on_persisted(persisted.id, persisted, remove_created_worktree)
             if workflow is not None:
                 # Joined like the create's other writes: the journal entry and its marker
                 # land before an undo after a cancellation.
