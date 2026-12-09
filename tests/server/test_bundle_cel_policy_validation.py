@@ -244,8 +244,47 @@ def test_realistic_bundle_of_guarded_policies_uploads() -> None:
 
 
 def test_session_policy_validation_keeps_a_fresh_budget_per_call() -> None:
-    from omnigent.policies.registry import validate_factory_params
+    from omnigent.policies.registry import load_registry, validate_factory_params
 
+    load_registry()
     params = {"expression": _HEAVY.format(n=0)}
     results = [validate_factory_params(_CEL, params) for _ in range(6)]
     assert results == [None] * 6  # six near-limit validations: no shared budget outside a bundle
+    # Negative control: the same call still rejects an invalid expression.
+    assert validate_factory_params(_CEL, {"expression": _UNGUARDED}) is not None
+
+
+def test_parent_and_child_share_one_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import omnigent.policies.builtins.cel as cel
+
+    heavy = _HEAVY.format(n=0)
+
+    def parent_and_child(parent: bool, child: bool) -> bytes:
+        def config(name: str, with_policy: bool) -> dict[str, object]:
+            cfg: dict[str, object] = {
+                "spec_version": 1,
+                "name": name,
+                "prompt": "hello",
+                "executor": {"type": "omnigent", "config": {"harness": "claude-sdk"}},
+            }
+            if with_policy:
+                cfg["guardrails"] = {
+                    "policies": {f"{name}_cel": _policy(heavy, handler_syntax=False)}
+                }
+            return cfg
+
+        root = config("review_agent", parent)
+        root["tools"] = {"agents": ["child_agent"]}
+        return _make_bundle_bytes(
+            {
+                "config.yaml": yaml.safe_dump(root),
+                "agents/child_agent/config.yaml": yaml.safe_dump(config("child_agent", child)),
+            }
+        )
+
+    # One allowance for the whole bundle: either policy fits alone, both together do not.
+    monkeypatch.setattr(cel, "_BUNDLE_VALIDATION_BUDGET_MULTIPLE", 1)
+    for parent, child in [(True, False), (False, True)]:
+        validate_agent_bundle(parent_and_child(parent, child), validate_policy_params=True)
+    with pytest.raises(OmnigentError, match="total CEL validation budget"):
+        validate_agent_bundle(parent_and_child(True, True), validate_policy_params=True)

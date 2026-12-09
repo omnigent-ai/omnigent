@@ -28,3 +28,10 @@ def test_legacy_denial_matches() -> None:
 
 def test_reason_without_denial_does_not_match() -> None:
     assert not polly_cuj._is_policy_denial(f"note: {_REASON}", _REASON)
+
+
+def test_bracketed_sdk_denial_matches() -> None:
+    legacy = f'[Denied by policy: gate] {{"denied_by_policy": "gate", "reason": "{_REASON}"}}'
+    named = f"[Denied by policy 'gate': {_REASON}]"
+    assert polly_cuj._is_policy_denial(legacy, _REASON)
+    assert polly_cuj._is_policy_denial(named, _REASON)
