@@ -733,6 +733,7 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
     says what was dropped."""
     from starlette.datastructures import Headers
 
+    from omnigent.db.db_models import SqlConversationItem, current_workspace_id
     from omnigent.server.factory_turn_cap import entries, terminal_input
     from omnigent.server.schemas import SessionEventInput
     from omnigent.server.startup_inputs import session_inputs
@@ -785,7 +786,7 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
                 [
                     NewConversationItem(
                         type="message",
-                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        response_id="seed_history",
                         status="failed",
                         created_by=ALICE,
                         data=MessageData(
@@ -825,6 +826,17 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
             headers=Headers(),
             first=False,
         )
+        if failed:
+            with env.conversations._conv_session_immediate("seed_retained_failures") as session:
+                session.execute(
+                    sa.update(SqlConversationItem)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == env.router,
+                        SqlConversationItem.id.in_(failed),
+                    )
+                    .values(response_id=PENDING_INPUT_RESPONSE_ID)
+                )
         assert queued() == {
             **failed,
             busy: "incomplete",

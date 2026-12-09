@@ -286,7 +286,12 @@ def test_enabled_recovery_preserves_retained_failures(db_uri, state):
         _measure_disabled_reader(store, "recovery", _READER_STATES[state], delivery_enabled=True)
     )
     assert measured["locks"] == int(state == "empty"), measured
-    assert len(measured["writes"]) == (2 if state == "empty" else 0)
+    mutations = [
+        statement
+        for statement in measured["writes"]
+        if not statement.startswith("UPDATE conversations SET updated_at = updated_at")
+    ]
+    assert len(mutations) == int(state == "empty"), measured
     assert measured["result"] == [False, False]
     assert measured["remaining"] == ([(0, "failed")] if state == "failed" else [])
     assert measured["label"] == ("ready" if state == "failed" else None)
