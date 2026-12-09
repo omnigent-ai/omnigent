@@ -11,6 +11,14 @@ user's scripts and SDK clients (``automated``) and the same user's browser
 runaway script can't starve its owner's own web UI. Requests without an
 authenticated user, and paths outside ``/v1/``, are not limited here.
 
+The class comes from self-reported headers (``X-Omnigent-Client`` /
+``User-Agent``), because a user's browser, scripts and runners share the same
+credentials. So these budgets contain honest and accidental floods, not a
+client that lies about what it is: one claiming to be a browser or a runner
+draws on that class's budget instead. Use bans for deliberate abuse. Budgets
+are per server process, so with N workers or replicas a user's ceiling is N
+times the configured rate.
+
 Nothing is limited unless configured. In the server config::
 
     rate_limits:
