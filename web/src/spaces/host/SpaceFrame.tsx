@@ -336,6 +336,13 @@ export interface SpaceFrameProps {
   onAddComment?: (selection: SpaceSelection) => void;
   /** The comments panel stacks below it on small screens, so the frame may shrink to fit. */
   commentsStacked?: boolean;
+  /**
+   * Kept running off screen by the frame cache, to show again later. Its polls wait, and
+   * nothing of it shows over the page the viewer is on.
+   */
+  parked?: boolean;
+  /** Told when the frame's page can't be kept: it stopped, or never connected. */
+  onStopped?: () => void;
 }
 
 interface PendingConfirmation {
@@ -445,6 +452,8 @@ export function SpaceFrame({
   sessionId,
   onAddComment,
   commentsStacked = false,
+  parked = false,
+  onStopped,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
   // A preview's data is seeded once, when its frame mounts; a new set of records remounts it.
@@ -472,6 +481,10 @@ export function SpaceFrame({
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
   const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+  const parkedRef = useRef(parked);
+  parkedRef.current = parked;
+  const onStoppedRef = useRef(onStopped);
+  onStoppedRef.current = onStopped;
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
   // reporter (see the effect below); a preview reports nothing.
@@ -770,7 +783,8 @@ export function SpaceFrame({
   // from the loaded rows) drops it without reporting an answer.
   const observedWaitingRef = useRef(new Set<string>());
   useEffect(() => {
-    if (!pendingInputActive) return;
+    // A parked frame hears what changed once it shows again.
+    if (!pendingInputActive || parked) return;
     const latest = pendingLatestRef.current;
     // Record which parent row mirrors each waiting child before it leaves, so answering it outside
     // the space's popover still resolves as answered instead of unknown.
@@ -791,7 +805,7 @@ export function SpaceFrame({
       }
     }
     bridgeRef.current?.setPendingInput(items, answered);
-  }, [pendingInputActive, pendingInputKey, serverPendingInputKey, sessionState]);
+  }, [pendingInputActive, parked, pendingInputKey, serverPendingInputKey, sessionState]);
 
   const readPendingInput = useCallback(
     async (signal: AbortSignal) => {
@@ -1007,9 +1021,12 @@ export function SpaceFrame({
           }
         },
       });
+      // A frame that connects while parked starts with its polls waiting.
+      bridgeRef.current.setHidden(parkedRef.current);
       if (!preview) {
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
-        noteSpaceFrameConnected(latest.app.id);
+        // A page waiting for this space's frame waits for one it can see.
+        if (!parkedRef.current) noteSpaceFrameConnected(latest.app.id);
       }
       frameWindow.postMessage(
         { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: mount.frameId, nonce: mount.nonce },
@@ -1124,6 +1141,7 @@ export function SpaceFrame({
       if (handshakeDoneRef.current) return;
       reportFrameError("connect_timeout");
       noteSpaceFrameTimedOut(latestRef.current.app.id);
+      onStoppedRef.current?.();
     }, SPACE_LIMITS.connectTimeoutMs);
     return () => window.clearTimeout(timer);
   }, [mount, preview, reportFrameError]);
@@ -1155,6 +1173,25 @@ export function SpaceFrame({
     [],
   );
 
+  // Parked, the frame's polls wait and what it showed over the page closes. Shown again while
+  // connected, it counts as a frame of its space coming up, for a page waiting for one.
+  const wasParkedRef = useRef(parked);
+  useEffect(() => {
+    const wasParked = wasParkedRef.current;
+    wasParkedRef.current = parked;
+    bridgeRef.current?.setHidden(parked);
+    if (parked) {
+      setSelection(null);
+      setAutomationDraft(null);
+      closePendingInput();
+    } else if (wasParked && !preview && bridgeRef.current !== null) {
+      noteSpaceFrameConnected(latestRef.current.app.id);
+    }
+  }, [parked, preview, closePendingInput]);
+  useEffect(() => {
+    if (closedReason !== null) onStoppedRef.current?.();
+  }, [closedReason]);
+
   const title = `Space: ${app.name}`;
   return (
     <div
@@ -1163,10 +1200,11 @@ export function SpaceFrame({
         commentsStacked && "max-md:min-h-0",
       )}
     >
-      {sessionId !== undefined && !preview && (
+      {sessionId !== undefined && !preview && !parked && (
         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
       )}
-      {pendingInputActive && !preview && sidebar && (
+      {/* A parked frame fetches nothing: its sessions' prompts load again once it shows. */}
+      {pendingInputActive && !preview && !parked && sidebar && (
         <PendingApprovalsSource rows={sidebar.serverInboxRows} onChange={setPendingApprovals} />
       )}
       {shownPendingInput && (
@@ -1271,7 +1309,8 @@ export function SpaceFrame({
         />
       )}
       <Dialog
-        open={sessionsAccess !== null}
+        // A parked frame's question waits, still open, for the viewer to come back to it.
+        open={sessionsAccess !== null && !parked}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
       >
         <DialogContent

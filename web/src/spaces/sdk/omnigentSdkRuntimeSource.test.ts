@@ -1367,6 +1367,71 @@ describe("omnigent SDK runtime", () => {
         await vi.advanceTimersByTimeAsync(1);
         expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(2);
       });
+
+      it("sends no poll while Omnigent keeps the page off screen, and polls at once when it shows", async () => {
+        const seen: { status: string }[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const sentBefore = requestsOn(hostPort, 0).length;
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Long past the change check, the safety read and every backoff.
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+        // Waiting is not failing: the watch still shows what it last read.
+        expect(seen.at(-1)?.status).toBe("live");
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsOn(hostPort, sentBefore).map(methodOf)).toContain("data.v1.changes");
+        // The feed carries on from there at its usual pace.
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        answerLatest(hostPort, "data.v1.changes", {
+          ok: true,
+          result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+        });
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+      });
+
+      it("asks again, without failing, for a poll Omnigent turned away as the page left the screen", async () => {
+        const seen: { status: string }[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // The next change check is on its way when the page is taken off screen.
+        await vi.advanceTimersByTimeAsync(3_000);
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        answerLatest(hostPort, "data.v1.changes", {
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "This space is not on screen." },
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks);
+        expect(seen.at(-1)?.status).toBe("live");
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+        expect(seen.at(-1)?.status).toBe("live");
+      });
+
+      it("drops a waiting poll whose watch was disposed while the page was off screen", async () => {
+        const watch = client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const sentBefore = requestsOn(hostPort, 0).length;
+        watch.dispose();
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(requestsOn(hostPort, sentBefore).map(methodOf).filter(Boolean)).toEqual([]);
+      });
     });
 
     it("follows the viewer's action progress, and reads it again at once on refresh", async () => {

@@ -15,7 +15,15 @@ from playwright.sync_api import Page, expect
 from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
 from tests._helpers.live_server import isolated_local_server
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
-from tests.e2e_ui.spaces.space_setup import STORY, shown_in, space_with_session, story
+from tests.e2e_ui.spaces.space_setup import (
+    STORY,
+    kept_page_space,
+    parked_space_frames,
+    shown_in,
+    space_frame,
+    space_with_session,
+    story,
+)
 
 _UI_MS = 20_000
 _DESKTOP = {"width": 1440, "height": 900}
@@ -130,3 +138,33 @@ def test_a_new_space_starts_from_the_new_tab_page_and_cancel_closes_it(
     page.get_by_role("button", name="Cancel", exact=True).click()
     expect(draft).to_have_count(0, timeout=_UI_MS)
     expect(page.get_by_role("textbox", name="Describe the space")).to_have_count(0)
+
+
+def test_a_space_tab_left_for_another_tab_comes_back_as_it_was(
+    page: Page, tabs_spaces_server: str
+) -> None:
+    base = tabs_spaces_server
+    name = f"Kept board {secrets.token_hex(3)}"
+    _space_id, session_id = kept_page_space(base, name)
+    page.set_viewport_size(_DESKTOP)
+
+    page.goto(f"{base}/c/{session_id}")
+    tab = _space_tab(page, name)
+    expect(tab).to_be_visible(timeout=_UI_MS)
+    tab.click()
+    loaded = space_frame(page).locator("#loaded")
+    expect(loaded).not_to_be_empty(timeout=_UI_MS)
+    first_load = loaded.inner_text()
+    space_frame(page).get_by_label("Draft").fill("half written thought")
+
+    # Another tab takes the sidebar: the space's frame leaves the screen, still loaded.
+    _strip(page).get_by_role("button", name="New tab").click()
+    expect(tab).to_have_attribute("aria-selected", "false", timeout=_UI_MS)
+    expect(parked_space_frames(page)).to_have_count(1, timeout=_UI_MS)
+
+    tab.click()
+    expect(space_frame(page).get_by_label("Draft")).to_have_value(
+        "half written thought", timeout=_UI_MS
+    )
+    expect(space_frame(page).locator("#loaded")).to_have_text(first_load)
+    expect(parked_space_frames(page)).to_have_count(0)

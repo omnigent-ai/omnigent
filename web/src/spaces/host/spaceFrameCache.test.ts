@@ -1,0 +1,214 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { SpaceFrameProps } from "./SpaceFrame";
+import {
+  SPACE_FRAME_CACHE_LIMIT,
+  cachedSpaceFrames,
+  dropSpaceFrames,
+  hideSpaceFrame,
+  mountSpaceFrameParking,
+  resetSpaceFrameCache,
+  showSpaceFrame,
+  spaceFrameCacheReady,
+  stopSpaceFrame,
+  subscribeSpaceFrames,
+  updateSpaceFrame,
+} from "./spaceFrameCache";
+import { installMoveBefore } from "./spaceFrameCacheTestUtils";
+
+function propsFor(spaceId: string): SpaceFrameProps {
+  return {
+    app: { id: spaceId } as SpaceFrameProps["app"],
+    content: { revision_id: "rev-1" } as SpaceFrameProps["content"],
+    onRevisionChanged: () => {},
+  };
+}
+
+function slot(): HTMLDivElement {
+  return document.body.appendChild(document.createElement("div"));
+}
+
+describe("the space frame cache", () => {
+  let parking: HTMLDivElement;
+  let uninstall: () => void;
+  let unmount: () => void;
+
+  beforeEach(() => {
+    uninstall = installMoveBefore();
+    parking = document.body.appendChild(document.createElement("div"));
+    unmount = mountSpaceFrameParking(parking);
+  });
+  afterEach(() => {
+    unmount();
+    resetSpaceFrameCache();
+    uninstall();
+    document.body.replaceChildren();
+  });
+
+  it("is ready only with a parking element, in a browser that can move a frame", () => {
+    expect(spaceFrameCacheReady()).toBe(true);
+    unmount();
+    expect(spaceFrameCacheReady()).toBe(false);
+
+    uninstall();
+    const stop = mountSpaceFrameParking(parking);
+    // Any other move reloads the frame, so nothing is kept there.
+    expect(spaceFrameCacheReady()).toBe(false);
+    stop();
+  });
+
+  it("keeps a hidden frame at its size and hands the same one to the next place that asks", () => {
+    const first = slot();
+    const shown = showSpaceFrame("space-1:rev-1", first, propsFor("space-1"));
+    expect(shown.host.parentElement).toBe(first);
+    vi.spyOn(shown.host, "getBoundingClientRect").mockReturnValue({
+      width: 640,
+      height: 480,
+    } as DOMRect);
+
+    hideSpaceFrame(shown.id);
+    expect(shown.host.parentElement).toBe(parking);
+    // Its page keeps the size it had, so it does not lay out again for a smaller one.
+    expect(shown.host.style.width).toBe("640px");
+    expect(shown.host.style.height).toBe("480px");
+    expect(cachedSpaceFrames()).toMatchObject([{ id: shown.id, shown: false }]);
+
+    const second = slot();
+    const again = showSpaceFrame("space-1:rev-1", second, propsFor("space-1"));
+    expect(again.id).toBe(shown.id);
+    expect(again.host).toBe(shown.host);
+    expect(again.host.parentElement).toBe(second);
+    expect(again.host.getAttribute("style")).toBeNull();
+    expect(cachedSpaceFrames()).toMatchObject([{ id: shown.id, shown: true }]);
+  });
+
+  it("starts a second frame while the first still shows, and keeps the last of the two shown", () => {
+    const first = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const second = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    expect(second.id).not.toBe(first.id);
+
+    hideSpaceFrame(first.id);
+    // Its space still shows in the other place, so nothing of it waits off screen.
+    expect(first.host.isConnected).toBe(false);
+    hideSpaceFrame(second.id);
+
+    expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual([second.id]);
+  });
+
+  it("drops a kept frame of the space's older revision when the new one shows", () => {
+    const old = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const other = showSpaceFrame("space-2:rev-1", slot(), propsFor("space-2"));
+    hideSpaceFrame(old.id);
+    hideSpaceFrame(other.id);
+
+    const current = showSpaceFrame("space-1:rev-2", slot(), propsFor("space-1"));
+
+    expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual([other.id, current.id]);
+    expect(old.host.isConnected).toBe(false);
+  });
+
+  it("keeps the most recently hidden frames, up to its limit", () => {
+    const frames = Array.from({ length: SPACE_FRAME_CACHE_LIMIT + 2 }, (_unused, index) =>
+      showSpaceFrame(`space-${index}:rev-1`, slot(), propsFor(`space-${index}`)),
+    );
+    for (const frame of frames) hideSpaceFrame(frame.id);
+
+    expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual(
+      frames.slice(2).map((frame) => frame.id),
+    );
+    expect(frames[0].host.isConnected).toBe(false);
+    expect(frames[1].host.isConnected).toBe(false);
+  });
+
+  it("does not keep a frame whose page stopped", () => {
+    const shown = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    stopSpaceFrame(shown.id);
+    // It stays where it shows, with its notice, until its place goes.
+    expect(cachedSpaceFrames()).toHaveLength(1);
+
+    hideSpaceFrame(shown.id);
+
+    expect(cachedSpaceFrames()).toEqual([]);
+    expect(shown.host.isConnected).toBe(false);
+  });
+
+  it("drops a kept frame that stops, or learns its revision changed", () => {
+    const stopped = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const outdated = showSpaceFrame("space-2:rev-1", slot(), propsFor("space-2"));
+    hideSpaceFrame(stopped.id);
+    hideSpaceFrame(outdated.id);
+
+    stopSpaceFrame(stopped.id);
+    cachedSpaceFrames()
+      .find((frame) => frame.id === outdated.id)
+      ?.props.onRevisionChanged();
+
+    expect(cachedSpaceFrames()).toEqual([]);
+  });
+
+  it("leaves a kept frame without its last place's comment action", () => {
+    const shown = showSpaceFrame("space-1:rev-1", slot(), {
+      ...propsFor("space-1"),
+      onAddComment: () => {},
+    });
+    hideSpaceFrame(shown.id);
+    expect(cachedSpaceFrames()[0].props.onAddComment).toBeUndefined();
+  });
+
+  it("drops a frame whose place left the page before it could be kept", () => {
+    const place = slot();
+    const shown = showSpaceFrame("space-1:rev-1", place, propsFor("space-1"));
+    place.remove();
+
+    hideSpaceFrame(shown.id);
+
+    expect(cachedSpaceFrames()).toEqual([]);
+  });
+
+  it("drops a deleted space's kept frames and leaves the others", () => {
+    const deleted = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    const other = showSpaceFrame("space-2:rev-1", slot(), propsFor("space-2"));
+    hideSpaceFrame(deleted.id);
+    hideSpaceFrame(other.id);
+
+    dropSpaceFrames("space-1");
+
+    expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual([other.id]);
+  });
+
+  it("does not keep the frame of a deleted space that a place still shows", () => {
+    const shown = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+
+    dropSpaceFrames("space-1");
+    expect(cachedSpaceFrames()).toHaveLength(1);
+    hideSpaceFrame(shown.id);
+
+    expect(cachedSpaceFrames()).toEqual([]);
+  });
+
+  it("drops every frame when the parking element goes", () => {
+    const kept = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    hideSpaceFrame(kept.id);
+    showSpaceFrame("space-2:rev-1", slot(), propsFor("space-2"));
+
+    unmount();
+
+    expect(cachedSpaceFrames()).toEqual([]);
+    expect(kept.host.isConnected).toBe(false);
+  });
+
+  it("tells its listeners of a shown frame's new props, and not of the same ones", () => {
+    const props = propsFor("space-1");
+    const shown = showSpaceFrame("space-1:rev-1", slot(), props);
+    const listener = vi.fn();
+    const unsubscribe = subscribeSpaceFrames(listener);
+
+    updateSpaceFrame(shown.id, { ...props });
+    expect(listener).not.toHaveBeenCalled();
+
+    updateSpaceFrame(shown.id, { ...props, sessionId: "session-1" });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(cachedSpaceFrames()[0].props.sessionId).toBe("session-1");
+    unsubscribe();
+  });
+});

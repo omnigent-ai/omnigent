@@ -1,0 +1,222 @@
+// Keeps the frames of spaces the viewer left, running off screen, so a space they come back to
+// shows at once: its page, its scroll and what they typed are as they left them. A kept frame is
+// told it is hidden, so its polls wait and it asks the server nothing until it shows again.
+//
+// A frame's element moves between the place that shows it and the parking element with
+// `moveBefore`, which keeps an iframe's page loaded; any other move reloads it. Where the browser
+// lacks it nothing is kept, and a space loads each time it shows, as before.
+import type { SpaceFrameProps } from "./SpaceFrame";
+
+/** How many frames wait off screen; the least recently shown one goes first. */
+export const SPACE_FRAME_CACHE_LIMIT = 4;
+
+export interface CachedSpaceFrame {
+  /** Names this frame among all kept and shown ones. */
+  id: string;
+  /** What a place must ask for to get this frame: the space, its revision and the viewer's access. */
+  key: string;
+  spaceId: string;
+  /** The element the frame renders into, in a place that shows it or in the parking element. */
+  host: HTMLDivElement;
+  /** The props of the place that shows it, or showed it last. */
+  props: SpaceFrameProps;
+  /** Whether a place shows it now. */
+  shown: boolean;
+}
+
+interface FrameRecord extends CachedSpaceFrame {
+  /** Its page stopped or its space changed: it goes when its place does, rather than being kept. */
+  stopped: boolean;
+  /** Orders the kept frames, least recently shown first. */
+  hiddenAt: number;
+}
+
+type MovableParent = HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void };
+
+let parking: MovableParent | null = null;
+let records: readonly FrameRecord[] = [];
+let frameCount = 0;
+let hideCount = 0;
+const listeners = new Set<() => void>();
+
+function publish(next: readonly FrameRecord[]): void {
+  records = next;
+  for (const listener of [...listeners]) listener();
+}
+
+export function subscribeSpaceFrames(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** The frames to render, shown and kept; the same array until one changes. */
+export function cachedSpaceFrames(): readonly CachedSpaceFrame[] {
+  return records;
+}
+
+/** Whether places hand their frames to the cache: a parking element is mounted and frames can move. */
+export function spaceFrameCacheReady(): boolean {
+  return parking !== null;
+}
+
+/** Whether the browser can move a frame and keep its page loaded. */
+export function canMoveSpaceFrames(): boolean {
+  return typeof (document.body as MovableParent).moveBefore === "function";
+}
+
+/** Moves `host` under `parent` keeping its frame's page; false when the browser refused. */
+function moveKeepingPage(parent: MovableParent, host: HTMLElement): boolean {
+  try {
+    parent.moveBefore?.(host, null);
+  } catch {
+    // Either end left the page meanwhile.
+    return false;
+  }
+  return host.parentElement === parent;
+}
+
+function remove(ids: ReadonlySet<string>): void {
+  if (ids.size === 0) return;
+  for (const record of records) if (ids.has(record.id)) record.host.remove();
+  publish(records.filter((record) => !ids.has(record.id)));
+}
+
+/**
+ * Starts keeping frames, parked under `element`; returns a function that stops and drops them.
+ * Does nothing in a browser that reloads a moved frame.
+ */
+export function mountSpaceFrameParking(element: HTMLElement): () => void {
+  if (!canMoveSpaceFrames() || parking !== null) return () => undefined;
+  parking = element;
+  publish(records);
+  return () => {
+    parking = null;
+    remove(new Set(records.map((record) => record.id)));
+  };
+}
+
+/**
+ * Shows a frame for `key` in `slot`: the one kept for it, as the viewer left it, or else a new
+ * one. Kept frames of the same space under another key (an older revision, other access) go.
+ */
+export function showSpaceFrame(
+  key: string,
+  slot: HTMLElement,
+  props: SpaceFrameProps,
+): CachedSpaceFrame {
+  const spaceId = props.app.id;
+  const outdated = new Set(
+    records
+      .filter((record) => !record.shown && record.spaceId === spaceId && record.key !== key)
+      .map((record) => record.id),
+  );
+  remove(outdated);
+  const kept = records.find((record) => !record.shown && !record.stopped && record.key === key);
+  if (kept !== undefined && moveKeepingPage(slot, kept.host)) {
+    kept.host.removeAttribute("style");
+    const shown: FrameRecord = { ...kept, props, shown: true };
+    publish(records.map((record) => (record.id === kept.id ? shown : record)));
+    return shown;
+  }
+  if (kept !== undefined) remove(new Set([kept.id]));
+  const host = document.createElement("div");
+  host.className = "flex min-h-0 flex-1 flex-col";
+  slot.appendChild(host);
+  frameCount += 1;
+  const created: FrameRecord = {
+    id: `space-frame-${frameCount}`,
+    key,
+    spaceId,
+    host,
+    props,
+    shown: true,
+    stopped: false,
+    hiddenAt: 0,
+  };
+  publish([...records, created]);
+  return created;
+}
+
+/** Gives a shown frame its place's latest props. */
+export function updateSpaceFrame(id: string, props: SpaceFrameProps): void {
+  const current = records.find((record) => record.id === id);
+  if (current === undefined || !current.shown) return;
+  const names = Object.keys({ ...current.props, ...props }) as (keyof SpaceFrameProps)[];
+  if (names.every((name) => Object.is(current.props[name], props[name]))) return;
+  publish(records.map((record) => (record.id === id ? { ...record, props } : record)));
+}
+
+/**
+ * The frame's place is going: keeps the frame off screen at the size it had, so its page does
+ * not lay out again when it comes back. A stopped frame, and one whose key another place still
+ * shows, is dropped instead: one frame is kept for a key, the last one shown.
+ */
+export function hideSpaceFrame(id: string): void {
+  const current = records.find((record) => record.id === id);
+  if (current === undefined || !current.shown) return;
+  const duplicate = records.some((record) => record.id !== id && record.key === current.key);
+  const { width, height } = current.host.getBoundingClientRect();
+  if (current.stopped || duplicate || parking === null || !moveKeepingPage(parking, current.host)) {
+    remove(new Set([id]));
+    return;
+  }
+  current.host.style.cssText = `position:absolute;left:0;top:0;width:${width}px;height:${height}px`;
+  hideCount += 1;
+  const hidden: FrameRecord = {
+    ...current,
+    shown: false,
+    hiddenAt: hideCount,
+    // Its place's callbacks are gone with the place. A page that learns its revision changed
+    // while kept is out of date, so it goes.
+    props: {
+      ...current.props,
+      onAddComment: undefined,
+      onRevisionChanged: () => stopSpaceFrame(id),
+    },
+  };
+  const next = records.map((record) => (record.id === id ? hidden : record));
+  const kept = next
+    .filter((record) => !record.shown)
+    .sort((left, right) => left.hiddenAt - right.hiddenAt);
+  const overflow = new Set(
+    kept.slice(0, Math.max(0, kept.length - SPACE_FRAME_CACHE_LIMIT)).map((record) => record.id),
+  );
+  records = next;
+  if (overflow.size > 0) remove(overflow);
+  else publish(next);
+}
+
+/** The frame can't be kept (its page stopped, or failed to render): it goes with its place, or now. */
+export function stopSpaceFrame(id: string): void {
+  const current = records.find((record) => record.id === id);
+  if (current === undefined) return;
+  if (!current.shown) {
+    remove(new Set([id]));
+    return;
+  }
+  current.stopped = true;
+}
+
+/**
+ * The space is gone: its kept frames go now, and one a place still shows goes with its place
+ * rather than being kept.
+ */
+export function dropSpaceFrames(spaceId: string): void {
+  for (const record of records) if (record.spaceId === spaceId) record.stopped = true;
+  remove(
+    new Set(
+      records
+        .filter((record) => !record.shown && record.spaceId === spaceId)
+        .map((record) => record.id),
+    ),
+  );
+}
+
+/** Forgets every frame and the parking element; for tests. */
+export function resetSpaceFrameCache(): void {
+  for (const record of records) record.host.remove();
+  parking = null;
+  frameCount = 0;
+  hideCount = 0;
+  publish([]);
+}

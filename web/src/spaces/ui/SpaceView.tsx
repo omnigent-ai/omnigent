@@ -10,7 +10,8 @@ import { Button } from "@/components/ui/button";
 import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { endSpaceOpening } from "@/lib/spaceRailTabs";
-import { SpaceFrame } from "@/spaces/host/SpaceFrame";
+import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
+import type { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
@@ -194,9 +195,10 @@ function PublishedSpace({
         </div>
       )}
       <div ref={pageFrameRef} className="flex min-h-0 flex-1 flex-col">
-        <SpaceFrame
-          // A change to the viewer's access starts the page again, with what it may do now.
-          key={`${shownContent.revision_id}:${permissionsKey(space)}`}
+        <CachedSpaceFrame
+          // A change to the viewer's access starts the page again, with what it may do now. The
+          // same space, revision, viewer and access shows the frame kept for them, as it was left.
+          cacheKey={`${space.id}:${shownContent.revision_id}:${space.viewer_id}:${permissionsKey(space)}`}
           app={space}
           content={shownContent}
           onRevisionChanged={onRevisionChanged}

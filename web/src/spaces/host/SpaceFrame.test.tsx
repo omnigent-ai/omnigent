@@ -1624,6 +1624,134 @@ describe("SpaceFrame", () => {
     });
   });
 
+  describe("kept off screen by the frame cache", () => {
+    const SESSIONS_CONTENT = { ...CONTENT, capabilities: ["data.read", "sessions.read"] };
+    function parkable(options: { parked?: boolean; onStopped?: () => void } = {}) {
+      const element = (parked: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={SESSIONS_CONTENT}
+            onRevisionChanged={() => {}}
+            parked={parked}
+            onStopped={options.onStopped}
+          />
+        </MemoryRouter>
+      );
+      const view = render(element(options.parked ?? false));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const mount = mountOf(frame);
+      const connect = () => {
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
+        return FakeMessageChannel.created[0].port1;
+      };
+      const visibility = (port: FakePort) =>
+        port.postMessage.mock.calls
+          .map(([message]) => message as { event?: string; hidden?: boolean })
+          .filter((message) => message.event === "ui.visibility")
+          .map((message) => message.hidden);
+      return {
+        frame,
+        frameWindow,
+        mount,
+        connect,
+        visibility,
+        park: (parked: boolean) => view.rerender(element(parked)),
+      };
+    }
+    const connections = () => spaceCount(useSpaceRailRequest.getState().frameConnections, "app-1");
+
+    it("makes the frame's polls wait while parked, and counts it as coming up when shown again", () => {
+      const { connect, park, visibility, frame } = parkable();
+      const port = connect();
+      expect(connections()).toBe(1);
+
+      park(true);
+      expect(visibility(port)).toEqual([true]);
+      // The same page, still loaded.
+      expect(document.querySelector("iframe")).toBe(frame);
+      expect(connections()).toBe(1);
+
+      park(false);
+      expect(visibility(port)).toEqual([true, false]);
+      // A page waiting for this space's frame (an opening screen, a handoff) sees it come up.
+      expect(connections()).toBe(2);
+    });
+
+    it("starts a frame that connects while parked with its polls waiting, uncounted until shown", () => {
+      const { connect, park, visibility } = parkable({ parked: true });
+      const port = connect();
+      expect(visibility(port)).toEqual([true]);
+      expect(connections()).toBe(0);
+
+      park(false);
+      expect(visibility(port)).toEqual([true, false]);
+      expect(connections()).toBe(1);
+    });
+
+    it("keeps its question about the viewer's sessions off the page they went to, and asks on return", async () => {
+      const { connect, park } = parkable();
+      const port = connect();
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r1",
+              method: "sessions.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+
+      park(true);
+      await waitFor(() =>
+        expect(screen.queryByText("Let this space see your sessions?")).toBeNull(),
+      );
+      // Still undecided: nothing was answered for the viewer.
+      expect(
+        port.postMessage.mock.calls.some(
+          ([message]) => (message as { kind?: string }).kind === "response",
+        ),
+      ).toBe(false);
+
+      park(false);
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+    });
+
+    it("tells its keeper when its page stops, so a stopped page is not kept", () => {
+      const onStopped = vi.fn();
+      const { connect, frameWindow, mount } = parkable({ onStopped });
+      connect();
+      expect(onStopped).not.toHaveBeenCalled();
+
+      greet(frameWindow, { type: SPACE_LEAVING_MESSAGE_TYPE, ...mount });
+
+      expect(onStopped).toHaveBeenCalledTimes(1);
+    });
+
+    it("tells its keeper when its page never connects", () => {
+      vi.useFakeTimers();
+      try {
+        const onStopped = vi.fn();
+        parkable({ onStopped });
+        act(() => {
+          vi.advanceTimersByTime(SPACE_LIMITS.connectTimeoutMs);
+        });
+        expect(onStopped).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("stops a frame that announces it is leaving its page, before it goes", () => {
     const { frame } = renderFrame();
     const first = mountOf(frame());

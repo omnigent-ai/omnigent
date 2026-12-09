@@ -30,6 +30,7 @@ import {
   requestSpaceRailTab,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
+import { dropSpaceFrames } from "@/spaces/host/spaceFrameCache";
 import { onSessionSpacesChanged, spaceRailKey } from "@/spaces/host/spaceSession";
 
 export const SPACES_KEY = ["spaces"] as const;
@@ -344,6 +345,7 @@ export function useDeleteSpace() {
       queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, without);
       queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, without);
       queryClient.removeQueries({ queryKey: spaceKey(spaceId) });
+      dropSpaceFrames(spaceId);
       invalidateSpaces(queryClient);
     },
   });

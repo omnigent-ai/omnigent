@@ -1,0 +1,121 @@
+// A space's frame as a page shows it: handed to the frame cache where there is one, so leaving
+// the page keeps the frame running off screen and coming back shows it as it was.
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
+
+import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
+
+import { SpaceFrame, type SpaceFrameProps } from "./SpaceFrame";
+import {
+  cachedSpaceFrames,
+  canMoveSpaceFrames,
+  hideSpaceFrame,
+  mountSpaceFrameParking,
+  showSpaceFrame,
+  spaceFrameCacheReady,
+  stopSpaceFrame,
+  subscribeSpaceFrames,
+  updateSpaceFrame,
+} from "./spaceFrameCache";
+
+type CachedSpaceFrameProps = Omit<SpaceFrameProps, "parked" | "onStopped"> & {
+  /** What the frame runs: a place asking with the same key gets the same running frame. */
+  cacheKey: string;
+};
+
+/**
+ * The place that shows a kept frame; the frame itself renders in `SpaceFrameCacheHost`. A page
+ * with no cache mounted by the time this place is runs its own frame here instead.
+ */
+function SpaceFrameSlot({ cacheKey, ...props }: CachedSpaceFrameProps) {
+  const cached = useSyncExternalStore(subscribeSpaceFrames, spaceFrameCacheReady);
+  const [own, setOwn] = useState(false);
+  const slotRef = useRef<HTMLDivElement>(null);
+  const frameIdRef = useRef<string | null>(null);
+  const propsRef = useRef(props);
+  propsRef.current = props;
+  useLayoutEffect(() => {
+    const slot = slotRef.current;
+    // Read here, not while rendering: a cache mounting in the same commit is ready by now.
+    const ready = slot !== null && spaceFrameCacheReady();
+    setOwn(!ready);
+    if (!ready) return undefined;
+    const { id } = showSpaceFrame(cacheKey, slot, propsRef.current);
+    frameIdRef.current = id;
+    return () => {
+      frameIdRef.current = null;
+      hideSpaceFrame(id);
+    };
+  }, [cacheKey, cached]);
+  useLayoutEffect(() => {
+    if (frameIdRef.current !== null) updateSpaceFrame(frameIdRef.current, props);
+  });
+  return (
+    <div ref={slotRef} data-space-frame-slot="" className="flex min-h-0 flex-1 flex-col">
+      {own && <SpaceFrame {...props} />}
+    </div>
+  );
+}
+
+/**
+ * A space's frame. With the frame cache mounted it shows the frame kept for `cacheKey`, or starts
+ * one the cache keeps when this place goes. A preview runs its own, as does every place in a
+ * browser that would reload a moved frame.
+ */
+export function CachedSpaceFrame({ cacheKey, ...props }: CachedSpaceFrameProps) {
+  if (props.preview || !canMoveSpaceFrames()) return <SpaceFrame key={cacheKey} {...props} />;
+  return <SpaceFrameSlot key={cacheKey} cacheKey={cacheKey} {...props} />;
+}
+
+// Off screen, out of the layout and out of reach of focus and assistive technology. A kept frame
+// keeps the size it had there, so its page does not lay out again for a smaller one.
+const PARKING_STYLE = {
+  position: "fixed",
+  left: 0,
+  top: 0,
+  width: 0,
+  height: 0,
+  overflow: "hidden",
+  visibility: "hidden",
+  pointerEvents: "none",
+} as const;
+
+/**
+ * Runs every space frame the cache holds, shown or kept, each in its own element. Mounted once,
+ * above the pages that show spaces, so a frame outlives the page that showed it.
+ */
+export function SpaceFrameCacheHost() {
+  const parkingRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const parking = parkingRef.current;
+    if (!parking) return undefined;
+    // Set here: React 18 does not know the attribute.
+    parking.setAttribute("inert", "");
+    return mountSpaceFrameParking(parking);
+  }, []);
+  const frames = useSyncExternalStore(subscribeSpaceFrames, cachedSpaceFrames);
+  return (
+    <>
+      <div
+        ref={parkingRef}
+        data-testid="space-frame-parking"
+        aria-hidden="true"
+        style={PARKING_STYLE}
+      />
+      {frames.map((frame) =>
+        createPortal(
+          // A frame that fails to render is not kept; its place can show a new one.
+          <RenderErrorBoundary name="this space" onError={() => stopSpaceFrame(frame.id)}>
+            <SpaceFrame
+              {...frame.props}
+              parked={!frame.shown}
+              onStopped={() => stopSpaceFrame(frame.id)}
+            />
+          </RenderErrorBoundary>,
+          frame.host,
+          frame.id,
+        ),
+      )}
+    </>
+  );
+}
