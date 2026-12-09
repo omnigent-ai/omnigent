@@ -6148,34 +6148,54 @@ def test_estimated_row_bytes_counts_every_bound_value_and_escaping() -> None:
         store_mod._estimated_row_bytes(row)
         == (headroom * 16 + overhead) + 2 * (headroom * 100 + overhead) + overhead
     )
+    # Independent lower bound: MySQL's text protocol escapes every backslash
+    # to two bytes, so the estimate must at least cover the true escaped
+    # wire bytes of the backslash-heavy values. A lowered escape multiplier
+    # fails this even if the equality above were updated to match it.
+    assert store_mod._estimated_row_bytes(row) >= 2 * (16 + 100 + 100)
     # Text is measured in UTF-8 bytes, so a multi-byte payload estimates
     # larger than its character count.
     assert store_mod._estimated_row_bytes({"search_text": "é" * 10}) == headroom * 20 + overhead
+    assert store_mod._estimated_row_bytes({"search_text": "é" * 10}) >= 20
 
 
 def test_bulk_insert_budget_bytes_dialect_aware() -> None:
     """Non-MySQL dialects keep the static packet budget; MySQL reads the server."""
 
     class _StubSession:
-        """Minimal session stub answering the server-variable query."""
+        """Minimal session stub answering the server-variable query once."""
+
+        def __init__(self, max_packet: int):
+            self.max_packet = max_packet
+            self.executions = 0
 
         def execute(self, statement):
             assert str(statement) == "SELECT @@max_allowed_packet"
-            return type("Result", (), {"scalar_one": lambda self: 4 * 1024 * 1024})()
+            self.executions += 1
+            return type("Result", (), {"scalar_one": lambda _: self.max_packet})()
+
+    class _RefusingSession:
+        """Session stub: non-MySQL dialects must not query the server at all."""
+
+        def execute(self, statement):
+            raise AssertionError(f"non-MySQL dialect must not run queries: {statement}")
 
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
 
     # The budget must follow this connection's max_allowed_packet, not a
-    # compiled-in server default.
-    assert store_mod._bulk_insert_budget_bytes(_StubSession(), "mysql") == 2 * 1024 * 1024
-    assert (
-        store_mod._bulk_insert_budget_bytes(_StubSession(), "sqlite")
-        == store_mod._BULK_ITEM_INSERT_MAX_BYTES
-    )
-    assert (
-        store_mod._bulk_insert_budget_bytes(_StubSession(), "cloudflare_d1")
-        == store_mod._BULK_ITEM_INSERT_MAX_BYTES
-    )
+    # compiled-in server default, reading it once per fork.
+    for max_packet, expected in (
+        (4 * 1024 * 1024, 2 * 1024 * 1024),
+        (64 * 1024 * 1024, 32 * 1024 * 1024),
+    ):
+        session = _StubSession(max_packet)
+        assert store_mod._bulk_insert_budget_bytes(session, "mysql") == expected
+        assert session.executions == 1
+    for dialect_name in ("sqlite", "cloudflare_d1", "postgresql"):
+        assert (
+            store_mod._bulk_insert_budget_bytes(_RefusingSession(), dialect_name)
+            == store_mod._BULK_ITEM_INSERT_MAX_BYTES
+        )
 
 
 def test_fork_item_chunks_respect_byte_budget(

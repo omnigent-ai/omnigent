@@ -7845,9 +7845,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Flush the parent conversation before the item copies so the
             # parent-before-items write order holds regardless of autoflush.
             session.flush()
-            # One chunked multi-row INSERT per batch instead of a per-row ORM
-            # add, which round-trips per item (see
-            # _bulk_insert_conversation_items).
+            # Explicit multi-row INSERTs avoid comment-sensitive MySQL
+            # executemany rewriting (see _bulk_insert_conversation_items).
             _bulk_insert_conversation_items(session, prepared_item_rows)
             insert_fts_bulk(session, fts_rows)
             if fork_labels:
