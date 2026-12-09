@@ -25,7 +25,12 @@ import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpd
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
-import { CardStatusProvider, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
+import {
+  agentTooltipNames,
+  CardStatusProvider,
+  TicketCardStatusLine,
+  useCardStatus,
+} from "./FactoryTicketCardStatus";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
@@ -9136,7 +9141,7 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
   const tooltips = () => screen.queryAllByRole("tooltip").map((tooltip) => tooltip.textContent);
   expect(releaseNames).toBeUndefined();
   fireEvent.pointerMove(chips, { pointerType: "mouse" });
-  await waitFor(() => expect(tooltips()).toContain("5 agentsBuilderClaude Code"));
+  await waitFor(() => expect(tooltips()).toContain("5 agentsBuilderClaude Code3 more"));
   await waitFor(() => expect(releaseNames).toBeDefined());
   await act(async () => releaseNames!());
   await waitFor(() =>
@@ -9148,6 +9153,32 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
     .filter((avatar) => !chips.contains(avatar));
   expect(people.map((avatar) => avatar.textContent)).toEqual(["LP"]);
   await hover(people[0], "Owner: Lee Park");
+});
+
+// The card's names and a count stand until a current server names the rest; a loading or
+// failed read has no rows, and an older server's rows have no names.
+it.each([
+  ["before the read lands or when it fails", undefined, ["Builder"], 0, 2],
+  ["from a current server", "current", ["Builder", "Reviewer"], 1, 0],
+  ["from an older server", "older", ["Builder"], 0, 2],
+] as const)("lists agent tooltip names %s", (_case, server, names, closed, unread) => {
+  const rows =
+    server === "current"
+      ? [
+          { session_id: "role", involvement: null, name: "Builder", identity_id: null },
+          { session_id: "later", involvement: null, name: "Reviewer", identity_id: null },
+          { session_id: "private", involvement: null, name: null, identity_id: null },
+        ]
+      : server === "older"
+        ? [
+            { session_id: "role", involvement: null },
+            { session_id: "later", involvement: null },
+            { session_id: "private", involvement: null },
+          ]
+        : undefined;
+  const result = agentTooltipNames([{ session_id: "role", name: "Builder" }], rows, 3);
+  expect(result.names.map((agent) => agent.name)).toEqual(names);
+  expect(result).toMatchObject({ closed, unread });
 });
 
 describe("Rules contents", () => {

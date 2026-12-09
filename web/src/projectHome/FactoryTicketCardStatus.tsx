@@ -14,6 +14,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   factoryKeys,
   listTicketSessionNames,
+  type NamedTicketSession,
   type TicketAsk,
   type TicketCardStatus,
 } from "@/lib/factoryApi";
@@ -240,6 +241,37 @@ export function TicketCardAgents({
 /** Past this many names, the tooltip wraps them as one list so it stays on screen. */
 const NAME_LINES_MAX = 8;
 
+interface CardAgentName {
+  session_id: string;
+  name: string;
+}
+
+/**
+ * The agent tooltip's names: the card's own first, then each readable link from *rows*.
+ * Until *rows* carry names (loading, a failed read, or an older server that lists links
+ * without them), the card's names stand with a count of the rest.
+ */
+export function agentTooltipNames(
+  known: readonly CardAgentName[],
+  rows: readonly Partial<NamedTicketSession>[] | undefined,
+  total: number,
+): { names: CardAgentName[]; closed: number; unread: number } {
+  const named = rows?.some((row) => row.name !== undefined) ? rows : undefined;
+  const shown = new Set(known.map((agent) => agent.session_id));
+  return {
+    names: [
+      ...known,
+      ...(named ?? []).flatMap((row) =>
+        typeof row.name === "string" && row.session_id && !shown.has(row.session_id)
+          ? [{ session_id: row.session_id, name: row.name }]
+          : [],
+      ),
+    ],
+    closed: named?.filter((row) => row.name === null).length ?? 0,
+    unread: Math.max(0, total - (named?.length ?? known.length)),
+  };
+}
+
 /**
  * Every linked agent the viewer can read, read once the tooltip opens. The card's own names
  * show until then, so the tooltip is never only a loading message.
@@ -255,7 +287,7 @@ function TicketAgentNames({
   projectId: string;
   ticketId: string;
   count: string;
-  known: readonly { session_id: string; name: string }[];
+  known: readonly CardAgentName[];
   total: number;
   capped: boolean;
 }) {
@@ -264,20 +296,10 @@ function TicketAgentNames({
     queryFn: () => listTicketSessionNames(projectId, ticketId),
     staleTime: 60_000,
     retry: false,
+    // The card already names everyone on a small ticket.
+    enabled: total > known.length,
   });
-  const rows = read.data?.data;
-  // The card's names lead, so the list only grows once the rest arrive.
-  const shown = new Set(known.map((agent) => agent.session_id));
-  const names = [
-    ...known.map((agent) => ({ id: agent.session_id, name: agent.name })),
-    ...(rows ?? []).flatMap((row) =>
-      row.name !== null && !shown.has(row.session_id)
-        ? [{ id: row.session_id, name: row.name }]
-        : [],
-    ),
-  ];
-  const closed = rows?.filter((row) => row.name === null).length ?? 0;
-  const unread = rows ? Math.max(0, total - rows.length) : 0;
+  const { names, closed, unread } = agentTooltipNames(known, read.data?.data, total);
   return (
     <span className="flex max-w-64 flex-col gap-0.5">
       <span className="text-muted-foreground">{count}</span>
@@ -285,7 +307,7 @@ function TicketAgentNames({
         <span className="font-medium">{names.map((agent) => agent.name).join(", ")}</span>
       ) : (
         names.map((agent) => (
-          <span key={agent.id} className="font-medium">
+          <span key={agent.session_id} className="font-medium">
             {agent.name}
           </span>
         ))
