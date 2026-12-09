@@ -940,6 +940,18 @@ def _make_host_process() -> HostProcess:
     )
 
 
+async def test_host_starts_without_optional_acp_mention_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.onboarding.provider_config.load_config",
+        lambda: {"acp": {"agents": [{"name": "Demo", "command": "demo", "env_passthrough": 1}]}},
+    )
+    host = _make_host_process()
+    assert host._workspace_file_mentions == {}
+    _cleanup_host(host)
+
+
 async def test_local_host_does_not_dial_port_after_its_server_exits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

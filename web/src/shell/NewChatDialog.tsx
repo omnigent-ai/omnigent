@@ -426,6 +426,7 @@ import {
 import {
   composerInlineMentions,
   expandMentionTokens,
+  hostAllowsAcpFileMentions,
   presentMentions,
   type TaggedMentions,
   withSessionMentionHint,
@@ -5831,7 +5832,11 @@ function NewChatLandingContent({
   // prepended to the first message, which the runner reads from that workspace.
   const [mention, setMention] = useState<MentionState | null>(null);
   const mentionEnabled =
-    isNativeTerminalAgent && !sandboxSelected && !!selectedHostId && workspaceValid;
+    (isNativeTerminalAgent ||
+      hostAllowsAcpFileMentions(selectedAcpHarness, selectedHost?.workspace_file_mentions)) &&
+    !sandboxSelected &&
+    !!selectedHostId &&
+    workspaceValid;
   const { dir: mentionDir, filter: mentionFilter } = parseMentionToken(mention?.query ?? "");
   const workspaceRoot = workspaceTrimmed.replace(/\/+$/, "");
   // Absolute dir to list = workspace root + the drilled sub-path.

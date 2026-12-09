@@ -178,3 +178,31 @@ def test_resolve_acp_harness_entry_honors_path_overrides(
     env_entry = resolve_acp_harness_entry("grok", config=cfg)
     assert env_entry is not None
     assert env_entry.command.startswith("/opt/env/grok ")
+
+
+def test_acp_agents_workspace_file_mentions_parsing_and_map() -> None:
+    """``workspace_file_mentions`` defaults to False, validates booleans, and serializes."""
+    from omnigent.onboarding.acp_auth import acp_agents, acp_file_mentions_map
+
+    cfg = {
+        "acp": {
+            "agents": [
+                {"name": "Coder", "command": "coder acp", "workspace_file_mentions": True},
+                {"name": "Chat", "command": "chat acp"},
+            ]
+        }
+    }
+    entries = acp_agents(cfg)
+    assert [e.workspace_file_mentions for e in entries] == [True, False]
+    assert acp_file_mentions_map(cfg) == {"acp:coder": True, "acp:chat": False}
+    assert acp_agents_settings(entries) == {
+        "acp": {
+            "agents": [
+                {"name": "Coder", "command": "coder acp", "workspace_file_mentions": True},
+                {"name": "Chat", "command": "chat acp"},
+            ]
+        }
+    }
+
+    cfg["acp"]["agents"][1]["workspace_file_mentions"] = "true"
+    assert acp_file_mentions_map(cfg) == {"acp:coder": True, "acp:chat": False}

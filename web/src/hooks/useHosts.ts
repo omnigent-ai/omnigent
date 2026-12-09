@@ -45,6 +45,7 @@ export interface Host {
    * "nothing configured".
    */
   configured_harnesses?: Record<string, boolean | string> | null;
+  workspace_file_mentions?: Record<string, boolean> | null;
   /** Non-secret account metadata reported by newer hosts. */
   harness_accounts?: Record<string, HarnessAccount> | null;
   /** Whether this connected host supports on-demand account probes. */
@@ -112,6 +113,19 @@ export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null)
 
 /** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */
 const HOSTS_QUERY_KEY = ["hosts", { includeSandbox: true }] as const;
+
+export function useHostFileMentions(hostId: string | null) {
+  return useQuery({
+    queryKey: HOSTS_QUERY_KEY,
+    queryFn: () => fetchHosts(true),
+    enabled: !!hostId,
+    select: (hosts: Host[]) =>
+      hosts.find((host) => host.host_id === hostId)?.workspace_file_mentions ?? null,
+    staleTime: Infinity,
+    retry: false,
+    retryOnMount: false,
+  }).data;
+}
 
 /**
  * Fetch the host list now and store it where every `useHosts` consumer reads it,

@@ -1471,7 +1471,16 @@ class HostProcess:
         self._chrome_profile_setup_json: str | None = None
         from omnigent.onboarding.provider_config import load_config
 
-        host_config = load_config().get("host", {})
+        config = load_config()
+        host_config = config.get("host", {})
+        self._workspace_file_mentions: dict[str, bool] = {}
+        if config.get("acp"):
+            try:
+                from omnigent.onboarding.acp_auth import acp_file_mentions_map
+
+                self._workspace_file_mentions = acp_file_mentions_map(config)
+            except Exception:
+                _logger.debug("ACP file mention metadata unavailable", exc_info=True)
         self._recover_interrupted_sessions = (
             isinstance(host_config, dict)
             and host_config.get("recover_interrupted_sessions") is True
@@ -6420,6 +6429,7 @@ class HostProcess:
             workspace_socket=str(binding.path) if (binding := self._workspace_binding) else None,
             workspace_token_key=binding.token_key if binding else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            workspace_file_mentions=self._workspace_file_mentions,
         )
         try:
             encoded_hello = self._encode_frame(hello)
