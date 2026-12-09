@@ -27,11 +27,13 @@ from omnigent.db.utils import (
 from omnigent.entities import InboxItem
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
+    SERVER_CARD_KEY_PREFIX,
     DuplicateInboxItemError,
     InboxItemStore,
     InboxItemTooLargeError,
     InboxSessionCapError,
     NewInboxItem,
+    is_server_card_key,
 )
 
 _OPEN_STATUS_CODES = frozenset(encode_inbox_item_status(status) for status in ("unread", "read"))
@@ -195,6 +197,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == item.user_id,
                 SqlInboxItem.source_session_id == item.source_session_id,
+                ~SqlInboxItem.dedupe_key.startswith(SERVER_CARD_KEY_PREFIX),
             )
             .limit(INBOX_ITEMS_PER_SESSION)
             .subquery()
@@ -203,7 +206,10 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
 
         def write(session: Session) -> InboxItem:
             require_active_account(session, item.user_id)
-            if session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION:
+            if (
+                not is_server_card_key(item.dedupe_key)
+                and session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION
+            ):
                 raise InboxSessionCapError(item.source_session_id)
             if retire_item_id is not None:
                 retired = self._owned_row(session, retire_item_id, item.user_id, for_update=True)
