@@ -468,3 +468,32 @@ async def test_the_owner_under_another_letter_case_isnt_an_outside_reader(
     SqlAlchemyPermissionStore(db_uri).grant(ALICE.upper(), target["main_session_id"], LEVEL_READ)
     allowed = await client.get(f"{source['path']}/team-pack", headers=as_lead)
     assert allowed.status_code == 200, allowed.text
+
+
+@pytest.mark.asyncio
+async def test_rejecting_all_of_an_import_drops_it(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    imported = (
+        await client.post(
+            f"{target['path']}/setup/proposals/import",
+            json={"source_project_id": source["id"]},
+            headers=OWNER,
+        )
+    ).json()
+    reject = f"{target['path']}/setup/proposals/{imported['id']}/reject"
+    partly = await client.post(reject, json={"roles": ["Reviewer"]}, headers=OWNER)
+    assert partly.status_code == 200, partly.text
+    # The owner made it, so no session hears; the rest still waits.
+    assert partly.json()["notified"] is False
+    listed = (await client.get(f"{target['path']}/setup/proposals", headers=OWNER)).json()["data"]
+    assert [role["name"] for role in listed[0]["roles"]] == ["Backend Engineer"]
+    rest = await client.post(
+        reject, json={"roles": ["Backend Engineer"], "stages": True}, headers=OWNER
+    )
+    assert rest.status_code == 200, rest.text
+    listed = (await client.get(f"{target['path']}/setup/proposals", headers=OWNER)).json()["data"]
+    assert listed == []

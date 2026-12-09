@@ -7,7 +7,7 @@ import dataclasses
 import json
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import zstandard
@@ -1237,8 +1237,11 @@ class SqlAlchemyProjectStore(ProjectStore):
         mandate: str | None,
         stages: dict[str, Any] | None,
         base_hashes: dict[str, str],
+        allow_empty: bool = False,
     ) -> SetupProposal | None:
         """Queue a project setup for the owner, replacing any pending one; it changes nothing yet.
+
+        An empty proposal, allowed with *allow_empty*, marks the Lead's setup as under way.
 
         :returns: The stored proposal, or ``None`` when the project isn't the caller's.
         :raises OmnigentError: 400 for an empty or invalid proposal, 409 for a role
@@ -1256,7 +1259,8 @@ class SqlAlchemyProjectStore(ProjectStore):
         )
         stored_mandate = None if mandate is None else (_normalize_mandate(mandate) or "")
         if (
-            not stored_roles
+            not allow_empty
+            and not stored_roles
             and stored_description is None
             and stored_mandate is None
             and not stages
@@ -1364,6 +1368,75 @@ class SqlAlchemyProjectStore(ProjectStore):
             return proposal
 
         return run_write_transaction(self._session_immediate, "take_project_setup_proposal", write)
+
+    def take_setup_items(
+        self,
+        project_id: str,
+        proposal_id: str,
+        *,
+        user_id: str | None,
+        parts: Collection[str],
+        roles: Collection[str],
+        keep_open: bool,
+    ) -> SetupProposal:
+        """Remove some parts and roles from the pending setup and return just those.
+
+        One accept or reject wins each part. See the base class for the parameters.
+
+        :raises OmnigentError: 403 for anyone but the owner, 404 when it isn't pending, 409
+            when the Lead replaced it.
+        """
+        wanted = {name.casefold() for name in roles}
+
+        def write(session: Session) -> SetupProposal:
+            project = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            role = None if project is None else project_role(session, project, user_id)
+            if project is None or role is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if role != "owner":
+                raise OmnigentError(
+                    "Only the project owner can accept or reject a proposed setup",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            row = session.get(SqlProjectSetupProposal, (current_workspace_id(), project_id))
+            if row is None:
+                raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+            if row.id != proposal_id:
+                raise OmnigentError(SETUP_REPLACED_MESSAGE, code=ErrorCode.CONFLICT)
+            role_rows = self._setup_role_rows(session, project_id, row.id)
+            taken_roles = [item for item in role_rows if item.name.casefold() in wanted]
+            hashes = dict(row.base_hashes or {})
+            taken = SetupProposal(
+                id=row.id,
+                reason=row.reason,
+                roles=_setup_proposal_entity(row, taken_roles).roles,
+                description=row.description if "description" in parts else None,
+                mandate=row.mandate if "mandate" in parts else None,
+                stages=row.stages if "stages" in parts else None,
+                base_hashes={part: value for part, value in hashes.items() if part in parts},
+                created_at=row.created_at,
+                created_by=row.created_by_user_id,
+                session_id=row.created_by_session_id,
+            )
+            for item in taken_roles:
+                session.delete(item)
+            for part in parts:
+                setattr(row, part, None)
+                hashes.pop(part, None)
+            row.base_hashes = hashes
+            emptied = (
+                len(taken_roles) == len(role_rows)
+                and row.description is None
+                and row.mandate is None
+                and row.stages is None
+            )
+            if emptied and not keep_open:
+                self._drop_setup_proposal(session, project_id)
+            return taken
+
+        return run_write_transaction(self._session_immediate, "take_project_setup_items", write)
 
     @staticmethod
     def _setup_role_rows(

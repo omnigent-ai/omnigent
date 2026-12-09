@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, TypeVar
 
@@ -293,8 +293,12 @@ class ProjectStore(ABC):
         mandate: str | None,
         stages: dict[str, Any] | None,
         base_hashes: dict[str, str],
+        allow_empty: bool = False,
     ) -> SetupProposal | None:
-        """Queue a project setup for the owner, replacing any pending one."""
+        """Queue a project setup for the owner, replacing any pending one.
+
+        :param allow_empty: Accept a proposal with nothing in it yet, as the Lead opens a setup.
+        """
         raise NotImplementedError
 
     def get_setup_proposal(self, project_id: str, *, user_id: str | None) -> SetupProposal | None:
@@ -305,6 +309,25 @@ class ProjectStore(ABC):
         self, project_id: str, proposal_id: str, *, user_id: str | None
     ) -> SetupProposal:
         """Remove and return the pending setup proposal; owner only."""
+        raise NotImplementedError
+
+    def take_setup_items(
+        self,
+        project_id: str,
+        proposal_id: str,
+        *,
+        user_id: str | None,
+        parts: Collection[str],
+        roles: Collection[str],
+        keep_open: bool,
+    ) -> SetupProposal:
+        """Remove some parts and roles from the pending setup and return just those; owner only.
+
+        :param parts: Parts to take: ``"description"``, ``"mandate"`` or ``"stages"``.
+        :param roles: Names of proposed roles to take, in any letter case.
+        :param keep_open: Keep the proposal, even empty, so the Lead's setup stays under way;
+            otherwise an emptied proposal is dropped.
+        """
         raise NotImplementedError
 
     def propose_identity_change(

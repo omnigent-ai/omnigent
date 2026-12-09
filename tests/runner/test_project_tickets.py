@@ -724,14 +724,48 @@ async def test_setup_propose_posts_the_whole_setup_and_reports_it_pending():
                 SOURCE,
             )
         )
-    assert result["status"] == "pending_owner_approval"
+    assert result["status"] == "pending_owner_review"
     assert result["proposal"] == {
         "id": "f" * 32,
         "roles": ["PM", "QA"],
         "parts": ["mandate", "stages"],
     }
-    assert "Tell them it's waiting for them" in result["note"]
-    assert "applies it in person" in TICKET_TOOLS["sys_project_setup_propose"].description()
+    assert "Tell them in one line what you added there" in result["note"]
+    description = TICKET_TOOLS["sys_project_setup_propose"].description()
+    assert "until the owner accepts a part in person" in description
+    assert "call it with done=true to close the setup" in description
+
+
+@pytest.mark.parametrize(
+    ("reply", "status", "note"),
+    [
+        (
+            {"id": "f" * 32, "roles": [], "description": None, "mandate": None, "stages": None},
+            "pending_owner_review",
+            "The Team panel now shows the setup under way",
+        ),
+        ({"id": "f" * 32, "closed": True}, "closed", "The setup is closed"),
+    ],
+)
+async def test_setup_propose_opens_and_closes_the_live_setup(reply, status, note):
+    def handler(request):
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": PROJECT})
+        return httpx.Response(200, json=reply)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        result = json.loads(
+            await execute_ticket_tool(
+                "sys_project_setup_propose",
+                {"reason": "From the setup interview.", "done": reply.get("closed", False)},
+                client,
+                SOURCE,
+            )
+        )
+    assert result["status"] == status
+    assert note in result["note"]
 
 
 async def test_identity_session_reuses_the_named_identitys_session_and_messages_it(

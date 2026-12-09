@@ -711,20 +711,37 @@ async def _propose_setup(body: dict[str, Any], project_id: str, request: Any) ->
         roles.append(role)
     body["roles"] = roles
     proposal = await request("POST", f"/v1/projects/{project_id}/setup/proposals", json=body)
+    if proposal.get("closed"):
+        return json.dumps(
+            {
+                "status": "closed",
+                "note": "The setup is closed. Tell the owner what is set up, then offer to "
+                "file the first tickets.",
+            },
+            ensure_ascii=False,
+        )
+    waiting = {
+        "roles": [role["name"] for role in proposal["roles"]],
+        "parts": [
+            part for part in ("description", "mandate", "stages") if proposal.get(part) is not None
+        ],
+    }
+    if not waiting["roles"] and not waiting["parts"]:
+        note = (
+            "The Team panel now shows the setup under way. Propose parts as you learn them; "
+            "nothing is waiting for the owner yet."
+        )
+    else:
+        note = (
+            "Nothing changes, and no role is hired, until the owner accepts a part in the Team "
+            "panel. Tell them in one line what you added there; you'll hear each accept or "
+            "reject."
+        )
     return json.dumps(
         {
-            "status": "pending_owner_approval",
-            "proposal": {
-                "id": proposal["id"],
-                "roles": [role["name"] for role in proposal["roles"]],
-                "parts": [
-                    part
-                    for part in ("description", "mandate", "stages")
-                    if proposal.get(part) is not None
-                ],
-            },
-            "note": "Nothing changes, and no role is hired, until the owner applies it from "
-            "the review card in the Lead chat or the Team panel. Tell them it's waiting for them.",
+            "status": "pending_owner_review",
+            "proposal": {"id": proposal["id"], **waiting},
+            "note": note,
         },
         ensure_ascii=False,
     )

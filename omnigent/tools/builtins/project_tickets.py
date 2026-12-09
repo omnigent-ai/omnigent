@@ -734,6 +734,11 @@ class ProposeSetup(BaseModel):
         description="The complete new board stages, as for sys_ticket_stages_update; omit "
         "to leave them. Removing a stage that holds tickets needs moves.",
     )
+    done: bool = Field(
+        default=False,
+        description="True closes the setup once the owner has accepted or rejected every "
+        "part and you have nothing more to propose. Send it with only a reason.",
+    )
 
     @model_validator(mode="after")
     def _within_byte_limits(self) -> "ProposeSetup":
@@ -753,16 +758,18 @@ class ProposeSetup(BaseModel):
 class SysProjectSetupProposeTool(_TicketTool):
     tool_name = "sys_project_setup_propose"
     help_text = (
-        "As the project's Lead, propose a whole project setup for the owner to apply: new "
-        "roles (each with a one-line summary, persona and scope), and optionally the complete "
-        "new description, mandate and board stages. Use it after showing the owner the plan "
-        "in chat. Nothing changes, and no role is hired, until the owner applies it in person "
-        "from the review card in the Lead chat or the Team panel; they may untick parts or "
-        "edit a persona first. Tell them it is waiting for them and never claim it is in "
-        "effect. You hear what was applied, skipped, stale or failed once they act. A new "
-        "proposal replaces the pending one. A part whose current text changes before it is "
-        "applied goes stale; propose it again. Only the Lead, or the persona routing the "
-        "board, may call it."
+        "As the project's Lead, keep a live project setup that the owner accepts or rejects "
+        "part by part in the Team panel: new roles (each with a one-line summary, persona and "
+        "scope), and optionally the complete new description, mandate and board stages. Call "
+        "it with only a reason before your first setup question; the Team panel then shows "
+        "the setup under way. After each round, call it again with every part still waiting, "
+        "plus what you learned; it replaces the pending proposal. Nothing changes, and no role "
+        "is hired, until the owner accepts a part in person. You hear each accept or reject as "
+        "a message: leave decided parts out of later calls, and never claim a part is in "
+        "effect before you hear it was accepted. A part whose current text changes before it "
+        "is accepted goes stale; propose it again. Once nothing waits and you have nothing "
+        "more to propose, call it with done=true to close the setup. Only the Lead, or the "
+        "persona routing the board, may call it."
     )
     arguments = ProposeSetup
 
