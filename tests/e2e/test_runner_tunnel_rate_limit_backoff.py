@@ -6,10 +6,12 @@ tunnel reconnects in the three ways a limiter or load-shedding proxy does:
 1. HTTP 429 with ``Retry-After: 6`` on the upgrade.
 2. Accepting the upgrade, then closing with 1013 and a JSON ``retry_after_s: 6`` reason.
 3. Accepting the upgrade, then closing normally (1000) 200 ms later.
+4. HTTP 429 with ``Retry-After: 1``, what the platform's own limiter sends.
 
-Expected: the runner waits at least the server's hint after 1 and 2, its delay keeps
-growing under 3 instead of restarting at 0.5 s after every short-lived connection,
-and it reconnects on its own once the limit lifts.
+Expected: the runner waits at least the server's hint after 1, 2 and 4, its delay
+keeps growing under 3 and 4 instead of restarting at 0.5 s after every short-lived
+connection or settling at the 1 s hint, and it reconnects on its own once the limit
+lifts.
 
 Run with::
 
@@ -38,6 +40,8 @@ import pytest
 from tests._helpers.server_runner import server_runner
 
 _HINT_S = 6
+# The platform limiter's hint: a floor for the wait, which must still back off.
+_SHORT_HINT_S = 1
 _HINTED_WINDOW_S = 16.0
 _CLOSE_WINDOW_S = 20.0
 _RECOVERY_TIMEOUT_S = 60.0
@@ -220,14 +224,27 @@ def test_runner_tunnel_honors_hints_and_backs_off_from_short_lived_closes(
         {"code": "rate_limited", "limit": "ws_connect", "retry_after_s": _HINT_S},
         separators=(",", ":"),
     )
-    scenarios = [
-        ("429 + Retry-After", _Limit(reject=True, retry_after_s=_HINT_S), _HINTED_WINDOW_S),
+    # (name, how the door limits, how long, the hint the runner is given)
+    scenarios: list[tuple[str, _Limit, float, int | None]] = [
+        (
+            "429 + Retry-After",
+            _Limit(reject=True, retry_after_s=_HINT_S),
+            _HINTED_WINDOW_S,
+            _HINT_S,
+        ),
         (
             "1013 + retry_after_s",
             _Limit(reject=False, close_code=1013, close_reason=hint_reason, close_after_s=0.1),
             _HINTED_WINDOW_S,
+            _HINT_S,
         ),
-        ("1000 after 200 ms", _Limit(reject=False, close_after_s=0.2), _CLOSE_WINDOW_S),
+        ("1000 after 200 ms", _Limit(reject=False, close_after_s=0.2), _CLOSE_WINDOW_S, None),
+        (
+            "429 + Retry-After: 1",
+            _Limit(reject=True, retry_after_s=_SHORT_HINT_S),
+            _CLOSE_WINDOW_S,
+            _SHORT_HINT_S,
+        ),
     ]
     with server_runner(tmp_path / "stack") as stack:
         door = _TunnelFrontDoor(stack.port)
@@ -236,7 +253,7 @@ def test_runner_tunnel_honors_hints_and_backs_off_from_short_lived_closes(
             assert _runner_online(stack.base_url, stack.runner_id)
             time.sleep(_STABLE_S)
             history: dict[str, list[tuple[float, str]]] = {}
-            for name, limit, window_s in scenarios:
+            for name, limit, window_s, _hint_s in scenarios:
                 started = door.limit(limit)
                 time.sleep(window_s)
                 door.lift()
@@ -255,7 +272,7 @@ def test_runner_tunnel_honors_hints_and_backs_off_from_short_lived_closes(
             door.close()
 
     failures: list[str] = []
-    for name, limit, _window_s in scenarios:
+    for name, _limit, _window_s, hint_s in scenarios:
         attempts = history[name]
         limited = [outcome for _at, outcome in attempts if outcome != "open"]
         # Positive evidence that this scenario's limit met the runner.
@@ -265,19 +282,17 @@ def test_runner_tunnel_honors_hints_and_backs_off_from_short_lived_closes(
             (round(later - earlier, 2), outcome)
             for (earlier, outcome), (later, _next) in itertools.pairwise(attempts)
         ]
-        if limit.reject or limit.close_code == 1013:
-            early = [
-                gap
-                for gap, outcome in gaps
-                if outcome != "open" and gap < _HINT_S - _CLOCK_SLACK_S
-            ]
+        during = [gap for gap, outcome in gaps if outcome != "open"]
+        if hint_s is not None:
+            early = [gap for gap in during if gap < hint_s - _CLOCK_SLACK_S]
             if early:
-                failures.append(f"{name}: retried {early} s after being told to wait {_HINT_S} s")
-        else:
-            during = [gap for gap, outcome in gaps if outcome != "open"]
-            if len(limited) > 10 or max(during, default=0.0) < 3.0:
-                failures.append(
-                    f"{name}: {len(limited)} short-lived connections in {_CLOSE_WINDOW_S:.0f} s, "
-                    f"gaps {during} s; the delay never grew past 3 s"
-                )
+                failures.append(f"{name}: retried {early} s after being told to wait {hint_s} s")
+        # With no hint or a short one, the runner's own delay has to grow.
+        if (hint_s is None or hint_s < 3) and (
+            len(limited) > 10 or max(during, default=0.0) < 3.0
+        ):
+            failures.append(
+                f"{name}: {len(limited)} limited attempts in {_CLOSE_WINDOW_S:.0f} s, "
+                f"gaps {during} s; the delay never grew past 3 s"
+            )
     assert not failures, "\n".join(failures)
