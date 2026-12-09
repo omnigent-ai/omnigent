@@ -110,9 +110,12 @@ export function setupSummary(proposal: SetupProposal): string {
 export function SetupProposalBanner({
   projectId,
   className,
+  compact = false,
 }: {
   projectId: string | null;
   className?: string;
+  /** Keep the live setup's list short, e.g. above the Lead chat's question cards. */
+  compact?: boolean;
 }) {
   const query = useOwnersSetupQuery(projectId);
   const latest = query.data ?? null;
@@ -132,6 +135,7 @@ export function SetupProposalBanner({
           proposal={latest}
           onReview={() => setReviewing(latest)}
           className={className}
+          compact={compact}
         />
       )}
       {latest !== null && !isLiveSetup(latest) && (
@@ -219,11 +223,13 @@ function LiveSetup({
   proposal,
   onReview,
   className,
+  compact,
 }: {
   projectId: string;
   proposal: SetupProposal;
   onReview: () => void;
   className?: string;
+  compact: boolean;
 }) {
   const client = useQueryClient();
   const currentMandate = useProjectRecord(projectId).data?.mandate ?? "";
@@ -317,7 +323,7 @@ function LiveSetup({
           <div className="min-w-0 flex-1">
             <span className="block font-medium">{label}</span>
             {summary && (
-              <span className="line-clamp-2 block text-xs text-muted-foreground">{summary}</span>
+              <span className="line-clamp-2 text-xs text-muted-foreground">{summary}</span>
             )}
             {stale && (
               <span role="note" className="block text-xs text-destructive">
@@ -390,7 +396,12 @@ function LiveSetup({
         </p>
       ) : (
         shown && (
-          <ul className="flex max-h-[50dvh] flex-col gap-2 overflow-y-auto">
+          <ul
+            className={cn(
+              "flex flex-col gap-2 overflow-y-auto",
+              compact ? "max-h-[30dvh]" : "max-h-[50dvh]",
+            )}
+          >
             {proposal.roles.map((role) =>
               row(
                 { kind: "role", name: role.name },
@@ -420,7 +431,8 @@ function LiveSetup({
             {proposal.description !== null &&
               row(
                 { kind: "part", part: "description" },
-                proposal.description || "Clears the description",
+                // Plain text, so its markdown headings don't crowd the two-line preview.
+                proposal.description.replace(/^#+\s*/gm, "") || "Clears the description",
                 null,
                 "",
               )}

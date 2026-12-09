@@ -177,7 +177,7 @@ export function ProjectOrchestrator({
           <XIcon />
         </Button>
       </header>
-      <SetupProposalBanner projectId={projectId} className="mx-3 mt-3" />
+      <SetupProposalBanner projectId={projectId} className="mx-3 mt-3" compact />
       {content}
     </section>
   );
