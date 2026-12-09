@@ -93,6 +93,7 @@ export type FeatureKey =
   | "pull_requests_v2"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
+  | "reduced_ui_polling"
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload";
@@ -715,6 +716,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   return info.features?.[feature] === true;
 }
 
+/** Read the server's polling policy without adding another capability request. */
+export function reducedUiPollingEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
+}
+
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "sandbox_profiles") &&
@@ -737,6 +743,11 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
 
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
+let completeInitialServerInfo!: (info: ServerInfo) => void;
+/** The boot probe's result; observing it never starts a capability request. */
+export const initialServerInfo = new Promise<ServerInfo>((resolve) => {
+  completeInitialServerInfo = resolve;
+});
 
 function parseSandboxProviderCapabilities(
   value: unknown,
@@ -948,6 +959,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
     cachedServerInfo = FALLBACK_SERVER_INFO;
     return cachedServerInfo;
   })();
+  void pendingServerInfo.then(completeInitialServerInfo);
   return pendingServerInfo;
 }
 
