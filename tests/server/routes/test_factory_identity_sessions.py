@@ -4637,6 +4637,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "revoked-owner",
         "crash-backoff",
         "crash-during-start",
+        "launch-failed",
         "crash-replicas",
         "exit-budget",
         "exit-budget-off",

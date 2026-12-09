@@ -2402,6 +2402,11 @@ def register_core_routes(
                         unreturned.runner_routing = dataclasses.replace(
                             conv, runner_id=runner_id, host_id=launch_host_id
                         )
+                    if launch_failed and role_session is not None and role_session.automatic:
+                        raise OmnigentError(
+                            "The host could not launch the role session; retry after backoff",
+                            code=ErrorCode.RUNNER_UNAVAILABLE,
+                        )
 
             # Default-public grant only once every launch step has been accepted, so a
             # rejected request never leaves a public session behind. Sub-agent
