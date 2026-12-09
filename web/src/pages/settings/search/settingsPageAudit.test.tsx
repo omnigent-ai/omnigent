@@ -410,6 +410,7 @@ const OTTO_ROWS = [
   "otto-desktop-alerts",
   "otto-suggestions",
   "otto-quiet-hours",
+  "otto-memory",
 ];
 const OTTO_NOTIFICATIONS: SettingsRoute = {
   url: "/v1/assistant/notifications",
@@ -422,7 +423,25 @@ const OTTO_NOTIFICATIONS: SettingsRoute = {
 };
 const OTTO_RULES: SettingsRoute = {
   url: "/v1/assistant/rules",
-  body: { rules: [], suggestions: {} },
+  body: {
+    rules: [
+      {
+        id: "r1",
+        text: "Less like this: idle sessions",
+        trigger_kind: "sessions_idle",
+        project_id: null,
+        from_suggestion: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ],
+    suggestions: {},
+  },
+};
+const OTTO_RULES_FAIL: SettingsRoute = {
+  url: "/v1/assistant/rules",
+  status: 503,
+  body: { detail: "Unavailable" },
 };
 const FLOATING_PANES_UNAVAILABLE =
   "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
@@ -736,6 +755,25 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         witness: { option: "Europe/London" },
       },
     ],
+    inlineActions: [
+      {
+        name: "editing one of Otto's rules",
+        open: () => userEvent.click(screen.getByRole("button", { name: "Edit" })),
+        witness: { label: "What Otto knows, rule 1" },
+        close: () => userEvent.click(screen.getByRole("button", { name: "Cancel" })),
+      },
+    ],
+  },
+  {
+    section: "general",
+    scenario: "web › Otto's rules failed to load",
+    info: { features: { ...SERVER_INFO.features, assistant: true } },
+    routes: [OTTO_NOTIFICATIONS, OTTO_RULES_FAIL],
+    ready: [TITLES_LOADED, { label: "Try again to load what Otto knows" }],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => !OTTO_ROWS.includes(id)),
+    ),
+    states: { "session-title-instructions": ["loaded"], "otto-memory": ["load failed"] },
   },
   {
     section: "general",

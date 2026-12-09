@@ -238,6 +238,34 @@ export const OTTO_QUIET_HOURS_ENTRY = settingsEntry({
   overlays: { timezone: { runtimeChoices: {} } },
 });
 
+export const OTTO_MEMORY_ENTRY = settingsEntry({
+  id: "otto-memory",
+  section: "general",
+  available: (availability) => availability.assistant,
+  label: "What I know about you",
+  description:
+    "What you told Otto to show less of. Edit or delete each one, and Otto follows it from then on.",
+  keywords: [
+    "otto",
+    "assistant",
+    "memory",
+    "rules",
+    "less like this",
+    "show less",
+    "forget",
+    "suggestions",
+  ],
+  parts: { retry: "Try again to load what Otto knows" },
+  presence: { retry: { states: ["load failed"] } },
+  // Each rule is the person's own words, so none of them is searchable.
+  regions: {
+    rules: {
+      rowActions: { edit: "Edit", delete: "Delete", save: "Save", cancel: "Cancel" },
+      rowFields: { text: { before: "What Otto knows, rule " } },
+    },
+  },
+});
+
 /** The desktop app's shortcut that brings it forward; a row only desktop builds show. */
 export const GLOBAL_SHORTCUT_ENTRY = settingsEntry({
   id: "global-shortcut",
@@ -337,6 +365,7 @@ export const GENERAL_SETTINGS = [
   OTTO_DESKTOP_ENTRY,
   OTTO_SUGGESTIONS_ENTRY,
   OTTO_QUIET_HOURS_ENTRY,
+  OTTO_MEMORY_ENTRY,
 
   GLOBAL_SHORTCUT_ENTRY,
   FLOATING_COMPOSER_SHORTCUT_ENTRY,

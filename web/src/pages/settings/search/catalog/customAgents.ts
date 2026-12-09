@@ -123,6 +123,7 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
     harness: "Harness",
     model: "Model",
     permissionMode: "Default permissions",
+    acknowledgeSkip: "I understand that this agent's sessions will run without asking.",
     instructions: "Instructions",
     addServer: "Add server",
     reloadLatest: "Reload latest",
@@ -143,6 +144,8 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
     harness: { states: ["editing"] },
     model: { states: ["editing"] },
     permissionMode: { states: ["editing"] },
+    // Only after switching to a mode that never asks, until the change is saved.
+    acknowledgeSkip: { states: ["choosing a mode that skips approval"] },
     instructions: { states: ["editing"] },
     addServer: { states: ["editing"] },
     reloadLatest: { states: ["edit conflict"] },

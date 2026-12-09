@@ -298,6 +298,7 @@ export function CustomAgentConfigForm({
                   {needsSkipAcknowledgement && (
                     <label className="flex items-center gap-2 text-xs">
                       <input
+                        {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "acknowledgeSkip")}
                         type="checkbox"
                         checked={skipAcknowledged}
                         onChange={(e) => setSkipAcknowledged(e.target.checked)}

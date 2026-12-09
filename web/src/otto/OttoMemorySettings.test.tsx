@@ -99,7 +99,7 @@ describe("What Otto knows about the person", () => {
     renderWithOtto(<OttoMemoryGroup />);
 
     await user.click(await screen.findByRole("button", { name: "Edit" }));
-    const field = screen.getByRole("textbox", { name: "What Otto knows" });
+    const field = screen.getByRole("textbox", { name: "What Otto knows, rule 1" });
     await user.clear(field);
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     await user.type(field, "  Less about the web-app build  ");
@@ -111,7 +111,7 @@ describe("What Otto knows about the person", () => {
       }),
     );
     expect(await screen.findByText("Less about the web-app build")).toBeInTheDocument();
-    expect(screen.queryByRole("textbox", { name: "What Otto knows" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "What Otto knows, rule 1" })).toBeNull();
   });
 
   it("deletes a rule", async () => {
