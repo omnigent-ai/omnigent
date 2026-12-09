@@ -49,6 +49,7 @@ from tests.server.integration.test_sessions_subagent_context import (
 from tests.server.routes.test_factory_identity_sessions import (
     client_for as factory_client_for,  # noqa: F401
 )
+from tests.server.test_factory_lifecycle import FACTORY_TABLES
 
 pytestmark = pytest.mark.asyncio
 
@@ -258,7 +259,11 @@ async def test_factory_off_peer_messages_add_no_factory_reads(
             json={"type": "session_message", "data": {"message": "Keep existing behavior"}},
         )
     assert response.status_code == (403 if direct_share else 202), response.text
-    factory_reads = [statement for statement in statements if "factory_" in statement.lower()]
+    factory_reads = [
+        statement
+        for statement in statements
+        if any(table in statement.lower() for table in ("factory_", *FACTORY_TABLES))
+    ]
     print("FACTORY_OFF_STATEMENTS", factory_scope, direct_share, len(statements), factory_reads)
     assert factory_reads == []
 

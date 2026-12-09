@@ -203,7 +203,11 @@ async def start_identity_session(
         )
         return live is not None and live.id == caller.source_session_id
 
-    router_start = caller.source_session_id is not None and await asyncio.to_thread(is_live_router)
+    router_start = (
+        not caller.is_owner
+        and caller.source_session_id is not None
+        and await asyncio.to_thread(is_live_router)
+    )
     manager_start = (
         not caller.is_owner
         and identity_key(identity_id) == LEAD_IDENTITY_UUID
