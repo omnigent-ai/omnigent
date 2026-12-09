@@ -72,6 +72,7 @@ def _scope(
         (_scope("/v1/sessions/updates", kind="websocket"), "interactive_read"),
         (_scope("/v1/sessions", query=b"limit=20&search_query=hello"), "background"),
         (_scope("/v1/sessions", query=b"search%5fquery=hello"), "background"),
+        (_scope("/v1/sessions", query=b"%73earch_query=hello"), "background"),
         (_scope("/v1/sessions", query=b"unrelated=search_query=hello"), "interactive_read"),
         (_scope("/v1/sessions", query=b"search_query="), "interactive_read"),
         (_scope("/v1/sessions", query=b"search_query=a&search_query="), "interactive_read"),
@@ -202,6 +203,25 @@ def test_unreadable_override_revision_is_retried(
     unreadable["on"] = False
     clock.now += 1.0
     assert source().classes == frozenset()  # retried without another mtime change
+
+
+def test_undecodable_override_revision_keeps_the_last_good_policy(
+    tmp_path: Path, clock: _Clock
+) -> None:
+    override = tmp_path / "shed"
+    _write(override, "automated\n", 1_000)
+    source = traffic_shed_from_config(
+        {"traffic_shed": {"classes": ["background"], "override_file": str(override)}}
+    )
+    assert callable(source)
+    assert source().classes == {"background", "automated"}
+    override.write_bytes(b"\xff\xfe not utf-8")
+    os.utime(override, ns=(2_000, 2_000))
+    clock.now += 1.0
+    assert source().classes == {"background", "automated"}
+    _write(override, "", 3_000)
+    clock.now += 1.0
+    assert source().classes == {"background"}
 
 
 def test_override_file_is_not_reread_while_unchanged(
