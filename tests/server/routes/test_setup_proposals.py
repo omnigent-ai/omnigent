@@ -738,3 +738,87 @@ async def test_the_lead_keeps_a_live_setup_the_owner_decides_part_by_part(
         "closed": True,
     }
     assert await _pending(client, project) == []
+
+
+def _lose_race_to(other: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the next take of a live setup lose *other*'s parts to a decision just before it."""
+    take = SqlAlchemyProjectStore.take_setup_items
+    raced: list[bool] = []
+
+    def take_after_another(self, project_id, proposal_id, **kwargs):  # type: ignore[no-untyped-def]
+        if not raced:
+            raced.append(True)
+            take(self, project_id, proposal_id, **{**kwargs, **other})
+        return take(self, project_id, proposal_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyProjectStore, "take_setup_items", take_after_another)
+
+
+@pytest.mark.asyncio
+async def test_a_decision_that_loses_a_race_reports_only_what_it_removed(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    delivered: list[str] = []
+
+    class RecordingNotifications:
+        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+            delivered.append(text)
+            return True
+
+    monkeypatch.setattr(
+        multi_user_app.state,
+        "project_ticket_notifications",
+        RecordingNotifications(),
+        raising=False,
+    )
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposal = (
+        await _propose(client, project, project["lead"], roles=[_role("QA")], mandate="## Goal")
+    ).json()
+    url = f"{project['path']}/setup/proposals/{proposal['id']}"
+    # An accept takes the mandate just before this reject of QA and the mandate.
+    _lose_race_to({"parts": ["mandate"], "roles": []}, monkeypatch)
+    rejected = await client.post(
+        f"{url}/reject", json={"roles": ["QA"], "mandate": True}, headers=OWNER
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["rejected"] == ["QA"]
+    assert delivered == [delivered[0]] and "rejected from your setup proposal: QA." in delivered[0]
+    # With nothing left to take, a decision is refused and the Lead hears nothing.
+    reopened = (
+        await _propose(client, project, project["lead"], roles=[_role("Ops")], mandate="## Goal")
+    ).json()
+    url = f"{project['path']}/setup/proposals/{reopened['id']}"
+    _lose_race_to({"parts": ["mandate"], "roles": []}, monkeypatch)
+    late_reject = await client.post(f"{url}/reject", json={"mandate": True}, headers=OWNER)
+    assert late_reject.status_code == 409 and "already" in late_reject.text, late_reject.text
+    _lose_race_to({"parts": [], "roles": ["Ops"]}, monkeypatch)
+    only_ops = {"roles": ["Ops"], "description": False, "mandate": False, "stages": False}
+    late_accept = await client.post(f"{url}/apply", json=only_ops, headers=OWNER)
+    assert late_accept.status_code == 409 and "already" in late_accept.text, late_accept.text
+    assert len(delivered) == 1
+    assert await _roles(client, project) == {}
+
+
+@pytest.mark.asyncio
+async def test_accepting_the_same_part_twice_applies_it_once(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposal = (
+        await _propose(client, project, project["lead"], roles=[_role("PM")], mandate="## Goal")
+    ).json()
+    apply = f"{project['path']}/setup/proposals/{proposal['id']}/apply"
+    only_mandate = {"roles": [], "description": False, "mandate": True, "stages": False}
+    first = await client.post(apply, json=only_mandate, headers=OWNER)
+    assert [item["status"] for item in first.json()["results"]] == ["applied"]
+    again = await client.post(apply, json=only_mandate, headers=OWNER)
+    assert again.status_code == 400, again.text
+    only_pm = {"roles": ["PM"], "description": False, "mandate": False, "stages": False}
+    hired = await client.post(apply, json=only_pm, headers=OWNER)
+    assert hired.status_code == 200, hired.text
+    rehired = await client.post(apply, json=only_pm, headers=OWNER)
+    assert rehired.status_code == 400 and "no role named" in rehired.text, rehired.text
+    assert list(await _roles(client, project)) == ["PM"]

@@ -311,6 +311,10 @@ class ProjectStore(ABC):
         """Remove and return the pending setup proposal; owner only."""
         raise NotImplementedError
 
+    def close_setup_if_empty(self, project_id: str, *, user_id: str | None) -> str | None:
+        """Drop the pending setup if nothing in it waits; return its id, or ``None`` if none."""
+        raise NotImplementedError
+
     def take_setup_items(
         self,
         project_id: str,

@@ -1291,6 +1291,19 @@ class SqlAlchemyProjectStore(ProjectStore):
                     f"{len(existing)}",
                     code=ErrorCode.CONFLICT,
                 )
+            pending = session.get(SqlProjectSetupProposal, (current_workspace_id(), project_id))
+            if (
+                session_id is not None
+                and pending is not None
+                and pending.created_by_session_id is None
+                and self._setup_has_parts(session, pending)
+            ):
+                # The owner's own copy waits for them; a Lead proposal mustn't wipe it.
+                raise OmnigentError(
+                    "The owner has a copied setup waiting for review; ask them to accept or "
+                    "reject it before you propose",
+                    code=ErrorCode.CONFLICT,
+                )
             self._drop_setup_proposal(session, project_id)
             row = SqlProjectSetupProposal(
                 workspace_id=current_workspace_id(),
@@ -1437,6 +1450,40 @@ class SqlAlchemyProjectStore(ProjectStore):
             return taken
 
         return run_write_transaction(self._session_immediate, "take_project_setup_items", write)
+
+    def close_setup_if_empty(self, project_id: str, *, user_id: str | None) -> str | None:
+        """Drop the pending setup if nothing in it waits; return its id, or ``None`` if none.
+
+        :raises OmnigentError: 404 when the project isn't visible, 409 while parts wait.
+        """
+
+        def write(session: Session) -> str | None:
+            project = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if project is None or project_role(session, project, user_id) is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            row = session.get(SqlProjectSetupProposal, (current_workspace_id(), project_id))
+            if row is None:
+                return None
+            waiting = len(self._setup_role_rows(session, project_id, row.id)) + sum(
+                value is not None for value in (row.description, row.mandate, row.stages)
+            )
+            if waiting:
+                raise OmnigentError(
+                    f"{waiting} proposed part{'s' if waiting != 1 else ''} still wait for the "
+                    "owner; close the setup once they accept or reject them",
+                    code=ErrorCode.CONFLICT,
+                )
+            self._drop_setup_proposal(session, project_id)
+            return row.id
+
+        return run_write_transaction(self._session_immediate, "close_project_setup", write)
+
+    def _setup_has_parts(self, session: Session, row: SqlProjectSetupProposal) -> bool:
+        if any(value is not None for value in (row.description, row.mandate, row.stages)):
+            return True
+        return bool(self._setup_role_rows(session, row.project_id, row.id))
 
     @staticmethod
     def _setup_role_rows(

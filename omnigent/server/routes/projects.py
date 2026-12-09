@@ -632,6 +632,10 @@ def setup_outcome_text(results: list[dict[str, Any]], *, live: bool = False) -> 
     )
 
 
+# Another accept or reject took every chosen part of a live setup first.
+SETUP_ALREADY_DECIDED = "Those parts of the setup were already accepted or rejected"
+
+
 def setup_rejected_text(items: list[str], note: str | None) -> str:
     """What the proposing Lead hears when the owner rejects parts of its setup."""
     said = f' Their note: "{note.strip()}".' if note and note.strip() else ""
@@ -1907,26 +1911,12 @@ def create_projects_router(
                 "done closes the setup; send it without roles or parts",
                 code=ErrorCode.INVALID_INPUT,
             )
-        pending = await asyncio.to_thread(
-            project_store.get_setup_proposal, project.id, user_id=user_id
+        closed = await asyncio.to_thread(
+            project_store.close_setup_if_empty, project.id, user_id=user_id
         )
-        if pending is not None:
-            waiting = len(pending.roles) + len(_setup_parts(pending))
-            if waiting:
-                raise OmnigentError(
-                    f"{waiting} proposed part{'s' if waiting != 1 else ''} still wait for the "
-                    "owner; close the setup once they accept or reject them",
-                    code=ErrorCode.CONFLICT,
-                )
-            await asyncio.to_thread(
-                project_store.take_setup_proposal, project.id, pending.id, user_id=user_id
-            )
+        if closed is not None:
             announce_projects_changed(user_id)
-        return {
-            "object": "project.setup_proposal",
-            "id": pending.id if pending is not None else None,
-            "closed": True,
-        }
+        return {"object": "project.setup_proposal", "id": closed, "closed": True}
 
     @router.post("/projects/{project_id}/setup/proposals/{proposal_id}/apply")
     async def apply_setup(
@@ -2006,6 +1996,8 @@ def create_projects_router(
                 roles=picked,
                 keep_open=True,
             )
+            if not proposal.roles and not _setup_parts(proposal):
+                raise OmnigentError(SETUP_ALREADY_DECIDED, code=ErrorCode.CONFLICT)
         else:
             proposal = await asyncio.to_thread(
                 project_store.take_setup_proposal, project.id, normalized, user_id=user_id
@@ -2184,8 +2176,12 @@ def create_projects_router(
             roles=names,
             keep_open=pending.session_id is not None,
         )
+        # Only what this reject removed: an accept may have won a part meanwhile.
+        taken_parts = _setup_parts(taken)
+        if not taken.roles and not taken_parts:
+            raise OmnigentError(SETUP_ALREADY_DECIDED, code=ErrorCode.CONFLICT)
         announce_projects_changed(user_id)
-        rejected = [*(role.name for role in taken.roles), *parts]
+        rejected = [*(role.name for role in taken.roles), *taken_parts]
         notified = await _notify_setup_proposer(
             request,
             project,
@@ -2193,8 +2189,8 @@ def create_projects_router(
             _decision_key(
                 "rejected",
                 [
-                    *({"item": "role", "name": name} for name in names),
-                    *({"item": part} for part in parts),
+                    *({"item": "role", "name": role.name} for role in taken.roles),
+                    *({"item": part} for part in taken_parts),
                 ],
             ),
             setup_rejected_text(rejected, body.note),
@@ -2219,8 +2215,9 @@ def create_projects_router(
             project,
             proposal,
             "dismissed",
-            "The project owner dismissed your setup proposal without applying any of it. "
-            "Ask them in chat what they'd like to change before proposing again.",
+            "The project owner dismissed your setup proposal, ending the setup. Anything "
+            "still waiting was dropped without being applied; what they accepted earlier "
+            "stays. Ask them in chat what they'd like to change before proposing again.",
         )
         return {"id": proposal.id, "dismissed": True}
 

@@ -497,3 +497,25 @@ async def test_rejecting_all_of_an_import_drops_it(
     assert rest.status_code == 200, rest.text
     listed = (await client.get(f"{target['path']}/setup/proposals", headers=OWNER)).json()["data"]
     assert listed == []
+
+
+@pytest.mark.asyncio
+async def test_the_lead_cant_replace_an_import_waiting_for_the_owner(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    imported = await client.post(
+        f"{target['path']}/setup/proposals/import",
+        json={"source_project_id": source["id"]},
+        headers=OWNER,
+    )
+    assert imported.status_code == 200, imported.text
+    as_lead = _lead_headers(db_uri, target)
+    opened = await client.post(
+        f"{target['path']}/setup/proposals", json={"reason": "Setting up."}, headers=as_lead
+    )
+    assert opened.status_code == 409 and "copied setup waiting" in opened.text, opened.text
+    listed = (await client.get(f"{target['path']}/setup/proposals", headers=OWNER)).json()["data"]
+    assert [item["id"] for item in listed] == [imported.json()["id"]]
