@@ -161,7 +161,7 @@ describe("DesktopDesignTools: Annotate on a React page", () => {
     expect(shell.ops("hitTest")).toHaveLength(1);
     expect(shell.ops("capture")).toHaveLength(1);
     expect(queued).toHaveBeenCalledWith(
-      expect.objectContaining({ text: expect.stringContaining("React component: Cart") }),
+      expect.objectContaining({ text: expect.stringContaining('React component: "Cart"') }),
     );
   });
 

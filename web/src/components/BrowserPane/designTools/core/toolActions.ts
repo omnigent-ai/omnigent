@@ -126,9 +126,28 @@ export async function pickElement(
   const picked: Hit = { ...hit, at: { x, y }, ...(seen ? { react: seen } : {}) };
   session.edit({ picked });
   if (hit.key === undefined) return;
-  const react = await askReact(session, { key: hit.key });
+  const lookup = askReact(session, { key: hit.key });
+  lookups.set(session, { key: hit.key, lookup });
+  const react = await lookup;
   // Only for the pick it was asked about (stepping out may have replaced it).
   if (react && session.state().picked === picked) session.edit({ picked: { ...picked, react } });
+}
+
+/** Each session's pick lookup still running or done, for Send to wait for. */
+const lookups = new WeakMap<ToolSession, { key: string; lookup: Promise<ReactDetails | null> }>();
+
+/** How long Send waits for the pick's React lookup (its sources take a couple of seconds). */
+const REACT_LATE_MS = 3000;
+
+/** The picked element's React details, if its own lookup answers in time; else null. */
+async function lateReact(session: ToolSession, picked: Hit): Promise<ReactDetails | null> {
+  const pending = lookups.get(session);
+  if (!pending || pending.key !== picked.key) return null;
+  try {
+    return await withDeadline(pending.lookup, REACT_LATE_MS);
+  } catch {
+    return null;
+  }
 }
 
 /** Annotate: whether React said there's a component around the pick to step out to. */
@@ -225,7 +244,10 @@ export async function sendAnnotation(session: ToolSession): Promise<string | nul
     // Sent without it (it failed, or took too long).
   }
   if (session.isEnded) return null;
-  const prompt = buildAnnotatePrompt(picked.element, picked.react, request);
+  // What the pick's own full lookup said, if it was still running when Send was pressed.
+  const late = await lateReact(session, picked);
+  if (session.isEnded) return null;
+  const prompt = buildAnnotatePrompt(picked.element, late ?? picked.react, request);
   queueDesignRequest({
     tabId: session.tabId,
     label: `Annotate ${elementTag(picked.element)}`,

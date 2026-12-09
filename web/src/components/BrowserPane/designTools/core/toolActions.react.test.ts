@@ -92,9 +92,58 @@ describe("Annotate on a React page", () => {
     replies.push(JSON.stringify(HIT));
     await expect(sendAnnotation(session())).resolves.toBe(SENDING);
     const { text } = queued.mock.calls[0]![0];
-    expect(text).toContain("React component: BuyButton (in Cart)");
-    expect(text).toContain("Source: src/BuyButton.tsx:12:5");
+    expect(text).toContain('React component: "BuyButton" (in "Cart")');
+    expect(text).toContain('Source: "src/BuyButton.tsx:12:5"');
     expect(text).toMatch(/\n---$/);
+  });
+
+  it("sends what React says even when its lookup answers only after Send was pressed", async () => {
+    let answerLookup!: (json: string) => void;
+    unregister = withReact({
+      react: () =>
+        new Promise<string>((resolve) => {
+          answerLookup = resolve;
+        }),
+    });
+    openTool(TAB, "annotate");
+    replies.push(JSON.stringify(HIT));
+    const picking = pickElement(session(), 2, 3);
+    await flush();
+    editDrafts(TAB, { request: "Make it green" });
+    replies.push(JSON.stringify(HIT));
+    // The screenshot takes a moment; the lookup lands meanwhile.
+    element.mockImplementationOnce(async () => {
+      answerLookup(JSON.stringify(BUTTON));
+      await flush();
+      return new File(["png"], "element.png");
+    });
+    await expect(sendAnnotation(session())).resolves.toBe(SENDING);
+    await picking;
+    expect(queued.mock.calls[0]![0].text).toContain('Source: "src/BuyButton.tsx:12:5"');
+  });
+
+  it("sends the DOM details alone when the pick's lookup never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      unregister = withReact({
+        react: () =>
+          new Promise<string>(() => {
+            // never answers
+          }),
+      });
+      openTool(TAB, "annotate");
+      replies.push(JSON.stringify(HIT));
+      void pickElement(session(), 2, 3);
+      await vi.advanceTimersByTimeAsync(0);
+      editDrafts(TAB, { request: "Make it green" });
+      replies.push(JSON.stringify(HIT));
+      const sending = sendAnnotation(session());
+      await vi.advanceTimersByTimeAsync(4000);
+      await expect(sending).resolves.toBe(SENDING);
+      expect(queued.mock.calls[0]![0].text).not.toContain("React");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lends the hovered element's names to a pick of the same element", async () => {
@@ -186,7 +235,7 @@ describe("Annotate on a React page", () => {
     expect(elementRect).toHaveBeenCalledWith("e9");
     expect(element).toHaveBeenCalledWith(TAB, { x: 7, y: 8, width: 50, height: 60 });
     expect(ran).toEqual([]);
-    expect(queued.mock.calls[0]![0].text).toContain("React component: Cart");
+    expect(queued.mock.calls[0]![0].text).toContain('React component: "Cart"');
   });
 
   it("steps out when the pick's full details arrive meanwhile", async () => {

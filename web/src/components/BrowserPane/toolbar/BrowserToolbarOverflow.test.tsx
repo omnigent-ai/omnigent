@@ -273,6 +273,32 @@ describe("BrowserToolbarOverflow", () => {
       expect(still()).toBeNull();
     });
 
+    it("doesn't open late when Escape came while the page was being captured", async () => {
+      let answer!: (value: unknown) => void;
+      const bridge = desktop(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      render(
+        <div data-browser-pane-conversation="conv_1">
+          <Toolbar />
+        </div>,
+      );
+      await layOut(MIN_ADDRESS_WIDTH - 40);
+      await openMore();
+      await act(async () => {
+        fireEvent.keyDown(document.body, { key: "Escape" });
+      });
+      await act(async () => {
+        answer(STILL);
+      });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(still()).toBeNull();
+      expect(bridge.browserSetSuppressed).not.toHaveBeenCalledWith(true);
+    });
+
     it("closes its menu, and drops its still, when its pane goes inactive", async () => {
       const bridge = desktop(STILL);
       const row = (active: boolean) => (

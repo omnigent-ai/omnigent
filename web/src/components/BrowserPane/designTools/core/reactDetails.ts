@@ -98,24 +98,27 @@ export function sourceText(source: ReactSource): string {
   return [source.file, source.line, source.column].filter((part) => part !== undefined).join(":");
 }
 
-/** `OrderSummary (in Checkout › App)`: the nearest component and those around it. */
+/** `"OrderSummary" (in "Checkout" › "App")`: the nearest component and those around it, quoted. */
 function componentText(components: readonly string[]): string {
-  const [nearest, ...outer] = components;
+  const [nearest, ...outer] = components.map(quoted);
   return outer.length > 0 ? `${nearest} (in ${outer.join(" › ")})` : (nearest ?? "");
 }
+
+/** Where, quoted: the path comes from the page, so it stays one value in the message. */
+const placeText = (source: ReactSource) => quoted(sourceText(source));
 
 /** The lines Annotate's prompt adds about a React element. */
 export function reactPromptLines(details: ReactDetails): string[] {
   return [
     details.components.length > 0 ? `React component: ${componentText(details.components)}` : "",
-    details.source ? `Source: ${sourceText(details.source)}` : "",
+    details.source ? `Source: ${placeText(details.source)}` : "",
     details.outsideReact || details.containerSource
       ? "Not rendered by React" +
         (details.containerSource
-          ? `; inside the JSX at: ${sourceText(details.containerSource)}`
+          ? `; inside the JSX at: ${placeText(details.containerSource)}`
           : "")
       : "",
-    details.componentSource ? `Component used at: ${sourceText(details.componentSource)}` : "",
+    details.componentSource ? `Component used at: ${placeText(details.componentSource)}` : "",
     details.key !== undefined ? `React key${keyNote(details)}: ${quoted(details.key)}` : "",
     ...(details.page ? pageDetailLines(details.page) : []),
   ].filter(Boolean);
