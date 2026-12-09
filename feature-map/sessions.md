@@ -836,8 +836,11 @@ the header menu), and each place is a separate entry point.
   mandate (not while edits are unsaved) or **Dismiss** it, and others only read
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
-  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
-  headers show each stage's color, icon and, on hover, its instructions. Editors
+  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
+  While proposals wait, the owner and Managers see their count on the menu's
+  **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
+  count re-reads every minute and clears as each one is accepted or dismissed.
+  Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
   lanes that don't fit collapse from the right. Phones show one stage at a time

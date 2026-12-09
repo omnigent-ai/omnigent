@@ -1,0 +1,33 @@
+// How many mandate proposals wait on the viewer, for the places they're accepted from.
+
+import { useQuery } from "@tanstack/react-query";
+import { factoryKeys, listMandateProposals } from "@/lib/factoryApi";
+
+/** Proposals arrive from agents with no live event, so the count re-reads this often. */
+const REFRESH_MS = 60_000;
+
+/**
+ * None unless the viewer can accept them (a Manager or the owner) on a project with beta. It
+ * shares the Mandate dialog's list, so accepting or dismissing there clears it.
+ */
+export function usePendingMandateProposals(
+  projectId: string | null,
+  canAccept: boolean,
+  betaAvailable: boolean,
+): number {
+  const enabled = projectId !== null && canAccept && betaAvailable;
+  const proposals = useQuery({
+    queryKey: factoryKeys.mandateProposals(projectId ?? ""),
+    queryFn: () => listMandateProposals(projectId as string),
+    enabled,
+    staleTime: 30_000,
+    // A server without the proposal routes, or a failing one, stops the re-reads.
+    refetchInterval: (query) => (query.state.error ? false : REFRESH_MS),
+  });
+  return enabled ? (proposals.data?.items.length ?? 0) : 0;
+}
+
+/** How a waiting count reads to assistive tech, after the entry point's own name. */
+export function pendingProposalsLabel(count: number): string {
+  return `, ${count} ${count === 1 ? "proposal" : "proposals"} waiting`;
+}
