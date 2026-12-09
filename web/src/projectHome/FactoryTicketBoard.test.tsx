@@ -901,6 +901,11 @@ describe("Expanded Factory ticket", () => {
     expect((title as HTMLInputElement).form).toBe(description.closest("form"));
     fireEvent.change(title, { target: { value: "Unsaved title" } });
     const comment = within(panel).getByRole("textbox", { name: "Comment" });
+    const mainScroller = within(panel).getByTestId("factory-ticket-main");
+    const footer = within(panel).getByTestId("factory-ticket-footer");
+    expect(footer).toContainElement(comment);
+    expect(mainScroller).not.toContainElement(footer);
+    expect(mainScroller.parentElement).toBe(footer.parentElement);
     fireEvent.change(description, { target: { value: "Unsaved description" } });
     fireEvent.change(comment, { target: { value: "Unsaved comment" } });
     const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
@@ -946,6 +951,7 @@ describe("Expanded Factory ticket", () => {
           (settings) => settings && { ...settings, mandate: `panel width ${width}` },
         );
       });
+      await waitFor(() => expect(panel).toHaveAttribute("data-columns", width >= 900 ? "2" : "1"));
     };
     expect(screen.queryByRole("separator", { name: "Resize ticket panel" })).toBeNull();
     expect(aside.style.width).toBe("");
@@ -958,6 +964,10 @@ describe("Expanded Factory ticket", () => {
     expect(within(panel).getByTestId("factory-ticket-content")).toBe(content);
     expect(content).toContainElement(title);
     expect(properties).toContainElement(details);
+    expect(mainScroller).not.toContainElement(properties);
+    expect(mainScroller.parentElement?.parentElement).toContainElement(properties);
+    expect(within(panel).getByTestId("factory-ticket-footer")).toBe(footer);
+    expect(footer).toContainElement(comment);
     const expandedAttachments = within(properties).getByRole("region", { name: "Attachments" });
     expect(expandedAttachments).toBe(attachments);
     expect(
@@ -967,6 +977,17 @@ describe("Expanded Factory ticket", () => {
     const attachmentButton = within(expandedAttachments).getByRole("button", {
       name: /Layout notes/,
     });
+    const focusAttachment = attachmentButton.focus.bind(attachmentButton);
+    vi.spyOn(attachmentButton, "focus").mockImplementation((options) => {
+      if (attachmentButton.isConnected && !attachmentButton.closest("[hidden], .hidden")) {
+        focusAttachment(options);
+      }
+    });
+    act(() => attachmentButton.focus());
+    await resizePanel(899);
+    expect(attachmentButton).toHaveFocus();
+    await resizePanel(900);
+    expect(attachmentButton).toHaveFocus();
     fireEvent.click(attachmentButton);
     const fileDialog = await screen.findByRole("dialog", { name: "Layout notes" });
     expect(await within(fileDialog).findByText("Review notes")).toBeVisible();
@@ -979,11 +1000,6 @@ describe("Expanded Factory ticket", () => {
     expect(screen.getByRole("dialog", { name: "Layout notes" })).toBe(fileDialog);
     expect(fileComment).toHaveValue("Keep attachment review draft");
     fireEvent.click(within(fileDialog).getByRole("button", { name: "Close" }));
-    act(() => attachmentButton.focus());
-    await resizePanel(899);
-    expect(attachmentButton).toHaveFocus();
-    await resizePanel(900);
-    expect(attachmentButton).toHaveFocus();
     act(() => {
       pullRequestUrl.focus();
       pullRequestUrl.setSelectionRange(8, 26);
@@ -7283,7 +7299,9 @@ describe("Factory board retained state", () => {
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     // Open role suggestions take the Escape themselves.
     fireEvent.change(draft, { target: { value: "Keep this draft for @le" } });
-    expect(await within(panel).findByRole("listbox", { name: "Roles to mention" })).toBeVisible();
+    const suggestions = await within(panel).findByRole("listbox", { name: "Roles to mention" });
+    expect(suggestions).toBeVisible();
+    expect(suggestions).toHaveClass("bottom-full");
     fireEvent.keyDown(draft, { key: "Escape" });
     expect(within(panel).queryByRole("listbox")).toBeNull();
     expect(draft).toHaveValue("Keep this draft for @le");
@@ -8396,6 +8414,49 @@ describe("Pinned final result", () => {
 });
 
 describe("Factory ticket inline media", () => {
+  it("saves a link from the comment toolbar without submitting or clearing the comment", async () => {
+    const destination = "https://example.test/guide";
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path, body) =>
+        method === "POST" && path.endsWith("/files/links")
+          ? [201, { id: "saved-guide", ...(body as object) }]
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const comment = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(comment, { target: { value: "Keep my comment" } });
+    const form = comment.closest("form")!;
+    expect(within(form).getByRole("button", { name: "Attach media" })).toBeVisible();
+    fireEvent.click(within(form).getByRole("button", { name: "Attach link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add a link" });
+    const clipboardFile = new File(["image"], "clipboard.png", { type: "image/png" });
+    expect(
+      fireEvent.paste(within(dialog).getByRole("textbox", { name: "URL" }), {
+        clipboardData: {
+          files: [clipboardFile],
+          items: [{ kind: "file", getAsFile: () => clipboardFile }],
+        },
+      }),
+    ).toBe(true);
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "URL" }), {
+      target: { value: destination },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add link" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add a link" })).toBeNull());
+    expect(recorded.find(({ path }) => path.endsWith("/files/links"))?.body).toMatchObject({
+      link_url: destination,
+      ticket_id: TICKET_ID,
+    });
+    expect(recorded.filter(({ path }) => path.endsWith("/comments"))).toEqual([]);
+    expect(
+      recorded.filter(({ method, path }) => method === "POST" && path.endsWith("/files")),
+    ).toEqual([]);
+    expect(comment).toHaveValue("Keep my comment");
+  });
+
   it.each(["create", "description", "comment"] as const)(
     "retains %s media through upload/save failures and panel navigation",
     async (surface) => {
@@ -8482,6 +8543,16 @@ describe("Factory ticket inline media", () => {
       });
       expect(await within(editor).findByText(/clip.mp4 · Uploading/)).toBeInTheDocument();
       expect(within(editor).getByRole("button", { name: submit })).toBeDisabled();
+      if (surface === "comment") {
+        const footer = within(panel).getByTestId("factory-ticket-footer");
+        textbox.focus();
+        fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+        expect(within(panel).getByTestId("factory-ticket-footer")).toBe(footer);
+        expect(within(panel).getByRole("textbox", { name: label })).toBe(textbox);
+        expect(textbox).toHaveFocus();
+        expect(footer).toContainElement(editor);
+        expect(within(editor).getByText(/clip.mp4 · Uploading/)).toBeInTheDocument();
+      }
       if (surface === "create") {
         act(() => {
           identity.owner = "other@example.test";

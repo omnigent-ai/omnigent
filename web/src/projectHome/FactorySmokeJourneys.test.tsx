@@ -1275,28 +1275,57 @@ it.each([
 it("reads activity, loads earlier history and follows an output link", async () => {
   // Paging through rendered Markdown and outputs exercises the real activity/query composition.
   const server = serve();
-  server.events.push(comment(1, "Earlier **diagnosis**"), comment(2, "Ready for review"), {
-    ...comment(3, ""),
-    kind: "output",
-    payload: { type: "pull_request", url: PR },
-  });
-  server.ticket.last_position = 3;
+  server.events.push(
+    comment(1, "Earlier **diagnosis**"),
+    {
+      ...comment(2, "Ready for review"),
+      session_id: "unbound-worker",
+    },
+    {
+      ...comment(3, ""),
+      kind: "output",
+      payload: { type: "pull_request", url: PR },
+    },
+    {
+      ...comment(4, ""),
+      kind: "ask",
+      payload: { question: "Ready for review" },
+    },
+    {
+      ...comment(5, "Internal diagnosis"),
+      session_id: "unbound-worker",
+      payload: { text: "Internal diagnosis", audience: "agents" },
+    },
+  );
+  server.ticket.last_position = 5;
   await resolveIdentity();
   mount(
     <FactoryTicketActivity
       projectId={PROJECT_ID}
       ticketId={TICKET_ID}
       firstUnreadPosition={null}
+      viewerId={OWNER}
     />,
   );
   await screen.findByText("Ready for review");
+  expect(screen.queryByText("Internal diagnosis")).toBeNull();
   expect(screen.queryByText("Initial report")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+  await screen.findByRole("link", { name: /example\/repo #7/ });
   expect(screen.getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute("href", PR);
   fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
   expect(await screen.findByText("Initial report")).toBeVisible();
   expect(screen.getByText("diagnosis", { selector: '[data-streamdown="strong"]' })).toBeVisible();
-  await waitFor(() => expect(server.seen).toBe(3));
+  await waitFor(() => expect(server.seen).toBe(5));
   expect(screen.queryByRole("button", { name: "Load earlier activity" })).toBeNull();
+  expect(screen.getAllByText("Ready for review")).toHaveLength(2);
+  expect(screen.getByText(", for you")).toBeVisible();
+  expect(screen.getByRole("img", { name: "Agent" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "1 agent note" }));
+  expect(await screen.findByText("Internal diagnosis")).toBeVisible();
+  expect(
+    screen.getAllByTestId("factory-ticket-event").map((entry) => entry.dataset.ticketEventPosition),
+  ).toEqual(["0", "1", "2", "3", "4", "5"]);
 });
 
 it.each(["", "login"])(

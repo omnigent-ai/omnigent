@@ -79,6 +79,7 @@ import {
   TicketLabelEditor,
 } from "./FactoryTicketLabelControls";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
+import { ProjectLinkCreate } from "./ProjectLinks";
 import {
   FactoryTicketTitle,
   FactoryTicketDescription,
@@ -155,8 +156,16 @@ export function FactoryTicketPanel({
       if (!target) return;
       // React owns the portal's children; only its otherwise-empty host moves between columns.
       target.appendChild(attachmentContainer);
-      attachmentFocus.current?.focus({ preventScroll: true });
-      attachmentFocus.current = null;
+      const pendingFocus = attachmentFocus.current;
+      if (!pendingFocus) return;
+      queueMicrotask(() => {
+        if (attachmentFocus.current !== pendingFocus) return;
+        attachmentFocus.current = null;
+        const currentFocus = document.activeElement;
+        if (currentFocus && currentFocus !== document.body && currentFocus !== pendingFocus) return;
+        if (!canReturnFocusTo(pendingFocus)) return;
+        pendingFocus.focus({ preventScroll: true });
+      });
     },
     [attachmentContainer],
   );
@@ -537,8 +546,7 @@ export function FactoryTicketPanel({
                 canAnswer={canEdit}
                 answer={answer}
                 onReply={() => {
-                  commentBox.current?.scrollIntoView({ block: "center" });
-                  commentBox.current?.focus();
+                  commentBox.current?.focus({ preventScroll: true });
                 }}
               />
             )}
@@ -551,6 +559,17 @@ export function FactoryTicketPanel({
       }
       restoreScroll={parseEventPosition(search.get("event")) === null}
       actions={<CopyTicketLinkButton ticketId={ticketId} />}
+      footer={
+        canEdit && (
+          <TicketComment
+            projectId={projectId}
+            ticketId={ticketId}
+            canEdit={canEdit}
+            roles={identities.data?.data ?? NO_ROLES}
+            commentBox={commentBox}
+          />
+        )
+      }
       {...layout}
     >
       {(twoColumns) => (
@@ -618,12 +637,9 @@ export function FactoryTicketPanel({
             projectId={projectId}
             ticketId={ticketId}
             lastPosition={ticket.last_position}
-            canEdit={canEdit}
             paused={activityPaused}
             viewerId={viewerId}
             fileSessionId={leadSessionId}
-            roles={identities.data?.data ?? NO_ROLES}
-            commentBox={commentBox}
           />
         </div>
       )}
@@ -877,20 +893,40 @@ function TicketActivity({
   projectId,
   ticketId,
   lastPosition,
-  canEdit,
   paused,
   viewerId,
   fileSessionId,
+}: {
+  projectId: string;
+  ticketId: string;
+  lastPosition: number;
+  paused: boolean;
+  viewerId: string | null;
+  fileSessionId: string | null;
+}) {
+  const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
+  return paused ? null : (
+    <FactoryTicketActivity
+      projectId={projectId}
+      ticketId={ticketId}
+      lastPosition={lastPosition}
+      firstUnreadPosition={firstUnreadPosition}
+      viewerId={viewerId}
+      fileSessionId={fileSessionId}
+    />
+  );
+}
+
+function TicketComment({
+  projectId,
+  ticketId,
+  canEdit,
   roles,
   commentBox,
 }: {
   projectId: string;
   ticketId: string;
-  lastPosition: number;
   canEdit: boolean;
-  paused: boolean;
-  viewerId: string | null;
-  fileSessionId: string | null;
   roles: readonly ProjectIdentity[];
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
@@ -902,7 +938,6 @@ function TicketActivity({
   // made twice.
   const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
   const posting = useIsMutating({ mutationKey }) > 0;
-  const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
   const comment = useTicketWrite(
     projectId,
     ticketId,
@@ -940,56 +975,52 @@ function TicketActivity({
     }
   }
   return (
-    <div className="flex flex-col gap-3">
-      {!paused && (
-        <FactoryTicketActivity
-          projectId={projectId}
-          ticketId={ticketId}
-          lastPosition={lastPosition}
-          firstUnreadPosition={firstUnreadPosition}
-          viewerId={viewerId}
-          fileSessionId={fileSessionId}
-        />
-      )}
-      {canEdit && (
-        <form onSubmit={post} className="flex flex-col gap-2">
-          <FactoryTicketMediaEditor
-            projectId={projectId}
-            text={text}
-            updateText={setText}
-            media={media}
-            disabled={posting}
-          >
-            <RoleMentionTextarea
-              ref={commentBox}
-              aria-label="Comment"
-              placeholder="Add a comment; @ mentions a role"
-              value={ticketMediaEditorText(text, projectId)}
-              maxLength={2000}
-              rows={3}
-              roles={roles}
-              onValueChange={(value) =>
-                setText((current) => replaceTicketMediaText(current, value, projectId))
-              }
-              onKeyDown={commentKeyDown}
-            />
-          </FactoryTicketMediaEditor>
-          {text.length > 2000 && (
-            <p role="alert" className="text-sm text-destructive">
-              Shorten the comment to 2000 characters before posting.
-            </p>
-          )}
-          {comment.isError && <WriteError error={comment.error} />}
+    <form
+      onSubmit={post}
+      className="flex min-w-0 flex-col gap-2 rounded-xl border p-2 focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/50"
+    >
+      <FactoryTicketMediaEditor
+        projectId={projectId}
+        text={text}
+        updateText={setText}
+        media={media}
+        disabled={posting}
+        mediaClassName="max-h-[min(12rem,25dvh)] overflow-y-auto overscroll-contain"
+        toolbarStart={
+          <ProjectLinkCreate projectId={projectId} ticketId={ticketId} compact disabled={posting} />
+        }
+        toolbarEnd={
           <Button
             type="submit"
             size="sm"
-            className="self-end"
             disabled={!text.trim() || posting || media.blocked || text.length > 2000}
           >
             {posting ? "Posting…" : "Comment"}
           </Button>
-        </form>
+        }
+      >
+        <RoleMentionTextarea
+          ref={commentBox}
+          aria-label="Comment"
+          placeholder="Add a comment; @ mentions a role"
+          value={ticketMediaEditorText(text, projectId)}
+          maxLength={2000}
+          rows={3}
+          className="max-h-[min(10rem,20dvh)] resize-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent"
+          placement="top"
+          roles={roles}
+          onValueChange={(value) =>
+            setText((current) => replaceTicketMediaText(current, value, projectId))
+          }
+          onKeyDown={commentKeyDown}
+        />
+      </FactoryTicketMediaEditor>
+      {text.length > 2000 && (
+        <p role="alert" className="text-sm text-destructive">
+          Shorten the comment to 2000 characters before posting.
+        </p>
       )}
-    </div>
+      {comment.isError && <WriteError error={comment.error} />}
+    </form>
   );
 }
