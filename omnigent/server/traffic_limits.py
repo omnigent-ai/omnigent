@@ -52,6 +52,8 @@ TRAFFIC_LIMITS_CONFIG_KEY = "traffic_limits"
 
 WS_CLOSE_MESSAGE_TOO_BIG = 1009
 WS_CLOSE_TRY_AGAIN_LATER = 1013
+# The limiter's clock, patchable in tests without freezing the event loop's.
+_monotonic = time.monotonic
 # Longest reconnect hint a rate-limit close suggests.
 _MAX_RETRY_AFTER_S = 60
 
@@ -212,7 +214,7 @@ class _ConnectionBudget:
     def __init__(self, limit: WebSocketMessageLimit) -> None:
         self._limit = limit
         self._tokens = float(limit.bucket_size)
-        self._last = time.monotonic()
+        self._last = _monotonic()
 
     def refusal(self, message: Message) -> tuple[int, str] | None:
         """Return ``(close_code, reason)`` if *message* breaks a limit, else ``None``."""
@@ -234,7 +236,7 @@ class _ConnectionBudget:
                 )
         rate = limit.messages_per_second
         if rate is not None:
-            now = time.monotonic()
+            now = _monotonic()
             self._tokens = min(float(limit.bucket_size), self._tokens + (now - self._last) * rate)
             self._last = now
             if self._tokens < 1.0:
