@@ -16,6 +16,7 @@ import httpx
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
+from tests._helpers import ci_exp_instrument
 from tests._helpers.compat import (
     compat_runner_cwd,
     compat_runner_python,
@@ -118,6 +119,19 @@ class ServerRunner:
         return "\n".join(tails)
 
     def _wait_ready(self, *, runner: bool = False, host: bool = False) -> None:
+        kind = "host" if host else "runner" if runner else "server"
+        start = time.perf_counter()
+        slept = ci_exp_instrument.current_value("sleep_s")
+        try:
+            self._wait_ready_inner(runner=runner, host=host)
+        finally:
+            ci_exp_instrument.note(
+                f"stack_wait_{kind}",
+                time.perf_counter() - start,
+                sleep_ms=round(1000 * (ci_exp_instrument.current_value("sleep_s") - slept)),
+            )
+
+    def _wait_ready_inner(self, *, runner: bool = False, host: bool = False) -> None:
         if host:
             url = f"{self.base_url}/v1/hosts"
         elif runner:

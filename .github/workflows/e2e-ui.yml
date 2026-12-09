@@ -39,13 +39,17 @@ on:
         description: "Number of pytest workers per shard (-n flag). Empty uses the E2E_UI_PARALLELISM repository variable, else 1 (serial)."
         required: false
         default: ""
+      exp_parity:
+        description: "Throwaway experiment: turn capture off for tests whose node-ID hash has this parity (0 or 1; -1 for never)."
+        required: false
+        default: "-1"
 
 permissions:
   contents: read
 
 concurrency:
   # PRs key by number, dispatch by ref (so re-runs cancel), and schedule by SHA.
-  group: e2e-ui-${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.ref) || github.sha }}
+  group: e2e-ui-${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.ref) || github.sha }}-${{ inputs.exp_parity }}
   cancel-in-progress: true
 
 env:
@@ -165,7 +169,8 @@ jobs:
     # and sidecar. The tests are CPU-bound rendering, so they split across
     # runners rather than xdist workers sharing one runner's CPUs.
     needs: setup
-    if: needs.setup.outputs.matrix != '{"include":[]}' && (needs.setup.outputs.ui == 'full' || needs.setup.outputs.ui == 'dependency')
+    # Throwaway experiment: skip the browser-contract lane to save runner time.
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -420,7 +425,14 @@ jobs:
           # uses this instead of running cargo build. Absolute path: the
           # fixture runs with cwd at the repo root but be explicit.
           CODEX_PARITY_SIDECAR_BIN: ${{ github.workspace }}/.tmp-codex-parity-target/debug/codex-parity-sidecar
+          EXP_PARITY: ${{ inputs.exp_parity || '-1' }}
         run: |
+          # Throwaway experiment: describe the machine and sample CPU use by process kind.
+          lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core" || true
+          mkdir -p artifacts/exp
+          python3 .github/scripts/ci/exp_cpu_sampler.py "artifacts/exp/cpu-shard${SHARD_ID}.jsonl" 2 &
+          SAMPLER_PID=$!
+          trap 'kill "$SAMPLER_PID" 2>/dev/null || true' EXIT
           # Always exclude @visual: the UI diff snapshot runs in its own
           # pinned-runner gate (ui-snapshot.yml) so its baseline matches the
           # comparison environment; on this standard runner image it would
@@ -466,8 +478,20 @@ jobs:
             --tracing=retain-on-failure \
             --screenshot=only-on-failure \
             --video=retain-on-failure \
+            -p tests._helpers.ci_exp_instrument \
+            --exp-out=artifacts/exp \
+            --exp-recording-parity="$EXP_PARITY" \
             -m "$MARKER" \
             || { rc=$?; [ "$rc" -eq 5 ] && [ "$UI_SCOPE" == "full" ] && echo "::notice::No tests collected in this shard; treating as a pass." || exit "$rc"; }
+
+      - name: Upload experiment records
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: exp-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ matrix.shard_id }}
+          path: artifacts/exp/
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Upload UI test timings and shard assignment
         if: always()

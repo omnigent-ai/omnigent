@@ -444,6 +444,7 @@ def browser_type_launch_args(
 @pytest.fixture
 def browser_context_args(
     browser_context_args: dict[str, Any],
+    request: pytest.FixtureRequest,
 ) -> dict[str, Any]:
     """Return a new context options dict for each test.
 
@@ -454,6 +455,9 @@ def browser_context_args(
     there unless ``--video`` already chose a directory.
     """
     context_args = {**browser_context_args}
+    if getattr(request.node, "_exp_capture_off", False):
+        # Throwaway CI experiment: this test runs without video capture.
+        context_args.pop("record_video_dir", None)
     record_dir = os.environ.get(_RECORD_DIR_ENV)
     if record_dir:
         Path(record_dir).mkdir(parents=True, exist_ok=True)
