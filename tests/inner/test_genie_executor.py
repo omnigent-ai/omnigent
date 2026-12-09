@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -59,6 +60,12 @@ model_provider = "databricks"
 [mcp_servers.docs]
 command = "docs-mcp"
 """
+
+
+def _write_skill(root: Path, name: str) -> None:
+    """Create a minimal valid skill directory."""
+    (root / name).mkdir(parents=True)
+    (root / name / "SKILL.md").write_text(f"---\nname: {name}\n---\n# {name}\n")
 
 
 def _genie_executor(**overrides: object) -> GenieExecutor:
@@ -184,9 +191,14 @@ async def _start_session(
     source_config: str | None = None,
     env: dict[str, str] | None = None,
     captured_env: dict[str, str] | None = None,
+    inspect_home: Callable[[Path], None] | None = None,
     **session_kwargs: Any,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Start an app-server session against a fake process; return argv + config."""
+    """Start an app-server session against a fake process; return argv + config.
+
+    :param inspect_home: Called with the private home before the session closes
+        and removes it.
+    """
     captured_argv: list[str] = []
     if captured_env is None:
         captured_env = {}
@@ -197,7 +209,7 @@ async def _start_session(
         return _FakeProcess()
 
     source_home = tmp_path / "source-home"
-    source_home.mkdir()
+    source_home.mkdir(exist_ok=True)
     if source_config is not None:
         (source_home / "config.toml").write_text(source_config, encoding="utf-8")
     session = _CodexAppServerSession(
@@ -220,6 +232,8 @@ async def _start_session(
         config = (
             tomllib.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
         )
+        if inspect_home is not None:
+            inspect_home(home)
         await session.close()
     return captured_argv, config
 
@@ -304,6 +318,44 @@ class TestConfigOverridesInFile:
         else:
             assert "model" not in config
             assert "profile" not in config
+
+    @pytest.mark.parametrize(
+        ("session_kwargs", "seeded"),
+        [
+            (
+                {
+                    "codex_path": "/usr/bin/genie",
+                    "home_env_var": GENIE_HOME_ENV_VAR,
+                    "home_dir_name": GENIE_HOME_DIR_NAME,
+                    "cli_owns_config": True,
+                },
+                "genie-skill",
+            ),
+            ({"codex_path": "/usr/bin/codex"}, "codex-skill"),
+        ],
+        ids=["genie", "codex"],
+    )
+    async def test_session_skills_come_from_its_own_home(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        session_kwargs: dict[str, Any],
+        seeded: str,
+    ) -> None:
+        # The source home stands in for ~/.genie; ~/.codex lives under a fake HOME.
+        monkeypatch.setenv("HOME", str(tmp_path / "user"))
+        _write_skill(tmp_path / "source-home" / "skills", "genie-skill")
+        _write_skill(tmp_path / "user" / ".codex" / "skills", "codex-skill")
+        private_skills: list[str] = []
+        await _start_session(
+            tmp_path,
+            inspect_home=lambda home: private_skills.extend(
+                sorted(path.name for path in (home / "skills").iterdir())
+            ),
+            **session_kwargs,
+        )
+        assert seeded in private_skills
+        assert ({"genie-skill", "codex-skill"} - {seeded}).isdisjoint(private_skills)
 
     async def test_codex_session_still_passes_c_flags(self, tmp_path: Path) -> None:
         argv, config = await _start_session(
