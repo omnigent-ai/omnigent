@@ -1010,7 +1010,7 @@ def _wait_for_forwarder_ready_if_required(
     raise RuntimeError(f"devin-native forwarder was not ready within {timeout_s:.0f}s")
 
 
-def _run_tmux(socket_path: str, *args: str) -> None:
+def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) -> None:
     """Run one tmux command against *socket_path*, raising on failure."""
     try:
         proc = subprocess.run(
@@ -1024,6 +1024,11 @@ def _run_tmux(socket_path: str, *args: str) -> None:
         raise RuntimeError(f"tmux command timed out after {_TMUX_SEND_TIMEOUT_S}s") from exc
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or "<no output>"
+        if allow_missing_target:
+            from omnigent.inner.terminal import _tmux_reports_target_gone
+
+            if _tmux_reports_target_gone(detail):
+                return
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
 
 
@@ -1509,12 +1514,9 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
     affordance.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
-    try:
-        _run_tmux(info["socket_path"], "kill-session", "-t", info["tmux_target"])
-    except RuntimeError as exc:
-        # Already gone is success for a stop button.
-        if "can't find session" not in str(exc) and "no server running" not in str(exc):
-            raise
+    _run_tmux(
+        info["socket_path"], "kill-session", "-t", info["tmux_target"], allow_missing_target=True
+    )
 
 
 #: Flags Omnigent itself puts in Devin's argv. A passthrough copy hijacks the

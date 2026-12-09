@@ -11,8 +11,11 @@ fall-through contract, and the 503 mapping.
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +29,7 @@ from fastapi.responses import Response
 from omnigent.harnesses.opencode_native import app_server as opencode_app_server
 from omnigent.harnesses.opencode_native import bridge as opencode_bridge
 from omnigent.harnesses.opencode_native.client import OpenCodeClientError
-from omnigent.runner.native.interrupt import NativeInterruptRunner
+from omnigent.runner.native.interrupt import _UNIFORM_STOP, NativeInterruptRunner
 
 
 @dataclass
@@ -554,6 +557,42 @@ async def test_uniform_stop_kill_failure_returns_503_without_idle(
     assert resp is not None and resp.status_code == 503
     assert json.loads(bytes(resp.body))["error"] == "hermes_native_stop_failed"
     assert [e for _, e in captured["published"] if e.get("status") == "idle"] == []
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is required")
+@pytest.mark.parametrize(
+    ("socket_parent", "expected_status"),
+    [("removed-dir", 204), ("regular-file", 503)],
+    ids=["socket-removed-by-idle-cleanup", "unexpected-tmux-error"],
+)
+@pytest.mark.parametrize("harness", sorted(_UNIFORM_STOP))
+@pytest.mark.asyncio
+async def test_uniform_stop_of_a_reaped_pane_succeeds_only_when_tmux_confirms_it_gone(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    harness: str,
+    socket_parent: str,
+    expected_status: int,
+) -> None:
+    """A stale ``tmux.json`` whose socket directory is gone still stops the session."""
+    bridge = importlib.import_module(_UNIFORM_STOP[harness].module)
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    monkeypatch.setattr(bridge, "bridge_dir_for_session_id", lambda conv: bridge_dir)
+    runner, captured = _make_runner()
+    # A short /tmp socket path stays under the Unix socket path limit.
+    with tempfile.TemporaryDirectory(prefix="og-stop-", dir="/tmp") as socket_dir:
+        if socket_parent == "regular-file":
+            (Path(socket_dir) / socket_parent).touch()
+        socket_path = Path(socket_dir) / socket_parent / "tmux.sock"
+        bridge.write_tmux_target(bridge_dir, socket_path=socket_path, tmux_target="main")
+        resp = await runner.stop(f"{harness}-native", "conv_reaped")
+
+    assert resp is not None and resp.status_code == expected_status
+    idle = [e for _, e in captured["published"] if e.get("status") == "idle"]
+    assert idle == (
+        [{"type": "session.status", "status": "idle"}] if expected_status == 204 else []
+    )
 
 
 @pytest.mark.asyncio

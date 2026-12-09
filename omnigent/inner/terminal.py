@@ -435,7 +435,10 @@ class _TmuxCommandFailedError(_TmuxCommandError):
 
 
 def _tmux_reports_target_gone(detail: str) -> bool:
-    lowered = detail.lower()
+    # A shell wrapper started from a removed directory prefixes tmux's answer.
+    lowered = "\n".join(
+        line for line in detail.lower().splitlines() if not line.startswith("shell-init: ")
+    ).strip()
     return lowered.startswith(_TMUX_TARGET_GONE_STDERR_MARKERS) or (
         lowered.startswith("error connecting to ")
         and lowered.endswith("(no such file or directory)")
