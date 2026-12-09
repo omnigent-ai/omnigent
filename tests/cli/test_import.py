@@ -247,6 +247,43 @@ def test_import_command_notes_a_session_cut_to_fit_the_import_caps(
     assert [item["type"] for item in posted] == ["compaction", "message", "message"]
 
 
+@pytest.mark.parametrize("large", [True, False], ids=["over-2-mb", "small"])
+@respx.mock
+def test_import_command_notes_a_claude_session_cut_at_its_last_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, large: bool
+) -> None:
+    """A Claude transcript trimmed at its last compaction says so; a small one imports whole."""
+    from omnigent.session_import import local as local_import
+    from tests._helpers.claude_compaction import retained_compaction_transcript
+
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    transcript = tmp_path / ".claude" / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    records = retained_compaction_transcript(session_id=session_id)
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+    if large:
+        monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_cut", "status": "imported", "item_count": 4}
+        )
+    )
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--session", session_id],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert ("only its history from the last compaction onward" in result.output) is large
+    posted = json.loads(route.calls.last.request.content)["items"]
+    assert len(posted) == (4 if large else 5)
+
+
 @respx.mock
 def test_import_command_sends_force_override(tmp_path: Path) -> None:
     """The force flag asks the server to replace the previous source import."""
