@@ -10,7 +10,8 @@ import type * as SandboxModelsModule from "@/hooks/useSandboxModelOptions";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import { sandboxHostChoice, sandboxHostChoiceProvider } from "@/lib/hostPreferences";
 import { sandboxOptionLabel } from "@/lib/capabilities";
-import { ApiError } from "@/lib/sessionsApi";
+import type * as SessionsModule from "@/lib/sessionsApi";
+import { ApiError, postEvent, sendUserMessage } from "@/lib/sessionsApi";
 import { testAgent } from "@/test/agentFixtures";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
 import { readLastHarness, writeLastHarness } from "@/lib/harnessPreferences";
@@ -29,9 +30,13 @@ const mocks = vi.hoisted(() => ({
   serverInfo: "loading" as unknown,
   agents: [] as AvailableAgentsModule.AvailableAgent[],
   hostModelOptions: vi.fn(),
-  runProjectSetup: vi.fn(async () => undefined),
 }));
-vi.mock("@/projectHome/askLead", () => ({ runProjectSetup: mocks.runProjectSetup }));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsModule>()),
+  getSessionSlim: vi.fn(async () => ({ id: "lead-session", harness: "claude-native" })),
+  sendUserMessage: vi.fn(async () => ({ queued: false })),
+  postEvent: vi.fn(async () => ({ queued: false })),
+}));
 
 vi.mock("@/lib/CapabilitiesContext", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
@@ -196,7 +201,8 @@ beforeEach(() => {
 
 describe("NewProjectButton", () => {
   async function createWithTeam(choice: string | null, board = true) {
-    mocks.runProjectSetup.mockClear();
+    vi.mocked(sendUserMessage).mockClear();
+    vi.mocked(postEvent).mockClear();
     mocks.serverInfo = { project_tickets: true, features: { project_kanban: board } };
     mocks.createProject.mockImplementation(() => {});
     renderButton();
@@ -215,15 +221,35 @@ describe("NewProjectButton", () => {
     );
   }
 
-  it("asks the Lead to set up the team by default, then opens its chat", async () => {
+  async function expectNothingSent() {
+    // Let a background send, if any, get past its session lookup.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    expect(postEvent).not.toHaveBeenCalled();
+  }
+
+  it("opens the Lead's chat by default without starting the setup", async () => {
     await createWithTeam(null);
-    expect(mocks.runProjectSetup).toHaveBeenCalledExactlyOnceWith("lead-session");
+    // The Lead chat's welcome card offers "Set up the team"; the owner starts it from there.
+    await expectNothingSent();
     expect(screen.getByTestId("location").textContent).toBe("/projects/garden-id/orchestrator");
+  });
+
+  it("says the owner starts the Lead's setup from its chat", () => {
+    mocks.serverInfo = { project_tickets: true, features: { project_kanban: true } };
+    renderButton();
+    expect(screen.getByRole("radio", { name: /Ask the Lead/ }).closest("label")).toHaveTextContent(
+      "Opens the Lead's chat. Click Set up the team, and it asks a few questions",
+    );
   });
 
   it("opens the Team panel's import picker for Copy from a project", async () => {
     await createWithTeam("Copy from a project");
-    expect(mocks.runProjectSetup).not.toHaveBeenCalled();
+    await expectNothingSent();
     expect(screen.getByTestId("location").textContent).toBe(
       "/projects/garden-id?panel=team&importTeam=1",
     );
@@ -231,7 +257,7 @@ describe("NewProjectButton", () => {
 
   it("starts empty without asking the Lead anything", async () => {
     await createWithTeam("Start empty");
-    expect(mocks.runProjectSetup).not.toHaveBeenCalled();
+    await expectNothingSent();
     expect(screen.getByTestId("location").textContent).toBe("/projects/garden-id/orchestrator");
   });
 

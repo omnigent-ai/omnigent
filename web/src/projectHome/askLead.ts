@@ -158,7 +158,7 @@ export function useAskLead(projectId: string | null) {
     owner: project !== undefined && project.shared !== true,
     /** The Lead accepted a setup request its chat doesn't show yet; the prompts step aside. */
     setupStarted: setupSend === "accepted",
-    /** A setup request is on its way from here or elsewhere in the app, e.g. a new project. */
+    /** A setup request is on its way from here or another setup button on screen. */
     setupSending: setUp.isPending || setupSend === "sending",
     ask,
     setUp,

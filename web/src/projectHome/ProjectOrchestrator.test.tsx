@@ -174,6 +174,9 @@ describe("project Orchestrator navigation", () => {
         .getAllByRole("button")
         .map((button) => button.textContent),
     ).toEqual(["Set up the team"]);
+    // Opening the pane sends nothing; the owner starts the setup with the button.
+    expect(within(card).getByRole("button", { name: "Set up the team" })).toBeEnabled();
+    expect(sendUserMessage).not.toHaveBeenCalled();
     fireEvent.click(within(card).getByRole("button", { name: "Set up the team" }));
     // The fixture's Lead runs on Codex, which invokes a skill with `$`.
     await waitFor(() =>

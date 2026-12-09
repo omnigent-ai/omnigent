@@ -125,7 +125,7 @@ describe("a new project's welcome", () => {
     expect(screen.getByRole("button", { name: "Set up the team" })).toBeEnabled();
   });
 
-  it("waits on a setup the new project already sent", async () => {
+  it("waits on a setup another button already sent", async () => {
     state.team = [lead];
     let accept!: () => void;
     vi.mocked(sendUserMessage).mockImplementationOnce(

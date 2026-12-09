@@ -52,7 +52,6 @@ import {
   PROJECT_DESCRIPTION_PLACEHOLDER,
 } from "@/projectHome/ProjectDescriptionDialog";
 import { useNavigate } from "@/lib/routing";
-import { runProjectSetup } from "@/projectHome/askLead";
 import {
   projectImportTeamPath,
   projectOrchestratorPath,
@@ -497,9 +496,7 @@ export function NewProjectButton({
               navigate(projectImportTeamPath(project.id));
               return;
             }
-            // The Lead chat opens on the interview; if this fails its welcome card still offers it.
-            if (start === "lead" && project.main_session_id)
-              void runProjectSetup(project.main_session_id).catch(() => undefined);
+            // The Lead chat opens beside the board; its welcome card offers setup to the owner.
             navigate(projectOrchestratorPath(project.id));
           }
         },
@@ -1004,7 +1001,7 @@ export function NewProjectButton({
                   [
                     "lead",
                     "Ask the Lead to set it up",
-                    "It asks a few questions, then shows you a team to approve.",
+                    "Opens the Lead's chat. Click Set up the team, and it asks a few questions, then shows you a team to approve.",
                   ],
                   ["import", "Copy from a project", "Pick roles from one of your projects."],
                   ["empty", "Start empty", "Add teammates later."],
