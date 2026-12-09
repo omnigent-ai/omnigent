@@ -108,29 +108,6 @@ def write_owner_pid_marker(bridge_dir: Path) -> None:
         owner_claim.write_owner_claim(bridge_dir, filename=OWNER_PID_FILENAME)
 
 
-def read_bridge_session_id(bridge_dir: Path) -> str | None:
-    """Read session identity from config or state, preserving Claude's active owner."""
-    for record, keys in (
-        ("bridge.json", ("active_session_id", "conversation_id")),
-        ("state.json", ("session_id",)),
-    ):
-        try:
-            payload = json.loads((bridge_dir / record).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            return None
-        if not isinstance(payload, dict):
-            continue
-        session_id = next(
-            (payload[key] for key in keys if isinstance(payload.get(key), str) and payload[key]),
-            None,
-        )
-        if session_id is not None:
-            return session_id
-    return None
-
-
 def bridge_serves_session(
     bridge_dir: Path,
     session_id: str,
@@ -204,7 +181,7 @@ def prune_orphaned_dirs(
     """
     if not bridge_root.exists():
         return 0
-    from omnigent.inner.native_attachments import attachment_cache_dir, attachment_cache_owner_path
+    from omnigent.inner.native_attachments import attachment_cache_dir
     from omnigent.inner.terminal import _process_alive
 
     pruned = 0
@@ -257,9 +234,6 @@ def prune_orphaned_dirs(
             shutil.rmtree(entry, ignore_errors=True)
             if not entry.exists():
                 shutil.rmtree(cache_dir, ignore_errors=True)
-                if not cache_dir.exists():
-                    with contextlib.suppress(OSError):
-                        attachment_cache_owner_path(cache_dir).unlink(missing_ok=True)
             pruned += 1
     return pruned
 

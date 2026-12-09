@@ -11030,7 +11030,6 @@ async def _delete_native_bridge_dirs(
     )
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
-        _ensure_private_dir,
     )
     from omnigent.harnesses.claude_native.bridge import (
         bridge_dir_for_bridge_id as claude_bridge_dir,
@@ -11068,10 +11067,7 @@ async def _delete_native_bridge_dirs(
     from omnigent.harnesses.qwen_native.bridge import (
         bridge_dir_for_session_id as qwen_bridge_dir,
     )
-    from omnigent.inner.native_attachments import (
-        attachment_cache_dir,
-        attachment_cache_owner_path,
-    )
+    from omnigent.inner.native_attachments import attachment_cache_dir
     from omnigent.native.native_bridge_common import (
         bridge_dir_preparation_lock,
         bridge_serves_session,
@@ -11112,78 +11108,44 @@ async def _delete_native_bridge_dirs(
             own_dirs=(bridge_dir(session_id),),
         )
     }
-    targets.update(
-        {
-            cursor_bridge_dir(session_id),
-            goose_bridge_dir(session_id),
-            hermes_bridge_dir(session_id),
-            kimi_bridge_dir(session_id),
-            kiro_bridge_dir(session_id),
-            pi_bridge_dir(session_id),
-            qwen_bridge_dir(session_id),
-        }
-    )
-    # A cache can survive a missing bridge directory, including after a reboot.
-    cache_targets = {attachment_cache_dir(target) for target in targets}
-    cache_targets.update(
+    other_targets = {
+        cursor_bridge_dir(session_id),
+        goose_bridge_dir(session_id),
+        hermes_bridge_dir(session_id),
+        kimi_bridge_dir(session_id),
+        kiro_bridge_dir(session_id),
+        pi_bridge_dir(session_id),
+        qwen_bridge_dir(session_id),
+    }
+    targets.update(other_targets)
+    # Cache candidates and deletion retain main's behavior, independently of bridge ownership.
+    cache_targets = {
         attachment_cache_dir(directory)
         for label_key, bridge_dir, _, _ in labelled
         for directory in {bridge_dir(labels.get(label_key) or session_id), bridge_dir(session_id)}
-        if not directory.exists()
-        and bridge_serves_session(
-            attachment_cache_dir(directory).parent,
-            session_id,
-            record=attachment_cache_owner_path(attachment_cache_dir(directory)).name,
-            own_dirs=(),
-        )
-    )
+    }
+    cache_targets.update(attachment_cache_dir(target) for target in other_targets)
     for target in targets | cache_targets:
-        cache = target if target in cache_targets else attachment_cache_dir(target)
-        # A successor's explicit cache claim overrides an absent bridge's natural key.
-        if (
-            target not in cache_targets
-            and not target.exists()
-            and not bridge_serves_session(
-                cache.parent,
-                session_id,
-                record=attachment_cache_owner_path(cache).name,
-                own_dirs=(cache.parent,),
-            )
-        ):
-            continue
         try:
             if target in cache_targets:
-                target.parent.parent.mkdir(parents=True, exist_ok=True)
-                _ensure_private_dir(target.parent, os.getuid() if os.name == "posix" else None)
+                shutil.rmtree(target, ignore_errors=False)
+                continue
             with bridge_dir_preparation_lock(target):
-                if target in cache_targets:
-                    # Materialization holds this same cache lock through claim and byte writes.
-                    if not bridge_serves_session(
-                        cache.parent,
-                        session_id,
-                        record=attachment_cache_owner_path(cache).name,
-                        own_dirs=(cache.parent,),
-                    ):
-                        continue
-                else:
-                    # Recheck ownership while excluding bridge preparation and Claude handoff.
-                    if not bridge_serves_session(
-                        target,
-                        session_id,
-                        record="bridge.json"
-                        if target.parent == claude_bridge_dir(session_id).parent
-                        else "state.json",
-                        session_keys=("active_session_id", "conversation_id", "session_id"),
-                        own_dirs=(target,),
-                    ):
-                        continue
-                with contextlib.suppress(FileNotFoundError):
-                    shutil.rmtree(target, ignore_errors=False)
-                if target in cache_targets:
-                    attachment_cache_owner_path(target).unlink(missing_ok=True)
+                # Recheck ownership while excluding bridge preparation and Claude handoff.
+                if not bridge_serves_session(
+                    target,
+                    session_id,
+                    record="bridge.json"
+                    if target.parent == claude_bridge_dir(session_id).parent
+                    else "state.json",
+                    session_keys=("active_session_id", "conversation_id", "session_id"),
+                    own_dirs=(target,),
+                ):
+                    continue
+                shutil.rmtree(target, ignore_errors=False)
         except FileNotFoundError:
             pass
-        except (OSError, RuntimeError) as exc:
+        except OSError as exc:
             _logger.debug(
                 "Failed to remove native session directory %s for session %s: %s",
                 target,
