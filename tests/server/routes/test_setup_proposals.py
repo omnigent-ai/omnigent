@@ -160,7 +160,6 @@ async def test_the_lead_proposes_a_setup_and_only_the_owner_in_person_applies_it
         ("mandate", None, "applied"),
         ("stages", None, "applied"),
         ("role", "Backend Engineer", "applied"),
-        ("role", "Reviewer", "skipped"),
     ]
     assert (result["applied"], result["failed"]) == (4, 0)
     roles = await _roles(client, project)
@@ -174,9 +173,10 @@ async def test_the_lead_proposes_a_setup_and_only_the_owner_in_person_applies_it
     assert stored["mandate"] == "## Goal\nShip the export."
     stages = (await client.get(f"{project['path']}/tickets/stages", headers=OWNER)).json()
     assert [stage["name"] for stage in stages["stages"]][:2] == ["Open", "Design"]
-    # Applying consumes it.
-    assert await _pending(client, project) == []
-    assert (await client.post(apply, json={}, headers=OWNER)).status_code == 404
+    # The Lead's setup stays open: the unticked Reviewer still waits, the rest is used up.
+    [left] = await _pending(client, project)
+    assert [role["name"] for role in left["roles"]] == ["Reviewer"]
+    assert (left["description"], left["mandate"], left["stages"]) == (None, None, None)
 
 
 @pytest.mark.asyncio
@@ -204,7 +204,7 @@ async def test_a_part_changed_since_the_proposal_refuses_the_apply_until_unticke
 
     applied = await client.post(apply, json={"description": False}, headers=OWNER)
     assert applied.status_code == 200, applied.text
-    assert [item["status"] for item in applied.json()["results"]] == ["skipped", "applied"]
+    assert [item["status"] for item in applied.json()["results"]] == ["applied"]
     stored = (await client.get(project["path"], headers=OWNER)).json()
     assert stored["description"] == "The owner's own words."
     assert list(await _roles(client, project)) == ["PM"]
@@ -256,8 +256,9 @@ async def test_proposals_are_checked_against_the_team_and_replace_each_other(
     assert clash.status_code == 409, clash.text
     twice = await _propose(client, project, project["lead"], roles=[_role("QA"), _role("qa")])
     assert twice.status_code == 400, twice.text
+    # An empty proposal opens the setup rather than failing.
     empty = await _propose(client, project, project["lead"])
-    assert empty.status_code == 400, empty.text
+    assert empty.status_code == 200, empty.text
     reserved = await _propose(client, project, project["lead"], roles=[_role("Lead")])
     assert reserved.status_code == 400, reserved.text
 
@@ -363,15 +364,17 @@ async def test_a_part_changed_while_applying_is_reported_stale(
             client, project, project["lead"], roles=[_role("PM")], description="Ship it."
         )
     ).json()
-    take = SqlAlchemyProjectStore.take_setup_proposal
+    take = SqlAlchemyProjectStore.take_setup_items
 
-    def take_then_edit(self, project_id, proposal_id, *, user_id):  # type: ignore[no-untyped-def]
-        taken = take(self, project_id, proposal_id, user_id=user_id)
+    def take_then_edit(self, project_id, proposal_id, **kwargs):  # type: ignore[no-untyped-def]
+        taken = take(self, project_id, proposal_id, **kwargs)
         # The owner edits the description between the stale check and the write.
-        self.set_description(project_id, user_id=user_id, description="Edited meanwhile.")
+        self.set_description(
+            project_id, user_id=kwargs["user_id"], description="Edited meanwhile."
+        )
         return taken
 
-    monkeypatch.setattr(SqlAlchemyProjectStore, "take_setup_proposal", take_then_edit)
+    monkeypatch.setattr(SqlAlchemyProjectStore, "take_setup_items", take_then_edit)
     applied = await client.post(
         f"{project['path']}/setup/proposals/{proposal['id']}/apply", json={}, headers=OWNER
     )
@@ -449,7 +452,7 @@ async def test_a_stale_mandate_or_stages_refuses_the_apply(
     refused = await client.post(apply, json={}, headers=OWNER)
     assert refused.status_code == 409 and part in refused.text, refused.text
     applied = await client.post(apply, json={part: False}, headers=OWNER)
-    assert [item["status"] for item in applied.json()["results"]] == ["skipped", "applied"]
+    assert [item["status"] for item in applied.json()["results"]] == ["applied"]
 
 
 @pytest.mark.asyncio
@@ -561,7 +564,7 @@ async def test_the_proposing_lead_hears_what_the_owner_did(
     await client.delete(f"{project['path']}/setup/proposals/{dismissed_one['id']}", headers=OWNER)
     assert [entry["session"] for entry in delivered] == [lead, lead]
     applied, dismissed = (entry["text"] for entry in delivered)
-    assert "applied your setup proposal" in applied and "- PM: applied" in applied
+    assert "accepted parts of your setup proposal" in applied and "- PM: applied" in applied
     assert "dismissed your setup proposal" in dismissed
     # Each outcome has its own stable ID, so a retried delivery can't repeat it.
     assert len({entry["stable_id"] for entry in delivered}) == 2
@@ -634,3 +637,104 @@ async def test_apply_reports_when_no_session_could_be_told(
     assert applied.status_code == 200, applied.text
     # The proposer and the router are both gone, so the owner isn't told anyone heard.
     assert applied.json()["notified"] is False
+
+
+@pytest.mark.asyncio
+async def test_the_lead_keeps_a_live_setup_the_owner_decides_part_by_part(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    delivered: list[dict[str, str]] = []
+
+    class RecordingNotifications:
+        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+            delivered.append({"stable_id": stable_id, "text": text})
+            return True
+
+    monkeypatch.setattr(
+        multi_user_app.state,
+        "project_ticket_notifications",
+        RecordingNotifications(),
+        raising=False,
+    )
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    # Before its first question, the Lead opens the setup with nothing in it yet.
+    opened = await _propose(client, project, project["lead"])
+    assert opened.status_code == 200, opened.text
+    assert [(item["roles"], item["mandate"]) for item in await _pending(client, project)] == [
+        ([], None)
+    ]
+    proposal = (
+        await _propose(
+            client, project, project["lead"], roles=[_role("PM"), _role("QA")], mandate="## Goal"
+        )
+    ).json()
+    url = f"{project['path']}/setup/proposals/{proposal['id']}"
+    only_pm = {"roles": ["PM"], "description": False, "mandate": False, "stages": False}
+    accepted = await client.post(f"{url}/apply", json=only_pm, headers=OWNER)
+    assert accepted.status_code == 200, accepted.text
+    assert [(item.get("name"), item["status"]) for item in accepted.json()["results"]] == [
+        ("PM", "applied")
+    ]
+    assert list(await _roles(client, project)) == ["PM"]
+    # The rest still waits under the same proposal.
+    [left] = await _pending(client, project)
+    assert (left["id"], [role["name"] for role in left["roles"]], left["mandate"]) == (
+        proposal["id"],
+        ["QA"],
+        "## Goal",
+    )
+    reject = f"{url}/reject"
+    for caller, headers, status in (
+        ("the Lead", project["lead"], 403),
+        ("a member", _as_user(BOB), 403),
+    ):
+        refused = await client.post(reject, json={"roles": ["QA"]}, headers=headers)
+        assert refused.status_code == status, (caller, refused.text)
+    for body in ({}, {"roles": ["Designer"]}, {"stages": True}):
+        invalid = await client.post(reject, json=body, headers=OWNER)
+        assert invalid.status_code == 400, (body, invalid.text)
+    rejected = await client.post(
+        reject, json={"roles": ["qa"], "mandate": True, "note": "No QA yet."}, headers=OWNER
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json() == {
+        "id": proposal["id"],
+        "rejected": ["QA", "mandate"],
+        "notified": True,
+    }
+    stored = (await client.get(project["path"], headers=OWNER)).json()
+    assert not stored.get("mandate")
+    # Every part is decided, yet the setup stays under way until the Lead closes it.
+    assert [(item["roles"], item["mandate"]) for item in await _pending(client, project)] == [
+        ([], None)
+    ]
+    # The Lead heard each decision once, in its own message.
+    accepted_text, rejected_text = (entry["text"] for entry in delivered)
+    assert (
+        "accepted parts of your setup proposal" in accepted_text
+        and "- PM: applied" in accepted_text
+    )
+    assert (
+        'rejected from your setup proposal: QA, mandate. Their note: "No QA yet."' in rejected_text
+    )
+    assert len({entry["stable_id"] for entry in delivered}) == 2
+
+    with_parts = await _propose(client, project, project["lead"], done=True, roles=[_role("Ops")])
+    assert with_parts.status_code == 400, with_parts.text
+    waiting = (await _propose(client, project, project["lead"], roles=[_role("Ops")])).json()
+    too_soon = await _propose(client, project, project["lead"], done=True)
+    assert too_soon.status_code == 409 and "still wait" in too_soon.text, too_soon.text
+    await client.post(
+        f"{project['path']}/setup/proposals/{waiting['id']}/reject",
+        json={"roles": ["Ops"]},
+        headers=OWNER,
+    )
+    closed = await _propose(client, project, project["lead"], done=True)
+    assert closed.status_code == 200, closed.text
+    assert closed.json() == {
+        "object": "project.setup_proposal",
+        "id": waiting["id"],
+        "closed": True,
+    }
+    assert await _pending(client, project) == []

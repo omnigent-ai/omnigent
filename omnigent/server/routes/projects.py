@@ -114,6 +114,7 @@ from omnigent.server.schemas import (
     ProposeIdentityChangeRequest,
     ProposeMandateRequest,
     ProposeSetupRequest,
+    RejectSetupRequest,
     RetireIdentityRequest,
     ShareProjectRequest,
     UpdateProjectRequest,
@@ -605,18 +606,40 @@ def role_summary_line(instructions: str) -> str:
     return sentence if len(sentence) <= 200 else f"{sentence[:199].rstrip()}…"
 
 
-def setup_outcome_text(results: list[dict[str, Any]]) -> str:
-    """What the proposing Lead hears after the owner applies its setup, one line per item."""
+def setup_outcome_text(results: list[dict[str, Any]], *, live: bool = False) -> str:
+    """What the proposing Lead hears after the owner applies its setup, one line per item.
+
+    :param live: The owner accepted only these parts of the Lead's live setup; the rest wait.
+    """
     lines = []
     for result in results:
         label = result["name"] if result["item"] == "role" else result["item"]
         detail = f" ({result['detail']})" if result.get("detail") else ""
         lines.append(f"- {label}: {result['status']}{detail}")
+    if live:
+        return (
+            "The project owner accepted parts of your setup proposal in the Team panel:\n"
+            + "\n".join(lines)
+            + "\nWhat was applied is in effect now, so leave it out of your next update. For "
+            "anything stale or failed, say why and propose it again if it's still wanted. "
+            "Acknowledge it in one line, then carry on with the setup."
+        )
     return (
         "The project owner applied your setup proposal. Each part:\n"
         + "\n".join(lines)
         + "\nTell them in chat what is now set up. For anything stale or failed, say why and "
         "propose it again if it's still wanted. Then offer to file the first tickets."
+    )
+
+
+def setup_rejected_text(items: list[str], note: str | None) -> str:
+    """What the proposing Lead hears when the owner rejects parts of its setup."""
+    said = f' Their note: "{note.strip()}".' if note and note.strip() else ""
+    return (
+        f"The project owner rejected from your setup proposal: {', '.join(items)}.{said} "
+        "Leave these out of your next update unless the owner asks for them again, and fix "
+        "any pending part that mentions a rejected role. Ask what they'd like instead if it "
+        "isn't clear, then carry on with the setup."
     )
 
 
@@ -1815,17 +1838,22 @@ def create_projects_router(
     async def propose_setup(
         request: Request, project_id: str, body: ProposeSetupRequest
     ) -> dict[str, Any]:
-        """Queue a whole setup for the owner, replacing any pending one. Lead or router only.
+        """Queue the Lead's setup for the owner, replacing any pending one. Lead or router only.
 
-        Nothing changes until the owner applies it. Roles must be new to the project.
+        The owner accepts or rejects it part by part. One with nothing in it opens the setup,
+        so the Team panel shows it under way; ``done`` closes it once nothing waits.
+        Nothing changes until the owner accepts a part. Roles must be new to the project.
         :raises OmnigentError: 403 for a person or any agent but the Lead or router, 409
-            for a role the project already has, 400 for an invalid or empty proposal.
+            for a role the project already has or closing while parts wait, 400 for an
+            invalid proposal.
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         await _refuse_role_side_chat(request, user_id, "Proposing a project setup")
         project = await _owned_project(project_id, user_id)
         session_id = await _require_setup_proposer(request, project)
+        if body.done:
+            return await _close_setup(project, user_id, body)
         if body.stages is not None and ticket_store is None:
             raise OmnigentError(
                 "This server has no ticket board to set stages on", code=ErrorCode.INVALID_INPUT
@@ -1858,11 +1886,47 @@ def create_projects_router(
             base_hashes={
                 part: current[part] for part, value in parts.items() if value is not None
             },
+            allow_empty=True,
         )
         if proposal is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         announce_projects_changed(user_id)
         return _setup_body(proposal, current)
+
+    async def _close_setup(
+        project: Project, user_id: str | None, body: ProposeSetupRequest
+    ) -> dict[str, Any]:
+        """End the Lead's setup once the owner decided every part it proposed."""
+        sent = [
+            part
+            for part in ("description", "mandate", "stages")
+            if getattr(body, part) is not None
+        ]
+        if body.roles or sent:
+            raise OmnigentError(
+                "done closes the setup; send it without roles or parts",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        pending = await asyncio.to_thread(
+            project_store.get_setup_proposal, project.id, user_id=user_id
+        )
+        if pending is not None:
+            waiting = len(pending.roles) + len(_setup_parts(pending))
+            if waiting:
+                raise OmnigentError(
+                    f"{waiting} proposed part{'s' if waiting != 1 else ''} still wait for the "
+                    "owner; close the setup once they accept or reject them",
+                    code=ErrorCode.CONFLICT,
+                )
+            await asyncio.to_thread(
+                project_store.take_setup_proposal, project.id, pending.id, user_id=user_id
+            )
+            announce_projects_changed(user_id)
+        return {
+            "object": "project.setup_proposal",
+            "id": pending.id if pending is not None else None,
+            "closed": True,
+        }
 
     @router.post("/projects/{project_id}/setup/proposals/{proposal_id}/apply")
     async def apply_setup(
@@ -1925,9 +1989,27 @@ def create_projects_router(
                 "untick it, or ask the Lead for a new proposal",
                 code=ErrorCode.CONFLICT,
             )
-        proposal = await asyncio.to_thread(
-            project_store.take_setup_proposal, project.id, normalized, user_id=user_id
-        )
+        # The Lead's live setup keeps what the owner didn't pick; an owner's import is used up.
+        live = pending.session_id is not None
+        if live:
+            picked = [role.name for role in pending.roles if role.name.casefold() in chosen_roles]
+            if not chosen_parts and not picked:
+                raise OmnigentError(
+                    "Choose a part of the setup to accept", code=ErrorCode.INVALID_INPUT
+                )
+            proposal = await asyncio.to_thread(
+                project_store.take_setup_items,
+                project.id,
+                normalized,
+                user_id=user_id,
+                parts=chosen_parts,
+                roles=picked,
+                keep_open=True,
+            )
+        else:
+            proposal = await asyncio.to_thread(
+                project_store.take_setup_proposal, project.id, normalized, user_id=user_id
+            )
         results: list[dict[str, Any]] = []
 
         async def apply_part(part: str, apply: Callable[[], Awaitable[None]]) -> None:
@@ -2028,7 +2110,11 @@ def create_projects_router(
             await heal_identity_sessions(request, project, created)
         announce_projects_changed(user_id)
         notified = await _notify_setup_proposer(
-            request, project, proposal, "applied", setup_outcome_text(results)
+            request,
+            project,
+            proposal,
+            _decision_key("accepted", results) if live else "applied",
+            setup_outcome_text(results, live=live),
         )
         return {
             "id": proposal.id,
@@ -2037,6 +2123,83 @@ def create_projects_router(
             "failed": sum(result["status"] in ("failed", "stale") for result in results),
             "notified": notified,
         }
+
+    def _decision_key(action: str, results: list[dict[str, Any]]) -> str:
+        """A stable key for one decision on a live setup; each part is decided only once."""
+        items = sorted(
+            f"role:{result['name']}" if result["item"] == "role" else result["item"]
+            for result in results
+        )
+        return f"{action}:{'|'.join(items)}"
+
+    @router.post("/projects/{project_id}/setup/proposals/{proposal_id}/reject")
+    async def reject_setup(
+        request: Request, project_id: str, proposal_id: str, body: RejectSetupRequest
+    ) -> dict[str, Any]:
+        """Drop some parts of a pending setup and tell the Lead. Owner only, in person.
+
+        The rest stays pending; an owner's import with nothing left is dropped.
+        """
+        user_id = require_user(request, auth_provider)
+        _refuse_agent_setup_resolution(request)
+        normalized = normalize_uuid(proposal_id)
+        if normalized is None:
+            raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+        project = await _owned_project(project_id, user_id)
+        if project.user_id != user_id:
+            raise OmnigentError(
+                "Only the project owner can reject a proposed setup", code=ErrorCode.FORBIDDEN
+            )
+        pending = await asyncio.to_thread(
+            project_store.get_setup_proposal, project.id, user_id=user_id
+        )
+        if pending is None:
+            raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+        if pending.id != normalized:
+            raise OmnigentError(SETUP_REPLACED_MESSAGE, code=ErrorCode.CONFLICT)
+        present = _setup_parts(pending)
+        parts = [part for part in ("description", "mandate", "stages") if getattr(body, part)]
+        missing = [part for part in parts if part not in present]
+        if missing:
+            raise OmnigentError(
+                f"The proposal has no {missing[0]} to reject", code=ErrorCode.INVALID_INPUT
+            )
+        by_name = {role.name.casefold(): role.name for role in pending.roles}
+        unknown = [name for name in body.roles if name.casefold() not in by_name]
+        if unknown:
+            raise OmnigentError(
+                f"The proposal has no role named {unknown[0]!r}", code=ErrorCode.INVALID_INPUT
+            )
+        names = list(dict.fromkeys(by_name[name.casefold()] for name in body.roles))
+        if not parts and not names:
+            raise OmnigentError(
+                "Choose a part of the setup to reject", code=ErrorCode.INVALID_INPUT
+            )
+        taken = await asyncio.to_thread(
+            project_store.take_setup_items,
+            project.id,
+            normalized,
+            user_id=user_id,
+            parts=parts,
+            roles=names,
+            keep_open=pending.session_id is not None,
+        )
+        announce_projects_changed(user_id)
+        rejected = [*(role.name for role in taken.roles), *parts]
+        notified = await _notify_setup_proposer(
+            request,
+            project,
+            taken,
+            _decision_key(
+                "rejected",
+                [
+                    *({"item": "role", "name": name} for name in names),
+                    *({"item": part} for part in parts),
+                ],
+            ),
+            setup_rejected_text(rejected, body.note),
+        )
+        return {"id": pending.id, "rejected": rejected, "notified": notified}
 
     @router.delete("/projects/{project_id}/setup/proposals/{proposal_id}")
     async def dismiss_setup(request: Request, project_id: str, proposal_id: str) -> dict[str, Any]:

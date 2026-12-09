@@ -7003,6 +7003,7 @@ class ProposeSetupRequest(BaseModel):
     :param description: The complete new description; omit to leave it.
     :param mandate: The complete new mandate; omit to leave it.
     :param stages: The complete new board stages, as for a stage edit; omit to leave them.
+    :param done: Close the Lead's setup once the owner decided every part; send no parts.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -7014,6 +7015,7 @@ class ProposeSetupRequest(BaseModel):
     description: str | None = None
     mandate: str | None = None
     stages: UpdateTicketStages | None = None
+    done: bool = False
 
 
 class ImportSetupRequest(BaseModel):
@@ -7054,6 +7056,25 @@ class ApplySetupRequest(BaseModel):
     instructions: dict[str, str] = Field(
         default_factory=dict, max_length=PROJECT_IDENTITY_MAX_COUNT
     )
+
+
+class RejectSetupRequest(BaseModel):
+    """Which parts of a pending setup the owner rejects, with an optional note for the Lead.
+
+    :param description: Reject the proposed description.
+    :param mandate: Reject the proposed mandate.
+    :param stages: Reject the proposed stages.
+    :param roles: Names of proposed roles to reject.
+    :param note: Why, passed to the Lead, e.g. ``"We don't need QA yet."``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: bool = False
+    mandate: bool = False
+    stages: bool = False
+    roles: list[str] = Field(default_factory=list, max_length=PROJECT_IDENTITY_MAX_COUNT)
+    note: str | None = Field(default=None, max_length=500)
 
 
 class RetireIdentityRequest(BaseModel):
