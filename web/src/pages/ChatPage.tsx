@@ -4474,6 +4474,7 @@ function ComposerImpl(
       toast.error(sendBlockedReason);
       return;
     }
+    // Never send without an agent, even when no reason above applies (a read-only composer).
     if (disabled) return;
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
