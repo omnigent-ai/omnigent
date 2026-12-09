@@ -80,13 +80,17 @@ _GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S = 15.0
 # expires, so a live session's HTTP callbacks never present an expired
 # token. Well under the server-side token TTL.
 _MANAGED_MINT_REFRESH_SKEW_S = 300.0
-# A rate-limited mint waits the server's Retry-After, else a jittered backoff that
-# doubles per consecutive 429 from this start up to the cap.
+# A rate-limited mint waits the larger of the server's Retry-After (up to its cap) and a
+# jittered backoff that doubles per consecutive 429 from this start up to its cap.
 _MINT_RATE_LIMIT_INITIAL_BACKOFF_S = 1.0
 _MINT_RATE_LIMIT_MAX_BACKOFF_S = 60.0
+_MINT_RATE_LIMIT_MAX_RETRY_AFTER_S = 120.0
 # Callbacks wait up to this long, from a run's first 429, for a rate-limited mint
 # (under the server's 60s wait for the runner to take a message).
 _MINT_RATE_LIMIT_CALLBACK_WAIT_S = 45.0
+# The backoff never holds the mint past this long before that wait ends, so a limit
+# that lifts while callbacks wait still gets a mint in time.
+_MINT_RATE_LIMIT_LAST_TRY_LEAD_S = 2.0
 _logger = logging.getLogger(__name__)
 
 # Module-level singleton set once at runner startup. All later
@@ -1270,20 +1274,28 @@ class _ManagedMintTokenFactory:
     def _hold_after_rate_limit(self, response: httpx.Response, since: float | None) -> None:
         """Hold the next mint until ``Retry-After``, else a jittered backoff that grows per 429.
 
+        While callbacks still wait for this run of 429s, the backoff (never the hint)
+        is cut short so one mint goes out just before their wait ends.
+
         :param response: The mint's 429 response.
         :param since: When this run of 429s began, or ``None`` for its first.
         """
         from omnigent.util.http_retry import bounded_retry_after_seconds, jittered_retry_delay
 
+        hint = bounded_retry_after_seconds(
+            response, fallback=0.0, max_delay=_MINT_RATE_LIMIT_MAX_RETRY_AFTER_S
+        )
         delay = jittered_retry_delay(
             response, backoff=self._rate_limit_backoff_s, max_delay=_MINT_RATE_LIMIT_MAX_BACKOFF_S
         )
-        if delay is None:  # A hint past the backoff cap still holds the mint in full.
-            delay = bounded_retry_after_seconds(
-                response, fallback=_MINT_RATE_LIMIT_MAX_BACKOFF_S, max_delay=math.inf
-            )
+        if delay is None:  # A hint past the backoff cap holds the mint, up to its own cap.
+            delay = hint
         now = time.monotonic()
-        self._rate_limited_since = now if since is None else since
+        since = now if since is None else since
+        last_try_at = since + _MINT_RATE_LIMIT_CALLBACK_WAIT_S - _MINT_RATE_LIMIT_LAST_TRY_LEAD_S
+        if now < last_try_at:
+            delay = max(hint, min(delay, last_try_at - now))
+        self._rate_limited_since = since
         self._rate_limited_until = now + delay
         self._rate_limit_backoff_s = min(
             self._rate_limit_backoff_s * 2, _MINT_RATE_LIMIT_MAX_BACKOFF_S
