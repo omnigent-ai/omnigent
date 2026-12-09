@@ -35,8 +35,8 @@ import { TooltipProvider } from "./components/ui/tooltip";
 import { ImageLightboxProvider } from "./components/ImageLightbox";
 import { RunnerHealthProvider } from "./hooks/RunnerHealthProvider";
 import { CapabilitiesContext } from "./lib/CapabilitiesContext";
-import { createBootServerInfo } from "./lib/bootCapabilities";
-import { resolveServerInfo, subscribeServerInfo, type ServerInfo } from "./lib/capabilities";
+import { createBootServerInfo, followServerInfo } from "./lib/bootCapabilities";
+import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { EmbeddedProvider } from "./lib/embedded";
 import {
   type OmnigentHostConfig,
@@ -145,14 +145,11 @@ function EmbedCapabilitiesProvider({ children }: { children: ReactNode }) {
     void boot.initial.then((resolved) => {
       if (alive) setInfo(resolved);
     });
-    void boot.settled.then((resolved) => {
-      if (alive) setInfo(resolved);
-    });
     // A throttled boot read renders on the fallback until a retry answers.
-    const unsubscribe = subscribeServerInfo(setInfo);
+    const stopFollowing = followServerInfo(boot.settled, setInfo);
     return () => {
       alive = false;
-      unsubscribe();
+      stopFollowing();
     };
   }, []);
   return <CapabilitiesContext.Provider value={info}>{children}</CapabilitiesContext.Provider>;

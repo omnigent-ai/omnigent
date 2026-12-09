@@ -984,7 +984,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
     }
     failure = await apiErrorFromResponse(res);
   } catch (error) {
-    // Network failure or unreadable body — fall through to the off sentinel.
+    // Network failure or unreadable body; the check below decides whether to retry.
     failure = error;
   }
   cachedServerInfo = FALLBACK_SERVER_INFO;
