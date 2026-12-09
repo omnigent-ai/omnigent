@@ -599,6 +599,27 @@ def test_activity_add_a_comment_opens_the_pinned_comment_box(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+def _visible_rings(box_shadow: str) -> list[tuple[float, int]]:
+    """Each visible layer of a computed ``box-shadow``: its color's alpha and its spread in px.
+
+    Chromium reports each layer as ``<color> 0px 0px 0px <spread>px``, the color as ``rgba(…)``,
+    ``rgb(…)`` or a function with ``/ <alpha>``, such as ``oklab(0.94 -0.002 -0.006 / 0.5)``.
+    """
+    rings = []
+    for layer in re.split(r"(?<=px),\s*", box_shadow):
+        color, _, offsets = layer.rpartition(")")
+        spread = int(offsets.split()[-1].removesuffix("px"))
+        if "/" in color:
+            alpha = float(color.rsplit("/", 1)[1])
+        elif color.startswith("rgba("):
+            alpha = float(color.rsplit(",", 1)[1])
+        else:
+            alpha = 1.0
+        if alpha > 0 and spread > 0:
+            rings.append((alpha, spread))
+    return rings
+
+
 @pytest.mark.parametrize("color_scheme", ["light", "dark"])
 def test_a_section_tab_shows_keyboard_focus_as_a_soft_ring_alone(
     page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
@@ -642,7 +663,11 @@ def test_a_section_tab_shows_keyboard_focus_as_a_soft_ring_alone(
         assert focus["focusVisible"], focus
         assert focus["outline"] == "none", focus
         assert focus["border"] == "rgba(0, 0, 0, 0)", focus
-        assert focus["ring"] != "none", focus
+        # One visible ring, 3 px wide, in a translucent color: soft, not a heavy frame.
+        rings = _visible_rings(focus["ring"])
+        assert len(rings) == 1, focus
+        alpha, spread = rings[0]
+        assert spread == 3 and 0 < alpha < 1, focus
         _assert_no_gh_call_failed(session.gh_binary)
 
 
