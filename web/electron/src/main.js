@@ -88,7 +88,7 @@ const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
-const { routeFindShortcut, composerFindScript } = require("./findShortcut");
+const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
@@ -538,8 +538,28 @@ function startArcaHostConnect(serverUrl, deps) {
 const arcaConnectFlow = createArcaConnectFlow({
   BrowserWindow,
   ipcMain,
+  screen,
   pagePath: path.join(__dirname, "..", "arca-connect", "index.html"),
   preloadPath: path.join(__dirname, "arca_connect_preload.js"),
+  readAppearance: (parent) =>
+    parent?.webContents.executeJavaScript(`(() => {
+    const scope = document.querySelector(".omnigent-app");
+    const root = scope?.firstElementChild ?? document.documentElement;
+    const styles = getComputedStyle(root);
+    const dark = Boolean(root.closest(".dark"));
+    const properties = [
+      "--background", "--card-solid", "--popover", "--popover-foreground", "--muted", "--muted-foreground",
+      "--foreground-tertiary", "--secondary", "--border", "--menu-surface-border",
+      "--primary-cta", "--primary-cta-foreground", "--ring", "--brand-accent", "--success",
+      "--text-ui", "--text-sm", "--ui-font-family"
+    ];
+    const tokens = Object.fromEntries(properties.map((name) => [name, styles.getPropertyValue(name).trim()]));
+    tokens["--popover"] = dark
+      ? styles.getPropertyValue("--menu-surface-bg").trim() || tokens["--popover"]
+      : "#fff";
+    tokens["--danger"] = styles.getPropertyValue("--destructive").trim();
+    return { tokens, colorScheme: dark ? "dark" : "light" };
+  })()`),
   startConnect: (serverUrl, onOutput) => startArcaHostConnect(serverUrl, { onOutput }),
   startLogin: (serverUrl) => arca.startArcaLogin(serverUrl),
   loginCommandLine: (serverUrl) => {
@@ -4436,14 +4456,13 @@ function buildMenu() {
         label: "Find…",
         accelerator: "CmdOrCtrl+F",
         click: async () => {
-          // The composer's own search wins while its editor has focus, in the main window or a panel.
+          // A find in the page (the composer's, a terminal's, a review's) wins when it claims the
+          // key, in the main window or a panel.
           const focused = BrowserWindow.getFocusedWindow();
-          const composerClaimed = focused
-            ? await focused.webContents
-                .executeJavaScript(composerFindScript(isMac))
-                .catch(() => false)
+          const pageClaimed = focused
+            ? await focused.webContents.executeJavaScript(pageFindScript(isMac)).catch(() => false)
             : false;
-          if (routeFindShortcut(composerClaimed) === "composer") return;
+          if (routeFindShortcut(pageClaimed) === "page") return;
           const target = findTargetForShortcut();
           if (target) openFindBar(target);
         },

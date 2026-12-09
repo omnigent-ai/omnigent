@@ -16,7 +16,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { InboxPage } from "./InboxPage";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -284,6 +284,28 @@ beforeEach(() => {
   vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
 });
 
+it("refreshes suggestions when the Inbox page opens", async () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = ["proactive-inbox", "server", "viewer", ["unread", "read"]];
+  queryClient.setQueryData(key, { data: [] });
+  const fetchItems = vi.fn().mockResolvedValue({ data: [{ id: "new" }] });
+  const observer = new QueryObserver(queryClient, {
+    queryKey: key,
+    queryFn: fetchItems,
+    staleTime: Infinity,
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    expect(fetchItems).not.toHaveBeenCalled();
+    renderPage(queryClient);
+    await waitFor(() => expect(fetchItems).toHaveBeenCalledOnce());
+    expect(queryClient.getQueryData(key)).toEqual({ data: [{ id: "new" }] });
+  } finally {
+    unsubscribe();
+    queryClient.clear();
+  }
+});
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -416,9 +438,22 @@ describe("InboxPage approval items", () => {
     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
     expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument();
     // The collapsed row previews the same gating message with its bold tool
-    // name, not the raw `**Bash**` markers.
+    // name, not the raw `**Bash**` markers, and keeps preview and time in its accessible name.
     expect(within(toggle).getByText("Bash", { selector: "strong" })).toBeInTheDocument();
     expect(toggle.textContent).not.toContain("**");
+    expect(toggle).toHaveAccessibleName(expect.stringContaining("wants to call Bash"));
+    const timeText = toggle.querySelector(".min-w-8")?.textContent ?? "";
+    expect(timeText).not.toBe("");
+    expect(toggle).toHaveAccessibleName(expect.stringContaining(timeText));
+  });
+
+  it("does not point the filter tabs at panels that are not rendered", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([]));
+    renderPage();
+
+    const tabs = await screen.findAllByRole("tab");
+    expect(tabs.length).toBeGreaterThan(1);
+    for (const tab of tabs) expect(tab).not.toHaveAttribute("aria-controls");
   });
 
   it("keeps a question card's answers when its row is collapsed and reopened", async () => {
@@ -809,7 +844,7 @@ describe("InboxPage comments and errors", () => {
     expect(within(item).getByRole("img", { name: "Unread" })).toBeInTheDocument();
     expect(screen.getByText("1 comment")).toBeInTheDocument();
 
-    fireEvent.click(within(item).getByRole("button", { name: /Comment: My Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /Comment.*My Session/ }));
     expect(item).toHaveAttribute("data-expanded", "true");
     expect(within(item).getByText("src/app.ts")).toBeInTheDocument();
     expect(within(item).getByText("Please reconsider this line.")).toBeInTheDocument();
@@ -1874,7 +1909,7 @@ describe("automation failures", () => {
         }),
       );
       renderPage(undefined, taskDetailsEnabled);
-      fireEvent.click(screen.getByRole("button", { name: "Automation failed: Daily report" }));
+      fireEvent.click(screen.getByRole("button", { name: /Automation failed.*Daily report/ }));
       expect(screen.getByText("Host · The host was offline.")).toBeInTheDocument();
       expect(screen.getByRole("link", { name: /Open automation/ })).toHaveAttribute(
         "href",
@@ -1966,7 +2001,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
 
     expect(update).toHaveBeenCalledWith("sug_1", { status: "read" });
@@ -1985,7 +2020,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
 
     const source = screen.getByRole("region", { name: "Source" });
@@ -1999,7 +2034,7 @@ describe("agent suggestions", () => {
     selectTab("Omni Advisor");
 
     expect(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     ).toBeInTheDocument();
     expect(vi.mocked(proactiveInboxHook.useProactiveInbox).mock.lastCall?.[1]).toEqual([
       "unread",
@@ -2024,9 +2059,9 @@ describe("agent suggestions", () => {
     renderPage();
 
     expect(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Suggested follow-up: Check the deploy" }));
+    fireEvent.click(screen.getByRole("button", { name: /Suggested follow-up.*Check the deploy/ }));
     const origin = screen.getByTestId("inbox-suggestion-origin");
     expect(within(origin).getByRole("link", { name: "its session" })).toHaveAttribute(
       "href",
@@ -2036,7 +2071,7 @@ describe("agent suggestions", () => {
     selectTab("Omni Advisor");
     expect(screen.queryByRole("button", { name: /Check the deploy/ })).toBeNull();
     expect(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     ).toBeInTheDocument();
   });
 
@@ -2046,7 +2081,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     expect(screen.queryByRole("tab", { name: "Omni Advisor" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Suggested follow-up: Ramp up the flag" }));
+    fireEvent.click(screen.getByRole("button", { name: /Suggested follow-up.*Ramp up the flag/ }));
     expect(screen.getByTestId("inbox-suggestion-origin")).toHaveTextContent("Posted from");
   });
 
@@ -2063,7 +2098,7 @@ describe("agent suggestions", () => {
     stub({ items: [suggestion()], unreadCount: 1 });
     renderPage();
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     expect(screen.getByRole("region", { name: "Source" })).toBeInTheDocument();
 
@@ -2085,7 +2120,7 @@ describe("agent suggestions", () => {
     expect(vi.mocked(proactiveInboxHook.useProactiveInbox).mock.lastCall?.[1]).toEqual(["unread"]);
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     // The hook drops the read item from the unread-only list.
     stub({ items: [], unreadCount: 0, update });
@@ -2097,7 +2132,7 @@ describe("agent suggestions", () => {
 
     // Collapsing lets it go while the unread-only list is still reloading.
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
   });
@@ -2167,7 +2202,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Check metrics" }));
 
@@ -2187,7 +2222,7 @@ describe("agent suggestions", () => {
     const page = renderPage();
     // Expanding marks it read; the Unread list no longer lists it, so the pin shows it.
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     stub({ items: [], unreadCount: 0, update });
     page.rerenderPage();
@@ -2220,7 +2255,7 @@ describe("agent suggestions", () => {
     stub({ items: [suggestion()], unreadCount: 1, update });
     const page = renderPage();
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
       button: 0,
@@ -2240,7 +2275,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
       button: 0,

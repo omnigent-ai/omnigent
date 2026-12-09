@@ -20,6 +20,11 @@ from omnigent.db.db_models import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store, project_settings, redaction, ticket_store
+from omnigent.factory.helper_limit import (
+    MAX_CONCURRENT_HELPERS_CEILING,
+    MAX_CONCURRENT_HELPERS_SETTING,
+    max_concurrent_helpers,
+)
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import (
     MAX_BOARD_READERS,
@@ -72,22 +77,6 @@ def _ticket(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: str) 
     return tickets.create_ticket(
         project_id, title=stage, description="", stage_id=stage, actor=OWNER_ACTOR
     ).id
-
-
-def test_settings_reject_unknown_keys_and_remove_cleared_values(
-    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
-) -> None:
-    """Unknown settings cannot be written, and clearing one preserves the other stored keys."""
-    project_id = uuid.uuid4().hex
-    projects.create(project_id, "Board", OWNER)
-    settings.update(
-        project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Ship it."}
-    )
-    with pytest.raises(OmnigentError) as refused:
-        settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
-    assert refused.value.code == ErrorCode.INVALID_INPUT
-    cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
-    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
 
 
 def _tickets_in(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: str) -> list[str]:
@@ -690,6 +679,25 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert settings.disable_for_cleanup("not-an-id", actor_user_id=OWNER) is None
 
 
+def test_factory_enable_rejects_a_stale_config_snapshot(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """Factory enable cannot commit after its validated runtime target changes."""
+    project_id = uuid.uuid4().hex
+    snapshot = projects.create(project_id, "Board", OWNER, config={"host_type": "managed"})
+    projects.update(project_id, user_id=OWNER, config={})
+
+    with pytest.raises(OmnigentError) as conflict:
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"enabled": True},
+            expected_config=snapshot.config,
+        )
+
+    assert conflict.value.code == ErrorCode.CONFLICT
+
+
 def test_writes_change_only_the_keys_they_name(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
@@ -697,6 +705,14 @@ def test_writes_change_only_the_keys_they_name(
 ) -> None:
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
+    settings.update(
+        project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Ship it."}
+    )
+    with pytest.raises(OmnigentError) as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
+    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
     # A key only another server knows can't be written here, by anyone.
     for actor in (OWNER, MANAGER):
         with pytest.raises(OmnigentError) as unknown:
@@ -763,10 +779,15 @@ def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
         "mandate": LEVEL_MANAGE,
         "router_identity": LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
+        MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
     # No key needs more than MANAGE, so the owner's rights are only the owner-only keys.
     assert set(NON_OWNER_SETTINGS.values()) <= set(GRANTABLE_LEVELS)
-    for change in ({"mandate": "Ship it."}, {"router_identity": LEAD_IDENTITY_UUID}):
+    for change in (
+        {"mandate": "Ship it."},
+        {"router_identity": LEAD_IDENTITY_UUID},
+        {MAX_CONCURRENT_HELPERS_SETTING: 4},
+    ):
         if allowed:
             assert settings.update(
                 project_id, actor_user_id=MANAGER, actor_level=level, changes=change
@@ -843,6 +864,10 @@ def test_known_settings_are_checked_before_they_are_stored(
         {"stages": default_stages().document()},
         {"review_stage": "Code Review"},
         {"review_stage": ["review"]},
+        {MAX_CONCURRENT_HELPERS_SETTING: 0},
+        {MAX_CONCURRENT_HELPERS_SETTING: MAX_CONCURRENT_HELPERS_CEILING + 1},
+        {MAX_CONCURRENT_HELPERS_SETTING: True},
+        {MAX_CONCURRENT_HELPERS_SETTING: "5"},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(project_id, actor_user_id=OWNER, changes=changes)
@@ -851,6 +876,27 @@ def test_known_settings_are_checked_before_they_are_stored(
     assert current is not None and factory_settings(current.config) == factory_settings(
         accepted.config
     )
+
+
+def test_the_helper_limit_is_stored_at_its_bounds_and_null_restores_the_default(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    for limit in (1, MAX_CONCURRENT_HELPERS_CEILING):
+        stored = settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"enabled": True, MAX_CONCURRENT_HELPERS_SETTING: limit},
+        )
+        assert stored is not None
+        assert max_concurrent_helpers(factory_settings(stored.config)) == limit
+    cleared = settings.update(
+        project_id, actor_user_id=OWNER, changes={MAX_CONCURRENT_HELPERS_SETTING: None}
+    )
+    assert cleared is not None
+    assert MAX_CONCURRENT_HELPERS_SETTING not in factory_settings(cleared.config)
+    assert max_concurrent_helpers(factory_settings(cleared.config)) == 10
 
 
 def test_reviewers_keep_the_first_scalar_and_bind_extras_to_it(
@@ -1150,7 +1196,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "c6225fbd3667e17f9c32b8de8eb2ee68a89b11684a75b28ea1dc7a340d5facf5"
+    assert digest == "7e13396192a404ef40a134ed9e4614b147e2d455e57c75c819d1c777a96f326e"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):

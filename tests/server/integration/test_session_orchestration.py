@@ -3978,6 +3978,8 @@ async def test_scripted_pr_link_checks_source_and_target(
     assert len(captured) == 1
     assert captured[0]["op"] == "github_prs_update"
     assert captured[0]["params"]["session_id"] == target["id"]
+    # An agent's link asks the host for only the session's links, not a full panel read.
+    assert captured[0]["params"]["reply"] == "association"
 
 
 @pytest.mark.parametrize("enabled,source_header", [(False, True), (True, False)])
