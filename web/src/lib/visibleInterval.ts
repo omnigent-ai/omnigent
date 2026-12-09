@@ -1,5 +1,9 @@
-/** Run an interval only while visible, with one immediate catch-up when shown. */
-export function startVisibleInterval(callback: () => void, intervalMs: number): () => void {
+/** Run only while visible, using onVisible for catch-up (the interval callback by default). */
+export function startVisibleInterval(
+  callback: () => void,
+  intervalMs: number,
+  onVisible: () => void = callback,
+): () => void {
   if (typeof document === "undefined" || typeof window === "undefined") return () => {};
   let timer: number | undefined;
   const clear = () => {
@@ -12,7 +16,7 @@ export function startVisibleInterval(callback: () => void, intervalMs: number): 
   const onVisibilityChange = () => {
     clear();
     if (document.visibilityState === "hidden") return;
-    callback();
+    onVisible();
     start();
   };
   if (document.visibilityState !== "hidden") start();

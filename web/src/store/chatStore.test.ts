@@ -6773,7 +6773,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     vi.useRealTimers();
   });
 
-  // A real hook/store journey catches independent timers continuing after a tab hides.
+  // A real hook/store journey guards hidden polling and shared catch-up across shell consumers.
   it("pauses hidden-tab health, status and journal requests and catches up once on show", async () => {
     const id = "conv_visible_polls";
     let hidden = false;
@@ -6805,7 +6805,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     const view = renderHook(
       () => {
         useRunnerHealth(sessions);
-        // Keep the journal fallback active independently of the chat stream.
+        // The shell has consumers in the transcript, Tasks tab and tab-opening helper.
+        useSessionJournal("conv_journal_fallback", true);
+        useSessionJournal("conv_journal_fallback", true);
         return useSessionJournal("conv_journal_fallback", true);
       },
       {
@@ -6832,6 +6834,10 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       );
     };
     expect(counts()).toEqual([1, 0, 1]);
+    // Complete a fallback before hiding, as in a tab whose catch-up query is already cached.
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 30_000);
+    });
     await show(true);
     const before = counts();
     await act(async () => {
@@ -6844,7 +6850,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
     });
-    expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 2]);
+    expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
   });
 
   it("reopens the stream after a transport drop, then stops on [DONE]", async () => {

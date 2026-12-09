@@ -214,7 +214,11 @@ export function useSessionJournal(
   }, [active, conversationId, queryClient, catchUp]);
   useEffect(() => {
     if (!active || (streamOpen && !catchUpError) || query.status !== "success") return;
-    return startVisibleInterval(() => void catchUp(), JOURNAL_FALLBACK_REFETCH_MS);
+    return startVisibleInterval(
+      () => void catchUp(),
+      JOURNAL_FALLBACK_REFETCH_MS,
+      () => void catchUp({ cancelRefetch: false }),
+    );
   }, [active, streamOpen, catchUpError, catchUp, query.status]);
 
   // When older pages exist, the current plan and its steps' statuses may be
