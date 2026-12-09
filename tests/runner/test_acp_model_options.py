@@ -126,8 +126,8 @@ async def _build_acp_app(
 
 
 @pytest.mark.asyncio
-async def test_acp_model_options_route_spawns_on_demand_and_returns_catalog() -> None:
-    """GET /v1/sessions/{id}/model-options spawns ACP when cold and returns models + efforts."""
+async def test_acp_model_options_route_reads_only_registered_catalog() -> None:
+    """GET /v1/sessions/{id}/model-options does not spawn ACP and reads an already-live catalog."""
     harness_client = _FakeAcpHarnessClient(
         models_payload={
             "models": [
@@ -158,21 +158,23 @@ async def test_acp_model_options_route_spawns_on_demand_and_returns_catalog() ->
         await pm.release("sess_acp_opts")
         pm.get_client_calls.clear()
 
+        cold = await client.get("/v1/sessions/sess_acp_opts/model-options")
+        assert cold.status_code == 204
+        assert pm.get_client_calls == []
+        assert not harness_client.get_calls
+        await pm.get_client("sess_acp_opts", "acp")
+        pm.get_client_calls.clear()
         resp = await client.get("/v1/sessions/sess_acp_opts/model-options")
 
     assert resp.status_code == 200, resp.text
     assert resp.json() == harness_client.models_payload
     assert harness_client.get_calls == ["/v1/sessions/sess_acp_opts/model-options"]
-    assert pm.get_client_calls[0][:2] == ("sess_acp_opts", "any")
-    assert pm.get_client_calls[1][:2] == ("sess_acp_opts", "acp")
-    spawn_env = pm.get_client_calls[1][2]
-    assert spawn_env is not None
-    assert spawn_env["HARNESS_ACP_COMMAND"] == "fake-acp --stdio"
+    assert pm.get_client_calls == []
 
 
 @pytest.mark.asyncio
-async def test_acp_model_options_route_returns_503_on_harness_error() -> None:
-    """A failing harness /model-options probe surfaces as HTTP 503."""
+async def test_acp_model_options_route_returns_502_on_harness_error() -> None:
+    """A failing harness /model-options probe surfaces as HTTP 502."""
     harness_client = _FakeAcpHarnessClient(models_status=500, models_payload={"error": "boom"})
     pm = _AcpControlProcessManager(harness_client, initially_live=True)
     app = await _build_acp_app(pm)
@@ -184,7 +186,7 @@ async def test_acp_model_options_route_returns_503_on_harness_error() -> None:
         )
         resp = await client.get("/v1/sessions/sess_acp_err/model-options")
 
-    assert resp.status_code == 503, resp.text
+    assert resp.status_code == 502, resp.text
 
 
 @pytest.mark.asyncio

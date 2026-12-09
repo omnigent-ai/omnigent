@@ -4690,7 +4690,7 @@ class HostProcess:
         config = acp_agent_config_from_entry(entry, omnigent_mcp=False)
         executor = AcpExecutor(config, cwd=str(Path.home()), os_env=None)
         try:
-            payload = await asyncio.wait_for(executor.live_model_options(), timeout=12.0)
+            payload = await asyncio.wait_for(executor.probe_model_options(), timeout=12.0)
         except Exception:
             _logger.warning("ACP model catalog probe failed for %s", harness, exc_info=True)
             return None

@@ -545,87 +545,36 @@ async def test_persist_relay_reported_model_reads_reported_model_fallback() -> N
 
 
 @pytest.mark.asyncio
-async def test_load_model_options_acp_uses_extended_timeout_and_retries_transient_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Fix 2: ACP probe uses 20s timeout and retries on TimeoutException / ConnectError."""
+@pytest.mark.parametrize("failure", ["timeout", "transport", 502, 503, 504, "malformed"])
+async def test_acp_lookup_failure_is_single_attempt(failure: str | int) -> None:
+    from unittest.mock import AsyncMock
+
     import httpx
 
-    from omnigent.server.routes import sessions as sessions_facade
     from omnigent.server.routes._sessions import helpers
 
-    monkeypatch.setattr(sessions_facade, "_MODEL_OPTIONS_RETRY_DELAYS_S", (0.0,))
-
-    calls: list[float] = []
-
-    async def fake_get(_path: str, *, timeout: float, **_kwargs: object) -> MagicMock:
-        calls.append(timeout)
-        if len(calls) == 1:
-            raise httpx.ReadTimeout("cold acp boot")
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.json.return_value = {
-            "models": [{"id": "ag-pro", "displayName": "AG Pro", "isDefault": True}]
-        }
-        return resp
-
-    runner_client = MagicMock()
-    runner_client.get = fake_get
-
-    with patch.object(helpers, "_publish_model_options") as pub_mock:
-        await helpers._load_model_options(
-            runner_client,
-            "conv_retry",
-            "/v1/sessions/conv_retry/model-options",
-            empty_is_authoritative=True,
-            timeout_s=20.0,
+    request = AsyncMock()
+    if failure == "timeout":
+        request.side_effect = httpx.ReadTimeout("timed out")
+    elif failure == "transport":
+        request.side_effect = httpx.ConnectError("disconnected")
+    else:
+        request.return_value = httpx.Response(
+            failure if isinstance(failure, int) else 200, json=[]
         )
-
-    assert calls == [20.0, 20.0]
-    assert orch._model_options_cache["conv_retry"] == [
-        {"id": "ag-pro", "displayName": "AG Pro", "isDefault": True}
-    ]
-    assert "conv_retry" in orch._acp_dynamic_options_probed
-    pub_mock.assert_called_once_with("conv_retry")
-
-
-@pytest.mark.asyncio
-async def test_load_model_options_acp_probe_failure_does_not_mark_probed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Fix 2: Exhausted transient probe failures must leave _acp_dynamic_options_probed unset."""
-    import httpx
-
-    from omnigent.server.routes import sessions as sessions_facade
-    from omnigent.server.routes._sessions import helpers
-
-    monkeypatch.setattr(sessions_facade, "_MODEL_OPTIONS_RETRY_DELAYS_S", (0.0,))
-
-    attempts = 0
-
-    async def failing_get(_path: str, **_kwargs: object) -> MagicMock:
-        nonlocal attempts
-        attempts += 1
-        raise httpx.ConnectError("runner starting")
-
-    runner_client = MagicMock()
-    runner_client.get = failing_get
-
+    cold_probe = AsyncMock()
     await helpers._load_model_options(
-        runner_client,
-        "conv_fail",
-        "/v1/sessions/conv_fail/model-options",
-        empty_is_authoritative=True,
-        timeout_s=20.0,
+        MagicMock(get=request), "conv_fail", "/model-options", acp=True, on_cold=cold_probe
     )
-
-    assert attempts == 2
+    request.assert_awaited_once()
+    cold_probe.assert_not_awaited()
     assert "conv_fail" not in orch._acp_dynamic_options_probed
     assert "conv_fail" not in orch._model_options_cache
 
 
 @pytest.mark.asyncio
-async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug() -> None:
+@pytest.mark.parametrize("bound", [False, True])
+async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug(bound: bool) -> None:
     """Fix 3: Sleeping ACP sessions probe the host preserving ``acp:<slug>``."""
 
     from omnigent.server.routes._sessions import helpers
@@ -646,6 +595,9 @@ async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug() -> 
     cache = MagicMock()
     cache.load_spec.return_value = spec
     cache.load.return_value.spec = spec
+    from unittest.mock import AsyncMock
+
+    runner = MagicMock(get=AsyncMock(return_value=MagicMock(status_code=204))) if bound else None
     conv = _conv(id="conv_sleep", host_id="host_1")
 
     host_calls: list[tuple[str, str, str]] = []
@@ -661,7 +613,13 @@ async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug() -> 
         patch.object(orch, "_load_model_options_from_host", side_effect=fake_host_load),
     ):
         options = await orch._fetch_model_options(
-            None, "conv_sleep", conv, store, harness="acp", agent_cache=cache, list_acp_models=True
+            runner,
+            "conv_sleep",
+            conv,
+            store,
+            harness="acp",
+            agent_cache=cache,
+            list_acp_models=True,
         )
         assert options == []
         task = orch._model_options_inflight.get("conv_sleep")

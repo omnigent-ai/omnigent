@@ -315,14 +315,9 @@ async def test_acp_dynamic_discovery_and_live_effort_switching(
             assert not record_path.exists()
             first_pid = manager._entries["conv_acp_efforts"].process.pid
 
-            opts_resp = await client.get("/v1/sessions/conv_acp_efforts/model-options")
-            opts_resp.raise_for_status()
-            opts = opts_resp.json()
-            assert [m["id"] for m in opts["models"]] == ["ag-pro", "ag-flash"]
-            efforts = opts["models"][0]["supportedReasoningEfforts"]
-            assert [e["reasoningEffort"] for e in efforts] == ["low", "medium", "high"]
-            assert opts["active_model"] == "ag-pro"
-            assert opts["active_effort"] == "medium"
+            cold = await client.get("/v1/sessions/conv_acp_efforts/model-options")
+            assert cold.status_code == 204
+            assert not record_path.exists()
 
             turn1 = await client.post(
                 "/v1/sessions/conv_acp_efforts/events",
@@ -336,6 +331,15 @@ async def test_acp_dynamic_discovery_and_live_effort_switching(
             )
             turn1.raise_for_status()
             assert "turn=1;model=ag-pro;effort=LOW" in turn1.text
+
+            opts_resp = await client.get("/v1/sessions/conv_acp_efforts/model-options")
+            opts_resp.raise_for_status()
+            opts = opts_resp.json()
+            assert [m["id"] for m in opts["models"]] == ["ag-pro", "ag-flash"]
+            efforts = opts["models"][0]["supportedReasoningEfforts"]
+            assert [e["reasoningEffort"] for e in efforts] == ["low", "medium", "high"]
+            assert opts["active_model"] == "ag-pro"
+            assert opts["active_effort"] == "low"
 
             # Live-switch model + effort via /session-settings.
             settings_resp = await client.post(

@@ -13527,7 +13527,8 @@ async def _load_model_options(
     path: str,
     fallback_path: str | None = None,
     *,
-    empty_is_authoritative: bool = False,
+    acp: bool = False,
+    on_cold: Callable[[], Awaitable[None]] | None = None,
     timeout_s: float = 5.0,
 ) -> None:
     """
@@ -13541,7 +13542,7 @@ async def _load_model_options(
         *path* 404s (an older runner without the unified route), e.g.
         ``"/v1/sessions/conv_abc/cursor-model-options"``. ``None`` disables
         the fallback.
-    :param empty_is_authoritative: When ``True``, a 200 response with ``[]``
+    :param acp: ACP reads are single-attempt; a 200 response with ``[]``
         means the agent cleanly reported no options rather than still booting,
         so it is cached without retry sleep.
     :param timeout_s: Per-attempt HTTP request timeout in seconds.
@@ -13550,7 +13551,7 @@ async def _load_model_options(
     # ``sessions._MODEL_OPTIONS_RETRY_DELAYS_S`` reach this impl.
     import omnigent.server.routes.sessions as _facade
 
-    delays = _facade._MODEL_OPTIONS_RETRY_DELAYS_S
+    delays = () if acp else _facade._MODEL_OPTIONS_RETRY_DELAYS_S
     for attempt in range(len(delays) + 1):
         try:
             resp = await runner_client.get(path, timeout=timeout_s)
@@ -13571,6 +13572,9 @@ async def _load_model_options(
                 extra={"session_id": session_id},
             )
             return
+        if resp.status_code == 204 and on_cold is not None:
+            await on_cold()
+            return
         if resp.status_code != 200:
             # An older runner has no unified route; drop to the harness-named
             # one without consuming a retry.
@@ -13585,7 +13589,10 @@ async def _load_model_options(
                 continue
             return
         try:
-            options = _model_options_from_wire(resp.json().get("models", []))
+            payload = resp.json()
+            options = _model_options_from_wire(
+                payload["models"] if acp else payload.get("models", [])
+            )
         except (ValueError, KeyError, TypeError, ValidationError):
             _logger.debug(
                 "Runner model-options payload malformed for %s",
@@ -13594,7 +13601,7 @@ async def _load_model_options(
             )
             return
         if not options:
-            if empty_is_authoritative:
+            if acp:
                 _model_options_cache[session_id] = []
                 _model_options_stale.discard(session_id)
                 _acp_dynamic_options_probed.add(session_id)
@@ -13608,7 +13615,7 @@ async def _load_model_options(
             return
         _model_options_cache[session_id] = options
         _model_options_stale.discard(session_id)
-        if empty_is_authoritative:
+        if acp:
             _acp_dynamic_options_probed.add(session_id)
         _publish_model_options(session_id)
         return

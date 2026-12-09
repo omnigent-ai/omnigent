@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 import click
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from omnigent.harness_aliases import is_acp_harness
 from omnigent.runner.app_support import (
@@ -63,7 +63,8 @@ def register_model_option_routes(
     _session_harness_name: Callable[[str], str | None],
     _session_spec_cache: dict[str, _SpecEntry | None],
     server_client: httpx.AsyncClient,
-    _acp_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]] | None = None,
+    _acp_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject] | None]]
+    | None = None,
 ) -> None:
     """Register the ``/models``, ``/*-model-options``, and ``/skills/resolve`` routes on *app*.
 
@@ -367,7 +368,7 @@ def register_model_option_routes(
         return JSONResponse(status_code=200, content={"models": rows})
 
     @app.get("/v1/sessions/{session_id}/model-options")
-    async def get_session_model_options(session_id: str) -> JSONResponse:
+    async def get_session_model_options(session_id: str) -> Response:
         """One route for every harness family's session model listing.
 
         The runner derives the harness from the session — the four
@@ -388,6 +389,8 @@ def register_model_option_routes(
         if is_acp_harness(harness) and _acp_model_options is not None:
             try:
                 models = await _acp_model_options(session_id)
+                if models is None:
+                    return Response(status_code=204)
                 return JSONResponse(
                     status_code=200,
                     content={"models": _with_model_configuration_source(session_id, models)},
@@ -400,7 +403,7 @@ def register_model_option_routes(
                     extra={"session_id": session_id},
                 )
                 return JSONResponse(
-                    status_code=503,
+                    status_code=502,
                     content={
                         "error": "acp_model_options_failed",
                         "detail": _client_safe_error_detail(exc, context="acp model options"),

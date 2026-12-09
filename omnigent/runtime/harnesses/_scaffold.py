@@ -1305,7 +1305,7 @@ class HarnessApp:
         except Exception:
             _logger.warning("Reading live model options failed", exc_info=True)
             return _error_response(status.HTTP_502_BAD_GATEWAY, "model_options_failed")
-        return JSONResponse(payload if isinstance(payload, dict) else {"models": []})
+        return Response(status_code=204) if payload is None else JSONResponse(payload)
 
     async def _post_live_session_settings(
         self, conversation_id: str, request: Request

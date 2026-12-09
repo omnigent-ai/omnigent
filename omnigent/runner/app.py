@@ -9819,55 +9819,21 @@ def create_runner_app(
             return JSONResponse({"acp_active_effort": active_effort})
         return Response(status_code=204)
 
-    async def _acp_model_options(session_id: str) -> list[_JsonObject]:
-        if process_manager is None:
-            return []
-        client: httpx.AsyncClient | None = None
-        try:
-            client = await process_manager.get_client(session_id, "any")
-        except (NoLiveHarnessError, RuntimeError):
-            client = None
+    async def _acp_model_options(session_id: str) -> list[_JsonObject] | None:
+        client = process_manager.registered_client(session_id) if process_manager else None
         if client is None:
-            entry = await _resolve_session_spec_entry(session_id)
-            spec = _unwrap_resolved_spec(entry) if entry is not None else None
-            if spec is None:
-                return []
-            spec_workdir = _resolved_spec_workdir(entry)
-            spec = _spec_with_workdir_paths(spec, spec_workdir)
-            if spec is None:
-                return []
-            raw_harness = (
-                _session_harness_overrides.get(session_id)
-                or spec.executor.config.get("harness")
-                or spec.executor.type
-            )
-            if not is_acp_harness(raw_harness):
-                return []
-            spawn_env = _build_spawn_env_from_spec(
-                spec,
-                cast(str, raw_harness),
-                workdir=spec_workdir,
-                cwd=await _session_runtime_cwd(session_id),
-                model_override=await _fetch_session_model_override(session_id),
-                session_id=session_id,
-                resource_registry=resource_registry,
-            )
-            client = await process_manager.get_client(
-                session_id,
-                canonicalize_harness(raw_harness) or cast(str, raw_harness),
-                spawn_env,
-            )
+            return None
         resp = await client.get(
             f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/model-options",
             timeout=15.0,
         )
-        if resp.status_code == 404:
-            return []
+        if resp.status_code == 204:
+            return None
         resp.raise_for_status()
         payload = resp.json()
         raw_models = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(raw_models, list):
-            return []
+            raise ValueError("Malformed ACP model catalog")
         return [dict(item) for item in raw_models if isinstance(item, dict)]
 
     _compact_handlers: dict[str, Callable[[str], Coroutine[Any, Any, Response]]] = {

@@ -14,7 +14,6 @@ import { useSessionModelLabel } from "@/hooks/useSessionModelLabel";
 import { MODEL_PICKER_KEYS } from "@/hooks/useModelPickerHotkey";
 import { codexEffortLevelsForModel, findNativeModelOption } from "@/lib/codexNativeModels";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
-import { useQuery } from "@tanstack/react-query";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
@@ -150,16 +149,14 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   const currentConversationId = () => sessionId ?? useChatStore.getState().conversationId;
   // Store calls for the active conversation keep their exact arguments; a fixed session adds its id.
   const target: [] | [string] = sessionId === undefined ? [] : [sessionId];
-  useQuery({
-    queryKey: ["session-acp-model-options", conversationId],
-    queryFn: ({ signal }) => getSessionSlim(conversationId!, { listAcpModels: true, signal }),
-    enabled: Boolean(
-      conversationId && configOpen && modelPickerKind === "acp" && !inferenceConfigured,
-    ),
-    staleTime: 0,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-  });
+  useEffect(() => {
+    if (!conversationId || !configOpen || modelPickerKind !== "acp" || inferenceConfigured) return;
+    const controller = new AbortController();
+    void getSessionSlim(conversationId, { listAcpModels: true, signal: controller.signal }).catch(
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [conversationId, configOpen, modelPickerKind, inferenceConfigured]);
   const sessionHarness = useSessionField(sessionId, (state) => state.sessionHarness);
   const subAgentName = useSessionField(sessionId, (state) => state.subAgentName);
   const pendingModelChange = useSessionField(sessionId, (state) => state.pendingModelChange);

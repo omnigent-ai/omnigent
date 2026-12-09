@@ -62,7 +62,7 @@ from typing import Any, Protocol, TypeAlias
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
-from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp, _mcp_enabled
+from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
@@ -2133,31 +2133,17 @@ class AcpExecutor(Executor):
         return True
 
     async def live_model_options(self) -> _AcpJsonObject | None:
-        """Discover models & thought/reasoning effort levels from the ACP agent."""
-        async with self._control_lock:
-            if not self._catalog_probed and not self._config_models and not self._session_models:
-                if self._proc is None or self._proc.returncode is not None:
-                    await self._start_process()
-                await self._ensure_initialized()
-                had_session = self._session_id is not None
-                await self._ensure_session()
-                if not self._prompt_in_flight:
-                    await self._drain_stale_queue()
-                # If Omnigent MCP is enabled and turn 1 hasn't supplied builtin tools
-                # yet, discard this pre-turn session id (keeping the subprocess and
-                # discovered catalog) so turn 1's session/new includes mcpServers.
-                if (
-                    not had_session
-                    and not self._prompt_in_flight
-                    and self._config.omnigent_mcp
-                    and _mcp_enabled()
-                    and not self._omnigent_tools
-                ):
-                    self._session_id = None
-                    self._system_prompt_sent = False
-                    self._initial_model = None
-                    self._initial_effort = None
-            return self._build_model_options_payload()
+        """Read the catalog from the current handshake without waiting for a turn."""
+        if not self._catalog_probed:
+            return None
+        return self._build_model_options_payload()
+
+    async def probe_model_options(self) -> _AcpJsonObject:
+        """Discover a catalog using a disposable host-owned executor."""
+        await self._start_process()
+        await self._ensure_initialized()
+        await self._ensure_session()
+        return self._build_model_options_payload()
 
     async def apply_live_settings(
         self,

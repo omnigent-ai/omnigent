@@ -9946,7 +9946,7 @@ async def test_handle_model_options_probes_acp_slug_dedups_and_caches(
         def __init__(self, config: acp_executor.AcpAgentConfig, **_kwargs: object) -> None:
             self.config = config
 
-        async def live_model_options(self) -> dict[str, object]:
+        async def probe_model_options(self) -> dict[str, object]:
             assert self.config.env_unset == ("DENIED_EXAMPLE_KEY",)
             calls.append(self.config.command)
             probe_started.set()
@@ -10019,7 +10019,7 @@ async def test_handle_model_options_acp_probe_failure_does_not_poison_cache(
         def __init__(self, config: acp_executor.AcpAgentConfig, **_kwargs: object) -> None:
             self.config = config
 
-        async def live_model_options(self) -> dict[str, object]:
+        async def probe_model_options(self) -> dict[str, object]:
             nonlocal attempts
             attempts += 1
             if attempts == 1:

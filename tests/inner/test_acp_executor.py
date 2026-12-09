@@ -3245,10 +3245,10 @@ def test_build_model_options_payload_synthesizes_default_row_for_effort_only_age
 
 
 @pytest.mark.asyncio
-async def test_live_model_options_probes_and_resets_pre_turn_session_when_mcp_enabled(
+async def test_live_catalog_read_is_nonblocking_and_host_probe_discovers_models(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pre-turn probe discovers models/efforts then drops sessionId so Turn 1 sends mcpServers."""
+    """Only the disposable host probe may initialize an agent."""
     monkeypatch.delenv("OMNIGENT_ACP_MCP", raising=False)
     ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=True))
     ex._proc = Mock(returncode=None)
@@ -3280,17 +3280,16 @@ async def test_live_model_options_probes_and_resets_pre_turn_session_when_mcp_en
         }
 
     ex._rpc = fake_rpc  # type: ignore[assignment]
-    payload = await ex.live_model_options()
+    async with ex._control_lock:
+        assert await asyncio.wait_for(ex.live_model_options(), timeout=1) is None
+    ex._start_process.assert_not_awaited()
+    payload = await ex.probe_model_options()
 
     assert payload is not None
     assert [m["id"] for m in payload["models"]] == ["ag-pro", "ag-flash"]
     assert payload["active_model"] == "ag-pro"
     assert payload["active_effort"] == "medium"
-    # Pre-turn probe kept discovered options & process alive, but reset session_id
-    # so Turn 1 calls session/new with mcpServers attached.
-    assert ex._session_id is None
-    assert ex._initial_model is None
-    assert ex._initial_effort is None
+    assert await ex.live_model_options() == payload
     assert ex._catalog_probed is True
 
 

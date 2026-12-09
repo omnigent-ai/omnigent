@@ -15641,30 +15641,18 @@ async def _fetch_model_options(
             cached = _model_options_cache.get(session_id)
             if not list_acp_models:
                 return cached or []
-            if runner_client is None:
-                if cached:
-                    return cached
-                if conv.host_id is not None and session_id not in _model_options_inflight:
-                    probe_harness = (
-                        _resolve_acp_probe_harness_impl(
-                            conv,
-                            agent_store=agent_store,
-                            agent_cache=agent_cache,
-                            agent=agent,
-                        )
-                        or "acp"
-                    )
-                    task = asyncio.create_task(
-                        _load_model_options_from_host(session_id, conv.host_id, probe_harness)
-                    )
-                    _model_options_inflight[session_id] = task
 
-                    def _clear_acp_host_options_inflight(
-                        _task: asyncio.Task[None],
-                    ) -> None:
-                        _model_options_inflight.pop(session_id, None)
+            async def load_cold_catalog() -> None:
+                if conv.host_id is None or cached:
+                    return
+                probe_harness = _resolve_acp_probe_harness_impl(
+                    conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+                )
+                await _load_model_options_from_host(
+                    session_id, conv.host_id, probe_harness or "acp"
+                )
 
-                    task.add_done_callback(_clear_acp_host_options_inflight)
+            if runner_client is None and (conv.host_id is None or cached):
                 return cached or []
             if (
                 session_id in _acp_dynamic_options_probed
@@ -15673,18 +15661,25 @@ async def _fetch_model_options(
                 return cached or []
             if session_id not in _model_options_inflight:
                 task = asyncio.create_task(
-                    _load_model_options(
+                    load_cold_catalog()
+                    if runner_client is None
+                    else _load_model_options(
                         runner_client,
                         session_id,
                         f"/v1/sessions/{session_id}/model-options",
-                        empty_is_authoritative=True,
+                        acp=True,
+                        on_cold=load_cold_catalog,
                         timeout_s=20.0,
                     )
                 )
                 _model_options_inflight[session_id] = task
 
-                def _clear_acp_options_inflight(_task: asyncio.Task[None]) -> None:
+                def _clear_acp_options_inflight(task: asyncio.Task[None]) -> None:
                     _model_options_inflight.pop(session_id, None)
+                    if not task.cancelled() and (error := task.exception()) is not None:
+                        _logger.warning(
+                            "ACP catalog unavailable for %s", session_id, exc_info=error
+                        )
 
                 task.add_done_callback(_clear_acp_options_inflight)
             return cached or []

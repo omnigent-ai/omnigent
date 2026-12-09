@@ -1264,8 +1264,7 @@ class ExecutorAdapter(HarnessApp):
 
     async def live_model_options(self) -> dict[str, Any] | None:
         """Query the inner executor's discovered model and effort options."""
-        executor = self._ensure_executor()
-        return await executor.live_model_options()
+        return await self._executor.live_model_options() if self._executor is not None else None
 
     async def apply_live_settings(
         self,
