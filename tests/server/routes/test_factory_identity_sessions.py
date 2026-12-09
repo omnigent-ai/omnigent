@@ -4639,6 +4639,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "crash-replicas",
         "exit-budget",
         "exit-budget-off",
+        "exit-budget-short-off",
         "revoke-during-adoption",
         "deferred-http-gate",
         "deferred-http-pending",
@@ -5532,7 +5533,7 @@ async def test_factory_role_keepalive_gates(
             assert resumed.status_code == 200, resumed.text
             assert resumed.json()["session_id"] != original
             return
-        if gate in ("crash-backoff", "crash-replicas", "exit-budget", "exit-budget-off"):
+        if gate in ("crash-backoff", "crash-replicas") or gate.startswith("exit-budget"):
             clock = [0.0]
             monkeypatch.setattr(factory, "_monotonic", lambda: clock[0])
             factory.wake_role_sessions(pid)
@@ -5631,7 +5632,8 @@ async def test_factory_role_keepalive_gates(
                     session_prefix = uuid.uuid4().hex[:24]
                     other_host = uuid.uuid4().hex
                     rows, ancestors = [], []
-                    for index in range(48):
+                    short_page = gate == "exit-budget-short-off"
+                    for index in range(3 if short_page else 48):
                         parent = None
                         if 2 <= index < 47:
                             if index == 3:
@@ -5710,12 +5712,16 @@ async def test_factory_role_keepalive_gates(
                         )
                     finally:
                         sa.event.remove(engine, "before_cursor_execute", record_exit_queries)
-                    assert len(queries) == 3 * 2 + 1, queries
-                    assert (
-                        sum("FROM omnigent_conversation_metadata" in sql for sql in queries) == 3
+                    assert len(queries) == (3 if short_page else 3 * 2 + 1), queries
+                    assert sum(
+                        "FROM omnigent_conversation_metadata" in sql for sql in queries
+                    ) == (1 if short_page else 3)
+                    assert sum("FROM conversations" in sql for sql in queries) == (
+                        1 if short_page else 2
                     )
-                    assert sum("FROM conversations" in sql for sql in queries) == 2
-                    assert sum("FROM conversation_labels" in sql for sql in queries) == 2
+                    assert sum("FROM conversation_labels" in sql for sql in queries) == (
+                        1 if short_page else 2
+                    )
                     assert len(ancestor_queries) == (0 if gate.endswith("-off") else 17 * 3)
                     expected_crashes = (
                         {}

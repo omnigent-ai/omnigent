@@ -6049,6 +6049,8 @@ def create_app(
                         ):
                             app.state.factory.role_session_ended(conv, crashed=True)
                 after = page[-1].id
+                if len(page) < _RUNNER_EXIT_BATCH_SIZE:
+                    break
         except Exception:
             # Never lose the crash event to a failed session lookup.
             log_runner_exited(host_id, runner_id, error)
