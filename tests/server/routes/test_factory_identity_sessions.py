@@ -2002,6 +2002,7 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
         "capped",
         "revoked-start",
         "revoked-stop",
+        "manager-default-agent",
     ],
 )
 async def test_lead_lifecycle_actor_grid(
@@ -2017,7 +2018,10 @@ async def test_lead_lifecycle_actor_grid(
     host_id = _online_host(app, monkeypatch)
     projects = SqlAlchemyProjectStore(db_uri)
     project = projects.get(project_id, user_id=ALICE)
-    projects.update(project_id, config={**project.config, "host_id": host_id}, user_id=ALICE)
+    config = {**project.config, "host_id": host_id}
+    if actor == "manager-default-agent":
+        config.pop("agent_id")
+    projects.update(project_id, config=config, user_id=ALICE)
     _use_role_form(client, form)
     _share(
         db_uri, project_id, {"editor": LEVEL_EDIT, "viewer": LEVEL_READ}.get(actor, LEVEL_MANAGE)
@@ -2035,7 +2039,8 @@ async def test_lead_lifecycle_actor_grid(
         headers = _from_agent(db_uri, BOB)
     headers = {**headers, "X-Omnigent-Browser-Agent-Tools": "on"}
     url = f"/v1/projects/{project_id}/identities/orchestrator/session"
-    allowed = actor in {"owner", "manager"}
+    manager = actor in {"manager", "manager-default-agent"}
+    allowed = actor == "owner" or manager
     expected = 200 if allowed else 404 if actor == "revoked" else 403
     store = app.state.factory.conversation_store
     if actor in {"revoked-start", "revoked-stop"}:
@@ -2086,15 +2091,11 @@ async def test_lead_lifecycle_actor_grid(
         assert store.get_session_owner(session_id, owner_only=True) == ALICE
         assert (session.host_id, session.agent_id, session.workspace) == (
             host_id,
-            PROJECT_AGENT_ID,
+            NATIVE_AGENT_ID if actor == "manager-default-agent" else PROJECT_AGENT_ID,
             "/work/p",
         )
-        assert session.labels.get(FACTORY_STARTED_BY_LABEL_KEY) == (
-            BOB if actor == "manager" else None
-        )
-        assert session.labels.get("omnigent.browser_agent_tools") == (
-            None if actor == "manager" else "on"
-        )
+        assert session.labels.get(FACTORY_STARTED_BY_LABEL_KEY) == (BOB if manager else None)
+        assert session.labels.get("omnigent.browser_agent_tools") == (None if manager else "on")
         resumed = await client.post(url, headers=headers)
         assert resumed.json() == {**response.json(), "created": False}
         if phase == "start":
@@ -2107,17 +2108,15 @@ async def test_lead_lifecycle_actor_grid(
     assert stopped.status_code == expected, stopped.text
     session = store.get_conversation(session_id)
     assert session.archived is allowed
-    assert session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY) == (
-        BOB if actor == "manager" else None
-    )
+    assert session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY) == (BOB if manager else None)
     if allowed:
         roster = (
             await client.get(f"/v1/projects/{project_id}/identities", headers=headers)
         ).json()["data"]
         lead = next(item for item in roster if item["is_lead"])
         assert lead["active_session_id"] is None
-        assert lead.get("session_stopped_by") == (BOB if actor == "manager" else None)
-    if actor == "manager":
+        assert lead.get("session_stopped_by") == (BOB if manager else None)
+    if manager:
         owner_roster = (
             await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
         ).json()["data"]
