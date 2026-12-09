@@ -195,7 +195,7 @@ async def test_opted_in_server_instructions_reach_harness_sanitised(
         "## MCP server routing guidance"
     )
     assert "<!-- mcp:pipeshub -->\n### PipesHub MCP" in instructions
-    assert "Prefer pipeshub_chat for Q&A." in instructions
+    assert "Prefer pipeshub_chat for Q&amp;A." in instructions
     # The attempt to close the wrapper and open a top-level section is inert.
     assert instructions.count(f"</{MCP_INSTRUCTIONS_TAG}>") == 1
     assert f"&lt;/{MCP_INSTRUCTIONS_TAG}&gt;" in instructions
@@ -248,7 +248,7 @@ async def test_failed_refresh_after_spec_change_drops_previous_server_instructio
 
     bodies = await _run_turns(spec, turns=2, before_turn=_swap_servers_and_break_refresh)
 
-    assert "Prefer pipeshub_chat for Q&A." in bodies[0]["instructions"]
+    assert "Prefer pipeshub_chat for Q&amp;A." in bodies[0]["instructions"]
     second = bodies[1].get("instructions") or ""
     assert _AGENT_INSTRUCTIONS in second
     assert "MCP server routing guidance" not in second

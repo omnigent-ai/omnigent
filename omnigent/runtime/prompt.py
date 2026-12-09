@@ -36,6 +36,7 @@ _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
 _MCP_HEADING_MAX = 80
 MCP_INSTRUCTIONS_PER_SERVER_MAX = 4096
 MCP_INSTRUCTIONS_TOTAL_MAX = 16384
+_MCP_TRUNCATED_MARKER = "\n…[truncated]"
 _MCP_MARKER_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 # Tag wrapping each server's body. ``<``/``>`` in the body are escaped, so a
 # server cannot close this tag or forge a provenance marker.
@@ -80,8 +81,8 @@ def _strip_invisible(text: str) -> str:
 
 
 def _escape_angle_brackets(text: str) -> str:
-    """Escape ``<``/``>`` so untrusted text cannot open or close markup."""
-    return text.replace("<", "&lt;").replace(">", "&gt;")
+    """Escape ``&``/``<``/``>`` so untrusted text cannot open, close or spell markup."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _sanitize_mcp_heading(name: str) -> str:
@@ -120,12 +121,16 @@ def _mcp_marker_name(config_name: str) -> str:
 
 
 def _truncate_mcp_body(text: str, limit: int) -> str:
-    """Cap a server's instruction body, marking truncation when it overflows."""
-    if limit <= 0:
-        return "…[truncated]"
+    """Cap a body at ``limit`` characters, truncation marker included.
+
+    Returns ``""`` when ``limit`` cannot hold any text plus the marker.
+    """
     if len(text) <= limit:
         return text
-    return text[:limit].rstrip() + "\n…[truncated]"
+    keep = limit - len(_MCP_TRUNCATED_MARKER)
+    if keep <= 0:
+        return ""
+    return text[:keep].rstrip() + _MCP_TRUNCATED_MARKER
 
 
 def format_mcp_routing_guidance(
@@ -160,6 +165,8 @@ def format_mcp_routing_guidance(
         if not body:
             continue
         body = _truncate_mcp_body(body, min(MCP_INSTRUCTIONS_PER_SERVER_MAX, remaining))
+        if not body:
+            break
         remaining -= len(body)
         heading = _sanitize_mcp_heading(labels.get(config_name) or config_name)
         marker = _mcp_marker_name(config_name)
