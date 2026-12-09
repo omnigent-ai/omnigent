@@ -2,12 +2,12 @@
 // read under the viewer's own access reports it (unavailable when it can't be read),
 // and a way into its chat.
 
-import { useContext, useEffect, useMemo, useRef } from "react";
+import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, ChevronRightIcon } from "lucide-react";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
-import { fetchConversationById } from "@/hooks/useOpenSessionRow";
+import { fetchConversationById, sessionReadSucceeded } from "@/hooks/useOpenSessionRow";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
 import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
@@ -72,7 +72,7 @@ export function useTicketSessionRow(sessionId: string | null) {
       sessionId !== null &&
       streamedIds.has(sessionId) &&
       sessionQuery.state.data &&
-      sessionQuery.state.dataUpdatedAt > 0 &&
+      sessionReadSucceeded(queryClient, sessionId) &&
       !sessionDenied(sessionQuery.state.data, sessionQuery.state.error)
         ? false
         : SESSION_STATUS_REFRESH_MS,
@@ -92,8 +92,21 @@ function sessionDenied(row: unknown, error: unknown): boolean {
  * A list row used as initial data is stale until that read succeeds.
  */
 export function useSessionReadable(sessionId: string | null): boolean {
-  const { query, denied } = useTicketSessionRow(sessionId);
-  return Boolean(query.data) && query.dataUpdatedAt > 0 && !denied;
+  const queryClient = useQueryClient();
+  const { query } = useTicketSessionRow(sessionId);
+  const readable = useSyncExternalStore(
+    (notify) =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (
+          event.query.queryKey[0] === "conversation-backfill" &&
+          event.query.queryKey[1] === sessionId
+        )
+          notify();
+      }),
+    () => sessionReadSucceeded(queryClient, sessionId),
+    () => false,
+  );
+  return readable && Boolean(query.data);
 }
 
 /** One card on a ticket: a session, the role it works as, and what it did here. */

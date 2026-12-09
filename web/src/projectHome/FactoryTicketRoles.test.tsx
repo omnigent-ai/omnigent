@@ -1,10 +1,12 @@
-// Guards card freshness, late-frame sidebar isolation, and legitimate session discovery.
-import { act, cleanup, render, screen } from "@testing-library/react";
+// Guards card freshness, late-frame isolation, and read denials across optimistic cache writes.
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
-import { fetchConversationsPage } from "@/hooks/useConversations";
+import { fetchConversationsPage, useSetConversationMuted } from "@/hooks/useConversations";
+import { clearSessionMuteState, MUTED_LABEL_KEY } from "@/lib/sessionMute";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import {
   clearRecentlyCreated,
@@ -12,6 +14,7 @@ import {
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
 import { FactoryTicketRoles, useSessionReadable } from "./FactoryTicketRoles";
+import { TicketMarkdown } from "./FactoryTicketMarkdown";
 
 // Only the browser transport is replaced; the socket, cache and components run together.
 class CardSocket {
@@ -52,6 +55,7 @@ afterEach(() => {
   cleanup();
   sessionUpdatesSocket.stop();
   clearRecentlyCreated();
+  clearSessionMuteState();
   CardSocket.instances = [];
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -337,3 +341,105 @@ it.each(["list", "discovery"] as const)(
   "isolates queued card frames after unmount and permits a legitimate %s insert",
   (source) => cardSocketJourney(false, source),
 );
+
+// A shared cache write clears query errors, which can silently undo a denied GET.
+it("keeps file context denied through optimistic mute and rollback until a GET succeeds", async () => {
+  const id = "denied-session";
+  const row = { id, object: "conversation", title: "Cached session", created_at: 1, labels: {} };
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = ["conversation-backfill", id];
+  client.setQueryData(key, row, { updatedAt: 0 });
+  client.setQueryData(["conversations", "", false], {
+    pages: [{ data: [row], has_more: false }],
+    pageParams: [undefined],
+  });
+  let readable = true;
+  let finishMute!: (response: Response) => void;
+  vi.stubGlobal("fetch", async (input: string | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (init?.method === "PATCH") {
+      return new Promise<Response>((resolve) => {
+        finishMute = resolve;
+      });
+    }
+    if (url.pathname === `/v1/sessions/${id}`) {
+      return new Response(JSON.stringify(readable ? row : { detail: "Forbidden" }), {
+        status: readable ? 200 : 403,
+      });
+    }
+    if (url.pathname.includes("/resources/environments/")) {
+      return new Response(
+        JSON.stringify(
+          url.pathname.endsWith("/filesystem")
+            ? {
+                object: "list",
+                base: "/workspace",
+                data: [{ id: "login.py", name: "login.py", path: "login.py", type: "file" }],
+                has_more: false,
+              }
+            : { metadata: { root: "/workspace", home: "/home/demo" } },
+        ),
+      );
+    }
+    return new Response("{}");
+  });
+  function PanelFileContext() {
+    const canRead = useSessionReadable(id);
+    const mute = useSetConversationMuted();
+    const location = useLocation();
+    return (
+      <>
+        <output aria-label="Session readable">{String(canRead)}</output>
+        <output aria-label="Mute status">{mute.status}</output>
+        <output aria-label="Location">{location.pathname + location.search}</output>
+        <button type="button" onClick={() => mute.mutate({ id, muted: true })}>
+          Mute
+        </button>
+        <TicketMarkdown sessionId={canRead ? id : null}>
+          {"[Implementation](/workspace/login.py)"}
+        </TicketMarkdown>
+      </>
+    );
+  }
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <TooltipProvider>
+          <PanelFileContext />
+        </TooltipProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("button", { name: "Implementation" });
+  readable = false;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: key });
+  });
+  await waitFor(() => expect(client.getQueryState(key)?.error?.message).toMatch(/^403/));
+  expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  fireEvent.click(screen.getByRole("button", { name: "Mute" }));
+  await waitFor(() => expect(screen.getByLabelText("Mute status")).toHaveTextContent("pending"));
+  expect(
+    client.getQueryData<{ labels: Record<string, string> }>(key)?.labels[MUTED_LABEL_KEY],
+  ).toBe("1");
+  expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  expect.soft(screen.queryByRole("button", { name: "Implementation" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Implementation"));
+  expect.soft(screen.getByLabelText("Location")).toHaveTextContent(/^\/$/);
+  await act(async () => finishMute(new Response("{}", { status: 500 })));
+  await waitFor(() => expect(screen.getByLabelText("Mute status")).toHaveTextContent("error"));
+  expect(
+    client.getQueryData<{ labels: Record<string, string> }>(key)?.labels[MUTED_LABEL_KEY],
+  ).toBeUndefined();
+  expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  expect.soft(screen.queryByRole("button", { name: "Implementation" })).not.toBeInTheDocument();
+  readable = true;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: key });
+  });
+  expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+  fireEvent.click(await screen.findByRole("button", { name: "Implementation" }));
+  expect(screen.getByLabelText("Location")).toHaveTextContent("/c/denied-session?file=login.py");
+  view.unmount();
+  client.clear();
+});

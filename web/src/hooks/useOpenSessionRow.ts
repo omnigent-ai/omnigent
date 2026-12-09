@@ -9,6 +9,16 @@ import { isOwnerLevel } from "@/lib/permissionsApi";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import { findCachedListRow, LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
 
+// Only GET outcomes establish readability; optimistic row writes cannot change it.
+const sessionReadOutcomes = new WeakMap<object, boolean>();
+
+export function sessionReadSucceeded(queryClient: QueryClient, id: string | null): boolean {
+  const query = queryClient
+    .getQueryCache()
+    .find({ queryKey: ["conversation-backfill", id], exact: true });
+  return query !== undefined && sessionReadOutcomes.get(query) === true;
+}
+
 /**
  * Fetch a single session as a sidebar-shaped ``Conversation`` object.
  *
@@ -21,12 +31,17 @@ export async function fetchConversationById(
   id: string,
   queryClient?: QueryClient,
 ): Promise<Conversation | null> {
+  const query = queryClient
+    ?.getQueryCache()
+    .find({ queryKey: ["conversation-backfill", id], exact: true });
   const params = new URLSearchParams({ include_items: "false", include_usage: "false" });
   const readMarker = muteReadMarker();
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}?${params}`);
+  if (query && [401, 403, 404].includes(res.status)) sessionReadOutcomes.set(query, false);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const wire = await res.json();
+  if (query) sessionReadOutcomes.set(query, true);
   // This row can be the only way the session enters client state, and
   // session-scoped requests key their replica off the host map.
   setSessionHost(wire.id, sessionRoutingHostId(wire.host_id, wire.labels));
