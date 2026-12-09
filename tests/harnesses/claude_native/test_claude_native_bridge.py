@@ -19160,6 +19160,7 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
         ({"timeout": 0}, 300.0),
         ({"timeout": True}, 300.0),
         ({"timeout": "900"}, 300.0),
+        ({"timeout": 99999}, 1800.0),
     ],
 )
 def test_tool_call_timeout_follows_requested_timeout(
@@ -19170,10 +19171,10 @@ def test_tool_call_timeout_follows_requested_timeout(
 
 
 @pytest.mark.asyncio
-async def test_run_relay_tool_timeout_error_names_tool_and_duration(
+async def test_budget_follows_requested_timeout(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A relay timeout yields a readable error, not an empty exception message."""
+    """A relay timeout yields with budget needs to follow the requested timeout."""
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_MAX_TIMEOUT_S", 1.0)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_MARGIN_S", 0.0)
@@ -19187,7 +19188,7 @@ async def test_run_relay_tool_timeout_error_names_tool_and_duration(
         claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {}
     )
     extended = await asyncio.to_thread(
-            claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.5}
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.5}
     )
 
     assert default["isError"]

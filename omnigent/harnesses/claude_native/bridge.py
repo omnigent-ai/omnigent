@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -333,12 +332,9 @@ _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
 )
-# Timeout for the bridge's POST to the active-turn relay server. This is the
-# OUTER hop: it waits for the relay handler's entire dispatch, which itself
-# fans out to the Omnigent policy server and back. It MUST exceed the inner
-# ceiling so the inner handler times out first and returns a clean MCP error
-# over HTTP 200.
-_TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_MAX_TIMEOUT_S + 30.0
+# Socket inactivity budget. Whitespace heartbeats keep approval waits alive;
+# the relay separately enforces active execution time and cancels disconnected calls.
+_TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_TIMEOUT_S + 30.0
 
 
 def _tool_call_timeout_s(arguments: _JsonObject) -> float:
