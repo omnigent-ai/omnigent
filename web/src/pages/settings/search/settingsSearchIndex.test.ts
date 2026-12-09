@@ -270,6 +270,7 @@ describe("availability", () => {
     ["browser-agent-tools", "inAppBrowser"],
     ["open-in-desktop-app", "desktopAppHandoff"],
     ["project-kanban-board", "projectKanban"],
+    ["project-kanban-nested-cards", "projectKanban"],
     ["session-title-instructions", "sessionTitleInstructions"],
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
