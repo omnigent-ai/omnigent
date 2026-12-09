@@ -2623,6 +2623,73 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     assert not startup._runner_workers
 
 
+@pytest.mark.parametrize(
+    ("session_count", "busy_page"),
+    [(33, None), (33, "first"), (5, None)],
+    ids=["idle_two_pages", "busy_first_page", "idle_one_page"],
+)
+async def test_host_recovery_backs_off_per_scan_not_per_page(
+    startup_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    session_count: int,
+    busy_page: str | None,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server import startup_inputs
+
+    env = startup_env
+    startup = env.app.state.startup_inputs
+    host_id = uuid4().hex
+    connection = SimpleNamespace(registered_with_managed_token=True)
+    hosts = Mock()
+    hosts.get.return_value = connection
+    session_ids = [f"{index:032x}" for index in range(session_count)]
+    first_page = session_ids[:32]
+    completed_scans = 0
+    timeouts: list[float] = []
+
+    def read_page(requested_host: str, *, after: str | None) -> list[str]:
+        nonlocal completed_scans
+        assert requested_host == host_id
+        page = first_page if after is None else session_ids[32:]
+        if after is not None:
+            assert after == first_page[-1]
+        if len(page) < 32:
+            completed_scans += 1
+        return page
+
+    async def recover(_app: Any, session_id: str, _connection: Any, **_: Any) -> bool:
+        # Only the first scan finds work, and only on its first page.
+        return busy_page == "first" and completed_scans == 0 and session_id == first_page[0]
+
+    async def wait_for(awaitable: Any, *, timeout: float) -> None:
+        awaitable.close()
+        timeouts.append(timeout)
+        if completed_scans == 8:
+            hosts.get.return_value = None
+        raise TimeoutError
+
+    monkeypatch.setattr(startup_inputs, "_feature_enabled", lambda *_: True)
+    monkeypatch.setattr(startup, "hosts", hosts)
+    monkeypatch.setattr(env.conv_store, "list_host_conversation_ids", read_page)
+    monkeypatch.setattr(startup, "_recover_session", recover)
+    monkeypatch.setattr(
+        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait_for": wait_for})
+    )
+    startup.host_changed(env.app, host_id)
+    [(_, worker, _)] = startup._workers.values()
+    await asyncio.wait_for(worker, timeout=5)
+
+    idle_delays = [0.5, 1, 2, 4, 8, 16, 30, 30]
+    if busy_page:
+        idle_delays = [0.25, 0.5, 1, 2, 4, 8, 16, 30]
+    # A scan that spans two pages waits a short fixed gap between them.
+    per_scan = [[0.25, idle] if session_count > 32 else [idle] for idle in idle_delays]
+    assert timeouts == [timeout for scan in per_scan for timeout in scan]
+    assert not startup._workers
+
+
 async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:
     env = startup_env
     host_id = uuid4().hex
