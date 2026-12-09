@@ -369,13 +369,23 @@ describe("sessionCodeHostLinks", () => {
       branchUrl: "https://github.com/someone/app/tree/feat/x",
     },
     {
-      case: "an open PR from a host without the source repository",
+      case: "an open PR whose host doesn't name its source repository",
       pullRequest: { state: "OPEN", head_ref: "feat/x" },
-      branchUrl: `${UPSTREAM}/tree/feat/x`,
+      branchUrl: null,
     },
     {
       case: "an open PR whose fork is gone",
       pullRequest: { ...openPr, head_repository_url: null },
+      branchUrl: null,
+    },
+    {
+      case: "an open PR whose source is on another host",
+      pullRequest: { ...openPr, head_repository_url: "https://code.example.com/someone/app" },
+      branchUrl: null,
+    },
+    {
+      case: "an open PR whose source isn't a bare repository",
+      pullRequest: { ...openPr, head_repository_url: `${UPSTREAM}?tab=code` },
       branchUrl: null,
     },
     {
@@ -405,13 +415,10 @@ describe("sessionCodeHostLinks", () => {
     },
     { provider: "gitlab", checkoutRepository: { name_with_owner: "acme/app" }, repoUrl: null },
     { provider: "github", checkoutRepository: null, repoUrl: null },
-  ])("without a PR, links a $provider checkout's repository and branch", (input) => {
+  ])("without a PR, links a $provider checkout's repository but not its branch", (input) => {
     expect(
       sessionCodeHostLinks({ ...input, pullRequestUrl: null, pullRequest: null, branch: "feat/x" }),
-    ).toEqual({
-      repoUrl: input.repoUrl,
-      branchUrl: input.repoUrl && `${input.repoUrl}/tree/feat/x`,
-    });
+    ).toEqual({ repoUrl: input.repoUrl, branchUrl: null });
   });
 });
 

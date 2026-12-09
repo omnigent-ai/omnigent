@@ -2,6 +2,7 @@
 
 import type { FileDiffMetadata } from "@pierre/diffs";
 import type { PullRequest, PullRequestChangedFile, PullRequestRepo } from "@/hooks/usePullRequests";
+import { sourceRepository } from "@/shell/fileCommands/codeHostFileLink";
 
 /** Files whose path or previous path contains `query`, ignoring case and slash direction. */
 export function filterChangedPaths(
@@ -214,12 +215,20 @@ export function repositoryBranchUrl(
   return page ? `${repoUrl}${page(branch)}` : null;
 }
 
+function hostnameOf(url: string): string | null {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Where a session's repository and branch open on the code host, or null where that's unknown.
  * The repository is its PR's, else the checkout's GitHub repository. The branch links only where
- * it's known to exist under the name shown: an open PR's head, in its source repository (a fork's
- * for a fork PR), or, with no PR, in the checkout's. A merged or closed PR, a PR whose head is
- * another branch, or one known only by its URL leaves it unlinked.
+ * its host confirms it under the name shown: an open PR's head, in the source repository the host
+ * names on the PR's own host (a fork's for a fork PR). A local branch with no PR may never have
+ * been pushed, and a merged or closed PR's branch is usually deleted, so those stay unlinked.
  */
 export function sessionCodeHostLinks({
   provider,
@@ -231,7 +240,7 @@ export function sessionCodeHostLinks({
   provider: string | null;
   /** The session's PR, read or not. */
   pullRequestUrl: string | null;
-  /** That PR as its code host reported it; null until read. */
+  /** That PR as its code host reported it, with the state the card shows; null until read. */
   pullRequest: Pick<PullRequest, "state" | "head_ref" | "head_repository_url"> | null;
   checkoutRepository: PullRequestRepo | null | undefined;
   branch: string | null;
@@ -241,21 +250,18 @@ export function sessionCodeHostLinks({
     (provider === "github" && checkoutRepository?.name_with_owner
       ? `https://${checkoutRepository.host ?? "github.com"}/${checkoutRepository.name_with_owner}`
       : null);
-  let branchRepoUrl: string | null = null;
-  if (pullRequest) {
-    if (pullRequest.state.toUpperCase() === "OPEN" && pullRequest.head_ref === branch) {
-      // A host that predates the field means the PR's own repository.
-      branchRepoUrl =
-        pullRequest.head_repository_url === undefined ? repoUrl : pullRequest.head_repository_url;
-    }
-  } else if (!pullRequestUrl) {
-    branchRepoUrl = repoUrl;
-  }
-  return {
-    repoUrl,
-    branchUrl:
-      branchRepoUrl && branch ? repositoryBranchUrl(provider, branchRepoUrl, branch) : null,
-  };
+  const host = pullRequestUrl ? hostnameOf(pullRequestUrl) : null;
+  const openHead = pullRequest?.state.toUpperCase() === "OPEN" && pullRequest.head_ref === branch;
+  // A source repository the host doesn't name isn't known: its main PR read leaves it out.
+  const source =
+    openHead && host && pullRequest.head_repository_url !== undefined
+      ? sourceRepository(pullRequest.head_repository_url, host)
+      : null;
+  const branchUrl =
+    source && typeof source === "object" && branch
+      ? repositoryBranchUrl(provider, `https://${host}/${source.owner}/${source.repo}`, branch)
+      : null;
+  return { repoUrl, branchUrl };
 }
 
 function patchFileStatus(

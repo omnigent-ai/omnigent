@@ -6055,18 +6055,7 @@ describe("Sidebar view options", () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("onboarding-flow"));
   });
 
-  it.each([
-    {
-      reason: "the PR's head is another branch",
-      pr: { head_ref: "feature/remote" },
-      prHref: "https://github.com/omnigent-ai/omnigent/pull/419",
-    },
-    {
-      reason: "the host sends script URLs",
-      pr: { url: "javascript:alert(1)", head_repository_url: "javascript:alert(2)" },
-      prHref: null,
-    },
-  ])("keeps the branch plain when $reason", async ({ pr, prHref }) => {
+  it("keeps the PR and branch plain when the host sends script URLs", async () => {
     usePullRequestInfoMock.mockReturnValue({
       data: {
         object: "session.github.info",
@@ -6077,10 +6066,9 @@ describe("Sidebar view options", () => {
         pr: {
           number: 419,
           state: "OPEN",
-          url: "https://github.com/omnigent-ai/omnigent/pull/419",
+          url: "javascript:alert(1)",
           head_ref: "onboarding-flow",
-          head_repository_url: "https://github.com/omnigent-ai/omnigent",
-          ...pr,
+          head_repository_url: "javascript:alert(2)",
         },
       },
     });
@@ -6091,9 +6079,7 @@ describe("Sidebar view options", () => {
     const branchRow = await screen.findByTestId("session-tooltip-branch");
     expect(branchRow).toHaveTextContent("onboarding-flow");
     expect(within(branchRow).queryByRole("link")).toBeNull();
-    const prLink = within(screen.getByTestId("session-tooltip-pr")).queryByRole("link");
-    if (prHref) expect(prLink).toHaveAttribute("href", prHref);
-    else expect(prLink).toBeNull();
+    expect(within(screen.getByTestId("session-tooltip-pr")).queryByRole("link")).toBeNull();
   });
 
   it.each([
@@ -6267,6 +6253,7 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "OPEN",
       expected: "Merged",
+      branchLinked: false,
     },
     {
       storedNumber: 420,
@@ -6274,6 +6261,7 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "OPEN",
       expected: "Ready to merge",
+      branchLinked: true,
     },
     {
       storedNumber: 419,
@@ -6281,6 +6269,7 @@ describe("Sidebar view options", () => {
       storedDraft: true,
       liveState: "OPEN",
       expected: "Draft",
+      branchLinked: true,
     },
     {
       storedNumber: 419,
@@ -6288,22 +6277,26 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "CLOSED",
       expected: "Open",
+      branchLinked: true,
     },
   ])(
     "uses a newer stored lifecycle only for the same PR: $storedNumber",
-    async ({ storedNumber, storedState, storedDraft, liveState, expected }) => {
+    async ({ storedNumber, storedState, storedDraft, liveState, expected, branchLinked }) => {
       const now = Date.now();
       usePullRequestInfoMock.mockReturnValue({
         dataUpdatedAt: now - 10_000,
         data: {
           object: "session.github.info",
           available: true,
+          branch: "fix/x",
           pr: {
             url: "https://github.com/omnigent-ai/omnigent/pull/419",
             number: 419,
             state: liveState,
             is_draft: false,
             merge_state_status: "CLEAN",
+            head_ref: "fix/x",
+            head_repository_url: "https://github.com/omnigent-ai/omnigent",
           },
         },
       });
@@ -6329,6 +6322,16 @@ describe("Sidebar view options", () => {
       expect(await screen.findByTestId("session-tooltip-pr")).toHaveTextContent(
         `PR#419 · ${expected}`,
       );
+      // The branch links only while the lifecycle shown is open; a merged PR's may be deleted.
+      const branchLink = within(screen.getByTestId("session-tooltip-branch")).queryByRole("link");
+      if (branchLinked) {
+        expect(branchLink).toHaveAttribute(
+          "href",
+          "https://github.com/omnigent-ai/omnigent/tree/fix/x",
+        );
+      } else {
+        expect(branchLink).toBeNull();
+      }
     },
   );
 

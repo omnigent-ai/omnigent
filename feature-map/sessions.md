@@ -1186,8 +1186,8 @@ its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
 minutes old. Its repo, PR number and branch link to their pages on the code host:
-the branch only where it's known to exist (an open PR's head, in a fork PR's fork, or
-the checkout's branch without a PR), and a button beside it copies its name; see
+the branch only as an open PR's head in the source repository its host names (a fork
+PR's fork), and a button beside it copies its name; see
 `sidebar-flyout-link-click` in `pull-request-conversations.md` for the PR link's
 click. With the flag off, the funnel sits on the Sessions header and
 offers Owner and Archived only.

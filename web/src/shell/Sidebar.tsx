@@ -6661,7 +6661,8 @@ function SessionTooltipDetails({
   const { repoUrl, branchUrl } = sessionCodeHostLinks({
     provider,
     pullRequestUrl: prUrl,
-    pullRequest: pr,
+    // The lifecycle the card shows: a newer stored merge means the branch may be gone.
+    pullRequest: pr && storedIsNewer ? { ...pr, state: stored?.state ?? pr.state } : pr,
     checkoutRepository: github?.repo,
     branch,
   });
