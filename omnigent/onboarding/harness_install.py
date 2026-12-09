@@ -232,7 +232,8 @@ def genie_workspace() -> tuple[str | None, str | None]:
     """Return the workspace host and Databricks CLI profile genie's onboarding chose.
 
     :returns: ``(host, profile)``, e.g. ``("https://workspace.example.com",
-        "DEFAULT")``; either is ``None`` when the config doesn't name it.
+        "DEFAULT")``; either is ``None`` when the config doesn't name it or
+        its URL is malformed.
     """
     config = _genie_config()
     providers = config.get("model_providers")
@@ -242,8 +243,11 @@ def genie_workspace() -> tuple[str | None, str | None]:
     base_url = provider.get("base_url")
     host = None
     if isinstance(base_url, str):
-        parsed = urlparse(base_url)
-        host = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else None
+        try:
+            parsed = urlparse(base_url)
+        except ValueError:
+            parsed = None
+        host = f"{parsed.scheme}://{parsed.netloc}" if parsed and parsed.netloc else None
     auth = provider.get("auth")
     args = auth.get("args") if isinstance(auth, dict) else None
     profile = None

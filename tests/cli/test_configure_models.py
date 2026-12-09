@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -2266,16 +2267,35 @@ def test_overview_dispatches_to_correct_manager(
     assert called == [manager_attr]
 
 
+# Genie's onboarded config with a base_url urlparse rejects ("Invalid IPv6 URL").
+_GENIE_CONFIG_WITH_MALFORMED_URL = """model_provider = "databricks"
+
+[model_providers.databricks]
+base_url = "https://["
+
+[model_providers.databricks.auth]
+args = ["auth", "token", "--profile", "work"]
+"""
+
+
 @pytest.mark.parametrize(
-    ("installed", "onboarded", "status"),
+    ("installed", "onboarded", "genie_config", "status"),
     [
-        (False, False, "✗ Not installed"),
-        (True, False, "✗ Not signed in"),
-        (True, True, "✓ Signed in (work)"),
+        (False, False, None, "✗ Not installed"),
+        (True, False, None, "✗ Not signed in"),
+        (True, True, None, "✓ Signed in (work)"),
+        # A real config whose URL can't be parsed still lists every row.
+        (True, None, _GENIE_CONFIG_WITH_MALFORMED_URL, "✓ Signed in (work)"),
     ],
+    ids=["not-installed", "not-signed-in", "signed-in", "malformed-url"],
 )
 def test_overview_genie_row_reports_genie_sign_in(
-    isolated_config, monkeypatch, installed: bool, onboarded: bool, status: str
+    isolated_config,
+    monkeypatch,
+    installed: bool,
+    onboarded: bool | None,
+    genie_config: str | None,
+    status: str,
 ) -> None:
     """The Genie row reports genie's own install and sign-in, not an Omnigent provider.
 
@@ -2287,16 +2307,24 @@ def test_overview_genie_row_reports_genie_sign_in(
         "omnigent.onboarding.harness_install.harness_cli_installed",
         lambda key, **_kwargs: installed and key == "genie",
     )
-    monkeypatch.setattr("omnigent.onboarding.harness_install.genie_onboarded", lambda: onboarded)
-    monkeypatch.setattr(
-        "omnigent.onboarding.harness_install.genie_workspace",
-        lambda: ("https://workspace.example.com", "work"),
-    )
+    if genie_config is None:
+        monkeypatch.setattr(
+            "omnigent.onboarding.harness_install.genie_onboarded", lambda: onboarded
+        )
+        monkeypatch.setattr(
+            "omnigent.onboarding.harness_install.genie_workspace",
+            lambda: ("https://workspace.example.com", "work"),
+        )
+    else:
+        genie_home = Path(os.environ["GENIE_HOME"])
+        genie_home.mkdir(parents=True, exist_ok=True)
+        (genie_home / "config.toml").write_text(genie_config, encoding="utf-8")
     options, selectable, _descriptions, _compact, _max_visible = _capture_setup_overview(
         monkeypatch
     )
     names = _overview_row_names(options, selectable)
     assert status in options[names.index("Genie")]
+    assert "Claude" in names
 
 
 def test_overview_genie_row_ignores_path_when_its_path_override_is_broken(
