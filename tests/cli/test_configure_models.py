@@ -4258,3 +4258,26 @@ def test_copilot_menu_switch_back_to_github_keeps_token_and_host(
     header, rows, _ = renders[-1]
     assert not header.startswith("Copilot — using Databricks")
     assert "Use GitHub Copilot instead" not in rows
+
+
+def test_overview_copilot_row_reports_selected_databricks_backend(
+    isolated_config, monkeypatch
+) -> None:
+    """With Databricks chosen for Copilot, the overview row names it and the profile."""
+    from rich.text import Text
+
+    monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"dbx": {"kind": "databricks", "profile": "ws"}},
+                "copilot": {"backend": "databricks", "databricks_provider": "dbx"},
+            }
+        )
+    )
+    options, selectable, *_ = _capture_setup_overview(monkeypatch)
+    names = _overview_row_names(options, selectable)
+    row = Text.from_markup(options[names.index("Copilot")]).plain
+    assert "Databricks" in row and "ws" in row

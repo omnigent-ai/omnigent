@@ -3931,6 +3931,7 @@ def _run_configure_harnesses_interactive() -> None:
     from rich.cells import cell_len
     from rich.markup import escape
 
+    from omnigent.errors import OmnigentError
     from omnigent.onboarding.antigravity_auth import (
         ANTIGRAVITY_ENV_VARS,
         ANTIGRAVITY_EXTRA,
@@ -3943,6 +3944,7 @@ def _run_configure_harnesses_interactive() -> None:
         COPILOT_TOKEN_ENV_VARS,
         copilot_github_token_configured,
         copilot_sdk_installed,
+        copilot_selected_databricks_provider,
     )
     from omnigent.onboarding.cursor_auth import cursor_api_key_configured
     from omnigent.onboarding.extra_install import extra_install_display
@@ -4398,8 +4400,16 @@ def _run_configure_harnesses_interactive() -> None:
                     )
                 )
 
-        # Copilot — GitHub token (github-copilot-sdk extra is soft).
-        if copilot_github_token_configured(config) or any(
+        # Copilot — GitHub token or Databricks (github-copilot-sdk extra is soft).
+        try:
+            _copilot_dbx = copilot_selected_databricks_provider(config)
+        except OmnigentError:
+            _copilot_dbx = None
+        if _copilot_dbx is not None:
+            rows.append(
+                (COPILOT_KEY, "Copilot", f"Databricks · {_copilot_dbx.profile}", "ready", "")
+            )
+        elif copilot_github_token_configured(config) or any(
             os.environ.get(v) for v in COPILOT_TOKEN_ENV_VARS
         ):
             rows.append((COPILOT_KEY, "Copilot", "GitHub token", "ready", ""))
