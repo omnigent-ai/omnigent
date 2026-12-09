@@ -1011,6 +1011,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
         "settled_before_next_stamp",
         "two_replica_retry",
         "stale_rollback_before_stamp",
+        "empty_marker",
     ],
 )
 async def test_saved_input_receipt_deadline_survives_restarts(
@@ -1148,6 +1149,25 @@ async def test_saved_input_receipt_deadline_survives_restarts(
         assert await context.claim(store, conv.id)
         service._watch_receipt(conv.id, first.id)
         await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+        if restart_at == "empty_marker":
+            # An empty persisted marker must not spin on insert-if-absent after recovery.
+            store.set_labels(conv.id, {startup_inputs.SENT_AT_LABEL: ""})
+            service = await restart()
+            with recorded_statements(engines=(store._conv_engine,)) as statements:
+                service._watch_receipt(conv.id, first.id)
+                await asyncio.sleep(0.1)
+                inserts = [sql for sql in statements if "INSERT INTO conversation_labels" in sql]
+                assert len(inserts) <= 1, f"unpaced marker insertion attempts: {len(inserts)}"
+                await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+                assert sleeps[-1][0] == 600.0
+            now += 600
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            assert await StartupInputContext(app, Headers(), second.created_by, second.id).claim(
+                store, conv.id
+            )
+            return
         if restart_at == "stale_rollback_before_stamp":
             # Recovery must never see a new claim carrying its rolled-back attempt's stamp.
             from sqlalchemy import event

@@ -1442,7 +1442,7 @@ class ManagedStartupInputs:
             attempt = _parse_sent_attempt(value)
             if attempt is not None and attempt[0] == item_id and attempt[1] is not None:
                 sent_at = min(now, attempt[1])
-            elif not value:
+            elif SENT_AT_LABEL not in conv.labels:
                 value = f"{item_id}:{now}"
                 # Do not overwrite a newer send that raced this recovered watcher.
                 if not await asyncio.to_thread(
@@ -1452,6 +1452,7 @@ class ManagedStartupInputs:
                     expected=None,
                     value=value,
                 ):
+                    await asyncio.sleep(1.0)
                     continue
             await asyncio.sleep(max(0.0, sent_at + _RECEIPT_TIMEOUT_S - now))
             while (

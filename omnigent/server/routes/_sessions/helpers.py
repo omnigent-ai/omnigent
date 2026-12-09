@@ -12053,6 +12053,12 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.server.startup_inputs import SENT_AT_LABEL
+
+    if SENT_AT_LABEL in labels:
+        raise OmnigentError(
+            "Saved-message receipt labels are server-owned", code=ErrorCode.INVALID_INPUT
+        )
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:

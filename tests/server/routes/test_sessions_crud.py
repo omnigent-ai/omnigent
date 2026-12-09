@@ -1869,6 +1869,7 @@ async def test_list_sessions_pinned_filter(
         "omnigent.scheduled_task_worktree_source_sha256",
         # Deleting a session with this label deletes the automation it names.
         "omnigent.scheduled_task_source",
+        "omnigent.startup.sent",
     ],
 )
 async def test_patch_rejects_forged_server_owned_labels(
