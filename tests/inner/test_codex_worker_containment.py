@@ -18,6 +18,7 @@ from omnigent.inner.codex_executor import _CodexAppServerSession
 from omnigent.inner.codex_worker import (
     _BROKERED_AUTH_SECRET_ENV,
     BROKERED_CODEX_ENV,
+    BROKERED_CODEX_RESPONSES_PATH_ENV,
     CODEX_GATEWAY_TOKEN_ENV,
     prepare_codex_catalog_probe,
     prepare_codex_worker,
@@ -444,6 +445,7 @@ def test_brokered_gateway_rewrites_only_parent_secret(
         "PATH": os.environ["PATH"],
         "CODEX_HOME": str(codex_home),
         BROKERED_CODEX_ENV: "1",
+        BROKERED_CODEX_RESPONSES_PATH_ENV: "/cyber/v1/responses",
         "DATABRICKS_TOKEN": "ambient-token",
         "OPENAI_API_KEY": "ambient-key",
         "XDG_CONFIG_HOME": "/host/config",
@@ -486,6 +488,7 @@ def test_brokered_gateway_rewrites_only_parent_secret(
         assert "XDG_CONFIG_HOME" not in worker_env
         assert "SSH_AUTH_SOCK" not in worker_env
         assert "GH_CONFIG_DIR" not in worker_env
+        assert BROKERED_CODEX_RESPONSES_PATH_ENV not in worker_env
         assert worker_env["HOME"] == str(codex_home)
         assert worker_env["TMPDIR"] == str(codex_home)
     finally:
@@ -662,6 +665,53 @@ def test_worker_rejects_unsupported_credentials_before_side_effects(
     create_launcher.assert_not_called()
     create_tmpdir.assert_not_called()
     assert not marker.exists()
+
+
+def test_brokered_gateway_rejects_different_responses_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token_file = tmp_path / "model-token"
+    token_file.write_text("parent-token")
+    credentials = CredentialProxySpec(
+        entries=[
+            CredentialProxyEntry(
+                host="model.example.com",
+                scheme="bearer",
+                source=CredentialSourceSpec(
+                    kind="file", path=str(token_file), refresh_interval_seconds=300
+                ),
+                inject_env=[CODEX_GATEWAY_TOKEN_ENV],
+            )
+        ]
+    )
+    start_proxy = Mock()
+    monkeypatch.setattr(
+        "omnigent.inner.codex_worker.resolve_sandbox", lambda *_: _active_policy(tmp_path)
+    )
+    monkeypatch.setattr("omnigent.inner.codex_worker.start_egress_proxy", start_proxy)
+    worker_env = {
+        "PATH": os.environ["PATH"],
+        BROKERED_CODEX_ENV: "1",
+        BROKERED_CODEX_RESPONSES_PATH_ENV: "/cyber/v1/responses",
+    }
+
+    with pytest.raises(ValueError, match="one exact POST Responses route"):
+        prepare_codex_worker(
+            codex_path=str(tmp_path / "codex"),
+            cwd=tmp_path,
+            codex_home=tmp_path / "codex-home",
+            os_env=OSEnvSpec(
+                sandbox=OSEnvSandboxSpec(
+                    type="darwin_seatbelt",
+                    egress_rules=["POST model.example.com/other/responses"],
+                    credential_proxy=credentials,
+                )
+            ),
+            spawn_env_names=list(worker_env),
+            worker_env=worker_env,
+        )
+
+    start_proxy.assert_not_called()
 
 
 def test_signer_readiness_adds_only_relay_and_public_ca(
