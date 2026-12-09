@@ -1002,6 +1002,7 @@ describe("the Factory Team", () => {
       const current = { ...expected, workspace: "/new" };
       let stale = true;
       let saved = false;
+      let loadFailed = false;
       const savedValues = {
         ...expected,
         host_id: "source-host",
@@ -1041,6 +1042,10 @@ describe("the Factory Team", () => {
           if (url !== path) return;
           if (method === "GET") {
             if (status === 404) return [404, { detail: "Not Found" }];
+            if (status === 200 && !loadFailed) {
+              loadFailed = true;
+              return [503, { detail: "Temporary failure" }];
+            }
             if (saved)
               return [
                 200,
@@ -1129,6 +1134,10 @@ describe("the Factory Team", () => {
           within(dialog).queryByRole("button", { name: "Save placement and agent" }),
         ).toBeNull();
         return;
+      }
+      if (status === 200) {
+        expect(await within(dialog).findByText("Couldn't load placement.")).toBeInTheDocument();
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
       }
       expect(await within(dialog).findByText(view.unavailable.host)).toBeInTheDocument();
       const select = await within(dialog).findByRole("combobox", { name: "Role placement" });
@@ -1282,6 +1291,20 @@ describe("the Factory Team", () => {
       fireEvent.click(start);
       expect(writes(recorded)).toEqual([]);
       if (field === "instructions") return;
+      fireEvent.click(within(dialog).getByRole("button", { name: /Agent & model/ }));
+      expect(start).toBeDisabled();
+      expect(
+        within(dialog).getByText("Save changes before opening or starting this session."),
+      ).toBeInTheDocument();
+      fireEvent.click(start);
+      expect(writes(recorded)).toEqual([]);
+      fireEvent.click(within(dialog).getByRole("button", { name: /Agent & model/ }));
+      expect(
+        await within(dialog).findByRole("combobox", {
+          name: field === "agent" ? "Role agent" : "Role placement",
+        }),
+      ).toHaveValue("0");
+      expect(start).toBeDisabled();
       fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
       expect(start).toBeDisabled();

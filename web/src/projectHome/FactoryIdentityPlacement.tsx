@@ -43,7 +43,14 @@ export function FactoryIdentityPlacement({
     return <p role="status">Manager access is required to change this role's placement.</p>;
   }
   if (placement.isError)
-    return <p role="status">Couldn't load placement. Reopen settings to retry.</p>;
+    return (
+      <div className="flex items-center gap-2">
+        <p role="status">Couldn't load placement.</p>
+        <Button type="button" variant="outline" size="sm" onClick={() => placement.refetch()}>
+          Retry
+        </Button>
+      </div>
+    );
   if (!placement.data) return <p>Loading placement choices…</p>;
   return (
     <>
