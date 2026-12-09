@@ -942,8 +942,7 @@ def _bulk_insert_max_rows(dialect_name: str, column_count: int) -> int:
     Rows per multi-row conversation-item INSERT statement on *dialect_name*.
 
     Sized so one chunk's bind-parameter count stays under the dialect's
-    per-query ceiling. With ~a dozen columns per row this collapses a
-    12k-item fork from ~12k INSERT round trips to a few hundred.
+    per-query ceiling.
 
     :param dialect_name: The engine's dialect name, e.g. ``"mysql"``.
     :param column_count: Number of physical columns each row binds.
@@ -1009,18 +1008,14 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
     """
     Persist conversation-item rows via chunked multi-row INSERT statements.
 
-    A per-row ORM add lets the driver rewrite the batch only when it
-    recognizes the statement shape: on MySQL, a statement that begins with
-    a SQL comment (query tagging and tracing setups add them) defeats
-    pymysql's executemany rewriting, so the fork pays one wire round trip
-    per copied item. An explicit ``insert().values([...])`` compiles each
-    chunk to one multi-VALUES statement executed with plain bound
-    parameters — a single round trip per chunk regardless of the driver's
-    rewriting. Chunks stay under the dialect's bound-parameter ceiling
-    (see :func:`_bulk_insert_max_rows`) and byte budget (see
-    :func:`_bulk_insert_budget_bytes`); each row's contribution is
-    estimated conservatively (:func:`_estimated_row_bytes`), and a row
-    larger than the budget goes in a statement of its own.
+    Explicit multi-VALUES INSERTs keep the copy batched even when a SQL
+    comment prefix makes the driver skip its executemany rewriting. Chunks
+    are split by the dialect's bind and byte budgets (see
+    :func:`_bulk_insert_max_rows` and :func:`_bulk_insert_budget_bytes`),
+    with each row's contribution estimated conservatively
+    (:func:`_estimated_row_bytes`); a row larger than the byte budget goes
+    in a statement of its own. The whole copy rides the caller's single
+    fork transaction.
 
     :param session: Active SQLAlchemy session (one fork transaction).
     :param rows: Pre-built item value dicts keyed like the ORM constructor

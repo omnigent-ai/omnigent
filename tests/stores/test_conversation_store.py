@@ -6197,7 +6197,7 @@ def test_fork_item_chunks_respect_byte_budget(
     # no statement can share, and a budget that holds only a few small rows.
     small_text = "s" * 900
     oversized_text = "b" * 40_000
-    budget = 8 * 1024
+    budget = 16 * 1024
     monkeypatch.setattr(store_mod, "_bulk_insert_budget_bytes", lambda session, name: budget)
 
     source = conversation_store.create_conversation()
@@ -6240,6 +6240,9 @@ def test_fork_item_chunks_respect_byte_budget(
     # many small rows the bind ceiling alone would have kept them together.
     assert sum(row_counts) == len(source_items)
     assert len(statements) > (len(source_items) + bind_rows - 1) // bind_rows
+    # Small rows still share statements under the budget — the split is
+    # byte-driven grouping, not one row per statement.
+    assert any(count > 1 for count in row_counts)
     # Every statement the oversized row does not occupy alone stays within
     # the budget, re-estimated from the actual bound values — the wire form
     # of each value, doubled for escaping, plus per-value overhead.
