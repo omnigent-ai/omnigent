@@ -26,12 +26,13 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
-from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
 )
+from omnigent.stores.host_store import host_is_live
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 #: Default page of ``GET /v1/projects/{project_id}/identities``.
@@ -219,11 +220,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             except OmnigentError as exc:
                 placement_error = {"code": exc.code, "message": exc.message}
         saved_host = caller.project.config.get("host_id")
-        host_online = (
-            await asyncio.to_thread(host_store.is_online, saved_host)
-            if unbound and caller.is_owner and not placement_error and host_store and saved_host
-            else False
-        )
+        host_online: dict[str, bool] = {}
         for item in result["data"]:
             if caller.is_owner and not item["active_session_id"]:
                 from omnigent.factory.identity_store import identity_key
@@ -234,17 +231,30 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                     else {"state": "waiting"}
                 )
                 item["session_start"] = start_state
+                effective_host = item.get("session_overrides", {}).get("host_id") or saved_host
                 sandbox = (
-                    item.get("session_overrides", {}).get("host_id")
-                    or caller.project.config.get("host_id")
-                ) == "__sandbox__" or caller.project.config.get("host_type") == "managed"
+                    effective_host == "__sandbox__"
+                    or caller.project.config.get("host_type") == "managed"
+                )
                 if placement_error is not None:
                     start_state["error"] = placement_error
-                elif not sandbox and not host_online:
-                    start_state["error"] = {
-                        "code": "factory_role_agent_required",
-                        "message": f"Connect a host to start the {item['name']}",
-                    }
+                elif not sandbox:
+                    if effective_host and effective_host not in host_online:
+                        host = (
+                            await asyncio.to_thread(host_store.get_host, effective_host)
+                            if host_store
+                            else None
+                        )
+                        host_online[effective_host] = (
+                            host is not None
+                            and host.user_id == (caller.project.user_id or RESERVED_USER_LOCAL)
+                            and host_is_live(host)
+                        )
+                    if not host_online.get(effective_host, False):
+                        start_state["error"] = {
+                            "code": "factory_role_agent_required",
+                            "message": f"Connect a host to start the {item['name']}",
+                        }
         return result
 
     @router.post(identities_path)
