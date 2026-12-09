@@ -40,6 +40,12 @@ export interface Comment {
   anchor_content: string | null;
   created_by: string | null;
   anchor_metadata?: LocalReviewAnchor | null;
+  reply_count?: number;
+  last_reply?: {
+    author_kind: "user" | "agent";
+    /** Epoch microseconds. */
+    created_at: number;
+  } | null;
 }
 
 // ── Query helpers ────────────────────────────────────────────────────────────
@@ -226,30 +232,46 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
   const gridEnabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (payload: { comment_ids: string[]; instruction?: string }) => {
+    mutationFn: async (payload: {
+      comment_ids: string[];
+      instruction?: string;
+      mark_addressed?: boolean;
+      delivery_error?: "inline";
+    }) => {
+      const { delivery_error: _deliveryError, ...request } = payload;
       const res = await authenticatedFetch(
         `/v1/sessions/${encodeURIComponent(sessionId)}/comments/send`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(request),
         },
       );
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      void queryClient.invalidateQueries({ queryKey: ["comments", sessionId] });
       return (await res.json()) as {
         formatted_message: string;
         sent_comment_ids: string[];
       };
     },
-    onSuccess: (data) => {
-      if (gridEnabled)
-        void useChatStore
-          .getState()
-          .send(data.formatted_message, agentId, undefined, { pinnedConversationId: sessionId });
-      else void useChatStore.getState().send(data.formatted_message, agentId);
-      void queryClient.invalidateQueries({
-        queryKey: ["comments", sessionId],
+    onSuccess: async (data, payload) => {
+      let deliveryError: string | undefined;
+      await useChatStore.getState().send(data.formatted_message, agentId, undefined, {
+        ...(gridEnabled || payload.delivery_error === "inline"
+          ? { pinnedConversationId: sessionId }
+          : {}),
+        ...(payload.delivery_error === "inline"
+          ? {
+              onError: (message: string) => {
+                deliveryError = message;
+              },
+              onDenied: () => {
+                deliveryError = "Message delivery denied by policy.";
+              },
+            }
+          : {}),
       });
+      if (deliveryError !== undefined) throw new Error(deliveryError);
     },
   });
 }

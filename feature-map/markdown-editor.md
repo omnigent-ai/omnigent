@@ -317,3 +317,28 @@ instead of treating one comparison clip as complete feature verification.
   or Android verification. Record those gaps explicitly when relevant.
 - The 64/256 KiB probes are report-only. Readiness checks can fail, but there is
   no machine-dependent latency assertion and no silent plain-text fallback.
+
+### File comment replies
+
+Threads require the default-off `comment_replies` release feature. Enable it on
+the server with `OMNIGENT_FEATURES=comment_replies`; the server then advertises the
+`comment_replies` and `comment_send_cards` capabilities. Select a file comment in
+the Comments panel to read its thread. Replies remain oldest-first; long threads initially
+show the latest three with **Show earlier replies** above them. Unselected cards
+show the reply count, with **· last: Agent** only when the latest reply is from
+an agent. Local PR review comments use their existing review conversation UI instead.
+
+Focus **Reply…** to expand the composer. **Reply** (or Command/Ctrl+Enter) saves
+without starting an agent turn. **Ask agent** saves first, then sends that comment's
+thread to the registered agent. On servers advertising `comment_send_cards`, the
+comment stays Open and shows **Agent is replying…** until a newer agent reply
+arrives or the chat turn ends or errors. Older servers keep the existing behavior
+of moving the comment to Sent. **Address All** still moves comments to Sent on all
+servers. Cancel and Escape collapse the composer while keeping the draft. Editors
+can delete their own user replies; agent replies cannot be deleted here. Read-only
+viewers can read threads.
+
+Coverage: `web/src/hooks/useCommentReplies.test.tsx`,
+`web/src/shell/CommentThread.test.tsx`, and
+`web/src/shell/CommentsPanel.test.tsx` cover API pagination, invalidation,
+send paths, ownership, read-only access, IME input, and capability compatibility.

@@ -355,6 +355,20 @@ describe("useSendCommentsToAgent", () => {
     });
   }
 
+  it("passes the Open flag without changing Address All defaults", async () => {
+    fetchMock.mockResolvedValue(
+      mockResponse({ formatted_message: "context", sent_comment_ids: ["c1"] }),
+    );
+    const { result } = renderSend(new QueryClient());
+    await result.current.mutateAsync({ comment_ids: ["c1"], mark_addressed: false });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({
+      comment_ids: ["c1"],
+      mark_addressed: false,
+    });
+    await result.current.mutateAsync({ comment_ids: ["c1", "c2"] });
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ comment_ids: ["c1", "c2"] });
+  });
+
   it("POSTs the comment ids to the send endpoint", async () => {
     fetchMock.mockResolvedValueOnce(
       mockResponse({ formatted_message: "msg", sent_comment_ids: ["c1"] }),
@@ -387,8 +401,46 @@ describe("useSendCommentsToAgent", () => {
       expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1", undefined, {
         pinnedConversationId: "conv_1",
       });
-    else expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1");
+    else expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1", undefined, {});
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
+  });
+
+  it.each(["error", "denied"])("rejects resolved dispatches that report %s", async (failure) => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ formatted_message: "msg", sent_comment_ids: ["c1"] }),
+    );
+    sendMock.mockImplementation(async (_text, _agent, _files, options) => {
+      if (failure === "error") options.onError("Agent unavailable");
+      else options.onDenied();
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidated = vi.spyOn(queryClient, "invalidateQueries");
+    const { result } = renderSend(queryClient);
+    await expect(
+      result.current.mutateAsync({ comment_ids: ["c1"], delivery_error: "inline" }),
+    ).rejects.toThrow(
+      failure === "error" ? "Agent unavailable" : "Message delivery denied by policy.",
+    );
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ comment_ids: ["c1"] });
+  });
+
+  it("leaves Address All delivery failures to the chat store and refreshes saved status", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ formatted_message: "msg", sent_comment_ids: ["c1"] }),
+    );
+    const queryClient = new QueryClient();
+    const invalidated = vi.spyOn(queryClient, "invalidateQueries");
+    const defaultRecovery = vi.fn();
+    sendMock.mockImplementation(async (_text, _agent, _files, options) => {
+      expect(options.onError).toBeUndefined();
+      expect(options.onDenied).toBeUndefined();
+      defaultRecovery();
+    });
+    const { result } = renderSend(queryClient);
+    await result.current.mutateAsync({ comment_ids: ["c1"] });
+    expect(defaultRecovery).toHaveBeenCalledOnce();
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
   });
 
   it("throws on non-2xx and never dispatches to the agent", async () => {

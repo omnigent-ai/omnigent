@@ -651,3 +651,12 @@ describe.each(["scheduled_task_worktrees", "scheduled_task_notifications"] as co
     });
   },
 );
+
+describe.each(["comment_replies", "comment_send_cards"] as const)("%s capability", (capability) => {
+  it.each([undefined, false, "true", 1, true])(
+    "requires an explicit boolean true (%j)",
+    async (value) => {
+      expect((await probe({ [capability]: value }))[capability]).toBe(value === true);
+    },
+  );
+});

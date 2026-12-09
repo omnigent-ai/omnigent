@@ -15,7 +15,16 @@
 //      comments panel is open — never from merely opening the file.
 
 import { type ComponentProps, useMemo } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +33,7 @@ import { copyText } from "@/lib/clipboard";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
+import type * as CommentsModule from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
 import { pendingWorkItems } from "@/lib/pendingWork";
 import { unloadBlocked } from "@/test/unloadBlocked";
@@ -158,7 +168,8 @@ vi.mock("@/hooks/useIsMobileViewport", () => ({
   useIsMobileViewport: vi.fn(() => false),
 }));
 
-vi.mock("@/hooks/useComments", () => ({
+vi.mock("@/hooks/useComments", async (importOriginal) => ({
+  ...(await importOriginal<typeof CommentsModule>()),
   useComments: vi.fn(),
   useAddComment: vi.fn(() => ({ mutate: vi.fn() })),
   useUpdateComment: vi.fn(() => ({ mutate: vi.fn() })),
@@ -206,14 +217,18 @@ vi.mock("@/hooks/CommentSenderContext", () => ({
 }));
 
 vi.mock("@/store/chatStore", () => ({
-  useChatStore: vi.fn((selector: (s: { boundAgentId: null; status: string }) => unknown) =>
-    selector({ boundAgentId: null, status: "idle" }),
+  useChatStore: Object.assign(
+    vi.fn((selector: (s: { boundAgentId: null; status: string }) => unknown) =>
+      selector({ boundAgentId: null, status: "idle" }),
+    ),
+    { getState: vi.fn() },
   ),
 }));
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
-import { useComments } from "@/hooks/useComments";
+import { useComments, useSendCommentsToAgent } from "@/hooks/useComments";
+import { useChatStore } from "@/store/chatStore";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { type FileDiffResponse, useFileDiff } from "@/hooks/useFileDiff";
@@ -1450,7 +1465,11 @@ describe("FileViewer URL sync — comment param (write)", () => {
 describe("FileViewer addressed selection", () => {
   it("keeps the selected comment active while Address All moves it", () => {
     const mutate = vi.fn();
-    useOptionalCommentSenderMock.mockReturnValue({ mutate, isPending: false });
+    useOptionalCommentSenderMock.mockReturnValue({
+      mutate,
+      mutateAsync: vi.fn(),
+      isPending: false,
+    });
     const comment = makeComment("c1");
     useCommentsMock.mockReturnValue(makeCommentsQuery([comment]));
 
@@ -1486,7 +1505,11 @@ describe("FileViewer Address All", () => {
     ["only other files", [sentHere], ["c2"], 1],
   ])("sends drafts from %s in one message", (_label, fileComments, expectedIds, fileCount) => {
     const mutate = vi.fn();
-    useOptionalCommentSenderMock.mockReturnValue({ mutate, isPending: false });
+    useOptionalCommentSenderMock.mockReturnValue({
+      mutate,
+      mutateAsync: vi.fn(),
+      isPending: false,
+    });
     // The session-wide list may lag behind this file's list: c4 is still a draft there,
     // the new draft c1 is missing, and the deleted draft c5 remains.
     const staleSessionComments = [
@@ -1511,9 +1534,49 @@ describe("FileViewer Address All", () => {
     expect(panel).toHaveAttribute("data-address-file-count", String(fileCount));
   });
 
+  it("retains chat-owned delivery recovery after Address All persists Sent comments", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidated = vi.spyOn(queryClient, "invalidateQueries");
+    const recovery = vi.fn();
+    const send = vi.fn(async (_text, _agent, _files, options) => {
+      if (options.onError) options.onError("Delivery rejected");
+      else recovery();
+    });
+    vi.mocked(useChatStore.getState).mockReturnValue({ send } as unknown as ReturnType<
+      typeof useChatStore.getState
+    >);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ formatted_message: "Review comments", sent_comment_ids: ["c1"] }),
+          ),
+      ),
+    );
+    const { result } = renderHook(() => useSendCommentsToAgent("conv_1", "agent"), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
+    useOptionalCommentSenderMock.mockReturnValue(result.current);
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    renderViewer({ open: true, queryClient });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    await waitFor(() => expect(recovery).toHaveBeenCalledOnce());
+    expect(send).toHaveBeenCalledWith("Review comments", "agent", undefined, {});
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
+    vi.unstubAllGlobals();
+  });
+
   it("does not send or count local review comments on any path", () => {
     const mutate = vi.fn();
-    useOptionalCommentSenderMock.mockReturnValue({ mutate, isPending: false });
+    useOptionalCommentSenderMock.mockReturnValue({
+      mutate,
+      mutateAsync: vi.fn(),
+      isPending: false,
+    });
     const localHere = { ...localReview, id: "pr-here", path: "file1.py" };
     useCommentsMock.mockImplementation((_sessionId, path) =>
       makeCommentsQuery(path ? [localHere] : [localHere, localReview]),
@@ -1536,7 +1599,11 @@ describe("FileViewer Address All", () => {
     ["file", "failed", { data: undefined, isError: true }],
   ] as const)("sends nothing until the %s list loads (%s)", (unavailableList, _state, query) => {
     const mutate = vi.fn();
-    useOptionalCommentSenderMock.mockReturnValue({ mutate, isPending: false });
+    useOptionalCommentSenderMock.mockReturnValue({
+      mutate,
+      mutateAsync: vi.fn(),
+      isPending: false,
+    });
     const unavailableQuery = query as unknown as ReturnType<typeof useComments>;
     let loaded = false;
     useCommentsMock.mockImplementation((_sessionId, path) => {
@@ -1563,7 +1630,11 @@ describe("FileViewer Address All", () => {
     "keeps sending cached drafts when the %s list's refresh fails",
     (failedList) => {
       const mutate = vi.fn();
-      useOptionalCommentSenderMock.mockReturnValue({ mutate, isPending: false });
+      useOptionalCommentSenderMock.mockReturnValue({
+        mutate,
+        mutateAsync: vi.fn(),
+        isPending: false,
+      });
       useCommentsMock.mockImplementation((_sessionId, path) => {
         const data = path ? [makeComment("c1")] : [makeComment("c1"), otherDraft];
         const isError = (path ? "file" : "session") === failedList;

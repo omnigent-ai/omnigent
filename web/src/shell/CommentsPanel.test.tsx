@@ -8,6 +8,9 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import type { LocalReviewAnchor } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
 import { getCurrentAuthorId } from "@/lib/identity";
 import type { ActiveSelection } from "./codeViewerHelpers";
@@ -21,6 +24,7 @@ import { CommentsPanel } from "./CommentsPanel";
 vi.mock("@/lib/identity", () => ({
   getCurrentAuthorId: vi.fn<() => string | null>(() => null),
 }));
+vi.mock("./CommentThread", () => ({ CommentThread: () => <div>Thread controls</div> }));
 const mockGetCurrentAuthorId = vi.mocked(getCurrentAuthorId);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -50,21 +54,27 @@ function renderPanel(
   comments: Comment[],
   addressedComments: Comment[],
   onCopyCommentLink?: (id: string) => void,
+  threadOptions: { capable: boolean; enabled?: boolean } = { capable: false },
 ) {
   return render(
-    <CommentsPanel
-      comments={comments}
-      addressedComments={addressedComments}
-      activeSelection={null}
-      onAddComment={vi.fn()}
-      onAddressAll={vi.fn()}
-      onEditComment={vi.fn()}
-      onDeleteComment={vi.fn()}
-      onClickComment={vi.fn()}
-      canAddress={false}
-      addressPending={false}
-      onCopyCommentLink={onCopyCommentLink}
-    />,
+    <CapabilitiesProvider
+      info={{ ...FALLBACK_SERVER_INFO, comment_replies: threadOptions.capable }}
+    >
+      <CommentsPanel
+        enableReplyThreads={threadOptions.enabled}
+        comments={comments}
+        addressedComments={addressedComments}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress={false}
+        addressPending={false}
+        onCopyCommentLink={onCopyCommentLink}
+      />
+    </CapabilitiesProvider>,
   );
 }
 
@@ -712,5 +722,37 @@ describe("CommentsPanel Address All", () => {
 
     act(() => screen.getByRole("button", { name: /^Address All/ }).focus());
     expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+});
+
+describe("CommentsPanel reply capability", () => {
+  it.each([false, true])("shows thread controls only with capability %s", (capable) => {
+    renderPanel([makeComment("c")], [], undefined, { capable, enabled: true });
+    expect(screen.getByText("Comment c")).toBeTruthy();
+    expect(screen.queryByText("Thread controls") !== null).toBe(capable);
+  });
+
+  it("excludes local PR review comments", () => {
+    const anchor: LocalReviewAnchor = {
+      pr_url: "https://github.com/example/repo/pull/1",
+      side: "RIGHT",
+      line: 1,
+      start_line: null,
+      head_sha: "head",
+      base_sha: "base",
+    };
+    renderPanel([{ ...makeComment("c"), anchor_metadata: anchor }], [], undefined, {
+      capable: true,
+      enabled: true,
+    });
+    expect(screen.queryByText("Thread controls")).toBeNull();
+  });
+
+  it("keeps gadget comments outside session threads by default", () => {
+    renderPanel([{ ...makeComment("c"), conversation_id: "", path: "index.html" }], [], undefined, {
+      capable: true,
+    });
+    expect(screen.getByText("Comment c")).toBeTruthy();
+    expect(screen.queryByText("Thread controls")).toBeNull();
   });
 });
