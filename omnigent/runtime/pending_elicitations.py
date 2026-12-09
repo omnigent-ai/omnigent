@@ -251,6 +251,39 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         _notify_count_hook(conversation_id, count)
 
 
+def evict(conversation_id: str, elicitation_id: str) -> None:
+    """
+    Drop a session's prompt, and its mirrors in ancestors, from this replica's index only.
+
+    For a session another replica now owns: that replica persists the counts
+    from then on, so none is written here. The observer still hears of it, so
+    local waiters on the prompt settle.
+
+    :param conversation_id: Session that owns the prompt, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The prompt's id, e.g. ``"elicit_terminal_abc123"``.
+    """
+    with _lock:
+        holders = [
+            holder
+            for holder, ids in _pending.items()
+            if (event := ids.get(elicitation_id)) is not None
+            and (
+                holder == conversation_id
+                or (event.get("params") or {}).get("target_session_id") == conversation_id
+            )
+        ]
+        for holder in holders:
+            ids = _pending[holder]
+            del ids[elicitation_id]
+            if not ids:
+                _pending.pop(holder, None)
+                _roots.pop(holder, None)
+            _bump_revision_locked(holder)
+    resolved = {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id}
+    for holder in holders:
+        _notify_observer(holder, resolved)
+
+
 def count_for(conversation_id: str) -> int:
     """
     Return the number of outstanding elicitations for one session.

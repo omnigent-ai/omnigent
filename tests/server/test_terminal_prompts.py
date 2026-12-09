@@ -10,10 +10,12 @@ import pytest
 from omnigent.db.db_models import workspace_scope
 from omnigent.harnesses.opencode_native.forwarder import provider_retry_label
 from omnigent.runtime import pending_elicitations
+from omnigent.server.routes._sessions.common import _HOOK_ELICITATION_ID_RE
 from omnigent.server.routes.sessions import _publish_status
 from omnigent.server.terminal_prompts import (
     TERMINAL_PROMPT_MESSAGE,
     TerminalPromptTracker,
+    is_terminal_prompt_id,
     terminal_prompts,
 )
 from tests._helpers.polling import poll_until
@@ -142,7 +144,7 @@ def test_a_card_from_the_harness_itself_is_not_doubled_and_the_prompt_follows_it
 
 
 def test_a_replica_that_loses_the_session_neither_publishes_nor_keeps_its_prompt(
-    timers: _Timers,
+    timers: _Timers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _publish_status(_SID, "running", blocked_on="first prompt")
     terminal_prompts.relinquish(_SID)
@@ -150,9 +152,34 @@ def test_a_replica_that_loses_the_session_neither_publishes_nor_keeps_its_prompt
     assert _prompts(_SID) == []
     _publish_status(_SID, "running", blocked_on="second prompt")
     timers.fire_all()
-    assert len(_prompts(_SID)) == 1
+    [shown] = pending_elicitations.snapshot_for(_SID)
+    mirror = {**shown, "params": {**shown["params"], "target_session_id": _SID}}
+    pending_elicitations.record_publish("conv_parent", mirror)
+    # The new owner may already have stored its counts: this replica writes none over them.
+    writes: list[tuple[str, int]] = []
+    heard: list[str] = []
+    monkeypatch.setattr(
+        pending_elicitations, "_count_persist_hook", lambda sid, count: writes.append((sid, count))
+    )
+    monkeypatch.setattr(pending_elicitations, "_observer", lambda sid, _event: heard.append(sid))
+
     terminal_prompts.relinquish(_SID)
+
     assert _prompts(_SID) == []
+    assert _prompts("conv_parent") == []
+    assert writes == []
+    assert sorted(heard) == sorted([_SID, "conv_parent"])
+
+
+def test_a_hook_request_id_with_the_same_prefix_still_takes_a_verdict(timers: _Timers) -> None:
+    _publish_status(_SID, "running", blocked_on=_PROMPT)
+    timers.fire_all()
+    [shown] = pending_elicitations.snapshot_for(_SID)
+    hook_id = "elicit_terminal_" + "0" * 32
+    assert _HOOK_ELICITATION_ID_RE.fullmatch(hook_id)
+    assert not is_terminal_prompt_id(hook_id)
+    assert is_terminal_prompt_id(shown["elicitation_id"])
+    assert not _HOOK_ELICITATION_ID_RE.fullmatch(shown["elicitation_id"])
 
 
 def test_a_publish_off_the_event_loop_lands_in_the_sessions_workspace() -> None:

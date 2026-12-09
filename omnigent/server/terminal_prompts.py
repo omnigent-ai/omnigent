@@ -32,6 +32,9 @@ TERMINAL_PROMPT_POLICY = "terminal_prompt"
 TERMINAL_PROMPT_PHASE = "terminal_prompt"
 TERMINAL_PROMPT_MESSAGE = "The agent is waiting for an answer in its terminal"
 TERMINAL_PROMPT_ID_PREFIX = "elicit_terminal_"
+_ID_HEX_BYTES = 12
+# The whole id, so a hook request id with the same prefix (32 hex digits) stays answerable.
+_TERMINAL_PROMPT_ID = re.compile(rf"{TERMINAL_PROMPT_ID_PREFIX}[0-9a-f]{{{_ID_HEX_BYTES * 2}}}")
 # Reasons that aren't a prompt to show: a dialog the user opened, such as
 # ``/model``, and the runner's guess from the screen that input may be needed.
 _NOT_A_PROMPT = frozenset({"dialog open", "terminal prompt"})
@@ -41,7 +44,7 @@ PROVIDER_RETRY_REASON = re.compile(r"Retrying(?: \(attempt \d+\))?(?::|$)")
 
 def is_terminal_prompt_id(elicitation_id: str) -> bool:
     """Whether *elicitation_id* names a prompt answered in the terminal, not by a verdict."""
-    return elicitation_id.startswith(TERMINAL_PROMPT_ID_PREFIX)
+    return _TERMINAL_PROMPT_ID.fullmatch(elicitation_id) is not None
 
 
 def _is_prompt(reason: str | None) -> bool:
@@ -49,7 +52,7 @@ def _is_prompt(reason: str | None) -> bool:
 
 
 def _new_elicitation_id() -> str:
-    return f"{TERMINAL_PROMPT_ID_PREFIX}{secrets.token_hex(12)}"
+    return f"{TERMINAL_PROMPT_ID_PREFIX}{secrets.token_hex(_ID_HEX_BYTES)}"
 
 
 def _is_own_card_request(event: dict[str, Any]) -> bool:
@@ -190,13 +193,19 @@ class TerminalPromptTracker:
         """
         Drop a session's prompt once another replica owns it, so this one can't publish it.
 
+        Only this replica forgets it: the new owner persists the session's count and mirrors.
+
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         """
         key = (current_workspace_id(), session_id)
         with self._lock:
             current = self._prompts.pop(key, None)
-            if current is not None:
-                self._clear(session_id, current)
+            if current is None:
+                return
+            if current.timer is not None:
+                current.timer.cancel()
+            if current.published:
+                pending_elicitations.evict(session_id, current.elicitation_id)
 
     def _schedule(self, key: tuple[int, str], prompt: _Prompt) -> None:
         # Off the event loop, a thread timer has no request context: run it in this one.
