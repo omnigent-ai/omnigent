@@ -1195,7 +1195,7 @@ describe("the Factory Team", () => {
       const placement = within(dialog).getByRole("region", { name: "Role placement" });
       expect(within(placement).getByText("Source computer")).toBeInTheDocument();
       expect(within(placement).getByText("/source")).toBeInTheDocument();
-      expect(within(placement).getByText("Later agent")).toBeInTheDocument();
+      expect(within(placement).getByText("Later agent", { selector: "dd" })).toBeInTheDocument();
     },
   );
 
@@ -1233,6 +1233,7 @@ describe("the Factory Team", () => {
   it.each(["instructions", "placement", "agent"])(
     "requires saving role edits before a session can be launched: %s",
     async (field) => {
+      let refreshed = false;
       let finishWrite = () => {};
       const pendingWrite = new Promise<void>((resolve) => {
         finishWrite = resolve;
@@ -1258,7 +1259,8 @@ describe("the Factory Team", () => {
             200,
             {
               ...expected,
-              expected,
+              workspace: refreshed ? "/changed-remotely" : null,
+              expected: refreshed ? { ...expected, workspace: "/changed-remotely" } : expected,
               agent_name: "Project agent",
               agent_next_after: null,
               identity_next_after: null,
@@ -1272,7 +1274,7 @@ describe("the Factory Team", () => {
           ];
         },
       });
-      renderHome();
+      const client = renderHome();
       const dialog = await openTeam();
       if (field === "instructions") {
         fireEvent.change(within(dialog).getByRole("textbox", { name: "Charter" }), {
@@ -1291,6 +1293,19 @@ describe("the Factory Team", () => {
       fireEvent.click(start);
       expect(writes(recorded)).toEqual([]);
       if (field === "instructions") return;
+      refreshed = true;
+      await act(async () => {
+        await client.refetchQueries({
+          queryKey: ["factory", PROJECT_ID, "identity-placement", "orchestrator"],
+        });
+      });
+      await within(dialog).findByText("/changed-remotely");
+      expect(
+        within(dialog).getByRole("combobox", {
+          name: field === "agent" ? "Role agent" : "Role placement",
+        }),
+      ).toHaveValue("0");
+      expect(start).toBeDisabled();
       fireEvent.click(within(dialog).getByRole("button", { name: /Agent & model/ }));
       expect(start).toBeDisabled();
       expect(
@@ -1307,6 +1322,7 @@ describe("the Factory Team", () => {
       expect(start).toBeDisabled();
       fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(JSON.parse(writes(recorded)[0].body!)).toMatchObject({ expected });
       expect(start).toBeDisabled();
       fireEvent.click(within(dialog).getByRole("button", { name: /Agent & model/ }));
       expect(start).toBeDisabled();

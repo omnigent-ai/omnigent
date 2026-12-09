@@ -61,11 +61,11 @@ export function FactoryIdentityPlacement({
         </p>
       )}
       <PlacementForm
-        key={`${identityId}:${placement.dataUpdatedAt}`}
+        key={identityId}
         projectId={projectId}
         identityId={identityId}
         view={placement.data}
-        reload={() => placement.refetch()}
+        reload={async () => (await placement.refetch()).isSuccess}
         refuse={setRefused}
         onUnsavedChange={onUnsavedChange}
         onSaved={async () => {
@@ -90,7 +90,7 @@ function PlacementForm({
   projectId: string;
   identityId: string;
   view: IdentityPlacementView;
-  reload: () => Promise<unknown>;
+  reload: () => Promise<boolean>;
   refuse: (status: number) => void;
   onSaved: () => Promise<unknown>;
   onUnsavedChange: (unsaved: boolean) => void;
@@ -99,6 +99,7 @@ function PlacementForm({
   const [agent, setAgent] = useState("");
   const [conflict, setConflict] = useState(false);
   const [message, setMessage] = useState("");
+  const [expected, setExpected] = useState(view.expected);
   const [agentChoices, setAgentChoices] = useState(view.choices.agent);
   const [placementChoices, setPlacementChoices] = useState(view.choices.placement);
   const [agentNextAfter, setAgentNextAfter] = useState(view.agent_next_after);
@@ -109,9 +110,18 @@ function PlacementForm({
     mutationFn: save,
   });
   const busy = saving.isPending;
+  const dirty = placement !== "" || agent !== "" || busy;
   useEffect(() => {
-    onUnsavedChange(placement !== "" || agent !== "" || busy);
-  }, [placement, agent, busy, onUnsavedChange]);
+    if (dirty) return;
+    setExpected(view.expected);
+    setAgentChoices(view.choices.agent);
+    setPlacementChoices(view.choices.placement);
+    setAgentNextAfter(view.agent_next_after);
+    setIdentityNextAfter(view.identity_next_after);
+  }, [view, dirty]);
+  useEffect(() => {
+    onUnsavedChange(dirty);
+  }, [dirty, onUnsavedChange]);
   useEffect(() => () => onUnsavedChange(false), [onUnsavedChange]);
   async function loadMore(kind: "agent" | "identity") {
     const after = kind === "agent" ? agentNextAfter : identityNextAfter;
@@ -145,7 +155,7 @@ function PlacementForm({
       await updateIdentityPlacement(projectId, identityId, {
         ...(placement !== "" && { placement: placementChoices[Number(placement)].choice }),
         ...(agent !== "" && { agent: agentChoices[Number(agent)].choice }),
-        expected: view.expected,
+        expected,
       });
       setPlacement("");
       setAgent("");
@@ -248,7 +258,19 @@ function PlacementForm({
         Save placement and agent
       </Button>
       {conflict && (
-        <Button type="button" variant="outline" onClick={reload} disabled={busy}>
+        <Button
+          type="button"
+          variant="outline"
+          onClick={async () => {
+            if (await reload()) {
+              setPlacement("");
+              setAgent("");
+              setConflict(false);
+              setMessage("");
+            }
+          }}
+          disabled={busy}
+        >
           Reload role placement
         </Button>
       )}
