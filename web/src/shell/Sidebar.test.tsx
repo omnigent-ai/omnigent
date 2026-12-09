@@ -5978,6 +5978,7 @@ describe("Sidebar view options", () => {
           is_draft: true,
           url: "https://github.com/omnigent-ai/omnigent/pull/419",
           // Opened from a fork, so its branch lives there, not upstream.
+          head_ref: "onboarding-flow",
           head_repository_url: "https://github.com/contributor/omnigent",
         },
       },
@@ -6020,6 +6021,42 @@ describe("Sidebar view options", () => {
     );
     expect(within(tooltip).getByRole("button", { name: "Copy branch name" })).toBeInTheDocument();
     expect(usePullRequestInfoMock).toHaveBeenCalledWith("conv_gh");
+  });
+
+  it.each([
+    { reason: "its PR's head is another branch", pr: { head_ref: "feature/remote" }, prLink: true },
+    {
+      reason: "the host sends script URLs",
+      pr: { url: "javascript:alert(1)", head_repository_url: "javascript:alert(2)" },
+      prLink: false,
+    },
+  ])("leaves the branch unlinked when $reason", async ({ pr, prLink }) => {
+    usePullRequestInfoMock.mockReturnValue({
+      data: {
+        object: "session.github.info",
+        available: true,
+        branch: "onboarding-flow",
+        provider: "github",
+        repo: { name_with_owner: "omnigent-ai/omnigent" },
+        pr: {
+          number: 419,
+          state: "OPEN",
+          url: "https://github.com/omnigent-ai/omnigent/pull/419",
+          head_ref: "onboarding-flow",
+          head_repository_url: "https://github.com/omnigent-ai/omnigent",
+          ...pr,
+        },
+      },
+    });
+    mockConversations([conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent" })]);
+    renderGroupingSidebar();
+
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), { pointerType: "mouse" });
+    const branchRow = await screen.findByTestId("session-tooltip-branch");
+    expect(branchRow).toHaveTextContent("onboarding-flow");
+    expect(within(branchRow).queryByRole("link")).toBeNull();
+    const prRow = screen.getByTestId("session-tooltip-pr");
+    expect(within(prRow).queryByRole("link")).toEqual(prLink ? expect.anything() : null);
   });
 
   it.each([

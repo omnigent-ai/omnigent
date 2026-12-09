@@ -312,6 +312,7 @@ import {
 import { collectUnreadInboxItems } from "@/lib/inbox";
 import { cn } from "@/lib/utils";
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { sessionGithubHosts } from "@/lib/pullRequestReferences/reference";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { COPY_BRANCH_NAME_LABEL, copyBranchName } from "@/pullRequestPage/PullRequestBranchRow";
@@ -6542,11 +6543,26 @@ function SessionTooltipDetailsBlock({ children }: { children: ReactNode }) {
   return <div className="mt-2.5 flex flex-col gap-1 border-t border-border pt-2.5">{children}</div>;
 }
 
-// A detail's value as a link to its page on the code host, or plain text without one.
-function SessionTooltipLink({ href, children }: { href: string | null; children: ReactNode }) {
-  if (!href) return children;
+// A detail's value as a link to its page on the code host, or plain text without one. The URL
+// comes from the session's host, possibly another user's, so only a web page becomes a link.
+function SessionTooltipLink({
+  href,
+  onClick,
+  children,
+}: {
+  href: string | null;
+  onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
+  children: ReactNode;
+}) {
+  if (!href || !parseHttpUrl(href)) return children;
   return (
-    <a href={href} target="_blank" rel="noreferrer" className="text-link hover:underline">
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="text-link hover:underline"
+      onClick={onClick}
+    >
       {children}
     </a>
   );
@@ -6568,15 +6584,12 @@ function SessionTooltipPullRequestLink({
   const behavior = useChatPullRequestLinkBehavior(sessionId);
   const pullRequest = usePullRequestsV2() ? parseCodeHostPullRequestUrl(url, githubHosts) : null;
   return (
-    <a
+    <SessionTooltipLink
       href={url}
-      target="_blank"
-      rel="noreferrer"
-      className="text-link hover:underline"
       onClick={pullRequest ? (event) => behavior.onClick(pullRequest, event) : undefined}
     >
       {children}
-    </a>
+    </SessionTooltipLink>
   );
 }
 
@@ -6639,8 +6652,17 @@ function SessionTooltipDetails({
     (provider === "github" && github?.repo?.name_with_owner
       ? `https://${github.repo.host ?? "github.com"}/${github.repo.name_with_owner}`
       : null);
-  // A PR's branch lives in its source repo (a fork's for a fork PR); unknown when its PR isn't read.
-  const branchRepoUrl = pr ? pr.head_repository_url : prUrl ? null : repoUrl;
+  // The branch links where it lives, under the name shown: a read PR's source repo when the PR's
+  // head is this branch (a fork PR's fork; hosts that don't say mean the PR's repo), else without
+  // a PR the checkout's repo. A PR known only by number leaves it plain.
+  let branchRepoUrl: string | null = null;
+  if (pr) {
+    if (pr.head_ref === branch) {
+      branchRepoUrl = pr.head_repository_url === undefined ? repoUrl : pr.head_repository_url;
+    }
+  } else if (!prUrl) {
+    branchRepoUrl = repoUrl;
+  }
   const branchUrl =
     branchRepoUrl && branch ? repositoryBranchUrl(provider, branchRepoUrl, branch) : null;
   if (
