@@ -66,6 +66,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -157,7 +158,8 @@ class CopilotGatewayConfig:
 
 def _gateway_wire_model(model: str) -> str:
     """Return the gateway endpoint name for *model*, dropping a ``databricks/`` route prefix."""
-    return model.removeprefix("databricks/")
+    # ``is_databricks_model_id`` accepts the route prefix in any case.
+    return re.sub(r"^databricks/", "", model, flags=re.IGNORECASE)
 
 
 def gateway_provider_config(

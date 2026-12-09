@@ -4126,6 +4126,7 @@ def _drive_copilot_menu(
     picks: list[str],
     prompts: list[str] | None = None,
     profiles: list[str] | None = None,
+    gh_login: str | None = None,
 ):
     """Run ``_manage_copilot_harness`` with scripted menu picks and text prompts.
 
@@ -4151,7 +4152,7 @@ def _drive_copilot_menu(
     )
     monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
     monkeypatch.setattr(
-        "omnigent.onboarding.copilot_auth.gh_cli_github_token", lambda host=None: None
+        "omnigent.onboarding.copilot_auth.gh_cli_github_token", lambda host=None: gh_login
     )
     monkeypatch.setattr(
         "omnigent.onboarding.databricks_config.databricks_sdk_installed", lambda: True
@@ -4346,3 +4347,57 @@ def test_copilot_menu_dotted_profile_name_is_not_treated_as_url(
     cfg = load_config()
     assert cfg["providers"]["databricks"] == {"kind": "databricks", "profile": "team.dev"}
     assert cfg["copilot"]["backend"] == "databricks"
+
+
+_DEFAULT_DBX = {"dbx": {"kind": "databricks", "profile": "ws", "default": "anthropic"}}
+
+
+@pytest.mark.parametrize(
+    ("copilot_block", "stored_token", "expected_header"),
+    [
+        # Auto mode, default Databricks provider, no stored token: launches use
+        # Databricks even with a ``gh`` login present.
+        ({}, False, "Copilot — using Databricks (profile ws)"),
+        # Controls: a stored token, or an explicit GitHub choice, keeps GitHub.
+        ({}, True, "Copilot — GitHub token configured"),
+        ({"backend": "github"}, False, "Copilot — using your GitHub CLI login"),
+    ],
+    ids=["auto-default-databricks", "stored-token", "explicit-github"],
+)
+def test_copilot_menu_header_matches_the_effective_backend(
+    isolated_config, monkeypatch, copilot_block, stored_token, expected_header
+) -> None:
+    block = dict(copilot_block)
+    if stored_token:
+        secrets.store_secret("copilot", "gho_x")
+        block["github_token_ref"] = "keychain:copilot"
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": _DEFAULT_DBX, **({"copilot": block} if block else {})})
+    )
+    header = _drive_copilot_menu(monkeypatch, [], gh_login="gho_cli")[0][0]
+    assert header == expected_header
+
+
+@pytest.mark.parametrize(
+    ("copilot_block", "stored_token", "expect_databricks"),
+    [({}, False, True), ({}, True, False), ({"backend": "github"}, False, False)],
+    ids=["auto-default-databricks", "stored-token", "explicit-github"],
+)
+def test_overview_copilot_row_matches_the_effective_backend(
+    isolated_config, monkeypatch, copilot_block, stored_token, expect_databricks
+) -> None:
+    from rich.text import Text
+
+    monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    block = dict(copilot_block)
+    if stored_token:
+        secrets.store_secret("copilot", "gho_x")
+        block["github_token_ref"] = "keychain:copilot"
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": _DEFAULT_DBX, **({"copilot": block} if block else {})})
+    )
+    options, selectable, *_ = _capture_setup_overview(monkeypatch)
+    row = Text.from_markup(options[_overview_row_names(options, selectable).index("Copilot")])
+    assert ("Databricks" in row.plain) is expect_databricks

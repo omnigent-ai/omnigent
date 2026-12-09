@@ -1490,17 +1490,18 @@ def test_gateway_provider_config_routes_model_family_to_surface(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefix", ["databricks/", "Databricks/", "DATABRICKS/"], ids=["lower", "mixed", "upper"]
+)
 async def test_gateway_session_uses_byok_provider_without_github_token(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, prefix: str
 ) -> None:
     def _no_github_lookup(host: str | None = None) -> str:
         raise AssertionError("gateway mode must not resolve a GitHub token")
 
     monkeypatch.setattr(copilot_executor, "_ambient_github_token", _no_github_lookup)
     state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
-    ex = CopilotExecutor(
-        model="databricks/databricks-claude-sonnet-4-6", gateway=_gateway(tmp_path)
-    )
+    ex = CopilotExecutor(model=f"{prefix}databricks-claude-sonnet-4-6", gateway=_gateway(tmp_path))
     events = [e async for e in ex.run_turn([_user("hi")], [], "SYS")]
     assert [e for e in events if isinstance(e, TurnComplete)]
     client_kwargs = state["client_kwargs"][0]

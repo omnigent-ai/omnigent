@@ -59,9 +59,10 @@ _HOST_FIELD = "github_host"
 _BACKEND_FIELD = "backend"
 _DATABRICKS_PROVIDER_FIELD = "databricks_provider"
 
-# Values of ``copilot.backend``. Absent means "auto": follow a stored GitHub
-# token, else the default Databricks provider (the behavior before setup could
-# choose a backend), so GitHub-token users see no change.
+# Values of ``copilot.backend``. Absent means "auto": a stored Copilot token
+# wins over a default Databricks provider (which is used for an unset or
+# ``databricks-*`` model), and ambient GitHub credentials only matter when
+# neither is configured, so GitHub-token users see no change.
 COPILOT_BACKEND_DATABRICKS = "databricks"
 COPILOT_BACKEND_GITHUB = "github"
 
@@ -426,3 +427,30 @@ def copilot_databricks_default_provider(
         if isinstance(profile, str) and profile:
             return ProviderEntry(name="databricks", kind=DATABRICKS_KIND, profile=profile)
     return None
+
+
+def copilot_databricks_provider_for_default_model(
+    config: dict[str, object] | None = None,
+) -> ProviderEntry | None:
+    """Return the Databricks provider a launch with no explicit model would use.
+
+    The one place that orders the config-driven precedence, shared by the
+    runtime router and the ``omni setup`` displays so they cannot disagree:
+    an explicit ``github`` choice wins, then a Databricks provider picked in
+    setup, then a stored Copilot GitHub token (GitHub), then the default
+    Databricks provider.
+
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: The ``databricks``-kind provider, or ``None`` when GitHub is the
+        backend (or nothing Databricks is configured).
+    :raises OmnigentError: If the ``providers:`` block is malformed.
+    """
+    cfg = load_config() if config is None else config
+    if copilot_backend(cfg) == COPILOT_BACKEND_GITHUB:
+        return None
+    picked = copilot_selected_databricks_provider(cfg)
+    if picked is not None:
+        return picked
+    if resolve_copilot_github_token(cfg) is not None:
+        return None
+    return copilot_databricks_default_provider(cfg)

@@ -3015,6 +3015,7 @@ def _manage_copilot_harness() -> None:
         COPILOT_SECRET_NAME,
         copilot_backend,
         copilot_backend_settings,
+        copilot_databricks_provider_for_default_model,
         copilot_github_host,
         copilot_github_token_configured,
         copilot_github_token_ref,
@@ -3039,8 +3040,11 @@ def _manage_copilot_harness() -> None:
         backend = copilot_backend(config)
         try:
             picked = copilot_selected_databricks_provider(config)
+            # What a launch with no explicit model actually uses (same precedence
+            # as the runtime), so the header never contradicts routing.
+            effective = copilot_databricks_provider_for_default_model(config)
         except OmnigentError:
-            picked = None
+            picked = effective = None
 
         rows: list[_HarnessMenuRow] = []
         if picked is not None:
@@ -3070,9 +3074,9 @@ def _manage_copilot_harness() -> None:
             rows.append(_HarnessMenuRow("Clear GitHub Enterprise host", action="clear_host"))
         rows.append(_HarnessMenuRow("← Back", action="back"))
 
-        if picked is not None:
-            header = f"Copilot — using Databricks (profile {picked.profile})"
-            if token_set:
+        if effective is not None:
+            header = f"Copilot — using Databricks (profile {effective.profile})"
+            if picked is not None and token_set:
                 status = status or (
                     "A stored GitHub token is kept but not used while Databricks is selected."
                 )
@@ -3949,9 +3953,9 @@ def _run_configure_harnesses_interactive() -> None:
     from omnigent.onboarding.copilot_auth import (
         COPILOT_EXTRA,
         COPILOT_TOKEN_ENV_VARS,
+        copilot_databricks_provider_for_default_model,
         copilot_github_token_configured,
         copilot_sdk_installed,
-        copilot_selected_databricks_provider,
     )
     from omnigent.onboarding.cursor_auth import cursor_api_key_configured
     from omnigent.onboarding.extra_install import extra_install_display
@@ -4409,7 +4413,7 @@ def _run_configure_harnesses_interactive() -> None:
 
         # Copilot — GitHub token or Databricks (github-copilot-sdk extra is soft).
         try:
-            _copilot_dbx = copilot_selected_databricks_provider(config)
+            _copilot_dbx = copilot_databricks_provider_for_default_model(config)
         except OmnigentError:
             _copilot_dbx = None
         if _copilot_dbx is not None:

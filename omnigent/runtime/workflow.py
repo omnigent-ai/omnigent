@@ -2795,8 +2795,7 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
     from omnigent.onboarding.copilot_auth import (
         COPILOT_BACKEND_GITHUB,
         copilot_backend,
-        copilot_databricks_default_provider,
-        copilot_selected_databricks_provider,
+        copilot_databricks_provider_for_default_model,
         resolve_copilot_github_token,
     )
 
@@ -2831,20 +2830,16 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
         return _synthesize_databricks_provider(str(legacy_profile))
     model = _resolve_spec_model(spec)
     databricks_model = model is not None and is_databricks_model_id(model)
-    backend = copilot_backend()
-    if backend == COPILOT_BACKEND_GITHUB:
-        return None
-    # An explicit Databricks choice from setup outranks a stored GitHub token.
-    if (model is None or databricks_model) and (
-        picked := copilot_selected_databricks_provider()
-    ) is not None:
-        return picked
-    if resolve_copilot_github_token() is not None:
+    if copilot_backend() == COPILOT_BACKEND_GITHUB:
         return None
     if model is None or databricks_model:
-        default = copilot_databricks_default_provider()
-        if default is not None:
-            return default
+        # Shared with the setup displays: picked provider, else (no stored
+        # token) the default Databricks provider.
+        provider = copilot_databricks_provider_for_default_model()
+        if provider is not None:
+            return provider
+    if resolve_copilot_github_token() is not None:
+        return None
     if databricks_model:
         return _synthesize_databricks_provider(None)
     if model is None and _copilot_relies_on_ambient_databricks():
