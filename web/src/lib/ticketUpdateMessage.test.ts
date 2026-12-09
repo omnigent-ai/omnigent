@@ -269,6 +269,7 @@ describe("router ticket frames", () => {
     ["an agent's session", workerSource],
     ["a session id from a deployment that doesn't use uuids", "session worker-7"],
     ["a sign-in id", "reader@example.com"],
+    ["a sign-in id of 128 characters", "a".repeat(128)],
     ["the project owner", "the project owner"],
   ])("reads an event from %s", (_name, source) => {
     expect(parseTicketUpdateMessage(frame('{"text": "Note"}', "comment", source))).toEqual({
