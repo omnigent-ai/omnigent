@@ -9102,10 +9102,9 @@ it("draws the requester and linked agents as small avatars named in tooltips", a
     );
     fireEvent.pointerLeave(target, { pointerType: "mouse" });
   };
-  await hover(within(chips).getByText("B").parentElement!, "Builder");
-  const more = within(chips).getByTestId("factory-card-agents-more");
-  expect(more).toHaveTextContent("+3");
-  await hover(more, "3 more agents");
+  expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+3");
+  // One tooltip names the whole group, so nobody has to hover each small circle.
+  await hover(chips, "5 agentsBuilderClaude Codeand 3 more");
   const requester = within(card)
     .getAllByTestId("factory-avatar")
     .find((avatar) => !chips.contains(avatar))!;

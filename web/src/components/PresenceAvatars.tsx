@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactElement, ReactNode } from "react";
+import { Fragment, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { Avatar, AvatarFallback, AvatarGroupCount } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getCurrentAuthorId } from "@/lib/identity";
@@ -13,16 +13,18 @@ export interface AvatarStackItem {
   id: string;
   /** Listed in the overflow chip's tooltip once this item folds into it. */
   name: string;
-  tooltip: ReactNode;
-  /** The circle, which must forward its ref and props so its tooltip can anchor to it. */
+  /** Its own tooltip, unless the stack has one tooltip for the whole group. */
+  tooltip?: ReactNode;
+  /** The circle, which must forward its ref and props so a tooltip can anchor to it. */
   avatar: ReactElement;
 }
 
-/** A row of avatars with a tooltip each; past three, a `+N` chip folds in the rest. */
+/** A row of avatars; past three, a `+N` chip folds in the rest. */
 export function AvatarStack({
   items,
   more = 0,
-  moreLabel,
+  moreCapped = false,
+  tooltip,
   overlap = false,
   overflowTestId,
   countClassName,
@@ -32,9 +34,11 @@ export function AvatarStack({
   items: readonly AvatarStackItem[];
   /** Members counted beyond `items`, such as ones the server didn't list. */
   more?: number;
-  /** The overflow tooltip's text for `more`. */
-  moreLabel?: string;
-  /** Overlap the circles, ringed in the card color, instead of spacing them apart. */
+  /** `more` is a lower bound, so the chip reads `+N+`. */
+  moreCapped?: boolean;
+  /** One tooltip for the whole group, in place of a tooltip per circle. */
+  tooltip?: ReactNode;
+  /** Overlap the circles, each ringed in the solid card color, instead of spacing them apart. */
   overlap?: boolean;
   overflowTestId?: string;
   countClassName?: string;
@@ -43,39 +47,49 @@ export function AvatarStack({
   const hidden = items.slice(MAX_VISIBLE_AVATARS);
   const count = hidden.length + more;
   if (visible.length === 0 && count === 0) return null;
-  const overflowNames = hidden.map((item) => item.name);
-  if (more > 0 && moreLabel) overflowNames.push(moreLabel);
-  return (
+  const grouped = tooltip !== undefined;
+  const withTooltip = (key: string, trigger: ReactElement, content: ReactNode) =>
+    grouped ? (
+      <Fragment key={key}>{trigger}</Fragment>
+    ) : (
+      <Tooltip key={key}>
+        <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+        <TooltipContent>{content}</TooltipContent>
+      </Tooltip>
+    );
+  // A plain element triggers the group tooltip: React 18 drops refs on AvatarGroup.
+  const stack = (
     <div
       {...props}
       className={cn(
         "flex shrink-0 items-center",
         overlap
-          ? "-space-x-1.5 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-card"
+          ? "-space-x-1.5 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-card-solid"
           : "gap-1",
         className,
       )}
     >
-      {visible.map((item) => (
-        <Tooltip key={item.id}>
-          <TooltipTrigger asChild>{item.avatar}</TooltipTrigger>
-          <TooltipContent>{item.tooltip}</TooltipContent>
-        </Tooltip>
-      ))}
-      {count > 0 && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <AvatarGroupCount
-              data-testid={overflowTestId}
-              className={cn(overlap && "ring-card", countClassName)}
-            >
-              +{count}
-            </AvatarGroupCount>
-          </TooltipTrigger>
-          <TooltipContent>{overflowNames.join(", ")}</TooltipContent>
-        </Tooltip>
-      )}
+      {visible.map((item) => withTooltip(item.id, item.avatar, item.tooltip))}
+      {count > 0 &&
+        withTooltip(
+          "more",
+          <AvatarGroupCount
+            data-testid={overflowTestId}
+            className={cn(overlap && "ring-card-solid", countClassName)}
+          >
+            +{count}
+            {moreCapped && "+"}
+          </AvatarGroupCount>,
+          hidden.map((item) => item.name).join(", "),
+        )}
     </div>
+  );
+  if (!grouped) return stack;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{stack}</TooltipTrigger>
+      <TooltipContent>{tooltip}</TooltipContent>
+    </Tooltip>
   );
 }
 

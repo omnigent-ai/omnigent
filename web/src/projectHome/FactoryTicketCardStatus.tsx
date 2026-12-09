@@ -109,6 +109,10 @@ function waitText(
   return "Waiting";
 }
 
+function isStale(status: TicketCardStatus, now: number): boolean {
+  return now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
+}
+
 /** Recorded list facts only; this hint grants no response or session access. */
 export function TicketCardStatusLine({
   status,
@@ -124,7 +128,7 @@ export function TicketCardStatusLine({
   const known = agents?.filter((agent) => agent.state !== "unknown") ?? [];
   const updates = known.flatMap((agent) => (agent.last_update !== null ? [agent.last_update] : []));
   const lastUpdate = updates.length ? Math.max(...updates) : null;
-  const stale = now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
+  const stale = isStale(status, now);
   const elapsed = elapsedSinceReceipt(status, now);
   const updateAge =
     lastUpdate === null ? null : Math.max(0, (status.observed_at - lastUpdate) * 1000) + elapsed;
@@ -143,38 +147,81 @@ export function TicketCardStatusLine({
   ) {
     text = "Session activity unknown";
   }
-  const total = status.agents_total;
-  const capped = status.agents_total_capped === true;
-  const count =
-    total !== null && total > 0
-      ? `${total}${capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`
-      : null;
-  const named = (agents ?? []).flatMap((agent) =>
-    agent.name !== null ? [{ ...agent, name: agent.name }] : [],
-  );
-  if (!text && !count) return null;
+  if (!text) return null;
   return (
     <span
       data-testid="factory-card-status"
       className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground"
     >
-      {text && (
-        <span
-          data-testid="factory-card-status-text"
-          className="min-w-0 flex-1 truncate"
-          title={text}
-        >
-          {text}
-        </span>
+      <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate" title={text}>
+        {text}
+      </span>
+    </span>
+  );
+}
+
+/** The card footer's linked agents: overlapping avatars named in one tooltip, then `+N`. */
+export function TicketCardAgents({ status }: { status: TicketCardStatus | null | undefined }) {
+  const { enabled } = useCardStatus();
+  const now = useContext(CardStatusClock);
+  if (!enabled || !status) return null;
+  const total = status.agents_total;
+  if (total === null || total < 1) return null;
+  const capped = status.agents_total_capped === true;
+  const count = `${total}${capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`;
+  const agents = status.agents;
+  const named = (agents ?? []).flatMap((agent) =>
+    agent.name !== null ? [{ ...agent, name: agent.name }] : [],
+  );
+  const more = Math.max(0, total - named.length);
+  const stale = isStale(status, now);
+  return (
+    <span className="flex shrink-0 items-center tabular-nums">
+      {named.length === 0 ? (
+        count
+      ) : (
+        <TooltipProvider delayDuration={0}>
+          {/* The screen reader text below names each agent and the count. */}
+          <AvatarStack
+            overlap
+            aria-hidden
+            data-testid="factory-card-agents"
+            overflowTestId="factory-card-agents-more"
+            countClassName="size-5 text-[0.5625rem] font-semibold"
+            items={named.map((agent) => ({
+              id: agent.session_id,
+              name: agent.name,
+              avatar: (
+                <FactoryAvatar
+                  small
+                  name={agent.name}
+                  colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
+                />
+              ),
+            }))}
+            more={more}
+            moreCapped={capped}
+            tooltip={
+              <span className="flex flex-col gap-0.5">
+                <span className="text-muted-foreground">{count}</span>
+                {named.map((agent) => (
+                  <span key={agent.session_id} className="font-medium">
+                    {agent.name}
+                  </span>
+                ))}
+                {more > 0 && (
+                  <span className="text-muted-foreground">
+                    and {more}
+                    {capped && "+"} more
+                  </span>
+                )}
+              </span>
+            }
+          />
+        </TooltipProvider>
       )}
-      {count &&
-        (named.length > 0 && total !== null ? (
-          <TicketAgentChips agents={named} total={total} capped={capped} />
-        ) : (
-          <span className="shrink-0 tabular-nums">{count}</span>
-        ))}
       <span className="sr-only">
-        {named.length > 0 && count && `${count}. `}
+        {named.length > 0 && `${count}. `}
         {agents?.map((agent) => {
           if (agent.state === "unknown") return "Session activity unknown. ";
           const state =
@@ -183,48 +230,5 @@ export function TicketCardStatusLine({
         })}
       </span>
     </span>
-  );
-}
-
-type NamedCardAgent = NonNullable<TicketCardStatus["agents"]>[number] & { name: string };
-
-/** The ticket's linked agents as overlapping avatars, named in tooltips, with the rest as `+N`. */
-function TicketAgentChips({
-  agents,
-  total,
-  capped,
-}: {
-  agents: NamedCardAgent[];
-  total: number;
-  capped: boolean;
-}) {
-  const more = Math.max(0, total - agents.length);
-  return (
-    // Text-only tooltips close on leave, so the neighboring chip's opens at once.
-    <TooltipProvider delayDuration={0} disableHoverableContent>
-      {/* The status line's screen reader text already names each agent and the count. */}
-      <AvatarStack
-        overlap
-        aria-hidden
-        data-testid="factory-card-agents"
-        overflowTestId="factory-card-agents-more"
-        className="ml-auto"
-        countClassName="size-5 text-[0.5625rem] font-semibold tabular-nums"
-        items={agents.map((agent) => ({
-          id: agent.session_id,
-          name: agent.name,
-          tooltip: agent.name,
-          avatar: (
-            <FactoryAvatar
-              small
-              name={agent.name}
-              colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
-            />
-          ),
-        }))}
-        more={more}
-        moreLabel={`${more}${capped ? "+" : ""} more ${more === 1 && !capped ? "agent" : "agents"}`}
-      />
-    </TooltipProvider>
   );
 }

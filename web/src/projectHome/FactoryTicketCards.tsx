@@ -16,7 +16,7 @@ import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
+import { TicketCardAgents, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { personName } from "./factoryTicketLabels";
@@ -281,19 +281,22 @@ export function TicketCard({
           </span>
           {ticket.requested_by && <TicketRequester requestedBy={ticket.requested_by} />}
         </span>
-        {ticket.comment_count > 0 && (
-          <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
-            {desktopPresentation ? (
-              <>
-                <MessageSquareIcon aria-hidden className="size-3.5" />
-                <span aria-hidden>{ticket.comment_count}</span>
-                <span className="sr-only">{commentLabel}</span>
-              </>
-            ) : (
-              commentLabel
-            )}
-          </span>
-        )}
+        <span className="flex shrink-0 items-center gap-2">
+          <TicketCardAgents status={ticket.card_status} />
+          {ticket.comment_count > 0 && (
+            <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
+              {desktopPresentation ? (
+                <>
+                  <MessageSquareIcon aria-hidden className="size-3.5" />
+                  <span aria-hidden>{ticket.comment_count}</span>
+                  <span className="sr-only">{commentLabel}</span>
+                </>
+              ) : (
+                commentLabel
+              )}
+            </span>
+          )}
+        </span>
       </span>
     </Link>
   );
