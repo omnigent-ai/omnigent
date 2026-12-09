@@ -7,6 +7,7 @@ the image. Every request is recorded with whether it carried a token.
 
 from __future__ import annotations
 
+import re
 import struct
 import threading
 import zlib
@@ -21,6 +22,7 @@ from omnigent.inner.egress.certs import HostCertCache
 
 ATTACHMENT_HOST = "github.com"
 BUCKET_HOST = "github-production-user-asset-6210df.s3.amazonaws.com"
+_ASSET_ID = re.compile(r"[0-9a-f-]{1,64}")
 
 
 def solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -73,8 +75,10 @@ def github_attachments(directory: Path, image: bytes = PNG) -> Iterator[GitHubAt
             host = (self.headers.get("Host") or "").split(":", 1)[0]
             path = self.path.split("?", 1)[0]
             attachments.requests.append((host, path, "Authorization" in self.headers))
-            if host == ATTACHMENT_HOST and path.startswith("/user-attachments/assets/"):
-                asset = path.rsplit("/", 1)[-1]
+            prefix = "/user-attachments/assets/"
+            asset = path[len(prefix) :] if path.startswith(prefix) else ""
+            # Only an ID of hex digits and dashes goes into the redirect, as GitHub's are.
+            if host == ATTACHMENT_HOST and _ASSET_ID.fullmatch(asset):
                 self.send_response(302)
                 self.send_header(
                     "Location",
