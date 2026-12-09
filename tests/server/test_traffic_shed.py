@@ -37,12 +37,15 @@ def _scope(
     query: bytes = b"",
     kind: str = "http",
     client: str | None = None,
+    origin: str | None = None,
 ) -> dict[str, object]:
     headers = []
     if user_agent is not None:
         headers.append((b"user-agent", user_agent.encode()))
     if client is not None:
         headers.append((b"x-omnigent-client", client.encode()))
+    if origin is not None:
+        headers.append((b"origin", origin.encode()))
     scope: dict[str, object] = {
         "type": kind,
         "path": path,
@@ -92,6 +95,26 @@ def _scope(
         (_scope("/v1/sessions/s1", user_agent=None), "automated"),
         (_scope("/v1/sessions/updates", kind="websocket", user_agent=SDK), "automated"),
         (_scope("/v1/sessions/s1", user_agent=SDK, client="web"), "interactive_read"),
+        # Runners and hosts from before component User-Agents: bare httpx + internal Origin.
+        (
+            _scope(
+                "/v1/sessions/s1/agent/contents",
+                user_agent="python-httpx/0.27.2",
+                origin="omnigent://internal",
+            ),
+            "control",
+        ),
+        (_scope("/v1/sessions/s1", user_agent=None, origin="omnigent://internal"), "control"),
+        # The SDK sends the internal Origin too, but names itself, so it stays automated.
+        (_scope("/v1/sessions/s1", user_agent=SDK, origin="omnigent://internal"), "automated"),
+        (
+            _scope("/v1/sessions/s1", user_agent=BROWSER, origin="omnigent://internal"),
+            "interactive_read",
+        ),
+        (
+            _scope("/v1/sessions/s1", user_agent="curl/8.5.0", origin="https://example.com"),
+            "automated",
+        ),
     ],
 )
 def test_traffic_class(scope: dict[str, object], expected: str | None) -> None:
@@ -120,7 +143,10 @@ def test_config_static_classes() -> None:
 @pytest.mark.parametrize(
     "block",
     [
+        None,
         "background",
+        {"classes": None},
+        {"classes": False},
         {"classes": "background"},
         {"classes": ["everything"]},
         {"retry_after_s": 0},
