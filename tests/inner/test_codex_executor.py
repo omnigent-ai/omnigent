@@ -201,19 +201,20 @@ def test_brokered_gateway_removes_inherited_auth_environment(
     assert "real-databricks-token" not in repr(executor._codex_config_overrides)
     assert "real-client-secret" not in repr(executor._codex_config_overrides)
 
-    with pytest.raises(ValueError, match="exact gateway base URL path"):
-        CodexExecutor(
-            codex_path="/bin/echo",
-            os_env=os_env,
-            model="gpt-daybreak-blue-latest",
-            gateway=True,
-            brokered_gateway=True,
-            gateway_host="https://model.example.com",
-            base_url_override="https://model.example.com",
-            gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND,
-            enable_web_search=False,
-            disable_native_tools=True,
-        )
+    # A root base URL routes to /responses, matching the workflow's egress rule.
+    root_executor = CodexExecutor(
+        codex_path="/bin/echo",
+        os_env=os_env,
+        model="gpt-daybreak-blue-latest",
+        gateway=True,
+        brokered_gateway=True,
+        gateway_host="https://model.example.com",
+        base_url_override="https://model.example.com",
+        gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND,
+        enable_web_search=False,
+        disable_native_tools=True,
+    )
+    assert root_executor._env[BROKERED_CODEX_RESPONSES_PATH_ENV] == "/responses"
 
 
 def test_brokered_gateway_pins_generated_thread_provider() -> None:
