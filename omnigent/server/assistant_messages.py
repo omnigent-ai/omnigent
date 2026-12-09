@@ -153,7 +153,8 @@ def _suggestion(entry: object) -> TellSuggestion:
     reject_unknown_fields(trigger, frozenset({"kind", "subject"}), "trigger")
     if trigger.get("kind") not in TRIGGER_KINDS:
         raise _invalid(f"trigger.kind must be one of {', '.join(TRIGGER_KINDS)}")
-    subject = trigger.get("subject")
+    # The brief names no subject, so one sent with it is dropped rather than refused.
+    subject = None if trigger["kind"] == "brief" else trigger.get("subject")
     if subject is not None and not valid_subject(subject):
         raise _invalid("trigger.subject must be the id the nudge named")
     why = fields.get("why")

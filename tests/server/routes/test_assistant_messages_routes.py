@@ -148,6 +148,30 @@ async def test_tell_person_writes_its_suggestions_with_ids_from_their_triggers(
     assert (second["why"], second["sources"]) == (None, [])
 
 
+async def test_a_brief_suggestion_drops_a_subject_it_was_sent_with(
+    otto_chat: SimpleNamespace,
+) -> None:
+    told = await otto_chat.client.post(
+        TELL,
+        json={
+            "text": "2 things need you.",
+            "suggestions": [
+                {
+                    "text": "Answer the two open decisions.",
+                    "trigger": {"kind": "brief", "subject": "morning brief, 2 decisions"},
+                }
+            ],
+        },
+        headers=_as(ALICE, otto_chat.otto),
+    )
+
+    assert told.status_code == 200, told.text
+    (message,) = _messages(otto_chat, otto_chat.otto)
+    (suggestion,) = message["content"][1:]
+    assert suggestion["trigger"] == {"kind": "brief", "subject": None}
+    assert suggestion["id"].startswith("brief:~")
+
+
 async def test_a_told_message_is_what_the_unread_dot_points_at(
     otto_chat: SimpleNamespace,
 ) -> None:
@@ -228,7 +252,7 @@ async def test_tell_person_is_refused_from_any_session_that_is_not_otto(
         {"text": "ok", "suggestions": [{"text": "x", "trigger": {"kind": "anything"}}]},
         {
             "text": "ok",
-            "suggestions": [{"text": "x", "trigger": {"kind": "brief", "subject": "~1"}}],
+            "suggestions": [{"text": "x", "trigger": {"kind": "ask_waiting", "subject": "~1"}}],
         },
         {"text": "ok", "suggestions": [{"text": "", "trigger": {"kind": "brief"}}]},
         {"text": "ok", "suggestions": [{"text": "x"}]},

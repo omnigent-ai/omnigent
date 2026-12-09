@@ -6,15 +6,19 @@ profile stores with a shared fake clock, and the nudge sources are fakes with ex
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities.assistant_mail import MailSender
+from omnigent.entities.project_ticket import CreateTicket, TicketActor, UpdateTicket
 from omnigent.server.assistant_rules import add_rule, delete_rule, set_suggestion_state
 from omnigent.server.assistant_settings import (
     DEFAULT_NOTIFICATIONS,
@@ -30,15 +34,20 @@ from omnigent.server.assistant_suggestions import (
     FailingAutomation,
     automation_nudges,
     brief_time,
+    build_assistant_suggestions,
     idle_sessions_nudge,
     is_quiet_time,
     needs_you_nudges,
     next_working_time,
     place_nudge,
 )
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.needs_you import APPROVAL, BLOCKED, DECISION, NeedsYouItem
 from omnigent.stores.assistant_mail_store import AssistantMailStore
 from omnigent.stores.assistant_profile_store import AssistantProfileStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.project_ticket_store import ProjectTicketStore
 
 _OWNER = "alice@example.com"
 _OTTO = "a" * 32
@@ -383,6 +392,49 @@ def test_a_reminder_on_another_day_alone_gets_no_brief(
     suggestions.suggest_for(_OWNER)
 
     assert _rows(store, "brief") == []
+
+
+@pytest.mark.parametrize(
+    ("auth_enabled", "project_owner"),
+    [(True, RESERVED_USER_LOCAL), (False, None)],
+    ids=["single-user runtime", "auth off"],
+)
+def test_the_local_owners_brief_lists_the_asks_their_needs_you_shows(
+    db_uri: str,
+    store: AssistantMailStore,
+    profiles: AssistantProfileStore,
+    clock: _Clock,
+    auth_enabled: bool,
+    project_owner: str | None,
+) -> None:
+    # A single-user runtime serves each request as "local", so its projects are local's.
+    projects = SqlAlchemyProjectStore(db_uri)
+    tickets = ProjectTicketStore(db_uri)
+    project = projects.create(uuid4().hex, "Board", project_owner)
+    worker = TicketActor(project_owner, uuid4().hex, uuid4().hex)
+    ticket = tickets.create(project.id, CreateTicket(title="Pick a base branch"), worker)
+    tickets.update(project.id, ticket["id"], UpdateTicket(labels=[{"key": "needs-human"}]), worker)
+    profiles.claim(RESERVED_USER_LOCAL)
+    profiles.bind(RESERVED_USER_LOCAL, "b" * 32)
+    suggestions = build_assistant_suggestions(
+        store,
+        profiles,
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        project_store=projects,
+        ticket_store=tickets,
+        scheduled_task_store=None,
+        factory=lambda: None,
+        owner_scope=lambda _user: nullcontext(),
+        sessions=lambda: SimpleNamespace(session_for=lambda _owner: None),
+        auth_enabled=auth_enabled,
+        clock=clock,
+    )
+    clock.now = _at(2, 7, 57)
+    suggestions.suggest_for(RESERVED_USER_LOCAL)
+
+    (brief,) = _rows(store, "brief", owner=RESERVED_USER_LOCAL)
+    assert "Needs-you items open now (1):" in brief.text
+    assert "Pick a base branch" in brief.text
 
 
 def test_no_brief_when_there_is_nothing_for_it_to_cover(

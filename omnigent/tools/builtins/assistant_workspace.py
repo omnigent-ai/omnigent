@@ -313,7 +313,10 @@ class TellPersonTool(_AssistantWorkspaceTool):
                                 "kind": {"type": "string", "enum": list(TRIGGER_KINDS)},
                                 "subject": {
                                     "type": "string",
-                                    "description": "The subject the row's trigger named.",
+                                    "description": (
+                                        "The id a nudge row's trigger named, e.g. a ticket "
+                                        "id. Leave it out for the brief."
+                                    ),
                                 },
                             },
                             required=("kind",),

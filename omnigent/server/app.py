@@ -5328,6 +5328,7 @@ def create_app(
                 factory=lambda: app.state.factory,
                 owner_scope=factory_owner_scope,
                 sessions=lambda: assistant_sessions(app),
+                auth_enabled=auth_provider is not None,
             )
         app.include_router(
             create_assistant_mail_router(

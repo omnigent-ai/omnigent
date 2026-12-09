@@ -575,12 +575,17 @@ def build_assistant_suggestions(
     factory: Callable[[], FactoryRuntime | None],
     owner_scope: Callable[[str | None], AbstractContextManager[None]],
     sessions: Callable[[], AssistantSessions],
+    auth_enabled: bool,
+    clock: Callable[[], int] = now_epoch,
 ) -> AssistantSuggestions:
     """The sweep over the server's stores; a missing store leaves its triggers out.
 
     :param factory: The Factory runtime when it's on, read at each sweep.
     :param owner_scope: Binds a person's account, so their Needs-you read sees what they see.
     :param sessions: The installed assistant sessions, to leave Otto's own out of idle ones.
+    :param auth_enabled: Whether the server identifies requests. A single-user runtime serves
+        each request as the user ``local``, so the local owner's projects belong to ``local``.
+    :param clock: Unix epoch seconds; tests pass a fake.
     """
     from omnigent.server.assistant_needs_you import owner_needs_you
     from omnigent.server.needs_you import NEEDS_YOU_LIMIT_MAX
@@ -588,14 +593,19 @@ def build_assistant_suggestions(
     def user_of(owner: str) -> str | None:
         return None if owner == RESERVED_USER_LOCAL else owner
 
+    def reader_of(owner: str) -> str | None:
+        """Who the person's requests read as, so the sweep sees the Needs-you list they do."""
+        return owner if auth_enabled else user_of(owner)
+
     needs_you: Callable[[str, int], Sequence[NeedsYouItem]] | None = None
     if conversation_store is not None and project_store is not None and ticket_store is not None:
         conversations, projects, tickets = conversation_store, project_store, ticket_store
 
         def read_needs_you(owner: str, now: int) -> Sequence[NeedsYouItem]:
-            with owner_scope(user_of(owner)):
+            reader = reader_of(owner)
+            with owner_scope(reader):
                 return owner_needs_you(
-                    user_of(owner),
+                    reader,
                     owner=owner,
                     project_store=projects,
                     ticket_store=tickets,
@@ -645,4 +655,5 @@ def build_assistant_suggestions(
         needs_you=needs_you,
         automations=automations,
         idle_sessions=idle_sessions,
+        clock=clock,
     )
