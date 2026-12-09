@@ -436,6 +436,16 @@ async def test_serve_tunnel_waits_for_rate_limit_hints_and_backs_off_without_one
 
 
 @pytest.mark.asyncio
+async def test_serve_tunnel_backs_off_past_a_repeated_short_rate_limit_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A short ``Retry-After`` is a floor: repeated 429s keep backing off past it."""
+    sleeps = await _reconnect_sleeps(monkeypatch, [_upgrade_429("1")] * 5)
+    # The larger of the 1 s hint and half the doubling step (1, 2, 4, 8, 16 s).
+    assert sleeps == [1.0, 1.0, 2.0, 4.0, 8.0]
+
+
+@pytest.mark.asyncio
 async def test_serve_tunnel_fails_loud_on_protocol_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

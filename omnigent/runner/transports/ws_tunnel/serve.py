@@ -138,8 +138,8 @@ _TUNNEL_RECYCLE_HTTP_STATUSES = {502}
 # while staying far inside the server's 10-20s disconnect grace window.
 _RECYCLE_RECONNECT_MIN_S = 0.5
 _RECYCLE_RECONNECT_MAX_S = 3.0
-# A rate-limited upgrade (HTTP 429) or close (1013) waits for the server's hint plus
-# up to 20%; without one it backs off from 1 s to a minute with jitter.
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute with
+# jitter, waiting at least the server's hint plus up to 20%.
 _RATE_LIMIT_BACKOFF_BASE_S = 1.0
 _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
@@ -906,12 +906,14 @@ async def serve_tunnel(
                 _RATE_LIMIT_BACKOFF_CAP_S,
             )
             retry_reason = f"rate limited by the server ({retry_reason})"
-            jittered = (
-                min(hint_s, _RATE_LIMIT_MAX_HINT_S)
-                * (1.0 + random.random() * _RATE_LIMIT_HINT_JITTER)
-                if hint_s is not None
-                else rate_limit_delay_s * (1.0 + random.random()) / 2
-            )
+            jittered = rate_limit_delay_s * (1.0 + random.random()) / 2
+            if hint_s is not None:
+                # The hint is a floor: a repeated short hint still backs off.
+                jittered = max(
+                    jittered,
+                    min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                    * (1.0 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                )
         elif server_recycle:
             # A rollout retires many tunnels within the same short window;
             # spread reconnects uniformly across it instead of the ±50%
@@ -935,7 +937,7 @@ async def serve_tunnel(
             "runner tunnel disconnected: %s; retrying in %.2fs (jittered from %.2fs)",
             retry_reason,
             jittered,
-            (hint_s if hint_s is not None else rate_limit_delay_s) if rate_limited else delay_s,
+            max(hint_s or 0.0, rate_limit_delay_s) if rate_limited else delay_s,
             extra=debug_event(
                 "runner_tunnel_disconnected",
                 session_id=runner_primary_session_id(),
