@@ -370,6 +370,29 @@ async def _reconnect_sleeps(
 
 
 @pytest.mark.asyncio
+async def test_serve_tunnel_caps_rate_limit_waits_and_resets_after_a_healthy_tunnel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hints and the hint-less backoff are capped; a healthy connection resets the backoff."""
+    monkeypatch.setattr(serve_module, "_RATE_LIMIT_MAX_HINT_S", 30.0)
+    monkeypatch.setattr(serve_module, "_RATE_LIMIT_BACKOFF_CAP_S", 4.0)
+    monkeypatch.setattr(serve_module, "_STABLE_CONNECTION_DURATION_S", 0.0)
+    sleeps = await _reconnect_sleeps(
+        monkeypatch,
+        [
+            _upgrade_429("999"),
+            _upgrade_429(),
+            _upgrade_429(),
+            _upgrade_429(),
+            "connected",
+            _upgrade_429(),
+        ],
+    )
+    # 999 s capped to 30 s; then 2, 4, 4 (capped) halved; the healthy tunnel resets to 1 s.
+    assert sleeps == [30.0, 1.0, 2.0, 2.0, 0.5, 0.5]
+
+
+@pytest.mark.asyncio
 async def test_serve_tunnel_keeps_backing_off_after_short_lived_clean_closes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
