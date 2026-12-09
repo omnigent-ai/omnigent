@@ -353,14 +353,16 @@ def split_mcp_tool_name(name: str) -> tuple[str | None, str]:
     :param name: The recorded tool name.
     :returns: ``(server, tool)``; ``server`` is ``None`` for an unprefixed tool.
     """
-    bare = name.removeprefix("mcp__")
-    match = _SERVER_TOOL.fullmatch(bare)
-    if match is None:
-        return None, name
-    server, tool = match.group(1), match.group(2)
-    if server == "omnigent":
-        return split_mcp_tool_name(tool)
-    return server, tool
+    # Scan by position: recorded names can repeat the omnigent prefix freely.
+    start = 0
+    while True:
+        bare = start + len("mcp__") if name.startswith("mcp__", start) else start
+        match = _SERVER_TOOL.fullmatch(name, bare)
+        if match is None:
+            return None, name[start:]
+        if match.group(1) != "omnigent":
+            return match.group(1), match.group(2)
+        start = match.start(2)
 
 
 def active_rules(spec: DataQueriesSpec | None) -> tuple[tuple[DataQueryRule, _Origin], ...]:
@@ -692,7 +694,10 @@ def _is_content_blocks(value: object) -> TypeGuard[list[object]]:
         isinstance(value, list)
         and any(_is_text_block(block) for block in value)
         and all(
-            isinstance(block, dict) and block.get("type") in _MCP_CONTENT_TYPES for block in value
+            isinstance(block, dict)
+            and isinstance(block_type := block.get("type"), str)
+            and block_type in _MCP_CONTENT_TYPES
+            for block in value
         )
     )
 

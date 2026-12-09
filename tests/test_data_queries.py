@@ -231,6 +231,12 @@ def test_recorded_json_arguments_are_parsed() -> None:
         ),
         ("duckdb -json -c 'select 1'", json.dumps([{"x": 1}]), 1),
         ("duckdb -json -c 'select 1'", "[1, 2, 3]", None),
+        pytest.param(
+            "duckdb -json -c 'select 1'",
+            json.dumps([{"type": "text", "text": "a"}, {"type": {"name": "x"}, "text": "b"}]),
+            2,
+            id="rows-with-object-type-column",
+        ),
         ("sqlite3 -json app.db 'select 1'", "[]", 0),
     ],
 )
@@ -453,6 +459,14 @@ _IMAGE_BLOCK = {"type": "image", "data": "", "mimeType": "image/png"}
             json.dumps([{"type": "text", "text": "hello"}, {"type": "text", "text": "bye"}]),
             id="rows-with-type-and-text-columns",
         ),
+        pytest.param(
+            json.dumps([{"type": "text", "text": "hello"}, {"type": {"name": "x"}, "text": "r"}]),
+            id="rows-with-object-type-column",
+        ),
+        pytest.param(
+            json.dumps([{"type": "text", "text": "hello"}, {"type": ["x"], "text": "r"}]),
+            id="rows-with-array-type-column",
+        ),
     ],
 )
 def test_whole_result_counts_rows_inside_mcp_content_blocks(result: str) -> None:
@@ -523,6 +537,14 @@ def test_split_mcp_tool_name() -> None:
     assert split_mcp_tool_name("linear__get_issue") == ("linear", "get_issue")
     assert split_mcp_tool_name("mcp__omnigent__sys_os_shell") == (None, "sys_os_shell")
     assert split_mcp_tool_name("Bash") == (None, "Bash")
+    assert split_mcp_tool_name("mcp__omnigent__mcp__omnigent__x") == (None, "x")
+    # A recorded name may repeat the prefix far past the recursion limit.
+    assert split_mcp_tool_name("mcp__omnigent__" * 2000 + "warehouse__run_sql") == (
+        "warehouse",
+        "run_sql",
+    )
+    query = classify_tool_call("omnigent__" * 2000 + "Bash", {"command": "psql -c 'q'"})
+    assert query is not None and query.sql == "q"
 
 
 def test_query_to_dict_is_json_safe() -> None:
