@@ -2144,6 +2144,7 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
         "capped",
         "revoked-start",
         "revoked-stop",
+        "admin-archive",
         "manager-default-agent",
         "manager-empty-object",
     ],
@@ -2187,6 +2188,47 @@ async def test_lead_lifecycle_actor_grid(
     expected = 200 if allowed else 404 if actor == "revoked" else 403
     store = app.state.factory.conversation_store
     factory = app.state.factory
+    if actor in {"admin-archive", "revoked-join"}:
+        from omnigent.db.utils import get_or_create_engine
+
+        seeded = await _start(client, project_id, "orchestrator")
+        assert seeded.status_code == 200, seeded.text
+        session_id = seeded.json()["session_id"]
+        if actor == "admin-archive":
+            SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
+            app.state.permission_store.ensure_user(BOB)
+            app.state.permission_store.set_admin(BOB, True)
+            assert app.state.permission_store.is_admin(BOB)
+            response = await client.patch(
+                f"/v1/sessions/{session_id}", json={"archived": True}, headers=AS_BOB
+            )
+            assert response.status_code == 200, response.text
+            assert store.get_conversation(session_id).archived
+            assert LEAD_IDENTITY_UUID not in factory.project(project_id).config["factory"].get(
+                "auto_start_roles", []
+            )
+        else:
+            revoked = []
+
+            def revoke_join(_connection, _cursor, statement, *_args):
+                if not revoked and "FROM omnigent_conversation_metadata" in statement:
+                    revoked.append(True)
+                    SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
+
+            engine = get_or_create_engine(db_uri)
+            sa.event.listen(engine, "after_cursor_execute", revoke_join)
+            try:
+                response = await client.post(url, headers=AS_BOB)
+            finally:
+                sa.event.remove(engine, "after_cursor_execute", revoke_join)
+            assert revoked
+            assert response.status_code == 403, response.text
+            assert not store.get_conversation(session_id).archived
+            assert (
+                factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
+                == session_id
+            )
+        return
     if actor == "manager":
         empty_stop = await client.post(url + "/stop", headers=AS_BOB)
         assert empty_stop.status_code == 200, empty_stop.text

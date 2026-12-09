@@ -446,6 +446,7 @@ class FactoryRuntime:
         actor_user_id: str | None,
         actor_level: int | None = None,
         expected_session_id: str | None = None,
+        archive_authorized: bool = False,
     ) -> None:
         """Pause a role until its owner next authorizes automatic starts."""
         try:
@@ -456,6 +457,7 @@ class FactoryRuntime:
                 actor_level=actor_level,
                 allowed=False,
                 expected_session_id=expected_session_id,
+                archive_authorized=archive_authorized,
             )
         except OmnigentError:
             raise
@@ -466,7 +468,11 @@ class FactoryRuntime:
             ) from exc
 
     def forget_auto_start_for_session(
-        self, session: Conversation, actor_user_id: str | None
+        self,
+        session: Conversation,
+        actor_user_id: str | None,
+        *,
+        archive_authorized: bool = False,
     ) -> None:
         """Pause a person's archive target only while it is the role's current binding."""
         if not self.may_be_enabled() or not session.project_id:
@@ -481,8 +487,11 @@ class FactoryRuntime:
             project,
             identity_id,
             actor_user_id=actor_user_id,
-            actor_level=self._access_provider.level(project, actor_user_id),
+            actor_level=None
+            if archive_authorized
+            else self._access_provider.level(project, actor_user_id),
             expected_session_id=session.id,
+            archive_authorized=archive_authorized,
         )
 
     def role_session_ended(self, session: Any, *, crashed: bool = False) -> None:

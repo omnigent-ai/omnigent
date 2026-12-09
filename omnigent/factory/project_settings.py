@@ -624,13 +624,15 @@ class SqlAlchemyFactorySettingsStore:
         source_session_id: str | None = None,
         actor_level: int | None = None,
         expected_session_id: str | None = None,
+        archive_authorized: bool = False,
     ) -> Project | None:
         """Grant or revoke automatic starts under the project's lock.
 
         The caller verifies source-session authority and project access. Owners may
         grant any role in person, or a non-Lead role from a verified source session.
-        Only an owner or Manager in person may revoke, and only while the expected
-        active binding still matches. Managers never grant automatic starts.
+        An owner or Manager in person, or a verified session archive, may revoke
+        only while the expected active binding still matches. Managers never grant
+        automatic starts.
         A stale revocation returns the current project without changing its config.
         """
         parsed, identity = parse_id(project_id), identity_key(identity_id)
@@ -664,7 +666,9 @@ class SqlAlchemyFactorySettingsStore:
             if allowed:
                 permitted = owner and (in_person or identity != LEAD_IDENTITY_UUID)
             else:
-                permitted = in_person and (owner or manager)
+                permitted = in_person and (
+                    owner or manager or (archive_authorized and expected is not None)
+                )
             if not permitted:
                 raise OmnigentError(
                     "You cannot change automatic starts for this role", code=ErrorCode.FORBIDDEN

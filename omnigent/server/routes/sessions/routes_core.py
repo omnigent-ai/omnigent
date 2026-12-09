@@ -4479,7 +4479,12 @@ def register_core_routes(
         if factory is None:
             return
         try:
-            await asyncio.to_thread(factory.forget_auto_start_for_session, session, actor_user_id)
+            await asyncio.to_thread(
+                factory.forget_auto_start_for_session,
+                session,
+                actor_user_id,
+                archive_authorized=True,
+            )
         except OmnigentError:
             raise
         except Exception as exc:
