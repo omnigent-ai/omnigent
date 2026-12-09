@@ -1222,119 +1222,207 @@ describe("Factory files", () => {
     },
   );
 
-  it.each(["comment", "content-push", "content-back"])(
-    "keeps a new-comment draft when the server refuses the write (%s)",
-    async (surface) => {
-      if (surface !== "comment") {
-        serve((path, init) => {
-          if (path === `${base}/files/file`)
-            return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
-          if (path.endsWith("/content"))
-            return new Response("# Notes\n\nServer text.\n", {
-              headers: { "Content-Type": "text/markdown" },
-            });
-          if (path === `${base}/files` && init?.method === "POST")
-            return json({ error: { code: "forbidden", message: "Content refused" } }, 403);
-          return undefined;
-        });
-        window.history.replaceState({ idx: 0 }, "", "/earlier");
-        window.history.pushState({ idx: 1 }, "", "/elsewhere");
-        window.history.pushState({ idx: 2 }, "", "/project");
-        let observedPops = 0;
-        function HistoryObserver() {
-          useLayoutEffect(() => {
-            const observe = () => {
-              observedPops += 1;
-            };
-            window.addEventListener("popstate", observe, true);
-            return () => window.removeEventListener("popstate", observe, true);
-          }, []);
-          return null;
+  // A read denial after a failed save must hide server data without discarding local edits.
+  it.each([
+    "comment",
+    "content-push",
+    "content-back",
+    "content-read",
+    "content-read-metadata",
+    "content-read-retry",
+    "content-read-retry-conflict",
+  ])("keeps a new-comment draft when the server refuses the write (%s)", async (surface) => {
+    if (surface !== "comment") {
+      let readRefused = false;
+      let serverText = "# Notes\n\nServer text.\n";
+      const readCounts = { metadata: 0, content: 0, comments: 0 };
+      let saves = 0;
+      serve((path, init) => {
+        if (path === `${base}/files/file`) readCounts.metadata += 1;
+        if (path.endsWith("/content")) readCounts.content += 1;
+        if (path.endsWith("/comments")) readCounts.comments += 1;
+        if (path === `${base}/files/file`) {
+          if (
+            readRefused &&
+            (surface === "content-read-metadata" || surface.startsWith("content-read-retry"))
+          )
+            return json({ error: { code: "forbidden", message: "Metadata refused" } }, 403);
+          return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
         }
-        let navigate!: ReturnType<typeof useNavigate>;
-        function ProjectRoute() {
-          navigate = useNavigate();
-          return (
-            <ProjectFileViewer
-              projectId="project"
-              fileId="file"
-              level={LEVEL_EDIT}
-              onClose={() => {}}
-              onDeleted={() => {}}
-            />
+        if (path.endsWith("/comments"))
+          return readRefused
+            ? json({ error: { code: "forbidden", message: "Comments refused" } }, 403)
+            : json(page([], "next-page"));
+        if (path.endsWith("/content"))
+          return new Response(serverText, {
+            headers: { "Content-Type": "text/markdown" },
+          });
+        if (path === `${base}/files` && init?.method === "POST") {
+          saves += 1;
+          return json({ error: { code: "forbidden", message: "Content refused" } }, 403);
+        }
+        return undefined;
+      });
+      window.history.replaceState({ idx: 0 }, "", "/earlier");
+      window.history.pushState({ idx: 1 }, "", "/elsewhere");
+      window.history.pushState({ idx: 2 }, "", "/project");
+      let observedPops = 0;
+      function HistoryObserver() {
+        useLayoutEffect(() => {
+          const observe = () => {
+            observedPops += 1;
+          };
+          window.addEventListener("popstate", observe, true);
+          return () => window.removeEventListener("popstate", observe, true);
+        }, []);
+        return null;
+      }
+      let navigate!: ReturnType<typeof useNavigate>;
+      function ProjectRoute() {
+        navigate = useNavigate();
+        return (
+          <ProjectFileViewer
+            projectId="project"
+            fileId="file"
+            level={LEVEL_EDIT}
+            onClose={() => {}}
+            onDeleted={() => {}}
+          />
+        );
+      }
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <BrowserRouter>
+            <HistoryObserver />
+            <SidebarDataProvider identityReady={false}>
+              <Routes>
+                <Route path="/project" element={<ProjectRoute />} />
+                <Route path="/elsewhere" element={<p>Other route</p>} />
+              </Routes>
+            </SidebarDataProvider>
+          </BrowserRouter>
+        </QueryClientProvider>,
+      );
+      const text = await screen.findByText("Server text.");
+      const editor = (text.closest(".tiptap") as HTMLElement & { editor: Editor }).editor;
+      act(() => {
+        editor.commands.focus("end", { scrollIntoView: false });
+      });
+      await waitFor(() => expect(editor.isFocused).toBe(true));
+      act(() => {
+        editor.commands.insertContent(" Retain my refused edit.");
+      });
+      await screen.findByText("Retry");
+      if (surface.startsWith("content-read")) {
+        const unsaved = editor.getHTML();
+        readRefused = true;
+        fireEvent.click(screen.getByRole("button", { name: "Load more comments" }));
+        expect(await screen.findByRole("alert")).toHaveTextContent("Comments refused");
+        if (surface === "content-read-metadata" || surface.startsWith("content-read-retry")) {
+          await client.invalidateQueries({
+            queryKey: factoryKeys.file("project", "file"),
+            exact: true,
+          });
+          await waitFor(() =>
+            expect(client.getQueryState(factoryKeys.file("project", "file"))?.error).toMatchObject({
+              status: 403,
+            }),
           );
         }
-        const client = new QueryClient({
-          defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-        });
-        render(
-          <QueryClientProvider client={client}>
-            <BrowserRouter>
-              <HistoryObserver />
-              <SidebarDataProvider identityReady={false}>
-                <Routes>
-                  <Route path="/project" element={<ProjectRoute />} />
-                  <Route path="/elsewhere" element={<p>Other route</p>} />
-                </Routes>
-              </SidebarDataProvider>
-            </BrowserRouter>
-          </QueryClientProvider>,
-        );
-        const text = await screen.findByText("Server text.");
-        const editor = (text.closest(".tiptap") as HTMLElement & { editor: Editor }).editor;
-        act(() => {
-          editor.commands.focus("end", { scrollIntoView: false });
-        });
-        await waitFor(() => expect(editor.isFocused).toBe(true));
-        act(() => {
-          editor.commands.insertContent(" Retain my refused edit.");
-        });
-        await screen.findByText("Retry");
-        const leave = () =>
-          surface === "content-back" ? window.history.back() : act(() => navigate("/elsewhere"));
-        leave();
-        expect(await screen.findByRole("heading", { name: "Unsaved changes" })).toBeInTheDocument();
-        if (surface === "content-back") {
-          const previousPops = observedPops;
-          window.history.back();
-          await waitFor(() => {
-            expect(observedPops).toBeGreaterThan(previousPops);
-            expect(window.location.pathname).toBe("/project");
-          });
+        expect(editor.isDestroyed).toBe(false);
+        await waitFor(() => expect(editor.isEditable).toBe(false));
+        expect(screen.getByText(/Retain my refused edit/)).not.toBeVisible();
+        expect(screen.queryByLabelText("File comment")).toBeNull();
+        if (surface.startsWith("content-read-retry")) {
+          const before = { ...readCounts };
+          fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+          await waitFor(() => expect(readCounts.metadata).toBe(before.metadata + 1));
+          await waitFor(() =>
+            expect(screen.getByRole("button", { name: "Retry file" })).toBeEnabled(),
+          );
+          expect({
+            metadata: readCounts.metadata - before.metadata,
+            content: readCounts.content - before.content,
+            comments: readCounts.comments - before.comments,
+          }).toEqual({ metadata: 1, content: 1, comments: 1 });
+          expect(screen.getByText(/Retain my refused edit/)).not.toBeVisible();
         }
-        fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
-        expect(screen.queryByText("Other route")).toBeNull();
-        expect(screen.getByText(/Retain my refused edit/)).toBeInTheDocument();
-        await waitFor(() =>
-          expect(screen.queryByRole("heading", { name: "Unsaved changes" })).toBeNull(),
-        );
-        leave();
-        fireEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
-        expect(await screen.findByText("Other route")).toBeInTheDocument();
-        window.history.replaceState({}, "", "/");
-        return;
+        readRefused = false;
+        if (surface.endsWith("-conflict")) serverText = "# Notes\n\nChanged server text.\n";
+        if (surface.startsWith("content-read-retry")) {
+          const before = { ...readCounts };
+          const savesBefore = saves;
+          fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+          await waitFor(() => expect(screen.getByText(/Retain my refused edit/)).toBeVisible());
+          expect({
+            metadata: readCounts.metadata - before.metadata,
+            content: readCounts.content - before.content,
+            comments: readCounts.comments - before.comments,
+          }).toEqual({ metadata: 1, content: 1, comments: 1 });
+          expect(saves).toBe(savesBefore);
+          if (surface.endsWith("-conflict")) {
+            fireEvent.click(screen.getByRole("button", { name: "Keep mine" }));
+          } else {
+            expect(screen.getByText(/Unsaved changes —/)).toBeInTheDocument();
+            fireEvent.click(screen.getByText("Retry", { exact: true }));
+          }
+          await waitFor(() => expect(saves).toBe(savesBefore + 1));
+          await screen.findByText("Retry", { exact: true });
+        } else {
+          await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
+        }
+        await waitFor(() => expect(screen.getByText(/Retain my refused edit/)).toBeVisible());
+        expect(editor.getHTML()).toBe(unsaved);
+        expect(editor.isDestroyed).toBe(false);
+        expect(editor.isEditable).toBe(true);
       }
-      serve((path, init) =>
-        path.endsWith("/comments") && init?.method === "POST"
-          ? json({ error: { code: "forbidden", message: "Comment refused" } }, 403)
-          : undefined,
+      const leave = () =>
+        surface === "content-back" ? window.history.back() : act(() => navigate("/elsewhere"));
+      leave();
+      expect(await screen.findByRole("heading", { name: "Unsaved changes" })).toBeInTheDocument();
+      if (surface === "content-back") {
+        const previousPops = observedPops;
+        window.history.back();
+        await waitFor(() => {
+          expect(observedPops).toBeGreaterThan(previousPops);
+          expect(window.location.pathname).toBe("/project");
+        });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+      expect(screen.queryByText("Other route")).toBeNull();
+      expect(screen.getByText(/Retain my refused edit/)).toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.queryByRole("heading", { name: "Unsaved changes" })).toBeNull(),
       );
-      show(
-        <ProjectFileViewer
-          projectId="project"
-          fileId="file"
-          level={LEVEL_EDIT}
-          onClose={() => {}}
-          onDeleted={() => {}}
-        />,
-      );
-      const draft = await screen.findByLabelText("File comment");
-      fireEvent.change(draft, { target: { value: "Keep this draft" } });
-      fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
-      expect(await screen.findByRole("alert")).toHaveTextContent("Comment refused");
-      expect(draft).toHaveValue("Keep this draft");
-    },
-  );
+      leave();
+      fireEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
+      expect(await screen.findByText("Other route")).toBeInTheDocument();
+      window.history.replaceState({}, "", "/");
+      return;
+    }
+    serve((path, init) =>
+      path.endsWith("/comments") && init?.method === "POST"
+        ? json({ error: { code: "forbidden", message: "Comment refused" } }, 403)
+        : undefined,
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    const draft = await screen.findByLabelText("File comment");
+    fireEvent.change(draft, { target: { value: "Keep this draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comment refused");
+    expect(draft).toHaveValue("Keep this draft");
+  });
 
   it("blocks a text selection that is too long to quote", async () => {
     const content = "x".repeat(2_001);

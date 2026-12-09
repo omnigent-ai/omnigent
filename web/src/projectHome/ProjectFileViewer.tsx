@@ -32,6 +32,7 @@ import {
   deleteProjectFile,
   factoryKeys,
   getProjectFile,
+  listProjectFileComments,
   moveProjectFile,
   type ProjectFile,
 } from "@/lib/factoryApi";
@@ -274,7 +275,72 @@ function ProjectFileDialog({
     queryFn: () => getProjectFile(projectId, fileId),
     retry: false,
   });
-  const accessLost = fileReadDenied(file.error);
+  const client = useQueryClient();
+  const recovery = useMutation({
+    retry: false,
+    mutationFn: async () => {
+      const key = factoryKeys.file(projectId, fileId);
+      const content = client
+        .getQueryCache()
+        .find({ queryKey: [...key, "content", "viewer"], exact: true });
+      const comments = client.getQueryCache().find({ queryKey: [...key, "comments"], exact: true });
+      let failure: unknown;
+      if (content?.isActive()) {
+        try {
+          await client.fetchQuery({
+            ...content.options,
+            queryKey: content.queryKey,
+            staleTime: 0,
+            retry: false,
+          });
+        } catch (error) {
+          failure = error;
+        }
+      }
+      if (comments?.isActive()) {
+        try {
+          await client.fetchInfiniteQuery({
+            queryKey: [...key, "comments"],
+            queryFn: ({ pageParam }) => listProjectFileComments(projectId, fileId, pageParam),
+            initialPageParam: null as string | null,
+            getNextPageParam: (page) => page.next_cursor,
+            pages: 1,
+            staleTime: 0,
+            retry: false,
+          });
+        } catch (error) {
+          failure ??= error;
+        }
+      }
+      try {
+        await client.fetchQuery({
+          queryKey: key,
+          queryFn: () => getProjectFile(projectId, fileId),
+          staleTime: 0,
+          retry: false,
+        });
+      } catch (error) {
+        failure ??= error;
+      }
+      if (failure) throw failure instanceof Error ? failure : new Error(String(failure));
+      return Date.now();
+    },
+  });
+  const revalidateReadDenial = useCallback(
+    (refusedAt = Infinity) => {
+      const state = client.getQueryState(factoryKeys.file(projectId, fileId));
+      if (Math.max(state?.dataUpdatedAt ?? 0, state?.errorUpdatedAt ?? 0) < refusedAt)
+        void client.refetchQueries({ queryKey: factoryKeys.file(projectId, fileId), exact: true });
+    },
+    [client, projectId, fileId],
+  );
+  const accessLost = fileReadDenied(file.error) || recovery.isError;
+  const documentKey = JSON.stringify([owner, projectId, fileId]);
+  const [dirtyDocument, setDirtyDocument] = useState<string | null>(null);
+  const onDocumentDirtyChange = useCallback(
+    (dirty: boolean) => setDirtyDocument(dirty ? documentKey : null),
+    [documentKey],
+  );
   useEffect(() => {
     if (file.error instanceof ApiError && [403, 404].includes(file.error.status))
       saveProjectFileDraft(projectId, fileId, null, owner);
@@ -377,30 +443,44 @@ function ProjectFileDialog({
           className="pointer-events-none absolute inset-0 [&>*]:pointer-events-auto"
         />
         {file.isPending && <p role="status">Loading file…</p>}
-        {file.isError && (
+        {(file.isError || recovery.isError || recovery.isPending) && (
           <>
-            <FileError error={file.error} />
-            <Button variant="outline" onClick={() => void file.refetch()}>
+            {(file.error || recovery.error) && <FileError error={file.error || recovery.error} />}
+            <Button
+              variant="outline"
+              disabled={recovery.isPending}
+              onClick={() => recovery.mutate()}
+            >
               Retry file
             </Button>
           </>
         )}
         {file.data &&
-          !accessLost &&
+          (!accessLost || dirtyDocument === documentKey) &&
           (file.data.type !== "link" ? (
-            <ProjectDocumentBody
-              key={`${owner}:${fileId}`}
-              projectId={projectId}
-              file={file.data}
-              level={level}
-              onClose={() => void close()}
-              onDeleted={onDeleted}
-              fullScreen={fullScreen}
-              onToggleFullScreen={() => setFullScreen((value) => !value)}
-              onReadDenied={file.refetch}
-              registerLeaveGuard={registerLeaveGuard}
-              portalContainer={portalContainer}
-            />
+            <div
+              className={accessLost || recovery.isPending ? "hidden" : "contents"}
+              hidden={accessLost || recovery.isPending}
+              inert={accessLost || undefined}
+            >
+              <ProjectDocumentBody
+                key={documentKey}
+                onDirtyChange={onDocumentDirtyChange}
+                onRetryRead={recovery.mutate}
+                readRecoveryPending={recovery.isPending}
+                readRecoveryRevision={recovery.data}
+                projectId={projectId}
+                file={file.data}
+                level={accessLost || recovery.isPending ? 0 : level}
+                onClose={() => void close()}
+                onDeleted={onDeleted}
+                fullScreen={fullScreen}
+                onToggleFullScreen={() => setFullScreen((value) => !value)}
+                onReadDenied={revalidateReadDenial}
+                registerLeaveGuard={registerLeaveGuard}
+                portalContainer={portalContainer}
+              />
+            </div>
           ) : (
             <FileBody
               key={fileId}
@@ -420,6 +500,10 @@ function ProjectFileDialog({
 
 /** A document uses the shared viewer while its data and permission scope stay project-local. */
 function ProjectDocumentBody({
+  onRetryRead,
+  readRecoveryPending,
+  readRecoveryRevision,
+  onDirtyChange,
   projectId,
   file,
   level,
@@ -431,6 +515,10 @@ function ProjectDocumentBody({
   onReadDenied,
   portalContainer,
 }: {
+  onRetryRead: () => void;
+  readRecoveryPending: boolean;
+  readRecoveryRevision?: number;
+  onDirtyChange: (dirty: boolean) => void;
   portalContainer: HTMLElement | null;
   projectId: string;
   file: ProjectFile;
@@ -439,7 +527,7 @@ function ProjectDocumentBody({
   onDeleted: (id: string) => void;
   fullScreen: boolean;
   onToggleFullScreen: () => void;
-  onReadDenied: () => void;
+  onReadDenied: (refusedAt?: number) => void;
   registerLeaveGuard: (guard: () => Promise<"leave" | "cancel">) => () => void;
 }) {
   const owner = useWorkspaceDraftOwner();
@@ -453,8 +541,22 @@ function ProjectDocumentBody({
       owner,
       onReadDenied,
       onReadRefusal: setReadRefused,
+      onRetryRead,
+      readRecoveryPending,
+      readRecoveryRevision,
     }),
-    [projectId, file, level, owner, onReadDenied, readRefused, portalContainer],
+    [
+      projectId,
+      file,
+      level,
+      owner,
+      onReadDenied,
+      readRefused,
+      portalContainer,
+      onRetryRead,
+      readRecoveryPending,
+      readRecoveryRevision,
+    ],
   );
   const [search] = useSearchParams();
   const { projectName } = useParams<{ projectName: string }>();
@@ -532,6 +634,7 @@ function ProjectDocumentBody({
   return (
     <ProjectFileScopeContext.Provider value={scope}>
       <FileViewer
+        onDirtyChange={onDirtyChange}
         open
         frameless
         syncUrl={false}

@@ -399,6 +399,7 @@ interface PendingLeave {
 }
 
 interface FileViewerProps {
+  onDirtyChange?: (dirty: boolean) => void;
   onManageProjectFile?: () => void;
   projectFallback?: ReactNode;
   title?: string;
@@ -516,6 +517,7 @@ function BesideSidebarContent({ beside, children }: { beside: boolean; children:
 }
 
 function FileViewerBody({
+  onDirtyChange,
   onManageProjectFile,
   title,
   labelledActions = false,
@@ -646,14 +648,23 @@ function FileViewerBody({
   const updateComment = useUpdateComment(conversationId);
   const deleteComment = useDeleteComment(conversationId);
   const rereadProjectFile = project?.onReadDenied;
+  const readRecoveryPending = project?.readRecoveryPending ?? false;
   useEffect(() => {
     if (
+      !readRecoveryPending &&
       [fileQuery.error, commentsQuery.error].some(
         (error) => error && "status" in error && [401, 403, 404].includes(Number(error.status)),
       )
     )
-      rereadProjectFile?.();
-  }, [rereadProjectFile, fileQuery.error, commentsQuery.error]);
+      rereadProjectFile?.(Math.max(fileQuery.errorUpdatedAt, commentsQuery.errorUpdatedAt));
+  }, [
+    rereadProjectFile,
+    readRecoveryPending,
+    fileQuery.error,
+    commentsQuery.error,
+    fileQuery.errorUpdatedAt,
+    commentsQuery.errorUpdatedAt,
+  ]);
   const commentsInitializedRef = useRef(false);
   const linkedCommentAppliedRef = useRef(false);
   useEffect(() => {
@@ -732,14 +743,21 @@ function FileViewerBody({
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
-  const handleDirtyChange = useCallback((dirty: boolean) => {
-    isEditorDirtyRef.current = dirty;
-    setIsEditorDirty(dirty);
-  }, []);
+  const handleDirtyChange = useCallback(
+    (dirty: boolean) => {
+      isEditorDirtyRef.current = dirty;
+      setIsEditorDirty(dirty);
+      onDirtyChange?.(dirty);
+    },
+    [onDirtyChange],
+  );
   // Auto-save lifecycle reported up from the Monaco editor, shown as a status
   // chip in the toolbar (the editor itself no longer has a Save button).
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [projectDownloadError, setProjectDownloadError] = useState<Error | null>(null);
+  useEffect(() => {
+    if (project?.readRecoveryRevision) setProjectDownloadError(null);
+  }, [project?.readRecoveryRevision]);
   const projectReadError = project
     ? [fileQuery.error, commentsQuery.error, projectDownloadError].find(
         (error) => error && "status" in error && [401, 403].includes(Number(error.status)),
@@ -2461,21 +2479,35 @@ function FileViewerBody({
             </span>
           </div>
         )}
+        {projectReadDenied && (
+          <div>
+            <p role="alert">{projectReadError?.message}</p>
+            {project?.onRetryRead && (
+              <Button
+                variant="outline"
+                disabled={project.readRecoveryPending}
+                onClick={project.onRetryRead}
+              >
+                Retry file
+              </Button>
+            )}
+          </div>
+        )}
         <div className="min-h-0 flex-1 flex flex-col md:flex-row overflow-hidden">
           <div
             ref={contentAreaRef}
+            hidden={projectReadDenied}
+            inert={projectReadDenied || undefined}
             role={project ? "region" : undefined}
             aria-label={project ? "File preview" : undefined}
             onScroll={handleContentScroll}
-            className="flex-1 overflow-y-auto min-w-0"
+            className={cn("flex-1 overflow-y-auto min-w-0", projectReadDenied && "hidden")}
           >
             <RenderErrorBoundary
               name="this file"
               resetKey={JSON.stringify([conversationId, path, viewMode])}
             >
-              {projectReadDenied ? (
-                <p role="alert">{projectReadError?.message}</p>
-              ) : isDeletedFile && viewMode !== "diff" ? (
+              {projectReadDenied && !isEditorDirty ? null : isDeletedFile && viewMode !== "diff" ? (
                 <div className="flex flex-col items-center justify-center gap-2 p-8 text-ui text-muted-foreground">
                   <Trash2Icon className="size-5 opacity-40" />
                   <span>This file has been deleted.</span>
