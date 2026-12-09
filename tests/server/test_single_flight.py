@@ -28,10 +28,7 @@ from omnigent.server.single_flight import PollSingleFlightMiddleware
 from tests.server.routes.test_factory_routes import _project
 from tests.server.test_project_access_provider import ALICE, BOB, _build_app, _seed_session
 
-
-@pytest.fixture
-def poll_features() -> str:
-    return "serving_capacity"
+POLL_FEATURES = "serving_capacity"
 
 
 @pytest.mark.asyncio
@@ -162,7 +159,6 @@ async def test_poll_burst_shares_only_the_same_viewer(
     tmp_path: Path,
     isolation: str,
     monkeypatch: pytest.MonkeyPatch,
-    poll_features: str,
 ) -> None:
     # Real SQL and outer metrics expose credential ambiguity and mutable replay across callers.
     session = _seed_session(db_uri, ALICE)
@@ -173,7 +169,7 @@ async def test_poll_burst_shares_only_the_same_viewer(
         expected_last = [_seed_session(db_uri, BOB)]
     if isolation == "custom_auth":
         monkeypatch.setenv("OMNIGENT_AUTH_HEADER", "X-Request-Id")
-    app = _build_app(db_uri, tmp_path, None, f"-factory,{poll_features}")
+    app = _build_app(db_uri, tmp_path, None, f"-factory,{POLL_FEATURES}")
     polls = [
         _Poll(app)
         for _ in range(
@@ -241,11 +237,11 @@ async def test_poll_burst_shares_only_the_same_viewer(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leaving", ["only", "leader", "follower"])
 async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
-    runtime_init: None, db_uri: str, tmp_path: Path, leaving: str, poll_features: str
+    runtime_init: None, db_uri: str, tmp_path: Path, leaving: str
 ) -> None:
     # Real route authorization and a blocked remote read expose cancellation ownership races.
     session = _seed_session(db_uri, ALICE)
-    app = _build_app(db_uri, tmp_path, None, f"-factory,{poll_features}")
+    app = _build_app(db_uri, tmp_path, None, f"-factory,{POLL_FEATURES}")
     entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     requests = 0
 
@@ -298,7 +294,7 @@ async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
 
 @pytest.mark.asyncio
 async def test_board_poll_burst_executes_one_store_read(
-    runtime_init: None, db_uri: str, tmp_path: Path, poll_features: str
+    runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
     # Board bursts must share the actual authorized SQL journey, not just session-list reads.
     app = _build_app(db_uri, tmp_path, None, "factory")
@@ -310,7 +306,7 @@ async def test_board_poll_burst_executes_one_store_read(
         # Reuse one running stack to prove enabling and disabling take effect on the next poll.
         for features, expected_reads in (
             ("factory", 20),
-            (f"factory,{poll_features}", 1),
+            (f"factory,{POLL_FEATURES}", 1),
             ("factory", 20),
         ):
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
