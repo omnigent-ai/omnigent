@@ -231,6 +231,79 @@ def test_import_command_sends_force_override(tmp_path: Path) -> None:
 
 
 @respx.mock
+def test_import_command_names_and_files_the_imported_session(tmp_path: Path) -> None:
+    """``--title`` replaces the harness title and ``--project`` files the import."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def01234567d"
+    _write_claude_transcript(tmp_path, session_id, text="fix the login page")
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_filed", "status": "imported", "item_count": 1}
+        )
+    )
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "import",
+                "--harness",
+                "claude",
+                "--session",
+                session_id,
+                "--title",
+                "Fix login",
+                "--project",
+                "proj_1",
+            ],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["title"] == "Fix login"
+    assert payload["project_id"] == "proj_1"
+
+
+@respx.mock
+def test_import_command_files_every_batch_session_into_the_project(tmp_path: Path) -> None:
+    """``--project`` applies to each session of a ``--last`` batch."""
+    for modified_at, session_id in enumerate(
+        ("a1b2c3d4-1234-5678-9abc-def01234567e", "a1b2c3d4-1234-5678-9abc-def01234567f"),
+        start=1,
+    ):
+        _write_claude_transcript(
+            tmp_path, session_id, text=f"prompt {modified_at}", modified_at=modified_at
+        )
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_filed", "status": "imported", "item_count": 1}
+        )
+    )
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--last", "2", "--project", "proj_1"],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    payloads = [json.loads(call.request.content) for call in route.calls]
+    assert [payload["project_id"] for payload in payloads] == ["proj_1", "proj_1"]
+    assert [payload["title"] for payload in payloads] == [None, None]
+
+
+def test_import_command_title_requires_a_single_session() -> None:
+    """One title can't name every session of a batch."""
+    result = CliRunner().invoke(
+        cli, ["import", "--harness", "claude", "--last", "2", "--title", "Fix login"]
+    )
+
+    assert result.exit_code == 2
+    assert "--title requires --session" in result.output
+
+
+@respx.mock
 def test_import_command_binds_local_host_when_configured(tmp_path: Path) -> None:
     """A machine that is itself a host binds the imported session to it."""
     from omnigent.host.identity import HostIdentity

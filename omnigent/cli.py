@@ -7528,6 +7528,18 @@ def _import_rejected_as_too_large(response: httpx.Response) -> bool:
     help="Don't bind the imported chat to this machine; use for transcripts copied "
     "from another machine.",
 )
+@click.option(
+    "--title",
+    default=None,
+    help="Title for the imported chat instead of the harness's own. Requires --session.",
+)
+@click.option(
+    "--project",
+    "project_id",
+    default=None,
+    metavar="PROJECT_ID",
+    help="File the imported chats into this project, which you must own.",
+)
 def import_session_command(
     harness: str,
     source_session_id: str | None,
@@ -7535,6 +7547,8 @@ def import_session_command(
     server: str | None,
     force: bool,
     no_host: bool,
+    title: str | None,
+    project_id: str | None,
 ) -> None:
     """Import chats from supported local coding harnesses.
 
@@ -7553,6 +7567,7 @@ def import_session_command(
       omnigent import --harness qwen --session <session-id>
       omnigent import --harness claude --last 10
       omnigent import --harness claude --session <session-id> --force
+      omnigent import --harness claude --session <session-id> --title "Fix login" --project <id>
     """
     import httpx
 
@@ -7573,6 +7588,8 @@ def import_session_command(
 
     if (source_session_id is None) == (recent_session_count is None):
         raise click.UsageError("Provide exactly one of --session or --last.")
+    if title is not None and source_session_id is None:
+        raise click.UsageError("--title requires --session (one title can't name a batch).")
 
     harness = harness.lower()
     all_harnesses = harness == "all"
@@ -7638,12 +7655,14 @@ def import_session_command(
             "source": imported.source,
             "external_session_id": imported.external_session_id,
             "workspace": imported.workspace,
-            "title": imported.native_title,
+            "title": imported.native_title if title is None else title,
             "archived": imported.archived,
             "force": force,
         }
         if host_identity is not None:
             payload["host_id"] = host_identity.host_id
+        if project_id is not None:
+            payload["project_id"] = project_id
 
         def _post(items: Sequence[NewConversationItem]) -> httpx.Response:
             return httpx.post(
