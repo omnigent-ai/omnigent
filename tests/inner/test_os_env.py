@@ -1,4 +1,4 @@
-"""Unit tests for :mod:`omnigent.inner.os_env` helper-env construction."""
+"""Guard OS helper environments, command execution and file operations."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from omnigent.inner._proc import process_alive
+from omnigent.inner._proc import kill_tree, process_alive, spawn_kwargs
 from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import (
     CallerProcessOSEnvironment,
@@ -168,7 +168,7 @@ def test_build_helper_env_desktop_session_policy(active: bool, explicit: bool) -
 
 
 # ---------------------------------------------------------------------------
-# _shell_impl — timeout result shape
+# _shell_impl — command input and lifetime
 # ---------------------------------------------------------------------------
 
 
@@ -189,6 +189,52 @@ def test_shell_impl_timeout_includes_exit_code(tmp_path: Path) -> None:
     assert result["exit_code"] is None
     assert result["timed_out"] is True
     assert result["error"] == "Command timed out after 1 seconds"
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("shell_name", ["bash", "zsh"])
+@pytest.mark.parametrize(
+    ("command", "exit_code", "stdout"),
+    [
+        pytest.param("cat", 0, "", id="cat-eof"),
+        pytest.param("read x", 1, "", id="read-eof"),
+        # Explicit heredoc input must survive while a later stray read reaches EOF.
+        pytest.param("cat <<'END'\nheredoc\nEND\ncat", 0, "heredoc\n", id="heredoc-then-read"),
+    ],
+)
+def test_shell_impl_empty_stdin_grid(
+    tmp_path: Path, shell_name: str, command: str, exit_code: int, stdout: str
+) -> None:
+    # An open parent pipe exposes inherited-stdin hangs that pytest's own stdin can hide.
+    shell = shutil.which(shell_name)
+    if shell is None:
+        pytest.skip(f"{shell_name} is not installed")
+    script = (
+        "import json, sys; from pathlib import Path; "
+        "from omnigent.inner.os_env import _shell_impl; "
+        "print(json.dumps(_shell_impl(command=sys.argv[1], timeout=2, "
+        "shell_path=sys.argv[2], cwd=Path.cwd())))"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script, command, shell],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=tmp_path,
+        **spawn_kwargs(),
+    ) as process:
+        try:
+            process.wait(timeout=15)
+        finally:
+            if process.poll() is None:
+                kill_tree(process)
+        output, error = process.communicate()
+    assert process.returncode == 0, error
+    result = json.loads(output)
+    assert not result["timed_out"], result
+    assert result["exit_code"] == exit_code, result
+    assert result["stdout"] == stdout
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
