@@ -510,7 +510,6 @@ from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
-    RUNNER_CRASH_SEAL_LABEL_KEY,
     is_session_closed,
     labels_with_closed_status,
     title_without_closed_marker,
@@ -1375,7 +1374,6 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         k: v
         for k, v in labels.items()
         if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
-        and k != RUNNER_CRASH_SEAL_LABEL_KEY
         # Server-owned and per user: a client copying its labels must never carry one.
         and not k.startswith(LOOP_TIMER_LABEL_PREFIX)
         and not k.startswith(PROFILE_LABEL_PREFIX)
@@ -5027,7 +5025,6 @@ async def _mark_runner_sessions_offline_impl(
     disconnect_evidence: Mapping[str, str] | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     interrupted_at: int | None = None,
-    reporting_host_id: str | None = None,
 ) -> None:
     """
     Fail the sessions a departed runner actually interrupted, with the cause.
@@ -5063,8 +5060,6 @@ async def _mark_runner_sessions_offline_impl(
         would otherwise sit silent; a sub-agent is spawned by an
         already-live runner and can never be in that state, so idle
         children are skipped either way.
-    :param reporting_host_id: Authenticated host whose runner binding was verified
-        by the caller, or ``None`` for an unverified failure report.
     :returns: None.
     """
     pending = convs
@@ -5080,7 +5075,6 @@ async def _mark_runner_sessions_offline_impl(
             disconnect_evidence=disconnect_evidence,
             host_session_recoverer=host_session_recoverer,
             interrupted_at=interrupted_at,
-            reporting_host_id=reporting_host_id,
             swept_at=swept_at,
         )
         if not pending:
@@ -5126,7 +5120,6 @@ async def _mark_runner_sessions_offline_once(
     swept_at: int,
     host_session_recoverer: HostSessionRecoverer | None = None,
     interrupted_at: int | None = None,
-    reporting_host_id: str | None = None,
 ) -> list[Conversation]:
     """Reconcile each session once and return the ones blocked by metadata errors."""
     retry: list[Conversation] = []
@@ -5267,7 +5260,6 @@ async def _mark_runner_sessions_offline_once(
             error,
             conversation_store,
             owner_runner_id=conv.runner_id,
-            reporting_host_id=reporting_host_id,
         )
     return retry
 

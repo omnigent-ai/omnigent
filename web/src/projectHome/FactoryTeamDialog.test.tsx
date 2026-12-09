@@ -1463,6 +1463,12 @@ describe("the Factory Team", () => {
       expect(
         await within(dialog).findByRole("button", { name: "Connect a host to start the Designer" }),
       ).toBeInTheDocument();
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Connect a host to start the Designer" }),
+      );
+      const connect = await screen.findByRole("dialog", { name: "Connect a host" });
+      expect(within(connect).getByText(/omni host --server/)).toBeVisible();
+      fireEvent.click(within(connect).getByRole("button", { name: "Close" }));
       waiting = false;
       unavailable = true;
       fireEvent.click(
@@ -1483,6 +1489,25 @@ describe("the Factory Team", () => {
       ]);
     },
   );
+
+  it.each([
+    "Factory projects need a host and a working directory on it",
+    "Choose a working directory on the selected host",
+  ])("shows the owner's saved-placement guidance: %s", async (message) => {
+    serve({
+      owned: true,
+      identities: [
+        {
+          ...LEAD,
+          active_session_id: null,
+          session_start: { state: "waiting", error: { code: "invalid_input", message } },
+        },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(message);
+  });
 
   it("refreshes a starting role until it is running, then stops polling", async () => {
     let reads = 0;

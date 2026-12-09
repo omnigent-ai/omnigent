@@ -962,13 +962,7 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
         assert listing.status_code == 200, listing.text
         listed = next(item for item in listing.json()["data"] if item["id"] == owner_view["id"])
         if turn_user == ALICE:
-            assert listed.pop("session_start") == {
-                "state": "waiting",
-                "error": {
-                    "code": "factory_role_agent_required",
-                    "message": "Connect a host to start the Helper",
-                },
-            }
+            assert listed.pop("session_start") == {"state": "waiting"}
         else:
             assert "session_start" not in listed
         _as(db_uri, session, turn_user)

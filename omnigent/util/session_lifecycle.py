@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
-from hashlib import sha256
-
-from omnigent.util.uuid import normalize_uuid
 
 # Wider than the client Undo window; shared by archive teardown and role replacement.
 ARCHIVE_UNDO_GRACE_SECONDS = 8.0
@@ -14,18 +10,6 @@ ARCHIVE_UNDO_GRACE_SECONDS = 8.0
 CLOSED_LABEL_KEY = "omnigent.closed"
 CLOSED_LABEL_VALUE = "true"
 CLOSED_TITLE_INFIX = ":closed:"
-RUNNER_CRASH_SEAL_LABEL_KEY = "omnigent.runner_crash_seal"
-
-
-def runner_crash_seal(session_id: str, labels: Mapping[str, str]) -> str:
-    """Bind server-verified crash evidence to its session, runner, host and error."""
-    evidence = (
-        normalize_uuid(session_id) or session_id,
-        labels.get("omnigent.last_task_error_code", ""),
-        labels.get("omnigent.last_task_error_runner_id", ""),
-        labels.get("omnigent.last_task_error_host_id", ""),
-    )
-    return sha256(json.dumps(evidence).encode()).hexdigest()
 
 
 def title_without_closed_marker(title: str | None) -> str | None:
@@ -100,7 +84,6 @@ def labels_with_closed_status(
         added when the title marker is present.
     """
     result = dict(labels or {})
-    result.pop(RUNNER_CRASH_SEAL_LABEL_KEY, None)
     if has_closed_title_marker(title):
         result[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
     return result

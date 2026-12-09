@@ -1143,7 +1143,14 @@ function IdentitySessionAction({
             : `Connect a host to start the ${identity.name}`}
         </Button>
       )}
-      <InlineError error={needsAgent && startNeedsAgent ? null : start.error} />
+      <InlineError
+        error={
+          needsAgent && startNeedsAgent
+            ? null
+            : (start.error ??
+              (!live && !needsAgent && agentMessage ? new Error(agentMessage) : null))
+        }
+      />
       <InlineError error={stop.error} />
       <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
         <DialogContent className="sm:max-w-lg">

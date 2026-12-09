@@ -377,9 +377,6 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._role_finishers_closed = False
-        from omnigent.factory.role_host_discovery import RoleHostDiscovery
-
-        self.role_host_discovery = RoleHostDiscovery()
         self.role_keepalive: Any = None
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)

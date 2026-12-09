@@ -376,9 +376,7 @@ from omnigent.util.reasoning_effort import (
     validate_effort,
 )
 from omnigent.util.session_lifecycle import (
-    RUNNER_CRASH_SEAL_LABEL_KEY,
     labels_with_closed_status,
-    runner_crash_seal,
     title_without_closed_marker,
 )
 from omnigent.version import VERSION
@@ -5899,7 +5897,6 @@ async def _persist_session_status_error_labels(
     owner_runner_id: str | None = None,
     agent_name: str | None = None,
     item_id: str | None = None,
-    reporting_host_id: str | None = None,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -5918,7 +5915,6 @@ async def _persist_session_status_error_labels(
         replacement runner surfaces its own startup failure instead of this cause.
         Callers pass the runner they already hold; ``None`` leaves it unattributed.
     :param agent_name: Agent responsible for this failure, captured before a rebind.
-    :param reporting_host_id: Verified exit-report host; absent evidence clears its provenance.
     :param item_id: Persisted item a ``runner_rejected_event`` failure refers to, so
         a client whose POST answer was lost can match the refusal to its own send.
     """
@@ -5950,14 +5946,6 @@ async def _persist_session_status_error_labels(
             _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY: "",
             _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY: "",
         }
-    )
-    if error is not None and (
-        reporting_host_id is not None
-        or error.code in ("runner_process_crash", "runner_failed_to_start")
-    ):
-        updates["omnigent.last_task_error_host_id"] = reporting_host_id or ""
-    updates[RUNNER_CRASH_SEAL_LABEL_KEY] = (
-        runner_crash_seal(session_id, updates) if reporting_host_id is not None else ""
     )
     try:
         await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
@@ -12068,10 +12056,6 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
-    if RUNNER_CRASH_SEAL_LABEL_KEY in labels:
-        raise OmnigentError(
-            "Runner crash verification is server-owned", code=ErrorCode.INVALID_INPUT
-        )
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:

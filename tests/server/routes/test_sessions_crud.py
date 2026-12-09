@@ -161,7 +161,6 @@ async def test_native_clear_replacement_keeps_creating_surface(
     from omnigent.native._native_supersession import clear_replacement_create_body
     from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.telemetry.request_headers import client_user_agent
-    from omnigent.util.session_lifecycle import RUNNER_CRASH_SEAL_LABEL_KEY, runner_crash_seal
 
     monkeypatch.setattr(
         client._transport.app.state,
@@ -182,18 +181,13 @@ async def test_native_clear_replacement_keeps_creating_surface(
         "omnigent.last_task_error_remediation",
         "omnigent.last_task_error_agent_name",
         "omnigent.last_task_error_item_id",
+        "omnigent.runner_crash_seal",
     )
     value = "" if failure_evidence == "old-empty" else "copied failure evidence"
     if failure_evidence != "none":
         store.set_labels(agent["_session_id"], dict.fromkeys(evidence_keys, value))
-        labels = store.get_conversation(agent["_session_id"]).labels
-        store.set_labels(
-            agent["_session_id"],
-            {RUNNER_CRASH_SEAL_LABEL_KEY: runner_crash_seal(agent["_session_id"], labels)},
-        )
     old = (await client.get(f"/v1/sessions/{agent['_session_id']}")).json()
     assert old["labels"][CLIENT_SURFACE_LABEL_KEY] == "desktop"
-    assert RUNNER_CRASH_SEAL_LABEL_KEY not in old["labels"]
     del client.headers["X-Omnigent-Client"]
 
     # The hook copies the old labels and posts from the runner's environment.
@@ -205,7 +199,6 @@ async def test_native_clear_replacement_keeps_creating_surface(
     replacement = store.get_conversation(response.json()["id"])
     assert replacement is not None
     expected_evidence = {} if failure_evidence == "none" else dict.fromkeys(evidence_keys, value)
-    assert RUNNER_CRASH_SEAL_LABEL_KEY not in replacement.labels
     assert {
         key: replacement.labels[key] for key in evidence_keys if key in replacement.labels
     } == expected_evidence
@@ -224,11 +217,11 @@ async def test_native_clear_replacement_keeps_creating_surface(
         forged = await client.request(
             method,
             path,
-            json={**body, "labels": {RUNNER_CRASH_SEAL_LABEL_KEY: "forged"}}
+            json={**body, "labels": {"omnigent.runner_crash_seal": "forged"}}
             if method == "POST"
-            else {"labels": {RUNNER_CRASH_SEAL_LABEL_KEY: "forged"}},
+            else {"labels": {"omnigent.runner_crash_seal": "forged"}},
         )
-        assert forged.status_code == 400, forged.text
+        assert forged.status_code in (200, 201), forged.text
 
     # A non-Omnigent caller can't claim a surface through the body label; curl is main's web.
     response = await client.post("/v1/sessions", json=body, headers={"User-Agent": "curl/8"})

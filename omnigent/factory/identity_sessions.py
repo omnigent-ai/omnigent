@@ -58,7 +58,6 @@ from omnigent.tools.browser_agent_tools import (
 )
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
-    RUNNER_CRASH_SEAL_LABEL_KEY,
     is_session_closed,
 )
 
@@ -71,10 +70,6 @@ ROLE_LIFECYCLE_LABEL_KEYS = (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     CLOSED_LABEL_KEY,
-    "omnigent.last_task_error_code",
-    "omnigent.last_task_error_runner_id",
-    "omnigent.last_task_error_host_id",
-    RUNNER_CRASH_SEAL_LABEL_KEY,
 )
 
 
@@ -145,6 +140,8 @@ async def _adopt_role_session(
     identity_id: str,
     expected: str | None,
     started: RoleSessionReply,
+    *,
+    automatic: bool = False,
 ) -> RoleSessionReply:
     async def discard_candidate() -> None:
         if not started.joined:
@@ -165,6 +162,7 @@ async def _adopt_role_session(
             identity_id,
             started.session_id,
             expected=expected,
+            require_auto_start=automatic,
         )
         if not bound:
             current = await asyncio.to_thread(
@@ -177,9 +175,10 @@ async def _adopt_role_session(
                     identity_id,
                     started.session_id,
                     expected=None,
+                    require_auto_start=automatic,
                 )
     except OmnigentError as exc:
-        if exc.code in {ErrorCode.UNAUTHORIZED, ErrorCode.CONFLICT}:
+        if automatic or exc.code in {ErrorCode.UNAUTHORIZED, ErrorCode.CONFLICT}:
             await discard_candidate()
         raise
     if not bound:
@@ -190,15 +189,6 @@ async def _adopt_role_session(
             raise OmnigentError("The role start changed; retry", code=ErrorCode.CONFLICT)
         started = RoleSessionReply(session_id=winner.active_session_id, joined=True)
     return await _ready_role_session(factory, project_id, identity_id, started)
-
-
-class HostDiscoveryPending(OmnigentError):
-    """An owner-host scan needs another bounded pass before deciding placement."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "Host discovery is still in progress; retry shortly", code=ErrorCode.RUNNER_UNAVAILABLE
-        )
 
 
 def unplaced_native_role_session(factory: FactoryRuntime, session: Conversation) -> bool:
@@ -213,22 +203,12 @@ def unplaced_native_role_session(factory: FactoryRuntime, session: Conversation)
     )
 
 
-def role_host_id(request: Request, project: Any, identity: ProjectIdentity) -> str | None:
-    """Use saved placement, then an ordinary connected host belonging to the owner."""
+def role_host_id(project: Any, identity: ProjectIdentity) -> str | None:
+    """Use only the host saved in the role or project settings."""
     saved = identity.session_overrides.get("host_id") or project.config.get("host_id")
     if saved == "__sandbox__":
         return None
-    if saved:
-        return saved
-    store = request.app.state.host_store
-    if store is None:
-        return None
-    selected = request.app.state.factory.role_host_discovery.select(
-        store, project.user_id or RESERVED_USER_LOCAL, project.id
-    )
-    if selected.next_after is not None:
-        raise HostDiscoveryPending()
-    return selected.host.host_id if selected.host else None
+    return saved
 
 
 def default_project_agent(
@@ -260,37 +240,6 @@ def default_project_agent(
         if agent is not None and agent.operator_authored:
             return agent
     return None
-
-
-async def role_session_placement(
-    request: Request, fields: dict[str, Any], user_id: str | None
-) -> dict[str, Any]:
-    """Resolve a missing host workspace where the session plane owns its tunnel."""
-    host_id = fields.get("host_id")
-    if not host_id or fields.get("workspace"):
-        return fields
-    from omnigent.server.routes._session_create_validation import _authorize_host_for_workspace
-    from omnigent.server.routes._workspace_validation import _ask_host_stat
-
-    registry = request.app.state.host_registry
-    await _authorize_host_for_workspace(
-        user_id=user_id,
-        host_id=host_id,
-        host_store=request.app.state.host_store,
-        host_registry=registry,
-    )
-    host = registry.get(host_id)
-    if host is None:
-        raise OmnigentError(
-            "Connect the project's host to start this role",
-            code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
-        )
-    home = await _ask_host_stat(host_registry=registry, host_conn=host, path="~")
-    if not home.get("exists") or home.get("type") != "directory" or not home.get("canonical_path"):
-        raise OmnigentError(
-            "Choose an available project working directory", code=ErrorCode.INVALID_INPUT
-        )
-    return {**fields, "workspace": home["canonical_path"]}
 
 
 async def start_identity_session(
@@ -497,11 +446,7 @@ async def _start_identity_session(
         }
 
     saved_host = snapshot.session_overrides.get("host_id") or project.config.get("host_id")
-    host_id = (
-        required_host_id
-        if required_host_id is not None and not saved_host
-        else await asyncio.to_thread(role_host_id, request, project, snapshot)
-    )
+    host_id = role_host_id(project, snapshot)
     if host_id is not None and request.app.state.host_store is not None:
         # Ownership precedes every readiness read, without imposing replica placement here.
         from omnigent.server.routes._host_launch import resolve_host_owner
@@ -554,8 +499,21 @@ async def _start_identity_session(
         fields = dict(start.fields)
         configured = fields.get("agent_id") or project.config.get("agent_id")
         if not configured:
+            if identity.agent_id is not None:
+                raise OmnigentError(
+                    f"Choose an agent for the {identity.name}",
+                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                )
             sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
-            if host_id is None and not sandbox:
+            hosts = request.app.state.host_store
+            online = (
+                hosts.is_online(host_id)
+                if hosts is not None and host_id and not sandbox
+                else hosts.owner_may_have_online_host(project.user_id or RESERVED_USER_LOCAL)
+                if hosts is not None and not sandbox
+                else False
+            )
+            if not online and not sandbox:
                 raise OmnigentError(
                     f"Connect a host to start the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
@@ -563,9 +521,7 @@ async def _start_identity_session(
             agent = default_project_agent(request, factory, host_id)
             if agent is None:
                 raise OmnigentError(
-                    f"Choose an agent for the {identity.name}"
-                    if host_id
-                    else f"Connect a host to start the {identity.name}",
+                    f"Choose an agent for the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
                 )
             if not usable_by_identities(agent, project):
@@ -599,27 +555,6 @@ async def _start_identity_session(
     # Artifact reads can block on remote storage. Only database revalidation belongs
     # inside the start snapshot transaction, after the selected artifact has been checked.
     validated = await asyncio.to_thread(resolve_settings)
-    sdk_tool_start = False
-    if not automatic and caller.source_session_id is not None and not saved_host and validated:
-        from omnigent.harness_aliases import is_native_harness
-        from omnigent.runtime.agent_cache import resolve_agent_harness
-
-        agent = validated[1]
-        if agent is not None:
-            harness = await asyncio.to_thread(
-                resolve_agent_harness,
-                agent,
-                validated[0].fields.get("harness_override"),
-                factory.agent_cache,
-            )
-            sdk_tool_start = bool(harness) and harness != "auto" and not is_native_harness(harness)
-    placement = (
-        {"host_id": host_id, "host_type": "external"}
-        if host_id
-        and not sdk_tool_start
-        and not isinstance(request.app.state.role_sessions, HttpRoleSessions)
-        else {}
-    )
     client_surface = resolve_session_surface(request.headers)
     browser_labels = (
         browser_agent_tools_creation_labels(request.headers) if started_by is None else {}
@@ -663,7 +598,7 @@ async def _start_identity_session(
             or _agent_launch_settings(agent) != _agent_launch_settings(validated[1])
         ):
             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
-        fields = {**validated[0].fields, **placement}
+        fields = dict(validated[0].fields)
         for field in ("agent_id", "workspace", "git"):
             if field not in fields and field in project.config:
                 fields[field] = project.config[field]
@@ -734,7 +669,13 @@ async def _start_identity_session(
             if remote:
                 ready = ready.model_copy(update={"joined": True})
             await _adopt_role_session(
-                factory, role_sessions, project.id, snapshot.id, expected, ready
+                factory,
+                role_sessions,
+                project.id,
+                snapshot.id,
+                expected,
+                ready,
+                automatic=automatic,
             )
 
         try:
@@ -767,7 +708,13 @@ async def _start_identity_session(
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
         started = await _adopt_role_session(
-            factory, role_sessions, project.id, snapshot.id, expected, started
+            factory,
+            role_sessions,
+            project.id,
+            snapshot.id,
+            expected,
+            started,
+            automatic=automatic,
         )
     return {
         "object": "project.identity.session",

@@ -14,6 +14,7 @@ from typing import Annotated, Any, Self
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from omnigent.errors import OmnigentError
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_store import (
@@ -25,7 +26,7 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
-from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
@@ -205,16 +206,23 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         keeper = factory_for(request, caller.project.user_id).role_keepalive
         unbound = [item for item in result["data"] if not item["active_session_id"]]
         host_store = request.app.state.host_store
-        host_selection = (
-            await asyncio.to_thread(
-                host_store.first_online_owned_host,
-                caller.project.user_id or RESERVED_USER_LOCAL,
+        placement_error = None
+        if unbound and caller.is_owner:
+            from omnigent.server.routes._session_create_validation import (
+                validate_factory_project_runtime_config,
             )
-            if unbound and caller.is_owner and host_store
-            else None
-        )
-        host_absent = host_selection is None or (
-            host_selection.host is None and host_selection.next_after is None
+
+            try:
+                await validate_factory_project_runtime_config(
+                    caller.project.config, user_id=caller.project.user_id, host_store=None
+                )
+            except OmnigentError as exc:
+                placement_error = {"code": exc.code, "message": exc.message}
+        saved_host = caller.project.config.get("host_id")
+        host_online = (
+            await asyncio.to_thread(host_store.is_online, saved_host)
+            if unbound and caller.is_owner and not placement_error and host_store and saved_host
+            else False
         )
         for item in result["data"]:
             if caller.is_owner and not item["active_session_id"]:
@@ -230,7 +238,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                     item.get("session_overrides", {}).get("host_id")
                     or caller.project.config.get("host_id")
                 ) == "__sandbox__" or caller.project.config.get("host_type") == "managed"
-                if host_absent and not sandbox:
+                if placement_error is not None:
+                    start_state["error"] = placement_error
+                elif not sandbox and not host_online:
                     start_state["error"] = {
                         "code": "factory_role_agent_required",
                         "message": f"Connect a host to start the {item['name']}",

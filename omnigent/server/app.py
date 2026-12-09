@@ -6001,12 +6001,12 @@ def create_app(
             fail_idle_top_level=not runner_ran,
             host_session_recoverer=host_session_recoverer,
             interrupted_at=int(time.time()),
-            reporting_host_id=host_id if factory_on else None,
         )
 
         if factory_on and app.state.factory is not None:
             for session in affected:
-                app.state.factory.role_session_ended(session, crashed=True)
+                if session.runner_id == runner_id and session.host_id == host_id:
+                    app.state.factory.role_session_ended(session, crashed=True)
 
     async def _on_runner_connect(runner_id: str, connection: RunnerSession) -> None:
         """Attach bound streams, then recover independent session trees concurrently."""

@@ -97,12 +97,18 @@ for Claude working-status acceptance and kill-switch verification.
 ## Rollout and rollback
 
 Factory role recovery uses the existing `factory` flag (default off). Its shared
-background gate stops discovery, retries and launches before database work when
+background gate stops recovery, retries and launches before database work when
 disabled. A normal notification tick runs every 30 seconds (5 seconds during
 digest batching), and explicit availability changes can wake it sooner. Each
-pass considers one project, up to 20 roles and at most two starts; the idle pass
-costs about 5–6 queries. Role lifecycle reads project only their finite label
-set; a relaunch reads one selected session's complete launch configuration.
+pass considers one project, up to 20 roles and at most two starts. With Factory
+on, each project-discovery step uses one indexed query; host-connect owner
+discovery can also read one project page before that step.
+Reconciling a project adds the project, Lead and team-page reads, plus up to three
+lifecycle SELECTs per bound role (60 for 20 roles) and agent reads for stranded
+native templates. Each start also runs the existing launch validation and writes;
+the whole pass does not have a fixed 5–6-query cost. Role lifecycle reads project
+only their finite label set; a relaunch reads one selected session's complete
+launch configuration. With the background gate off, the pass makes no queries.
 
 Runner-exit authentication uses the live Factory background gate before its added
 host lookup and ancestry work, preserving embedded owner-scoped deployments.
@@ -116,13 +122,13 @@ and inactive recovery hooks. The Team dialog polls every five seconds only while
 a role is starting, stopping once the start settles; explicit Start also refreshes
 its identity query on success.
 
-Crash recovery trusts only evidence carrying the server-owned
-`omnigent.runner_crash_seal`, bound to the session, runner, host and error code.
-Client create and PATCH requests cannot write that new key. Existing error-label
-keys retain their normal create and PATCH behavior, including with Factory off;
-the seal is hidden from viewer snapshots so older native clients can still copy
-their labels when rotating sessions. These checks are query-free validation,
-not background work, and do not introduce another flag.
+Crash recovery acts only on authenticated runner-exit events observed by this
+server for the session's bound runner and host. Stored error labels are for
+display, never recovery authorization. Other replicas do not replace that session
+without an in-process crash marker. If the receiving replica restarts before
+acting, recovery waits for a manual restart or the next host-connect start.
+Session create, PATCH and native continuation copies retain their ordinary label
+behavior; there is no crash seal or new flag.
 
 Nested agents are enabled by default. Set `OMNIGENT_FEATURES=-sibling_sessions`
 to disable them. Both `features.sibling_sessions` and the `sibling_sessions`

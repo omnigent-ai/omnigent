@@ -1003,6 +1003,7 @@ class SqlAlchemyProjectIdentityStore:
         session_id: str | None,
         *,
         expected: object = _ANY_SESSION,
+        require_auto_start: bool = False,
     ) -> bool:
         """Record the session now working as the identity (``None`` clears it).
 
@@ -1026,6 +1027,19 @@ class SqlAlchemyProjectIdentityStore:
 
         def write(session: Session) -> bool:
             require_active_account(session, None)
+            if require_auto_start:
+                from omnigent.factory.project_settings import auto_start_roles
+
+                project = _locked_project(session, key[1])
+                settings = decode_config(project.config).get(FACTORY_CONFIG_KEY, {})
+                if (
+                    settings.get("enabled") is not True
+                    or key[2] not in auto_start_roles(settings)
+                    or key[2] in retired_identities(settings)
+                ):
+                    raise OmnigentError(
+                        "Automatic role start is no longer authorized", code=ErrorCode.FORBIDDEN
+                    )
             row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
             if row is None:
                 return False

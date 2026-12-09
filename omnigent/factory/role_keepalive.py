@@ -19,11 +19,11 @@ from typing import Any
 from fastapi import Request
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.errors import OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.background import background_scope
 from omnigent.factory.identity_sessions import (
     ROLE_LIFECYCLE_LABEL_KEYS,
-    HostDiscoveryPending,
     role_host_id,
     start_identity_session,
     unplaced_native_role_session,
@@ -36,9 +36,7 @@ from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
 from omnigent.util.session_lifecycle import (
     ARCHIVE_UNDO_GRACE_SECONDS,
-    RUNNER_CRASH_SEAL_LABEL_KEY,
     is_session_closed,
-    runner_crash_seal,
 )
 
 _logger = logging.getLogger(__name__)
@@ -123,7 +121,6 @@ class FactoryRoleKeepalive:
         workspace = current_workspace_id()
         if not self.runtime.authenticated and owner_id == RESERVED_USER_LOCAL:
             owner_id = None
-        self.runtime.role_host_discovery.reset_owner(owner_id or RESERVED_USER_LOCAL)
         with self._lock:
             self._owner_wakes[(workspace, owner_id)] = None
             self._trim(self._owner_wakes)
@@ -260,6 +257,16 @@ class FactoryRoleKeepalive:
         project = await asyncio.to_thread(self.runtime.project, project_id, refresh_gate=False)
         if project is None or not await asyncio.to_thread(self.runtime.project_active, project):
             return
+        from omnigent.server.routes._session_create_validation import (
+            validate_factory_project_runtime_config,
+        )
+
+        try:
+            await validate_factory_project_runtime_config(
+                project.config, user_id=project.user_id, host_store=None
+            )
+        except OmnigentError:
+            return
         store = self.runtime.conversation_store
         if store is None:
             return
@@ -279,7 +286,6 @@ class FactoryRoleKeepalive:
         for identity in page.items:
             if not self.open() or attempts >= STARTS_PER_PASS:
                 break
-            previous_role = self._role_cursors.get(key)
             self._role_cursors[key] = f"{identity.created_at}:{identity.id}"
             if (
                 identity.id not in authorized
@@ -314,18 +320,6 @@ class FactoryRoleKeepalive:
                 self._crashed.pop(state_key, None)
                 crash = None
             crashed = crash[0] if crash is not None else None
-            if (
-                session is not None
-                and session.labels.get("omnigent.last_task_error_code")
-                in ("runner_process_crash", "runner_failed_to_start")
-                and session.labels.get("omnigent.last_task_error_runner_id") == session.runner_id
-                and session.host_id is not None
-                and session.labels.get("omnigent.last_task_error_host_id") == session.host_id
-                and session.labels.get(RUNNER_CRASH_SEAL_LABEL_KEY)
-                == runner_crash_seal(session.id, session.labels)
-            ):
-                crashed = session.id
-                self.ended(session, crashed=True)
             live = (
                 session is not None
                 and not session.archived
@@ -361,11 +355,7 @@ class FactoryRoleKeepalive:
                     continue
             if self.runtime._monotonic() < state.not_before:
                 continue
-            try:
-                host_id = await asyncio.to_thread(role_host_id, request, project, identity)
-            except HostDiscoveryPending:
-                self._role_cursors[key] = previous_role
-                return
+            host_id = role_host_id(project, identity)
             if host_id is None:
                 sandbox = identity.session_overrides.get("host_id") or project.config.get(
                     "host_id"
@@ -396,7 +386,6 @@ class FactoryRoleKeepalive:
             if live and session is not None and session.id == crashed:
                 attempts += 1
                 # Teardown follows the old binding, independently of replacement placement.
-                from omnigent.errors import WrongReplicaError
 
                 try:
                     with self.owner_scope(project.user_id):
@@ -441,8 +430,6 @@ class FactoryRoleKeepalive:
                 state.error = None
                 self._crashed.pop(state_key, None)
             except Exception as exc:
-                from omnigent.errors import OmnigentError, WrongReplicaError
-
                 if isinstance(exc, WrongReplicaError):
                     continue
                 self._failure(state)

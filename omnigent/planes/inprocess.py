@@ -495,17 +495,14 @@ class InProcessRoleSessions:
             raise OmnigentError(
                 "agent_id is required to start this role", code=ErrorCode.INVALID_INPUT
             )
-        from omnigent.factory.identity_sessions import role_session_placement
-
-        fields = await role_session_placement(
-            Request({"type": "http", "app": self._app, "headers": []}),
-            dict(request.fields),
-            request.user_id,
-        )
         try:
             body = ProjectSessionCreateRequest.model_validate(
                 {
-                    **{key: value for key, value in fields.items() if key in _ROLE_CREATE_FIELDS},
+                    **{
+                        key: value
+                        for key, value in request.fields.items()
+                        if key in _ROLE_CREATE_FIELDS
+                    },
                     "project_id": request.project_id,
                     "title": request.title,
                 }
