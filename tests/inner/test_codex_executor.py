@@ -5008,6 +5008,86 @@ def test_app_server_start_uses_real_home_for_private_inherited_codex_home(
     _run(_t())
 
 
+async def test_app_server_starts_when_windows_chmod_leaves_codex_home_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Native Windows ``os.chmod`` only toggles read-only, so directories report 0o777."""
+    real_chmod = os.chmod
+
+    def _windows_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        if os.path.isdir(path):
+            mode = 0o777 if mode & stat.S_IWRITE else 0o555
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", _windows_chmod)
+    monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    fake_proc = _FakeProcess()
+    recorded_env: dict[str, str] = {}
+
+    async def _fake_create_subprocess_exec(*args: str, **kwargs: Any) -> _FakeProcess:
+        recorded_env.update(kwargs["env"])
+        return fake_proc
+
+    session = _CodexAppServerSession(
+        codex_path="/bin/echo",
+        cwd=str(workspace),
+        env={},
+        tool_executor=None,
+    )
+    session._request = AsyncMock(return_value={"result": {}})
+
+    with patch(
+        "omnigent.inner.codex_executor._create_subprocess_exec",
+        new=_fake_create_subprocess_exec,
+    ):
+        await session.start()
+        codex_home = Path(recorded_env["CODEX_HOME"])
+        assert codex_home.is_dir()
+        await session.close()
+
+    assert not codex_home.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="requires POSIX uids")
+async def test_app_server_rejects_codex_home_chmod_cannot_make_private_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With POSIX uids, an unsigned session still requires a 0o700 home."""
+    real_chmod = os.chmod
+
+    def _chmod_leaving_dirs_writable(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        real_chmod(path, 0o777 if os.path.isdir(path) else mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", _chmod_leaving_dirs_writable)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    spawn = AsyncMock(return_value=_FakeProcess())
+    session = _CodexAppServerSession(
+        codex_path="/bin/echo",
+        cwd=str(workspace),
+        env={},
+        tool_executor=None,
+    )
+    session._request = AsyncMock(return_value={"result": {}})
+
+    with (
+        patch("omnigent.inner.codex_executor._create_subprocess_exec", new=spawn),
+        pytest.raises(OSError, match="unsafe signer CODEX_HOME"),
+    ):
+        await session.start()
+
+    spawn.assert_not_called()
+    assert not list(tmp_path.rglob("omnigent-codex-home-*"))
+
+
 def test_app_server_start_preserves_custom_home_from_inherited_private_symlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -6677,28 +6757,77 @@ def test_run_turn_tools_do_not_widen_filesystem_permissions(
     _run(run())
 
 
-def test_run_turn_cli_config_passes_no_model_to_thread_create():
-    """On the cli-config path (model_provider_override set), model=None is passed
-    to thread/create so the codex binary uses its own configured model rather than
-    forwarding an unresolvable alias (e.g. gpt-5.6) to the Databricks UC API."""
+@pytest.mark.parametrize(
+    ("spec_model", "request_model", "compatible_provider", "expected_model"),
+    [
+        (None, None, True, None),
+        ("native-model-alias", None, True, None),
+        ("system.ai.example-model", None, True, "system.ai.example-model"),
+        ("databricks-example-model", None, True, "databricks-example-model"),
+        ("databricks/databricks-example-model", None, True, "databricks/databricks-example-model"),
+        (
+            "system.ai.example-default",
+            "system.ai.example-selected",
+            True,
+            "system.ai.example-selected",
+        ),
+        ("system.ai.example-default", "native-model-alias", True, None),
+        ("system.ai.example-model", None, False, None),
+    ],
+)
+def test_run_turn_cli_config_preserves_databricks_model_selection(
+    spec_model: str | None,
+    request_model: str | None,
+    compatible_provider: bool,
+    expected_model: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Explicit Databricks models survive the provider pin; native aliases use CLI defaults."""
 
-    async def _t():
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_home = tmp_path / "custom-codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    endpoint = (
+        "https://workspace.ai-gateway.example.test/codex/v1"
+        if compatible_provider
+        else "https://gateway.example.com/codex/v1"
+    )
+    (codex_home / "config.toml").write_text(
+        'model_provider = "Other"\n'
+        '[model_providers.Other]\nbase_url = "https://gateway.example.com/codex/v1"\n'
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n'
+    )
+
+    async def run() -> None:
         fake_session = _FakeAppSession([[TurnComplete(response="done")]])
+        factory = Mock(return_value=fake_session)
         executor = CodexExecutor(
             codex_path="/bin/echo",
-            model="gpt-5.6",
+            model=spec_model,
             model_provider_override="Databricks",
-            app_session_factory=lambda **kwargs: fake_session,
+            app_session_factory=factory,
         )
-        async for _ in executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}],
-            [],
-            "",
-        ):
-            pass
-        assert fake_session.calls[0]["model"] is None
+        try:
+            async for _ in executor.run_turn(
+                [{"role": "user", "content": "hi", "session_id": "s1"}],
+                [],
+                "",
+                ExecutorConfig(model=request_model),
+            ):
+                pass
+            assert fake_session.calls[0]["model"] == expected_model
+            assert (
+                'model_provider="Databricks"' in factory.call_args.kwargs["codex_config_overrides"]
+            )
+        finally:
+            await executor.close_session("s1")
 
-    _run(_t())
+    _run(run())
 
 
 def test_default_factory_wires_fresh_typed_signer_per_session(tmp_path: Path) -> None:

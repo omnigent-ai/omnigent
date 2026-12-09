@@ -7,6 +7,8 @@ under `/releases`.
 
 ## [v0.24.0] — 2026-12-01
 
+- [Bug fix] Improve workspace file transfers and agent-bundle download validation. ([#15457](https://github.com/omnigent-ai/omnigent/pull/15457), [@dhruv0811](https://github.com/dhruv0811))
+- [Bug fix / Breaking change] Improve local agent config reads and bundle validation; local config uploads require safe directory traversal support. ([#15462](https://github.com/omnigent-ai/omnigent/pull/15462), [@dhruv0811](https://github.com/dhruv0811))
 - [Bug fix] Sessions on named non-default providers are now priced at their configured rate rather than the harness-default provider's rate. ([#5651](https://github.com/omnigent-ai/omnigent/pull/5651), [@omni-resolve-agent[bot]](https://github.com/apps/omni-resolve-agent))
 - [Bug fix] Managed Kubernetes sandbox launches fail within seconds when the workspace-prep init container crash-loops, and the error includes that container's log tail instead of waiting out the 90s pod-ready budget. ([#7043](https://github.com/omnigent-ai/omnigent/pull/7043), [@omni-resolve-agent[bot]](https://github.com/apps/omni-resolve-agent))
 - [Bug fix] fix(hermes-native): defer the bridge's sqlite3 import so the orphan sweep survives a no-_sqlite3 Python ([#7165](https://github.com/omnigent-ai/omnigent/pull/7165), [@omni-resolve-agent[bot]](https://github.com/apps/omni-resolve-agent))

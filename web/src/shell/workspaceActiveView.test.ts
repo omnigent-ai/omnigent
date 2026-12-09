@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import {
@@ -70,6 +71,24 @@ describe("resolveWorkspaceActiveView", () => {
       "files",
     ],
     ["the browser mode with no browser selected", { rightRailTab: "browser" }, {}, "files"],
+    [
+      "the Chrome browser",
+      { rightRailTab: "chrome-browser", chromeBrowserOpen: true },
+      { showChromeBrowser: true },
+      "chrome-browser",
+    ],
+    [
+      "the Chrome browser where the server doesn't offer it",
+      { rightRailTab: "chrome-browser", chromeBrowserOpen: true },
+      {},
+      "files",
+    ],
+    [
+      "the Chrome browser mode with its tab closed",
+      { rightRailTab: "chrome-browser" },
+      { showChromeBrowser: true },
+      "files",
+    ],
     ["a side chat", { rightRailTab: "sidechat", selectedSideChatId: "c1" }, {}, "sidechat"],
     [
       "a side chat on a phone, which shows it in a drawer",
@@ -78,8 +97,8 @@ describe("resolveWorkspaceActiveView", () => {
       "files",
     ],
     ["the side-chat mode with no side chat selected", { rightRailTab: "sidechat" }, {}, "files"],
-    ["a gadget", { rightRailTab: "gadget", selectedGadgetKey: "gadget:1" }, {}, "gadget"],
-    ["the gadget mode with no gadget selected", { rightRailTab: "gadget" }, {}, "files"],
+    ["a space", { rightRailTab: "space", selectedSpaceKey: "space:1" }, {}, "space"],
+    ["the space mode with no space selected", { rightRailTab: "space" }, {}, "files"],
   ] as const)("shows %s as the %s page", (_name, selection, availability, scope) => {
     expect(resolve(selection, availability).scope).toBe(scope);
   });
@@ -105,7 +124,7 @@ describe("resolveWorkspaceActiveView", () => {
   it.each([
     ["an open file", { selectedFilePath: "a.ts" }],
     ["a selected shell, even with its terminal missing", { selectedTerminalKey: "terminal:zsh" }],
-  ])("doesn't select a browser, side chat or gadget behind %s", (_name, inFront) => {
+  ])("doesn't select a browser, side chat or space behind %s", (_name, inFront) => {
     const availability = { terminalPresent: () => false };
     const browser = resolve(
       { rightRailTab: "browser", selectedBrowserId: "b1", ...inFront },
@@ -115,13 +134,13 @@ describe("resolveWorkspaceActiveView", () => {
       { rightRailTab: "sidechat", selectedSideChatId: "c1", ...inFront },
       availability,
     );
-    const gadget = resolve(
-      { rightRailTab: "gadget", selectedGadgetKey: "gadget:1", ...inFront },
+    const space = resolve(
+      { rightRailTab: "space", selectedSpaceKey: "space:1", ...inFront },
       availability,
     );
     expect(browser).toMatchObject({ browserSelected: false, scope: "files" });
     expect(sideChat).toMatchObject({ sideChatSelected: false, scope: "files" });
-    expect(gadget).toMatchObject({ gadgetSelected: false, scope: "files" });
+    expect(space).toMatchObject({ spaceSelected: false, scope: "files" });
   });
 
   it("keeps a side chat selected on a phone though the rail doesn't show it", () => {

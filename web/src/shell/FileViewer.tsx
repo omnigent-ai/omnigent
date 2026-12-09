@@ -134,9 +134,17 @@ import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import {
+  readFileViewPreferences,
+  useFileViewPreference,
+  writeFileViewPreference,
+  writeFileViewPreferences,
+} from "@/lib/fileViewPreferences";
+import { isComponentFindActive } from "@/lib/findRouting";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
+import { usePendingWork } from "@/hooks/usePendingWork";
+import { pendingFileName } from "@/lib/pendingWork";
 import { CodeViewer } from "./CodeViewer";
 import {
   MONACO_SPLIT_BREAKPOINT,
@@ -155,6 +163,7 @@ import {
 } from "./codeViewerHelpers";
 import { CommentsPanel, type ActiveSelection } from "./CommentsPanel";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { useScrollRestore } from "./useScrollRestore";
 import { isPdfAnchor } from "./pdfCommentHelpers";
 
@@ -452,6 +461,11 @@ interface FileViewerProps {
   sort?: ChangedSort;
 }
 
+/** The preview can't show comment anchors, so a linked or picked comment opens Source. */
+function previewHidesComments(path: string): boolean {
+  return isDataTablePath(path) || isVegaLitePath(path);
+}
+
 /**
  * Outer wrapper that resolves the agentId and provides a
  * `CommentSenderContext`. The body lives in `FileViewerBody`, which
@@ -690,15 +704,8 @@ function FileViewerBody({
   useEffect(() => {
     onCommentsOpenChange?.(commentsOpen);
   }, [commentsOpen, onCommentsOpenChange]);
-  // Warn on browser close/refresh while there are unsaved changes.
-  useEffect(() => {
-    if (!isEditorDirty) return;
-    const handler = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [isEditorDirty]);
+  // Reloading or closing the page asks first while there are unsaved changes.
+  usePendingWork(isEditorDirty ? { kind: "file", name: pendingFileName(path) } : null);
 
   const guardDirty = useCallback(
     (action: () => void, cancel?: () => void, answersHost = false) => {
@@ -997,11 +1004,14 @@ function FileViewerBody({
       setLargeMarkdownMode(null);
     }
   }
+  // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
+  const isChartFile = isFeatureEnabled(useServerInfo(), "vega_lite_charts") && isVegaLitePath(path);
   const isPreviewable =
     (lang === "markdown" && !markdownPreviewFallback) ||
     lang === "html" ||
     isNotebookPath(path) ||
-    isDataTablePath(path);
+    isDataTablePath(path) ||
+    isChartFile;
   // Images and PDFs render through CodeViewer's own viewers regardless of view
   // mode; they have no source/diff representation, so diff is suppressed for
   // them (Monaco would otherwise render the base64 payload as garbage text).
@@ -1085,13 +1095,10 @@ function FileViewerBody({
         // The mounted viewer retries initialization and surfaces load errors.
       });
   }, [prepareDiff, lang]);
-  const [diffLayout, setDiffLayout] = useState<"unified" | "split">(
-    () => persistedPrefsRef.current.diffLayout,
-  );
-  const [hideWhitespace, setHideWhitespace] = useState(
-    () => persistedPrefsRef.current.hideWhitespace,
-  );
-  const [wrapLines, setWrapLines] = useState(() => persistedPrefsRef.current.wrapLines);
+  // Shared live with every review, so a choice made in Diffs shows here and isn't written back over.
+  const diffLayout = useFileViewPreference("diffLayout");
+  const hideWhitespace = useFileViewPreference("hideWhitespace");
+  const wrapLines = useFileViewPreference("wrapLines");
   const [previewableViewMode, setPreviewableViewMode] = useState<"editor" | "preview" | "source">(
     () => persistedPrefsRef.current.previewableViewMode,
   );
@@ -1113,13 +1120,15 @@ function FileViewerBody({
   const [deepLinkBiasPath, setDeepLinkBiasPath] = useState<string | null>(() =>
     initialCommentIdRef.current ? path : null,
   );
-  // A data table's pull toward Source (from a picked comment) belongs to one
-  // visit: opening another file or conversation ends it, so coming back opens the
-  // table again. Other files keep their deep-link bias as before.
+  // A data table's or chart's pull toward Source (from a picked comment) belongs
+  // to one visit: opening another file or conversation ends it, so coming back
+  // opens the preview again. Other files keep their deep-link bias as before.
   const [biasVisit, setBiasVisit] = useState({ conversationId, path });
   if (biasVisit.conversationId !== conversationId || biasVisit.path !== path) {
     setBiasVisit({ conversationId, path });
-    if (deepLinkBiasPath !== null && isDataTablePath(deepLinkBiasPath)) setDeepLinkBiasPath(null);
+    if (deepLinkBiasPath !== null && previewHidesComments(deepLinkBiasPath)) {
+      setDeepLinkBiasPath(null);
+    }
   }
 
   // Switch a markdown file to the rich-text editor — the surface where text-
@@ -1135,20 +1144,13 @@ function FileViewerBody({
     }
   }, [markdownSourceFallback, conversationId, path]);
 
-  // Persist the global view preferences so they survive a refresh. commentsOpen
+  // Persist this viewer's own preferences so they survive a refresh. commentsOpen
   // is intentionally excluded — it's contextual (per-open), not a sticky
-  // preference. Idempotent on mount (writes back the seeded values). Fields this viewer
-  // doesn't show, such as the CodeMirror viewer's sticky scroll, keep their saved value.
+  // preference. Idempotent on mount (writes back the seeded values). The rest, such as the
+  // layout another view just chose, keep their saved value.
   useEffect(() => {
-    writeFileViewPreferences({
-      ...readFileViewPreferences(),
-      diffActive,
-      diffLayout,
-      previewableViewMode,
-      hideWhitespace,
-      wrapLines,
-    });
-  }, [diffActive, diffLayout, previewableViewMode, hideWhitespace, wrapLines]);
+    writeFileViewPreferences({ ...readFileViewPreferences(), diffActive, previewableViewMode });
+  }, [diffActive, previewableViewMode]);
   // Markdown supports all three previewable modes (preview / editor / source).
   // HTML and notebooks have no rich-text editor, so their "editor" preference
   // falls back to the rendered preview; "preview" / "source" pass through. The shared
@@ -1164,7 +1166,7 @@ function FileViewerBody({
     largeMarkdown: markdownSourceFallback ?? false,
     largeMarkdownVisitMode,
     deepLinkedComment: deepLinkBiasPath === path,
-    previewHidesComments: isDataTablePath(path),
+    previewHidesComments: previewHidesComments(path),
     preference: previewableViewMode,
   });
   // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
@@ -1189,14 +1191,15 @@ function FileViewerBody({
           ? "source"
           : fileViewMode;
   const diffViewActive = viewMode === "diff";
-  // A citation opens large Markdown in editable source; keep source for the visit
-  // so clearing the citation cannot drop unsaved edits by returning to Preview.
-  const citedLargeMarkdownSource = viewMode === "source" && fileViewMode === "preview";
+  // Keep cited chart and large Markdown source for the visit so clearing the
+  // citation cannot drop unsaved edits by returning to Preview.
+  const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
   useEffect(() => {
-    if (citedLargeMarkdownSource && markdownSourceFallback) {
-      setLargeMarkdownMode({ conversationId, path, mode: "source" });
+    if (citedPreviewSource) {
+      if (markdownSourceFallback) setLargeMarkdownMode({ conversationId, path, mode: "source" });
+      else if (isChartFile) setDeepLinkBiasPath(path);
     }
-  }, [citedLargeMarkdownSource, markdownSourceFallback, conversationId, path]);
+  }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {
@@ -1305,6 +1308,8 @@ function FileViewerBody({
     const handler = (e: KeyboardEvent) => {
       if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
       if (!viewerIsActiveSurfaceRef.current) return;
+      // A focused terminal's or review's find takes the key, even after a link in it opened this file.
+      if (e.defaultPrevented || isComponentFindActive()) return;
       e.preventDefault();
       e.stopPropagation();
       setSearchOpen(true);
@@ -1534,11 +1539,11 @@ function FileViewerBody({
       options: modeOptions,
     });
   } else if (
-    (lang === "html" || isNotebookPath(path) || isDataTablePath(path)) &&
+    (lang === "html" || isNotebookPath(path) || isDataTablePath(path) || isChartFile) &&
     viewMode !== "diff"
   ) {
-    // HTML, notebooks and data tables have no rich-text editor — a single toggle
-    // flips preview ↔ source.
+    // HTML, notebooks, data tables and charts have no rich-text editor — a single
+    // toggle flips preview ↔ source.
     toolbarActions.push({
       key: "preview",
       label: viewMode === "preview" ? "View source" : "View preview",
@@ -1621,7 +1626,8 @@ function FileViewerBody({
         ) : (
           <RowsIcon className="size-4" />
         ),
-      onSelect: () => setDiffLayout((l) => (l === "unified" ? "split" : "unified")),
+      onSelect: () =>
+        writeFileViewPreference("diffLayout", diffLayout === "unified" ? "split" : "unified"),
     });
   }
   // One "⋯" menu holds Find, Download, Open in GitHub, Wrap lines (Monaco views) and
@@ -1684,7 +1690,7 @@ function FileViewerBody({
       icon: <WrapTextIcon className="size-4" />,
       active: wrapLines,
       keepOpen: true,
-      onSelect: () => setWrapLines((prev) => !prev),
+      onSelect: () => writeFileViewPreference("wrapLines", !wrapLines),
     });
   }
   if (viewMode === "diff") {
@@ -1696,7 +1702,7 @@ function FileViewerBody({
       keepOpen: true,
       // The eye icon already flips open/closed to show state — no check needed.
       noActiveCheck: true,
-      onSelect: () => setHideWhitespace((prev) => !prev),
+      onSelect: () => writeFileViewPreference("hideWhitespace", !hideWhitespace),
     });
   }
   toolbarActions.push({
@@ -2320,9 +2326,9 @@ function FileViewerBody({
                 sender.mutate({ comment_ids: addressableCommentIds });
               }}
               onClickComment={(comment) => {
-                // A data table can't show comment anchors, so picking a comment
-                // opens Source as a ?comment= link does; the toggle still reaches the table.
-                if (isDataTablePath(path)) setDeepLinkBiasPath(path);
+                // A data table or chart can't show comment anchors, so picking a comment
+                // opens Source as a ?comment= link does; the toggle still reaches the preview.
+                if (previewHidesComments(path)) setDeepLinkBiasPath(path);
                 handleSetActiveSelection({
                   start_index: comment.start_index,
                   end_index: comment.end_index,

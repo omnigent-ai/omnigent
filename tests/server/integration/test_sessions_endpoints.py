@@ -31,6 +31,7 @@ from starlette.datastructures import Headers
 
 from omnigent.entities import (
     USER_SESSION_TITLE_MAX_CHARS,
+    ErrorData,
     FunctionCallData,
     MessageData,
     NewConversationItem,
@@ -58,6 +59,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent, register_test_runner
@@ -458,6 +460,38 @@ async def test_client_meta_and_external_messages_do_not_infer_user_authorship(
     assert message["content"] == item_data["content"]
     assert message.get("is_meta", False) is (event_type == "message")
     assert "user_authored" not in message
+    assert "origin" not in message
+
+
+async def test_a_user_message_keeps_the_origin_its_client_set(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A /loop run arrives tagged ``origin: "loop"``; the items API echoes the tag."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={"queued": True})),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        response = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "origin": "loop",
+                    "content": [{"type": "input_text", "text": "check CI"}],
+                },
+            },
+        )
+        assert response.status_code == 202, response.text
+
+    items = (await client.get(f"/v1/sessions/{session['id']}/items")).json()["data"]
+    [message] = [item for item in items if item["type"] == "message"]
+    assert message["content"] == [{"type": "input_text", "text": "check CI"}]
+    assert (message["origin"], message["user_authored"]) == ("loop", True)
+    assert not message.get("is_meta")
 
 
 async def test_sidebar_rename_wins_in_flight_background_title(
@@ -778,6 +812,71 @@ async def test_native_transcript_preserves_browser_title_preference(
         finally:
             for pending in pending_inputs.snapshot_for(session_id):
                 pending_inputs.resolve(session_id, pending["pending_id"])
+
+
+async def test_a_message_a_native_terminal_cannot_take_is_reported_rejected(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native terminal that definitively can't start consumes the message into a failed
+    turn, and the accepted reply says so: a sender that needs the prompt to run, like the
+    composer's /loop first run, would otherwise count it as sent."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_module
+
+    failure = ErrorData(
+        source="execution",
+        code="native_terminal_start_failed",
+        message="Native Codex requires the 'codex' CLI on PATH.",
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready",
+        AsyncMock(return_value=_NativeTerminalEnsureOutcome(error=failure)),
+    )
+    monkeypatch.setattr(
+        sessions_module, "_ensure_runner_session_initialized", AsyncMock(return_value=False)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={})),
+        base_url="http://runner",
+    ) as runner:
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        monkeypatch.setattr(
+            "omnigent.server.routes._sessions.orchestration._get_runner_client",
+            AsyncMock(return_value=runner),
+        )
+        agent = await create_test_agent(client, name="claude-native-ui")
+        session = await _create_session(
+            client,
+            agent["id"],
+            labels={"omnigent.ui": "terminal", "omnigent.wrapper": "claude-code-native-ui"},
+        )
+        posted = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "origin": "loop",
+                    "content": [{"type": "input_text", "text": "check CI"}],
+                },
+            },
+        )
+    assert posted.status_code == 202, posted.text
+    body = posted.json()
+    assert body == {
+        "queued": True,
+        "item_id": body["item_id"],
+        "rejected": True,
+        "reason": failure.message,
+    }
+    # The message is consumed beside the error it met, not held for a later delivery.
+    assert not pending_inputs.has_pending(session["id"])
+    items = (await client.get(f"/v1/sessions/{session['id']}")).json()["items"]
+    assert [(item["id"] == body["item_id"], item["type"]) for item in items[-2:]] == [
+        (True, "message"),
+        (False, "error"),
+    ]
+    assert items[-1]["data"]["code"] == failure.code
 
 
 @pytest.mark.parametrize(
@@ -1863,9 +1962,13 @@ async def test_external_subagent_start_mints_child_session(
     assert child["labels"].get("omnigent.claude_native.tool_use_id") == tool_use_id
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_session_event_batch_is_ordered_and_idempotent(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    app: FastAPI,
+    db_uri: str,
+    factory: bool,
 ) -> None:
     """A retried child batch persists and publishes each source item once."""
     published: list[dict[str, Any]] = []
@@ -1879,6 +1982,8 @@ async def test_session_event_batch_is_ordered_and_idempotent(
         agent["id"],
         labels={"omnigent.wrapper": "claude-code-native-ui"},
     )
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Batch events", user_id=None)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(parent["id"], project.id)
     start = await client.post(
         f"/v1/sessions/{parent['id']}/events",
         json={
@@ -1919,6 +2024,27 @@ async def test_session_event_batch_is_ordered_and_idempotent(
             },
         },
     ]
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory else ""}
+    )
+    client.headers.update(_bind_runner(db_uri, child_id))
+    if factory:
+        denied = await client.post(
+            f"/v1/sessions/{child_id}/events",
+            json=[
+                *batch,
+                {
+                    "type": "external_session_superseded",
+                    "data": {"target_conversation_id": "e" * 32},
+                },
+            ],
+        )
+        assert denied.status_code == 404, denied.text
+        assert (await client.get(f"/v1/sessions/{child_id}/items")).json()["data"] == []
 
     first = await client.post(f"/v1/sessions/{child_id}/events", json=batch)
     assert first.status_code == 202, first.text
@@ -2195,12 +2321,30 @@ async def test_session_event_body_limit_applies_without_content_length(
     assert "10 MiB" in response.text
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_session_event_batch_rejects_empty_or_more_than_100_events(
     client: httpx.AsyncClient,
+    app,
+    db_uri,
+    monkeypatch,
+    factory: bool,
 ) -> None:
     """Event arrays have explicit non-empty and count bounds."""
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
+
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory else ""}
+    )
+    client.headers.update(_bind_runner(db_uri, session["id"]))
+    authorize = AsyncMock(side_effect=AssertionError("batch must be bounded first"))
+    monkeypatch.setattr(routes_events, "require_session_events", authorize)
 
     empty = await client.post(f"/v1/sessions/{session['id']}/events", json=[])
     assert empty.status_code == 400
@@ -2212,6 +2356,8 @@ async def test_session_event_batch_rejects_empty_or_more_than_100_events(
     )
     assert too_many.status_code == 400
     assert "100-event limit" in too_many.text
+
+    authorize.assert_not_called()
 
 
 async def test_external_acp_subagent_start_mints_child_without_a_vendor_wrapper(
@@ -6767,6 +6913,14 @@ _CODEX_PROVIDER_DISK_FULL_CARD = {
             {},
         ),
         (
+            "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
+            "model_endpoint_disabled",
+            {},
+            "claude-code-native-ui",
+            False,
+            {},
+        ),
+        (
             _OLD_CLI_DETAIL,
             "client_update_required",
             _OLD_CLI_CARD,
@@ -6915,19 +7069,31 @@ async def test_native_failures_are_coded_live_and_after_reload(
     error = failed_events[0]["error"]
     assert error is not None
     assert error["code"] == expected_code
-    assert error["message"] == detail
+    if expected_code == "model_endpoint_disabled":
+        assert error["message"] == (
+            "The selected model endpoint is disabled because its configured rate limit is 0."
+        )
+    else:
+        assert error["message"] == detail
     for field in ("title", "cause", "remediation"):
         assert error[field] == card.get(field)
 
     snapshot_resp = await client.get(f"/v1/sessions/{session_id}")
     assert snapshot_resp.status_code == 200, snapshot_resp.text
     assert snapshot_resp.json()["status"] == "failed"
+    display_message = error["message"]
     assert snapshot_resp.json()["last_task_error"] == {
         "code": expected_code,
-        "message": detail,
+        "message": display_message,
         "agent_name": wrapper,
         **card,
     }
+    assert detail in [
+        block.get("text")
+        for item in snapshot_resp.json()["items"]
+        if item.get("type") == "message"
+        for block in item.get("data", {}).get("content", [])
+    ]
     assert partial_text in [
         block.get("text")
         for item in snapshot_resp.json()["items"]
@@ -7859,6 +8025,33 @@ async def test_external_session_usage_cost_is_monotonic(
     usage = _read_session_usage(db_uri, session["id"])
     assert usage.get("total_cost_usd") == 0.90
     assert usage.get("policy_cost_usd") == 0.95
+
+
+async def test_policy_cost_seed_advances_with_spend_after_a_lower_policy_report(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """New displayed spend still raises a continue fire's seed once a fresh forwarder
+    reports a policy cost below the stored peak, e.g. after a Claude cold resume."""
+    from omnigent.runtime.policies.builder import _policy_usage_seed
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+
+    seeds = []
+    for display_cost, policy_cost in ((30.0, 90.0), (45.0, 45.0), (60.0, 60.0)):
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "external_session_usage",
+                "data": {"cumulative_cost_usd": display_cost, "policy_cost_usd": policy_cost},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        seeds.append(_policy_usage_seed(session["id"], store)["total_cost_usd"])
+
+    assert seeds == [90.0, 105.0, 120.0]
 
 
 async def test_external_session_usage_codex_tokens_priced(
@@ -14027,11 +14220,13 @@ async def test_native_message_persisted_when_runner_offline(
             "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
         },
     )
-    # Queued (not RUNNER_UNAVAILABLE) and the persisted user item is returned.
+    # Queued (not RUNNER_UNAVAILABLE) and the persisted user item is returned, marked
+    # rejected: the turn failed before any harness ran, so nothing will deliver it.
     assert resp.status_code == 202, resp.text
     body = resp.json()
     assert body["queued"] is True
     assert body.get("item_id"), f"expected a persisted item_id, got {body}"
+    assert body["rejected"] is True
 
     items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
     # The user's message is durable history — the whole point of the fix.
@@ -14045,6 +14240,7 @@ async def test_native_message_persisted_when_runner_offline(
     error_items = [i for i in items if i["type"] == "error"]
     assert len(error_items) == 1, f"expected one error item, got {items}"
     assert error_items[0]["code"] == "runner_failed_to_start"
+    assert body["reason"] == error_items[0]["message"]
 
     # The turn settles failed (not 5xx); the durable error item above is
     # what the web re-renders on reload via itemsToBlocks. (The separate

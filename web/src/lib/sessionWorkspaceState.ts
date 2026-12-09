@@ -20,9 +20,10 @@ const WORKSPACE_PANEL_TABS: readonly DefaultWorkspaceTab[] = [
 const RAIL_TABS: readonly RightRailTab[] = [
   ...WORKSPACE_PANEL_TABS,
   "browser",
+  "chrome-browser",
   "sidechat",
   "content-search",
-  "gadget",
+  "space",
 ];
 
 export interface SessionWorkspaceState {
@@ -44,6 +45,8 @@ export interface SessionWorkspaceState {
   selectedTerminalKey?: string | null;
   openBrowsers?: string[];
   selectedBrowserId?: string | null;
+  /** Whether the Chrome browser tab is open in the rail's tab strip. */
+  chromeBrowserOpen?: boolean;
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
   browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
@@ -54,8 +57,8 @@ export interface SessionWorkspaceState {
   openSubagentTabs?: string[];
   /** The active side-chat tab (null = a file/scope/other view is active). */
   selectedSideChatId?: string | null;
-  /** The active gadget tab (`gadget:<id>`), restored once the session's gadgets load. */
-  selectedGadgetKey?: string | null;
+  /** The active space tab (`space:<id>`), restored once the session's spaces load. */
+  selectedSpaceKey?: string | null;
   /** Split panes of the main terminal view; absent while unsplit. */
   terminalSplit?: TerminalSplitState;
 }
@@ -219,6 +222,9 @@ function sanitize(entry: unknown): SessionWorkspaceState {
     state.selectedTerminalKey = record.selectedTerminalKey;
   }
   if (Array.isArray(record.openBrowsers)) state.openBrowsers = uniqueIds(record.openBrowsers);
+  if (typeof record.chromeBrowserOpen === "boolean") {
+    state.chromeBrowserOpen = record.chromeBrowserOpen;
+  }
   if (record.selectedBrowserId === null || typeof record.selectedBrowserId === "string") {
     state.selectedBrowserId = record.selectedBrowserId;
   }
@@ -232,8 +238,8 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (record.selectedSideChatId === null || typeof record.selectedSideChatId === "string") {
     state.selectedSideChatId = record.selectedSideChatId;
   }
-  if (record.selectedGadgetKey === null || typeof record.selectedGadgetKey === "string") {
-    state.selectedGadgetKey = record.selectedGadgetKey;
+  if (record.selectedSpaceKey === null || typeof record.selectedSpaceKey === "string") {
+    state.selectedSpaceKey = record.selectedSpaceKey;
   }
   const terminalSplit = parseTerminalSplitState(record.terminalSplit);
   if (terminalSplit) state.terminalSplit = terminalSplit;
@@ -355,7 +361,7 @@ export function resetSessionWorkspaceTabSelections(): void {
     delete state.selectedTerminalKey;
     delete state.selectedBrowserId;
     delete state.selectedSideChatId;
-    delete state.selectedGadgetKey;
+    delete state.selectedSpaceKey;
   }
   writeStore(store);
 }

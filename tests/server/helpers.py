@@ -8,7 +8,7 @@ import json
 import re
 import tarfile
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar
 
@@ -17,6 +17,7 @@ import httpx
 import yaml
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
+from starlette.requests import Request
 
 from omnigent.host.frames import HostFrame, decode_host_frame
 from omnigent.onboarding.sandboxes import (
@@ -32,6 +33,38 @@ from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
+
+
+def session_create_request(app: FastAPI) -> Request:
+    """A POST request for calling the app's session creation handler directly."""
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [],
+            "app": app,
+        }
+    )
+
+
+def all_session_ids(db_uri: str) -> set[str]:
+    """Every stored session, side chats and children included."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+
+    with get_or_create_engine(db_uri).connect() as connection:
+        return set(
+            connection.execute(
+                select(SqlConversation.id).where(
+                    SqlConversation.workspace_id == current_workspace_id()
+                )
+            ).scalars()
+        )
+
 
 # Sentinel ready event so a stream collector's registration is a
 # deterministic sync point (first delivered item) rather than a
@@ -256,7 +289,9 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.cpu: int | None = None
         self.memory: int | None = None
         self.disk: int | None = None
+        self.auto_stop_minutes: int | None = None
         self.auto_delete_interval: int | None = None
+        self.daytona_secrets: dict[str, str] | None = None
         # Kubernetes ctor wiring (captured by install_fake_kubernetes_launcher).
         self.namespace: str | None = None
         self.secret_name: str | None = None
@@ -446,7 +481,9 @@ def install_fake_daytona_launcher(
         cpu: int | None = None,
         memory: int | None = None,
         disk: int | None = None,
+        auto_stop_minutes: int | None = None,
         auto_delete_interval: int | None = None,
+        secrets: dict[str, str] | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
@@ -454,7 +491,9 @@ def install_fake_daytona_launcher(
         fake.cpu = cpu
         fake.memory = memory
         fake.disk = disk
+        fake.auto_stop_minutes = auto_stop_minutes
         fake.auto_delete_interval = auto_delete_interval
+        fake.daytona_secrets = secrets
         return fake
 
     monkeypatch.setattr(daytona_mod, "DaytonaSandboxLauncher", _ctor)
@@ -1361,3 +1400,50 @@ async def sent_to_host(
             f"the route answered {response.status_code} without asking the host: {response.text}"
         )
     raise AssertionError(f"the route didn't ask the host within {timeout:g}s")
+
+
+@dataclass
+class RecordingRunner:
+    """The one runner every server runner lookup returns, and what it was asked."""
+
+    client: httpx.AsyncClient
+    # Each request the server sent it, as ``(method, path)``.
+    requests: list[tuple[str, str]] = field(default_factory=list)
+    # Each lookup, as ``(session_id, routed runner_id, for_control)``.
+    lookups: list[tuple[str, str | None, bool]] = field(default_factory=list)
+
+
+def install_recording_runner(
+    monkeypatch: Any,  # pytest.MonkeyPatch — Any avoids importing pytest in a helpers module
+    answer: Callable[[httpx.Request], Awaitable[httpx.Response]] | None = None,
+) -> RecordingRunner:
+    """Route the server's runner lookups to one client that records each call.
+
+    :param monkeypatch: The test's ``pytest.MonkeyPatch``.
+    :param answer: Builds the response to each recorded request. By default the
+        runner queues it with a 202.
+    :returns: The runner. The test closes its ``client``.
+    """
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        runner.requests.append((request.method, request.url.path))
+        if answer is not None:
+            return await answer(request)
+        return httpx.Response(202, json={"queued": True})
+
+    runner = RecordingRunner(
+        httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
+    )
+
+    async def get_runner_client(
+        session_id: str,
+        *_: Any,
+        conversation: Any = None,
+        for_control: bool = False,
+        **__: Any,
+    ) -> httpx.AsyncClient:
+        runner.lookups.append((session_id, getattr(conversation, "runner_id", None), for_control))
+        return runner.client
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
+    return runner

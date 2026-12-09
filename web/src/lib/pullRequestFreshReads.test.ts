@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { beginFreshReads, EVERY_PULL_REQUEST, readsFresh } from "./pullRequestFreshReads";

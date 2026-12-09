@@ -214,12 +214,13 @@ def test_project_folders_follow_archived_filter(
         expect(folder.locator(f'a[href="/c/{filed}"]')).to_be_visible()
         expect(folder.locator(f'a[href="/c/{archived}"]')).to_have_count(0)
 
-        # Shared with me: folders only hold owned sessions, so Projects hides.
+        # Others hides owned folders while keeping the Projects list available.
         _set_filter(page, "shared")
-        expect(page.get_by_role("button", name="Projects", exact=True)).to_have_count(0)
+        expect(page.get_by_role("button", name="Projects", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name=project, exact=True)).to_have_count(0)
 
         # Archived members are filed in the folder, leaving only unfiled archives flat.
+        _set_filter(page, "mine")
         _set_filter(page, "archived")
         expect(folder.locator(f'a[href="/c/{archived}"]')).to_be_visible()
         expect(folder.locator(f'a[href="/c/{filed}"]')).to_have_count(0)

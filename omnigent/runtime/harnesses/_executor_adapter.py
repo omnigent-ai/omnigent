@@ -173,6 +173,7 @@ def _keep_turn_usage(event: ExecutorEvent, ctx: TurnContext) -> None:
     """
     if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)) and event.usage is not None:
         ctx.provider_usage = event.usage
+        ctx.runtime_connection = event.runtime_connection
 
 
 class InnerExecutorError(RuntimeError):
@@ -553,8 +554,7 @@ class ExecutorAdapter(HarnessApp):
                         # ctx.provider_usage, so the response.failed event still
                         # carries context_tokens and the occupancy meter doesn't
                         # freeze at the previous turn's value.
-                        if event.usage is not None:
-                            ctx.provider_usage = event.usage
+                        _keep_turn_usage(event, ctx)
                         # Guard: empty message surfaces as "inner executor error: " with no detail.
                         detail = event.message or "no detail reported (see runner/harness logs)"
                         if event.code or event.undelivered:
@@ -1271,6 +1271,7 @@ class ExecutorAdapter(HarnessApp):
     def _translate_event(self, event: ExecutorEvent, ctx: TurnContext) -> None:
         """Translate one inner ExecutorEvent into Omnigent SSE events via ``ctx.emit``."""
         if isinstance(event, ExecutorWait):
+            ctx._input_held = True
             if ctx._hold_idle_watchdog is not None:
                 ctx._hold_idle_watchdog()
         elif isinstance(event, TextChunk):
@@ -1411,8 +1412,7 @@ class ExecutorAdapter(HarnessApp):
             if event.response is not None:
                 pass
             # Capture provider-reported usage for the response.completed payload.
-            if event.usage is not None:
-                ctx.provider_usage = event.usage
+            _keep_turn_usage(event, ctx)
             ctx.native_acceptance = event.native_acceptance
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent

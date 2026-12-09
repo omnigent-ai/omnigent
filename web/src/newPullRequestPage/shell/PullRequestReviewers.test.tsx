@@ -382,20 +382,35 @@ it("requests a typed login that the candidate list does not include", async () =
   expect(shownReviewers()).toEqual(["Team platform: Requesting…"]);
 });
 
-it("rolls back a refused withdrawal, shows why, and refreshes the PR", async () => {
-  const posts = stubFetch(candidates);
-  const client = renderReviewers([{ login: "core", kind: "team", state: "PENDING" }]);
+it.each<[string, PullRequestReviewer, string, string]>([
+  [
+    "withdrawal",
+    { login: "core", kind: "team", state: "PENDING" },
+    "Withdraw review request from Team core",
+    "Team core: Awaiting review",
+  ],
+  [
+    "request",
+    { login: "alice", kind: "user", state: "COMMENTED" },
+    "Re-request review from alice",
+    "alice: Commented",
+  ],
+])(
+  "rolls back a refused %s, shows why, and refreshes the PR",
+  async (_change, reviewer, button, shown) => {
+    const posts = stubFetch(candidates);
+    const client = renderReviewers([reviewer]);
 
-  fireEvent.click(screen.getByRole("button", { name: "Withdraw review request from Team core" }));
-  await waitFor(() => expect(shownReviewers()).toEqual(["Team core: Withdrawing…"]));
-  await waitFor(() => expect(posts).toHaveLength(1));
-  const detail = "GitHub rejected the reviewer change: Invalid request.";
-  await act(async () => posts[0].respond(json({ detail }, 400)));
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const detail = "GitHub rejected the reviewer change: Invalid request.";
+    await act(async () => posts[0].respond(json({ detail }, 400)));
 
-  expect(await screen.findByRole("alert")).toHaveTextContent(detail);
-  expect(shownReviewers()).toEqual(["Team core: Awaiting review"]);
-  expect(client.getQueryState(INFO_KEY)?.isInvalidated).toBe(true);
-});
+    expect(await screen.findByRole("alert")).toHaveTextContent(detail);
+    expect(shownReviewers()).toEqual([shown]);
+    expect(client.getQueryState(INFO_KEY)?.isInvalidated).toBe(true);
+  },
+);
 
 it("keeps a refused withdrawal's failure after its section remounts, until Retry goes through", async () => {
   const posts = stubFetch(candidates);
@@ -452,31 +467,6 @@ it("forgets repeated refusals with one Dismiss, also after a remount", async () 
     </QueryClientProvider>,
   );
   expect(screen.queryByRole("alert")).toBeNull();
-});
-
-it("forgets a refusal on Dismiss", async () => {
-  const posts = stubFetch(candidates);
-  renderReviewers([{ login: "core", kind: "team", state: "PENDING" }]);
-  fireEvent.click(screen.getByRole("button", { name: "Withdraw review request from Team core" }));
-  await waitFor(() => expect(posts).toHaveLength(1));
-  await act(async () => posts[0].respond(json({ detail: "Invalid request." }, 400)));
-  fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
-  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-});
-
-it("rolls back a refused request, shows why, and refreshes the PR", async () => {
-  const posts = stubFetch(candidates);
-  const client = renderReviewers([{ login: "alice", kind: "user", state: "COMMENTED" }]);
-
-  fireEvent.click(screen.getByRole("button", { name: "Re-request review from alice" }));
-  await waitFor(() => expect(posts).toHaveLength(1));
-  const detail =
-    "GitHub rejected the reviewer change: Reviews may only be requested from collaborators.";
-  await act(async () => posts[0].respond(json({ detail }, 400)));
-
-  expect(await screen.findByRole("alert")).toHaveTextContent(detail);
-  expect(shownReviewers()).toEqual(["alice: Commented"]);
-  expect(client.getQueryState(INFO_KEY)?.isInvalidated).toBe(true);
 });
 
 it("shows reviewers read-only without editing or a selected PR", () => {
@@ -557,7 +547,7 @@ describe("pressing anywhere on the section", () => {
   });
 });
 
-describe("opening from a row's Request Review…", () => {
+describe("opening from a row's Request review…", () => {
   // The sidebar's copy renders first, so it would take a request it wasn't aimed at.
   const VIEWS = [
     { id: "sidebar", active: true },

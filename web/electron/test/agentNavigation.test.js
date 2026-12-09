@@ -58,9 +58,12 @@ describe("browserViewRegistry — agent history navigation", () => {
       },
       reload() {
         calls.push("reload");
-        // A reload commits the page's document again.
+        // A successful reload commits a new document and finishes loading.
         if (onReload) onReload({ emit, setLoading });
-        else emit("did-navigate", history[index]);
+        else {
+          emit("did-navigate", history[index]);
+          emit("did-stop-loading");
+        }
       },
       navigationHistory: {
         length: () => history.length,

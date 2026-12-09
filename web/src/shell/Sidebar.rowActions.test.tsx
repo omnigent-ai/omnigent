@@ -1,3 +1,4 @@
+import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -15,9 +16,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ServerInfo } from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
+import type * as ClipboardModule from "@/lib/clipboard";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { sessionActionRestrictions, type SessionActionSource } from "@/lib/sessionCapabilities";
@@ -73,8 +76,14 @@ const mocks = vi.hoisted(() => {
     viewerId: "viewer@example.com" as string | null,
     conversations: [] as unknown[],
     pinnedStore,
+    copyText: vi.fn((_text: string) => Promise.resolve()),
   };
 });
+
+vi.mock("@/lib/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  copyText: mocks.copyText,
+}));
 
 // Mock the mobile-viewport hook — jsdom doesn't evaluate media queries, so
 // drive it explicitly. Defaults to desktop (false); the mobile flyout test
@@ -308,7 +317,8 @@ function openSharedTab() {
     ctrlKey: false,
     pointerType: "mouse",
   });
-  fireEvent.click(screen.getByTestId("session-filter-shared"));
+  fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+  chooseSidebarOwners("shared");
 }
 
 beforeEach(() => {
@@ -319,6 +329,7 @@ beforeEach(() => {
   mocks.moveToNest.mutate.mockReset();
   mocks.searchRows = [];
   mocks.leave.mutate.mockReset();
+  mocks.viewerId = "viewer@example.com";
   mocks.projects = [];
   mocks.projectIcons = {};
   // Default every test to the desktop viewport; the mobile flyout test opts in.
@@ -654,7 +665,8 @@ describe("rename shortcut", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    chooseSidebarOwners("shared");
     expect(screen.getByRole("link", { name: /My Session/ })).toBeTruthy();
 
     pressRenameShortcut();
@@ -820,7 +832,8 @@ describe("double-click to rename", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    chooseSidebarOwners("shared");
 
     fireEvent.dblClick(screen.getByRole("link", { name: /My Session/ }));
 
@@ -932,6 +945,28 @@ describe("leave a shared session", () => {
     );
   });
 
+  it("revokes no grant while /v1/me is unresolved, even once rows name the viewer", () => {
+    mocks.viewerId = null;
+    mockConversations([
+      {
+        ...CONV,
+        id: "conv_own",
+        title: "Own session",
+        owner: "viewer@example.com",
+        permission_level: 4,
+      },
+      { ...CONV, owner: "other@example.com", permission_level: 1 },
+    ]);
+    renderSidebar();
+    openSharedTab();
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+    fireEvent.click(screen.getByTestId("leave-conversation"));
+    fireEvent.click(screen.getByTestId("confirm-leave-conversation"));
+
+    expect(mocks.leave.mutate).not.toHaveBeenCalled();
+  });
+
   it("shows Delete instead of Leave on a row the viewer owns", () => {
     // The owner grant is what keeps the session reachable — leaving would
     // orphan it, so the owner deletes instead. One slot, not two items.
@@ -963,17 +998,8 @@ describe("leave a shared session", () => {
     // Single-user mode has one identity and no sharing, so an unowned-looking
     // row must not offer Leave — it falls back to Delete.
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    localStorage.setItem("omnigent:sidebar-owner", "all");
     renderSidebar(undefined, serverInfo({ single_user: true }));
-
-    // The default filter is "My sessions", which scopes out this owner:other
-    // row; the single-user menu still offers "All sessions", so switch to it to
-    // surface the row this test is about.
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByTestId("session-filter-all"));
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
 
@@ -996,7 +1022,8 @@ describe("quick-archive owner gate", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    chooseSidebarOwners("shared");
 
     expect(screen.getByRole("link", { name: /My Session/ })).toBeInTheDocument();
     expect(screen.queryByTestId("quick-archive-conversation")).toBeNull();
@@ -1375,6 +1402,22 @@ describe("mobile in-place project picker", () => {
     // Radix SubTrigger advertises a submenu popup.
     expect(moveItem).toHaveAttribute("aria-haspopup", "menu");
     expect(screen.queryByTestId("project-picker-back")).toBeNull();
+  });
+});
+
+describe("copy link", () => {
+  it("copies the session's absolute link from above the lifecycle divider", async () => {
+    const success = vi.spyOn(toast, "success");
+    renderSidebar();
+
+    fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+    const copyLink = screen.getByTestId("copy-conversation-link");
+    const divider = screen.getAllByRole("separator").at(-1)!;
+    expect(copyLink.compareDocumentPosition(divider)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    fireEvent.click(copyLink);
+
+    expect(mocks.copyText).toHaveBeenCalledWith(`${window.location.origin}/c/conv_1`);
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Link copied"));
   });
 });
 

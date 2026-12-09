@@ -9,33 +9,52 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import threading
+import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
 from starlette.datastructures import Headers
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.host.frames import HostHelloFrame
-from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.host.frames import CAP_MCP_REGISTRY, HostHelloFrame
+from omnigent.mcp_selection import FACTORY_MCP_SELECTION, MCP_SELECTION_PREFIX
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.app import create_app
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_events
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.sharing_settings import DefaultPublicSessions
 from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.tools.browser_agent_tools import BROWSER_AGENT_TOOLS_LABEL
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
+from tests.server.helpers import all_session_ids, register_test_runner
 from tests.server.integration._session_continuation import (
     _COMPACT_INPUT,
     _HOST_ID,
@@ -49,6 +68,7 @@ from tests.server.integration._session_continuation import (
     bind_to_host,
     continue_session,
     create_placed_session,
+    install_live_runner,
     install_managed_sandbox,
     message_texts,
     resolve_harness_as,
@@ -842,4 +862,483 @@ async def test_continuation_keeps_the_original_sharing(
     assert stranger_reads_while_placing == [expected]
     assert (await auth_client.get(f"/v1/sessions/{new_id}", headers=stranger)).status_code == (
         expected
+    )
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    """A damaged cap refuses the continuation, before the runner is told anything, so
+    the session never goes on at its user's own level."""
+    _app, client, live_runner = factory_app
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(client, store)
+    store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: "editor"})
+    before = all_session_ids(db_uri)
+    posts_before = len(live_runner.posts)
+
+    refused = await continue_session(client, store, source_id, command)
+
+    assert refused.status_code == 403, refused.text
+    assert "level cap can't be read" in refused.text
+    assert all_session_ids(db_uri) == before
+    assert live_runner.superseded == []
+    sent = live_runner.posts[posts_before:]
+    assert [body for _path, body in sent if body.get("type") == "clear"] == []
+    assert not orchestration._session_is_moving(source_id)
+
+
+@pytest_asyncio.fixture
+async def factory_app(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient, LiveRunner]]:
+    """An app with Factory enabled and a live runner for continuation."""
+    from omnigent.server.auth import UnifiedAuthProvider
+
+    authenticated = getattr(request, "param", False)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        auth_provider=UnifiedAuthProvider(source="header") if authenticated else None,
+        permission_store=SqlAlchemyPermissionStore(db_uri) if authenticated else None,
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
+    )
+    async with (
+        install_live_runner(app, monkeypatch) as runner,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-Forwarded-Email": _OWNER} if authenticated else {},
+        ) as client,
+    ):
+        yield app, client, runner
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize(
+    ("factory_app", "caller", "cap"),
+    [
+        pytest.param(True, "person", LEVEL_EDIT, id="person-editor"),
+        pytest.param(False, "runner", LEVEL_EDIT, id="runner-editor"),
+        pytest.param(False, "runner", None, id="runner-uncapped"),
+    ],
+    indirect=["factory_app"],
+)
+async def test_a_continuation_keeps_its_cap_configuration_and_tools(
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    cap: int | None,
+    caller: str,
+) -> None:
+    """A continuation replaces its session, so it keeps the session's cap and what the
+    session runs with: its agent and harness, its model settings and launch arguments,
+    and the labels that choose its tools."""
+    app, client, live_runner = factory_app
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    token = f"runner-{uuid.uuid4().hex}"
+    runner_id = token_bound_runner_id(token) if caller == "runner" else _RUNNER_ID
+    if caller == "runner":
+        register_test_runner(app, runner_id, capabilities=[CAP_MCP_REGISTRY] if cap else [])
+    try:
+        source_id = await create_placed_session(client, store, runner_id=runner_id)
+        tool_labels = {}
+        if caller == "runner" and cap is not None:
+            store.update_conversation(source_id, harness_override="claude-sdk")
+            tool_labels = {
+                FACTORY_MCP_SELECTION: "1",
+                f"{MCP_SELECTION_PREFIX}github": "1",
+                BROWSER_AGENT_TOOLS_LABEL: "on",
+            }
+        if cap is not None:
+            # Written as the server's capped create writes them.
+            store.set_labels(source_id, {**tool_labels, _TURN_LEVEL_CAP_LABEL: str(cap)})
+        # No pending input moves to a continuation, including stale capped inputs.
+        store.set_labels(
+            source_id, {FORWARDED_INPUT_CAP_LABEL: '{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":2}'}
+        )
+        source = store.get_conversation(source_id)
+        assert source is not None
+        runner = {RUNNER_TUNNEL_TOKEN_HEADER: token} if caller == "runner" else {}
+        continued = await continue_session(client, store, source_id, command, headers=runner)
+
+        assert continued.status_code == (202 if command == "clear" else 200), continued.text
+        new = store.get_conversation(continued.json()["session_id"])
+        assert new is not None
+        assert FORWARDED_INPUT_CAP_LABEL not in new.labels
+        assert live_runner.superseded == [(source_id, new.id, command)]
+        if cap is None:
+            assert _TURN_LEVEL_CAP_LABEL not in new.labels
+        else:
+            assert new.labels.get(_TURN_LEVEL_CAP_LABEL) == source.labels[_TURN_LEVEL_CAP_LABEL]
+        assert {key: new.labels.get(key) for key in tool_labels} == tool_labels
+        assert (
+            new.agent_id,
+            new.harness_override,
+            new.model_override,
+            new.reasoning_effort,
+            new.terminal_launch_args,
+        ) == (
+            source.agent_id,
+            source.harness_override,
+            source.model_override,
+            source.reasoning_effort,
+            source.terminal_launch_args,
+        )
+        assert new.runner_id == runner_id
+        assert (new.host_id, new.workspace, new.git_branch) == (
+            source.host_id,
+            source.workspace,
+            source.git_branch,
+        )
+    finally:
+        if caller == "runner":
+            app.state.tunnel_registry.deregister(runner_id)
+
+
+@pytest.mark.parametrize("factory_app", [True], indirect=True)
+@pytest.mark.parametrize("with_token", [False, True], ids=["person", "runner"])
+async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a_completed_hook(
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    with_token: bool,
+) -> None:
+    """Replay a completed clear hook; this does not simulate a failed HTTP operation."""
+    _app, client, live_runner = factory_app
+    monkeypatch.setattr(
+        sessions_module,
+        "_get_runner_client_for_resource_access",
+        sessions_module._get_runner_client,
+    )
+    resolve_harness_as(monkeypatch, "claude-native")
+    store = SqlAlchemyConversationStore(db_uri)
+    _app.state.host_store = HostStore(db_uri)
+    _app.state.host_store.upsert_on_connect(host_id=_HOST_ID, name="laptop", user_id=_OWNER)
+    new_id = await create_placed_session(client, store)
+    store.set_labels(new_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+    from omnigent.native._native_supersession import clear_replacement_create_body
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from tests.server.test_provider_sandbox_profiles import _BUILD, _Profiles, _Provider
+
+    profiles = _Profiles(allowed={(_OWNER, current_workspace_id()): [_BUILD]})
+    catalog = SandboxProfileCatalog(
+        store,
+        ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://sandbox.example.test",
+                token_ttl_s=100,
+                provider="company",
+                launcher_factory=lambda: _Provider(profiles),
+                manages_profiles=True,
+            )
+        ),
+    )
+    _app.state.sandbox_profiles = catalog
+    profile = catalog.resolve("build", provider="company", user_id=_OWNER)
+    catalog.bind_session(new_id, profile)
+    token = f"native-cap-{uuid.uuid4().hex}"
+    store.replace_runner_id(new_id, token_bound_runner_id(token))
+    register_test_runner(_app, token_bound_runner_id(token))
+    snapshot_response = await client.get(f"/v1/sessions/{new_id}")
+    assert snapshot_response.status_code == 200, snapshot_response.text
+    snapshot = snapshot_response.json()
+    assert snapshot["labels"][ROLE_CONTINUATION_SOURCE_LABEL_KEY] == new_id
+    replacement = clear_replacement_create_body(
+        snapshot, agent_id=snapshot["agent_id"], labels=dict(snapshot["labels"])
+    )
+    headers = {RUNNER_TUNNEL_TOKEN_HEADER: token} if with_token else {}
+    old_id = new_id
+    before_native = all_session_ids(db_uri)
+    wrong_runner = await client.post(
+        "/v1/sessions",
+        json=replacement,
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: "another-native-runner"},
+    )
+    assert wrong_runner.status_code == 403, wrong_runner.text
+    forged = await client.post(
+        "/v1/sessions",
+        json={**replacement, "labels": {**snapshot["labels"], _TURN_LEVEL_CAP_LABEL: ""}},
+        headers=headers,
+    )
+    assert forged.status_code == 400, forged.text
+    assert all_session_ids(db_uri) == before_native
+    # Plainly useful: the native create reads the saved cap apart from the clear and rewind
+    # routes, so this is its only check that an unreadable cap refuses the replacement.
+    store.set_labels(old_id, {_TURN_LEVEL_CAP_LABEL: "3"})
+    damaged = (await client.get(f"/v1/sessions/{old_id}")).json()
+    unreadable = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            damaged, agent_id=damaged["agent_id"], labels=dict(damaged["labels"])
+        ),
+        headers=headers,
+    )
+    assert unreadable.status_code == 403, unreadable.text
+    assert "level cap can't be read" in unreadable.text
+    assert all_session_ids(db_uri) == before_native
+    store.set_labels(old_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    # With forwarded caps on, a Slack request that may still run refuses the move, so it runs
+    # and settles capped in the old session. A candidate end, which the /clear itself proves
+    # final, is dropped rather than refusing the move or capping the new session.
+    from omnigent.server.factory_turn_cap import (
+        collapse_inputs,
+        entries,
+        reserve_input,
+    )
+    from omnigent.server.startup_inputs import StartupInputContext
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL
+
+    _app.state.factory_forwarded_caps_enabled = lambda: True
+    forwarded = ManagedStartupInputs(store, None)
+
+    async def slack_request(session_id: str) -> str:
+        event = SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": "From Slack"}]},
+        )
+        saved = await forwarded.enqueue(
+            session_id,
+            event,
+            user_id=_OWNER,
+            headers=Headers(),
+            first=False,
+            factory_level_cap=LEVEL_EDIT,
+        )
+        return saved.id
+
+    def forwarded_caps(session_id: str) -> dict[str, int]:
+        return entries(
+            store.get_labels(session_id, (FORWARDED_INPUT_CAP_LABEL,)).get(
+                FORWARDED_INPUT_CAP_LABEL
+            )
+        )
+
+    waiting_id = await slack_request(old_id)
+    reserve_input(store, old_id, "e" * 32, LEVEL_EDIT)
+    collapse_inputs(store, old_id, ["e" * 32], "@" + "f" * 32)
+    capped_snapshot = (await client.get(f"/v1/sessions/{old_id}")).json()
+    waiting = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            capped_snapshot,
+            agent_id=capped_snapshot["agent_id"],
+            labels=dict(capped_snapshot["labels"]),
+        ),
+        headers=headers,
+    )
+    assert waiting.status_code == 409, waiting.text
+    assert "/clear also works once the Slack request has finished" in waiting.text
+    assert all_session_ids(db_uri) == before_native
+    assert forwarded_caps(old_id) == {waiting_id: LEVEL_EDIT}
+    assert not store.get_labels(old_id, (FORWARDED_INPUTS_CLOSED_LABEL,))
+    claim = StartupInputContext(_app, Headers(), _OWNER, waiting_id, factory_level_cap=LEVEL_EDIT)
+    assert await claim.claim(store, old_id)
+    # Once it has run it leaves the queue. Its cap is still labelled until the next move,
+    # which drops it because the input is no longer saved.
+    assert store.transition_pending_input(old_id, waiting_id, expected="incomplete", status=None)
+    assert forwarded_caps(old_id) == {waiting_id: LEVEL_EDIT}
+    # A move refused after it closed the queue, here on a copied internal label, reopens
+    # the queue: a capped input then claims normally, and the next valid move goes ahead.
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    refused_move = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            capped_snapshot,
+            agent_id=capped_snapshot["agent_id"],
+            labels={**capped_snapshot["labels"], _TURN_ACTOR_LABEL: "copied"},
+        ),
+        headers=headers,
+    )
+    assert refused_move.status_code == 400, refused_move.text
+    assert "server-internal" in refused_move.text
+    assert all_session_ids(db_uri) == before_native
+    assert not store.get_labels(old_id, (FORWARDED_INPUTS_CLOSED_LABEL,))
+    reopened_id = await slack_request(old_id)
+    reopened = StartupInputContext(
+        _app, Headers(), _OWNER, reopened_id, factory_level_cap=LEVEL_EDIT
+    )
+    assert await reopened.claim(store, old_id)
+    assert store.transition_pending_input(old_id, reopened_id, expected="incomplete", status=None)
+    from omnigent.harnesses.claude_native import forwarder
+    from omnigent.harnesses.claude_native.bridge import (
+        BRIDGE_ID_LABEL_KEY,
+        prepare_bridge_dir,
+        read_active_session_id,
+        record_hook_event,
+    )
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
+    )
+    bridge_dir = prepare_bridge_dir(old_id, bridge_id=old_id, workspace=tmp_path)
+    record_hook_event(bridge_dir, {"hook_event_name": "SessionStart", "source": "clear"})
+    failures: list[tuple[int, str]] = []
+
+    async def record_failure(response: httpx.Response) -> None:
+        if response.status_code >= 400:
+            await response.aread()
+            failures.append((response.status_code, response.text))
+
+    async with httpx.AsyncClient(
+        event_hooks={"response": [record_failure]},
+        transport=client._transport,
+        base_url="http://test",
+        headers={**dict(client.headers), **headers},
+    ) as native_client:
+        state = await forwarder._ensure_hook_state(
+            bridge_dir, start_at_end=False, session_id=old_id
+        )
+        new_id = await forwarder._maybe_rotate_session_on_clear(
+            client=native_client, session_id=old_id, bridge_dir=bridge_dir, state=state
+        )
+        assert new_id is not None, failures
+        retried_state = await forwarder._ensure_hook_state(
+            bridge_dir, start_at_end=False, session_id=new_id
+        )
+        assert (
+            await forwarder._maybe_rotate_session_on_clear(
+                client=native_client, session_id=new_id, bridge_dir=bridge_dir, state=retried_state
+            )
+            is None
+        )
+    assert read_active_session_id(bridge_dir) == new_id
+    assert all_session_ids(db_uri) == before_native | {new_id}
+    if with_token:
+        # The runner cannot detach its binding; the bridge still follows the replacement.
+        assert failures == [
+            (
+                403,
+                '{"error":{"code":"forbidden","message":"Agents cannot move or rebind sessions"}}',
+            )
+        ]
+        assert store.get_conversation(old_id).runner_id == token_bound_runner_id(token)
+    else:
+        assert not failures
+        assert store.get_conversation(old_id).runner_id is None
+        assert store.get_conversation(old_id).labels[BRIDGE_ID_LABEL_KEY] == f"{old_id}-cleared"
+    transfers = [(path, data) for path, data in live_runner.posts if path.endswith("/transfer")]
+    assert transfers == [
+        (
+            f"/v1/sessions/{old_id}/resources/terminals/terminal_claude_main/transfer",
+            {"target_session_id": new_id},
+        )
+    ]
+    assert catalog.get_session_snapshot(new_id) == profile
+    continued = store.get_conversation(new_id)
+    assert continued.runner_id == token_bound_runner_id(token)
+    assert (continued.host_id, continued.workspace, continued.git_branch) == (
+        _HOST_ID,
+        "/work/repo",
+        "feature/parser",
+    )
+    assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
+        _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
+    }
+    assert store.get_conversation(old_id).labels[_TURN_LEVEL_CAP_LABEL] == str(LEVEL_EDIT)
+
+    # Exercise the inherited cap through real traffic after the replacement.
+    prompt = "Continue in the replacement"
+    before_input = len(live_runner.posts)
+    delivered = await client.post(
+        f"/v1/sessions/{new_id}/events",
+        headers=headers,
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "stable_id": uuid.uuid4().hex,
+                "content": [{"type": "input_text", "text": prompt}],
+            },
+        },
+    )
+    assert delivered.status_code == 202, delivered.text
+    await poll_until_async(
+        lambda: any(
+            path == f"/v1/sessions/{new_id}/events" and prompt in json.dumps(body)
+            for path, body in live_runner.posts[before_input:]
+        ),
+        timeout_s=5,
+    )
+    assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
+        _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
+    }
+    native_reply = await client.post(
+        f"/v1/sessions/{new_id}/events",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "source_id": uuid.uuid4().hex,
+                "response_id": "replacement-answer",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": "claude-native-ui",
+                    "content": [{"type": "output_text", "text": "Replacement answered"}],
+                },
+            },
+        },
+    )
+    assert native_reply.status_code == 202, native_reply.text
+    reply_id = native_reply.json()["item_id"]
+    saved_reply = store.get_item(new_id, reply_id)
+    assert saved_reply is not None and saved_reply.response_id == "replacement-answer"
+    assert isinstance(saved_reply.data, MessageData) and saved_reply.data.role == "assistant"
+    assert saved_reply.data.content == [{"type": "output_text", "text": "Replacement answered"}]
+    assert store.get_item(old_id, reply_id) is None
+    assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
+        _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
+    }
+    # A Slack request saved for the old session after the move closed its queue stays queued
+    # and capped there, never typed into the terminal the new session took over.
+    assert not store.get_labels(new_id, (FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL))
+    assert forwarded_caps(old_id) == {}
+    late_id = await slack_request(old_id)
+    late = StartupInputContext(_app, Headers(), _OWNER, late_id, factory_level_cap=LEVEL_EDIT)
+    assert not await late.claim(store, old_id)
+    assert store.get_item(old_id, late_id).status == "in_progress"
+    assert forwarded_caps(old_id) == {late_id: LEVEL_EDIT}
+    # A session keeps its forwarded cap labels when the switch is turned off, and a native
+    # /clear copies them. They are dropped rather than refusing every later /clear.
+    store.set_labels(
+        new_id,
+        {
+            FORWARDED_INPUT_CAP_LABEL: json.dumps({"@" + "a" * 32: LEVEL_EDIT}),
+            FORWARDED_INPUTS_CLOSED_LABEL: "b" * 32,
+        },
+    )
+    _app.state.factory_forwarded_caps_enabled = lambda: False
+    switched_off = (await client.get(f"/v1/sessions/{new_id}")).json()
+    assert FORWARDED_INPUT_CAP_LABEL in switched_off["labels"]
+    cleared = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            switched_off, agent_id=switched_off["agent_id"], labels=dict(switched_off["labels"])
+        ),
+        headers=headers,
+    )
+    assert cleared.is_success, cleared.text
+    assert not store.get_labels(
+        cleared.json()["id"], (FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL)
     )

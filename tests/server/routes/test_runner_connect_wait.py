@@ -210,6 +210,68 @@ def _wait_events(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if getattr(r, "event_name", None) == "runner_client_wait"]
 
 
+@pytest.mark.parametrize("outcome", ["connected", "not_connected", "cancelled", "error"])
+async def test_connect_wait_metric_stops_at_tunnel_outcome(
+    outcome: str, virtual_time: _VirtualTime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    samples: list[tuple[float, str]] = []
+    monkeypatch.setattr(
+        helpers,
+        "record_runner_connect_wait",
+        lambda seconds, result: samples.append((seconds, result)),
+    )
+
+    async def connect(*args: object, **kwargs: object) -> object | None:
+        virtual_time.now += 2.0
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        if outcome == "error":
+            raise RuntimeError("connect failed")
+        return object() if outcome == "connected" else None
+
+    async def resolve(*args: object, **kwargs: object) -> tuple[None, int]:
+        virtual_time.now += 3.0
+        return None, 1
+
+    monkeypatch.setattr(helpers, "_await_runner_connect", connect)
+    monkeypatch.setattr(helpers, "_resolve_connected_runner_client", resolve)
+    if outcome in {"cancelled", "error"}:
+        with pytest.raises(asyncio.CancelledError if outcome == "cancelled" else RuntimeError):
+            await _wait_for_runner_client(
+                "conv_x", None, _ConnectsRegistry(), runner_id="runner_x", timeout_s=10
+            )
+    else:
+        assert (
+            await _wait_for_runner_client(
+                "conv_x", None, _ConnectsRegistry(), runner_id="runner_x", timeout_s=10
+            )
+            is None
+        )
+    assert samples == [(2.0, outcome)]
+
+
+async def test_connect_wait_metric_skips_missing_runner_or_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    samples: list[tuple[float, str]] = []
+    monkeypatch.setattr(
+        helpers,
+        "record_runner_connect_wait",
+        lambda seconds, result: samples.append((seconds, result)),
+    )
+
+    async def no_client(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", no_client)
+    assert await _wait_for_runner_client("conv_x", None, None, runner_id=None, timeout_s=1) is None
+    assert (
+        await _wait_for_runner_client("conv_x", None, None, runner_id="runner_x", timeout_s=1)
+        is None
+    )
+    assert samples == []
+
+
 async def test_wait_for_runner_client_retries_a_lookup_that_misses_after_connect(
     virtual_time: _VirtualTime,
     monkeypatch: pytest.MonkeyPatch,

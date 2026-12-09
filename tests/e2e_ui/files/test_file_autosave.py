@@ -308,7 +308,9 @@ def test_large_markdown_source_autosaves(page: Page, seeded_session: tuple[str, 
         expect(viewer.locator(".view-lines")).to_contain_text("Large document end.")
         page.keyboard.press("ControlOrMeta+Home")
         sentinel = "# Saved large Markdown\n"
-        page.keyboard.type(sentinel)
+        # Typing a document word can open Monaco suggestions, making Enter accept
+        # a suggestion instead of starting a new line. Insert the text literally.
+        page.keyboard.insert_text(sentinel)
         assert _wait_for_persisted(base_url, session_id, path, sentinel) == sentinel + original
         page.reload()
         expect(viewer.get_by_role("heading", name="Saved large Markdown")).to_be_visible(
@@ -325,7 +327,7 @@ def test_large_markdown_source_autosaves(page: Page, seeded_session: tuple[str, 
         page.keyboard.press("Escape")
         page.keyboard.press("ControlOrMeta+a")
         small = "# Smaller saved document\n"
-        page.keyboard.type(small)
+        page.keyboard.insert_text(small)
         assert _wait_for_persisted(base_url, session_id, path, small) == small
         expect(editor).to_be_visible()
         page.keyboard.type("Another edit after shrinking.")

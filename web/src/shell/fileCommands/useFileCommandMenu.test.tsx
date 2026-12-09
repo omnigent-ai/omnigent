@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setEmbedRoot } from "@/lib/host";
 import type { FileCommandTarget } from "./target";
 import { FileCommandMenuAt, type FileRowOpens } from "./useFileCommandMenu";
 
@@ -15,6 +16,7 @@ const TARGET: FileCommandTarget = {
 };
 
 afterEach(() => {
+  setEmbedRoot(null);
   document.body.replaceChildren();
 });
 
@@ -92,5 +94,25 @@ describe("FileCommandMenuAt focus", () => {
     await act(nextFrame);
     expect(elsewhere).toHaveFocus();
     expect(onRestoreFocus).not.toHaveBeenCalled();
+  });
+});
+
+describe("FileCommandMenuAt placement", () => {
+  // The embedded app styles only its own root, so an anchor outside it opens the menu in a corner.
+  it("anchors the menu at its point inside an embedded app's root", async () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    setEmbedRoot(root);
+    const { row } = openMenu({ onOpenInNewTab: () => {} });
+    const menu = await screen.findByRole("menu");
+    const anchors = [...document.querySelectorAll<HTMLElement>("span.fixed")].filter(
+      (span) => span.style.left === "10px" && span.style.top === "20px",
+    );
+    expect(anchors).toHaveLength(1);
+    expect(root).toContainElement(anchors[0]!);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await act(nextFrame);
+    expect(row).toHaveFocus();
   });
 });
