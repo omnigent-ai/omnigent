@@ -225,7 +225,12 @@ function sizeUnlessFailed(status: { status: TurnCallStatus }, size: string): str
 
 function completedWithoutFailure(item: ToolCallItem): boolean {
   if (item.state !== "output-available") return false;
-  return item.output === null || readResult(item.output).failure === null;
+  if (item.output === null) return true;
+  const { name, arguments: args } = item.execution;
+  // A native read's output is the file's text; `sys_os_read` returns a JSON result record.
+  const fileText =
+    toolCallCategory({ name, args }) === "read" && stripOmnigentPrefix(name) !== "sys_os_read";
+  return readResult(item.output, { fileText }).failure === null;
 }
 
 interface RecordedResult {
@@ -240,11 +245,12 @@ interface RecordedResult {
 
 /**
  * A recorded result, unwrapped from Pi's `{"content": [...], "isError": false}`
- * envelope. Unwrapped text is the tool's own output (a file's contents), so only
- * a JSON error record in it counts as a failure; otherwise OpenCode's `[error] ...`
- * and the other recorded failure shapes do.
+ * envelope. Unwrapped text is the tool's own output, so only a JSON error record
+ * in it counts as a failure; otherwise OpenCode's `[error] ...`, a harness's
+ * permission denial and the other recorded failure shapes do. With `fileText`
+ * the output is a file's contents, so JSON in it is never an error record.
  */
-function readResult(output: string): RecordedResult {
+function readResult(output: string, { fileText = false } = {}): RecordedResult {
   const outer = parseToolOutput(output);
   // `parseToolOutput` already unwrapped an MCP content-block array; don't peel twice.
   const record =
@@ -263,13 +269,17 @@ function readResult(output: string): RecordedResult {
   const envelope = record === null ? null : contentEnvelopeText(record);
   if (envelope === null) {
     // Unwrapped text, so a shell parser sees the structured result inside an MCP array.
-    return { text: outer.text, parsed: outer, failure: editErrorMessage(output), flagged: null };
+    // A file's text may open with "Error:" or hold JSON; only a harness's marker is a failure.
+    const failure = fileText
+      ? harnessErrorMessage(outer, { bracketed: true })
+      : (harnessErrorMessage(outer, { bracketed: false }) ?? editErrorMessage(output));
+    return { text: outer.text, parsed: outer, failure, flagged: null };
   }
   const inner = parseToolOutput(envelope);
   return {
     text: envelope,
     parsed: inner,
-    failure: inner.kind === "json" ? toolErrorMessage(inner) : null,
+    failure: !fileText && inner.kind === "json" ? toolErrorMessage(inner) : null,
     flagged: null,
   };
 }
@@ -328,15 +338,22 @@ const SQL_KEY_SUFFIXES = new Set(["query", "text", "statement", "string", "comma
 // Keys that hold SQL only when the tool runs queries and the text reads as SQL.
 const QUERY_KEY_WORDS = new Set(["query", "statement"]);
 const QUERY_TOOL_WORDS = new Set(["query", "statement"]);
-// Tools that take SQL without running it.
+// Tools that take SQL or code without running it, in verb and noun form (`sql_formatter`).
 const NON_EXECUTING_TOOL_WORDS = new Set([
   "lint",
+  "linter",
   "format",
+  "formatter",
   "validate",
+  "validator",
   "parse",
+  "parser",
   "translate",
+  "translator",
   "convert",
+  "converter",
   "transpile",
+  "transpiler",
   "generate",
   "generator",
 ]);
@@ -788,7 +805,12 @@ function sqlResultSize(parsed: ParsedToolOutput): string {
   return `${rows.count.toLocaleString()}${rows.partial ? "+" : ""} ${unit}`;
 }
 
+// The marker Omnigent appends to an output it capped (`omnigent/runtime/tool_output.py`).
+const OMNIGENT_TRUNCATION_RE = /\n\n\[output truncated by omnigent: \d+ of \d+ bytes omitted\]\s*$/;
+
 function lineCount(text: string): string {
+  // The cap cuts any JSON wrapper too, so the kept text's lines say little of the output's.
+  if (OMNIGENT_TRUNCATION_RE.test(text)) return "Truncated";
   const trimmed = text.replace(/\n+$/, "");
   if (trimmed.trim() === "") return "No output";
   const lines = trimmed.split("\n").length;

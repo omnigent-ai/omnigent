@@ -400,6 +400,12 @@ describe("collectTurnWork", () => {
       tool("write", "write_query", { query: "UPDATE t SET a = 1 WHERE id = 2" }, "{}"),
       tool("explain", "explain_query", { sql: "SELECT * FROM v" }, "[]"),
     ]);
+    const nonExecuting = [
+      tool("formatter", "sql_formatter", { sql: "select 1" }, "SELECT 1"),
+      tool("linter", "sql_linter", { sql: "select 1" }, "valid"),
+    ];
+    expect(collectTurnWork(nonExecuting)).toEqual({ queries: [], sources: [] });
+    expect(hasTurnWork(nonExecuting)).toBe(false);
     expect(work.queries.map((query) => query.text)).toEqual([
       "SELECT 1",
       "SELECT current_catalog()",
@@ -425,6 +431,7 @@ describe("collectTurnWork", () => {
       tool("gen", "generate_python_code", { code: "print(1)" }, "ok"),
       tool("save", "write_python_file", { code: "print(1)" }, "ok"),
       tool("explain", "explain_python_code", { code: "print(1)" }, "ok"),
+      tool("formatter", "python_formatter", { code: "print(1)" }, "print(1)"),
       // A run word in the name means the code still runs.
       tool("both", "generate_and_run_code", { code: "y = 2" }, ""),
     ]);
@@ -432,6 +439,9 @@ describe("collectTurnWork", () => {
       ["code", "x = 1"],
       ["code", "y = 2"],
     ]);
+    expect(hasTurnWork([tool("f", "python_formatter", { code: "print(1)" }, "print(1)")])).toBe(
+      false,
+    );
   });
 
   it("reads a plain column list as SQL on a generic query tool", () => {
@@ -484,6 +494,10 @@ describe("collectTurnWork", () => {
       JSON.stringify({ content: [{ type: "text", text }], isError: false });
     const work = collectTurnWork([
       tool("log", "read", { path: "/ws/errors.log" }, envelope("Error: disk full\nok")),
+      // A JSON file's own `error` field is its contents, not the read's outcome.
+      tool("json", "read", { path: "/ws/status.json" }, envelope('{"error":"none"}')),
+      tool("raw", "read", { path: "/ws/raw.json" }, '{"error":"none"}'),
+      tool("rawlog", "read", { path: "/ws/raw.log" }, "Error: disk full\nok"),
       tool("sh", "bash", { command: "ls" }, envelope("a\nb\nc")),
       // An MCP content array is unwrapped once, not peeled a second time.
       tool(
@@ -495,7 +509,12 @@ describe("collectTurnWork", () => {
         ]),
       ),
     ]);
-    expect(work.sources.map((source) => source.value)).toEqual(["/ws/errors.log"]);
+    expect(work.sources.map((source) => source.value)).toEqual([
+      "/ws/errors.log",
+      "/ws/status.json",
+      "/ws/raw.json",
+      "/ws/raw.log",
+    ]);
     expect(work.queries.map((query) => [query.status, query.resultSize])).toEqual([
       ["completed", "3 lines"],
       ["completed", "1 line"],
@@ -527,6 +546,10 @@ describe("collectTurnWork", () => {
       tool("printed", "bash", { command: "./log.sh" }, piOutput("[error] retrying\ndone")),
       tool("log", "Bash", { command: "make" }, "[ERROR] warning only"),
       tool("prettier", "Bash", { command: "prettier -c ." }, "[error] x.js: SyntaxError"),
+      // Claude Code's permission denial replaces the output of a command that never ran.
+      tool("refused", "Bash", { command: "ls" }, "Permission for this tool use was denied."),
+      // claude-sdk records its permission gate's refusal as the call's output.
+      tool("sdk", "Bash", { command: "rm -r build" }, "Denied via Omnigent elicitation"),
     ]);
     expect(work.queries).toMatchObject([
       { status: "failed", error: "Command exited with code 1", resultSize: null },
@@ -538,6 +561,8 @@ describe("collectTurnWork", () => {
       { status: "completed", error: null, resultSize: "2 lines" },
       { status: "completed", error: null, resultSize: "1 line" },
       { status: "completed", error: null, resultSize: "1 line" },
+      { status: "failed", error: "Permission for this tool use was denied.", resultSize: null },
+      { status: "failed", error: "Denied via Omnigent elicitation", resultSize: null },
     ]);
   });
 
@@ -599,6 +624,14 @@ describe("collectTurnWork", () => {
         "<tool_use_error>File does not exist</tool_use_error>",
       ),
       tool("cancelled", "Read", { file_path: "slow.md" }, null, { state: "cancelled" }),
+      tool(
+        "refused",
+        "Read",
+        { file_path: "secret.md" },
+        "Permission for this tool use was denied.",
+      ),
+      // `sys_os_read` reports its failure as a JSON record, not as file text.
+      tool("osread", "sys_os_read", { path: "gone.txt" }, '{"error": "No such file"}'),
       tool("forbidden", "WebFetch", { url: "https://example.com/x" }, "Error: 403 Forbidden"),
       tool("drop", "drop_table", { table_name: "main.tmp.scratch" }, "{}"),
       tool("hook", "create_webhook", { url: "https://hooks.example.com/a" }, "{}"),
@@ -733,6 +766,20 @@ describe("collectTurnWork", () => {
       "2+ rows",
       "40 rows",
       "2+ rows",
+    ]);
+  });
+
+  it("says an output Omnigent truncated is truncated, not how many lines it kept", () => {
+    const marker = "\n\n[output truncated by omnigent: 10 of 20 bytes omitted]";
+    const work = collectTurnWork([
+      tool("rows", "run_sql", { sql: "SELECT a FROM t" }, `[{"a": 1}, {"a"${marker}`),
+      tool("sh", "Bash", { command: "yes" }, `y\ny${marker}`),
+      tool("os", "sys_os_shell", { command: "yes" }, `{"stdout": "y\\ny\\n${marker}`),
+    ]);
+    expect(work.queries.map((query) => query.resultSize)).toEqual([
+      "Truncated",
+      "Truncated",
+      "Truncated",
     ]);
   });
 

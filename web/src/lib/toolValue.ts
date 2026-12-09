@@ -130,6 +130,10 @@ const TOOL_USE_ERROR_RE = /^<tool_use_error>([\s\S]*?)(?:<\/tool_use_error>)?\s*
 // "[error] <message>". Case-sensitive: "[ERROR] ..." also starts build logs.
 const BRACKETED_ERROR_RE = /^\[error\](?:\s+([\s\S]*))?$/;
 const UNNAMED_ERROR = "The tool reported an error.";
+// Text a harness writes in place of a tool's output when a permission check or the user
+// refused the call: Claude Code's own, and claude-sdk's `PermissionResultDeny` defaults.
+const PERMISSION_DENIAL_RE =
+  /^(?:Permission for this tool use was denied\.|Permission to use [^\n]*?\bdenied\b[^\n]*|Claude requested permissions to use [^\n]*?, but you haven't granted it yet\.|The user doesn't want to (?:proceed with this tool use|take this action right now)\.|(?:Denied via Omnigent elicitation|Denied by Omnigent TOOL_CALL policy|Approval required by Omnigent TOOL_CALL policy)$|Unexpected Omnigent TOOL_CALL policy verdict: [^\n]*)/;
 
 /** Native Claude permission results do not carry an `Error:` prefix. */
 export function isToolPermissionDenial(message: string): boolean {
@@ -176,8 +180,9 @@ export function editErrorMessage(output: string): string | null {
 
 /**
  * A failure the harness wrote in place of a tool's output: Claude's
- * `<tool_use_error>` wrapper, or with `bracketed` the "[error] <message>" form.
- * Unlike {@link toolErrorMessage}, output merely starting with "Error:" is not one.
+ * `<tool_use_error>` wrapper or permission denial, or with `bracketed` the
+ * "[error] <message>" form. Unlike {@link toolErrorMessage}, output merely
+ * starting with "Error:" is not one.
  */
 export function harnessErrorMessage(
   parsed: ParsedToolOutput,
@@ -185,6 +190,8 @@ export function harnessErrorMessage(
 ): string | null {
   if (parsed.kind !== "text") return null;
   const text = stripAnsi(parsed.text).trim();
+  const denial = text.match(PERMISSION_DENIAL_RE);
+  if (denial !== null) return denial[0];
   const match =
     text.match(TOOL_USE_ERROR_RE) ?? (bracketed ? text.match(BRACKETED_ERROR_RE) : null);
   if (match === null) return null;

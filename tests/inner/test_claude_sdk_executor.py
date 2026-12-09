@@ -7699,6 +7699,16 @@ class TestToolCallPolicyGate(unittest.TestCase):
             # DENY short-circuits — no human prompt.
             elicit.assert_not_awaited()
 
+            # The web's Sources panel reads this default as a refused call.
+            executor._policy_evaluator = AsyncMock(
+                return_value=self._verdict("POLICY_ACTION_DENY")
+            )
+            default = await executor._can_use_tool_gate(
+                "mcp__github__issue_write", {"title": "bug"}, self._perm_ctx()
+            )
+            self.assertIsInstance(default, PermissionResultDeny)
+            self.assertEqual(default.message, "Denied by Omnigent TOOL_CALL policy")
+
         _run(_t())
 
     def test_ask_verdict_prompts_even_under_bypass(self):
@@ -7895,6 +7905,8 @@ class TestToolCallPolicyGate(unittest.TestCase):
                 "mcp__github__issue_read", {}, self._perm_ctx()
             )
             self.assertIsInstance(denied, PermissionResultDeny)
+            # The web's Sources panel reads this text as a refused call.
+            self.assertEqual(denied.message, "Denied via Omnigent elicitation")
 
         _run(_t())
 
