@@ -81,6 +81,7 @@ _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
         "DATABRICKS_DISCOVERY_URL",
         "DATABRICKS_DEBUG_HEADERS",
         "DATABRICKS_GOOGLE_SERVICE_ACCOUNT",
+        "DATABRICKS_GROUP_ID",
         "DATABRICKS_HOST",
         "DATABRICKS_METADATA_SERVICE_URL",
         "DATABRICKS_OIDC_TOKEN",
@@ -133,6 +134,73 @@ def _https_origin_key(value: str) -> tuple[str, str, int]:
     ):
         raise ValueError("Databricks workspace host must be an HTTPS origin")
     return ("https", parsed.hostname.lower(), 443)
+
+
+def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Callable[[], str]:
+    """
+    Bind the managed Codex gateway token to one profile and workspace.
+
+    The SDK reads process-global environment variables, so ambient selectors are
+    rejected at startup and before every refresh. Failures never echo SDK text,
+    which can include credential-file lines.
+
+    :param profile: Host-selected ``~/.databrickscfg`` profile.
+    :param workspace_host: HTTPS origin the profile must resolve to.
+    :returns: A resolver raising :class:`CredentialSourceUnavailable` on failure.
+    :raises OmnigentError: If the profile cannot be bound to the workspace.
+    """
+    login_hint = f"run `databricks auth login --profile {shlex.quote(profile)}` and retry."
+
+    def ambient_override_message() -> str | None:
+        overrides = _databricks_ambient_overrides(profile)
+        if not overrides:
+            return None
+        return (
+            "Databricks profile authentication rejects ambient credential overrides: "
+            + ", ".join(overrides)
+        )
+
+    if (message := ambient_override_message()) is not None:
+        raise OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+    try:
+        provider = DatabricksProfileTokenProvider(profile)
+    except OmnigentError:
+        raise OmnigentError(
+            f"Cannot load Databricks profile {profile!r}. Check that the Databricks SDK is "
+            f"installed and the profile file is valid, or {login_hint}",
+            code=ErrorCode.INVALID_INPUT,
+        ) from None
+    configured_workspace = workspace_host.rstrip("/")
+    try:
+        workspace_matches = _https_origin_key(provider.workspace_url) == _https_origin_key(
+            configured_workspace
+        )
+    except ValueError as error:
+        raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
+    if not workspace_matches:
+        raise OmnigentError(
+            f"Databricks profile {profile!r} resolves to {provider.workspace_url!r}, "
+            f"not configured workspace {configured_workspace!r}.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    def resolve() -> str:
+        if (message := ambient_override_message()) is not None:
+            raise CredentialSourceUnavailable(
+                "Credential source unavailable", operator_hint=f"{message}; unset them and retry."
+            )
+        try:
+            return provider.resolve()
+        except Exception as error:
+            raise CredentialSourceUnavailable(
+                "Credential source unavailable",
+                operator_hint=(
+                    f"Databricks profile {profile!r} could not refresh authentication; "
+                    + login_hint
+                ),
+            ) from error
+
+    return resolve
 
 
 class _BrokerSocket(socket.socket):
@@ -332,49 +400,9 @@ def prepare_credential_proxy_runtime(
                     "credential_proxy databricks_profile source requires profile and "
                     "workspace_host"
                 )
-            # The SDK reads process-global environment variables, not the
-            # source-specific parent environment used by other proxy types.
-            ambient_overrides = _databricks_ambient_overrides(source.databricks_profile)
-            if ambient_overrides:
-                raise OmnigentError(
-                    "Databricks profile authentication rejects ambient credential overrides: "
-                    + ", ".join(ambient_overrides),
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            databricks_provider = DatabricksProfileTokenProvider(source.databricks_profile)
-            configured_workspace = source.workspace_host.rstrip("/")
-            try:
-                workspace_matches = _https_origin_key(
-                    databricks_provider.workspace_url
-                ) == _https_origin_key(configured_workspace)
-            except ValueError as error:
-                raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
-            if not workspace_matches:
-                raise OmnigentError(
-                    f"Databricks profile {source.databricks_profile!r} resolves to "
-                    f"{databricks_provider.workspace_url!r}, not configured workspace "
-                    f"{configured_workspace!r}.",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            profile = source.databricks_profile
-
-            def resolve_databricks_profile(
-                provider: DatabricksProfileTokenProvider = databricks_provider,
-                selected_profile: str = profile,
-            ) -> str:
-                try:
-                    return provider.resolve()
-                except Exception as error:
-                    raise CredentialSourceUnavailable(
-                        "Credential source unavailable",
-                        operator_hint=(
-                            f"Databricks profile {selected_profile!r} could not refresh "
-                            "authentication; run `databricks auth login --profile "
-                            f"{shlex.quote(selected_profile)}` and retry."
-                        ),
-                    ) from error
-
-            secret_provider = resolve_databricks_profile
+            secret_provider = _managed_databricks_profile_secret(
+                source.databricks_profile, source.workspace_host
+            )
             real_secret = None
         elif entry.source.refresh_interval_seconds is not None:
             source_id = id(entry.source)
@@ -642,13 +670,6 @@ class DatabricksProfileTokenProvider:
         :returns: A live workspace bearer token.
         :raises OmnigentError: If authentication fails.
         """
-        ambient_overrides = _databricks_ambient_overrides(self.profile)
-        if ambient_overrides:
-            raise OmnigentError(
-                "Databricks profile authentication rejects ambient credential overrides: "
-                + ", ".join(ambient_overrides),
-                code=ErrorCode.INVALID_INPUT,
-            )
         with self._lock:
             now = self._clock()
             if self._token is not None and now < self._next_refresh:

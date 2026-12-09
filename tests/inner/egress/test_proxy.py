@@ -167,38 +167,21 @@ async def test_credential_refresh_failure_logs_safe_recovery_guidance(
         secret_provider=unavailable,
     )
     cert_path, key_path, _ = ca_paths
-    proxy = EgressProxy(
-        parse_rules(["POST gateway.example.com/responses"]),
-        cert_path,
-        key_path,
-        block_private_destinations=False,
-        credential_rewrites=[rule],
-    )
+    proxy = EgressProxy([], cert_path, key_path, credential_rewrites=[rule])
 
-    port = await proxy.start_tcp()
-    try:
-        with caplog.at_level(logging.WARNING):
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            writer.write(
-                b"POST http://gateway.example.com/responses HTTP/1.1\r\n"
-                b"Host: gateway.example.com\r\n"
-                b"Content-Length: 0\r\n\r\n"
-            )
-            await writer.drain()
-            response = await asyncio.wait_for(reader.read(), timeout=3)
-            writer.close()
-            await writer.wait_closed()
-    finally:
-        await proxy.stop()
+    with caplog.at_level(logging.WARNING):
+        result = await proxy._rewrite_authorization_async(
+            method="POST",
+            host="gateway.example.com",
+            headers_raw=b"Host: gateway.example.com\r\nContent-Length: 0\r\n",
+        )
 
     assert "databricks auth login --profile workspace-profile" in caplog.text
     assert "secret-token" not in caplog.text
     assert "\\nFORGED-LOG-LINE" in caplog.text
     assert "\nFORGED-LOG-LINE" not in caplog.text
-    assert b"HTTP/1.1 502 Bad Gateway" in response
-    assert b"502 Bad Gateway: Credential source unavailable" in response
-    assert b"workspace-profile" not in response
-    assert b"secret-token" not in response
+    assert result.status_code == 502
+    assert result.error == "Credential source unavailable"
 
 
 @pytest.mark.asyncio

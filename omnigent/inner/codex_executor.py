@@ -5159,8 +5159,9 @@ class CodexExecutor(Executor):
             }
             self._env[BROKERED_CODEX_ENV] = "1"
             parsed_base_url = urlparse(base_url_override or "")
-            if not parsed_base_url.path:
-                raise ValueError("brokered Codex requires an exact gateway base URL path")
+            if not parsed_base_url.hostname:
+                raise ValueError("brokered Codex requires a gateway base URL")
+            # Matches the workflow's egress route, including root base URLs.
             self._env[BROKERED_CODEX_RESPONSES_PATH_ENV] = (
                 parsed_base_url.path.rstrip("/") + "/responses"
             )
