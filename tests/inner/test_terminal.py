@@ -4516,7 +4516,7 @@ async def test_terminal_model_relay_rejects_missing_or_wrong_placeholder(
     monkeypatch: pytest.MonkeyPatch,
     terminal_proxy_ca: None,
 ) -> None:
-    """A terminal's unauthenticated proxy port cannot resolve model credentials alone."""
+    """Proxy authentication does not replace the model placeholder requirement."""
     credential = Mock(return_value="parent-only-key")
     access = ClaudeModelAccess("https://model.test", "x-api-key", credential)
     instance = TerminalInstance(
@@ -4556,6 +4556,20 @@ async def test_terminal_model_relay_rejects_missing_or_wrong_placeholder(
         trust = ssl.create_default_context(cafile=str(handle.ca_bundle_path))
         async with httpx.AsyncClient(
             proxy=f"http://127.0.0.1:{handle.relay_port}",
+            verify=trust,
+            trust_env=False,
+            timeout=5,
+        ) as client:
+            with pytest.raises(httpx.ProxyError, match="407"):
+                await client.post(
+                    "https://model.test/v1/messages",
+                    json={"model": "claude-test", "messages": []},
+                    headers={"x-api-key": access.placeholder},
+                )
+        assert instance._target_environment_path is not None
+        target_environment = json.loads(instance._target_environment_path.read_text())
+        async with httpx.AsyncClient(
+            proxy=target_environment["overrides"]["HTTPS_PROXY"],
             verify=trust,
             trust_env=False,
             timeout=5,
