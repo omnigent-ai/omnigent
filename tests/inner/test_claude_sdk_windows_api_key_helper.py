@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from claude_agent_sdk import ClaudeAgentOptions
 
 from omnigent.inner import claude_sdk_executor as ex
 from omnigent.inner import claude_sdk_key_file as key_files
@@ -210,7 +211,7 @@ async def test_failed_client_creation_removes_its_static_key_file(
     monkeypatch.setattr(ex, "PrivateStaticKeyFile", make_key_file)
 
     class Client:
-        def __init__(self, options: SimpleNamespace) -> None:
+        def __init__(self, options: ClaudeAgentOptions, transport: object = None) -> None:
             operand = json.loads(options.settings)["apiKeyHelper"].rsplit(" ", 1)[1]
             path = Path(base64.b64decode(operand, validate=True).decode("utf-8"))
             assert path.read_bytes() == b"dummy-lifecycle-key"
@@ -232,7 +233,7 @@ async def test_failed_client_creation_removes_its_static_key_file(
 
     close = AsyncMock(side_effect=force_close)
     monkeypatch.setattr(executor, "_force_close_client", close)
-    options = SimpleNamespace(stderr=None, settings=None)
+    options = ClaudeAgentOptions()
     with monkeypatch.context() as cleanup_fault:
         if cleanup_failure is not None:
             remove = getattr(Path, cleanup_failure)
@@ -292,7 +293,7 @@ async def test_static_key_file_lives_until_its_cached_client_closes(
     constructed: list[object] = []
 
     class Client:
-        def __init__(self, options: SimpleNamespace) -> None:
+        def __init__(self, options: ClaudeAgentOptions, transport: object = None) -> None:
             assert json.loads(options.settings)["existing"] is True
             constructed.append(self)
 
@@ -306,14 +307,14 @@ async def test_static_key_file_lives_until_its_cached_client_closes(
     sdk = SimpleNamespace(ClaudeSDKClient=Client)
     kwargs = {"session_key": "cached", "model": None, "static_api_key": "dummy-cached-key"}
     first = await executor._get_or_create_client(
-        sdk, options=SimpleNamespace(stderr=None, settings='{"existing":true}'), **kwargs
+        sdk, options=ClaudeAgentOptions(settings='{"existing":true}'), **kwargs
     )
     state = executor._clients["cached"]
     key_file = state.static_key_file
     assert key_file is not None
     try:
         reused = await executor._get_or_create_client(
-            sdk, options=SimpleNamespace(stderr=None, settings=None), **kwargs
+            sdk, options=ClaudeAgentOptions(settings=None), **kwargs
         )
         assert reused is first and constructed == [first]
         assert key_file.path.read_bytes() == b"dummy-cached-key"

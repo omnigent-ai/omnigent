@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -97,6 +97,36 @@ _OMNIGENT_KINDS = frozenset({"dispatch", "dispatch_result", "plan_status"})
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows
 _stores: dict[str, SessionJournalStore] = {}
 _stores_lock = threading.Lock()
+
+
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
+    with _stores_lock:
+        return set(_stores)
+
+
+def clear_store_cache(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Forget the matching store, optionally checking it before removing it."""
+    with _stores_lock:
+        store = _stores.get(database_uri)
+        if predicate is None or (store is not None and predicate(store)):
+            _stores.pop(database_uri, None)
+
+
+class WorkflowNotFoundError(OmnigentError):
+    """No saved workflow with this ID that the caller owns or that is shared with them.
+
+    :param workflow_id: The ID asked for, e.g. ``"0123456789abcdef0123456789abcdef"``.
+    """
+
+    def __init__(self, workflow_id: str) -> None:
+        super().__init__(
+            f"workflow_not_found: no saved workflow {workflow_id!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+        self.workflow_id = workflow_id
 
 
 def open_store(conversation_store: object) -> SessionJournalStore | None:
@@ -242,6 +272,8 @@ async def load_workflow_for_run(
 
     :param permission_store: Lets someone a workflow is shared with run it; ``None``
         allows only the owner's.
+    :raises WorkflowNotFoundError: If the caller can't read such a workflow.
+    :raises OmnigentError: If it is a draft or its steps can't start a plan.
     """
     workflow = await _load_workflow(
         conversation_store, workflow_id, user_id=user_id, permission_store=permission_store
@@ -298,10 +330,7 @@ async def _load_workflow(
             )
             workflow = found[0] if found is not None else None
     if workflow is None:
-        raise OmnigentError(
-            f"workflow_not_found: no saved workflow {workflow_id!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
+        raise WorkflowNotFoundError(workflow_id)
     if not workflow.steps:
         raise OmnigentError(
             "workflow_is_draft: save a plan before running this workflow",

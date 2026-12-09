@@ -34,14 +34,21 @@ export function CodeMirrorFileEditor({
   ...props
 }: CodeMirrorFileEditorProps) {
   const setContentRef = useRef<((content: string) => void) | null>(null);
-  const sync = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
+  const sync = useMarkdownEditorSync({
+    content,
+    path,
+    conversationId: props.conversationId,
+    isSettled,
+    onDirtyChange,
+    setContentRef,
+  });
   // A file switch remounts the editor; report it clean so nothing keeps waiting on its edits.
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
   useEffect(() => () => onDirtyChangeRef.current?.(false), []);
   return (
     <CodeMirrorFileEditorSession
-      key={sync.editorKey}
+      key={`${props.conversationId}:${sync.editorKey}`}
       {...props}
       content={content}
       path={path}

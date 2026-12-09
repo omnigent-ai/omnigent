@@ -9,7 +9,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   createTerminal,
   deleteTerminal,
@@ -705,6 +705,35 @@ describe("useCreateTerminal launch", () => {
     expect(isTerminalLaunching(opened.id)).toBe(false);
   });
 
+  it("keeps the opened shell when the page goes away before its create returns", async () => {
+    runnerOnlineMock.mockReturnValue(true);
+    let fail: (error: Error) => void = () => {};
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    const onOpen = vi.fn();
+    const onError = vi.fn();
+    const { hook, cached } = renderLaunch("conv_reloaded");
+
+    act(() => hook.result.current.launch("zsh", { onOpen, onError }));
+    const opened = onOpen.mock.calls[0][0] as TerminalInfo;
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+
+    // A reload aborts the create as the page unloads; the shell may well exist by now.
+    window.dispatchEvent(new Event("pagehide"));
+    try {
+      await act(async () => fail(new TypeError("Failed to fetch")));
+      await vi.waitFor(() => expect(isTerminalLaunching(opened.id)).toBe(false));
+      expect(cached()?.map((t) => t.id)).toEqual([opened.id]);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      window.dispatchEvent(new Event("pageshow"));
+    }
+  });
+
   it.each([undefined, false])(
     "opens at once but holds the attach when runner liveness is %s",
     async (online) => {
@@ -1264,5 +1293,34 @@ describe("findAgentTerminal", () => {
     };
 
     expect(findAgentTerminal([shell])).toBeNull();
+  });
+});
+
+describe("useDeleteTerminal", () => {
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["says so by default", undefined, 1],
+    ["leaves it to a caller that reports it", { reportsFailure: false }, 0],
+  ] as const)("when a shell won't close, %s", async (_case, options, toasts) => {
+    fetchMock.mockResolvedValue(mockResponse({}, { ok: false, status: 503 }));
+    const shown = vi.fn();
+    window.addEventListener("omnigent:toast", shown);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", shown));
+    const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children);
+    const remove = renderHook(() => useDeleteTerminal("conv_close_reports", options), { wrapper });
+
+    await act(async () => {
+      await expect(remove.result.current.mutateAsync("terminal_zsh_s1")).rejects.toThrow();
+    });
+    expect(shown).toHaveBeenCalledTimes(toasts);
   });
 });

@@ -64,6 +64,15 @@ export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   keywords: ["sessions", "sub-agents", "subagents", "workspace", "panel", "side by side"],
 });
 
+export const HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY = settingsEntry({
+  id: "hold-notifications-for-background-work",
+  section: "general",
+  label: "Wait for background work before notifying",
+  description:
+    "Don't notify about a finished turn, or mark the session unread, while its background tasks, sub-agents or MCP tasks are still running. Approvals and questions still notify.",
+  keywords: ["notifications", "unread", "badge", "background tasks", "sub-agents", "mcp", "quiet"],
+});
+
 export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
   id: "terminal-clipboard",
   section: "general",
@@ -77,11 +86,44 @@ export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
 
 export const OPEN_LINKS_IN_APP_ENTRY = settingsEntry({
   id: "open-links-in-app",
-  available: (availability) => availability.inAppBrowser,
+  // With the Chrome browser, Default browser takes this switch's place.
+  available: (availability) => availability.inAppBrowser && !availability.chromeBrowser,
   section: "general",
   label: "Open links in the in-app browser",
   description: `Open chat links in-app, reusing matching tabs. ${MOD_KEY}+click also opens in-app; Shift+click opens your default browser.`,
   keywords: ["links", "browser", "in-app", "tabs", "click"],
+});
+
+export const DEFAULT_BROWSER_ENTRY = settingsEntry({
+  id: "default-browser",
+  available: (availability) => availability.chromeBrowser,
+  section: "general",
+  label: "Default browser",
+  description: `Where chat links and the workspace's new browser tab open. ${MOD_KEY}+click also opens there; Shift+click opens your system browser.`,
+  keywords: ["links", "browser", "in-app", "chrome", "tabs", "click", "open links"],
+  // As the preference select names them; a plain browser offers no in-app browser.
+  choices: ["System browser", "In-app browser", "Chrome browser"],
+});
+
+export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
+  id: "open-in-desktop-app",
+  available: (availability) => availability.desktopAppHandoff,
+  section: "general",
+  label: "Open conversations in the desktop app",
+  description:
+    "When a conversation link opens in this browser and the Omnigent desktop app is running, open it there. Your browser may ask once to let this site reach apps on this device.",
+  keywords: ["desktop", "app", "links", "browser", "open", "conversation", "hand off"],
+});
+
+export const PULL_REQUEST_OPEN_DESTINATION_ENTRY = settingsEntry({
+  id: "pull-request-open-destination",
+  available: (availability) => availability.pullRequestsV2,
+  section: "general",
+  label: "Open pull requests in",
+  description: `Where a click on a pull request link opens it: in its own tab of the chat's workspace sidebar, or on its code host. ${MOD_KEY}+click or Shift+click opens the link as usual.`,
+  keywords: ["links", "pull requests", "sidebar", "workspace", "click", "github", "destination"],
+  // The select's base labels; it shows Automatic with what it gives now, e.g. "Automatic (Omnigent)".
+  choices: ["Automatic", "Omnigent", "GitHub"],
 });
 
 export const ADMIN_VIEW_ENTRY = settingsEntry({
@@ -110,6 +152,23 @@ export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
   description:
     "Let agents go back and forward, reload, manage tabs, hover, right-click, double-click, drag, scroll, press keys, and use dropdowns and checkboxes in the in-app browser. New sessions use this setting. Turning it off also stops these actions in existing sessions on this device.",
   keywords: ["browser", "agent", "tools", "tabs", "hover", "scroll", "desktop"],
+});
+
+export const TRUSTED_REMOTE_HOSTS_ENTRY = settingsEntry({
+  id: "trusted-remote-hosts",
+  section: "general",
+  available: (availability) => availability.inAppBrowser,
+  label: "Trusted remote hosts for localhost previews",
+  description:
+    "Remote hosts whose sessions may open localhost pages in the in-app browser. Trust stays in place until removed; a host id is stable across restarts, so only a brand-new host needs a new entry.",
+  keywords: ["trusted", "remote", "host", "localhost", "preview", "sandbox", "desktop"],
+  parts: {
+    remove: "Remove trusted host",
+    add: "Trust host",
+    serverUrl: "Server URL",
+    hostId: "Host ID",
+  },
+  nameTemplates: { remove: { before: "Remove trusted host " } },
 });
 
 export const PROACTIVE_AGENT_ENTRY = settingsEntry({
@@ -143,9 +202,15 @@ export const GLOBAL_SHORTCUT_ENTRY = settingsEntry({
     "bring to front",
     "window",
   ],
-  // Named by the chord it holds, or by the prompt while it records one.
-  parts: { recorder: "Shortcut" },
-  nameTemplates: { recorder: { before: "Shortcut: " } },
+  // Named by the chord it holds, or by the prompt while it records one. The suggestion names
+  // the free chord it proposes.
+  parts: { recorder: "Shortcut", suggestion: "Use suggested shortcut" },
+  nameTemplates: {
+    recorder: { before: "Shortcut: " },
+    suggestion: { before: "Use ", after: " instead" },
+  },
+  // Offered only after the shell couldn't register the chord.
+  presence: { suggestion: { states: ["shortcut taken by another app"] } },
 });
 
 /** The desktop app's shortcut that opens the New Agent panel; macOS, with `floating_composer`. */
@@ -167,9 +232,26 @@ export const FLOATING_COMPOSER_SHORTCUT_ENTRY = settingsEntry({
     "new agent",
     "panel",
   ],
-  // Named by the chord it holds, or by the prompt while it records one.
-  parts: { recorder: "New Agent shortcut" },
-  nameTemplates: { recorder: { before: "New Agent shortcut: " } },
+  // Named by the chord it holds, or by the prompt while it records one. The suggestion names
+  // the free chord it proposes.
+  parts: { recorder: "New Agent shortcut", suggestion: "Use suggested New Agent shortcut" },
+  nameTemplates: {
+    recorder: { before: "New Agent shortcut: " },
+    suggestion: { before: "Use ", after: " instead" },
+  },
+  // Offered only after the shell couldn't register the chord.
+  presence: { suggestion: { states: ["shortcut taken by another app"] } },
+});
+
+/** The desktop app's opt-in to make room for the right sidebar; a row only desktop builds show. */
+export const WIDEN_WINDOW_FOR_RIGHT_SIDEBAR_ENTRY = settingsEntry({
+  id: "widen-window-for-right-sidebar",
+  available: (availability) => availability.widenWindowForRightSidebar,
+  section: "general",
+  label: "Widen window when opening the right sidebar",
+  description:
+    "Opening the right sidebar makes the window wider, so the chat keeps its width. Closing it shrinks the window back. Maximized and full-screen windows keep their size.",
+  keywords: ["window", "resize", "wider", "width", "sidebar", "workspace", "panel", "desktop"],
 });
 
 /** Both system-wide shortcuts' rows, by the shell's shortcut id; one control renders either. */
@@ -186,13 +268,19 @@ export const GENERAL_SETTINGS = [
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
+  DEFAULT_BROWSER_ENTRY,
+  OPEN_IN_DESKTOP_APP_ENTRY,
+  PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,
+  TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,
 
   GLOBAL_SHORTCUT_ENTRY,
   FLOATING_COMPOSER_SHORTCUT_ENTRY,
+  WIDEN_WINDOW_FOR_RIGHT_SIDEBAR_ENTRY,
 ] as const;

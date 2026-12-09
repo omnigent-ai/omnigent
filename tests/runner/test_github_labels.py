@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+import omnigent.git_providers.github as github_provider
 from omnigent.runner import create_runner_app, pr_resource
 from omnigent.runner import github_resource as github
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
@@ -118,6 +119,55 @@ def test_repo_labels_report_only_a_truncated_list(
     assert result["has_more"] is has_more
 
 
+@pytest.mark.parametrize("text", ["bu", "-R other/repo", "is:open label:bug"])
+def test_a_label_search_sends_the_text_as_one_search_value_and_keeps_gh_order(
+    monkeypatch: pytest.MonkeyPatch, reference: PullRequestRef, text: str
+) -> None:
+    calls: list[GhCall] = []
+    raw = [_label("bug", "D73A4A", "Broken"), _label("Build", description="CI")]
+    monkeypatch.setattr(github, "_gh", _fake_gh(calls, [(0, json.dumps(raw), "")]))
+
+    result = github._repo_labels("/workspace", reference, text=text)
+
+    assert result == {
+        "object": "list",
+        "data": [
+            {"name": "bug", "color": "d73a4a", "description": "Broken"},
+            {"name": "Build", "color": "ededed", "description": "CI"},
+        ],
+        "has_more": False,
+    }
+    assert calls == [
+        (
+            [
+                "label",
+                "list",
+                "-R",
+                "github.com/acme/widgets",
+                f"--search={text}",
+                "--json",
+                "name,color,description",
+                "--limit",
+                "51",
+            ],
+            "selected-token",
+        )
+    ]
+
+
+@pytest.mark.parametrize("extra, has_more", [(0, False), (1, True)])
+def test_a_label_search_answers_at_most_its_best_matches(
+    monkeypatch: pytest.MonkeyPatch, reference: PullRequestRef, extra: int, has_more: bool
+) -> None:
+    raw = [_label(f"bug-{index:02}") for index in range(github._MAX_LABEL_MATCHES + extra)]
+    monkeypatch.setattr(github, "_gh", _fake_gh([], [(0, json.dumps(raw), "")]))
+
+    result = github._repo_labels("/workspace", reference, text="bug")
+
+    assert len(result["data"]) == github._MAX_LABEL_MATCHES
+    assert result["has_more"] is has_more
+
+
 @pytest.mark.parametrize(
     "response, message",
     [
@@ -138,18 +188,22 @@ def test_repo_labels_failures_are_user_facing(
         github._repo_labels("/workspace", reference)
 
 
-def test_enterprise_labels_require_a_signed_in_host(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(github, "_list_accounts", lambda _root: (True, [{"host": "github.com"}]))
+def test_enterprise_labels_refuse_a_host_never_set_up_without_gh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", raising=False)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(github_provider, "_hosts_cache", None)
     calls: list[GhCall] = []
-    signed_out = (1, "", "You are not logged into any accounts on ghe.example.com")
-    monkeypatch.setattr(github, "_gh", _fake_gh(calls, [signed_out, signed_out]))
+    monkeypatch.setattr(github, "_gh", _fake_gh(calls, []))
     reference = PullRequestRef.from_url(ENTERPRISE_PR_URL)
 
-    with pytest.raises(ValueError, match="Sign in to this GitHub host"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         github._repo_labels("/workspace", reference)
-    with pytest.raises(ValueError, match="Sign in to this GitHub host"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         github._edit_labels("/workspace", reference, add=["bug"], remove=[])
-    assert [argv for argv, _token in calls] == [["auth", "status", "-h", "ghe.example.com"]] * 2
+    assert calls == []
 
 
 def test_edit_labels_removes_then_adds_and_returns_the_final_labels(
@@ -384,6 +438,26 @@ def test_repo_labels_need_a_label_editing_provider(tracked: str) -> None:
         pr_resource.pr_labels(tracked, session_id="session")
     with pytest.raises(ValueError, match="GitLab merge request labels"):
         pr_resource.pr_labels(tracked, session_id="session", pr_url=GITLAB_MR_URL)
+    with pytest.raises(ValueError, match="GitLab merge request labels"):
+        pr_resource.pr_labels(tracked, session_id="session", pr_url=GITLAB_MR_URL, text="bug")
+
+
+@pytest.mark.parametrize("text, search", [("  bu ", ["--search=bu"]), ("   ", [])])
+def test_a_label_search_of_the_selected_pr_trims_its_text(
+    tracked: str, monkeypatch: pytest.MonkeyPatch, text: str, search: list[str]
+) -> None:
+    calls: list[list[str]] = []
+
+    def gh(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        calls.append(argv)
+        return 0, "[]", ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+
+    pr_resource.pr_labels(tracked, session_id="session", pr_url=PR_URL, text=text)
+
+    [argv] = calls
+    assert [arg for arg in argv if arg.startswith("--search")] == search
 
 
 async def test_runner_routes_list_and_edit_the_selected_prs_labels(

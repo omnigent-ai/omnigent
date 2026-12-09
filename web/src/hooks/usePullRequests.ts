@@ -39,14 +39,16 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 // same way as the workspace filesystem hooks — reusing their helpers.
 
 import {
+  type Query,
   queryOptions,
   skipToken,
   useMutation,
   useQueries,
   useQuery,
   useQueryClient,
+  type QueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useReducer, useSyncExternalStore } from "react";
 import {
   appendReviewReply,
   type ReviewComment,
@@ -56,6 +58,11 @@ import {
 } from "@/lib/pullRequestReviewThreads";
 import type { GitProviderDisplay } from "@/lib/gitProviders";
 import { authenticatedFetch } from "@/lib/identity";
+import {
+  ASSOCIATION_REPLY,
+  isAssociationReply,
+  withListedPullRequests,
+} from "@/lib/sessionPullRequestReply";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
   isRunnerUnavailable503,
@@ -249,9 +256,16 @@ export interface PullRequestCapabilities {
  *  - `unsupported_remote` — no supported provider serves the workspace's
  *    remote (see `remote_host`).
  *  - `host_outdated` — the host predates the `/resources/github` route and
- *    404s "Resource 'github' not found"; synthesized in {@link fetchPullRequestInfo}. */
+ *    404s "Resource 'github' not found"; synthesized in {@link fetchPullRequestInfo}.
+ *  - `no_remote` — with `available: true`, a checkout with no git remote, so there's
+ *    no repository to look up. */
 export type PullRequestUnavailableReason =
-  "not_a_git_repo" | "no_os_env" | "unsupported_remote" | "provider_unavailable" | "host_outdated";
+  | "not_a_git_repo"
+  | "no_os_env"
+  | "unsupported_remote"
+  | "provider_unavailable"
+  | "host_outdated"
+  | "no_remote";
 
 export interface PullRequestAssociation {
   url: string;
@@ -280,6 +294,8 @@ export interface PullRequestInfo {
   prs?: PullRequestAssociation[];
   selected_pr_url?: string;
   tracking_available?: boolean;
+  /** `"association"` on a link or unlink answer that lists only the session's PRs. */
+  reply?: typeof ASSOCIATION_REPLY;
   /** False only when this isn't a git repo (see reason); the diff needs one. */
   available: boolean;
   /** Why unavailable — see {@link PullRequestUnavailableReason}. */
@@ -295,6 +311,8 @@ export interface PullRequestInfo {
   discovery_warnings?: string[];
   auth?: PullRequestAuth;
   capabilities?: PullRequestCapabilities;
+  /** True when the reader isn't the session's owner, so it can't change the PR here. */
+  owner_only_changes?: boolean;
   /** Whether the `gh` CLI is present on the host.
    *  @deprecated Legacy GitHub field; read `auth.cli`. Removal in 0.19.0. */
   gh_available?: boolean;
@@ -446,9 +464,13 @@ export async function fetchPullRequestInfo(
   conversationId: string,
   prUrl?: string,
   signal?: AbortSignal,
+  allowCached = false,
 ): Promise<PullRequestInfo> {
+  const params = new URLSearchParams(prUrl ? { pr_url: prUrl } : {});
+  if (allowCached) params.set("allow_cached", "true");
+  const search = params.toString();
   const res = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(conversationId)}/resources/github${prQuery(prUrl)}`,
+    `/v1/sessions/${encodeURIComponent(conversationId)}/resources/github${search ? `?${search}` : ""}`,
     { signal },
   );
   if (res.status === 404) {
@@ -483,6 +505,37 @@ export async function fetchPullRequestInfo(
  *  `gh` API call but only while the panel is actually focused. */
 const PULL_REQUEST_POLL_MS = 5_000;
 const PULL_REQUEST_LIST_POLL_MS = 30_000;
+
+/**
+ * Whether a fetch of `query` is an interval poll, which may take the runner's
+ * previous read: the answer is at most one read old, and the next poll corrects it.
+ *
+ * Mount, focus and reopen refetches run only once data is stale, and Refresh, turn
+ * end and edits invalidate first, so a fetch of valid data that is still fresh for
+ * an active polling observer is that observer's timer. Polls slower than the stale
+ * time, such as list rows, read the forge every time. A user refresh must invalidate
+ * too ({@link useRefreshPullRequestInfo}); a plain `refetch()` would count as a poll.
+ */
+export function pollAcceptsCachedAnswer(
+  query: Query<PullRequestInfo> | undefined,
+  now = Date.now(),
+): boolean {
+  if (!query || query.state.data === undefined || query.state.isInvalidated) return false;
+  const age = now - query.state.dataUpdatedAt;
+  return query.observers.some(({ options }) => {
+    const interval =
+      typeof options.refetchInterval === "function"
+        ? options.refetchInterval(query)
+        : options.refetchInterval;
+    return (
+      options.enabled !== false &&
+      typeof interval === "number" &&
+      interval > 0 &&
+      typeof options.staleTime === "number" &&
+      age < options.staleTime
+    );
+  });
+}
 
 /**
  * The panel's poll interval for the current GitHub info, or `false` to stop.
@@ -678,12 +731,15 @@ function pullRequestInfoQueryOptions(
   const prUrl = options?.prUrl;
   return queryOptions({
     queryKey: pullRequestInfoQueryKey(conversationId, prUrl),
-    queryFn: prUrl
-      ? ({ signal }) =>
-          pullRequestReads.run(pullRequestReadKey(conversationId!, prUrl), signal, () =>
-            fetchPullRequestInfo(conversationId!, prUrl, signal),
+    queryFn: ({ client, queryKey, signal }) => {
+      const query = client.getQueryCache().find<PullRequestInfo>({ queryKey, exact: true });
+      const allowCached = pollAcceptsCachedAnswer(query);
+      return prUrl
+        ? pullRequestReads.run(pullRequestReadKey(conversationId!, prUrl), signal, () =>
+            fetchPullRequestInfo(conversationId!, prUrl, signal, allowCached),
           )
-      : () => fetchPullRequestInfo(conversationId!),
+        : fetchPullRequestInfo(conversationId!, undefined, undefined, allowCached);
+    },
     enabled,
     retry,
     retryDelay: runnerOfflineRetryDelay,
@@ -750,11 +806,32 @@ export function usePullRequestInfoSnapshot(rawConversationId: string | undefined
   });
 }
 
-/** Linked PR details at the list cadence; the session's base query handles turn-end refresh. */
-export function usePullRequestInfos(rawConversationId: string | undefined, prUrls: string[]) {
+/**
+ * Read a session's PR info again from GitHub, as the panel's Refresh does. The
+ * queries are invalidated first, so none of these reads takes the runner's previous answer.
+ */
+export function useRefreshPullRequestInfo(rawConversationId: string | undefined) {
+  const queryClient = useQueryClient();
+  const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
+  return useCallback(
+    () =>
+      conversationId
+        ? queryClient.invalidateQueries({ queryKey: pullRequestInfoQueryKey(conversationId) })
+        : Promise.resolve(),
+    [queryClient, conversationId],
+  );
+}
+
+/** Linked PR details, by default at the list cadence; the session's base query handles turn-end refresh. */
+export function usePullRequestInfos(
+  rawConversationId: string | undefined,
+  prUrls: string[],
+  options?: { poll?: "list" | false },
+) {
   const context = usePullRequestQueryContext(rawConversationId);
+  const poll = options?.poll ?? "list";
   return useQueries({
-    queries: prUrls.map((prUrl) => pullRequestInfoQueryOptions(context, { poll: "list", prUrl })),
+    queries: prUrls.map((prUrl) => pullRequestInfoQueryOptions(context, { poll, prUrl })),
   });
 }
 
@@ -1156,7 +1233,7 @@ export async function updateSessionPr(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, reply: ASSOCIATION_REPLY }),
     },
   );
   if (!response.ok) throw await errorFromResponse(response);
@@ -1171,29 +1248,68 @@ export function useUpdateSessionPr(conversationId: string) {
     mutationFn: (body: { url: string; action: "attach" | "remove" }) =>
       updateSessionPr(conversationId, body),
     onSuccess: async (info, body) => {
-      await queryClient.cancelQueries({ queryKey: ["github-info", conversationId] });
-      // An attach reply reads only that PR; attaching doesn't change the workspace's repo.
-      const workspaceRepo = queryClient.getQueryData<PullRequestInfo>([
-        "github-info",
-        conversationId,
-      ])?.workspace_repo;
-      queryClient.setQueryData(
-        ["github-info", conversationId],
-        info.workspace_repo || !workspaceRepo ? info : { ...info, workspace_repo: workspaceRepo },
+      const infoKey = ["github-info", conversationId];
+      const keepsRemovedEntry = (query: Query) =>
+        body.action !== "remove" || query.queryKey[2] !== body.url;
+      // Reads the cancel below interrupts; a short answer redoes only these.
+      const interrupted = new Set(
+        queryClient
+          .getQueryCache()
+          .findAll({ queryKey: infoKey, fetchStatus: "fetching" })
+          .map((query) => query.queryHash),
       );
-      if (info.selected_pr_url) {
-        queryClient.setQueryData(["github-info", conversationId, info.selected_pr_url], info);
+      await queryClient.cancelQueries({ queryKey: infoKey });
+      if (isAssociationReply(info) && info.prs) {
+        // Only the list changed, so no PR's details are read again; a new PR's own query reads
+        // its details, and the removed PR's entry stays until the panel switches selection.
+        const prs = info.prs;
+        for (const query of queryClient
+          .getQueryCache()
+          .findAll({ queryKey: infoKey, predicate: keepsRemovedEntry })) {
+          const previous = query.state.data as PullRequestInfo | undefined;
+          if (!previous) continue;
+          // The details are as old as before; a newer stored state must still win over them.
+          queryClient.setQueryData(query.queryKey, withListedPullRequests(previous, prs), {
+            updatedAt: query.state.dataUpdatedAt,
+          });
+        }
+        if (interrupted.size > 0) {
+          void queryClient.invalidateQueries({
+            queryKey: infoKey,
+            predicate: (query) => interrupted.has(query.queryHash) && keepsRemovedEntry(query),
+          });
+        }
+        return;
       }
-      if (body.action === "remove") {
-        // Keep the observer's key populated until the panel switches selection.
-        queryClient.setQueryData(["github-info", conversationId, body.url], info);
-      }
-      queryClient.invalidateQueries({
-        queryKey: ["github-info", conversationId],
-        predicate: (query) => body.action !== "remove" || query.queryKey[2] !== body.url,
-      });
+      if (!isAssociationReply(info)) writeFullUpdateReply(queryClient, conversationId, info, body);
+      void queryClient.invalidateQueries({ queryKey: infoKey, predicate: keepsRemovedEntry });
     },
   });
+}
+
+/** Cache a full answer from an older server or host, which read the panel again itself. */
+function writeFullUpdateReply(
+  queryClient: QueryClient,
+  conversationId: string,
+  info: PullRequestInfo,
+  body: { url: string; action: "attach" | "remove" },
+) {
+  // An attach reply reads only that PR; attaching doesn't change the workspace's repo.
+  const workspaceRepo = queryClient.getQueryData<PullRequestInfo>([
+    "github-info",
+    conversationId,
+  ])?.workspace_repo;
+  queryClient.setQueryData(
+    ["github-info", conversationId],
+    info.workspace_repo || !workspaceRepo ? info : { ...info, workspace_repo: workspaceRepo },
+  );
+  if (info.selected_pr_url) {
+    queryClient.setQueryData(["github-info", conversationId, info.selected_pr_url], info);
+  }
+  if (body.action === "remove") {
+    // Keep the observer's key populated until the panel switches selection.
+    queryClient.setQueryData(["github-info", conversationId, body.url], info);
+  }
 }
 
 export interface PullRequestRepoLabels {
@@ -1618,6 +1734,9 @@ const reviewCommentDestination = createStoredChoicePreference(
 
 function usePullRequestCommentDraft(key: readonly string[]) {
   const queryClient = useQueryClient();
+  // React Query re-renders a moment after a write. A field showing the draft must re-render
+  // within its input event, or React resets the field and the caret jumps to the end.
+  const [, showWrite] = useReducer((writes: number) => writes + 1, 0);
   const initialDraft: PullRequestCommentDraft = { body: "", pending: false, error: null };
   const { data: draft = initialDraft } = useQuery<PullRequestCommentDraft>({
     queryKey: key,
@@ -1626,10 +1745,12 @@ function usePullRequestCommentDraft(key: readonly string[]) {
     enabled: false,
     gcTime: 24 * 60 * 60 * 1000,
   });
-  const updateDraft = (update: Partial<PullRequestCommentDraft>) =>
+  const updateDraft = (update: Partial<PullRequestCommentDraft>) => {
     queryClient.setQueryData<PullRequestCommentDraft>(key, (current) =>
       current ? { ...current, ...update } : current,
     );
+    showWrite();
+  };
   return { draft, updateDraft };
 }
 

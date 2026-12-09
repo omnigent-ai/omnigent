@@ -6,9 +6,10 @@ import math
 from typing import Literal, TypeAlias
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.entities import Conversation
+from omnigent.runner.identity import EXECUTION_SOURCES
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -85,6 +86,24 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The relay records an ``input_only`` failure under its own response id and
     # keeps the tracked turn; an older server would end that turn instead.
     accepts_input_only_failures: bool = False
+    # Whether the server can route. The runner holds no routing backends of
+    # its own, so this is how it learns to advertise ``sys_advise_models``.
+    smart_routing_available: bool = False
+    # Extra instructions from registered features, for native launches. The server sends
+    # the text, or "" to clear it. It leaves the field out when a provider read fails, and
+    # older servers never send it; either way, the runner keeps the text it already has.
+    session_instructions: str | None = None
+    # The session's provenance from the server's ancestry walk. Left out by older
+    # servers and by the builder; the runner reads its absence as "unknown".
+    execution_source: str | None = None
+
+    @field_validator("execution_source", mode="before")
+    @classmethod
+    def _known_execution_source(cls, value: object) -> str | None:
+        """Read a malformed value as unknown rather than reject the whole init."""
+        if value is None:
+            return None
+        return value if isinstance(value, str) and value in EXECUTION_SOURCES else "unknown"
 
 
 def build_runner_session_init_payload(
@@ -96,12 +115,22 @@ def build_runner_session_init_payload(
     recovery_id: str | None = None,
     recovery_prompt: str | None = None,
     require_recovery_admission: bool = False,
+    smart_routing_available: bool | None = None,
 ) -> dict[str, object]:
-    """Build the versioned initialization fields appended to the legacy body."""
+    """Build the versioned initialization fields appended to the legacy body.
+
+    :param smart_routing_available: The routing answer to stamp. ``None`` stamps
+        this process's own answer: the builder runs on the server, the only
+        process that can route, so no call site has to remember to pass it.
+    """
     from omnigent.inference_config import snapshot_runtime_config
 
     if conversation.agent_id is None:
         raise ValueError("runner session initialization requires an agent_id")
+    if smart_routing_available is None:
+        from omnigent.runtime import routing_stamp
+
+        smart_routing_available = routing_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -115,6 +144,7 @@ def build_runner_session_init_payload(
         require_recovery_admission=require_recovery_admission,
         accepts_inferred_status=True,
         accepts_input_only_failures=True,
+        smart_routing_available=smart_routing_available,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
@@ -136,7 +166,12 @@ def build_runner_session_init_payload(
         "session_id": conversation.id,
         "agent_id": conversation.agent_id,
         "sub_agent_name": conversation.sub_agent_name,
-        SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
+        # Leave the field out, so that with no provider registered the init message is
+        # exactly what it was before the field existed. with_session_instructions adds
+        # the field when a provider is registered.
+        SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
+            mode="json", exclude={"session_instructions", "execution_source"}
+        ),
     }
 
 

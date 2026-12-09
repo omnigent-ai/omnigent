@@ -41,6 +41,7 @@ import { terminalTabKey, useDeleteTerminal } from "@/hooks/useTerminals";
 import { useWorkspaceResources } from "@/shell/useWorkspaceResources";
 import { supportsBrowser } from "@/lib/nativeBridge";
 import { isNativeWrapper, nativeCodingAgentForSubagentWrapper } from "@/lib/nativeCodingAgents";
+import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import type { Session } from "@/lib/types";
 import { retrySession } from "@/lib/sessionsApi";
@@ -62,6 +63,11 @@ import {
 } from "@/lib/workspaceTabPreferences";
 import { CloseShellDialog } from "@/shell/CloseShellDialog";
 import {
+  joinShellTabsCloses,
+  type ShellTabsClose,
+  useShellCloseRequest,
+} from "@/shell/shellCloseCheck";
+import {
   LazyWorkspaceTabsHost,
   routeToWorkspaceTabs,
   useTabsSidebar,
@@ -74,7 +80,7 @@ import {
 } from "@/shell/FileViewerContext";
 import type { RightRailTab } from "@/shell/railTabs";
 import type { ChangedSort } from "@/shell/FlatFileList";
-import { WorkspacePanel } from "@/shell/WorkspacePanel";
+import { type ShellCloseCallbacks, WorkspacePanel } from "@/shell/WorkspacePanel";
 import { revealFolderInFilesPanel } from "@/shell/FilesPanel";
 import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
 import { citedFilePosition } from "@/shell/filePositionState";
@@ -150,6 +156,7 @@ export function GridSessionPane({
   const unreachable = liveness.kind === "host_offline" || liveness.kind === "local_stranded";
   const permission = useGridPermissionControl(session, permissionLevel, unreachable);
   const wrapper = session?.labels?.["omnigent.wrapper"];
+  const isClaudeNative = wrapper === "claude-code-native-ui";
   const terminalFirst = session?.labels?.["omnigent.ui"] === "terminal";
   const rootSessionId = useRootSessionId(sessionId, session?.parentSessionId);
   const { children: childSessions } = useChildSessions(rootSessionId);
@@ -181,6 +188,9 @@ export function GridSessionPane({
   });
   const setView = useCallback(
     (next: TerminalFirstView) => {
+      if (terminalFirst && isClaudeNative && next !== view) {
+        handOffClaudeDraft(sessionId, next);
+      }
       setViewState(next);
       try {
         sessionStorage.setItem(
@@ -191,7 +201,7 @@ export function GridSessionPane({
         /* The view still works without persistence. */
       }
     },
-    [sessionId],
+    [sessionId, terminalFirst, isClaudeNative, view],
   );
   const showTerminal = terminalFirst && view === "terminal";
   const [terminalOpened, setTerminalOpened] = useState(showTerminal);
@@ -241,9 +251,20 @@ export function GridSessionPane({
       throw new Error("The session is already connected; no recovery was performed");
   }, [sessionId]);
   const deleteTerminal = useDeleteTerminal(sessionId);
-  const closingTerminal = terminals.find((terminal) => terminal.id === deleteTerminal.variables);
-  const [pendingClose, setPendingClose] = useState<string | null>(null);
-  const terminalToClose = terminals.find((terminal) => terminalTabKey(terminal) === pendingClose);
+  // Shells whose kill is in flight; a bulk close kills several at once, and the
+  // mutation's ``variables`` holds only the last.
+  const [killingTerminalIds, setKillingTerminalIds] = useState<readonly string[]>([]);
+  const deletingTerminalId = deleteTerminal.isPending ? deleteTerminal.variables : undefined;
+  const closingTerminalKeys = useMemo(
+    () =>
+      terminals
+        .filter(
+          (terminal) =>
+            killingTerminalIds.includes(terminal.id) || terminal.id === deletingTerminalId,
+        )
+        .map(terminalTabKey),
+    [terminals, killingTerminalIds, deletingTerminalId],
+  );
   const [workspace, setWorkspace] = useState<SessionWorkspaceState>(() => {
     const saved = readSessionWorkspaceState(sessionId);
     return {
@@ -258,6 +279,41 @@ export function GridSessionPane({
   const updateWorkspace = useCallback((patch: SessionWorkspaceState) => {
     setWorkspace((previous) => ({ ...previous, ...patch }));
   }, []);
+  const closeShell = useShellCloseRequest<ShellTabsClose>(sessionId, "grid_close", (closes) => {
+    const { keys, callbacks } = joinShellTabsCloses(closes);
+    callbacks.onConfirmed?.();
+    for (const terminal of terminals.filter((each) => keys.includes(terminalTabKey(each)))) {
+      const key = terminalTabKey(terminal);
+      setKillingTerminalIds((ids) => [...ids, terminal.id]);
+      // mutateAsync settles per call; mutate's own callbacks fire only for the last one.
+      deleteTerminal
+        .mutateAsync(terminal.id)
+        .then(
+          // Read the selection when the delete lands, so a shell selected meanwhile stays selected.
+          () =>
+            setWorkspace((previous) =>
+              previous.selectedTerminalKey === key
+                ? { ...previous, selectedTerminalKey: null }
+                : previous,
+            ),
+          () => callbacks.onFailed?.(key),
+        )
+        .finally(() => setKillingTerminalIds((ids) => ids.filter((id) => id !== terminal.id)));
+    }
+  });
+  const pendingClose = closeShell.pending ? joinShellTabsCloses(closeShell.pending.items) : null;
+  const terminalsToClose = terminals.filter((terminal) =>
+    pendingClose?.keys.includes(terminalTabKey(terminal)),
+  );
+  // Closes idle shells at once and asks about the rest; a bulk close asks once for all of them.
+  // An older server can't tell, so there every close asks.
+  const requestCloseTerminals = (keys: string[], callbacks?: ShellCloseCallbacks) => {
+    if (keys.length === 0) return;
+    const ids = terminals
+      .filter((terminal) => keys.includes(terminalTabKey(terminal)))
+      .map((terminal) => terminal.id);
+    closeShell.request({ keys, callbacks }, ids.length === keys.length ? ids : null);
+  };
   const [sort, setSort] = useState<ChangedSort>(DEFAULT_FILES_PANEL_PREFERENCES.sort);
   const [showHidden, setShowHidden] = useState(false);
   const [position, setPosition] = useState<FilePosition>();
@@ -342,18 +398,15 @@ export function GridSessionPane({
     },
     [navigateWorkspace, showTab],
   );
-  const closeFile = useCallback(
-    (path: string) => {
-      navigateWorkspace("", undefined, () =>
-        setWorkspace((previous) => ({
-          ...previous,
-          openFiles: previous.openFiles?.filter((file) => file !== path),
-          selectedFilePath: previous.selectedFilePath === path ? null : previous.selectedFilePath,
-        })),
-      );
-    },
-    [navigateWorkspace],
-  );
+  // The workspace panel already asks the file on screen about unsaved edits before closing
+  // it, and background tabs have no viewer, so closing a tab drops it without asking again.
+  const closeFile = useCallback((path: string) => {
+    setWorkspace((previous) => ({
+      ...previous,
+      openFiles: previous.openFiles?.filter((file) => file !== path),
+      selectedFilePath: previous.selectedFilePath === path ? null : previous.selectedFilePath,
+    }));
+  }, []);
   const openTerminal = useCallback(
     (key: string) => {
       if (tabsSidebar) {
@@ -426,7 +479,7 @@ export function GridSessionPane({
   return (
     <TerminalFirstContextProvider
       value={{
-        isClaudeNative: wrapper === "claude-code-native-ui",
+        isClaudeNative,
         isNativeWrapper: isNativeWrapper(wrapper),
         isTerminalFirst: terminalFirst,
         isShellView: false,
@@ -561,18 +614,11 @@ export function GridSessionPane({
           )}
           <CloseShellDialog
             open={pendingClose !== null}
-            shellLabel={terminalToClose?.name ?? null}
-            onCancel={() => setPendingClose(null)}
-            onConfirm={() => {
-              if (terminalToClose)
-                deleteTerminal.mutate(terminalToClose.id, {
-                  onSuccess: () => {
-                    if (workspace.selectedTerminalKey === pendingClose)
-                      updateWorkspace({ selectedTerminalKey: null });
-                  },
-                });
-              setPendingClose(null);
-            }}
+            shellCount={pendingClose?.keys.length}
+            shellLabel={terminalsToClose.length === 1 ? terminalsToClose[0].name : null}
+            busy={closeShell.pending?.busy}
+            onCancel={closeShell.cancel}
+            onConfirm={closeShell.confirm}
           />
         </section>
         {/* Keep inactive views mounted so switching cells preserves unsaved edits. */}
@@ -631,20 +677,17 @@ export function GridSessionPane({
                   onRightRailTabChange={selectTab}
                   openPanels={workspace.openPanels ?? []}
                   onClosePanel={(tab) => {
-                    navigateWorkspace("", undefined, () =>
-                      setWorkspace((previous) => {
-                        const remaining =
-                          previous.openPanels?.filter((panel) => panel !== tab) ?? [];
-                        return {
-                          ...previous,
-                          openPanels: remaining,
-                          rightRailTab:
-                            previous.rightRailTab === tab
-                              ? (remaining.at(-1) ?? readInitialWorkspaceTab())
-                              : previous.rightRailTab,
-                        };
-                      }),
-                    );
+                    setWorkspace((previous) => {
+                      const remaining = previous.openPanels?.filter((panel) => panel !== tab) ?? [];
+                      return {
+                        ...previous,
+                        openPanels: remaining,
+                        rightRailTab:
+                          previous.rightRailTab === tab
+                            ? (remaining.at(-1) ?? readInitialWorkspaceTab())
+                            : previous.rightRailTab,
+                      };
+                    });
                   }}
                   showFilesPanel={showFiles}
                   showGithubTab={showFiles}
@@ -655,6 +698,8 @@ export function GridSessionPane({
                     (state.todos?.length ?? 0) > 0
                   }
                   showBrowserTab={supportsBrowser()}
+                  showChromeBrowser={isFeatureEnabled(serverInfo, "chrome_browser")}
+                  chromeBrowserPending={serverInfo === "loading"}
                   onReveal={onOpenWorkspace}
                   changedCount={changedCount}
                   subagentsWorking={childSessions.filter((child) => child.busy).length}
@@ -674,12 +719,9 @@ export function GridSessionPane({
                       ? (workspace.selectedTerminalKey ?? null)
                       : null
                   }
-                  closingTerminalKey={
-                    deleteTerminal.isPending && closingTerminal
-                      ? terminalTabKey(closingTerminal)
-                      : null
-                  }
-                  onCloseTerminal={setPendingClose}
+                  closingTerminalKeys={closingTerminalKeys}
+                  onCloseTerminal={(key, callbacks) => requestCloseTerminals([key], callbacks)}
+                  onCloseTerminals={requestCloseTerminals}
                   maximized={selected && workspacePanel.maximized}
                   permissionLevel={permissionLevel}
                   filesPanelSort={sort}

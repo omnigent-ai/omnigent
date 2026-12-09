@@ -11,8 +11,11 @@ from omnigent.server.feature_flags import (
     FEATURE_DEFINITIONS,
     FEATURES_ENV_VAR,
     Feature,
+    FeatureDefinition,
     FeatureFlags,
+    FeatureIntent,
     harness_install_enabled,
+    resolve_effective_features,
     resolve_feature_flags,
 )
 
@@ -28,6 +31,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.CLAUDE_OSC_STATUS,
             Feature.CODEX_PLAN_AT_LAUNCH,
             Feature.GRID_SESSIONS_DISPLAY_UI,
+            Feature.HOST_SAVED_INPUT_SCAN,
             Feature.PEER_SESSION_MESSAGING,
             Feature.PROJECT_KANBAN,
             Feature.PROJECT_REPOSITORY_CREATION,
@@ -35,7 +39,9 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SESSION_ORCHESTRATION,
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
+            Feature.SPACE_SHARING,
             Feature.USER_INBOX,
+            Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
         }
     )
@@ -49,15 +55,18 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_content_search": True,
         "grid_sessions_display_ui": True,
         "automations_v2": True,
+        "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
-        "workflows": False,
+        "workflows": True,
         "session_overview": False,
         "project_kanban": True,
+        "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
+        "spaces": False,
         "session_orchestration": True,
         "sibling_sessions": True,
         "codex_plan_at_launch": True,
@@ -65,6 +74,14 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_api_server_access": False,
         "floating_composer": False,
         "sidebar_saved_views": False,
+        "chrome_browser": False,
+        "floating_panes": False,
+        "shared_session_updates_socket": False,
+        "pull_requests_v2": False,
+        "pull_request_open_in_omnigent": False,
+        "factory": False,
+        "terminal_theme_colors": False,
+        "terminal_file_upload": False,
     }
 
 
@@ -80,6 +97,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
         "harness_install",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -87,8 +105,10 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -108,6 +128,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "automations_v2",
         "claude_osc_status",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -115,7 +136,9 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     ],
 )
@@ -129,6 +152,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -136,8 +160,10 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     } - {feature}
 
@@ -152,6 +178,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -159,12 +186,22 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
 
-@pytest.mark.parametrize("override", ["custom_agents_settings_ui", "-custom_agents_settings_ui"])
+@pytest.mark.parametrize(
+    "override",
+    [
+        "custom_agents_settings_ui",
+        "-custom_agents_settings_ui",
+        "gadgets",
+        "-gadgets",
+    ],
+)
 def test_retired_feature_is_ignored_with_warning(
     override: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -173,6 +210,13 @@ def test_retired_feature_is_ignored_with_warning(
 
     assert flags == resolve_feature_flags({FEATURES_ENV_VAR: "usage_page"})
     assert f"{override} has been retired" in caplog.text
+
+
+def test_retired_gadgets_flag_never_touches_spaces() -> None:
+    """The retired name's ``-gadgets`` kill switch doesn't disable ``spaces``."""
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "spaces,-gadgets"})
+
+    assert flags.enabled(Feature.SPACES)
 
 
 def test_removed_harness_install_variable_fails_with_migration_hint() -> None:
@@ -198,6 +242,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -205,7 +250,9 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -235,6 +282,47 @@ def test_workspace_sidebar_v2_is_an_opt_in_frontend_feature() -> None:
     assert flags.frontend_dict()["workspace_sidebar_v2"] is True
 
 
+def test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2() -> None:
+    # The new sidebar rolls out on its own; the new pull request page waits for its own flag.
+    assert resolve_feature_flags({}).frontend_dict()["pull_requests_v2"] is False
+    sidebar_only = resolve_feature_flags({FEATURES_ENV_VAR: "workspace_sidebar_v2"})
+    assert sidebar_only.frontend_dict()["pull_requests_v2"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "workspace_sidebar_v2,pull_requests_v2"})
+
+    assert flags.enabled(Feature.PULL_REQUESTS_V2)
+    assert flags.frontend_dict()["pull_requests_v2"] is True
+
+
+def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_THEME_COLORS)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_theme_colors"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_theme_colors"})
+
+    assert flags.enabled(Feature.TERMINAL_THEME_COLORS)
+    assert flags.frontend_dict()["terminal_theme_colors"] is True
+
+
+def test_terminal_file_upload_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_FILE_UPLOAD)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_file_upload"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_file_upload"})
+
+    assert flags.enabled(Feature.TERMINAL_FILE_UPLOAD)
+    assert flags.frontend_dict()["terminal_file_upload"] is True
+
+
+def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.SHARED_SESSION_UPDATES_SOCKET)
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "shared_session_updates_socket"})
+
+    assert flags.enabled(Feature.SHARED_SESSION_UPDATES_SOCKET)
+    assert flags.frontend_dict()["shared_session_updates_socket"] is True
+
+
 def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.SIDEBAR_SAVED_VIEWS)
 
@@ -244,10 +332,117 @@ def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
     assert flags.frontend_dict()["sidebar_saved_views"] is True
 
 
+@pytest.mark.parametrize(
+    ("override", "enabled", "intent", "page_sees_equal"),
+    [
+        ("", False, FeatureIntent.AUTOMATIC, True),
+        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC, True),
+        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, False),
+        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF, False),
+        ("floating_panes", True, FeatureIntent.ON, False),
+        ("floating_panes,-floating_panes", False, FeatureIntent.OFF, True),
+        ("-workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, True),
+        ("workspace_sidebar_v2,floating_panes", True, FeatureIntent.ON, True),
+    ],
+)
+def test_floating_panes_follows_workspace_sidebar_v2_unless_named(
+    override: str, enabled: bool, intent: FeatureIntent, page_sees_equal: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.FLOATING_PANES) is enabled
+    assert flags.frontend_dict()["floating_panes"] is enabled
+    assert flags.intent(Feature.FLOATING_PANES) is intent
+    # The page sees only resolved values: equal ones take a device's sidebar override, an
+    # explicit value equal to the sidebar's too; only a difference shows an explicit one.
+    page = flags.frontend_dict()
+    assert (page["floating_panes"] == page["workspace_sidebar_v2"]) is page_sees_equal
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("pull_requests_v2", True),
+        ("pull_requests_v2,-pull_request_open_in_omnigent", False),
+        ("pull_request_open_in_omnigent", True),
+    ],
+)
+def test_pull_request_open_in_omnigent_follows_pull_requests_v2_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.PULL_REQUEST_OPEN_IN_OMNIGENT) is enabled
+    assert flags.frontend_dict()["pull_request_open_in_omnigent"] is enabled
+
+
+def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
+    # The followed feature turning on by default carries Automatic along, but not an explicit off.
+    ramped = tuple(
+        dataclasses.replace(definition, default_enabled=True)
+        if definition.feature is Feature.WORKSPACE_SIDEBAR_V2
+        else definition
+        for definition in FEATURE_DEFINITIONS
+    )
+
+    assert Feature.FLOATING_PANES in resolve_effective_features(ramped, {})
+    assert Feature.FLOATING_PANES not in resolve_effective_features(
+        ramped, {Feature.FLOATING_PANES: FeatureIntent.OFF}
+    )
+    assert Feature.FLOATING_PANES not in resolve_effective_features(FEATURE_DEFINITIONS, {})
+
+
+def test_a_followed_feature_needs_a_definition_and_no_cycle() -> None:
+    def definition(feature: Feature, follows: Feature) -> FeatureDefinition:
+        return FeatureDefinition(
+            feature=feature,
+            description="",
+            owner="web",
+            review_by_release="0.0.0",
+            follows=follows,
+        )
+
+    with pytest.raises(ValueError, match="has no definition"):
+        resolve_effective_features((definition(Feature.FLOATING_PANES, Feature.CANVAS),), {})
+    cycle = (
+        definition(Feature.FLOATING_PANES, Feature.WORKSPACE_SIDEBAR_V2),
+        definition(Feature.WORKSPACE_SIDEBAR_V2, Feature.FLOATING_PANES),
+    )
+    with pytest.raises(ValueError, match="follows itself"):
+        resolve_effective_features(cycle, {})
+    # An explicit intent doesn't read what the feature follows, so it settles either case.
+    on = {Feature.FLOATING_PANES: FeatureIntent.ON}
+    missing = (definition(Feature.FLOATING_PANES, Feature.CANVAS),)
+    assert resolve_effective_features(missing, on) == {Feature.FLOATING_PANES}
+    off = {Feature.WORKSPACE_SIDEBAR_V2: FeatureIntent.OFF}
+    assert resolve_effective_features(cycle, off) == frozenset()
+
+
 def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: "sibling_sessions"})
     assert flags.enabled_features == resolve_feature_flags({}).enabled_features
     assert flags.frontend_dict()["sibling_sessions"] is True
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled", "intent"),
+    [
+        ("", False, FeatureIntent.AUTOMATIC),
+        ("factory", True, FeatureIntent.AUTOMATIC),
+        ("factory,-factory_digest_writes", False, FeatureIntent.OFF),
+        ("factory_digest_writes", True, FeatureIntent.ON),
+        ("factory,-factory", False, FeatureIntent.AUTOMATIC),
+    ],
+)
+def test_digest_writes_follow_factory_unless_explicitly_overridden(
+    override: str, enabled: bool, intent: FeatureIntent
+) -> None:
+    """The deployment policy keeps explicit intents distinct from inherited defaults."""
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+    assert flags.enabled(Feature.FACTORY_DIGEST_WRITES) is enabled
+    assert flags.intent(Feature.FACTORY_DIGEST_WRITES) is intent
+    assert "factory_digest_writes" not in flags.frontend_dict()
 
 
 @pytest.mark.parametrize(
@@ -311,6 +506,24 @@ def test_release_flags_have_lifecycle_metadata_and_expected_defaults() -> None:
     assert FeatureFlags().enabled_features == frozenset()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unknown_identity_flags_only_skip_provably_disabled_snapshots(enabled: bool) -> None:
+    snapshot = FeatureFlags(frozenset({Feature.FACTORY}) if enabled else frozenset())
+    assert snapshot.may_be_enabled(Feature.FACTORY) is enabled
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return enabled and user_id == "owner@example.test"
+
+    class AmbientFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return enabled
+
+    assert OwnerFlags().may_be_enabled(Feature.FACTORY)
+    assert not OwnerFlags().enabled_for(Feature.FACTORY, None)
+    assert AmbientFlags().may_be_enabled(Feature.FACTORY)
+
+
 @pytest.mark.parametrize("master", [False, True, lambda: False, lambda: True])
 @pytest.mark.parametrize(
     "claude,codex", [(False, False), (True, False), (False, True), (True, True)]
@@ -354,3 +567,10 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.MEMORY)
     assert resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).enabled(Feature.MEMORY)
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
+
+
+def test_space_sharing_is_on_by_default_and_backend_only() -> None:
+    assert resolve_feature_flags({}).enabled(Feature.SPACE_SHARING)
+    disabled = resolve_feature_flags({FEATURES_ENV_VAR: "-space_sharing"})
+    assert not disabled.enabled(Feature.SPACE_SHARING)
+    assert "space_sharing" not in disabled.frontend_dict()
