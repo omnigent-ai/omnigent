@@ -4258,7 +4258,7 @@ def _persist_databricks_org_id(server: str, org_id: str) -> None:
         raise exc from error
 
 
-def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False) -> None:
+def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False) -> bool:
     """Sign in (or fail with the login hint) for Databricks-fronted servers.
 
     Probes ``/v1/me`` with whatever credentials the auth chain can mint
@@ -4281,6 +4281,8 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
         emit the same fail-loud hint a headless invocation gets, even on a
         TTY. Lets callers (e.g. ``omnigent host --non-interactive``) keep
         their scripted, no-prompt behavior.
+    :returns: ``True`` when the server refused the current credential (or
+        none resolved) and this call replaced it, ``False`` otherwise.
     :raises click.ClickException: When the server is Databricks-fronted,
         no credentials resolve, and the login flow is suppressed (stdin is
         not a TTY or ``non_interactive`` is set) — or the login flow itself
@@ -4315,7 +4317,7 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
             ) from error
         # Unreachable / transient: let the connect path raise its own,
         # already-actionable error rather than failing the pre-flight.
-        return
+        return False
     if probe.status_code == 200:
         org_id = _verified_databricks_org_id(probe, org_id)
         if is_workspace_hosted_url(server):
@@ -4324,7 +4326,7 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
             # Bind the verified response, not a later read of the shared login file.
             pin_databricks_org_id(server, org_id)
         _remember_accepted_credential(server, headers.get("Authorization"))
-        return
+        return False
     # Neither later clients nor the recovery below may reuse what was refused.
     _forget_refused_credential(server)
     workspace_host = _databricks_workspace_login_target(server, probe)
@@ -4344,11 +4346,11 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
                         "Could not verify the workspace before starting its host. "
                         "Check your connection and retry."
                     ) from error
-                return
+                return False
             workspace_host = _databricks_workspace_login_target(server, unauthed_probe)
         credential_rejected = workspace_host is not None and "Authorization" in headers
     if workspace_host is None:
-        return
+        return False
     _forget_remembered_profile(workspace_host)
     auth_info = _databricks_workspace_auth_info(workspace_host, org_id)
     if auth_info is not None:
@@ -4363,7 +4365,7 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
             if is_workspace_hosted_url(server):
                 pin_databricks_org_id(server, org_id)
             _keep_verified_workspace_auth(server, workspace_host, auth_info)
-            return
+            return True
     # User-facing: show the display form (the workspace /omnigent URL, with
     # ?o= when known), not the internal API mount; it round-trips through
     # `omnigent login` back to the same API base.
@@ -4387,6 +4389,30 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
         workspace_host,
         org_id=pinned_databricks_org_id(server) or _org_id_from_url(server),
     )
+    return True
+
+
+def _restart_daemon_started_before_sign_in(server: str, *, launch_started_at: float) -> None:
+    """Replace this launch's host daemon if it cannot connect after sign-in renewed the credential.
+
+    The daemon starts while the sign-in pre-flight runs. A fresh daemon stops
+    after a few refused dials, so one that dialed with the refused credential
+    may already have exited, or exit before its next dial picks up the new one.
+
+    :param server: Remote server base URL, e.g. ``"https://app.example.com"``.
+    :param launch_started_at: ``time.time()`` when this launch started its
+        daemon; older and foreground daemons are reused as-is.
+    """
+    record = _find_daemon_record(_normalize_daemon_target(server))
+    if (
+        record is not None
+        and record.log_path is not None
+        and record.started_at >= int(launch_started_at)
+        and _daemon_owner_is_live(record)
+        and not _daemon_tunnel_recovers(record)
+    ):
+        _terminate_host_unit(record, reason="it started before sign-in renewed the credential")
+    _ensure_host_daemon(server)
 
 
 def _ensure_backend(server: str | None) -> str:
@@ -4433,6 +4459,7 @@ def _ensure_backend(server: str | None) -> str:
             else:
                 # A known selector is already pinned by URL resolution. Keep
                 # token minting and the auth probe hidden under daemon startup.
+                launch_started_at = time.time()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                     auth_context = contextvars.copy_context()
                     daemon_context = contextvars.copy_context()
@@ -4440,8 +4467,12 @@ def _ensure_backend(server: str | None) -> str:
                         auth_context.run, _ensure_databricks_server_auth, server
                     )
                     daemon_future = pool.submit(daemon_context.run, _ensure_host_daemon, server)
-                    auth_future.result()
+                    credential_renewed = auth_future.result()
                     daemon_future.result()
+                if credential_renewed:
+                    _restart_daemon_started_before_sign_in(
+                        server, launch_started_at=launch_started_at
+                    )
         return server
     # Local mode: the daemon spawns (or reuses) a persistent local Omnigent server.
     # On a cold start this is the longest silent gap between the user pressing

@@ -3263,7 +3263,7 @@ def _patch_auth_preflight(
 
 
 def test_ensure_backend_databricks_preflight_runs_login_on_tty(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """An unauthenticated Databricks-fronted server triggers the login flow.
 
@@ -3271,6 +3271,7 @@ def test_ensure_backend_databricks_preflight_runs_login_on_tty(
     with an opaque "non-JSON response (status=302)" traceback.
     """
     login_calls = _patch_auth_preflight(monkeypatch, probe_status=302, tty=True)
+    monkeypatch.setattr(cli, "_HOST_PID_PATH", tmp_path / "host.pid")
     monkeypatch.setattr(cli, "_ensure_host_daemon", lambda server: False)
 
     result = _ensure_backend("https://myapp-1234.aws.databricksapps.com/")
@@ -3303,12 +3304,133 @@ def test_ensure_backend_databricks_preflight_skips_when_authenticated(
 ) -> None:
     """A 200 probe (valid creds / header mode) never invokes login."""
     login_calls = _patch_auth_preflight(monkeypatch, probe_status=200, tty=True)
-    monkeypatch.setattr(cli, "_ensure_host_daemon", lambda server: False)
+    daemon_calls: list[str | None] = []
+    monkeypatch.setattr(cli, "_ensure_host_daemon", lambda server: daemon_calls.append(server))
 
     result = _ensure_backend("https://myapp-1234.aws.databricksapps.com")
 
     assert login_calls == []
     assert result == "https://myapp-1234.aws.databricksapps.com"
+    assert daemon_calls == [result]
+
+
+_SIGN_IN_APP_SERVER = "https://app.example.com"
+
+
+def _patch_daemon_lifecycle_during_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    captured: dict[str, object],
+    *,
+    daemon_exits_during_sign_in: bool,
+) -> list[str]:
+    """Script a Databricks Apps launch whose sign-in renews the refused credential.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temp dir for the daemon registry.
+    :param captured: Dict the daemon spawn stub records into.
+    :param daemon_exits_during_sign_in: Whether the daemon this launch spawned
+        exits while the user signs in, as a fresh daemon does after a few
+        refused dials.
+    :returns: Reasons passed to ``_terminate_host_unit``.
+    """
+    _patch_auth_preflight(monkeypatch, probe_status=302, tty=True)
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    spawn_stub = cli.subprocess.Popen
+    daemon_spawned = threading.Event()
+
+    def _spawn_with_distinct_pid(args: list[str], **kwargs: Any) -> _Proc:
+        proc = spawn_stub(args, **kwargs)
+        calls = captured["calls"]
+        assert isinstance(calls, list)
+        proc.pid = 7000 + len(calls)
+        daemon_spawned.set()
+        return proc
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _spawn_with_distinct_pid)
+    exited: set[int] = set()
+    monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: cli._pid_alive(record.pid))
+    monkeypatch.setattr(cli, "_pid_alive", lambda pid: pid not in exited)
+    monkeypatch.setattr(cli, "_daemon_tunnel_recovers", lambda record, **_kw: False)
+    torn_down: list[str] = []
+
+    def _terminate(record: cli._HostDaemonRecord, *, reason: str) -> None:
+        torn_down.append(reason)
+        exited.add(record.pid)
+
+    monkeypatch.setattr(cli, "_terminate_host_unit", _terminate)
+
+    def _sign_in(server: str, workspace_host: str, org_id: str | None = None) -> None:
+        if daemon_exits_during_sign_in and daemon_spawned.wait(timeout=10):
+            exited.add(7001)
+
+    monkeypatch.setattr(cli, "_databricks_login", _sign_in)
+    return torn_down
+
+
+@pytest.mark.parametrize(
+    ("daemon_exits_during_sign_in", "expected_teardowns"),
+    [
+        pytest.param(True, [], id="daemon-exited"),
+        pytest.param(
+            False, ["it started before sign-in renewed the credential"], id="daemon-offline"
+        ),
+    ],
+)
+def test_ensure_backend_replaces_daemon_started_before_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    daemon_exits_during_sign_in: bool,
+    expected_teardowns: list[str],
+) -> None:
+    """A daemon that dialed with the refused credential is replaced after sign-in.
+
+    Otherwise the launch waits for a host that never connects, even though
+    sign-in succeeded, and only a rerun recovers.
+    """
+    captured: dict[str, object] = {}
+    torn_down = _patch_daemon_lifecycle_during_sign_in(
+        monkeypatch,
+        tmp_path,
+        captured,
+        daemon_exits_during_sign_in=daemon_exits_during_sign_in,
+    )
+
+    _ensure_backend(_SIGN_IN_APP_SERVER)
+
+    calls = captured["calls"]
+    assert isinstance(calls, list)
+    assert [proc.pid for proc in calls] == [7001, 7002]
+    assert torn_down == expected_teardowns
+    record = cli._find_daemon_record(_SIGN_IN_APP_SERVER)
+    assert record is not None and record.pid == 7002
+
+
+def test_ensure_backend_reuses_older_daemon_after_sign_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A daemon from an earlier launch keeps its sessions when sign-in renews the credential.
+
+    An established daemon retries refused dials and picks up the new credential.
+    """
+    captured: dict[str, object] = {}
+    torn_down = _patch_daemon_lifecycle_during_sign_in(
+        monkeypatch, tmp_path, captured, daemon_exits_during_sign_in=False
+    )
+    _write_daemon_registry_record(
+        tmp_path,
+        pid=4242,
+        target=_SIGN_IN_APP_SERVER,
+        mode="server",
+        server_url=_SIGN_IN_APP_SERVER,
+        log_path=str(tmp_path / "daemon.log"),
+        config_sig=cli.server_config_signature(include_features=False),
+    )
+
+    _ensure_backend(_SIGN_IN_APP_SERVER)
+
+    assert "calls" not in captured
+    assert torn_down == []
 
 
 @pytest.mark.parametrize("refresh_credentials", [False, True])
@@ -3563,7 +3685,7 @@ def test_databricks_preflight_silent_sdk_refresh_skips_login(
 
     monkeypatch.setattr("omnigent.cli_auth.store_databricks_auth", _store)
 
-    cli._ensure_databricks_server_auth(_HOST_DATABRICKS_SERVER, non_interactive=True)
+    assert cli._ensure_databricks_server_auth(_HOST_DATABRICKS_SERVER, non_interactive=True)
 
     assert requests[1]["headers"] == {
         "Authorization": "Bearer fresh-token",
