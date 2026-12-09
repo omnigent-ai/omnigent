@@ -226,19 +226,22 @@ describe("a conversation comment's ⋯ menu", () => {
 });
 
 describe("the comment's time", () => {
+  // Found by its element, since its text turns from an age into a date as the fixture ages.
+  const commentTime = () => document.querySelector("time")!;
+
   it("links to the comment, so the browser's Copy Link and new-tab clicks work on it", () => {
     render(<Conversation />, { wrapper: Wrapper });
-    const link = screen.getByRole("link", { name: /ago|just now/ });
+    const link = commentTime().closest("a")!;
+    expect(link).toHaveRole("link");
     expect(link).toHaveAttribute("href", COMMENT_URL);
     expect(link).toHaveAttribute("target", "_blank");
-    expect(link.querySelector("time")).not.toBeNull();
   });
 
   // jsdom isn't a Mac, so the command-click is Ctrl-click there.
   it("opens the comment on a plain click or a Ctrl-click, as Open in browser does", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     render(<Conversation />, { wrapper: Wrapper });
-    const link = screen.getByRole("link", { name: /ago|just now/ });
+    const link = commentTime().closest("a")!;
     expect(fireEvent.click(link)).toBe(false);
     expect(open).toHaveBeenCalledTimes(1);
     expect(open).toHaveBeenLastCalledWith(COMMENT_URL, "_blank", "noopener,noreferrer");
@@ -252,8 +255,7 @@ describe("the comment's time", () => {
   it("is plain text for a comment with no link of its own", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     render(<Conversation comment={{ ...COMMENT, url: PR_URL }} />, { wrapper: Wrapper });
-    expect(screen.queryByRole("link", { name: /ago|just now/ })).toBeNull();
-    const time = document.querySelector("time")!;
+    const time = commentTime();
     expect(time.closest("a")).toBeNull();
     fireEvent.click(time);
     fireEvent.click(time, { ctrlKey: true });
