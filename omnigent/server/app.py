@@ -6017,6 +6017,7 @@ def create_app(
             _ensure_runner_relay,
             _publish_runner_recovered_status,
             _publish_sandbox_status,
+            _resync_settled_idle_status,
             prefetch_session_routing_catalogs,
         )
 
@@ -6270,6 +6271,9 @@ def create_app(
                                 init_trigger="runner_connect",
                             ),
                         )
+                        if reason == "idle":
+                            # Settle a tab still waiting on a send the old runner never started.
+                            _resync_settled_idle_status(conv.id)
                     if initialize_runtime:
                         response = await runner_session_initializer.initialize(
                             conv,

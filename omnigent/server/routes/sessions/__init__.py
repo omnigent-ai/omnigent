@@ -673,6 +673,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _relay_runner_stream as _relay_runner_stream,
     _relinquish_session_live_state as _relinquish_session_live_state,
     _resolve_elicitation as _resolve_elicitation,
+    _resync_settled_idle_status as _resync_settled_idle_status,
     _runner_live_on_another_replica_from_conversations as _runner_live_on_another_replica_from_conversations,
     _run_managed_launch as _run_managed_launch,
     _run_managed_wake as _run_managed_wake,
