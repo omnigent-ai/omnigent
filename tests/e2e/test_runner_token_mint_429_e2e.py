@@ -1,15 +1,10 @@
-"""E2E regression: a rate-limited runner token mint must not fail a new session's first turn.
+"""E2E: a host-launched runner completes its first turn after its token mint is rate limited.
 
 A host-launched runner authenticates its server callbacks with a short-lived
 owner token minted from ``POST /v1/runners/{id}/token``. When the server (or a
-proxy in front of it) rate-limits that endpoint with HTTP 429, the runner must
-wait the limit out: honor ``Retry-After`` when present, back off otherwise, and
-deliver the session's first message once the limit lifts.
-
-The reported failure: the runner treated the 429 as "no token", failed every
-server request at once ("Could not load the agent spec (RequestError)"), re-sent
-the mint on each request (about nine times in half a second, ignoring
-``Retry-After``), and the session's first turn failed for good.
+proxy in front of it) rate-limits that endpoint with HTTP 429, the runner waits
+the limit out, retrying the mint no sooner than ``Retry-After``, and delivers
+the session's first message once the limit lifts.
 
 The test puts a real TCP proxy in front of the e2e ``live_server`` and connects
 a real host daemon through it, so the host and every runner it launches reach
@@ -54,9 +49,7 @@ from tests.e2e.helpers import final_assistant_text
 # How long the mint stays rate limited, counted from the first limited mint.
 # Long enough that a runner which honors the limit must retry several times.
 _LIMIT_WINDOW_S = 10.0
-
-# Without Retry-After, clients back off from about 1 s; retrying a 429 sooner is hammering.
-_MIN_RETRY_GAP_WITHOUT_HINT_S = 0.25
+_RETRY_AFTER_S = 3
 
 _MINT_ROUTE = re.compile(r"/v1/runners/(?P<runner_id>[^/?\s]+)/token")
 
@@ -75,28 +68,20 @@ class _MintAttempt:
     limited: bool
 
 
-def _rate_limited_response(retry_after_s: int | None) -> bytes:
-    """Build the proxy's 429 answer, with or without ``Retry-After``."""
-    if retry_after_s is None:
-        headers, body = b"", b"rate limited"
-    else:
-        headers = f"retry-after: {retry_after_s}\r\n".encode()
-        body = json.dumps(
-            {
-                "error": {
-                    "code": "rate_limited",
-                    "message": f"Too many requests for runner_token; retry in {retry_after_s} s.",
-                    "limit": {
-                        "name": "runner_token",
-                        "scope": "user",
-                        "retry_after_s": retry_after_s,
-                    },
-                }
+def _rate_limited_response(retry_after_s: int) -> bytes:
+    """Build the proxy's 429 answer, in the server's rate-limit error shape."""
+    body = json.dumps(
+        {
+            "error": {
+                "code": "rate_limited",
+                "message": f"Too many requests for runner_token; retry in {retry_after_s} s.",
+                "limit": {"name": "runner_token", "scope": "user", "retry_after_s": retry_after_s},
             }
-        ).encode()
+        }
+    ).encode()
     return (
         b"HTTP/1.1 429 Too Many Requests\r\n"
-        + headers
+        + f"retry-after: {retry_after_s}\r\n".encode()
         + b"content-type: application/json\r\n"
         + f"content-length: {len(body)}\r\n".encode()
         + b"connection: close\r\n\r\n"
@@ -118,7 +103,7 @@ class _MintLimitingProxy:
         backend_host: str,
         backend_port: int,
         *,
-        retry_after_s: int | None,
+        retry_after_s: int,
         window_s: float,
     ) -> None:
         self._backend = (backend_host, backend_port)
@@ -250,30 +235,25 @@ def _runner_log_tail(host_home: Path) -> str:
 
 
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("retry_after_s", [3, None], ids=["retry-after-3s", "no-retry-after"])
 def test_rate_limited_token_mint_does_not_fail_first_turn(
     live_server: str,
     http_client: httpx.Client,
     tmp_path: Path,
     mock_llm_server_url: str,
-    retry_after_s: int | None,
 ) -> None:
-    """A new session's first message completes after a mint rate limit lifts.
+    """A new session's first message completes, with no resend, after a mint rate limit lifts.
 
-    Journey: a host behind a proxy launches a runner for a new session while
-    the proxy rate-limits the runner token mint. Expected: the runner retries
-    the mint no sooner than ``Retry-After`` (or with backoff when there is no
-    hint), and the user's first message completes once the limit lifts, with
-    no resend. Actual (bug): the turn fails in under a second with
-    ``spec_resolver_failed``, after the runner re-sent the mint about nine
-    times in half a second.
+    A host behind the proxy launches a runner for a new session while the proxy
+    rate-limits the runner token mint. The runner retries the mint no sooner
+    than ``Retry-After``, and the session's first message completes once the
+    limit lifts. Hintless backoff timing is covered by the runner unit tests.
     """
     marker = f"MINT_429_FIRST_TURN_OK_{uuid.uuid4().hex}"
     configure_mock_llm(mock_llm_server_url, [{"text": marker}], match=marker)
     parsed = urlparse(live_server)
     assert parsed.hostname is not None and parsed.port is not None
     proxy = _MintLimitingProxy(
-        parsed.hostname, parsed.port, retry_after_s=retry_after_s, window_s=_LIMIT_WINDOW_S
+        parsed.hostname, parsed.port, retry_after_s=_RETRY_AFTER_S, window_s=_LIMIT_WINDOW_S
     )
     host_root = tmp_path / "host"
     try:
@@ -332,16 +312,16 @@ def test_rate_limited_token_mint_does_not_fail_first_turn(
             f"the first turn did not complete on its own after the mint limit lifted: "
             f"status={body['status']!r}, reply={reply!r}"
         )
-    # Each 429 retry must wait for Retry-After, or back off when there is no hint.
+    # Each 429 retry must wait for Retry-After.
     retry_gaps = [
         later.at - earlier.at for earlier, later in itertools.pairwise(attempts) if earlier.limited
     ]
-    min_gap = 0.9 * retry_after_s if retry_after_s is not None else _MIN_RETRY_GAP_WITHOUT_HINT_S
+    min_gap = 0.9 * _RETRY_AFTER_S
     if not retry_gaps:
         failures.append("the runner never retried the mint after its 429")
     elif min(retry_gaps) < min_gap:
         failures.append(
             f"the runner retried a 429 mint after {min(retry_gaps):.2f}s; expected at least "
-            f"{min_gap:.2f}s (Retry-After: {retry_after_s})"
+            f"{min_gap:.2f}s (Retry-After: {_RETRY_AFTER_S})"
         )
     assert not failures, "\n".join(failures) + diagnostics

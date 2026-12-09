@@ -1337,8 +1337,8 @@ def _rate_limited_mint(mint_url: str, retry_after: str | None = None) -> httpx.H
 
 @pytest.mark.parametrize(
     ("retry_after", "minimum_wait_s"),
-    [("3", 3.0), (None, 1.0), ("300", 120.0)],
-    ids=["retry-after", "no-hint", "hint-over-cap"],
+    [("3", 3.0), (None, 1.0), ("300", 300.0)],
+    ids=["retry-after", "no-hint", "hint-over-backoff-cap"],
 )
 def test_managed_mint_factory_waits_out_a_rate_limited_mint(
     monkeypatch: pytest.MonkeyPatch,
@@ -1349,8 +1349,8 @@ def test_managed_mint_factory_waits_out_a_rate_limited_mint(
 
     A rate limit is neither a refusal nor an auth failure, so nothing latches.
     Until the retry time the factory sends no mint, and callbacks fail fast
-    with the time left instead of re-minting on every request. A hint past
-    the cap waits the cap.
+    with the time left instead of re-minting on every request. A hint longer
+    than the backoff cap is honored in full.
 
     :param monkeypatch: Pytest patch fixture for the mint and the clock.
     :param retry_after: The 429's ``Retry-After`` header, if any.
@@ -1442,6 +1442,40 @@ def test_managed_mint_factory_rate_limit_backoff_resets_only_after_a_mint(
     limited = factory.rate_limit()
     assert limited is not None and 1.0 <= limited[0] <= 2.0 and limited[1] == 0.0
     assert outcomes == []
+
+
+def test_managed_mint_factory_serves_cached_token_while_rate_limited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rate-limited refresh keeps serving the still-valid token, without re-minting.
+
+    :param monkeypatch: Pytest patch fixture for the mint and the clock.
+    :returns: None.
+    """
+    clock = _SettableMonotonicTime()
+    monkeypatch.setattr("omnigent.runner._entry.time", clock)
+    calls: list[int] = []
+
+    def _mint_then_limited(
+        mint_url: str, server_url: str, binding_token: str, **_kw: object
+    ) -> tuple[str, float]:
+        """Mint a token inside the refresh skew, then rate-limit the refresh."""
+        calls.append(1)
+        if len(calls) == 1:
+            return "jwt-1", time.time() + 250
+        raise _rate_limited_mint(mint_url, "30")
+
+    monkeypatch.setattr("omnigent.runner._entry._mint_managed_owner_token", _mint_then_limited)
+    factory = _ManagedMintTokenFactory(
+        "https://s.example.com/v1/runners/r/token", "https://s.example.com", "btok"
+    )
+
+    assert factory() == "jwt-1"
+    assert factory() == "jwt-1"
+    assert factory.rate_limit() is not None
+    clock.monotonic_s += 10
+    assert factory() == "jwt-1"
+    assert len(calls) == 2
 
 
 class _RateLimitedMintFactory:
