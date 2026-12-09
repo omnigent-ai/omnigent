@@ -839,13 +839,16 @@ class ManagedStartupInputs:
                     return
                 busy = False
                 try:
+                    housekeeping_enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
                     ids = await asyncio.to_thread(
                         self.conversations.list_host_conversation_ids, host_id, after=after
                     )
                     for session_id in ids:
                         if self.hosts.get(host_id) is not connection:
                             return
-                        busy |= await self._recover_session(app, session_id, connection)
+                        busy |= await self._recover_session(
+                            app, session_id, connection, housekeeping_enabled=housekeeping_enabled
+                        )
                     after = ids[-1] if len(ids) == 32 else None
                     delay = 0.25 if busy or after else min(delay * 2, 30.0)
                 except Exception:
@@ -1065,7 +1068,12 @@ class ManagedStartupInputs:
                 self._drains.pop(key, None)
 
     async def _recover_session(
-        self, app: Any, session_id: str, connection: HostConnection
+        self,
+        app: Any,
+        session_id: str,
+        connection: HostConnection,
+        *,
+        housekeeping_enabled: bool | None = None,
     ) -> bool:
         """Advance one session's startup here; return whether work is in flight."""
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
@@ -1082,7 +1090,7 @@ class ManagedStartupInputs:
         if state == "failed":
             return False
         if state != "cancelled":
-            await self._housekeeping(app, session_id)
+            await self._housekeeping(app, session_id, enabled=housekeeping_enabled)
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         if state == "cancelled":
             interrupted = [item for item in items if item.status == "incomplete"]
@@ -1333,9 +1341,12 @@ class ManagedStartupInputs:
         retry = self._closed_retries.get(key)
         return 0.0 if retry is None else max(retry[0] - time.monotonic(), 0.0)
 
-    async def _housekeeping(self, app: Any, session_id: str, *, probe_count: bool = False) -> bool:
-        features = getattr(app.state, "feature_flags", None)
-        if features is None or not features.enabled(Feature.SAVED_MESSAGE_DELIVERY):
+    async def _housekeeping(
+        self, app: Any, session_id: str, *, probe_count: bool = False, enabled: bool | None = None
+    ) -> bool:
+        if enabled is None:
+            enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
+        if not enabled:
             return False
         try:
             if (

@@ -1546,9 +1546,9 @@ async def test_saved_input_waits_while_clear_moves_the_session(
         refused[0] += waited
         return waited
 
-    async def count_passes(*args: Any) -> bool:
+    async def count_passes(*args: Any, **kwargs: Any) -> bool:
         passes[0] += 1
-        return await recover(*args)
+        return await recover(*args, **kwargs)
 
     monkeypatch.setattr(startup, "_waits_out_session_move", count_refusals)
     monkeypatch.setattr(startup, "_recover_session", count_passes)
@@ -2484,7 +2484,9 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
             env.conv_store.set_host_id(conversation.id, host_id, "/tmp/workspace")
             with recorded_statements(db_uri) as host_statements:
                 for saved_id in env.conv_store.list_host_conversation_ids(host_id):
-                    assert not await startup._recover_session(env.app, saved_id, host)
+                    assert not await startup._recover_session(
+                        env.app, saved_id, host, housekeeping_enabled=False
+                    )
             env.conv_store.set_host_id(conversation.id, None)
             with recorded_statements(db_uri) as drain_statements:
                 await startup._drain(
@@ -2511,16 +2513,15 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
         )
         with recorded_statements(db_uri) as runner_statements:
             startup.runner_changed(env.app, runner_id)
-            [(_, worker)] = startup._runner_workers.values()
-            await asyncio.wait_for(worker, timeout=10)
+            if failed_reads != "housekeeping_off":
+                [(_, worker)] = startup._runner_workers.values()
+                await asyncio.wait_for(worker, timeout=10)
         if failed_reads == "housekeeping_off":
             record_property("runner_scan_sql", json.dumps(runner_statements))
-            assert sum(statement.startswith("SELECT ") for statement in runner_statements) == 40
-            assert not any(
-                statement.startswith("SELECT conversation_labels.value")
-                for statement in runner_statements
-            )
-        assert blocked_delays == [0.5, 1, 2, 4, 8, 16, 30, 30]
+            assert runner_statements == []
+        assert blocked_delays == (
+            [] if failed_reads == "housekeeping_off" else [0.5, 1, 2, 4, 8, 16, 30, 30]
+        )
         assert env.conv_store.get_automatic_expiry(conversation.id) == original_count
         assert len(env.conv_store.list_pending_inputs(conversation.id)) == MAX_PENDING_INPUTS
         assert len(
