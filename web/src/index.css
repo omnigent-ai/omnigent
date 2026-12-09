@@ -91,6 +91,7 @@
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
   --color-warning: var(--warning);
   /* Matched text that finders make prominent, readable on popovers and their active row. */
   --color-search-match: var(--search-match-foreground);
@@ -275,7 +276,9 @@
   --destructive-foreground: #fff;
   /* success/warning/info repointed onto the named status hues below so
      * the ~45 existing badges/indicators adopt the brand status palette. */
-  --success: #2ea65c;
+  /* Near the PR pills' green-700, dark enough for text on white and on its own 15% tint. */
+  --success: #147739;
+  --success-foreground: #fff;
   --warning: #d4972a;
   --info: #3b8ff5;
   /* Added and removed lines in diffs: their own role, separate from status text. The line
@@ -369,6 +372,8 @@
   /* success/warning/info repointed onto the status hues below, mirroring
      * light mode so dark mode doesn't carry a second green/yellow/blue. */
   --success: #2ea65c;
+  /* Text on a success fill, as dark mode already draws it. */
+  --success-foreground: var(--foreground);
   --warning: #d4972a;
   --info: #3b8ff5;
   --diff-addition-color: #2ea65c;
