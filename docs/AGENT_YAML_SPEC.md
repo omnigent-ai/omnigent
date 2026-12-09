@@ -1213,10 +1213,15 @@ tools:
 On first use Omnigent opens a browser to sign in (authorization code with
 PKCE), stores the tokens in the OS keychain, and refreshes them when they
 expire. The URL must be `https://` (plain `http://` is allowed only for
-`localhost`, `127.0.0.0/8` or `::1`), and an `Authorization` header can't be
-set alongside it. Sign-in needs a browser on the machine running the MCP
-connection; where none can be opened (a remote or headless server), the
+`localhost`, `127.0.0.0/8` or `::1`), and so must every sign-in and token
+endpoint the server's OAuth metadata points to. An `Authorization` header
+can't be set alongside it. Sign-in needs a browser on the machine running the
+MCP connection; where none can be opened (a remote or headless server), the
 connection fails with an error instead of waiting.
+
+The MCP connection runs on the session owner's host, so it uses the owner's
+sign-in. Collaborators who post in a shared session use the owner's access,
+as they do with a static `Authorization` header.
 
 ### Python function tool
 
