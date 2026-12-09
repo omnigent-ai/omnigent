@@ -957,11 +957,16 @@ class ManagedStartupInputs:
                     # Full pages alone must not reset the backoff for an idle host.
                     idle_delay = 0.25 if scan_busy else min(idle_delay * 2, 30.0)
                     scan_busy = False
+                woken = False
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(
                         wake.wait(), timeout=0.25 if after is not None else idle_delay
                     )
+                    woken = True
                 wake.clear()
+                if woken and after is not None:
+                    # The wake may be for a session on a page this scan already passed.
+                    scan_busy = True
 
         task = asyncio.create_task(serve(), name=f"startup-inputs-{host_id}")
         self._workers[key] = (connection, task, wake)

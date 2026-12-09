@@ -2624,15 +2624,29 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
 
 
 @pytest.mark.parametrize(
-    ("session_count", "busy_page"),
-    [(33, None), (33, "first"), (5, None)],
-    ids=["idle_two_pages", "busy_first_page", "idle_one_page"],
+    ("session_count", "scenario"),
+    [
+        (33, "idle"),
+        (32, "idle"),
+        (5, "idle"),
+        (33, "busy_first_page"),
+        (33, "wake_between_pages"),
+        (33, "failed_reads"),
+    ],
+    ids=[
+        "idle_two_pages",
+        "idle_one_full_page",
+        "idle_one_page",
+        "busy_first_page",
+        "wake_between_pages",
+        "failed_reads",
+    ],
 )
 async def test_host_recovery_backs_off_per_scan_not_per_page(
     startup_env: _Env,
     monkeypatch: pytest.MonkeyPatch,
     session_count: int,
-    busy_page: str | None,
+    scenario: str,
 ) -> None:
     from types import SimpleNamespace
 
@@ -2646,28 +2660,42 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     hosts.get.return_value = connection
     session_ids = [f"{index:032x}" for index in range(session_count)]
     first_page = session_ids[:32]
+    # Work appears in the scan after the idle wait has reached its 30 s cap.
+    active_scan = 7
     completed_scans = 0
+    between_pages = False
     timeouts: list[float] = []
 
     def read_page(requested_host: str, *, after: str | None) -> list[str]:
-        nonlocal completed_scans
+        nonlocal completed_scans, between_pages
         assert requested_host == host_id
+        if scenario == "failed_reads":
+            completed_scans += 1
+            raise RuntimeError("temporarily unavailable")
         page = first_page if after is None else session_ids[32:]
         if after is not None:
             assert after == first_page[-1]
-        if len(page) < 32:
+        between_pages = len(page) == 32
+        if not between_pages:
             completed_scans += 1
         return page
 
     async def recover(_app: Any, session_id: str, _connection: Any, **_: Any) -> bool:
-        # Only the first scan finds work, and only on its first page.
-        return busy_page == "first" and completed_scans == 0 and session_id == first_page[0]
+        # Only a session on the first page of the active scan has work.
+        return (
+            scenario == "busy_first_page"
+            and completed_scans == active_scan
+            and session_id == first_page[0]
+        )
 
     async def wait_for(awaitable: Any, *, timeout: float) -> None:
         awaitable.close()
         timeouts.append(timeout)
         if completed_scans == 8:
             hosts.get.return_value = None
+        if scenario == "wake_between_pages" and completed_scans == active_scan and between_pages:
+            # An input queued for a first-page session wakes the gap between pages.
+            return
         raise TimeoutError
 
     monkeypatch.setattr(startup_inputs, "_feature_enabled", lambda *_: True)
@@ -2682,10 +2710,12 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     await asyncio.wait_for(worker, timeout=5)
 
     idle_delays = [0.5, 1, 2, 4, 8, 16, 30, 30]
-    if busy_page:
-        idle_delays = [0.25, 0.5, 1, 2, 4, 8, 16, 30]
+    if scenario in ("busy_first_page", "wake_between_pages"):
+        # The active scan revisits soon, even though its last page found nothing.
+        idle_delays[active_scan] = 0.25
     # A scan that spans two pages waits a short fixed gap between them.
-    per_scan = [[0.25, idle] if session_count > 32 else [idle] for idle in idle_delays]
+    spans_two_pages = session_count >= 32 and scenario != "failed_reads"
+    per_scan = [[0.25, idle] if spans_two_pages else [idle] for idle in idle_delays]
     assert timeouts == [timeout for scan in per_scan for timeout in scan]
     assert not startup._workers
 
