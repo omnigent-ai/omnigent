@@ -69,7 +69,7 @@ def test_guarded_cel_policy_accepted(shape: str) -> None:
 
 @pytest.mark.parametrize(
     ("shape", "match"),
-    [("directory", "block_rm"), ("single_file_handler", "compile error")],
+    [("directory", "block_rm"), ("single_file_handler", "block_rm")],
 )
 def test_syntax_error_rejected(shape: str, match: str) -> None:
     # The single-file loader compiles while parsing, before the policy check runs.
@@ -136,3 +136,44 @@ def test_malformed_cel_arguments_are_invalid_input_not_server_errors(arguments: 
         validate_agent_bundle(_directory_bundle(arguments), validate_policy_params=True)
     assert raised.value.code == ErrorCode.INVALID_INPUT
     assert "block_rm" in str(raised.value)
+
+
+def _single_file_handler_bundle(factory_params: object) -> bytes:
+    config = {
+        "name": "review_agent",
+        "prompt": "hello",
+        "executor": {"harness": "claude-sdk"},
+        "policies": {
+            "block_rm": {"type": "function", "handler": _CEL, "factory_params": factory_params}
+        },
+    }
+    return _make_bundle_bytes({"agent.yaml": yaml.safe_dump(config)})
+
+
+@pytest.mark.parametrize(
+    "factory_params",
+    [{}, {1: "x", "other": "y"}, {"expression": GUARDED, 2: "x"}],
+    ids=["empty", "mixed-key-types", "int-key"],
+)
+def test_malformed_single_file_handler_arguments_name_the_policy(factory_params: object) -> None:
+    with pytest.raises(OmnigentError) as raised:
+        validate_agent_bundle(
+            _single_file_handler_bundle(factory_params), validate_policy_params=True
+        )
+    assert raised.value.code == ErrorCode.INVALID_INPUT
+    assert "block_rm" in str(raised.value)
+
+
+@pytest.mark.parametrize("exc", [TypeError("secret detail"), ValueError("secret detail")])
+def test_unexpected_validator_error_is_named_and_not_echoed(
+    exc: Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(handler: str, params: object) -> str | None:
+        raise exc
+
+    monkeypatch.setattr("omnigent.policies.registry.validate_factory_params", boom)
+    with pytest.raises(OmnigentError) as raised:
+        validate_agent_bundle(cel_bundle(GUARDED), validate_policy_params=True)
+    assert raised.value.code == ErrorCode.INVALID_INPUT
+    assert "block_rm" in str(raised.value)
+    assert "secret detail" not in str(raised.value)
