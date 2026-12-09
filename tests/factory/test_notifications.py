@@ -1931,14 +1931,13 @@ async def test_background_recovery_reads_nothing_while_disabled(
 async def test_outbox_election_statement_budget(
     board: _Board,
     db_uri: str,
-    tmp_path,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     digests: bool,
     scans: int,
     state: str,
 ) -> None:
-    # Real engines catch hidden loser/off reads and preserve delivery when beta cannot open.
+    # Real engines catch hidden loser/off reads and preserve delivery when lease SQL fails.
     clock = FakeClock()
     ready = state != "not-ready"
     election_features = resolve_feature_flags(
@@ -1959,12 +1958,13 @@ async def test_outbox_election_statement_budget(
         db_uri,
         gate=lambda _: True,
         clock=clock,
-        engine_factory=(
-            lambda _: sa.create_engine(f"sqlite:///{tmp_path / 'missing' / 'beta.db'}")
-        )
-        if state == "unavailable"
-        else None,
     )
+    engine = get_or_create_engine(db_uri)
+
+    def unavailable_lease(cursor, statement, parameters, context):
+        if "beta_factory_queue" in statement:
+            cursor.execute("SELECT * FROM unavailable_notification_lease")
+
     runtime._stores["beta"] = beta
     worker = FactoryNotifications(
         runtime,
@@ -1979,6 +1979,8 @@ async def test_outbox_election_statement_budget(
     try:
         # Prime the idle reader outside the budget, including dialect/connection setup.
         runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
+        if state == "unavailable":
+            sa.event.listen(engine, "do_execute", unavailable_lease)
         if state in {"holder", "loser", "flip-off"}:
             beta.acquire_lease(
                 notifications.OUTBOX_LEASE,
@@ -1991,10 +1993,12 @@ async def test_outbox_election_statement_budget(
         outbox = [s for s in queries if "project_ticket_events" in s]
         lease = [s for s in queries if "beta_factory_queue" in s]
         assert len(outbox) == (0 if state in {"off", "loser"} else scans)
-        assert len(lease) == {"holder": 2, "loser": 1, "flip-off": 2}.get(state, 0)
+        assert len(lease) == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(
+            state, 0
+        )
         assert len(queries) == len(outbox) + len(lease)
         assert sum(s == "BEGIN IMMEDIATE" for s in statements) == int(
-            db_uri.startswith("sqlite") and state in {"holder", "loser", "flip-off"}
+            db_uri.startswith("sqlite") and state in {"holder", "loser", "flip-off", "unavailable"}
         )
         if state == "flip-off":
             assert worker._lease_until > clock()
@@ -2004,7 +2008,7 @@ async def test_outbox_election_statement_budget(
             assert not any("beta_factory_queue" in s for s in disabled)
             assert worker._lease_until == worker._election_at == 0
         if state in {"unsharded", "flag-off-sharded", "flag-off-unsharded", "flip-off"}:
-            # Main's loop calls an unleased pass; compare its real SQL with timed polling.
+            # An unleased pass issues the same SQL as legacy timed polling.
             with recorded_statements(engines=[sa.Engine]) as baseline:
                 await worker.run_pass()
             baseline_queries = [
@@ -2064,6 +2068,8 @@ async def test_outbox_election_statement_budget(
             )
     finally:
         await worker.stop()
+        if sa.event.contains(engine, "do_execute", unavailable_lease):
+            sa.event.remove(engine, "do_execute", unavailable_lease)
         runtime.close()
 
 
