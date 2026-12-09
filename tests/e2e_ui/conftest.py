@@ -81,6 +81,7 @@ from tests.codex_parity.sidecar_harness import (
     build_sidecar_bin,
     start_codex_responses_sidecar,
 )
+from tests.helpers import ui_retry_capture
 from tests.helpers import ui_timings as timings
 from tests.helpers.ui_configuration import (
     _ALLOW_DEV_BASE_URL_ENV,
@@ -442,23 +443,47 @@ def browser_type_launch_args(
 
 
 @pytest.fixture
-def browser_context_args(
-    browser_context_args: dict[str, Any],
-) -> dict[str, Any]:
+def browser_context_args(request: pytest.FixtureRequest) -> dict[str, Any]:
     """Return a new context options dict for each test.
 
     pytest-playwright already creates a fresh context for its function-scoped
     ``context`` and ``page`` fixtures. Keeping this wrapper function-scoped
     makes that contract explicit and prevents accidental mutable option reuse.
-    When ``OMNIGENT_E2E_RECORD_DIR`` is set, those fixtures record their video
+    pytest-playwright's session-scoped options are built from the configured
+    ``--video``, and an attempt that does not record drops their video
+    directory. When
+    ``OMNIGENT_E2E_RECORD_DIR`` is set, those fixtures record their video
     there unless ``--video`` already chose a directory.
     """
-    context_args = {**browser_context_args}
+    with ui_retry_capture.configured_capture(request.config):
+        context_args = {**request.getfixturevalue("browser_context_args")}
+    if request.config.getoption("--video") == "off":
+        context_args.pop("record_video_dir", None)
     record_dir = os.environ.get(_RECORD_DIR_ENV)
     if record_dir:
         Path(record_dir).mkdir(parents=True, exist_ok=True)
         context_args.setdefault("record_video_dir", record_dir)
     return context_args
+
+
+@pytest.fixture(scope="session")
+def _pw_api_request_contexts(request: pytest.FixtureRequest) -> Any:
+    """Set up pytest-playwright's API request tracing from the configured ``--tracing``.
+
+    pytest-playwright reads the option once, in the first test that needs it,
+    which is often a first attempt that records nothing.
+    """
+    with ui_retry_capture.configured_capture(request.config):
+        return request.getfixturevalue("_pw_api_request_contexts")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Skip Playwright artifacts on a first attempt that a retry can follow.
+
+    :param item: The test item about to run one attempt.
+    """
+    ui_retry_capture.start_attempt(item)
 
 
 @pytest.hookimpl(trylast=True)
@@ -2423,11 +2448,16 @@ def _stop_recorded_context(item: pytest.Item) -> None:
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[None]
 ) -> Generator[None, Any, None]:
-    """Finalize recordings and reject skipped tests in selected sidecar runs.
+    """Finalize recordings, end an attempt's capture options, and reject skipped
+    tests in selected sidecar runs.
 
-    The ``context`` behind ``page`` otherwise outlives the session fixtures' teardown."""
+    The ``context`` behind ``page`` otherwise outlives the session fixtures' teardown.
+    pytest-playwright keeps or deletes an attempt's artifacts in its own, inner
+    wrapper for the teardown report, before the options are restored here."""
     outcome = yield
     report = outcome.get_result()
+    if call.when == "teardown":
+        ui_retry_capture.finish_attempt(item.config)
     if (
         item.config.getoption("--ui-codex-sidecar-only")
         or item.config.getoption("--ui-dependency-smoke")
