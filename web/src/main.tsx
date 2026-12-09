@@ -16,7 +16,7 @@ import { QueueFlushProvider } from "./hooks/QueueFlushProvider";
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { SessionUpdatesProvider } from "./hooks/SessionUpdatesProvider";
 import { getBasePath, withBasePath } from "./lib/basePath";
-import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
+import { resolveServerInfo, subscribeServerInfo, type ServerInfo } from "./lib/capabilities";
 import { CapabilitiesProvider } from "./lib/CapabilitiesContext";
 import { ExtensionProvider } from "./extensions/ExtensionProvider";
 import { createBootServerInfo, withBootTimeout } from "./lib/bootCapabilities";
@@ -143,8 +143,11 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
     void bootServerInfo.settled.then((resolved) => {
       if (alive) setInfo(resolved);
     });
+    // A throttled boot read renders on the fallback until a retry answers.
+    const unsubscribe = subscribeServerInfo(setInfo);
     return () => {
       alive = false;
+      unsubscribe();
     };
   }, []);
   useEffect(() => {

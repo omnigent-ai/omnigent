@@ -292,6 +292,78 @@ describe("resolveServerInfo release features", () => {
   });
 });
 
+/** A non-OK `/v1/info` answer, e.g. a throttled read. */
+function mockErrorResponse(status: number, headers: Record<string, string> = {}): Response {
+  return {
+    ok: false,
+    status,
+    statusText: "",
+    headers: new Headers(headers),
+    json: async () => ({ error: { code: "rate_limited", message: "Too many requests" } }),
+  } as unknown as Response;
+}
+
+describe("resolveServerInfo after a failed read", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("serves the fallback, then the answer of a retry that honors Retry-After", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockErrorResponse(429, { "Retry-After": "3" }))
+      .mockResolvedValueOnce(mockJsonResponse({ features: { workflows: true } }));
+    const {
+      FALLBACK_SERVER_INFO,
+      getCachedServerInfo,
+      isFeatureEnabled,
+      resolveServerInfo,
+      subscribeServerInfo,
+    } = await import("./capabilities");
+    const listener = vi.fn();
+    subscribeServerInfo(listener);
+
+    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Retry-After plus up to a quarter of jitter.
+    await vi.advanceTimersByTimeAsync(3_750 - 2_999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const recovered = getCachedServerInfo();
+    expect(recovered).not.toBe(FALLBACK_SERVER_INFO);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(recovered);
+    expect(isFeatureEnabled(recovered!, "workflows")).toBe(true);
+    expect(await resolveServerInfo()).toBe(recovered);
+  });
+
+  it("backs off on network failures and gives up after the retry limit", async () => {
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
+    const { FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
+
+    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    // The first retry waits at least half the 1 s base delay.
+    await vi.advanceTimersByTimeAsync(499);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(11);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(11);
+  });
+
+  it("does not retry an answer a retry can't change", async () => {
+    fetchMock.mockResolvedValue(mockErrorResponse(404));
+    const { FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
+
+    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("resolveServerInfo session_search_scope", () => {
   it("reads the advertised capability", async () => {
     expect((await probe({ session_search_scope: true })).session_search_scope).toBe(true);

@@ -15,8 +15,10 @@
  * Unauthed by design — must work before any cookie is present.
  */
 
+import { ApiError, apiErrorFromResponse } from "./apiError";
 import { hostFetch } from "./host";
-import { observeServerResponse } from "./serverRestart";
+import { isRetryableRequestError, queryRetryDelay } from "./queryRetry";
+import { isNetworkFailure, observeServerResponse } from "./serverRestart";
 import {
   effectiveQuickPickEnabled,
   followedUiFeatureOverride,
@@ -796,171 +798,202 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string> 
   );
 }
 
+// Background retries of a throttled or failed `/v1/info` read (about three
+// minutes of query backoff); the app runs on the fallback meanwhile.
+const SERVER_INFO_RETRY_LIMIT = 10;
+const serverInfoListeners = new Set<(info: ServerInfo) => void>();
+
 /**
  * Fetch ``/v1/info`` once and cache the result.
  *
  * Resolves to ``FALLBACK_SERVER_INFO`` on any failure (network error, non-JSON,
  * 5xx). The frontend treats "no probe result" as "accounts is
  * off" — failing closed prevents the accounts UI from rendering
- * against a server that doesn't actually support it.
+ * against a server that doesn't actually support it. A throttled, 5xx or
+ * network failure is retried in the background; the first answer replaces
+ * the fallback and reaches {@link subscribeServerInfo} listeners.
  */
 export async function resolveServerInfo(): Promise<ServerInfo> {
   if (cachedServerInfo !== null) return cachedServerInfo;
   if (pendingServerInfo !== null) return pendingServerInfo;
-  pendingServerInfo = (async () => {
-    try {
-      // Route through the host transport (`hostFetch`) so the embed hits the
-      // proxied omnigent API; standalone `hostFetch` falls back to plain
-      // `fetch("/v1/info")`, preserving the original behavior.
-      const res = await observeServerResponse(() =>
-        hostFetch("/v1/info", undefined, { hostless: true }),
-      );
-      if (res.ok) {
-        const data = (await res.json()) as Partial<ServerInfo>;
-        const smartRoutingEnabled = data.smart_routing_enabled === true;
-        const harnessInstallEnabled = data.harness_install_enabled === true;
-        cachedServerInfo = {
-          factory_available: data.factory_available === true,
-          sibling_sessions: data.sibling_sessions === true,
-          session_nest_moves: data.session_nest_moves === true,
-          sibling_session_destinations: parseSiblingSessionDestinations(
-            data.sibling_session_destinations,
-          ),
-          session_bundle_workspaces: data.session_bundle_workspaces === true,
-          accounts_enabled: data.accounts_enabled === true,
-          single_user: data.single_user === true,
-          login_url: typeof data.login_url === "string" ? data.login_url : null,
-          needs_setup: data.needs_setup === true,
-          databricks_features: data.databricks_features === true,
-          managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
-          durable_initial_input: data.durable_initial_input === true,
-          factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
-          ticket_activity_push: data.ticket_activity_push === true,
-          sandbox_provider:
-            typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
-          sandbox_providers: Array.isArray(data.sandbox_providers)
-            ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
-            : [],
-          sandbox_provider_capabilities: parseSandboxProviderCapabilities(
-            data.sandbox_provider_capabilities,
-          ),
-          sandbox_provider_automation_notices: parseProviderAutomationNotices(
-            data.sandbox_provider_automation_notices,
-          ),
-          enabled_connections: Array.isArray(data.enabled_connections)
-            ? data.enabled_connections.filter((p): p is string => typeof p === "string")
-            : [],
-          sharing_mode: SHARING_MODES.includes(data.sharing_mode as SharingMode)
-            ? (data.sharing_mode as SharingMode)
-            : "on",
-          // Fail open: only an explicit false disables the public toggle.
-          public_sharing_enabled: data.public_sharing_enabled !== false,
-          public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
-          server_version: typeof data.server_version === "string" ? data.server_version : null,
-          smart_routing_enabled: smartRoutingEnabled,
-          smart_routing_sources: parseSmartRoutingSources(
-            data.smart_routing_sources,
-            smartRoutingEnabled,
-          ),
-          features: parseFeatures(data.features, harnessInstallEnabled),
-          harness_install_enabled: harnessInstallEnabled,
-          installable_harnesses: Array.isArray(data.installable_harnesses)
-            ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
-            : [],
-          dictation_available: data.dictation_available === true,
-          scheduled_task_worktrees: data.scheduled_task_worktrees === true,
-          scheduled_task_notifications: data.scheduled_task_notifications === true,
-          archive_worktree_cleanup: data.archive_worktree_cleanup === true,
-          automations_enabled: data.automations_enabled !== false,
-          session_search_scope: data.session_search_scope === true,
-          session_mute: data.session_mute === true,
-          project_mute: data.project_mute === true,
-          factory_project_runtime_validation: data.factory_project_runtime_validation === true,
-          scheduled_task_session_modes: data.scheduled_task_session_modes === true,
-          session_create_permission_modes: data.session_create_permission_modes === true,
-          session_create_workflow_id: data.session_create_workflow_id === true,
-          scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
-          scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
-          scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
-          scheduled_task_subhour: data.scheduled_task_subhour === true,
-          scheduled_task_subhour_new_sandbox: data.scheduled_task_subhour_new_sandbox === true,
-          scheduled_task_trigger_headers: data.scheduled_task_trigger_headers === true,
-          session_message_max_chars:
-            typeof data.session_message_max_chars === "number" &&
-            Number.isInteger(data.session_message_max_chars) &&
-            data.session_message_max_chars > 0
-              ? data.session_message_max_chars
-              : undefined,
-          automation_trigger_poll_minutes:
-            typeof data.automation_trigger_poll_minutes === "number" &&
-            Number.isInteger(data.automation_trigger_poll_minutes) &&
-            data.automation_trigger_poll_minutes >= 10 &&
-            data.automation_trigger_poll_minutes <= 240
-              ? data.automation_trigger_poll_minutes
-              : 10,
-          scheduled_task_sandbox_workspaces: data.scheduled_task_sandbox_workspaces === true,
-          request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
-          session_fork_workspaces: data.session_fork_workspaces === true,
-          move_to_managed_sandbox: data.move_to_managed_sandbox === true,
-          agent_install: data.agent_install === true,
-          agent_detail: data.agent_detail === true,
-          agent_config_edit: data.agent_config_edit === true,
-          session_event_types: Array.isArray(data.session_event_types)
-            ? data.session_event_types.filter((t): t is string => typeof t === "string")
-            : [],
-          session_claude_sdk_clear: data.session_claude_sdk_clear === true,
-          session_rewind: data.session_rewind === true,
-          session_timers: data.session_timers === true,
-          session_loops: data.session_loops === true,
-          session_loop_creation: data.session_loop_creation === true,
-          session_pull_requests: data.session_pull_requests === true,
-          session_journal: data.session_journal === true,
-          workflows: data.workflows === true,
-          workflow_sharing: data.workflow_sharing === true,
-          space_sharing: data.space_sharing === true,
-          space_copy: data.space_copy === true,
-          space_templates: data.space_templates === true,
-          space_template_links: data.space_template_links === true,
-          space_template_sample_data: data.space_template_sample_data === true,
-          space_shared_listing: data.space_shared_listing !== false,
-          space_drafts: data.space_drafts === true,
-          space_shared_list: data.space_shared_list === true,
-          session_title_instructions: data.session_title_instructions === true,
-          admin_view: data.admin_view === true,
-          comment_anchor_metadata: data.comment_anchor_metadata === true,
-          filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
-          scheduled_task_projects: data.scheduled_task_projects === true,
-          scheduled_task_inbox: data.scheduled_task_inbox === true,
-          scheduled_task_sharing: data.scheduled_task_sharing === true,
-          inbox_items_available: data.inbox_items_available === true,
-          inbox_mark_all_read: data.inbox_mark_all_read === true,
-          scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
-          scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
-          chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
-          scheduled_task_clone: data.scheduled_task_clone === true,
-          scheduled_task_retries: data.scheduled_task_retries === true,
-          scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
-            ? data.scheduled_task_overlap_modes.filter(
-                (mode): mode is string => typeof mode === "string",
-              )
-            : [],
-          proactive_agent_available: data.proactive_agent_available === true,
-          scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
-          scheduled_task_approval_skipping_modes:
-            data.scheduled_task_approval_skipping_modes === true,
-          branding: parseBranding(data.branding),
-          picker: parsePicker(data.picker),
-        };
-        return cachedServerInfo;
-      }
-    } catch {
-      // Network failure — fall through to the off sentinel.
-    }
-    cachedServerInfo = FALLBACK_SERVER_INFO;
-    return cachedServerInfo;
-  })();
+  pendingServerInfo = readServerInfo(0);
   void pendingServerInfo.then(completeInitialServerInfo);
   return pendingServerInfo;
+}
+
+/**
+ * Call *listener* with each ``/v1/info`` answer, including one that replaces
+ * the fallback after a failed boot read.
+ *
+ * @param listener - Receives the newly cached server info.
+ * @returns A function that removes the listener.
+ */
+export function subscribeServerInfo(listener: (info: ServerInfo) => void): () => void {
+  serverInfoListeners.add(listener);
+  return () => {
+    serverInfoListeners.delete(listener);
+  };
+}
+
+async function readServerInfo(failures: number): Promise<ServerInfo> {
+  let failure: unknown;
+  try {
+    // Route through the host transport (`hostFetch`) so the embed hits the
+    // proxied omnigent API; standalone `hostFetch` falls back to plain
+    // `fetch("/v1/info")`, preserving the original behavior.
+    const res = await observeServerResponse(() =>
+      hostFetch("/v1/info", undefined, { hostless: true }),
+    );
+    if (res.ok) {
+      const data = (await res.json()) as Partial<ServerInfo>;
+      const smartRoutingEnabled = data.smart_routing_enabled === true;
+      const harnessInstallEnabled = data.harness_install_enabled === true;
+      cachedServerInfo = {
+        factory_available: data.factory_available === true,
+        sibling_sessions: data.sibling_sessions === true,
+        session_nest_moves: data.session_nest_moves === true,
+        sibling_session_destinations: parseSiblingSessionDestinations(
+          data.sibling_session_destinations,
+        ),
+        session_bundle_workspaces: data.session_bundle_workspaces === true,
+        accounts_enabled: data.accounts_enabled === true,
+        single_user: data.single_user === true,
+        login_url: typeof data.login_url === "string" ? data.login_url : null,
+        needs_setup: data.needs_setup === true,
+        databricks_features: data.databricks_features === true,
+        managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
+        durable_initial_input: data.durable_initial_input === true,
+        factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
+        ticket_activity_push: data.ticket_activity_push === true,
+        sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
+        sandbox_providers: Array.isArray(data.sandbox_providers)
+          ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
+          : [],
+        sandbox_provider_capabilities: parseSandboxProviderCapabilities(
+          data.sandbox_provider_capabilities,
+        ),
+        sandbox_provider_automation_notices: parseProviderAutomationNotices(
+          data.sandbox_provider_automation_notices,
+        ),
+        enabled_connections: Array.isArray(data.enabled_connections)
+          ? data.enabled_connections.filter((p): p is string => typeof p === "string")
+          : [],
+        sharing_mode: SHARING_MODES.includes(data.sharing_mode as SharingMode)
+          ? (data.sharing_mode as SharingMode)
+          : "on",
+        // Fail open: only an explicit false disables the public toggle.
+        public_sharing_enabled: data.public_sharing_enabled !== false,
+        public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+        server_version: typeof data.server_version === "string" ? data.server_version : null,
+        smart_routing_enabled: smartRoutingEnabled,
+        smart_routing_sources: parseSmartRoutingSources(
+          data.smart_routing_sources,
+          smartRoutingEnabled,
+        ),
+        features: parseFeatures(data.features, harnessInstallEnabled),
+        harness_install_enabled: harnessInstallEnabled,
+        installable_harnesses: Array.isArray(data.installable_harnesses)
+          ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
+          : [],
+        dictation_available: data.dictation_available === true,
+        scheduled_task_worktrees: data.scheduled_task_worktrees === true,
+        scheduled_task_notifications: data.scheduled_task_notifications === true,
+        archive_worktree_cleanup: data.archive_worktree_cleanup === true,
+        automations_enabled: data.automations_enabled !== false,
+        session_search_scope: data.session_search_scope === true,
+        session_mute: data.session_mute === true,
+        project_mute: data.project_mute === true,
+        factory_project_runtime_validation: data.factory_project_runtime_validation === true,
+        scheduled_task_session_modes: data.scheduled_task_session_modes === true,
+        session_create_permission_modes: data.session_create_permission_modes === true,
+        session_create_workflow_id: data.session_create_workflow_id === true,
+        scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
+        scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
+        scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
+        scheduled_task_subhour: data.scheduled_task_subhour === true,
+        scheduled_task_subhour_new_sandbox: data.scheduled_task_subhour_new_sandbox === true,
+        scheduled_task_trigger_headers: data.scheduled_task_trigger_headers === true,
+        session_message_max_chars:
+          typeof data.session_message_max_chars === "number" &&
+          Number.isInteger(data.session_message_max_chars) &&
+          data.session_message_max_chars > 0
+            ? data.session_message_max_chars
+            : undefined,
+        automation_trigger_poll_minutes:
+          typeof data.automation_trigger_poll_minutes === "number" &&
+          Number.isInteger(data.automation_trigger_poll_minutes) &&
+          data.automation_trigger_poll_minutes >= 10 &&
+          data.automation_trigger_poll_minutes <= 240
+            ? data.automation_trigger_poll_minutes
+            : 10,
+        scheduled_task_sandbox_workspaces: data.scheduled_task_sandbox_workspaces === true,
+        request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
+        session_fork_workspaces: data.session_fork_workspaces === true,
+        move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        agent_install: data.agent_install === true,
+        agent_detail: data.agent_detail === true,
+        agent_config_edit: data.agent_config_edit === true,
+        session_event_types: Array.isArray(data.session_event_types)
+          ? data.session_event_types.filter((t): t is string => typeof t === "string")
+          : [],
+        session_claude_sdk_clear: data.session_claude_sdk_clear === true,
+        session_rewind: data.session_rewind === true,
+        session_timers: data.session_timers === true,
+        session_loops: data.session_loops === true,
+        session_loop_creation: data.session_loop_creation === true,
+        session_pull_requests: data.session_pull_requests === true,
+        session_journal: data.session_journal === true,
+        workflows: data.workflows === true,
+        workflow_sharing: data.workflow_sharing === true,
+        space_sharing: data.space_sharing === true,
+        space_copy: data.space_copy === true,
+        space_templates: data.space_templates === true,
+        space_template_links: data.space_template_links === true,
+        space_template_sample_data: data.space_template_sample_data === true,
+        space_shared_listing: data.space_shared_listing !== false,
+        space_drafts: data.space_drafts === true,
+        space_shared_list: data.space_shared_list === true,
+        session_title_instructions: data.session_title_instructions === true,
+        admin_view: data.admin_view === true,
+        comment_anchor_metadata: data.comment_anchor_metadata === true,
+        filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
+        scheduled_task_projects: data.scheduled_task_projects === true,
+        scheduled_task_inbox: data.scheduled_task_inbox === true,
+        scheduled_task_sharing: data.scheduled_task_sharing === true,
+        inbox_items_available: data.inbox_items_available === true,
+        inbox_mark_all_read: data.inbox_mark_all_read === true,
+        scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
+        scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+        chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
+        scheduled_task_clone: data.scheduled_task_clone === true,
+        scheduled_task_retries: data.scheduled_task_retries === true,
+        scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
+          ? data.scheduled_task_overlap_modes.filter(
+              (mode): mode is string => typeof mode === "string",
+            )
+          : [],
+        proactive_agent_available: data.proactive_agent_available === true,
+        scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
+        scheduled_task_approval_skipping_modes:
+          data.scheduled_task_approval_skipping_modes === true,
+        branding: parseBranding(data.branding),
+        picker: parsePicker(data.picker),
+      };
+      for (const listener of serverInfoListeners) listener(cachedServerInfo);
+      return cachedServerInfo;
+    }
+    failure = await apiErrorFromResponse(res);
+  } catch (error) {
+    // Network failure or unreadable body — fall through to the off sentinel.
+    failure = error;
+  }
+  cachedServerInfo = FALLBACK_SERVER_INFO;
+  const retryable =
+    failure instanceof ApiError ? isRetryableRequestError(failure) : isNetworkFailure(failure);
+  if (retryable && failures < SERVER_INFO_RETRY_LIMIT) {
+    setTimeout(() => void readServerInfo(failures + 1), queryRetryDelay(failures, failure));
+  }
+  return cachedServerInfo;
 }
 
 /**
