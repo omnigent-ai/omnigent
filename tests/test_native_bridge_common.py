@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-import json
 import logging
 import os
 import subprocess
@@ -11,7 +9,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from omnigent.inner.native_attachments import (
@@ -19,7 +16,7 @@ from omnigent.inner.native_attachments import (
     materialize_attachment,
 )
 from omnigent.native import native_bridge_common, owner_claim
-from tests._helpers.native_bridge import isolate_native_bridge_roots, write_dead_owner_marker
+from tests._helpers.native_bridge import write_dead_owner_marker
 
 
 def test_write_owner_pid_marker_records_current_pid(tmp_path: Path) -> None:
@@ -41,44 +38,55 @@ def test_write_owner_pid_marker_swallows_missing_dir(tmp_path: Path) -> None:
 
 
 def test_prune_removes_dead_keeps_live_and_unmarked(tmp_path: Path) -> None:
-    """Only provably-dead-owner dirs are pruned; live + unmarked survive."""
+    # One sweep checks cache removal alongside qualified and legacy retention vetoes.
     root = tmp_path / "bridge-root"
     root.mkdir()
-
-    dead_dir = root / "deadowner"
-    dead_dir.mkdir()
-    write_dead_owner_marker(dead_dir / "owner.pid")
-
-    live_dir = root / "liveowner"
-    live_dir.mkdir()
-    (live_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(
-        str(os.getpid()), encoding="utf-8"
-    )
-
-    unmarked_dir = root / "unmarked"
-    unmarked_dir.mkdir()
-
-    attachment = {
-        "type": "input_file",
-        "filename": "bundle.zip",
-        "file_data": "data:application/zip;base64,UEsDBA==",
+    dead = root / "dead"
+    dead.mkdir()
+    raw = write_dead_owner_marker(dead / "owner.pid")
+    native_bridge_common.write_owner_pid_marker(root)
+    markers = {
+        "live": (root / "owner.pid").read_text(),
+        "foreign_namespace": "\n".join(
+            "pid_ns=pid:[foreign]" if line.startswith("pid_ns=") else line
+            for line in raw.splitlines()
+        ),
+        "foreign_boot": raw + "boot=another-boot\n",
+        "legacy_live": str(os.getpid()),
+        "legacy_dead": raw.splitlines()[0],
     }
-    for bridge_dir in (dead_dir, live_dir, unmarked_dir):
-        assert materialize_attachment(attachment, bridge_dir) is not None
+    directories = [dead, root / "unmarked", *(root / name for name in markers)]
+    for directory in directories:
+        directory.mkdir(exist_ok=True)
+        if directory.name in markers:
+            (directory / "owner.pid").write_text(markers[directory.name])
+        assert (
+            materialize_attachment(
+                {
+                    "type": "input_file",
+                    "filename": "bundle.zip",
+                    "file_data": "data:application/zip;base64,UEsDBA==",
+                },
+                directory,
+            )
+            is not None
+        )
 
-    pruned = native_bridge_common.prune_orphaned_dirs(root)
-
-    assert pruned == 1
-    assert not dead_dir.exists()
-    assert live_dir.exists()
-    assert unmarked_dir.exists()
-    assert not attachment_cache_dir(dead_dir).exists()
-    assert attachment_cache_dir(live_dir).exists()
-    assert attachment_cache_dir(unmarked_dir).exists()
+    assert native_bridge_common.prune_orphaned_dirs(root) == 1
+    assert native_bridge_common.prune_orphaned_dirs(root, should_prune=lambda path: True) == 1
+    for directory in directories:
+        retained = directory.name in markers
+        assert directory.exists() is retained
+        assert attachment_cache_dir(directory).exists() is retained
 
 
 @pytest.mark.parametrize(
-    "raw", [pytest.param("not-an-int", id="invalid"), pytest.param("9" * 10000, id="oversized")]
+    "raw",
+    [
+        pytest.param("not-an-int", id="invalid"),
+        pytest.param("9" * 10000, id="oversized"),
+        pytest.param("2147483648", id="out-of-range"),
+    ],
 )
 def test_prune_ignores_non_dir_entries_and_bad_markers(tmp_path: Path, raw: str) -> None:
     """A stray file and an unparseable marker are left untouched (conservative)."""
@@ -87,6 +95,10 @@ def test_prune_ignores_non_dir_entries_and_bad_markers(tmp_path: Path, raw: str)
     (root / "stray-file").write_text("not a dir", encoding="utf-8")
     bad = root / "badmarker"
     bad.mkdir()
+    if raw == "2147483648":
+        # A valid-looking claim must not abort cleanup of an independent dead owner.
+        native_bridge_common.write_owner_pid_marker(bad)
+        raw += "\n" + (bad / "owner.pid").read_text().split("\n", 1)[1]
     (bad / native_bridge_common.OWNER_PID_FILENAME).write_text(raw, encoding="utf-8")
 
     eligible = root / "eligible"
@@ -477,100 +489,34 @@ def test_relay_in_another_workspace_accepts_the_runner_bridge_dir(
     assert Path(relay_root) == Path(runner_root) == launch_dir.resolve() / "state" / dirname
 
 
-def test_sweep_qualified_and_legacy_ownership_grid(tmp_path: Path) -> None:
-    # Real process claims expose namespace and reboot ambiguities that PID-only checks miss.
-    root = tmp_path / "sweep"
-    root.mkdir()
-    oversized = root / "oversized"
-    oversized.mkdir()
-    # Invalid ownership must not abort the sweep before an independent dead owner.
-    (oversized / "owner.pid").write_text("9" * 10000)
-    dead = root / "dead"
-    dead.mkdir()
-    raw = write_dead_owner_marker(dead / "owner.pid")
-    native_bridge_common.write_owner_pid_marker(root)
-    for name, marker in {
-        "live": (root / "owner.pid").read_text(),
-        "foreign_namespace": "\n".join(
-            "pid_ns=pid:[foreign]" if line.startswith("pid_ns=") else line
-            for line in raw.splitlines()
-        )
-        + "\n",
-        "foreign_boot": raw + "boot=another-boot\n",
-        "legacy_live": str(os.getpid()),
-        "legacy_dead": raw.splitlines()[0],
-        "unknown": "unknown owner",
-    }.items():
-        directory = root / name
-        directory.mkdir()
-        (directory / "owner.pid").write_text(marker)
-    # Retention accepts all candidates but cannot override live or uncertain owners.
-    pruned = native_bridge_common.prune_orphaned_dirs(root, should_prune=lambda path: True)
-    expected = {
-        "live",
-        "foreign_namespace",
-        "foreign_boot",
-        "legacy_live",
-        "legacy_dead",
-        "unknown",
-        "oversized",
-    }
-    assert pruned == 1
-    assert {p.name for p in root.iterdir() if p.is_dir() and p.name != ".locks"} == expected
-
-
 @pytest.mark.parametrize(
-    ("harness", "record_owner", "rotated", "removed"),
+    ("raw", "own", "serves"),
     [
-        (harness, *case)
-        for harness in ("claude", "codex", "antigravity", "opencode")
-        for case in (
-            ("own", True, True),
-            ("other", True, False),
-            ("other", False, False),
-            (None, True, False),
-            (None, False, True),
-            ("unreadable", False, False),
-        )
-    ]
-    + [pytest.param("antigravity", "own-external", True, True, id="antigravity-both-ids")],
+        ({"active_session_id": "own", "conversation_id": "other"}, False, True),
+        ({"active_session_id": "other", "conversation_id": "own"}, True, False),
+        ({"conversation_id": "own"}, False, True),
+        ({"conversation_id": "other"}, True, False),
+        (None, True, True),
+        (None, False, False),
+        ("broken", True, False),
+        ([], True, False),
+    ],
 )
-async def test_session_cleanup_ownership_grid(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    harness: str,
-    record_owner: str | None,
-    rotated: bool,
-    removed: bool,
+def test_bridge_serves_session_records(
+    tmp_path: Path, raw: object, own: bool, serves: bool
 ) -> None:
-    # Shared bridge IDs after clear/fork make cross-session deletion easy to miss.
-    from omnigent.runner.native.orchestration import _delete_native_bridge_dirs
+    # Record precedence and uncertain metadata must not authorize another session's deletion.
+    import json
 
-    isolate_native_bridge_roots(tmp_path, monkeypatch)
-    module = importlib.import_module(f"omnigent.harnesses.{harness}_native.bridge")
-    directory = module.bridge_dir_for_bridge_id("rotated" if rotated else "own")
-    directory.mkdir(parents=True)
-    record = "bridge.json" if harness == "claude" else "state.json"
-    if harness != "claude":
-        (directory / "bridge.json").write_text(json.dumps({"token": "secret"}))
-    if record_owner is not None:
-        payload = (
-            {"active_session_id": record_owner, "conversation_id": "own"}
-            if harness == "claude"
-            else {"session_id": record_owner}
+    if raw is not None:
+        (tmp_path / "bridge.json").write_text("broken" if raw == "broken" else json.dumps(raw))
+    assert (
+        native_bridge_common.bridge_serves_session(
+            tmp_path,
+            "own",
+            record="bridge.json",
+            session_keys=("active_session_id", "conversation_id"),
+            own_dirs=(tmp_path,) if own else (),
         )
-        if record_owner == "own-external":
-            # Antigravity's native conversation ID is not its owning session ID.
-            payload = {"session_id": "own", "conversation_id": "native-conversation"}
-        (directory / record).write_text(
-            "broken" if record_owner == "unreadable" else json.dumps(payload)
-        )
-    # Explicit cleanup can remove its own legacy-marked folder even with a live PID.
-    (directory / "owner.pid").write_text(str(os.getpid()))
-    label = "omnigent." + harness + "_native.bridge_id"
-    transport = httpx.MockTransport(
-        lambda request: httpx.Response(200, json={"labels": {label: "rotated"}})
+        is serves
     )
-    async with httpx.AsyncClient(transport=transport, base_url="http://server.test") as client:
-        await _delete_native_bridge_dirs(server_client=client, session_id="own")
-    assert directory.exists() is not removed

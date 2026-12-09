@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import uuid
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from filelock import FileLock
 
 from omnigent.harnesses.antigravity_native.bridge import (
     bridge_dir_for_bridge_id as antigravity_bridge_dir,
@@ -486,3 +488,67 @@ async def test_delete_session_bounds_the_wait_on_a_slow_init_unwind(
             create_request.cancel()
             with contextlib.suppress(BaseException):
                 await create_request
+
+
+@pytest.mark.parametrize(
+    ("harness", "record_owner", "removed"),
+    [
+        (harness, *case)
+        for harness in ("claude", "codex", "antigravity", "opencode")
+        for case in (
+            ("own", True),
+            ("other", False),
+        )
+    ]
+    + [
+        pytest.param("antigravity", "own-external", True, id="antigravity-both-ids"),
+        pytest.param("claude", "fallback", True, id="claude-conversation-fallback"),
+        pytest.param("claude", "handoff", False, id="handoff-under-lock"),
+    ],
+)
+async def test_session_cleanup_ownership_grid(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    record_owner: str,
+    removed: bool,
+) -> None:
+    # Shared bridge IDs after clear/fork make cross-session deletion easy to miss.
+    from omnigent.runner.native.orchestration import _delete_native_bridge_dirs
+
+    directory = BRIDGE_DIR_RESOLVERS[harness]("rotated")
+    directory.mkdir(parents=True)
+    record = "bridge.json" if harness == "claude" else "state.json"
+    if harness != "claude":
+        (directory / "bridge.json").write_text(json.dumps({"token": "secret"}))
+    payload = (
+        {"active_session_id": record_owner, "conversation_id": "own"}
+        if harness == "claude"
+        else {"session_id": record_owner}
+    )
+    if record_owner in {"fallback", "handoff"}:
+        payload = {"conversation_id": "own"}
+    if record_owner == "own-external":
+        # Antigravity's native conversation ID is not its owning session ID.
+        payload = {"session_id": "own", "conversation_id": "native-conversation"}
+    (directory / record).write_text(json.dumps(payload))
+    # Explicit cleanup can remove its own legacy-marked folder even with a live PID.
+    (directory / "owner.pid").write_text(str(os.getpid()))
+    if record_owner == "handoff":
+        # A real lock acquisition hands off ownership after selection, before the recheck.
+        acquire = FileLock.acquire
+
+        def handoff(lock: FileLock, *args: Any, **kwargs: Any) -> Any:
+            holder = acquire(lock, *args, **kwargs)
+            (directory / record).write_text(json.dumps({"active_session_id": "successor"}))
+            return holder
+
+        monkeypatch.setattr(FileLock, "acquire", handoff)
+    label = "omnigent." + harness + "_native.bridge_id"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"labels": {label: "rotated"}})
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://server.test") as client:
+        await _delete_native_bridge_dirs(server_client=client, session_id="own")
+    assert directory.exists() is not removed
+    if record_owner == "handoff":
+        assert json.loads((directory / record).read_text())["active_session_id"] == "successor"
