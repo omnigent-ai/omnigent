@@ -22,6 +22,7 @@ import {
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { commentBoxName, requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
 import { draftOwner } from "@/lib/workspaceDraftOwner";
+import { setStateChainState, stateChainKey } from "@/pullRequestPage/pullRequestStateChain";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   type PullRequestAttachmentsAvailability,
@@ -337,6 +338,63 @@ describe("the folded comment box on the new page", () => {
     act(() => cancels[0]!.run());
     expect(within(activityBox).queryByRole("textbox", { name: "New PR comment" })).toBeNull();
     expect(within(activityBox).getByRole("button", { name: "Add a comment…" })).toBeVisible();
+  });
+
+  it("holds Activity's box while the footer closes the pull request with this draft", () => {
+    stubFetch();
+    const key = stateChainKey(draftOwner(), PR_URL);
+    onTestFinished(() => setStateChainState(key, { running: null, notice: null }));
+    render(
+      <>
+        <section aria-label="Activity">
+          <PullRequestCommentComposer
+            conversationId="conv_1"
+            prUrl={PR_URL}
+            account="@dev"
+            placement="timeline"
+          />
+        </section>
+        <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
+      </>,
+      { wrapper: wrapper() },
+    );
+    const activityBox = screen.getByRole("region", { name: "Activity" });
+    fireEvent.click(within(activityBox).getByRole("button", { name: "Add a comment…" }));
+    fireEvent.change(within(activityBox).getByRole("textbox", { name: "New PR comment" }), {
+      target: { value: "Closing: superseded" },
+    });
+    act(() => setStateChainState(key, { running: "pull_request_close", notice: null }));
+
+    // Posting it here too would send the comment twice, and the box stays open until it's done.
+    expect(within(activityBox).getByRole("button", { name: "Comment" })).toBeDisabled();
+    expect(within(activityBox).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(
+      Object.values(usePaletteCommandsStore.getState().groups)
+        .flatMap((group) => group.commands)
+        .filter((row) => row.label === "Cancel comment"),
+    ).toHaveLength(0);
+  });
+
+  it("says in Activity's open box why its comment can't be posted", () => {
+    stubFetch();
+    render(
+      <section aria-label="Activity">
+        <PullRequestCommentComposer
+          conversationId="conv_1"
+          prUrl={PR_URL}
+          account="@dev"
+          placement="timeline"
+          writesBlocked
+        />
+      </section>,
+      { wrapper: wrapper() },
+    );
+    const activityBox = screen.getByRole("region", { name: "Activity" });
+    // Folded, it leaves the notice to the footer's box.
+    expect(within(activityBox).queryByTestId("pull-request-comment-writes-notice")).toBeNull();
+    fireEvent.click(within(activityBox).getByRole("button", { name: "Add a comment…" }));
+    expect(within(activityBox).getByTestId("pull-request-comment-writes-notice")).toBeVisible();
+    expect(within(activityBox).getByRole("button", { name: "Comment" })).toBeDisabled();
   });
 
   it("starts as one row, and opening it puts the caret in the composer", () => {

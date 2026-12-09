@@ -99,10 +99,11 @@ export function PullRequestCommentComposer({
       placement={placement}
       paletteActive={active}
       offersAddComment={footer}
-      stateAction={footer ? stateAction : undefined}
+      // Activity's box offers no Close or reopen of its own, but waits while one runs.
+      stateAction={footer ? stateAction : { ...stateAction, offer: { kind: "none" } }}
       postBlocked={!!recovery?.blocksPosting}
       writesNotice={
-        footer && recovery && <PullRequestCommentWritesNotice recovery={recovery} prUrl={prUrl} />
+        recovery && <PullRequestCommentWritesNotice recovery={recovery} prUrl={prUrl} />
       }
     />
   );
@@ -656,7 +657,8 @@ export function PullRequestCommentForm({
               {draft.error}
             </p>
           )}
-          {writesNotice}
+          {/* Folded, Activity's box leaves the notice to the footer's. */}
+          {(!collapsed || placement === "footer") && writesNotice}
           {pendingReview?.notice && <PendingComposerNoticeRow notice={pendingReview.notice} />}
           {draft.attachmentError && markdown && (
             <div role="alert" className="flex flex-wrap items-center gap-x-2 text-destructive">
