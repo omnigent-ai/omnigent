@@ -312,6 +312,8 @@ export interface DiffReviewProps<A = undefined> {
   /** Where to put the reader when the review opens, instead of the opened file's top. */
   initialScrollAnchor?: ReviewScrollAnchor;
   onScrollAnchorChange?: (anchor: ReviewScrollAnchor) => void;
+  /** The files rendered as the reader scrolls, top to bottom, so their diffs can load first. */
+  onRenderedFilesChange?: (paths: readonly string[]) => void;
   /**
    * Per-file actions for each file header's menu; none hides the menu. ⌘K
    * offers the current file's under "File".
@@ -419,6 +421,7 @@ export function DiffReview<A = undefined>({
   markedLines,
   initialScrollAnchor,
   onScrollAnchorChange,
+  onRenderedFilesChange,
   fileActions,
   folderActions,
   fileActionsInPalette = true,
@@ -1631,6 +1634,9 @@ export function DiffReview<A = undefined>({
   const [anchorPath, setAnchorPath] = useState<string | null>(null);
   const latestAnchorChange = useRef(onScrollAnchorChange);
   latestAnchorChange.current = onScrollAnchorChange;
+  const latestRenderedFilesChange = useRef(onRenderedFilesChange);
+  latestRenderedFilesChange.current = onRenderedFilesChange;
+  const reportedRenderedFiles = useRef("");
   const anchorFrame = useRef<number | undefined>(undefined);
   useEffect(
     () => () => {
@@ -1664,6 +1670,13 @@ export function DiffReview<A = undefined>({
           const container = instance?.getContainerElement();
           if (container) captureReadingAnchor(container);
           if (!instance || !container) return;
+          const rendered = instance.getRenderedItems().map((item) => pathFromReviewItemId(item.id));
+          // Joined with a byte no path holds, so an unchanged set reports nothing.
+          const renderedKey = rendered.join("\u0000");
+          if (renderedKey !== reportedRenderedFiles.current) {
+            reportedRenderedFiles.current = renderedKey;
+            latestRenderedFilesChange.current?.(rendered);
+          }
           if (pendingAnchor.current && anchorSource.current === "saved") return;
           const anchor = readScrollAnchor(
             container.getBoundingClientRect().top,
