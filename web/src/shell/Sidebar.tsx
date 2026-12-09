@@ -6546,7 +6546,7 @@ function SessionTooltipDetailsBlock({ children }: { children: ReactNode }) {
 function SessionTooltipLink({ href, children }: { href: string | null; children: ReactNode }) {
   if (!href) return children;
   return (
-    <a href={href} target="_blank" rel="noreferrer" className="hover:underline">
+    <a href={href} target="_blank" rel="noreferrer" className="text-link hover:underline">
       {children}
     </a>
   );
@@ -6572,7 +6572,7 @@ function SessionTooltipPullRequestLink({
       href={url}
       target="_blank"
       rel="noreferrer"
-      className="hover:underline"
+      className="text-link hover:underline"
       onClick={pullRequest ? (event) => behavior.onClick(pullRequest, event) : undefined}
     >
       {children}
@@ -6639,7 +6639,10 @@ function SessionTooltipDetails({
     (provider === "github" && github?.repo?.name_with_owner
       ? `https://${github.repo.host ?? "github.com"}/${github.repo.name_with_owner}`
       : null);
-  const branchUrl = repoUrl && branch ? repositoryBranchUrl(provider, repoUrl, branch) : null;
+  // A PR's branch lives in its source repo (a fork's for a fork PR); unknown when its PR isn't read.
+  const branchRepoUrl = pr ? pr.head_repository_url : prUrl ? null : repoUrl;
+  const branchUrl =
+    branchRepoUrl && branch ? repositoryBranchUrl(provider, branchRepoUrl, branch) : null;
   if (
     !shownFamilyDetail &&
     creatorId === null &&
@@ -6762,6 +6765,7 @@ function LegacySessionTooltipContent({
   return (
     <HoverCardContent
       id={id}
+      role="tooltip"
       side="right"
       align="start"
       sideOffset={8}
@@ -6832,6 +6836,7 @@ function SessionTooltipContent({
   }
   return (
     <HoverCardContent
+      // Not an ARIA tooltip: its details hold links. The row still names it as its description.
       id={id}
       side="right"
       align="start"
@@ -8087,6 +8092,7 @@ function PinnedProjectFlyoutContent({
   return (
     <HoverCardContent
       id={id}
+      role="tooltip"
       side="right"
       align="start"
       sideOffset={8}

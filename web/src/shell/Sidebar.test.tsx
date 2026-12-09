@@ -5977,6 +5977,8 @@ describe("Sidebar view options", () => {
           state: "OPEN",
           is_draft: true,
           url: "https://github.com/omnigent-ai/omnigent/pull/419",
+          // Opened from a fork, so its branch lives there, not upstream.
+          head_repository_url: "https://github.com/contributor/omnigent",
         },
       },
     });
@@ -6003,6 +6005,7 @@ describe("Sidebar view options", () => {
     });
     // Each value links to its page on the code host; the branch can also be copied.
     const tooltip = screen.getByTestId("session-tooltip-content");
+    expect(tooltip).not.toHaveAttribute("role");
     expect(within(tooltip).getByRole("link", { name: "omnigent" })).toHaveAttribute(
       "href",
       "https://github.com/omnigent-ai/omnigent",
@@ -6013,7 +6016,7 @@ describe("Sidebar view options", () => {
     );
     expect(within(tooltip).getByRole("link", { name: "onboarding-flow" })).toHaveAttribute(
       "href",
-      "https://github.com/omnigent-ai/omnigent/tree/onboarding-flow",
+      "https://github.com/contributor/omnigent/tree/onboarding-flow",
     );
     expect(within(tooltip).getByRole("button", { name: "Copy branch name" })).toBeInTheDocument();
     expect(usePullRequestInfoMock).toHaveBeenCalledWith("conv_gh");

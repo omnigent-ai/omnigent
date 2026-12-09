@@ -108,6 +108,9 @@ together in Comments.
   **Open on GitHub**, or **Open in sidebar** while GitHub is chosen. Elsewhere,
   and with Shift, ⌘/Ctrl, Alt or middle clicks, the link opens its code host as
   before.
+- `sidebar-flyout-link-click`: With `pull_requests_v2`, a plain click on the PR
+  number in a sidebar row's hover card follows the same setting for the session
+  on screen. Another row's PR opens its code host, without switching sessions.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 

@@ -1182,7 +1182,7 @@ describe("session row hover flyout", () => {
       fireEvent.focus(link);
       const flyout = screen.getByTestId("session-tooltip-content");
       expect(link).toHaveAttribute("aria-describedby", flyout.id);
-      expect(flyout).not.toHaveAttribute("role");
+      expect(flyout).toHaveAttribute("role", "tooltip");
       fireEvent.keyDown(document, { key: "Escape" });
       expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
 

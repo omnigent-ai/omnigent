@@ -1184,7 +1184,10 @@ session. Owner defaults to Me; Others shows shared projects and sessions, and se
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
-minutes old. With the flag off, the funnel sits on the Sessions header and
+minutes old. Its repo, PR number and branch link to their pages on the code host
+(a fork PR's branch to the fork), and a button beside the branch copies its name;
+see `sidebar-flyout-link-click` in `pull-request-conversations.md` for the PR
+link's click. With the flag off, the funnel sits on the Sessions header and
 offers Owner and Archived only.
 
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
