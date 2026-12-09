@@ -329,6 +329,13 @@ describe("a chat PR link's hover card", () => {
     const link = screen.getByRole("link", { name: "the fix" });
     expect(link).not.toHaveAttribute("data-pull-request-state");
     await user.tab();
+    // Well past the card's opening delay, still streaming: no card opens.
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 600);
+        }),
+    );
     expect(screen.queryByTestId("pull-request-reference-card")).toBeNull();
 
     rerender(chatElement());
