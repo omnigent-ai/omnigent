@@ -349,7 +349,6 @@ ${SPACE_KIT_HELPERS}
   var seriesDocs = dict();
   var loaded = { ideas: false, story: false };
   var actionItems = [];
-  var actionWatch = null;
   var actionsKnown = true;
   var seen = {};
   var pending = dict();
@@ -524,8 +523,8 @@ ${SPACE_KIT_HELPERS}
   function runState(name) {
     var action = shownRun(name);
     var entry = pending[name];
-    // Older v1 SDKs do not reconcile a sent receipt with an earlier pending snapshot.
-    if (entry && (Date.now() - entry.at > PENDING_MS || (action && entry.actionId === action.id && (client.agent.reconcilesProgress || entry.starting || action.status !== 'pending')))) { delete pending[name]; entry = null; }
+    // The ledger can report the action before request() resolves, so match either way round.
+    if (entry && (Date.now() - entry.at > PENDING_MS || (action && entry.actionId === action.id))) { delete pending[name]; entry = null; }
     var open = Boolean(entry && !entry.starting) || (isOpen(action) && action.status !== 'pending');
     var undelivered = Boolean(entry && entry.starting) || (!entry && Boolean(action) && action.status === 'pending');
     var working = open && Boolean(action && action.status === 'running');
@@ -838,7 +837,7 @@ ${SPACE_KIT_HELPERS}
       button.toggleAttribute('aria-busy', !actionsKnown || findStarting);
       button.textContent = !actionsKnown ? 'Checking…' : find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
     });
-    var buildBusy = (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    var buildBusy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
     $('empty-custom').hidden = !canAct;
     $('empty-custom-go').disabled = !canAct || buildBusy;
     // Once a story is built the page is that story: another story is a new space.
@@ -1099,10 +1098,7 @@ ${SPACE_KIT_HELPERS}
       preview = client.context.preview === true;
       canWrite = client.hasCapability('data.write') && client.can('write');
       canAct = Boolean(client.agent) && client.can('action') && !preview;
-      if (client.agent && typeof client.agent.onStarting === 'function') client.agent.onStarting(function (starting) {
-        if (!starting && actionWatch && !client.agent.reconcilesProgress) { actionsKnown = false; actionWatch.refresh(); }
-        schedule();
-      });
+      if (client.agent && typeof client.agent.onStarting === 'function') client.agent.onStarting(function () { schedule(); });
       if (!preview && !client.can('action')) notice('You can read this story. Finding, building and refreshing stories run in the owner’s space session.');
       ['ideas', 'story', 'series', 'layout', 'render_reports'].forEach(function (name) { collections[name] = client.data.collection(name); });
       if (viewFailure) report('failed', viewFailure.text);
@@ -1112,7 +1108,7 @@ ${SPACE_KIT_HELPERS}
       collections.layout.watch(function (snapshot) { onSnapshot('layout', snapshot); }, { intervalMs: 8000, limit: 5 });
       if (canAct && typeof client.agent.watch === 'function') {
         actionsKnown = false;
-        actionWatch = client.agent.watch(onActions, { intervalMs: 3000 });
+        client.agent.watch(onActions, { intervalMs: 3000 });
       }
       schedule();
     }, function (error) {

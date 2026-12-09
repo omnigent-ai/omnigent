@@ -343,8 +343,6 @@ export interface OmnigentActionWatch extends OmnigentDisposable {
 }
 
 export interface OmnigentAgent {
-  /** True when the SDK reconciles sent receipts and refreshes watches after session creation. */
-  readonly reconcilesProgress?: boolean;
   /**
    * Asks the viewer's space session (one per viewer and space, shown beside it) to carry out
    * one of the space's declared actions. Needs a click inside the app and edit access to the

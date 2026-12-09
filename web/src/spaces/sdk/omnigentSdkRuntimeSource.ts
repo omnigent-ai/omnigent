@@ -1834,7 +1834,6 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
       }),
       agent: Object.freeze({
-        reconcilesProgress: true,
         request: function (action, params, options) {
           // A retry passes the failed call's key (error.operationId, or its own
           // idempotencyKey) and gets the first request's receipt, never a second action.

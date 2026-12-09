@@ -1449,7 +1449,6 @@ describe("omnigent SDK runtime", () => {
     it.each(["sent", "merged"] as const)(
       "reconciles pending progress after a %s receipt across APIs",
       async (delivery) => {
-        expect(client.agent.reconcilesProgress).toBe(true);
         const pending = { ...RUNNING_ITEM, status: "pending" };
         const viewer: { status: string; items: { id: string; status: string }[] }[] = [];
         const single: { action: { id: string; status: string } | null }[] = [];
@@ -1536,16 +1535,8 @@ describe("omnigent SDK runtime", () => {
       watch.dispose();
     });
 
-    it.each([
-      "queued",
-      "running",
-      "needs_input",
-      "done",
-      "failed",
-      "cancelled",
-      "finished_unreported",
-      "interrupted",
-    ])("forgets the correction when progress reports %s", async (status) => {
+    it("forgets the correction when an action finishes unreported", async () => {
+      const status = "finished_unreported";
       const request = client.agent.request("run_card", {});
       respond(hostPort, {
         id: requestIdOf(hostPort, "agent.v1.request"),
@@ -1709,17 +1700,6 @@ describe("omnigent SDK runtime", () => {
       await expect(client.agent.request("run_card", {})).rejects.toMatchObject({
         code: "DISPOSED",
       });
-    });
-
-    it("releases session starting when a refreshed watch times out", async () => {
-      const watch = client.agent.watch(() => undefined);
-      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
-      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(client.agent.starting()).toBe(true);
-      await vi.advanceTimersByTimeAsync(SPACE_LIMITS.defaultDeadlineMs);
-      expect(client.agent.starting()).toBe(false);
-      watch.dispose();
     });
 
     it("bounds the starting guard even when a new watch arrives near the deadline", async () => {

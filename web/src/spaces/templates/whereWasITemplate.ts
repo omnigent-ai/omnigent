@@ -531,7 +531,6 @@ ${SPACE_KIT_HELPERS}
   var runDocs = dict();
   var dismissedDocs = dict();
   var actionItems = [];
-  var actionWatch = null;
   var actionsKnown = true;
   var seen = {};
   // Next steps that finished while this page watched, by step ID: they show as done for a moment
@@ -912,8 +911,8 @@ ${SPACE_KIT_HELPERS}
       if (!pending && record && (record.state === 'done' || record.state === 'failed')) return recordedStep(record);
       return { run: 'sending', text: 'Checking…', spin: true };
     }
-    // Older v1 SDKs do not reconcile a sent receipt with an earlier pending snapshot.
-    if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id && (client.agent.reconcilesProgress || pending.starting || action.status !== 'pending')))) { delete pendingSteps[step.id]; pending = null; }
+    // The ledger can report the action before request() resolves, so match either way round.
+    if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id))) { delete pendingSteps[step.id]; pending = null; }
     if (pending && !pending.error && pending.starting && sessionStarting()) return { run: 'sending', text: STARTING_TEXT, spin: true };
     if (pending) return pending.error ? { run: 'failed', text: pending.error, retry: true } : { run: 'sending', text: pending.text, spin: !pending.starting, retry: pending.starting };
     if (isOpen(action)) {
@@ -1560,7 +1559,7 @@ ${SPACE_KIT_HELPERS}
     var box = $('run');
     box.replaceChildren();
     var action = shownScan();
-    if (pendingScan && (Date.now() - pendingScan.at > PENDING_MS || (action && pendingScan.actionId === action.id && (client.agent.reconcilesProgress || pendingScan.starting || action.status !== 'pending')))) pendingScan = null;
+    if (pendingScan && (Date.now() - pendingScan.at > PENDING_MS || (action && pendingScan.actionId === action.id))) pendingScan = null;
     var open = Boolean(pendingScan && !pendingScan.starting) || (isOpen(action) && action.status !== 'pending');
     var undelivered = Boolean(pendingScan && pendingScan.starting) || (!pendingScan && action && action.status === 'pending');
     var working = open && Boolean(action && action.status === 'running');
@@ -1889,10 +1888,7 @@ ${SPACE_KIT_HELPERS}
       preview = client.context.preview === true;
       canWrite = client.hasCapability('data.write') && client.can('write');
       canAct = Boolean(client.agent) && client.can('action') && !preview;
-      if (client.agent && typeof client.agent.onStarting === 'function') client.agent.onStarting(function (starting) {
-        if (!starting && actionWatch && !client.agent.reconcilesProgress) { actionsKnown = false; actionWatch.refresh(); }
-        schedule();
-      });
+      if (client.agent && typeof client.agent.onStarting === 'function') client.agent.onStarting(function () { schedule(); });
       $('automate').hidden = !canAct;
       if (!preview && !client.can('action')) notice('You can look at this page. Scanning and next steps run in the owner’s space session.');
       radarCollection = client.data.collection('radar');
@@ -1911,7 +1907,7 @@ ${SPACE_KIT_HELPERS}
       patternsCollection.watch(onPatterns, { intervalMs: 8000, limit: 5 });
       if (canAct && typeof client.agent.watch === 'function') {
         actionsKnown = false;
-        actionWatch = client.agent.watch(onActions, { intervalMs: 3000 });
+        client.agent.watch(onActions, { intervalMs: 3000 });
       }
       schedule();
     }, function (error) {
