@@ -633,13 +633,15 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
         await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.parametrize("outcome", ["connects", "expires", "dies", "no_alive_budget"])
+@pytest.mark.parametrize(
+    "outcome", ["connects", "expires", "dies", "unconfirmed", "host_replaced", "no_alive_budget"]
+)
 async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) -> None:
     """A runner the host still reports alive when the grace ends is waited for, bounded.
 
     Its tunnel may be throttled; a relaunch would stop it and fail the other
-    messages waiting for it. The wait runs to the alive budget and still ends
-    as soon as the host reports the process gone.
+    messages waiting for it. The wait runs to the alive budget and ends as soon
+    as the host stops confirming the process alive or its connection is replaced.
     """
     from omnigent.server.routes._sessions import orchestration
 
@@ -647,13 +649,14 @@ async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) 
     monkeypatch.setattr(orchestration, "time", SimpleNamespace(monotonic=clock.monotonic))
     monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0)
     connection = SimpleNamespace(host_id="host-alive")
-    registry = SimpleNamespace(get=lambda _host_id: connection)
+    registered = {"host-alive": connection}
+    registry = SimpleNamespace(get=registered.get)
     client = object()
     waits: list[float] = []
     grace_over = asyncio.Event()
     extended = asyncio.Event()
     connections: asyncio.Queue[object] = asyncio.Queue()
-    statuses: asyncio.Queue[str] = asyncio.Queue()
+    statuses: asyncio.Queue[str | None] = asyncio.Queue()
 
     async def wait(*_args: Any, timeout_s: float, **_kwargs: Any) -> object:
         waits.append(timeout_s)
@@ -664,7 +667,7 @@ async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) 
         extended.set()
         return await connections.get()
 
-    async def status(*_args: Any) -> str:
+    async def status(*_args: Any) -> str | None:
         return await statuses.get()
 
     monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
@@ -697,6 +700,13 @@ async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) 
                 assert await task is client
             elif outcome == "dies":
                 statuses.put_nowait("dead")
+                assert await task is None
+            elif outcome == "unconfirmed":
+                statuses.put_nowait(None)  # the host didn't answer the poll
+                assert await task is None
+            elif outcome == "host_replaced":
+                registered["host-alive"] = SimpleNamespace(host_id="host-alive")
+                statuses.put_nowait("alive")
                 assert await task is None
             else:
                 connections.put_nowait(None)
