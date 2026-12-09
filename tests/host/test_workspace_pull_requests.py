@@ -19,7 +19,12 @@ from connectrpc.code import Code
 
 from omnigent import config
 from omnigent.api.workspace.v1alpha1 import workspace_pb2 as pb
-from omnigent.host.frames import HostWorkspaceCallFrame, PullRequestVouch
+from omnigent.host.frames import (
+    CAP_PULL_REQUEST_EXPECTED_ACCOUNT,
+    HOST_CAPABILITIES,
+    HostWorkspaceCallFrame,
+    PullRequestVouch,
+)
 from omnigent.host.workspace_methods import WORKSPACE_METHODS
 from omnigent.host.workspace_payloads import payload_dict
 from omnigent.host.workspace_service import serve_tunnel_call, start_workspace_socket
@@ -152,9 +157,10 @@ async def test_capabilities_say_the_info_names_the_write_account_only_with_pull_
     assert "pull_request_account.write_account" in _capabilities(with_session)
     assert "pull_request_account.write_account" not in _capabilities(without)
     assert "pull_request_account.write_account" not in _capabilities(without_gh)
-    # A host that refuses a write as another account than the client's says so the same way.
-    assert "pull_request_account.expected_account" in _capabilities(with_session)
-    assert "pull_request_account.expected_account" not in _capabilities(without)
+    # It says it checks a write's expected account in its hello instead, where an older
+    # server can't pass the claim on to clients without forwarding the account.
+    assert "pull_request_account.expected_account" not in _capabilities(with_session)
+    assert CAP_PULL_REQUEST_EXPECTED_ACCOUNT in HOST_CAPABILITIES
 
 
 async def test_the_host_refuses_a_pr_another_session_recorded(

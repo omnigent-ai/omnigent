@@ -25,6 +25,7 @@ from connectrpc.server import DEFAULT_READ_MAX_BYTES
 from omnigent.api.workspace.v1alpha1 import workspace_pb2 as pb
 from omnigent.host import workspace_service
 from omnigent.host.frames import (
+    CAP_PULL_REQUEST_EXPECTED_ACCOUNT,
     HostHelloFrame,
     HostWorkspaceCallFrame,
     HostWorkspaceReplyFrame,
@@ -32,7 +33,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
-from omnigent.host.workspace_methods import WORKSPACE_METHODS
+from omnigent.host.workspace_methods import EXPECTED_ACCOUNT_FEATURE, WORKSPACE_METHODS
 from omnigent.host.workspace_payloads import payload_dict, payload_struct
 from omnigent.host.workspace_pull_request_input import (
     MAX_ATTACHMENT_BYTES,
@@ -949,10 +950,18 @@ async def test_a_read_cut_off_by_the_host_stays_safe_to_retry(tmp_path: Path, me
     assert cut_off.value.code == Code.UNAVAILABLE
 
 
-def _listing_through_server(tmp_path: Path, host_lists: list[str], *, session_owner: bool) -> Any:
+def _listing_through_server(
+    tmp_path: Path,
+    host_lists: list[str],
+    *,
+    session_owner: bool,
+    hello_capabilities: tuple[str, ...] = (),
+) -> Any:
     """The server's GetCapabilities, for a host that lists ``host_lists``."""
     registry = HostRegistry()
-    hello = HostHelloFrame(version="t", frame_protocol_version=1, name="ws")
+    hello = HostHelloFrame(
+        version="t", frame_protocol_version=1, name="ws", capabilities=list(hello_capabilities)
+    )
     host = registry.register("host_ws", object(), hello, owner=None)  # type: ignore[arg-type]
 
     def send_text(conn: HostConnection, text: str) -> None:
@@ -973,6 +982,27 @@ def _listing_through_server(tmp_path: Path, host_lists: list[str], *, session_ow
         callable_methods=callable_methods(browse=True, session_owner=session_owner),
     )
     return service.get_capabilities(pb.GetCapabilitiesRequest(), None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("host_lists", "hello_capabilities", "listed"),
+    [
+        (["SetPullRequestAccount"], (CAP_PULL_REQUEST_EXPECTED_ACCOUNT,), True),
+        (["SetPullRequestAccount"], (), False),
+        (["SetPullRequestAccount", EXPECTED_ACCOUNT_FEATURE], (), False),
+        (["ListDirectory"], (CAP_PULL_REQUEST_EXPECTED_ACCOUNT,), False),
+    ],
+    ids=["host-checks", "older-host", "host-lists-it-itself", "no-pull-requests"],
+)
+async def test_only_the_server_lists_the_expected_account_check(
+    tmp_path: Path, host_lists: list[str], hello_capabilities: tuple[str, ...], listed: bool
+) -> None:
+    """An older server passes on features it doesn't know, so the host can't list this one."""
+    response = await _listing_through_server(
+        tmp_path, host_lists, session_owner=True, hello_capabilities=hello_capabilities
+    )
+
+    assert (EXPECTED_ACCOUNT_FEATURE in response.capabilities) is listed
 
 
 @pytest.mark.parametrize("session_owner", [True, False], ids=["owner", "non-owner"])

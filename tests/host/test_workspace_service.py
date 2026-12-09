@@ -74,7 +74,6 @@ from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, G
 from omnigent.host.workspace_methods import WORKSPACE_METHODS
 from omnigent.host.workspace_service import (
     _SERVED,
-    EXPECTED_ACCOUNT_FEATURE,
     WRITE_ACCOUNT_FEATURE,
     WorkspaceService,
     _Served,
@@ -1056,7 +1055,7 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
     # call; tests/host/test_workspace_api_pull_requests.py covers both.
     pull_requests = {name for name, method in WORKSPACE_METHODS.items() if method.pull_request}
     # The pull request methods' own feature comes and goes with them.
-    pull_requests |= {WRITE_ACCOUNT_FEATURE, EXPECTED_ACCOUNT_FEATURE}
+    pull_requests.add(WRITE_ACCOUNT_FEATURE)
     listed = set(response.capabilities) - pull_requests
     assert listed ^ (_RG_METHODS - _WITH_RG) == {
         "ListDirectory",

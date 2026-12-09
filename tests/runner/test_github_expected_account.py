@@ -481,6 +481,20 @@ def test_every_public_pull_request_callable_is_classified() -> None:
     assert set(WRITES) | set(NOT_WRITES) <= discovered | set(), "drop callables that are gone"
 
 
+@pytest.mark.parametrize("write", ["facet.merge", "facet.disable_auto_merge", "facet.merge_as"])
+def test_a_sandbox_merge_as_the_account_the_client_showed_runs_untokened(
+    monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh, tmp_path: Path, write: str
+) -> None:
+    """A sandbox's one identity has no token of its own, which isn't a signed-out account."""
+    monkeypatch.setattr(github, "_in_sandbox", lambda: True)
+
+    with github.expected_account_scope(SAVED):
+        WRITES[write](str(tmp_path), _reference())
+
+    assert [argv[:2] for argv in fake_gh.writes()] == [["pr", "merge"]]
+    assert not [argv for argv in fake_gh.gh() if argv[:2] == ["auth", "token"]]
+
+
 @pytest.mark.parametrize("write", sorted(WRITES))
 def test_every_write_refuses_an_account_the_client_didnt_show(
     fake_gh: FakeGh, tmp_path: Path, write: str

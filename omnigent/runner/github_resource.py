@@ -2812,11 +2812,13 @@ def _run_pr_merge(
     with _gh_deadline_scope(time.monotonic() + _PR_EDIT_REQUEST_SECONDS):
         _host_args(root, reference)
         sandbox_login: str | None = None
+        # Only a merge as a chosen account checks its token here; _write_account checks its own.
+        login: str | None = None
         if account is None:
-            login, token = _write_account(root, reference, timed_out=timed_out)
+            _, token = _write_account(root, reference, timed_out=timed_out)
         elif _in_sandbox():
             _check_expected_account(account)
-            token, login = None, None
+            token = None
             sandbox_login = _active_login(root, reference.host)
         else:
             # A merge as a chosen account names it, so the client must have shown it.

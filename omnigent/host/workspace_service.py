@@ -140,8 +140,6 @@ class _Served:
 
 # A PR's info names the account its writes use: a client may then offer changes as that account.
 WRITE_ACCOUNT_FEATURE = "pull_request_account.write_account"
-# A write the server sends with the client's expected account runs only as that account.
-EXPECTED_ACCOUNT_FEATURE = "pull_request_account.expected_account"
 
 
 def _snapshot_features() -> tuple[str, ...]:
@@ -180,9 +178,7 @@ _SERVED: dict[str, _Served] = {
     # Served only over the tunnel, for a call the server sent with its session.
     **{name: _Served(tool="gh") for name in PULL_REQUEST_METHODS},
     # The info names the account writes run as, a sandbox's own one included.
-    "SetPullRequestAccount": _Served(
-        features=(WRITE_ACCOUNT_FEATURE, EXPECTED_ACCOUNT_FEATURE), tool="gh"
-    ),
+    "SetPullRequestAccount": _Served(features=(WRITE_ACCOUNT_FEATURE,), tool="gh"),
 }
 
 

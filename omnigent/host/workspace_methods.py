@@ -42,6 +42,9 @@ class WorkspaceMethod:
     no_side_effects: bool = False
 
 
+# Listed by the server alone, when it forwards the owner's expected account and the host
+# checks it: a write then runs only as the account the client showed.
+EXPECTED_ACCOUNT_FEATURE = "pull_request_account.expected_account"
 # The request fields that name pull requests; the server vouches for each one named.
 PULL_REQUEST_FIELDS = frozenset({"pr_url", "pull_requests"})
 # Pull request methods that find pull requests beyond the session's own. Only the server's

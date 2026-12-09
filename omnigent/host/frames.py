@@ -113,6 +113,10 @@ CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
 # The host runs ``host.chrome_profile_setup*`` and ``host.chrome_profile_reset``
 # for its host-owned Chrome:
 CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
+# The host refuses a pull request write whose ``expected_account`` isn't the account it
+# would run as. The server, not the host, lists the workspace feature to clients, since an
+# older server would pass a host-listed one on without forwarding the account:
+CAP_PULL_REQUEST_EXPECTED_ACCOUNT = "pull_request_expected_account"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -139,6 +143,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_MEMORY_IMPORT_SKILL,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
+    CAP_PULL_REQUEST_EXPECTED_ACCOUNT,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:

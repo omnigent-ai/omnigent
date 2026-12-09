@@ -35,6 +35,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     PullRequestFailure,
 )
 from omnigent.host.frames import (
+    CAP_PULL_REQUEST_EXPECTED_ACCOUNT,
     HostWorkspaceCallFrame,
     HostWorkspaceCancelFrame,
     HostWorkspaceReplyFrame,
@@ -43,6 +44,7 @@ from omnigent.host.frames import (
 )
 from omnigent.host.workspace_methods import (
     CANCELLABLE_STREAMS,
+    EXPECTED_ACCOUNT_FEATURE,
     PULL_REQUEST_FINDERS,
     WORKSPACE_METHODS,
     WorkspaceMethod,
@@ -216,12 +218,25 @@ class HostWorkspaceService(WorkspaceServiceMethods):
             )
         )
         names = [name for name in response.capabilities if self._lists(name)]
+        if "SetPullRequestAccount" in names and self._checks_expected_account():
+            names.append(EXPECTED_ACCOUNT_FEATURE)
         if names != list(response.capabilities):
             response = GetCapabilitiesResponse(capabilities=names)
         return response
 
+    def _checks_expected_account(self) -> bool:
+        """Whether this server forwards the owner's expected account to a host that checks it."""
+        target = self._target
+        return (
+            isinstance(target, HostTarget)
+            and CAP_PULL_REQUEST_EXPECTED_ACCOUNT in target.host.hello.capabilities
+        )
+
     def _lists(self, name: str) -> bool:
         """Whether GetCapabilities passes on a method or feature name the host listed."""
+        if name == EXPECTED_ACCOUNT_FEATURE:
+            # Only the server can say its writes carry the account, so a host's listing is dropped.
+            return False
         method = WORKSPACE_METHODS.get(name)
         if method is None:
             # A newer host's method this server has no gate for would be a 404 here.
