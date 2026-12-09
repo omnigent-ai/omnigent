@@ -102,7 +102,8 @@ def _client_headers(scope: Scope) -> dict[str, str]:
 
 def _is_search(query_string: bytes) -> bool:
     """Whether a session-list query is a search, as the route reads it (last value, non-empty)."""
-    if b"search" not in query_string:
+    # Skip decoding a query that can't name the parameter, even percent-encoded.
+    if b"search" not in query_string and b"%" not in query_string:
         return False
     values = [
         value
@@ -205,7 +206,7 @@ class _OverrideFileSource:
     def _read(self) -> TrafficShedPolicy | None:
         try:
             text = self._path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             _logger.warning("traffic shed override file unreadable: %s", self._path, exc_info=True)
             return None
         named = {line.split("#", 1)[0].strip().lower() for line in text.splitlines()}
