@@ -13,7 +13,11 @@ import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { Link, useLocation, useRebasePath } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import { useSpaceRailRequest } from "@/lib/spaceRailTabs";
+import {
+  SPACE_FULL_SCREEN_PARAM,
+  spaceCoversConversation,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SIDEBAR_HOVER_HIGHLIGHT, SIDEBAR_ROW } from "@/shell/sidebarStyles";
 import type { PinnedSpace } from "@/spaces/api/spaceApi";
@@ -127,19 +131,23 @@ export function SpaceSidebarNav({
 }) {
   const enabled = useSpacesEnabled();
   const shelf = useSpaceShelf();
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const rebasePath = useRebasePath();
   const fullScreenId = useFullScreenSpaceId();
   useLinkedSpacesSync();
+  // The session whose chat is on screen: not one a space covers, where new messages go unseen.
+  const routeSessionId = sessionIdFromPath(pathname, rebasePath("/c/"));
+  const urlSpace = new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM);
+  const chatCovered = useSpaceRailRequest((state) =>
+    spaceCoversConversation(state, routeSessionId ?? undefined, urlSpace),
+  );
+  const openSessionId = chatCovered ? null : routeSessionId;
   if (!enabled) return null;
   const pinned = shelf.data?.pinned ?? [];
   const isCurrent = (pinId: string) =>
     rebasePath(spaceBoardPath(pinId)) === pathname || fullScreenId === pinId;
   const spaceCurrent =
     (active || fullScreenId !== null) && pinned.every((pin) => !isCurrent(pin.id));
-  // A full screen space hides its session's chat, so that session's new messages go unseen.
-  const openSessionId =
-    fullScreenId === null ? sessionIdFromPath(pathname, rebasePath("/c/")) : null;
   return (
     <>
       <PrimaryNavLink

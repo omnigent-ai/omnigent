@@ -294,11 +294,11 @@ export function useShowSpaceInSession() {
       handlesActions?: boolean;
     }) => linkSpaceToSession(spaceId, sessionId, shown, { handlesActions }),
     scope: SESSION_SHELF_SCOPE,
-    onSuccess: (spaces, { spaceId, sessionId, handlesActions = true }) => {
+    onSuccess: (spaces, { spaceId, sessionId, shown, handlesActions = true }) => {
       queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
       void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
       // A session shown the space to take its actions may now be the viewer's space session.
-      if (handlesActions) {
+      if (shown && handlesActions) {
         void queryClient.invalidateQueries({ queryKey: spaceSessionKey(spaceId) });
       }
     },
