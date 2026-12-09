@@ -928,6 +928,13 @@ _SQLITE_MAX_BOUND_PARAMETERS = 999
 # the connection's actual max_allowed_packet instead (see
 # _bulk_insert_budget_bytes).
 _BULK_ITEM_INSERT_MAX_BYTES = 32 * 1024 * 1024
+# Worst-case wire growth for one bound text or binary value: MySQL's text
+# protocol escapes backslashes, quotes and control characters, which at most
+# doubles the value's UTF-8 encoding.
+_BULK_VALUE_ESCAPE_HEADROOM = 2
+# Flat per-value estimate covering quoting, separators, the column names a
+# row repeats, and non-text values (ints, enum codes) bound per row.
+_BULK_VALUE_OVERHEAD_BYTES = 32
 
 
 def _bulk_insert_max_rows(dialect_name: str, column_count: int) -> int:
@@ -957,10 +964,11 @@ def _bulk_insert_budget_bytes(session: Session, dialect_name: str) -> int:
     MySQL serializes a statement into one packet bounded by the connection's
     ``max_allowed_packet``, which deployments configure individually, so read
     it from the transaction's own connection (one query per fork, not per
-    chunk) and budget half of it — text-protocol escaping of binary payloads
-    can roughly double a statement's wire size, and the estimate ignores
-    per-row column overhead. Other dialects have no comparable
-    per-statement packet limit and keep the static byte budget.
+    chunk). The budget is half the packet: the per-row estimate
+    (:func:`_estimated_row_bytes`) already doubles bound values for
+    escaping, and the remaining margin covers the statement text itself and
+    any per-statement prefixes a deployment adds. Other dialects have no
+    comparable per-statement packet limit and keep the static byte budget.
 
     :param session: Active SQLAlchemy session (one fork transaction).
     :param dialect_name: The session's dialect name, e.g. ``"mysql"``.
@@ -972,26 +980,47 @@ def _bulk_insert_budget_bytes(session: Session, dialect_name: str) -> int:
     return max_packet // 2
 
 
+def _estimated_row_bytes(item_values: dict[str, Any]) -> int:
+    """
+    Conservative wire bytes one row adds to a multi-row INSERT statement.
+
+    Counts every bound value, not just the payload column, and measures
+    text in UTF-8 bytes with escape headroom, so a chunk kept under the
+    byte budget stays under the server's packet limit even for payloads
+    whose escaped wire form is much larger than their Python string length
+    (backslash-heavy or multi-byte text can roughly double).
+
+    :param item_values: One row's value dict keyed by table column.
+    :returns: The estimated encoded bytes for the row.
+    """
+    total = 0
+    for value in item_values.values():
+        if isinstance(value, (bytes, bytearray)):
+            total += _BULK_VALUE_ESCAPE_HEADROOM * len(value) + _BULK_VALUE_OVERHEAD_BYTES
+        elif isinstance(value, str):
+            encoded_bytes = len(value.encode("utf-8", "surrogatepass"))
+            total += _BULK_VALUE_ESCAPE_HEADROOM * encoded_bytes + _BULK_VALUE_OVERHEAD_BYTES
+        else:
+            total += _BULK_VALUE_OVERHEAD_BYTES
+    return total
+
+
 def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]) -> None:
     """
     Persist conversation-item rows via chunked multi-row INSERT statements.
 
     A per-row ORM add lets the driver rewrite the batch only when it
-    recognizes the statement shape: on MySQL, pymysql turns an
-    ``executemany`` into a multi-row INSERT only when the statement text
-    matches its plain ``INSERT ... VALUES`` pattern. A statement that
-    carries a leading SQL comment — query tagging and tracing hints do
-    this — falls back to one wire round trip per row, so forking a session
-    with ~12k items issues ~12k statements inside a single transaction,
-    which can run long enough for the server to drop the connection
-    (MySQL error 2013) and fail the whole fork.
-    ``insert().values([...])`` compiles each chunk to one multi-VALUES
-    statement executed with plain bound parameters, which stays a single
-    round trip per chunk regardless of the driver's statement-shape
-    rewriting, and needs none of it. Chunking derives from the session's
-    dialect at insert time so every backend stays under its
-    bound-parameter ceiling (see :func:`_bulk_insert_max_rows`) and packet
-    limit (see :func:`_bulk_insert_budget_bytes`).
+    recognizes the statement shape: on MySQL, a statement that begins with
+    a SQL comment (query tagging and tracing setups add them) defeats
+    pymysql's executemany rewriting, so the fork pays one wire round trip
+    per copied item. An explicit ``insert().values([...])`` compiles each
+    chunk to one multi-VALUES statement executed with plain bound
+    parameters — a single round trip per chunk regardless of the driver's
+    rewriting. Chunks stay under the dialect's bound-parameter ceiling
+    (see :func:`_bulk_insert_max_rows`) and byte budget (see
+    :func:`_bulk_insert_budget_bytes`); each row's contribution is
+    estimated conservatively (:func:`_estimated_row_bytes`), and a row
+    larger than the budget goes in a statement of its own.
 
     :param session: Active SQLAlchemy session (one fork transaction).
     :param rows: Pre-built item value dicts keyed like the ORM constructor
@@ -1008,7 +1037,7 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
     chunk_bytes = 0
     for row in rows:
         item_values = {key: value for key, value in row.items() if key in item_columns}
-        row_bytes = len(item_values.get("data") or "")
+        row_bytes = _estimated_row_bytes(item_values)
         if chunk and (len(chunk) >= max_rows or chunk_bytes + row_bytes > budget_bytes):
             session.execute(insert(SqlConversationItem).values(chunk))
             chunk = []
