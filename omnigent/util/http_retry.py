@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import random
 import time
@@ -88,7 +89,16 @@ def jittered_retry_delay(
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
-    value = response.headers.get("retry-after")
+    return parse_retry_after(response.headers.get("retry-after"))
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Return a ``Retry-After`` header value in seconds, or ``None`` when unusable.
+
+    :param value: The header value, delta-seconds or an HTTP date, e.g. ``"3"``.
+    :returns: A positive delay, e.g. ``3.0``; ``None`` for a missing, malformed,
+        zero or past value.
+    """
     if value is None:
         return None
     try:
@@ -104,3 +114,25 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     if not math.isfinite(delay) or delay <= 0:
         return None
     return delay
+
+
+def close_reason_retry_after(reason: str | None) -> float | None:
+    """Return the ``retry_after_s`` hint from a rate-limit WebSocket close reason.
+
+    Servers close a rate-limited socket with 1013 and a compact JSON reason,
+    e.g. ``{"code": "rate_limited", "limit": "ws_messages", "retry_after_s": 5}``.
+
+    :param reason: The close reason text, or ``None``.
+    :returns: The positive hint in seconds, or ``None`` when the reason carries none.
+    """
+    if not reason:
+        return None
+    try:
+        payload = json.loads(reason)
+    except ValueError:
+        return None
+    hint = payload.get("retry_after_s") if isinstance(payload, dict) else None
+    if isinstance(hint, bool) or not isinstance(hint, (int, float)):
+        return None
+    delay = float(hint)
+    return delay if math.isfinite(delay) and delay > 0 else None

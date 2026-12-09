@@ -7,7 +7,10 @@ from dataclasses import dataclass, field
 
 import pytest
 from opentelemetry.util.types import Attributes
-from websockets.exceptions import ConnectionClosedError
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
+from websockets.frames import Close
+from websockets.http11 import Response
 
 from omnigent.runtime.websocket_metrics import (
     CONNECTIONS_METRIC_NAME,
@@ -18,6 +21,7 @@ from omnigent.runtime.websocket_metrics import (
     record_websocket_disconnected,
     websocket_close_code,
     websocket_close_reason,
+    websocket_rate_limit_hint,
 )
 
 
@@ -179,3 +183,42 @@ def test_public_recorders_respect_telemetry_opt_in(
     record_websocket_disconnected("runner", None)
 
     assert calls == []
+
+
+def _upgrade_rejected(status: int, retry_after: str | None = None) -> InvalidStatus:
+    headers = Headers()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return InvalidStatus(Response(status, "", headers, b""))
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        pytest.param(_upgrade_rejected(429, "7"), (True, 7.0), id="429-retry-after"),
+        pytest.param(_upgrade_rejected(429), (True, None), id="429-no-hint"),
+        pytest.param(
+            ConnectionClosedError(
+                Close(1013, '{"code":"rate_limited","limit":"ws_connect","retry_after_s":5}'),
+                None,
+            ),
+            (True, 5.0),
+            id="1013-json-hint",
+        ),
+        pytest.param(
+            ConnectionClosedError(Close(1013, "try again later"), None),
+            (True, None),
+            id="1013-no-hint",
+        ),
+        pytest.param(_upgrade_rejected(503), (False, None), id="503"),
+        pytest.param(
+            ConnectionClosedError(Close(1012, "service restart"), None), (False, None), id="1012"
+        ),
+        pytest.param(None, (False, None), id="none"),
+    ],
+)
+def test_websocket_rate_limit_hint(
+    error: BaseException | None, expected: tuple[bool, float | None]
+) -> None:
+    """429 upgrades and 1013 closes are rate limits; their hints are read when present."""
+    assert websocket_rate_limit_hint(error) == expected

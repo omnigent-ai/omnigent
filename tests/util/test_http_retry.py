@@ -84,3 +84,24 @@ def test_transport_failure_retry_uses_jitter(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: high / 2)
 
     assert http_retry.jittered_retry_delay(None, backoff=2.0, max_delay=10.0) == 3.0
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        pytest.param(
+            '{"code":"rate_limited","limit":"ws_messages","retry_after_s":5}', 5.0, id="int"
+        ),
+        pytest.param('{"code":"load_shed","retry_after_s":2.5}', 2.5, id="float"),
+        pytest.param('{"code":"rate_limited"}', None, id="no-hint"),
+        pytest.param('{"retry_after_s":0}', None, id="zero"),
+        pytest.param('{"retry_after_s":true}', None, id="bool"),
+        pytest.param('{"retry_after_s":"5"}', None, id="string"),
+        pytest.param("[5]", None, id="not-an-object"),
+        pytest.param("try again later", None, id="plain-text"),
+        pytest.param(None, None, id="missing"),
+    ],
+)
+def test_close_reason_retry_after(reason: str | None, expected: float | None) -> None:
+    """A 1013 close reason's JSON ``retry_after_s`` is the only accepted hint."""
+    assert http_retry.close_reason_retry_after(reason) == expected
