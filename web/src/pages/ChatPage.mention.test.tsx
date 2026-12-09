@@ -1690,7 +1690,7 @@ describe("Composer pasted chips", () => {
   });
 
   it("keeps a pasted file in the tray when the composer refuses the chip's insert", async () => {
-    await renderCodeMirrorComposer(undefined, { disabled: true });
+    await renderCodeMirrorComposer(undefined, { readOnlyReason: "Read-only session" });
     paste({ files: [new File(["s"], "shot.png", { type: "image/png" })] });
     // The paste's default was cancelled, so the file must not be lost: it lands in the tray.
     expect(tokens()).toEqual([]);

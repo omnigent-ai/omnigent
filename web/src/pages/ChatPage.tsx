@@ -3221,16 +3221,21 @@ function ComposerImpl(
     attachmentsRef.current.replaceFiles(rewindPrefill.files);
   }, [rewindPrefill, conversationId, settledConversationId, replaceText]);
 
-  // Locked for typing or for sending. An unreachable session only blocks sending, so
-  // its draft stays editable; a host that reconnects on send takes both.
+  // Locked for typing or for sending. A session that is unreachable or still resolving its
+  // agent only blocks sending, so its draft stays editable; a host that reconnects on send takes both.
   const composerLocked =
     ((disabled || (unreachable && !sendReconnectsArca)) && sendDisabledReason === null) ||
     isReadOnly ||
     composerLockedByBtw;
-  const inputDisabled =
-    (disabled && sendDisabledReason === null) || isReadOnly || composerLockedByBtw;
-  const sendBlockedOffline = composerLocked && !inputDisabled;
+  const inputDisabled = isReadOnly || composerLockedByBtw;
+  const waitingForAgent = disabled && sendDisabledReason === null && !inputDisabled;
+  const sendBlockedOffline = composerLocked && !inputDisabled && !waitingForAgent;
   const offlineSendReason = "The session is offline. Reconnect it to send.";
+  const sendBlockedReason = waitingForAgent
+    ? "Waiting for the session's agent. Try sending again in a moment."
+    : sendBlockedOffline
+      ? offlineSendReason
+      : null;
   // A disabled textarea can't take focus, so the focus above is lost while the
   // session starts. Focus it once it enables, unless the user focused something else.
   const inputDisabledRef = useRef(inputDisabled);
@@ -4069,9 +4074,9 @@ function ComposerImpl(
     } else if (sendReconnectsArca) {
       completeMenuSelection(cmd);
       holdCommandForArca();
-    } else if (sendBlockedOffline) {
+    } else if (sendBlockedReason !== null) {
       completeMenuSelection(cmd);
-      toast.error(offlineSendReason);
+      toast.error(sendBlockedReason);
     } else {
       // Execute immediately — no argument needed.
       // /compact clears its draft only after the busy guard accepts it.
@@ -4364,8 +4369,7 @@ function ComposerImpl(
       return settledConversationId === conversationId && !composerLockedByBtw;
     },
     appendReplyQuote(text) {
-      const blocked = disabled || isReadOnly;
-      if (blocked || composerLockedByBtw || !text.trim()) return false;
+      if (inputDisabled || !text.trim()) return false;
       appendQuote(text);
       textareaRef.current = tailTextareaRef.current;
       dirtyRef.current = true;
@@ -4456,16 +4460,16 @@ function ComposerImpl(
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
-      disabled ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
       return;
-    // Offline drafting: Enter and Mod+Enter land here too, so nothing sends until reconnect.
-    if (sendBlockedOffline) {
-      toast.error(offlineSendReason);
+    // Drafting while blocked: Enter and Mod+Enter land here too, so nothing sends until unblocked.
+    if (sendBlockedReason !== null) {
+      toast.error(sendBlockedReason);
       return;
     }
+    if (disabled) return;
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -5237,7 +5241,7 @@ function ComposerImpl(
                 quotes={draft.quotes}
                 activeTextId={activeTextId}
                 keyboard={{ submitWithModEnter, preventsKeyboardSubmit }}
-                disabled={disabled || isReadOnly || composerLockedByBtw}
+                disabled={inputDisabled}
                 onGrowth={onViewportShrinkPinScroll}
                 onRemove={(id) => {
                   removeQuote(id);
@@ -5518,8 +5522,7 @@ function ComposerImpl(
                       title={
                         showInterruptButton
                           ? undefined
-                          : (sendDisabledReason ??
-                            (sendBlockedOffline ? offlineSendReason : undefined))
+                          : (sendDisabledReason ?? sendBlockedReason ?? undefined)
                       }
                       label={showInterruptButton ? "Interrupt" : "Send"}
                     />
