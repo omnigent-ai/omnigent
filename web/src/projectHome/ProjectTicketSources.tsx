@@ -231,7 +231,8 @@ function ProjectSourcesControl({
               )}
               {iconOnly ? (
                 <>
-                  <span>Connections</span>
+                  {/* A phone's action row drops the word so the Lead button and New ticket fit. */}
+                  <span className="@max-[26rem]/topbar:hidden">Connections</span>
                   {linkedCount > 0 && (
                     <span className="rounded bg-muted px-1.5 text-xs leading-5 tabular-nums">
                       {linkedCount}

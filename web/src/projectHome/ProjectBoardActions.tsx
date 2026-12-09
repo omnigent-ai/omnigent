@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 import { ProjectCostBadge } from "./ProjectCost";
+import { ProjectLeadButton } from "./ProjectLeadButton";
 import { PROJECT_FILE_PARAM } from "./ProjectFileViewer";
 import { ticketPanelSearch } from "./projectHomeNavigation";
 import { useTicketProject } from "./useProjectTickets";
@@ -49,6 +50,7 @@ export function ProjectBoardActions({
         role="group"
         aria-label="Project actions"
       >
+        <ProjectLeadButton projectName={projectName} touch />
         <div className="ml-auto flex items-center gap-1">
           <NewTicketButtons
             newTicket={newTicket}
@@ -65,6 +67,7 @@ export function ProjectBoardActions({
       role="group"
       aria-label="Project actions"
     >
+      <ProjectLeadButton projectName={projectName} />
       {isMobile ? (
         <>
           {connections}
