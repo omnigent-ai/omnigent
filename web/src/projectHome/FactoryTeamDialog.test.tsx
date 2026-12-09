@@ -2601,8 +2601,32 @@ describe("Factory routing and opt-in", () => {
 describe("the Team's layout", () => {
   const ENGINEER = ROLE_TEMPLATES.find((template) => template.name === "Engineer")!;
 
-  it("creates a member from a template, renames it in place, retires and restores it, and routes to it", async () => {
-    const recorded = serve({ owned: true });
+  it.each([false, true])("edits a member (cancel focus: %s)", async (cancelFocus) => {
+    let releaseConfig!: () => void;
+    const configReady = new Promise<void>((resolve) => {
+      releaseConfig = resolve;
+    });
+    const recorded = serve({
+      owned: true,
+      override: async (method, path) => {
+        if (method === "GET" && path === PROJECT) await configReady;
+        return undefined;
+      },
+      identities: [
+        {
+          ...LEAD,
+          session_start: {
+            state: "waiting",
+            error: {
+              code: "factory_role_agent_required",
+              message: "Choose an agent for the Lead",
+            },
+          },
+        },
+        REVIEWER,
+        DESIGNER,
+      ],
+    });
     renderHome();
     const dialog = await openTeam({ unfold: false });
     const nav = within(dialog).getByRole("navigation", { name: "Team" });
@@ -2622,6 +2646,20 @@ describe("the Team's layout", () => {
     expect(leadSettings).toHaveTextContent("Project defaults");
     expect(leadSettings).toHaveAttribute("aria-expanded", "false");
     expect(within(dialog).queryByRole("textbox", { name: "Model" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Choose an agent for the Lead" }));
+    expect(leadSettings).toHaveAttribute("aria-expanded", "true");
+    const agent = within(dialog).getByRole("combobox", { name: "Agent" });
+    const charter = within(dialog).getByRole("textbox", { name: "Charter" });
+    if (cancelFocus) charter.focus();
+    releaseConfig();
+    await waitFor(() => expect(agent).toBeEnabled());
+    if (cancelFocus) {
+      expect(charter).toHaveFocus();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Choose an agent for the Lead" }));
+    }
+    await waitFor(() => expect(agent).toHaveAttribute("aria-expanded", "true"));
+    fireEvent.click(await screen.findByRole("option", { name: "Project default" }));
+    if (cancelFocus) return;
 
     // A template fills in the name and instructions; editing the name leaves the template.
     fireEvent.click(within(nav).getByRole("button", { name: "New team member" }));

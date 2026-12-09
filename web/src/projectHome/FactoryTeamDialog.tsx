@@ -3,6 +3,7 @@
 // Controls follow the caller's level; anything the server refuses shows inline.
 
 import { useId, useState, useRef, type FormEvent, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -841,7 +842,14 @@ function IdentityPane({
   const agentSelectionSupported =
     identity.agent_id === null || typeof identity.agent_id === "string";
   const [saved, setSaved] = useState<string | null>(null);
-  const settingsForm = useRef<HTMLFormElement>(null);
+  const pendingAgentFocus = useRef(false);
+  const agentPicker = useRef<HTMLButtonElement | null>(null);
+  function focusPendingAgent(picker: HTMLButtonElement) {
+    if (!pendingAgentFocus.current || picker.disabled) return;
+    pendingAgentFocus.current = false;
+    picker.focus();
+    picker.click();
+  }
   const edit: IdentityEdit = {};
   if (access.owner && agentSelectionSupported && agentId !== identity.agent_id)
     edit.agent_id = agentId;
@@ -918,13 +926,15 @@ function IdentityPane({
         leadSessionControls={leadSessionControls}
         hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
         onChooseAgent={() => {
-          const picker =
-            settingsForm.current?.querySelector<HTMLButtonElement>('[aria-label="Agent"]');
-          picker?.focus();
-          picker?.click();
+          pendingAgentFocus.current = true;
+          flushSync(() => setSettingsOpen(true));
+          if (agentPicker.current?.isConnected) focusPendingAgent(agentPicker.current);
+        }}
+        onCancelChooseAgent={() => {
+          pendingAgentFocus.current = false;
         }}
       />
-      <form id={formId} ref={settingsForm} onSubmit={submit} className="flex flex-col gap-3">
+      <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
         <InstructionsField
           label={identity.is_lead ? "Charter" : "Instructions"}
           helper={
@@ -949,8 +959,20 @@ function IdentityPane({
           }}
           readOnly={!canEdit || busy}
         />
-        <AgentAndModel custom={customSettings} open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <AgentAndModel
+          custom={customSettings}
+          open={settingsOpen}
+          onOpenChange={(open) => {
+            pendingAgentFocus.current = false;
+            agentPicker.current = null;
+            setSettingsOpen(open);
+          }}
+        >
           <IdentitySessionSettings
+            onAgentReady={(picker) => {
+              agentPicker.current = picker;
+              focusPendingAgent(picker);
+            }}
             projectId={projectId}
             overrides={overrides}
             agentId={agentId}
@@ -1034,6 +1056,7 @@ function IdentitySessionAction({
   leadSessionControls,
   hasUnsavedChanges,
   onChooseAgent,
+  onCancelChooseAgent,
 }: {
   projectId: string;
   identity: ProjectIdentity;
@@ -1042,6 +1065,7 @@ function IdentitySessionAction({
   leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
   onChooseAgent: () => void;
+  onCancelChooseAgent: () => void;
 }) {
   const navigate = useNavigate();
   const [connectOpen, setConnectOpen] = useState(false);
@@ -1136,7 +1160,13 @@ function IdentitySessionAction({
         <Button
           variant="link"
           className="h-auto p-0"
-          onClick={() => (chooseAgent ? onChooseAgent() : setConnectOpen(true))}
+          onBlur={onCancelChooseAgent}
+          onClick={(event) => {
+            if (chooseAgent) {
+              event.currentTarget.focus();
+              onChooseAgent();
+            } else setConnectOpen(true);
+          }}
         >
           {chooseAgent
             ? `Choose an agent for the ${identity.name}`
