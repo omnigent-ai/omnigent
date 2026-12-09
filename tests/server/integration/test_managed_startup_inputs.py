@@ -1024,6 +1024,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
         "stale_rollback_before_stamp",
         "empty_marker",
         "stale_retry",
+        "flag_cycle",
         "feature_off",
     ],
 )
@@ -1221,6 +1222,45 @@ async def test_saved_input_receipt_deadline_survives_restarts(
             return
         service._watch_receipt(conv.id, first.id)
         await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+        if restart_at == "flag_cycle":
+            # A flag-off retry must not revive an expired attempt's deadline or failure key.
+            now += 600
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            expired_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            service = await restart()
+            assert await service.retry(conv.id)
+            assert await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                store, conv.id
+            )
+            assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == expired_stamp
+            now += 100
+            app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "saved_message_delivery"}
+            )
+            service = await restart()
+            service._watch_receipt(conv.id, first.id)
+            await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+            assert sleeps[-1][0] == 600.0
+            assert store.get_item(conv.id, first.id).status == "incomplete"
+            replacement_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))
+            assert replacement_stamp != expired_stamp
+            now += 100
+            service = await restart()
+            service._watch_receipt(conv.id, first.id)
+            await poll_until_async(lambda: len(sleeps) == 3, timeout_s=2)
+            assert sleeps[-1][0] == 500.0
+            assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == replacement_stamp
+            now += 500
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            errors = [row for row in store.list_items(conv.id).data if row.type == "error"]
+            assert len(errors) == 2 and errors[0].response_id != errors[1].response_id
+            await check_late_lookup("first saved message", first.id)
+            return
         if restart_at == "stale_retry":
             # A Retry stalled across another attempt must not requeue its newer failure.
             from sqlalchemy import event

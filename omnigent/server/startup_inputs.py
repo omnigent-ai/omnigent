@@ -138,6 +138,7 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
 
 
 def _parse_sent_attempt(value: str) -> tuple[str, float | None, str | None] | None:
+    value = value.removesuffix(":expired")
     parts = value.split(":")
     if len(parts) == 1 and re.fullmatch(r"[0-9a-fA-F]{32}", value):
         return value, None, None
@@ -165,7 +166,7 @@ async def _clear_sent_attempt(
 
 
 def _unconfirmed_failure_key(sent_attempt: str) -> str:
-    return f"unconfirmed_{uuid5(NAMESPACE_URL, sent_attempt).hex}"
+    return f"unconfirmed_{uuid5(NAMESPACE_URL, sent_attempt.removesuffix(':expired')).hex}"
 
 
 async def late_native_receipt(
@@ -1500,16 +1501,24 @@ class ManagedStartupInputs:
             sent_at = now
             value = conv.labels.get(SENT_AT_LABEL, "")
             attempt = _parse_sent_attempt(value)
-            if attempt is not None and attempt[0] == item_id and attempt[1] is not None:
+            expired = value.endswith(":expired") and attempt is not None and attempt[0] == item_id
+            if (
+                not expired
+                and attempt is not None
+                and attempt[0] == item_id
+                and attempt[1] is not None
+            ):
                 sent_at = min(now, attempt[1])
-            elif SENT_AT_LABEL not in conv.labels:
-                value = f"{item_id}:{now}"
+            elif SENT_AT_LABEL not in conv.labels or expired:
+                expected = value if expired else None
+                value = f"{item_id}:{now}:{uuid4().hex}"
+                attempt = _parse_sent_attempt(value)
                 # Do not overwrite a newer send that raced this recovered watcher.
                 if not await asyncio.to_thread(
                     self.conversations.replace_label_if,
                     session_id,
                     SENT_AT_LABEL,
-                    expected=None,
+                    expected=expected,
                     value=value,
                 ):
                     await asyncio.sleep(1.0)
@@ -1525,14 +1534,18 @@ class ManagedStartupInputs:
             if conv is None:
                 return
             cancelled = conv.labels.get(STARTUP_LABEL) == "cancelled"
-            # Keep the attempt value for late receipts; the no-op CAS fences expiry atomically.
+            expired_value = (
+                f"{value}:expired"
+                if attempt is not None and attempt[0] == item_id and attempt[1] is not None
+                else value
+            )
             if await asyncio.to_thread(
                 self.conversations.transition_pending_input,
                 session_id,
                 item_id,
                 expected="incomplete",
                 status=None if cancelled else "failed",
-                delivery_claim=DeliveryClaim(session_id, SENT_AT_LABEL, value, value),
+                delivery_claim=DeliveryClaim(session_id, SENT_AT_LABEL, value, expired_value),
             ):
                 break
         # Its queued bubble now renders from the failed row instead.
