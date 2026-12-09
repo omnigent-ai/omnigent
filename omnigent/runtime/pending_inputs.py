@@ -1000,8 +1000,8 @@ def resolve_matching_text(
         all older inputs queued; shell mirrors cannot establish prompt loss.
     :param claude_commands: The session runs Claude Code, so its own commands
         (``!`` shell commands and bare exit words) are not known lost either
-        when a later match jumps over them, and a ``/`` command is only when
-        no turn could have been running ahead of it; see :func:`_is_command_entry`.
+        when a later match jumps over them. A ``/`` command is known lost only
+        when no turn could have been running ahead of it; see :func:`_is_command_entry`.
     :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
         without changing normal queue consumption. This is checked under the queue lock.
     :param hold: Keep the matched and skipped entries in place, marked held,
@@ -1280,8 +1280,8 @@ def _is_command_entry(
     quits Claude without recording a prompt at all. Either way, a later match
     jumping over the entry does not show it was lost. A ``/`` command an idle
     Claude received runs at once unless an entry queued ahead of it started a
-    turn, so once those were all lost too, a later prompt recorded first shows
-    it was not: it opened a terminal-only prompt or was swallowed.
+    turn. When those entries were all lost too, a later prompt recorded first
+    shows the command was not delivered: it opened a terminal-only prompt or was swallowed.
 
     :param entry: Queued web entry, e.g. one holding ``"!git status"``.
     :param claude_commands: Also count Claude Code's ``!`` shell commands and
