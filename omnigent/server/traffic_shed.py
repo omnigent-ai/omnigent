@@ -10,13 +10,19 @@ Every ``/v1/`` request and WebSocket falls into one class, highest priority firs
 4. ``automated``: SDKs, scripts, Slack and clients that don't identify themselves.
 5. ``background``: searches and child-session tree reads from people's clients.
 
+Session hooks, policy checks, elicitations and runner endpoints are always
+``control``, whatever client sends them.
+
 A request in a shed class is answered before authentication or any route work:
 HTTP gets ``429`` with ``Retry-After`` and
 ``{"error": {"code": "load_shed", "message": ..., "limit": {"name": <class>,
 "scope": "class", "retry_after_s": N}}}``; a WebSocket is accepted and closed
 with ``1013`` and the JSON reason ``{"code":"load_shed","limit":<class>,
-"retry_after_s":N}``. The client surface comes from self-reported headers, so
-this is an availability tool, not access control.
+"retry_after_s":N}``. Shedding applies to new requests and new WebSockets; a
+WebSocket already open stays up until it reconnects. The client surface comes
+from self-reported headers, so this is an availability tool, not access control;
+Omnigent components older than their component User-Agents send a bare HTTP
+library User-Agent and count as ``automated``.
 
 Nothing is shed unless configured. In the server config::
 
@@ -41,6 +47,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl
 
 from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -69,8 +76,15 @@ _MAX_RETRY_AFTER_S = 3600
 _OVERRIDE_CHECK_INTERVAL_S = 1.0
 _LOG_INTERVAL_S = 10.0
 
+# This module's clock, patchable in tests without freezing the event loop's.
+_monotonic = time.monotonic
+
 _EXEMPT_PATHS = frozenset({"/v1/info"})
 _TUNNEL_PATH = re.compile(r"/v1/(?:hosts|runners)/[^/]+/tunnel")
+# Calls a running session's harness and runner make, whatever client sends them.
+_CONTROL_PATH = re.compile(
+    r"/v1/(?:runners/.+|sessions/[^/]+/(?:hooks|policies|elicitations)(?:/.*)?)"
+)
 _CHILD_SESSIONS_PATH = re.compile(r"/v1/sessions/[^/]+/child_sessions")
 _COMPONENT_SURFACES = frozenset({"runner", "host", "harness"})
 _PEOPLE_SURFACES = frozenset({"web", "desktop", "ios", "android", "mobile", "cli"})
@@ -86,6 +100,18 @@ def _client_headers(scope: Scope) -> dict[str, str]:
     return headers
 
 
+def _is_search(query_string: bytes) -> bool:
+    """Whether a session-list query is a search, as the route reads it (last value, non-empty)."""
+    if b"search" not in query_string:
+        return False
+    values = [
+        value
+        for name, value in parse_qsl(query_string.decode("latin-1"), keep_blank_values=True)
+        if name == "search_query"
+    ]
+    return bool(values and values[-1])
+
+
 def traffic_class(scope: Scope) -> str | None:
     """Return the traffic class of an HTTP or WebSocket scope.
 
@@ -96,7 +122,9 @@ def traffic_class(scope: Scope) -> str | None:
     path = get_route_path(scope)
     if not path.startswith("/v1/") or path in _EXEMPT_PATHS:
         return None
-    if scope["type"] == "websocket" and _TUNNEL_PATH.fullmatch(path):
+    if _CONTROL_PATH.fullmatch(path) or (
+        scope["type"] == "websocket" and _TUNNEL_PATH.fullmatch(path)
+    ):
         return "control"
     surface = resolve_client_surface(_client_headers(scope))
     if surface in _COMPONENT_SURFACES:
@@ -105,7 +133,7 @@ def traffic_class(scope: Scope) -> str | None:
         return "automated"
     if scope["type"] == "http" and scope.get("method", "GET") not in _READ_METHODS:
         return "interactive_write"
-    if (path == "/v1/sessions" and b"search_query=" in scope.get("query_string", b"")) or (
+    if (path == "/v1/sessions" and _is_search(scope.get("query_string", b""))) or (
         _CHILD_SESSIONS_PATH.fullmatch(path)
     ):
         return "background"
@@ -153,7 +181,7 @@ class _OverrideFileSource:
         self._next_check = 0.0
 
     def __call__(self) -> TrafficShedPolicy:
-        now = time.monotonic()
+        now = _monotonic()
         if now < self._next_check:
             return self._policy
         self._next_check = now + _OVERRIDE_CHECK_INTERVAL_S
@@ -167,16 +195,19 @@ class _OverrideFileSource:
             _logger.warning("traffic shed override file unreadable: %s", self._path, exc_info=True)
             return self._policy
         if mtime_ns != self._mtime_ns:
-            self._mtime_ns = mtime_ns
-            self._policy = self._read()
+            policy = self._read()
+            # An unreadable revision is retried at the next check.
+            if policy is not None:
+                self._mtime_ns = mtime_ns
+                self._policy = policy
         return self._policy
 
-    def _read(self) -> TrafficShedPolicy:
+    def _read(self) -> TrafficShedPolicy | None:
         try:
             text = self._path.read_text(encoding="utf-8")
         except OSError:
             _logger.warning("traffic shed override file unreadable: %s", self._path, exc_info=True)
-            return self._policy
+            return None
         named = {line.split("#", 1)[0].strip().lower() for line in text.splitlines()}
         named.discard("")
         unknown = sorted(named - set(TRAFFIC_CLASSES))
@@ -252,7 +283,7 @@ class TrafficShedMiddleware:
 
     def _note_shed(self, traffic: str) -> None:
         self._shed_since_log[traffic] = self._shed_since_log.get(traffic, 0) + 1
-        now = time.monotonic()
+        now = _monotonic()
         if now - self._last_log.get(traffic, -_LOG_INTERVAL_S) < _LOG_INTERVAL_S:
             return
         count = self._shed_since_log.pop(traffic)
