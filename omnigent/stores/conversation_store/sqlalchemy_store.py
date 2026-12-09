@@ -645,14 +645,22 @@ def _upsert_labels(
     )
 
 
+_INTERRUPTION_ERROR_LABEL_KEY = "omnigent.last_task_error_code"
+
+
 def _label_stamp_is_read(key: str) -> bool:
     """Whether readers treat this label's ``updated_at`` as an event time.
 
     Rewrites of these keys must restamp the row even when the value repeats.
     """
-    return key == "omnigent.last_task_error_code" or key.startswith(
+    return key == _INTERRUPTION_ERROR_LABEL_KEY or key.startswith(
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX
     )
+
+
+def _upsert_skips_unchanged_rows(dialect: str) -> bool:
+    """Whether the dialect's UPSERT can skip unchanged rows in the same statement."""
+    return dialect == "sqlite" or is_postgresql_family(dialect)
 
 
 def _upsert_prepared_labels(
@@ -663,24 +671,27 @@ def _upsert_prepared_labels(
 ) -> None:
     """UPSERT label values already normalized for the persistence schema.
 
-    Reads the requested keys in one query, drops those whose value is
-    unchanged, and writes the rest in one dialect-specific UPSERT; a call
-    that changes nothing writes nothing.
+    Unchanged values are not rewritten. SQLite and PostgreSQL skip them in
+    the UPSERT itself; other dialects read the requested keys once first,
+    and a call that changes nothing issues no write.
     """
     if not updates:
         return
-    with query_name_scope("omnigent.conversation_store.select_labels_before_upsert"):
-        stored = dict(
-            session.execute(
-                select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id == conversation_id,
-                    SqlConversationLabel.key.in_(list(updates)),
+    dialect = session.bind.dialect.name if session.bind is not None else ""
+    stored: dict[str, str] = {}
+    if not _upsert_skips_unchanged_rows(dialect):
+        with query_name_scope("omnigent.conversation_store.select_labels_before_upsert"):
+            stored = dict(
+                session.execute(
+                    select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(list(updates)),
+                    )
                 )
+                .tuples()
+                .all()
             )
-            .tuples()
-            .all()
-        )
     rows = [
         {
             "workspace_id": current_workspace_id(),
@@ -690,11 +701,10 @@ def _upsert_prepared_labels(
             "updated_at": updated_at,
         }
         for key, value in updates.items()
-        if stored.get(key) != value or _label_stamp_is_read(key)
+        if key not in stored or stored[key] != value or _label_stamp_is_read(key)
     ]
     if not rows:
         return
-    dialect = session.bind.dialect.name if session.bind is not None else ""
     statement = _label_upsert_statement(dialect, rows)
     if statement is not None:
         session.execute(statement)
@@ -708,7 +718,8 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
     Build one multi-row label UPSERT for the session's dialect.
 
     SQLite and PostgreSQL-family databases use ``INSERT ... ON CONFLICT DO
-    UPDATE``; MySQL and MariaDB use ``INSERT ... ON DUPLICATE KEY UPDATE``.
+    UPDATE ... WHERE`` so unchanged rows are left alone; MySQL and MariaDB use
+    ``INSERT ... ON DUPLICATE KEY UPDATE`` on rows already filtered by the caller.
 
     :param dialect: SQLAlchemy dialect name, e.g. ``"sqlite"``, ``"postgresql"``,
         ``"cockroachdb"`` or ``"mysql"``.
@@ -742,6 +753,14 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
             "value": stmt.excluded.value,
             "updated_at": stmt.excluded.updated_at,
         },
+        # Mirrors ``_label_stamp_is_read`` for rows the UPSERT filters itself.
+        where=or_(
+            SqlConversationLabel.value != stmt.excluded.value,
+            SqlConversationLabel.key == _INTERRUPTION_ERROR_LABEL_KEY,
+            SqlConversationLabel.key.startswith(
+                SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX, autoescape=True
+            ),
+        ),
     )
 
 

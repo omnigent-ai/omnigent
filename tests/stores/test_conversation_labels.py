@@ -454,26 +454,40 @@ def _label_stamps(store: SqlAlchemyConversationStore, conversation_id: str) -> d
     return dict(rows)
 
 
+@pytest.mark.parametrize("force_read_first", [False, True])
 def test_set_labels_skips_unchanged_values(
     conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    force_read_first: bool,
 ) -> None:
-    """Unchanged keys are neither written nor restamped; changed keys are
-    written together in one UPSERT after one read of the requested keys."""
+    """Unchanged keys are neither rewritten nor restamped, and changed keys land
+    in one UPSERT. SQLite and PostgreSQL filter inside that UPSERT; MySQL reads
+    the keys once first (forced here to cover it on any database) and skips
+    the write when nothing changed."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    if force_read_first:
+        monkeypatch.setattr(
+            sqlalchemy_store, "_upsert_skips_unchanged_rows", lambda _dialect: False
+        )
     conv = conversation_store.create_conversation()
     conversation_store.set_labels(conv.id, {"a": "1", "b": "1"}, updated_at=100)
+    reads_first = not sqlalchemy_store._upsert_skips_unchanged_rows(
+        conversation_store._conv_engine.dialect.name
+    )
 
     with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         conversation_store.set_labels(conv.id, {"a": "1", "b": "1"}, updated_at=200)
     label_statements = [sql for sql in statements if "conversation_labels" in sql]
     assert len(label_statements) == 1
-    assert not any(is_write_statement(sql) for sql in statements)
+    assert any(is_write_statement(sql) for sql in label_statements) is not reads_first
     assert _label_stamps(conversation_store, conv.id) == {"a": 100, "b": 100}
 
     with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         conversation_store.set_labels(conv.id, {"a": "1", "b": "2", "c": "3"}, updated_at=300)
-    writes = [sql for sql in statements if is_write_statement(sql)]
-    assert len([sql for sql in statements if "conversation_labels" in sql]) == 2
-    assert len(writes) == 1
+    label_statements = [sql for sql in statements if "conversation_labels" in sql]
+    assert len(label_statements) == (2 if reads_first else 1)
+    assert sum(is_write_statement(sql) for sql in label_statements) == 1
     assert _label_stamps(conversation_store, conv.id) == {"a": 100, "b": 300, "c": 300}
     assert conversation_store.get_labels(conv.id, ("a", "b", "c")) == {
         "a": "1",
