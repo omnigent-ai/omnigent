@@ -798,9 +798,6 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string> 
   );
 }
 
-// Background retries of a throttled or failed `/v1/info` read (about three
-// minutes of query backoff); the app runs on the fallback meanwhile.
-const SERVER_INFO_RETRY_LIMIT = 10;
 const serverInfoListeners = new Set<(info: ServerInfo) => void>();
 
 /**
@@ -810,8 +807,9 @@ const serverInfoListeners = new Set<(info: ServerInfo) => void>();
  * 5xx). The frontend treats "no probe result" as "accounts is
  * off" — failing closed prevents the accounts UI from rendering
  * against a server that doesn't actually support it. A throttled, 5xx or
- * network failure is retried in the background; the first answer replaces
- * the fallback and reaches {@link subscribeServerInfo} listeners.
+ * network failure is retried in the background with the query backoff (at
+ * most one read per ~30 s once it ramps up) until the server answers; that
+ * answer replaces the fallback and reaches {@link subscribeServerInfo} listeners.
  */
 export async function resolveServerInfo(): Promise<ServerInfo> {
   if (cachedServerInfo !== null) return cachedServerInfo;
@@ -990,7 +988,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
   cachedServerInfo = FALLBACK_SERVER_INFO;
   const retryable =
     failure instanceof ApiError ? isRetryableRequestError(failure) : isNetworkFailure(failure);
-  if (retryable && failures < SERVER_INFO_RETRY_LIMIT) {
+  if (retryable) {
     setTimeout(() => void readServerInfo(failures + 1), queryRetryDelay(failures, failure));
   }
   return cachedServerInfo;
