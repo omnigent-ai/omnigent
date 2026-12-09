@@ -502,6 +502,7 @@ def test_oversize_archive_is_staged_in_parts_the_app_reassembles(
     deploy_mod._assert_app_files_under_limit()
 
     assert len(staged) > 1
+    assert all(part.stat().st_size <= deploy_mod._WEB_UI_ARCHIVE_PART_BYTES for part in staged)
     assert b"".join(part.read_bytes() for part in staged) == archive.read_bytes()
     extractor, module = _load_archive_extractor()
     assert module.find_web_ui_archive_parts(src) == staged
