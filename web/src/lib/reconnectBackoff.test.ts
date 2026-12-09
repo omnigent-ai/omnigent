@@ -74,6 +74,25 @@ describe("nextReconnectDelay under a rate limit", () => {
     expect(reconnected).toBe(true);
   });
 
+  it("defers only once, so 429s that keep coming can't hold the stream forever", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    noteRateLimited(1_000);
+    let reconnected = false;
+    void awaitReconnectDelay(1, new AbortController().signal).then(() => {
+      reconnected = true;
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    noteRateLimited(10_000);
+    // Deferred at 1 s to the 10.5 s end; a 429 at 5 s pushes the window to 15 s.
+    await vi.advanceTimersByTimeAsync(4_500);
+    noteRateLimited(10_000);
+    await vi.advanceTimersByTimeAsync(5_499);
+    expect(reconnected).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reconnected).toBe(true);
+  });
+
   it("waits out the page's rate-limit window, then ramps as before", () => {
     vi.useFakeTimers();
     vi.spyOn(Math, "random").mockReturnValue(0);

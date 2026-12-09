@@ -54,9 +54,12 @@ export function awaitReconnectDelay(failedAttempts: number, signal: AbortSignal)
       if (hidden) document.removeEventListener("visibilitychange", onVisibilityChange);
       resolve();
     };
-    // A later 429 can extend the rate-limit window while this wait runs.
+    // A later 429 can extend the rate-limit window while this waits. Wait out
+    // the rest once, so other panels' 429s can't hold the stream back forever.
+    let deferred = false;
     const finishOutsideRateLimit = (): void => {
-      const waitMs = rateLimitWaitMs();
+      const waitMs = deferred ? 0 : rateLimitWaitMs();
+      deferred = true;
       if (waitMs > 0) timer = setTimeout(finishOutsideRateLimit, waitMs);
       else finish();
     };

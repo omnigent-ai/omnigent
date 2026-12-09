@@ -373,17 +373,21 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     }
   };
 
-  /** Redial now, or once the page's rate-limit window passes if it is still open. */
-  private readonly redialOutsideRateLimit = (): void => {
-    const waitMs = rateLimitWaitMs();
+  /**
+   * Redial now, or after what's left of the page's rate-limit window. A later
+   * 429 can extend the window while a redial waits; it defers once, so other
+   * panels' 429s can't hold the socket back forever.
+   */
+  private redialOutsideRateLimit(mayDefer = true): void {
+    const waitMs = mayDefer ? rateLimitWaitMs() : 0;
     this.hiddenRetryPending = false;
     if (waitMs > 0) {
-      this.reconnectTimer = setTimeout(this.redialOutsideRateLimit, waitMs);
+      this.reconnectTimer = setTimeout(() => this.redialOutsideRateLimit(false), waitMs);
       return;
     }
     this.reconnectTimer = null;
     if (this.started) this.connect();
-  };
+  }
 
   /**
    * @param afterHealthyConnection - The closed socket stayed open for
@@ -396,8 +400,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
     const delay = nextReconnectDelay(this.failedAttempts, hidden);
-    // A later 429 can extend the rate-limit window before this fires.
-    this.reconnectTimer = setTimeout(this.redialOutsideRateLimit, delay);
+    this.reconnectTimer = setTimeout(() => this.redialOutsideRateLimit(), delay);
   }
 
   private sendWatch(): void {
