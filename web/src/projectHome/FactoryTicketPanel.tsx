@@ -78,6 +78,7 @@ import {
   TicketLabelChips,
   TicketLabelEditor,
 } from "./FactoryTicketLabelControls";
+import { ASSIGNEE_LABEL } from "./factoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import {
@@ -322,6 +323,8 @@ export function FactoryTicketPanel({
       editor.save(ticket);
   }
   const barPrefix = factoryTicketNumberWithFallback(ticket.number, stage?.name ?? ticket.stage_id);
+  // The Assignee picker already shows who has the ticket, so the labels row leaves it out.
+  const rowLabels = ticket.labels.filter((label) => label.key !== ASSIGNEE_LABEL);
   const attachments = (
     <FactoryTicketAttachments
       projectId={projectId}
@@ -442,13 +445,13 @@ export function FactoryTicketPanel({
               <SessionUpdatedLabel updatedAt={ticket.updated_at} />
             </dd>
           </div>
-          {(ticket.labels.length > 0 || canEdit) && (
+          {(rowLabels.length > 0 || canEdit) && (
             <div className="flex w-full min-w-0 items-start gap-2 group-data-[columns=2]/ticket:contents">
               <dt className="sr-only group-data-[columns=2]/ticket:not-sr-only group-data-[columns=2]/ticket:text-muted-foreground">
                 Labels
               </dt>
               <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
-                <TicketLabelChips labels={ticket.labels} ask={ticket.ask} viewerId={viewerId} />
+                <TicketLabelChips labels={rowLabels} ask={ticket.ask} viewerId={viewerId} />
                 {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
               </dd>
             </div>
