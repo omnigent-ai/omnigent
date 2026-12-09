@@ -8563,27 +8563,41 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
 
-        ap_result = run_write_transaction(
-            self._conv_session_immediate,
-            "delete_conversation_rows",
-            delete_ap,
-        )
-        if ap_result is None:
-            return False
-        subtree_ids, retained_tasks, deleted_labels = ap_result
-        # Batches that committed before a failure still notify their hooks.
-        deleted_conversations: list[DeletedConversation] = []
-        try:
-            cleanup_metadata(subtree_ids, retained_tasks, deleted_labels, deleted_conversations)
-            self._delete_session_journals(subtree_ids)
-        except SQLAlchemyError:
-            _logger.exception(
-                "Deleted conversation %s but failed to clean up its remaining rows",
-                conversation_id,
+        def delete_all() -> list[DeletedConversation] | None:
+            ap_result = run_write_transaction(
+                self._conv_session_immediate,
+                "delete_conversation_rows",
+                delete_ap,
             )
-        if deleted_conversations:
-            from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+            if ap_result is None:
+                return None
+            subtree_ids, retained_tasks, deleted_labels = ap_result
+            # Batches that committed before a failure still notify their hooks.
+            deleted_conversations: list[DeletedConversation] = []
+            try:
+                cleanup_metadata(
+                    subtree_ids, retained_tasks, deleted_labels, deleted_conversations
+                )
+                self._delete_session_journals(subtree_ids)
+            except SQLAlchemyError:
+                _logger.exception(
+                    "Deleted conversation %s but failed to clean up its remaining rows",
+                    conversation_id,
+                )
+            return deleted_conversations
 
+        from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+
+        # The transactions run in a worker so the event loop keeps serving other
+        # requests. A caller's cancellation cannot stop them part way: it is
+        # absorbed until the delete completes, the hooks below still run, and the
+        # caller gets the delete's result rather than CancelledError.
+        delete_task = asyncio.create_task(asyncio.to_thread(delete_all))
+        await await_cleanup_task(delete_task)
+        deleted_conversations = delete_task.result()
+        if deleted_conversations is None:
+            return False
+        if deleted_conversations:
             # Once deletion commits, cancellation cannot turn its result into a failure.
             await await_cleanup_task(
                 asyncio.create_task(
