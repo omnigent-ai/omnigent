@@ -1244,6 +1244,13 @@ async def test_owner_identity_failure_fails_before_creating_a_session(
     store, error, error_code, state
 ) -> None:
     claimed = _claim(store)
+    trigger_key = manual_trigger_key()
+    requested = store.request_manual_run(
+        claimed.task,
+        now=int(claimed.clock.now()),
+        trigger_key=trigger_key,
+        host_id=occurrence_host_id(claimed.task, trigger_key),
+    )
     conversations = _ConversationStore()
     executor = ClaimedRunExecutor(
         _deps(store, conversation_store=conversations),
@@ -1252,11 +1259,16 @@ async def test_owner_identity_failure_fails_before_creating_a_session(
     )
     await executor.fire(claimed.task, claimed.lease)
 
-    [run] = _runs(store, claimed.task)
+    [run] = [run for run in _runs(store, claimed.task) if run.id == claimed.lease.run.id]
     assert (run.status, run.error_code) == ("failed", error_code)
     assert str(error) not in (run.error or "")
     assert conversations.created == []
     assert store.get(claimed.task.id).state == state
+    # The pause skips a waiting Run now; a temporary failure leaves it to start.
+    store.claim_pending_run(requested, now=int(claimed.clock.now()), lease_seconds=_LEASE_SECONDS)
+    after = store.get_run(requested.id)
+    expected = ("skipped", "task_paused") if state == "paused" else ("starting", None)
+    assert (after.status, after.error_code) == expected
 
 
 async def test_revoked_identity_pauses_the_task_when_the_owner_check_fails(
@@ -1313,33 +1325,6 @@ async def test_revoked_identity_keeps_the_state_of_a_task_it_cannot_pause(
     assert store.get(claimed.task.id).state == ("completed" if change == "completed" else "active")
     # A failed write is logged; the next run tries to pause the task again.
     assert ("could not pause task" in caplog.text) == (change == "pause_write_failed")
-
-
-async def test_a_revoked_identity_pause_skips_a_waiting_run_now(store) -> None:
-    claimed = _claim(store)
-    trigger_key = manual_trigger_key()
-    requested = store.request_manual_run(
-        claimed.task,
-        now=int(claimed.clock.now()),
-        trigger_key=trigger_key,
-        host_id=occurrence_host_id(claimed.task, trigger_key),
-    )
-    executor = ClaimedRunExecutor(
-        _deps(store),
-        fire_identity=_failing_identity(FireIdentityRevoked("owner removed")),
-        launch_dispatch=AsyncMock(),
-    )
-    await executor.fire(claimed.task, claimed.lease)
-
-    claim = store.claim_pending_run(
-        requested, now=int(claimed.clock.now()), lease_seconds=_LEASE_SECONDS
-    )
-    assert claim is None
-    assert sorted((run.status, run.error_code) for run in _runs(store, claimed.task)) == [
-        ("failed", "reauthorization_required"),
-        ("skipped", "task_paused"),
-    ]
-    assert store.get(claimed.task.id).state == "paused"
 
 
 @pytest.mark.parametrize(

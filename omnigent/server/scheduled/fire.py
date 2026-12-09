@@ -1316,7 +1316,10 @@ async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bo
             deps.scheduled_task_store.update, task.id, state="paused", guard=unchanged
         )
     except Exception as exc:
-        if not (isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT):
+        if isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT:
+            # The task changed since the claim, or its pause couldn't finish yet.
+            _logger.info("scheduled fire: did not pause task %s: %s", task.id, exc)
+        else:
             # The next run fails the same way and tries to pause the task again.
             _logger.warning("scheduled fire: could not pause task %s", task.id, exc_info=True)
         return False

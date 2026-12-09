@@ -102,14 +102,20 @@ the same way as for a scheduled occurrence.
   a scheduled one.
 - Run now also works on paused tasks, and never moves `next_run_at`. Each request
   is its own run and can overlap a scheduled run.
-- A task can have at most 10 requests waiting to start
-  (`MAX_WAITING_RUN_NOW_REQUESTS`); another is refused with 409 until one starts.
-  Requests normally start at the next poll, so they wait in numbers only while
-  dispatch is off or no server can start them.
-- Pausing a task records the requests still waiting as `skipped` (`task_paused`),
-  in the same bounded write, so they never start. A request made after the pause
-  still starts the paused task. A server from before this cap neither limits
-  requests nor skips them on pause.
+- Pausing a task cancels the requests still waiting: each is recorded `skipped`
+  (`task_paused`) by the time the pause commits, so none starts, even if the task
+  is resumed. Requests normally start at the next poll and wait in numbers only
+  while dispatch is off or no server can start them. Earlier writes skip them a
+  page (`_cleanup_batch_size`, 100) at a time, under the task lock, and the
+  pausing write skips the rest. If more than a page arrived meanwhile, it is
+  rolled back and tried again. After three tries, or 20 earlier writes that leave
+  requests waiting (about 2,000 per kind), the pause fails with 409 and the task
+  is not paused; the requests already skipped stay skipped, so pausing again
+  carries on. A request made after the pause still starts the paused task. The
+  earlier writes check the same guard and schedule snapshot as the pause, so a
+  rejected pause skips nothing unless the task, or something its guard reads,
+  changed after some of them ran. A server from before this change neither
+  skips requests when it pauses a task nor checks for them.
 - If the task is deleted before the claim, the run is recorded as `skipped`
   (`task_deleted`) and purged with the task. If the task's target changes first,
   the claim moves the run to the new host ID and leaves it for that host's owner.

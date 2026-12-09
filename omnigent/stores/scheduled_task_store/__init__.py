@@ -389,14 +389,20 @@ class ScheduledTaskStore(ABC):
         revalidate before retrying.
 
         ``guard`` is called with the task as locked for this update, before any
-        change. Whatever it raises aborts the update with nothing saved. It runs
-        while the task row is locked, so it should do bounded work.
+        change. Whatever it raises aborts the update with nothing saved, except a
+        pause's earlier writes below. It runs while the task row is locked, so it
+        should do bounded work.
 
         Pausing the task, or setting ``max_retries`` below the attempt of a retry
         that is waiting to start, records that retry as ``skipped`` in the same write.
         Pausing also skips an occurrence queued behind the task's previous run, and
         so does changing ``overlap_mode`` from ``queue`` to ``skip``. Pausing an
-        unpaused task skips its waiting Run now requests too; later ones still start.
+        unpaused task also skips all its waiting Run now requests, a bounded page per
+        write before the pause commits; later ones still start. Each of those writes
+        checks ``guard`` and ``expected_schedule`` too, so a rejected pause usually
+        skips nothing, but one rejected after some of them ran keeps their skips. A
+        pause that keeps finding new requests raises a ``CONFLICT``
+        :class:`OmnigentError` without pausing; pausing again carries on.
 
         Returns ``None`` if the task does not exist.
 

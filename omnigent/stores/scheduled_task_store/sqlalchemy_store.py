@@ -8,7 +8,7 @@ import logging
 import uuid
 from collections.abc import Callable, Collection, Sequence
 from functools import partial
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from zoneinfo import ZoneInfo
 
 import zstandard
@@ -133,6 +133,17 @@ _PENDING_RUN_FILTER = (
 # A retry or queued occurrence only starts for an automation that can still fire; a
 # completed one-time task's final occurrence still gets its retries or its queued start.
 _RETRYABLE_TASK_STATES = {encode_scheduled_task_state(state) for state in ("active", "completed")}
+# Setting ``paused`` on these cancels no Run now request: a paused task's ones came after.
+_UNPAUSABLE_STATES = {encode_scheduled_task_state(state) for state in ("paused", "deleted")}
+# Pausing writes retried when Run now requests keep arriving as earlier ones are skipped,
+# and the most earlier writes one pause makes to skip them, a page each.
+_PAUSE_ATTEMPTS = 3
+_PAUSE_PAGE_WRITES = 20
+_PAUSE_UNFINISHED = (
+    "More Run now requests are waiting than one pause can cancel; "
+    "the automation is not paused yet, so pause it again"
+)
+_T = TypeVar("_T")
 _PENDING, _SKIPPED, _STARTING, _RUNNING = (
     encode_scheduled_task_run_status(status)
     for status in ("scheduled", "skipped", "starting", "running")
@@ -398,40 +409,48 @@ def _drop_queued_run(session: Session, task: SqlScheduledTask, now: int, error_c
         _skip_run(queued, now, error_code)
 
 
-# How many Run now requests a task may have waiting to start. They normally start at
-# the next poll and pile up only while dispatch is off or no server can start them; the
-# cap keeps the pause that skips them one bounded write.
-MAX_WAITING_RUN_NOW_REQUESTS = 10
+# A request saved before ``trigger_kind`` has none.
+_REQUEST_KINDS = (_MANUAL_KIND, None)
 
 
-def _waiting_requests(workspace_id: int, task_id: str) -> tuple[ColumnElement[bool], ...]:
-    """Match a task's Run now requests that have not started."""
+def _waiting_requests(
+    workspace_id: int, task_id: str, kind: int | None
+) -> tuple[ColumnElement[bool], ...]:
+    """Match a task's Run now requests of one trigger kind that have not started."""
     return (
         SqlScheduledTaskRun.workspace_id == workspace_id,
         SqlScheduledTaskRun.scheduled_task_id == task_id,
         SqlScheduledTaskRun.status == _PENDING,
-        # A request saved before ``trigger_kind`` has none.
-        or_(
-            SqlScheduledTaskRun.trigger_kind == _MANUAL_KIND,
-            SqlScheduledTaskRun.trigger_kind.is_(None),
-        ),
+        SqlScheduledTaskRun.trigger_kind == kind
+        if kind is not None
+        else SqlScheduledTaskRun.trigger_kind.is_(None),
     )
 
 
-def _drop_requested_runs(session: Session, task: SqlScheduledTask, now: int) -> None:
-    """Skip the Run now requests still waiting for a task that was just paused.
+def _skip_waiting_requests(session: Session, task: SqlScheduledTask, now: int, limit: int) -> bool:
+    """Skip up to *limit* of a task's waiting Run now requests per kind; True if none is left.
 
-    A Run now made after the pause still starts the paused task. The caller holds
-    the task lock, which a new request also takes, so none is missed.
+    The caller holds the task lock, which a new request also takes.
     """
-    requested = session.scalars(
-        select(SqlScheduledTaskRun)
-        .where(*_waiting_requests(task.workspace_id, task.id))
-        .limit(MAX_WAITING_RUN_NOW_REQUESTS)
-        .with_for_update()
-    )
-    for run in requested:
-        _skip_run(run, now, "task_paused")
+    drained = True
+    for kind in _REQUEST_KINDS:
+        waiting = list(
+            session.scalars(
+                select(SqlScheduledTaskRun)
+                .where(*_waiting_requests(task.workspace_id, task.id, kind))
+                .order_by(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
+                .limit(limit + 1)
+                .with_for_update()
+            )
+        )
+        drained = drained and len(waiting) <= limit
+        for run in waiting[:limit]:
+            _skip_run(run, now, "task_paused")
+    return drained
+
+
+class _RequestsStillWaiting(Exception):
+    """A pausing write found more waiting Run now requests than it may skip."""
 
 
 def _is_skipped_retry(status: int, trigger_kind: int | None) -> bool:
@@ -996,27 +1015,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         updated_at = now_epoch()
         checks_owner = state is not None and state != "deleted"
 
-        def write(session: Session) -> ScheduledTask | None:
-            # Writers lock accounts before resource rows, so the owner read without a
-            # lock is checked first; the recheck below catches a change before the lock.
-            checked_owner = None
-            if checks_owner:
-                checked_owner = session.execute(
-                    select(SqlScheduledTask.user_id, SqlScheduledTask.account_generation).where(
-                        SqlScheduledTask.workspace_id == current_workspace_id(),
-                        SqlScheduledTask.id == scheduled_task_id,
-                        SqlScheduledTask.state != encode_scheduled_task_state("deleted"),
-                    )
-                ).one_or_none()
-                if checked_owner is not None:
-                    require_active_account(
-                        session, checked_owner.user_id, generation=checked_owner.account_generation
-                    )
-            row = session.get(
-                SqlScheduledTask, (current_workspace_id(), scheduled_task_id), with_for_update=True
-            )
-            if row is None or row.state == encode_scheduled_task_state("deleted"):
-                return None
+        def check_unchanged(row: SqlScheduledTask) -> None:
+            """Raise if the caller's guard or schedule snapshot rejects the locked task."""
             if guard is not None:
                 guard(_to_entity(row))
             if expected_schedule is not None:
@@ -1038,6 +1038,29 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         "Reload and try again.",
                         code=ErrorCode.CONFLICT,
                     )
+
+        def write(session: Session) -> ScheduledTask | None:
+            # Writers lock accounts before resource rows, so the owner read without a
+            # lock is checked first; the recheck below catches a change before the lock.
+            checked_owner = None
+            if checks_owner:
+                checked_owner = session.execute(
+                    select(SqlScheduledTask.user_id, SqlScheduledTask.account_generation).where(
+                        SqlScheduledTask.workspace_id == current_workspace_id(),
+                        SqlScheduledTask.id == scheduled_task_id,
+                        SqlScheduledTask.state != encode_scheduled_task_state("deleted"),
+                    )
+                ).one_or_none()
+                if checked_owner is not None:
+                    require_active_account(
+                        session, checked_owner.user_id, generation=checked_owner.account_generation
+                    )
+            row = session.get(
+                SqlScheduledTask, (current_workspace_id(), scheduled_task_id), with_for_update=True
+            )
+            if row is None or row.state == encode_scheduled_task_state("deleted"):
+                return None
+            check_unchanged(row)
             if checks_owner and (
                 checked_owner is None
                 or tuple(checked_owner) != (row.user_id, row.account_generation)
@@ -1150,8 +1173,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 _drop_ruled_out_retry(session, row, updated_at)
             if state is not None and row.state == encode_scheduled_task_state("paused"):
                 _drop_queued_run(session, row, updated_at, "task_paused")
-                if schedule_before[2] != row.state:
-                    _drop_requested_runs(session, row, updated_at)
+                if schedule_before[2] != row.state and not _skip_waiting_requests(
+                    session, row, updated_at, self._cleanup_batch_size
+                ):
+                    raise _RequestsStillWaiting
             elif overlap_before != _SKIP_MODE and row.overlap_mode == _SKIP_MODE:
                 # As ``skip`` would have recorded it when it came due behind the previous run.
                 # One queued under ``queue`` still waits if the task went through ``allow``.
@@ -1161,7 +1186,72 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             session.flush()
             return _to_entity(row)
 
-        return run_write_transaction(self._session_immediate, "update_task", write)
+        if state != "paused":
+            return run_write_transaction(self._session_immediate, "update_task", write)
+
+        def still_pausing(row: SqlScheduledTask) -> bool:
+            if row.state in _UNPAUSABLE_STATES:
+                return False
+            # A pause the write would reject cancels nothing.
+            check_unchanged(row)
+            return True
+
+        return self._pause(
+            scheduled_task_id, still_pausing, write, "update_task", check_owner=True
+        )
+
+    def _pause(
+        self,
+        scheduled_task_id: str,
+        still_pausing: Callable[[SqlScheduledTask], bool],
+        write: Callable[[Session], _T],
+        operation: str,
+        *,
+        check_owner: bool,
+    ) -> _T:
+        """Run a pausing *write* once no Run now request made before it is left waiting.
+
+        Earlier writes skip the requests a bounded page at a time, while *still_pausing*
+        holds for the locked task, so *write* has at most a page left. It raises
+        :class:`_RequestsStillWaiting` if more arrived meanwhile, and is retried. After
+        :data:`_PAUSE_PAGE_WRITES` earlier writes the pause fails with a ``CONFLICT``;
+        the requests they skipped stay skipped, so trying again carries on from there.
+        """
+
+        def cancel_page(session: Session) -> bool:
+            if check_owner:
+                # As the pausing write does: the owner before the task row.
+                owner = session.execute(
+                    select(SqlScheduledTask.user_id, SqlScheduledTask.account_generation).where(
+                        SqlScheduledTask.workspace_id == current_workspace_id(),
+                        SqlScheduledTask.id == scheduled_task_id,
+                        SqlScheduledTask.state != encode_scheduled_task_state("deleted"),
+                    )
+                ).one_or_none()
+                if owner is not None:
+                    require_active_account(
+                        session, owner.user_id, generation=owner.account_generation
+                    )
+            row = session.get(
+                SqlScheduledTask, (current_workspace_id(), scheduled_task_id), with_for_update=True
+            )
+            if row is None or not still_pausing(row):
+                return True
+            return _skip_waiting_requests(session, row, now_epoch(), self._cleanup_batch_size)
+
+        page_writes = 0
+        for _ in range(_PAUSE_ATTEMPTS):
+            while not run_write_transaction(
+                self._session_immediate, "cancel_run_now_requests_before_pause", cancel_page
+            ):
+                page_writes += 1
+                if page_writes >= _PAUSE_PAGE_WRITES:
+                    raise OmnigentError(_PAUSE_UNFINISHED, code=ErrorCode.CONFLICT)
+            try:
+                return run_write_transaction(self._session_immediate, operation, write)
+            except _RequestsStillWaiting:
+                continue
+        raise OmnigentError(_PAUSE_UNFINISHED, code=ErrorCode.CONFLICT)
 
     def clear_project_id(self, scheduled_task_id: str, project_id: str) -> bool:
         """Clear the task's project only while it is still *project_id*."""
@@ -2037,10 +2127,17 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.updated_at = timestamp
             _drop_ruled_out_retry(session, row, timestamp)
             _drop_queued_run(session, row, timestamp, "task_paused")
-            _drop_requested_runs(session, row, timestamp)
+            if not _skip_waiting_requests(session, row, timestamp, self._cleanup_batch_size):
+                raise _RequestsStillWaiting
             return True
 
-        return run_write_transaction(self._session_immediate, "pause_invalid_schedule", write)
+        return self._pause(
+            task.id,
+            lambda row: _to_entity(row) == task,
+            write,
+            "pause_invalid_schedule",
+            check_owner=False,
+        )
 
     def complete_schedule(self, task: ScheduledTask) -> bool:
         """Mark an exhausted schedule completed only if no concurrent edit changed it."""
@@ -2322,17 +2419,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ):
                 raise OmnigentError(
                     "The automation target changed; retry the request", code=ErrorCode.CONFLICT
-                )
-            waiting = session.scalars(
-                select(SqlScheduledTaskRun.id)
-                .where(*_waiting_requests(task.workspace_id, task.id))
-                .limit(MAX_WAITING_RUN_NOW_REQUESTS)
-            ).all()
-            if len(waiting) >= MAX_WAITING_RUN_NOW_REQUESTS:
-                raise OmnigentError(
-                    f"{MAX_WAITING_RUN_NOW_REQUESTS} Run now requests are already waiting "
-                    "for this automation; try again once they start",
-                    code=ErrorCode.CONFLICT,
                 )
             run = SqlScheduledTaskRun(
                 workspace_id=task.workspace_id,

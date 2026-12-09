@@ -2965,8 +2965,9 @@ async def test_paused_dispatch_reads_nothing_and_resumes_without_catching_up(
             for name in _DISPATCH_READS:
                 paused.setattr(store, name, Mock(side_effect=AssertionError(name)))
             await scheduler.poll_once()
-        assert ("Could not check whether dispatch is enabled" in caplog.text) == (
-            check == "raises"
+        failures = _events(caplog, "scheduled_task_operation_failed")
+        assert [event["operation"] for event in failures] == (
+            ["dispatch_check"] if check == "raises" else []
         )
         # Run now records the request but leaves it for a later poll.
         requested = await scheduler.run_now(task)
