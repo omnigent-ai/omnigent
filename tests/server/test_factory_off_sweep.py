@@ -1,4 +1,4 @@
-"""Factory-off core flows query no Factory tables and start only the accepted idle loops."""
+"""Factory-off flows bound background work and keep non-owner reads free of project queries."""
 
 from __future__ import annotations
 
@@ -67,11 +67,14 @@ _FACTORY_TABLES = {
     )
 }
 _FACTORY_SQL = re.compile(
-    r"\b(?:FROM|JOIN|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"
-    r'(?:[\w"`]+\.)?["`]?(' + "|".join(map(re.escape, sorted(_FACTORY_TABLES))) + r")\b",
+    r"\b(?:" + "|".join(map(re.escape, sorted(_FACTORY_TABLES))) + r")\b",
     re.IGNORECASE,
 )
-_SQL_COMMENTS = re.compile(r"/\*.*?\*/|--[^\r\n]*", re.DOTALL)
+_ACCESS_TABLES = {
+    model.__table__.name for model in (db_models.SqlProject, db_models.SqlProjectShare)
+}
+_ACCESS_SQL = re.compile(r"\b(?:" + "|".join(sorted(_ACCESS_TABLES)) + r")\b", re.IGNORECASE)
+_SQL_COMMENTS_AND_LITERALS = re.compile(r"/\*.*?\*/|--[^\r\n]*|'(?:''|[^'])*'", re.DOTALL)
 
 
 def _shape(statement: str) -> str:
@@ -143,6 +146,7 @@ async def test_factory_off_core_flows(
     # Attribute the pass's SQL across to_thread calls without counting unrelated writers.
     in_notification_pass = contextvars.ContextVar("in_notification_pass", default=False)
     notification_sql: list[str] = []
+    statement_count = 0
     flow = "startup"
 
     def task_factory(loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any):
@@ -156,6 +160,8 @@ async def test_factory_off_core_flows(
         return task
 
     def capture_sql(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        nonlocal statement_count
+        statement_count += 1
         if in_notification_pass.get():
             notification_sql.append(statement)
         if threading.current_thread().name.startswith("factory-"):
@@ -166,7 +172,7 @@ async def test_factory_off_core_flows(
                     "thread": threading.current_thread().name,
                 }
             )
-        if _FACTORY_SQL.search(_SQL_COMMENTS.sub(" ", statement)):
+        if _FACTORY_SQL.search(_SQL_COMMENTS_AND_LITERALS.sub(" ", statement)):
             offending.append(
                 {
                     "flow": flow,
@@ -184,12 +190,12 @@ async def test_factory_off_core_flows(
 
     async def cleanup_resources() -> None:
         for peer in resources:
-            with suppress(asyncio.CancelledError, Exception):
+            with suppress(Exception):
                 await asyncio.wait_for(
                     peer.send_input({"type": "websocket.disconnect", "code": 1000}),
                     timeout=budget(2),
                 )
-            with suppress(asyncio.CancelledError, Exception):
+            with suppress(Exception):
                 await peer.wait(timeout=budget(2))
         resources.clear()
         relays = [
@@ -200,171 +206,175 @@ async def test_factory_off_core_flows(
         for relay in relays:
             relay.cancel()
         for relay in relays:
-            with suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(relay), timeout=budget(2))
+            with suppress(Exception):
+                # Await completion without confusing the relay's cancellation with ours.
+                await asyncio.wait_for(asyncio.wait({relay}), timeout=budget(2))
         for session_id in owned_sessions:
             sessions._runner_relay_tasks.pop(session_id, None)
 
     try:
-        with recorded_statements(engines=[sa.Engine]) as statements:
-            async with app.router.lifespan_context(app):
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://server"
+            ) as client:
+                flow = "session create/list/get/events"
+                agent = await create_test_agent(client, name="factory-off-sweep")
+                session_id = agent["_session_id"]
+                owned_sessions.add(session_id)
+                for path in (
+                    "/v1/sessions",
+                    f"/v1/sessions/{session_id}",
+                    f"/v1/sessions/{session_id}/items",
+                ):
+                    response = await client.get(path)
+                    assert response.status_code == 200, response.text
+                flow = "runner connect"
+                runner_id = "factory-off-runner"
+                runner = create_runner_app(server_client=client)
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url="http://server"
-                ) as client:
-                    flow = "session create/list/get/events"
-                    agent = await create_test_agent(client, name="factory-off-sweep")
-                    session_id = agent["_session_id"]
-                    owned_sessions.add(session_id)
-                    for path in (
-                        "/v1/sessions",
-                        f"/v1/sessions/{session_id}",
-                        f"/v1/sessions/{session_id}/items",
-                    ):
-                        response = await client.get(path)
-                        assert response.status_code == 200, response.text
-                    flow = "runner connect"
-                    runner_id = "factory-off-runner"
-                    runner = create_runner_app(server_client=client)
-                    async with httpx.AsyncClient(
-                        transport=httpx.ASGITransport(app=runner), base_url="http://runner"
-                    ) as runner_client:
-                        app.state.runner_router._clients[runner_id] = runner_client
-                        peer = await connect_runner(app, f"/v1/runners/{runner_id}/tunnel")
-                        resources.append(peer)
-                        await _send_hello(peer, app.state.tunnel_registry, runner_id=runner_id)
-                        conversations.set_runner_id(session_id, runner_id)
-                        flow = "post message (scaffold runner rejection)"
-                        response = await client.post(
-                            f"/v1/sessions/{session_id}/events",
-                            json={
-                                "type": "message",
-                                "data": {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "input_text", "text": "Check the idle server."}
-                                    ],
-                                },
+                    transport=httpx.ASGITransport(app=runner), base_url="http://runner"
+                ) as runner_client:
+                    app.state.runner_router._clients[runner_id] = runner_client
+                    peer = await connect_runner(app, f"/v1/runners/{runner_id}/tunnel")
+                    resources.append(peer)
+                    await _send_hello(peer, app.state.tunnel_registry, runner_id=runner_id)
+                    conversations.set_runner_id(session_id, runner_id)
+                    flow = "post message (scaffold runner rejection)"
+                    response = await client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "data": {
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": "Check the idle server."}
+                                ],
                             },
-                        )
-                        # ASGITransport buffers SSE, so the server rejects before forwarding.
-                        assert response.status_code == 503, response.text
-                        assert "relay to subscribe" in response.text
-                        response = await runner_client.post(
-                            f"/v1/sessions/{session_id}/events",
-                            json={"type": "message", "content": []},
-                        )
-                        assert response.status_code == 501, response.text
-                        assert "HarnessProcessManager" in response.text
-                        flow = "host connect"
-                        host_id = uuid4().hex
-                        host = await connect_host(app, f"/v1/hosts/{host_id}/tunnel")
-                        resources.append(host)
-                        await _send_hello_and_wait(host, app.state.host_registry, host_id=host_id)
-                        flow = "project create/delete"
-                        response = await client.post(
-                            "/v1/projects", json={"name": "Sweep project"}
-                        )
-                        assert response.status_code == 200, response.text
-                        response = await client.delete(f"/v1/projects/{response.json()['id']}")
-                        assert response.status_code == 200, response.text
-                        flow = "automation fire (sandbox unavailable)"
-                        automation = automations.create(
-                            uuid4().hex,
-                            "Sweep automation",
-                            "Check the server",
-                            "FREQ=DAILY",
-                            "local",
-                            agent["id"],
-                            "UTC",
-                            execution_target="managed_sandbox",
-                        )
-                        deps = FireDeps(
-                            scheduled_task_store=automations,
-                            agent_store=agents,
-                            conversation_store=conversations,
-                            permission_store=permissions,
-                            host_store=hosts,
-                            host_registry=app.state.host_registry,
-                            app_state=app.state,
-                            project_store=projects,
-                        )
-                        assert await build_on_fire(deps)(automation.workspace_id, automation.id)
-                        await poll_until_async(
-                            lambda: automations.list_runs(automation.id)[0],
-                            timeout_s=budget(10),
-                            interval_s=0.01,
-                        )
-                        [run] = automations.list_runs(automation.id)[0]
-                        assert (run.status, run.error_code) == (
-                            "failed",
-                            "managed_sandbox_unavailable",
-                        )
-                        flow = "disconnect and settle"
-                        await cleanup_resources()
-                        flow = "notifications pass"
-                        notification_task = next(
-                            task
-                            for task in asyncio.all_tasks()
-                            if task.get_name() == "factory-notifications"
-                        )
-                        # The running coroutine retains the exact instance created by the lifespan.
-                        notifications = notification_task.get_coro().cr_frame.f_locals["self"]
-                        assert isinstance(notifications, FactoryNotifications)
-                        token = in_notification_pass.set(True)
-                        try:
-                            await notifications.run_pass()
-                        finally:
-                            in_notification_pass.reset(token)
-                        # runtime.py:run_beta_retention skips work while its gate is closed.
-                        live = [task for task in asyncio.all_tasks() if not task.done()]
-                        factory_tasks = [
-                            name
-                            for task in live
-                            if (name := _factory_coroutine(task.get_coro())) is not None
-                        ]
-                        timers = []
-                        for handle in loop._scheduled:
-                            if handle.cancelled():
-                                continue
-                            owners = [_factory_callback(handle._callback)]
-                            for argument in handle._args:
-                                if isinstance(argument, asyncio.Future):
-                                    owners.extend(
-                                        _factory_callback(callback)
-                                        for callback, _context in (argument._callbacks or [])
-                                    )
-                            timers.extend(name for name in owners if name is not None)
-                        threads = [
-                            t.name
-                            for t in threading.enumerate()
-                            if t not in baseline_threads
-                            and t.is_alive()
-                            and t.name.startswith("factory-")
-                        ]
-                        observation = {
-                            "all_off": all_off,
-                            "factory_tables": sorted(_FACTORY_TABLES),
-                            "statements": len(statements),
-                            "offending": offending,
-                            "tasks": factory_tasks,
-                            "timers": timers,
-                            "threads": threads,
-                            "factory_thread_statements": factory_thread_sql,
-                            "starts": starts,
-                            "notification_statements": list(notification_sql),
-                        }
-                        if output := os.environ.get("FACTORY_SWEEP_EVIDENCE"):
-                            with Path(output).open("a") as stream:
-                                stream.write(json.dumps(observation) + "\n")
-                        assert not notification_sql, observation
-                        assert not offending, observation
-                        assert not factory_thread_sql, observation
-                        assert set(starts) <= _ALLOWED_FACTORY_TASKS, observation
-                        assert set(factory_tasks) == _ALLOWED_FACTORY_TASKS, observation
-                        assert len(factory_tasks) == len(_ALLOWED_FACTORY_TASKS), observation
-                        assert set(timers) <= _ALLOWED_FACTORY_TASKS, observation
-                        assert not threads, observation
-                        assert app.state.factory_retention_task in live
+                        },
+                    )
+                    # ASGITransport buffers SSE, so the server rejects before forwarding.
+                    assert response.status_code == 503, response.text
+                    assert "relay to subscribe" in response.text
+                    response = await runner_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "message", "content": []},
+                    )
+                    assert response.status_code == 501, response.text
+                    assert "HarnessProcessManager" in response.text
+                    flow = "host connect"
+                    host_id = uuid4().hex
+                    host = await connect_host(app, f"/v1/hosts/{host_id}/tunnel")
+                    resources.append(host)
+                    await _send_hello_and_wait(host, app.state.host_registry, host_id=host_id)
+                    flow = "project create/delete"
+                    response = await client.post("/v1/projects", json={"name": "Sweep project"})
+                    assert response.status_code == 200, response.text
+                    response = await client.delete(f"/v1/projects/{response.json()['id']}")
+                    assert response.status_code == 200, response.text
+                    flow = "automation fire (sandbox unavailable)"
+                    automation = automations.create(
+                        uuid4().hex,
+                        "Sweep automation",
+                        "Check the server",
+                        "FREQ=DAILY",
+                        "local",
+                        agent["id"],
+                        "UTC",
+                        execution_target="managed_sandbox",
+                    )
+                    deps = FireDeps(
+                        scheduled_task_store=automations,
+                        agent_store=agents,
+                        conversation_store=conversations,
+                        permission_store=permissions,
+                        host_store=hosts,
+                        host_registry=app.state.host_registry,
+                        app_state=app.state,
+                        project_store=projects,
+                    )
+                    assert await build_on_fire(deps)(automation.workspace_id, automation.id)
+                    await poll_until_async(
+                        lambda: automations.list_runs(automation.id)[0],
+                        timeout_s=budget(10),
+                        interval_s=0.01,
+                    )
+                    [run] = automations.list_runs(automation.id)[0]
+                    assert (run.status, run.error_code) == (
+                        "failed",
+                        "managed_sandbox_unavailable",
+                    )
+                    flow = "disconnect and settle"
+                    await cleanup_resources()
+                    flow = "notifications pass"
+                    notification_task = next(
+                        task
+                        for task in asyncio.all_tasks()
+                        if task.get_name() == "factory-notifications"
+                    )
+                    # The running coroutine retains the exact instance created by the lifespan.
+                    notifications = notification_task.get_coro().cr_frame.f_locals["self"]
+                    assert isinstance(notifications, FactoryNotifications)
+                    token = in_notification_pass.set(True)
+                    try:
+                        await notifications.run_pass()
+                    finally:
+                        in_notification_pass.reset(token)
+                    # runtime.py:run_beta_retention skips work while its gate is closed.
+                    live = [task for task in asyncio.all_tasks() if not task.done()]
+                    factory_tasks = [
+                        name
+                        for task in live
+                        if (name := _factory_coroutine(task.get_coro())) is not None
+                    ]
+                    timers = []
+                    for handle in loop._scheduled:
+                        if handle.cancelled():
+                            continue
+                        owners = [_factory_callback(handle._callback)]
+                        for argument in handle._args:
+                            if isinstance(argument, asyncio.Future):
+                                owners.extend(
+                                    _factory_callback(callback)
+                                    for callback, _context in (argument._callbacks or [])
+                                )
+                        timers.extend(name for name in owners if name is not None)
+                    threads = [
+                        t.name
+                        for t in threading.enumerate()
+                        if t not in baseline_threads
+                        and t.is_alive()
+                        and t.name.startswith("factory-")
+                    ]
+                    observation = {
+                        "all_off": all_off,
+                        "factory_tables": sorted(_FACTORY_TABLES),
+                        "statements": statement_count,
+                        "offending": offending,
+                        "tasks": factory_tasks,
+                        "timers": timers,
+                        "threads": threads,
+                        "factory_thread_statements": factory_thread_sql,
+                        "starts": starts,
+                        "notification_statements": list(notification_sql),
+                    }
+                    if output := os.environ.get("FACTORY_SWEEP_EVIDENCE"):
+                        with Path(output).open("a") as stream:
+                            stream.write(json.dumps(observation) + "\n")
+                    assert statement_count > 0, observation
+                    assert not notification_sql, observation
+                    assert not offending, observation
+                    assert not factory_thread_sql, observation
+                    assert set(starts) <= _ALLOWED_FACTORY_TASKS, observation
+                    assert set(factory_tasks) == _ALLOWED_FACTORY_TASKS, observation
+                    assert len(factory_tasks) == len(_ALLOWED_FACTORY_TASKS), observation
+                    assert set(timers) <= _ALLOWED_FACTORY_TASKS, observation
+                    assert not threads, observation
+                    assert app.state.factory_retention_task in live
+            flow = "shutdown"
+        assert statement_count > 0
+        assert not offending, offending
+        assert not factory_thread_sql, factory_thread_sql
+        assert set(starts) <= _ALLOWED_FACTORY_TASKS, starts
     finally:
         try:
             await cleanup_resources()
@@ -372,3 +382,49 @@ async def test_factory_off_core_flows(
             loop.set_task_factory(original_factory)
             sa.event.remove(sa.Engine, "before_cursor_execute", capture_sql)
             sessions._session_status_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_factory_off_non_owner_access(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Non-owner fall-through must not add project queries to ordinary session reads.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-factory")
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        permission_store=SqlAlchemyPermissionStore(db_uri),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        default_agents_seeded=True,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        owner = {"X-Forwarded-Email": "owner@example.com"}
+        other = {"X-Forwarded-Email": "reader@example.com"}
+        agent = await create_test_agent(client, user=owner["X-Forwarded-Email"])
+        session_id = agent["_session_id"]
+        project = await client.post("/v1/projects", headers=owner, json={"name": "Private"})
+        assert project.status_code == 200, project.text
+        filed = await client.patch(
+            f"/v1/sessions/{session_id}", headers=owner, json={"project_id": project.json()["id"]}
+        )
+        assert filed.status_code == 200, filed.text
+        assert filed.json()["project_id"] == project.json()["id"]
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            denied = await client.get(f"/v1/sessions/{session_id}", headers=other)
+            assert denied.status_code == 404, denied.text
+            listed = await client.get("/v1/sessions?visibility=all", headers=other)
+            assert listed.status_code == 200, listed.text
+            assert session_id not in {row["id"] for row in listed.json()["data"]}
+        assert statements
+        assert not [
+            sql
+            for sql in statements
+            if _ACCESS_SQL.search(_SQL_COMMENTS_AND_LITERALS.sub(" ", sql))
+        ]
