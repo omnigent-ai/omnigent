@@ -28,7 +28,8 @@ const state = vi.hoisted(() => ({
   attachedThrough: [] as string[],
   attachers: new Map<string, (url: string) => Promise<string | undefined>>(),
   access: { available: true } as CommandAvailability,
-  stored: [] as PullRequestAssociation[],
+  /** The session's stored list; null while it hasn't loaded, or on a server that keeps none. */
+  stored: [] as PullRequestAssociation[] | null,
   hostOffline: false,
   sandboxAsleep: false,
   sandboxResuming: false,
@@ -83,7 +84,9 @@ vi.mock("@/shell/linkPullRequestAvailability", async (importOriginal) => ({
 }));
 vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionPullRequestsModule>()),
-  useSessionPullRequests: () => ({ data: { prs: state.stored, synced: true } }),
+  useSessionPullRequests: () => ({
+    data: state.stored ? { prs: state.stored, synced: true } : undefined,
+  }),
   useSessionUnlinkPending: () => state.unlinkPending,
   useUnlinkSessionPr: () => ({ mutateAsync: state.unlink }),
 }));
@@ -407,9 +410,17 @@ describe("a chat PR link's menu", () => {
     beforeEach(() => {
       state.stored = [linked];
     });
+    // The stored list as the app has it cached, where every reader of the session's PRs finds it.
+    const renderLinked = () => {
+      const view = renderChat();
+      act(() => {
+        view.client.setQueryData(sessionPullRequestsKey("conv_1"), { synced: true, prs: [linked] });
+      });
+      return view;
+    };
 
     it("ends with removing it from the session, after a separator", async () => {
-      renderChat();
+      renderLinked();
       const menu = await openMenu(githubLink());
       const entries = [...menu.querySelectorAll('[role="menuitem"], [role="separator"]')];
       expect(entries.at(-1)).toHaveAccessibleName("Remove from this session");
@@ -424,7 +435,7 @@ describe("a chat PR link's menu", () => {
       "removes the PR by the URL the session stores, and says so, with the host %s",
       async (_label, offline) => {
         state.hostOffline = offline;
-        renderChat();
+        renderLinked();
         await openMenu(githubLink());
         expect(menuItem("Remove from this session")).not.toHaveAttribute("aria-disabled");
         fireEvent.click(menuItem("Remove from this session"));
@@ -438,7 +449,7 @@ describe("a chat PR link's menu", () => {
 
     it("says why a removal failed", async () => {
       state.unlink.mockRejectedValue(new Error("The session's host is offline."));
-      renderChat();
+      renderLinked();
       await openMenu(githubLink());
       fireEvent.click(menuItem("Remove from this session"));
       await waitFor(() =>
@@ -450,7 +461,7 @@ describe("a chat PR link's menu", () => {
 
     it("waits while another removal from the session is under way", async () => {
       state.unlinkPending = true;
-      renderChat();
+      renderLinked();
       await openMenu(githubLink());
       const item = menuItem("Remove from this session");
       expect(item).toHaveAttribute("aria-disabled", "true");
@@ -461,19 +472,47 @@ describe("a chat PR link's menu", () => {
 
     it("isn't offered to someone who can't change the session's pull requests", async () => {
       state.canChange = false;
-      renderChat();
+      renderLinked();
       await openMenu(githubLink());
       expect(screen.queryByRole("menuitem", { name: /Remove from this session/ })).toBeNull();
     });
 
     it("is offered in ⌘K while the link has focus", async () => {
-      renderChat();
+      renderLinked();
       act(() => githubLink().focus());
       await waitFor(() =>
         expect(registeredPaletteCommands().map((command) => command.label)).toContain(
           "Remove #12 from this session",
         ),
       );
+    });
+
+    it("removes the PR by the URL the session's live info names, before its stored list loads", async () => {
+      state.stored = null;
+      const { client } = renderChat();
+      act(() => {
+        client.setQueryData(["pr-page-github-info", "conv_1"], {
+          object: "session.github.info",
+          tracking_available: true,
+          prs: [linked],
+        });
+      });
+      await openMenu(githubLink());
+      fireEvent.click(menuItem("Remove from this session"));
+      await waitFor(() => expect(state.unlink).toHaveBeenCalledWith(linked.url));
+    });
+
+    it("waits while linking it is still being checked", async () => {
+      usePullRequestAttachStore.setState({
+        attempts: { conv_1: { id: 1, status: "pending", draft: "", url: GITHUB_PR } },
+      });
+      renderLinked();
+      await openMenu(githubLink());
+      const item = menuItem("Remove from this session");
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      expect(item).toHaveAccessibleDescription(LINK_PENDING_REASON);
+      fireEvent.click(item);
+      expect(state.unlink).not.toHaveBeenCalled();
     });
   });
 

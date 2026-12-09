@@ -15,7 +15,6 @@ import {
   referenceQueryKey,
 } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 import {
-  useSessionPullRequests,
   useSessionUnlinkPending,
   useUnlinkSessionPr,
 } from "@/newPullRequestPage/hooks/useSessionPullRequests";
@@ -33,7 +32,7 @@ import {
   requestPullRequestLink,
   useShowsPullRequestTabsFor,
 } from "./linkRequests";
-import { chatPullRequestTarget, knownPullRequestDetails } from "./model";
+import { chatPullRequestTarget, knownPullRequestDetails, LINK_PENDING_REASON } from "./model";
 import { useKnownSessionPullRequests } from "./useKnownSessionPullRequests";
 import { useLinkToSession } from "./useLinkToSession";
 
@@ -62,7 +61,11 @@ export function useChatPullRequestLinkCommands(
     () => (linkTarget ? { ...linkTarget, title, headRef } : null),
     [linkTarget, title, headRef],
   );
-  const { availability: link, linked } = useLinkToSession(sessionId, target?.url ?? null);
+  const {
+    availability: link,
+    linked,
+    state: linkState,
+  } = useLinkToSession(sessionId, target?.url ?? null);
   // Only a chat whose sidebar shows pull request tabs offers to open one there; it's asked
   // by session, so a focused link's ⌘K row, mounted with the shell, answers as its chat would.
   const workspaceTab = useShowsPullRequestTabsFor(sessionId);
@@ -70,14 +73,19 @@ export function useChatPullRequestLinkCommands(
   const canChange = useCanChangePullRequests(sessionId);
   const unlinkPending = useSessionUnlinkPending(sessionId);
   const { mutateAsync: unlink } = useUnlinkSessionPr(sessionId);
-  // An unlink names the link as the session stores it, which may be written unlike the chat's.
-  const storedPrs = useSessionPullRequests(sessionId, undefined, { enabled: false }).data?.prs;
+  // An unlink names the link as the session knows it, stored list first, which may be written
+  // unlike the chat's.
   const linkedUrl = useMemo(() => {
     const key = target ? pullRequestKey(target.url) : null;
-    return storedPrs?.find((pr) => pullRequestKey(pr.url) === key)?.url ?? target?.url;
-  }, [storedPrs, target]);
+    return (
+      knownPullRequests.linked.find((pr) => pullRequestKey(pr.url) === key)?.url ?? target?.url
+    );
+  }, [knownPullRequests, target]);
+  // A link still being checked would store the PR after a removal, so removal waits for it.
+  const linking = linkState.status === "pending";
   let removal: PullRequestCommandFacts["removal"] = "hidden";
-  if (linked && canChange) removal = unlinkPending ? "pending" : "available";
+  if (linked && canChange) removal = unlinkPending || linking ? "pending" : "available";
+  const removalPendingReason = linking ? LINK_PENDING_REASON : undefined;
 
   return useMemo(() => {
     if (!target) return [];
@@ -104,10 +112,11 @@ export function useChatPullRequestLinkCommands(
       openable: false,
       reviewSite: null,
       removal,
+      removalPendingReason,
       link,
       workspaceTab,
     })
       .filter(({ availability }) => isCommandListed(availability))
       .map((command) => ({ command, run: () => runPullRequestCommand(command, handlers) }));
-  }, [target, link, sessionId, workspaceTab, removal, unlink, linkedUrl]);
+  }, [target, link, sessionId, workspaceTab, removal, removalPendingReason, unlink, linkedUrl]);
 }
