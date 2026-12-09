@@ -743,6 +743,11 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
 
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
+let completeInitialServerInfo!: (info: ServerInfo) => void;
+/** The boot probe's result; observing it never starts a capability request. */
+export const initialServerInfo = new Promise<ServerInfo>((resolve) => {
+  completeInitialServerInfo = resolve;
+});
 
 function parseSandboxProviderCapabilities(
   value: unknown,
@@ -954,6 +959,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
     cachedServerInfo = FALLBACK_SERVER_INFO;
     return cachedServerInfo;
   })();
+  void pendingServerInfo.then(completeInitialServerInfo);
   return pendingServerInfo;
 }
 

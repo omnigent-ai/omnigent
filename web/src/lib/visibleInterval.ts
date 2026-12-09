@@ -1,4 +1,4 @@
-import { reducedUiPollingEnabled } from "./capabilities";
+import { getCachedServerInfo, initialServerInfo, reducedUiPollingEnabled } from "./capabilities";
 
 /** Apply the server's visibility policy, catching up once when a paused tab is shown. */
 export function startVisibleInterval(
@@ -7,10 +7,8 @@ export function startVisibleInterval(
   onVisible: () => void = callback,
 ): () => void {
   if (typeof document === "undefined" || typeof window === "undefined") return () => {};
-  if (!reducedUiPollingEnabled()) {
-    const timer = window.setInterval(callback, intervalMs);
-    return () => window.clearInterval(timer);
-  }
+  const pauseWhileHidden = reducedUiPollingEnabled();
+  let cancelled = false;
   let timer: number | undefined;
   const clear = () => {
     window.clearInterval(timer);
@@ -25,9 +23,18 @@ export function startVisibleInterval(
     onVisible();
     start();
   };
-  if (document.visibilityState !== "hidden") start();
-  document.addEventListener("visibilitychange", onVisibilityChange);
+  if (!pauseWhileHidden || document.visibilityState !== "hidden") start();
+  if (pauseWhileHidden) document.addEventListener("visibilitychange", onVisibilityChange);
+  if (getCachedServerInfo() === null) {
+    void initialServerInfo.then(() => {
+      if (cancelled || !reducedUiPollingEnabled()) return;
+      clear();
+      if (document.visibilityState !== "hidden") start();
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    });
+  }
   return () => {
+    cancelled = true;
     clear();
     document.removeEventListener("visibilitychange", onVisibilityChange);
   };

@@ -13,7 +13,11 @@
 import { useEffect, useState } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { onHostStatusChanged } from "@/lib/nativeBridge";
-import { reducedUiPollingEnabled } from "@/lib/capabilities";
+import {
+  getCachedServerInfo,
+  reducedUiPollingEnabled,
+  initialServerInfo,
+} from "@/lib/capabilities";
 
 // Minimal shape the poller needs from each session: just its id. Both
 // the sidebar `Conversation` list and a single-session snapshot satisfy
@@ -127,7 +131,7 @@ export function useRunnerHealth(
 
     const ids = sessions.map((c) => c.id);
 
-    const pauseWhileHidden = reducedUiPollingEnabled();
+    let pauseWhileHidden = reducedUiPollingEnabled();
     const isVisible = () => !pauseWhileHidden || document.visibilityState !== "hidden";
     let cancelled = false;
     let inFlight = false;
@@ -184,6 +188,17 @@ export function useRunnerHealth(
       if (isVisible()) void poll(false);
     };
     if (pauseWhileHidden) document.addEventListener("visibilitychange", onVisibilityChange);
+    if (getCachedServerInfo() === null) {
+      void initialServerInfo.then(() => {
+        if (cancelled || !reducedUiPollingEnabled()) return;
+        pauseWhileHidden = true;
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        if (!isVisible() && timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      });
+    }
     void poll(false);
     return () => {
       cancelled = true;
