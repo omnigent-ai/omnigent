@@ -726,9 +726,8 @@ jobs:
             that grows with connections, sessions, runners, hosts or time must sit behind
             a default-off feature flag (`omnigent/server/feature_flags.py`). It's checked
             once, at a single choke point such as a loop's entry or a task's creation, so
-            that with the flag off none of that load runs. Read the flag where it's used,
-            so it can be turned off at runtime, unless only startup works, as for pool
-            sizing.
+            that with the flag off none of that load runs. Read the flag where it's
+            used, so it can be turned off at runtime.
             - This load means new or changed loops, timers, background tasks and
               polling; per-connect, per-request or per-message queries or calls to
               another service; pool, executor, concurrency and connection sizing; and
