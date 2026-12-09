@@ -1,4 +1,4 @@
-"""Tests for the scheduled-task fire path (:mod:`omnigent.server.scheduled.fire`).
+"""Scheduled fires preserve authorization, failure history and live reconnect admission.
 
 Exercises the ``on_fire`` callback the scheduler invokes when a task is due:
 
@@ -333,6 +333,7 @@ class FakeStartupInputs:
         user_id: str | None,
         headers: Headers,
         first: bool = True,
+        factory_level_cap: int | None = None,
     ) -> None:
         self.calls.append("enqueue")
         self.enqueued.append(
@@ -4951,12 +4952,18 @@ def test_session_approval_skipping_mode_never_misses_main() -> None:
             assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
 
 
-def test_unattended_run_note_opens_with_the_run_time_in_utc() -> None:
-    note = fire_mod.unattended_run_note(1_794_895_414.9)
+@pytest.mark.parametrize(
+    "scheduled,label", [(False, "Run time"), (True, "Scheduled occurrence time")]
+)
+def test_unattended_run_note_opens_with_the_run_time_in_utc(scheduled: bool, label: str) -> None:
+    # Delayed scheduled prompts must distinguish occurrence time from delivery time.
+    note = fire_mod.unattended_run_note(
+        1_794_895_414.9, **({"scheduled": True} if scheduled else {})
+    )
 
     assert note == fire_mod.UNATTENDED_RUN_NOTE.replace(
         "<omnigent-automation-context>\n",
-        "<omnigent-automation-context>\nRun time: 2026-11-17T06:03:34Z (Unix time 1794895414).\n",
+        f"<omnigent-automation-context>\n{label}: 2026-11-17T06:03:34Z (Unix time 1794895414).\n",
     )
 
 
@@ -5450,9 +5457,11 @@ _WORKFLOW_STEPS = [
 ]
 
 
-def _workflows_on(enabled: bool = True) -> SimpleNamespace:
+def _workflows_on(enabled: bool = True, *, serving_capacity: bool = False) -> SimpleNamespace:
     """An ``app.state`` whose server enables workflows, or disables them."""
     features = "workflows" if enabled else "-workflows"
+    if serving_capacity:
+        features += ",serving_capacity"
     return SimpleNamespace(feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}))
 
 
@@ -5720,7 +5729,7 @@ async def test_a_workflow_automation_stops_once_its_shared_workflow_is_unshared(
             host_registry=registry,
             agent_cache=cache,
             artifact_store=artifacts,
-            app_state=_workflows_on(),
+            app_state=_workflows_on(serving_capacity=True),
             host_reconnect_grace_s=180,
         )
         launched = []

@@ -249,9 +249,9 @@ def test_a_pr_on_a_host_never_set_up_runs_no_gh_with_an_enterprise_token(
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", TOKEN)
     reference = _reference(f"https://{GHES}/{REPOSITORY}/pull/7")
 
-    with pytest.raises(PullRequestError, match="Sign in to this GitHub host"):
+    with pytest.raises(PullRequestError, match="isn't set up for GitHub"):
         github_search.search_reviewers(str(tmp_path), reference, text="a", page_size=0)
-    with pytest.raises(PullRequestError, match="Sign in to this GitHub host"):
+    with pytest.raises(PullRequestError, match="isn't set up for GitHub"):
         github_search.search_completions(str(tmp_path), reference, kind="REFERENCE", text="")
 
     assert fake.calls == []

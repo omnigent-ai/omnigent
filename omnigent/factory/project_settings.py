@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
@@ -429,6 +429,45 @@ class SqlAlchemyFactorySettingsStore:
                 )
             )
 
+    def update_session_defaults(
+        self,
+        project_id: str,
+        *,
+        actor_user_id: str | None,
+        expected: Mapping[str, str | None],
+        changes: Mapping[str, str | None],
+        authorize: Callable[[Project, Session], None],
+    ) -> tuple[Project, bool]:
+        """Compare and set only model and effort under the project's write lock."""
+        if set(changes) - {"model", "effort"}:
+            raise _invalid("Only model and effort can change on this route")
+
+        def write(session: Session) -> tuple[Project, bool]:
+            require_active_account(session, actor_user_id)
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if row is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            project = project_entity(row)
+            authorize(project, session)
+            current = {key: project.config.get(key) for key in ("model", "effort")}
+            if current != dict(expected):
+                return project, False
+            config = dict(project.config)
+            for key, value in changes.items():
+                if value is None:
+                    config.pop(key, None)
+                else:
+                    config[key] = value
+            encoded = encode_config(config)
+            if row.config != encoded:
+                row.config = encoded
+                row.updated_at = now_epoch()
+            return project_entity(row), True
+
+        return run_write_transaction(self._session, "update_session_defaults", write)
+
     def update(
         self,
         project_id: str,
@@ -436,6 +475,7 @@ class SqlAlchemyFactorySettingsStore:
         actor_user_id: str | None,
         changes: Mapping[str, Any],
         actor_level: int | None = None,
+        expected_config: Mapping[str, Any] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
@@ -477,6 +517,11 @@ class SqlAlchemyFactorySettingsStore:
                 return None
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
+            if expected_config is not None and config != expected_config:
+                raise OmnigentError(
+                    "Project settings changed; reload and try again",
+                    code=ErrorCode.CONFLICT,
+                )
             settings = factory_settings(config)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(

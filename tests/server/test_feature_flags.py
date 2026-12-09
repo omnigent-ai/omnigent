@@ -31,6 +31,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.CLAUDE_OSC_STATUS,
             Feature.CODEX_PLAN_AT_LAUNCH,
             Feature.GRID_SESSIONS_DISPLAY_UI,
+            Feature.HOST_SAVED_INPUT_SCAN,
             Feature.PEER_SESSION_MESSAGING,
             Feature.PROJECT_KANBAN,
             Feature.PROJECT_REPOSITORY_CREATION,
@@ -38,6 +39,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SESSION_ORCHESTRATION,
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
+            Feature.SPACE_SHARING,
             Feature.USER_INBOX,
             Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
@@ -72,6 +74,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_api_server_access": False,
         "floating_composer": False,
         "sidebar_saved_views": False,
+        "chrome_browser": False,
         "floating_panes": False,
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
@@ -94,6 +97,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
         "harness_install",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -101,6 +105,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "usage_page",
         "user_inbox",
         "workflows",
@@ -123,6 +128,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "automations_v2",
         "claude_osc_status",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -130,6 +136,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -145,6 +152,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -152,6 +160,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "usage_page",
         "user_inbox",
         "workflows",
@@ -169,6 +178,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -176,6 +186,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -231,6 +242,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -238,6 +250,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -554,3 +567,10 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.MEMORY)
     assert resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).enabled(Feature.MEMORY)
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
+
+
+def test_space_sharing_is_on_by_default_and_backend_only() -> None:
+    assert resolve_feature_flags({}).enabled(Feature.SPACE_SHARING)
+    disabled = resolve_feature_flags({FEATURES_ENV_VAR: "-space_sharing"})
+    assert not disabled.enabled(Feature.SPACE_SHARING)
+    assert "space_sharing" not in disabled.frontend_dict()

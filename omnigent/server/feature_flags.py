@@ -71,17 +71,23 @@ class Feature(StrEnum):
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
+    CHROME_BROWSER = "chrome_browser"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
+    SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
+    SERVING_CAPACITY = "serving_capacity"
+    SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
 
 
 class FeatureIntent(StrEnum):
@@ -107,6 +113,33 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.HOST_SAVED_INPUT_SCAN,
+        description="Recover saved inputs through the host scan",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SERVING_CAPACITY,
+        description="Share identical in-flight polling reads",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SAVED_MESSAGE_DELIVERY,
+        description=(
+            "Use the newer saved-message delivery: bounded recovery, receipts, retries "
+            "and session-status handling"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.CODEX_PLAN_AT_LAUNCH,
         description="Start Codex in Plan mode with host compatibility checks",
@@ -436,6 +469,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.27.0",
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_SHARING,
+        description=(
+            "Sharing spaces and their templates with people and groups. Off refuses new grants "
+            "and hides template links; existing grants, listing and revoking still work"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.QUICK_PICK_PALETTE,
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
@@ -457,6 +501,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.SIDEBAR_SAVED_VIEWS,
         description="Filter the sidebar's sessions by their pull request, and save views",
         owner="web",
+        review_by_release="0.28.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.CHROME_BROWSER,
+        description="Show a Chrome running on the session's host live in the workspace",
+        owner="server",
         review_by_release="0.28.0",
     ),
     FeatureDefinition(
@@ -501,6 +551,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Allow ticket ownership handoffs only after every writer sharing the database "
             "preserves independent owners; retain that writer floor during rollback"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_FORWARDED_TURN_CAPS,
+        description=(
+            "Cap Slack-forwarded Factory turns at Editor until their own end events. "
+            "Read for the whole deployment, with no user"
         ),
         owner="server",
         review_by_release="0.30.0",

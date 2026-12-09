@@ -193,9 +193,15 @@ export interface OmnigentSessions {
    * (for example `PERMISSION_DENIED` when the viewer did not let the space see their sessions, or
    * `DEADLINE_EXCEEDED` when they took longer to decide); nothing retries it, so call
    * `onPendingInputChange` again to try again. Returns a function that stops the calls.
+   * `change.answeredSessionIds` names the sessions, among those the previous call listed, that the
+   * viewer answered (the sidebar confirmed it). A session that stopped waiting for another reason,
+   * such as scrolling out of the loaded window, is not named: its request may still be open.
    */
   onPendingInputChange: (
-    listener: (items: readonly OmnigentPendingInput[]) => void,
+    listener: (
+      items: readonly OmnigentPendingInput[],
+      change: { readonly answeredSessionIds: readonly string[] },
+    ) => void,
     onError?: (error: OmnigentError) => void,
   ) => () => void;
   /**
@@ -253,6 +259,11 @@ export interface OmnigentNavigation {
     params: { name: string; prompt: string; schedule?: string; display?: "tab" | "page" },
     options?: OmnigentCallOptions,
   ) => Promise<{ opened: true }>;
+  /**
+   * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
+   * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
+   */
+  openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
 }
 
 /**

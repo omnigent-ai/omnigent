@@ -123,10 +123,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
-- `project-factory-slack-links`: Project settings show **Slack channels · Beta**
-  only to the project owner when Factory and beta storage are available. The
-  owner can page through linked channels and link or unlink one immediately,
-  independently of the project form. Conflicts and other failures retain the
+- `project-factory-slack-links`: Connections → **Manage channel links** shows
+  **Slack channels · Beta** only to the project owner when Factory and beta storage
+  are available. The owner can page through linked channels and link or unlink
+  one immediately. Conflicts and other failures retain the
   current list and form draft; unavailable or older servers make no Slack-link
   request.
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
@@ -191,8 +191,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
   harness as text. A claude-sdk `/clear` continues in a new, empty session on
-  the same machine and the view follows it. States: loading, error/retry,
-  unavailable while disconnected, and an incomplete catalog.
+  the same machine and the view follows it. With forwarded turn caps on, a
+  native `/clear` is refused while a forwarded Slack request is still queued
+  in the session, and a `/clear` whose new session couldn't be created leaves
+  the old session able to take capped requests and `/clear` again. States:
+  loading, error/retry, unavailable while disconnected, and an incomplete
+  catalog.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they
@@ -689,8 +693,8 @@ and opens the composer with its prompt`).
 - Open a project's actions menu in the sidebar → **Project settings**, pick
   Claude Code, Codex, or Pi as the agent, then set **Model** and **Effort**.
   Click **New session in project** and check the pill shows both.
-- As the project owner with Factory and beta storage enabled, open **Project
-  settings** and use **Slack channels · Beta** to page, link and unlink. Confirm
+- As the project owner with Factory and beta storage enabled, open **Connections
+  → Manage channel links** to page through, link and unlink Slack channels. Confirm
   changes save immediately and a channel-claim conflict preserves every field.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session

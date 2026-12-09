@@ -287,6 +287,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     build_policy_engine,
+    deny_sentinel,
     get_agent_cache,
     get_caps,
     get_server_host_registry,
@@ -888,6 +889,8 @@ def _attachment_disposition(filename: str) -> str:
 # the bytes can be cached indefinitely. ``private`` keeps the response out of
 # shared caches, since the bytes are readable only by session members.
 FILE_CONTENT_CACHE_CONTROL = "private, max-age=31536000, immutable"
+# Replacement keeps a Factory file's URL, so the browser must revalidate.
+FACTORY_FILE_CONTENT_CACHE_CONTROL = "private, no-cache"
 
 
 def _file_content_etag(file_id: str) -> str:
@@ -1863,6 +1866,8 @@ def _targeted_elicitation_event(
 def _ancestor_session_ids(
     conv_store: ConversationStore,
     session_id: str,
+    *,
+    roots: dict[str, str] | None = None,
 ) -> list[str]:
     """
     Return ancestor session ids for a session, nearest parent first.
@@ -1870,12 +1875,16 @@ def _ancestor_session_ids(
     :param conv_store: Store used to read conversation parent links.
     :param session_id: Session to walk upward from, e.g.
         ``"conv_child123"``.
+    :param roots: When given, receives the ``root_conversation_id`` of
+        each session the walk reads, keyed by the id it was read under.
     :returns: Ancestor ids in parent-to-root order. Empty when the
         session is top-level or missing.
     """
     ancestors: list[str] = []
     seen = {session_id}
     current = conv_store.get_conversation(session_id)
+    if roots is not None and current is not None:
+        roots[session_id] = current.root_conversation_id
     while current is not None and current.parent_conversation_id is not None:
         parent_id = current.parent_conversation_id
         if parent_id in seen:
@@ -1883,6 +1892,8 @@ def _ancestor_session_ids(
         ancestors.append(parent_id)
         seen.add(parent_id)
         current = conv_store.get_conversation(parent_id)
+        if roots is not None and current is not None:
+            roots[parent_id] = current.root_conversation_id
     return ancestors
 
 
@@ -1905,7 +1916,11 @@ def _publish_elicitation_request_to_ancestors(
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
     """
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id)
+    roots: dict[str, str] = {}
+    ancestor_ids = _ancestor_session_ids(conv_store, session_id, roots=roots)
+    # A recorded root lets snapshots of other trees skip a pending session unread.
+    if session_id in roots:
+        pending_elicitations.record_root(session_id, roots[session_id])
     if not ancestor_ids:
         return
     elicitation_id = event.get("elicitation_id")
@@ -1920,6 +1935,8 @@ def _publish_elicitation_request_to_ancestors(
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
         for ancestor_id in ancestor_ids:
             session_stream.publish(ancestor_id, mirrored)
+            if ancestor_id in roots:
+                pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
 
 
 def _publish_elicitation_resolved_to_ancestors(
@@ -1968,7 +1985,8 @@ def _pending_elicitation_snapshot_for_session(
 
     Descendants are found by walking up from the sessions that have a
     prompt, so the database work follows their depth rather than the
-    size of the snapshotted session's tree.
+    size of the snapshotted session's tree. Pending sessions recorded
+    under another root are skipped without a read.
 
     :param conv_store: Store used to read the pending sessions' ancestors.
     :param conv: Session conversation being snapshotted.
@@ -1980,6 +1998,14 @@ def _pending_elicitation_snapshot_for_session(
         session_id
         for session_id in pending_elicitations.pending_session_ids()
         if session_id != conv.id
+    ]
+    # A session's root never changes, so one recorded under another root would
+    # fail the walk's root check below; skip it before the walk reads it.
+    roots = pending_elicitations.roots_for(other_pending)
+    other_pending = [
+        session_id
+        for session_id in other_pending
+        if session_id not in roots or roots[session_id] == conv.root_conversation_id
     ]
     if not other_pending:
         return events
@@ -8837,6 +8863,13 @@ def _build_new_item(
         payload schema for ``body.type``.
     """
     item_data = {"type": body.type, **body.data}
+    if isinstance(item_data.get("startup_options"), dict):
+        item_data["startup_options"] = {
+            key: value
+            for key, value in item_data["startup_options"].items()
+            if key != "factory_level_cap"
+        }
+
     if body.type == "terminal_command":
         # Direct events do not drain a web submission, regardless of producer claims.
         item_data["submission"] = {} if item_data.get("kind") == "input" else None
@@ -10013,7 +10046,7 @@ async def _flush_relay_text(
         # from the stream (that flash is the residual gap full buffering
         # would close), so without a visible sentinel the deny would only
         # be discoverable after a reload.
-        text = f"{_DENY_SENTINEL_PREFIX}{deny_reason}]"
+        text = deny_sentinel(deny_reason)
         # Commit the substitution into the retry buffer itself: a failed
         # persist below leaves ``text_acc`` for the next flush, and that
         # retry must carry the sentinel, never the denied content. Without
@@ -10679,7 +10712,7 @@ def _publish_policy_deny(session_id: str, reason: str) -> None:
         session_id,
         {
             "type": "response.output_text.delta",
-            "delta": f"[Denied by policy: {reason}]",
+            "delta": deny_sentinel(reason),
             # Unique per deny so two separate denials don't fold into one
             # block; a single delta carries the whole sentinel, so index 0.
             "message_id": f"deny_{secrets.token_hex(8)}",
@@ -10704,7 +10737,7 @@ def _publish_input_deny_terminal(session_id: str, conv: Conversation, reason: st
     :param conv: Conversation whose agent/model name tags the response.
     :param reason: Human-readable deny reason from the policy verdict.
     """
-    sentinel = f"{_DENY_SENTINEL_PREFIX}{reason}]"
+    sentinel = deny_sentinel(reason)
     response = ResponseObject(
         id=f"deny_{secrets.token_hex(8)}",
         status="completed",
@@ -10759,7 +10792,7 @@ async def _persist_policy_deny_sentinel(
     """
     import uuid
 
-    sentinel = f"{_DENY_SENTINEL_PREFIX}{reason}]"
+    sentinel = deny_sentinel(reason)
     agent = agent_store.get(conv.agent_id) if conv.agent_id else None
     agent_name = agent.name if agent is not None else conv.agent_id or "policy"
     item = NewConversationItem(
@@ -10913,8 +10946,8 @@ async def _evaluate_output_policy(
     # original (Option B).
     if result.set_labels:
         await asyncio.to_thread(engine.apply_label_writes, result.set_labels)
-    reason = result.reason or "Denied by policy"
-    sentinel = f"{_DENY_SENTINEL_PREFIX}{reason}]"
+    reason = result.denial_reason
+    sentinel = deny_sentinel(reason)
     denied_body = _replace_text_in_message_body(body, sentinel)
     return {
         "verdict": "deny",
@@ -12021,6 +12054,12 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
+
+    if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
+        raise OmnigentError(
+            "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
+        )
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
     if MANAGER_TARGET_LABEL in labels:
@@ -13738,6 +13777,7 @@ async def _load_model_options_from_host(
 
 
 __all__ = [
+    "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
     "SessionLiveness",
     "_HostLaunchAttempt",

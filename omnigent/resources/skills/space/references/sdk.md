@@ -128,7 +128,10 @@ export interface OmnigentSessions {
   ) => Promise<OmnigentSessionListPage>;
   pendingInput: (options?: OmnigentCallOptions) => Promise<{ items: OmnigentPendingInput[] }>;
   onPendingInputChange: (
-    listener: (items: readonly OmnigentPendingInput[]) => void,
+    listener: (
+      items: readonly OmnigentPendingInput[],
+      change: { readonly answeredSessionIds: readonly string[] },
+    ) => void,
     onError?: (error: OmnigentError) => void,
   ) => () => void;
   showPendingInput: (
@@ -156,6 +159,7 @@ export interface OmnigentNavigation {
     params: { name: string; prompt: string; schedule?: string; display?: "tab" | "page" },
     options?: OmnigentCallOptions,
   ) => Promise<{ opened: true }>;
+  openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
 }
 ```
 ### Actions
@@ -352,12 +356,16 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   reason shown.
 - **Sessions.** `client.sessions` needs the `sessions.read` capability: `canList` is false without it, and calls
   then fail with `UNSUPPORTED`. The first call asks the viewer to allow it. `onPendingInputChange` reports a failed
-  start through its `onError`; nothing retries it, so call it again to retry. Use `pendingInputChip(sessionId, options)`
+  start through its `onError`; nothing retries it, so call it again to retry. Its listener's second argument,
+  `change.answeredSessionIds`, names the sessions the viewer answered since the last report; a session that only
+  left the loaded window is not among them. Use `pendingInputChip(sessionId, options)`
   to render a clickable "Needs approval" / "Needs answer" chip that opens Omnigent's answer popover beside itself,
   rather than hand-rolling static badges.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.
+  `openUrl(url)` opens any external `https:` URL (without embedded credentials) in a new browser tab with
+  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused.
 - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
   unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep

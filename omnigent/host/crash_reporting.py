@@ -82,6 +82,8 @@ _owning_signal: int | None = None
 # Called before a SIGHUP exit so runners can finish in-flight work; see
 # set_hangup_callback().
 _hangup_callback: Callable[[], None] | None = None
+# Called before any stop signal ends the host; see set_signal_exit_callback().
+_signal_exit_callback: Callable[[], None] | None = None
 # Held while handlers are restored, and by the re-raise: the re-raise must never
 # land between restoring a previous handler and re-arming the default action.
 # Re-entrant because the start-failure fallback re-raises from the signal
@@ -328,6 +330,27 @@ def set_hangup_callback(callback: Callable[[], None] | None) -> None:
     _hangup_callback = callback
 
 
+def set_signal_exit_callback(callback: Callable[[], None] | None) -> None:
+    """Register what to stop, bounded, before SIGTERM or SIGHUP ends the host.
+
+    :param callback: Called once from the signal-exit thread, within the exit
+        watchdog's deadline; ``None`` clears it.
+    """
+    global _signal_exit_callback
+    _signal_exit_callback = callback
+
+
+def _run_signal_exit_callback() -> None:
+    callback = _signal_exit_callback
+    if callback is None:
+        return
+    try:
+        callback()
+    except Exception:
+        with contextlib.suppress(Exception):
+            _logger.debug("signal exit callback failed", exc_info=True)
+
+
 def _run_hangup_callback(signum: int, *, log_failures: bool = True) -> None:
     """Run the hangup callback for SIGHUP only; never let it block the exit.
 
@@ -414,6 +437,8 @@ def _exit_on_signal(signum: int) -> None:
     try:
         _run_hangup_callback(signum)
         report_host_exit("signal", exit_code=exit_code, signal=signal.Signals(signum).name)
+        # After the exit row is queued, before the drain that delivers it.
+        _run_signal_exit_callback()
         drain_debug_sink()
         for handler in logging.getLogger().handlers:
             with contextlib.suppress(Exception):

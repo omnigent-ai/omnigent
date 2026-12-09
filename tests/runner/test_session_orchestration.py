@@ -1588,7 +1588,9 @@ async def test_pr_link_routes_to_target_and_requires_capability(
         assert "unavailable" in result["error"]
         assert not posts
         return
-    assert result == {"prs": []}
+    url = "https://github.com/example/repo/pull/1"
+    linked = {"linked": url} if action == "attach" else {"unlinked": url}
+    assert result == {**linked, "linked_count": 0}
     assert len(delivered) == 1
     # The first attempt uses the runner's key. A refusal re-resolves the host, and a
     # legacy replica takes the unkeyed retry.
@@ -1803,3 +1805,51 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
             listener.close()
         if handlers:
             await asyncio.gather(*handlers)
+
+
+_LINKED_PR = "https://github.com/example/repo/pull/1"
+_OTHER_PR = "https://github.com/example/repo/pull/2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {
+            "reply": "association",
+            "selected_pr_url": _LINKED_PR,
+            "prs": [{"url": _LINKED_PR, "title": "Fix", "state": "OPEN"}, {"url": _OTHER_PR}],
+        },
+        {
+            "selected_pr_url": _LINKED_PR,
+            "prs": [{"url": _LINKED_PR, "title": "Fix"}, {"url": _OTHER_PR}],
+            "pr": {"title": "Fix", "state": "OPEN", "body": "x" * 100_000, "comments": []},
+        },
+    ],
+    ids=["new_server", "old_server_full_panel"],
+)
+async def test_pr_link_tool_answers_with_a_short_summary(answer: dict[str, object]) -> None:
+    """The agent gets the PR, its title and state and the count, not the whole panel."""
+    from omnigent.runner.session_link_pr import execute_link_pr_tool
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"scripted_sessions": True})
+        return httpx.Response(200, json=answer)
+
+    source = uuid4().hex
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        linked = await execute_link_pr_tool({"url": _LINKED_PR}, client, source)
+        unlinked = await execute_link_pr_tool(
+            {"url": _OTHER_PR, "action": "remove"}, client, source
+        )
+    assert json.loads(linked) == {
+        "linked": _LINKED_PR,
+        "title": "Fix",
+        "state": "OPEN",
+        "linked_count": 2,
+    }
+    assert json.loads(unlinked) == {"unlinked": _OTHER_PR, "linked_count": 2}
+    assert len(linked) < 200

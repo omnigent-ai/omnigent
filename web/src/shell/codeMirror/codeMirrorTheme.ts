@@ -38,6 +38,8 @@ export const codeMirrorViewerTheme: Extension = EditorView.theme({
     margin: "0 var(--cm-line-inset-end) 0 var(--cm-line-inset-start)",
     caretColor: "var(--foreground)",
   },
+  // The app's global focus ring would outline the whole file, as in the composer.
+  ".cm-content:focus-visible": { outline: "none" },
   ".cm-line": { padding: "0" },
   ".cm-gutters": {
     backgroundColor: "var(--background)",

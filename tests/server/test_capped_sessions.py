@@ -14,6 +14,7 @@ from omnigent.errors import OmnigentError
 from omnigent.factory import access
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import all_session_ids, session_create_request
@@ -204,3 +205,218 @@ async def test_factory_cap_checks_reuse_the_verified_origin_labels(
     assert response.status_code == status, response.text
     if damaged:
         assert "can't be read" in response.text
+
+
+@pytest.mark.parametrize(
+    ("session_cap", "authenticated"),
+    [(None, True), (LEVEL_READ, True), (None, False)],
+    ids=["uncapped", "viewer", "auth-off"],
+)
+async def test_a_forwarded_input_caps_factory_tools_and_routes_until_its_own_end(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    session_cap: int | None,
+    authenticated: bool,
+) -> None:
+    from omnigent.server.factory_turn_cap import finish_input, reserve_input
+
+    # The real deployment-wide switch, as a server configured with both flags reads it.
+    client = client_for("factory,factory_forwarded_turn_caps", authenticated=authenticated)
+    app = client._transport.app
+    # Every step must read the switch with no user, or a per-user provider would answer each
+    # step for a different person. Static flags pass with either read, so this provider
+    # refuses any read that carries a user.
+    flags = app.state.feature_flags
+    app.state.feature_flags = _OwnerFreeSwitch(
+        enabled_features=flags.enabled_features, intents=flags.intents
+    )
+    _with_tools(client, db_uri)
+    if not authenticated:
+        # Without sign-in, origin checks load labels on a separate path; the routes must
+        # still see the outstanding cap that the tools read.
+        await _forwarded_cap_without_sign_in(client, db_uri)
+        return
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = await _created_session(client, db_uri, project_id, session_cap)
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    sid = agent[ORCHESTRATION_SOURCE_HEADER]
+    store = SqlAlchemyConversationStore(db_uri)
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    failed, output = await _call(client, agent, "ticket_create", title="Investigate")
+    assert failed is (session_cap == LEVEL_READ), output
+    if not failed:
+        from omnigent.factory.ticket_store import ACTOR_LEVEL_CAP_PAYLOAD_KEY
+
+        [created] = app.state.factory.tickets.list_events(project_id, output["id"]).items
+        assert created.actor.level_cap == LEVEL_EDIT
+        failed, public = await _call(client, agent, "ticket_events", ticket_id=output["id"])
+        assert not failed and ACTOR_LEVEL_CAP_PAYLOAD_KEY not in json.dumps(public)
+    failed, output = await _call(client, agent, "identity_create", name="Worker")
+    assert (
+        failed
+        and "earlier Slack request" in str(output)
+        and "Starting the Lead again" in str(output)
+    ), output
+    refused = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "Worker"}, headers=agent
+    )
+    assert refused.status_code == 403 and "earlier Slack request" in refused.text, refused.text
+    if session_cap is None:
+        # Only the forwarded cap stops this turn, so a failed read of its switch must refuse
+        # Manager work, not drop the cap. This is easy to miss, because reading a failed
+        # switch as off is the safe side for the other Factory switches.
+        await _manager_work_refused_while_the_switch_read_fails(client, project_id, agent)
+    # The foreign-board boundary consumes the same actor cap.
+    failed, output = await _call(client, agent, "project_board_read", project_id=project_id)
+    assert failed, output
+    finish_input(store, sid, "b" * 32)
+    failed, output = await _call(client, agent, "identity_create", name="Worker")
+    assert failed, output
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
+
+    saved_label = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "damaged"})
+    failed, problem = await _call(client, agent, "ticket_list")
+    assert failed and "cannot be saved or read" in problem, problem
+    refused = await client.get(f"/v1/projects/{project_id}/tickets", headers=agent)
+    assert refused.status_code == 403, refused.text
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: saved_label})
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    continued = store.fork_conversation(
+        sid,
+        continue_source=True,
+        project_id=project_id,
+        created_by=ALICE,
+        extra_labels={TURN_LEVEL_CAP_LABEL: str(session_cap)} if session_cap is not None else {},
+    )
+    assert FORWARDED_INPUT_CAP_LABEL not in continued.labels
+    from omnigent.server.auth import LEVEL_OWNER
+
+    app.state.permission_store.grant(ALICE, continued.id, LEVEL_OWNER)
+    continued_agent = {
+        **HEADERS,
+        **_bind_runner(db_uri, continued.id),
+        ORCHESTRATION_SOURCE_HEADER: continued.id,
+    }
+    failed, problem = await _call(client, continued_agent, "identity_create", name="After restart")
+    assert failed is (session_cap == LEVEL_READ), problem
+    finish_input(store, sid, "a" * 32)
+    failed, output = await _call(client, agent, "identity_create", name="Worker")
+    assert failed is (session_cap == LEVEL_READ), output
+
+
+async def _forwarded_cap_without_sign_in(client: httpx.AsyncClient, db_uri: str) -> None:
+    """On a server without sign-in, an outstanding forwarded cap refuses Manager work,
+    filing in another project and malformed cap data over HTTP and through the tools,
+    until the input ends."""
+    import uuid
+
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+        token_bound_runner_id,
+    )
+    from omnigent.server.factory_turn_cap import finish_input, reserve_input
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.server.helpers import create_test_session
+
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    ids = []
+    for name in ("Local board", "Other local board"):
+        created = await client.post("/v1/projects", json={"name": name})
+        assert created.status_code == 200, created.text
+        ids.append(created.json()["id"])
+        settings.update(ids[-1], actor_user_id=None, changes={"enabled": True})
+    project_id, target_id = ids
+    store = SqlAlchemyConversationStore(db_uri)
+    sid = (await create_test_session(client))["id"]
+    store.set_conversation_project(sid, project_id)
+    token = f"runner-{uuid.uuid4().hex}"
+    store.set_runner_id(sid, token_bound_runner_id(token))
+    # The session is its project's Lead, which may file tickets in another project.
+    store.set_labels(sid, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project_id, LEAD_IDENTITY_UUID, sid
+    )
+    agent = {ORCHESTRATION_SOURCE_HEADER: sid, RUNNER_TUNNEL_TOKEN_HEADER: token}
+    identities_url = f"/v1/projects/{project_id}/identities"
+    intake_url = f"/v1/projects/{target_id}/tickets/intake"
+    tickets = client._transport.app.state.factory.tickets
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    refused = await client.post(identities_url, json={"name": "Worker"}, headers=agent)
+    assert refused.status_code == 403 and "earlier Slack request" in refused.text, refused.text
+    failed, output = await _call(client, agent, "identity_create", name="Worker")
+    assert failed and "earlier Slack request" in str(output), output
+    filed = await client.post(intake_url, json={"title": "Must not file"}, headers=agent)
+    assert filed.status_code == 403 and "Capped turns cannot file" in filed.text, filed.text
+    failed, output = await _call(
+        client, agent, "project_ticket_file", project_id=target_id, title="Must not file"
+    )
+    assert failed and "Capped turns cannot file" in output, output
+    assert tickets.list_tickets(target_id).items == []
+    saved = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "damaged"})
+    refused = await client.get(f"/v1/projects/{project_id}/tickets", headers=agent)
+    assert refused.status_code == 403, refused.text
+    failed, problem = await _call(client, agent, "ticket_list")
+    assert failed and "cannot be saved or read" in problem, problem
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: saved})
+    # Once the input ends, the same session does the owner's Manager work again.
+    finish_input(store, sid, "a" * 32)
+    allowed = await client.post(identities_url, json={"name": "Worker"}, headers=agent)
+    assert allowed.status_code in (200, 201), allowed.text
+    filed = await client.post(intake_url, json={"title": "Now file"}, headers=agent)
+    assert filed.status_code == 201, filed.text
+
+
+class _OwnerFreeSwitch(FeatureFlags):
+    """Flags that answer the forwarded cap switch only when it's read with no user."""
+
+    def enabled(self, feature: Feature) -> bool:
+        if feature is Feature.FACTORY_FORWARDED_TURN_CAPS:
+            raise AssertionError("The switch was read for the current request's user")
+        return feature in self.enabled_features
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY_FORWARDED_TURN_CAPS and user_id is not None:
+            raise AssertionError(f"The switch was read for {user_id}")
+        return feature in self.enabled_features
+
+
+class _SwitchReadFails(_OwnerFreeSwitch):
+    """Flags whose read of only the forwarded cap switch fails."""
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY_FORWARDED_TURN_CAPS:
+            raise RuntimeError("The flag service is unavailable")
+        return super().enabled_for(feature, user_id)
+
+
+async def _manager_work_refused_while_the_switch_read_fails(
+    client: httpx.AsyncClient, project_id: str, agent: dict[str, str]
+) -> None:
+    """While the switch can't be read, the capped turn's Manager work fails over HTTP and
+    through the tools, and creates nothing."""
+    app = client._transport.app
+    flags = app.state.feature_flags
+    roles = app.state.factory.identities.list_identities(project_id).items
+    app.state.feature_flags = _SwitchReadFails(
+        enabled_features=flags.enabled_features, intents=flags.intents
+    )
+    try:
+        with pytest.raises(RuntimeError, match="flag service is unavailable"):
+            await client.post(
+                f"/v1/projects/{project_id}/identities", json={"name": "Writer"}, headers=agent
+            )
+        with pytest.raises(RuntimeError, match="flag service is unavailable"):
+            await _call(client, agent, "identity_create", name="Writer")
+    finally:
+        app.state.feature_flags = flags
+    assert app.state.factory.identities.list_identities(project_id).items == roles

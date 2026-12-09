@@ -6684,9 +6684,9 @@ describe("pull request list", () => {
       fireEvent.click(back[0]!);
       expect(onShowAllPullRequests).toHaveBeenCalledTimes(1);
       // Linking another pull request belongs to the list and the overview, not this one's header,
-      // whose menu refreshes this pull request alone.
+      // whose own button refreshes this pull request alone.
       expect(screen.getByRole("button", { name: "Pull request actions" })).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "Refresh pull request" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Refresh pull request" })).toBeEnabled();
       expect(screen.queryByRole("button", { name: /^Link a PR/ })).toBeNull();
     });
 

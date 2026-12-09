@@ -11,7 +11,8 @@ the ticket-board prototype's Summary styles using the app's theme colors.
 
 - `navigation`: Board / Summary and section links preserve URL state, support
   direct links and keep the shared window and expanded daily values when switching.
-  Files opens and closes independently of the selected Board / Summary tab.
+  The Team and Files tools open and close independently of the selected Board /
+  Summary tab.
   View switches retain an open ticket and role chat. Summary can read beside a
   desktop ticket; its reads pause when an open panel covers it on a phone.
   Entering a ticket query in Summary opens Board search, preserving the query,
@@ -88,5 +89,6 @@ Viewers can read, while Editors can explicitly rebuild recorded PR lists and spe
 - Saving definitions requires the saved base revision. Conflicts and failed
   reloads keep the draft; copy changes before **Discard draft and reload**.
   Unreadable saved definitions are preserved and cannot be replaced by the UI.
-  Spend retains its existing toolbar action. Highlights and spend read refusals
-  persist across window changes; a build-only 403 does not revoke readable snapshots.
+  Spend opens from the project title row on desktop and the board controls row
+  on phones. Highlights and spend read refusals persist across window changes;
+  a build-only 403 does not revoke readable snapshots.

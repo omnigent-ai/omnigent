@@ -62,6 +62,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var client = null;
   var disposed = false;
   var pending = new Map();
+  // Whether the viewer's decision on letting the space see their sessions is open. Session calls
+  // made meanwhile, and those already waiting, have no deadline until it is made.
+  var consentHeld = false;
   var watches = new Set();
   // Viewer-wide action watches; a request queued from this page wakes each one.
   var actionWakers = new Set();
@@ -185,16 +188,24 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       setAgentStarting(data.starting);
       return;
     }
+    if (data.kind === 'event' && data.event === 'sessions.consent' && typeof data.pending === 'boolean') {
+      holdSessionDeadlines(data.pending);
+      return;
+    }
     if (data.kind === 'event' && data.event === 'ui.theme' && data.theme && typeof data.theme === 'object') {
       applyTheme(data.theme, true);
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
-      deliverPendingInput(data.items);
+      deliverPendingInput(data.items, data.answered);
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInputClosed' && typeof data.token === 'string') {
       settlePendingInputShown(data.token, data.answered === true);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'sessions.pendingInputFocus' && typeof data.token === 'string') {
+      restorePendingInputFocus(data.token);
       return;
     }
     if (data.kind !== 'response' || typeof data.id !== 'string') {
@@ -450,7 +461,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return new Promise(function (resolve, reject) {
       var timer = null;
       var onAbort = null;
+      var sessionCall = method.indexOf('sessions.v1.') === 0;
       var entry = {
+        method: method,
+        sessionCall: sessionCall,
         mutating: mutating,
         operationId: operationId,
         resolve: resolve,
@@ -458,9 +472,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         settle: function () {
           pending.delete(id);
           clearTimeout(timer);
+          timer = null;
           if (onAbort && options.signal) {
             options.signal.removeEventListener('abort', onAbort);
           }
+        },
+        hold: function () {
+          clearTimeout(timer);
+          timer = null;
+        },
+        release: function () {
+          if (timer === null && pending.has(id)) arm();
         },
       };
       function abandon(code, text) {
@@ -473,9 +495,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var outcome = mutating ? MAY_HAVE_APPLIED : '';
         reject(new OmnigentError(code, text + outcome, !mutating && code === 'DEADLINE_EXCEEDED', operationId));
       }
-      timer = setTimeout(function () {
-        abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
-      }, deadlineMs);
+      function arm() {
+        timer = setTimeout(function () {
+          abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
+        }, deadlineMs);
+      }
+      // A session call waits for the viewer's decision with no deadline, as the host's own does.
+      if (!(sessionCall && consentHeld)) arm();
       if (options.signal) {
         onAbort = function () {
           abandon('CANCELLED', 'The call was cancelled.');
@@ -490,6 +516,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var code = error && error.name === 'DataCloneError' ? 'INVALID_ARGUMENT' : 'UNAVAILABLE';
         reject(new OmnigentError(code, 'The request could not be sent to Omnigent', !mutating && code === 'UNAVAILABLE', operationId));
       }
+    });
+  }
+
+  // The viewer's decision on letting the space see their sessions opened or closed.
+  function holdSessionDeadlines(held) {
+    consentHeld = held;
+    pending.forEach(function (entry) {
+      if (!entry.sessionCall) return;
+      if (held) entry.hold();
+      else entry.release();
     });
   }
 
@@ -1326,12 +1362,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return button;
   }
 
-  function deliverPendingInput(items) {
+  var noPendingInputChange = Object.freeze({ answeredSessionIds: Object.freeze([]) });
+  function deliverPendingInput(items, answered) {
     pendingInputReports += 1;
     pendingInputItems = copyPendingInput(items);
     syncPendingInputChips(pendingInputItems);
+    var answeredIds = Array.isArray(answered) ? answered.filter(function (id) { return typeof id === 'string'; }) : [];
+    var change = Object.freeze({ answeredSessionIds: Object.freeze(answeredIds) });
     pendingInputListeners.slice().forEach(function (entry) {
-      try { entry.listener(pendingInputItems); } catch (error) { setTimeout(function () { throw error; }, 0); }
+      try { entry.listener(pendingInputItems, change); } catch (error) { setTimeout(function () { throw error; }, 0); }
     });
   }
   function onPendingInputChange(listener, onError) {
@@ -1345,7 +1384,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       var report = pendingInputReports;
       setTimeout(function () {
         // A newer report already reached this listener: the one it was added with is out of date.
-        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current);
+        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current, noPendingInputChange);
       }, 0);
     } else if (!pendingInputSubscribing) {
       pendingInputSubscribing = true;
@@ -1366,13 +1405,50 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (index !== -1) pendingInputListeners.splice(index, 1);
     };
   }
-  // The answer UI Omnigent opened for showPendingInput, by token, until it closes.
+  // The answer UI Omnigent opened for showPendingInput, by token, until it closes. Its trigger is the
+  // element that had focus when it was asked for; it takes focus back when the host asks.
   var pendingInputShown = new Map();
+  var pendingFocusReturn = new Map();
+  function applyPendingInputFocus(shown) {
+    // Leave focus alone once the viewer has moved it inside the space, or the client is gone.
+    var active = document.activeElement;
+    var stillWhereSheetLeftIt =
+      !active || active === document.body || active === document.documentElement || active === shown.trigger;
+    if (disposed || !stillWhereSheetLeftIt) return;
+    var target = focusReturnTarget(shown);
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+  function restorePendingInputFocus(token) {
+    var shown = pendingFocusReturn.get(token);
+    if (!shown) return;
+    pendingFocusReturn.delete(token);
+    applyPendingInputFocus(shown);
+  }
   function settlePendingInputShown(token, answered) {
-    var resolve = pendingInputShown.get(token);
-    if (!resolve) return;
+    var shown = pendingInputShown.get(token);
+    if (!shown) return;
     pendingInputShown.delete(token);
-    resolve(Object.freeze({ answered: answered }));
+    shown.resolve(Object.freeze({ answered: answered }));
+    if (!disposed) {
+      pendingFocusReturn.clear();
+      pendingFocusReturn.set(token, shown);
+    }
+  }
+  // The space can re-render the control that opened the answer UI, so its old node may be gone; the
+  // interactive element now at the same spot is the control the viewer used.
+  function focusReturnTarget(shown) {
+    if (
+      shown.trigger &&
+      shown.trigger.isConnected &&
+      shown.trigger !== document.body &&
+      shown.trigger !== document.documentElement
+    ) {
+      return shown.trigger;
+    }
+    var rect = shown.rect;
+    if (!rect || typeof document.elementFromPoint !== 'function') return null;
+    var at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return at && at.closest ? at.closest('button, a[href], input, select, textarea, [tabindex]') : null;
   }
   function showPendingInput(sessionId, options) {
     options = options || {};
@@ -1380,12 +1456,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
       return rejected('INVALID_ARGUMENT', 'showPendingInput needs an anchor element');
     }
-    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rectOf(anchor) }, options).then(function (result) {
+    var active = document.activeElement;
+    // Prefer the supplied anchor when focus remained on body/root (e.g. pointer clicks in WebKit).
+    var trigger =
+      active && active !== document.body && active !== document.documentElement ? active : anchor;
+    var rect = rectOf(anchor);
+    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rect }, options).then(function (result) {
       var token = result && result.token;
       if (typeof token !== 'string') {
         throw new OmnigentError('INTERNAL', 'The host answered without a token', false);
       }
-      return new Promise(function (resolve) { pendingInputShown.set(token, resolve); });
+      return new Promise(function (resolve) { pendingInputShown.set(token, { resolve: resolve, trigger: trigger, rect: rect }); });
     });
   }
 
@@ -1397,6 +1478,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     Array.from(pendingInputShown.keys()).forEach(function (token) {
       settlePendingInputShown(token, false);
     });
+    pendingFocusReturn.clear();
     Array.from(pendingInputChips).forEach(function (entry) {
       dropPendingInputChip(entry);
     });
@@ -1664,6 +1746,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             { name: params.name, prompt: params.prompt, schedule: params.schedule, display: params.display },
             options,
           );
+        },
+        openUrl: function (url, options) {
+          return call('navigation.v1.openUrl', { url: url }, options);
         },
       }),
       agent: Object.freeze({
