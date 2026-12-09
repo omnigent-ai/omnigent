@@ -184,13 +184,14 @@ class FactoryRoleKeepalive:
         self.wake(session.project_id)
 
     def status(self, project_id: str, identity_id: str) -> dict[str, Any]:
+        if not self.open():
+            return {"state": "waiting"}
+        pending = self.runtime.role_start_pending(project_id, identity_id)
         with self._lock:
             state = self._retry.get((current_workspace_id(), project_id, identity_id))
-            if state is None or not self.open():
-                return {"state": "waiting"}
             return {
-                "state": "starting" if state.starting else "waiting",
-                **({"error": state.error} if state.error else {}),
+                "state": "starting" if pending or (state and state.starting) else "waiting",
+                **({"error": state.error} if state and state.error else {}),
             }
 
     async def run_pass(self) -> None:

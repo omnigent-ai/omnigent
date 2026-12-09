@@ -4564,6 +4564,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "crash-replicas",
         "revoke-during-adoption",
         "deferred-http-gate",
+        "deferred-http-pending",
         "deferred-http-revoke",
         "deferred-http-joiner",
         "public-start-metadata",
@@ -5012,6 +5013,8 @@ async def test_factory_role_keepalive_gates(
                     .values(created_at=int(time.time()) - 601)
                 )
             store.set_labels(original, {CLOSED_LABEL_KEY: "true"})
+            if gate == "deferred-http-pending":
+                assert factory.identities.release_active_session(pid, _role, original)
             before = {item.id for item in store.list_conversations(include_archived=True).data}
             release = asyncio.Event()
             requests = []
@@ -5068,6 +5071,12 @@ async def test_factory_role_keepalive_gates(
                     assert factory._role_finishers
                     if gate == "deferred-http-gate":
                         app.state.factory_background_gate = lambda: False
+                    elif gate == "deferred-http-pending":
+                        team = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
+                        assert team.status_code == 200, team.text
+                        role = next(item for item in team.json()["data"] if item["id"] == _role)
+                        assert role["active_session_id"] is None
+                        assert role["session_start"]["state"] == "starting"
                     else:
                         factory.settings.set_role_auto_start(
                             pid,
@@ -5134,6 +5143,18 @@ async def test_factory_role_keepalive_gates(
                         assert len(requests) == 1, (
                             "A detached automatic start must not retry creates"
                         )
+                        if gate == "deferred-http-pending":
+                            team = await client.get(
+                                f"/v1/projects/{pid}/identities", headers=HEADERS
+                            )
+                            assert team.status_code == 200, team.text
+                            role = next(
+                                item for item in team.json()["data"] if item["id"] == _role
+                            )
+                            assert role["active_session_id"] == candidate.id
+                            assert not candidate.archived
+                            assert keeper.status(pid, _role)["state"] == "waiting"
+                    assert not factory._role_finishers
                 finally:
                     release.set()
                     await asyncio.gather(

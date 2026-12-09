@@ -402,6 +402,11 @@ class FactoryRuntime:
         _logger.warning("Role-start finisher unavailable for %s", key[-1])
         return False
 
+    def role_start_pending(self, project_id: str, identity_id: str) -> bool:
+        scope = (current_workspace_id(), project_id, identity_id)
+        with self._lock:
+            return any(key[:3] == scope for key in self._role_finishers)
+
     async def _finish_role_start(
         self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
     ) -> None:
