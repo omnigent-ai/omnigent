@@ -4,6 +4,7 @@
  */
 
 import { authenticatedFetch } from "./identity";
+import { isRestartResponse } from "./serverRestart";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 export type CellRunStatus = "completed" | "timed_out" | "failed";
@@ -33,6 +34,20 @@ interface CellRunWire {
   error?: string | null;
 }
 
+const MAY_HAVE_RUN =
+  "The connection was lost, so the cell may have run. Running it again can repeat its effects.";
+
+/**
+ * The run's outcome is unknown: its request or response was lost after the
+ * server may have started the code, so a retry can repeat its side effects.
+ */
+export class CellRunOutcomeUnknownError extends Error {
+  constructor(message: string = MAY_HAVE_RUN, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "CellRunOutcomeUnknownError";
+  }
+}
+
 /**
  * Run one Python cell. The request stays open while the session's policies
  * wait for an approval, so it resolves only after the run ends.
@@ -40,21 +55,36 @@ interface CellRunWire {
  * @param sessionId - Session whose workspace runs the code, e.g. "conv_abc123".
  * @param code - Python source exactly as shown in the code block.
  * @throws ApiError when the run is refused (policy, permission, no runner).
+ * @throws CellRunOutcomeUnknownError when the request or its response is lost.
  */
 export async function runSessionCell(sessionId: string, code: string): Promise<CellRunResult> {
-  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/cell-runs`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ language: "python", code }),
-  });
+  let res: Response;
+  try {
+    res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/cell-runs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language: "python", code }),
+    });
+  } catch (cause) {
+    throw new CellRunOutcomeUnknownError(MAY_HAVE_RUN, { cause });
+  }
   if (!res.ok) {
     const error = await apiErrorFromResponse(res);
     // A proxy can cut a long run's request while the server still runs it.
-    if (res.status === 502 || res.status === 504)
-      error.message = `${error.message} The run may still be in progress.`;
+    if (res.status === 502 || res.status === 504 || isRestartResponse(res))
+      throw new CellRunOutcomeUnknownError(
+        `${error.message} The run may still be in progress, and running it again can repeat its effects.`,
+        { cause: error },
+      );
     throw error;
   }
-  const wire = (await res.json()) as CellRunWire;
+  let wire: CellRunWire;
+  try {
+    wire = (await res.json()) as CellRunWire;
+  } catch (cause) {
+    // The result never arrived intact, so the run may have happened.
+    throw new CellRunOutcomeUnknownError(MAY_HAVE_RUN, { cause });
+  }
   return {
     status: wire.status,
     exitCode: wire.exit_code,

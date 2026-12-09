@@ -1,5 +1,5 @@
 import { Button } from "@/components/ui/button";
-import type { CellRunResult } from "@/lib/cellRunsApi";
+import { CellRunOutcomeUnknownError, type CellRunResult } from "@/lib/cellRunsApi";
 import { cn } from "@/lib/utils";
 import { XIcon } from "lucide-react";
 import { useCallback, useSyncExternalStore } from "react";
@@ -8,7 +8,8 @@ export type CodeCellRunState =
   | { phase: "idle" }
   | { phase: "running" }
   | { phase: "done"; result: CellRunResult }
-  | { phase: "error"; message: string };
+  /** `outcomeUnknown`: the code may have run, so a retry can repeat its effects. */
+  | { phase: "error"; message: string; outcomeUnknown: boolean };
 
 /** Languages whose chat code blocks offer Run when cell runs are available. */
 export function isRunnableCellLanguage(language: string): boolean {
@@ -59,7 +60,11 @@ export function useCodeCellRun(
       (result) => setCellRun(key, { phase: "done", result }),
       (error: unknown) => {
         const message = error instanceof Error && error.message ? error.message : "";
-        setCellRun(key, { phase: "error", message: message || "The cell couldn't run." });
+        setCellRun(key, {
+          phase: "error",
+          message: message || "The cell couldn't run.",
+          outcomeUnknown: error instanceof CellRunOutcomeUnknownError,
+        });
       },
     );
   }, [action, key, code]);
@@ -75,7 +80,8 @@ function seconds(durationMs: number): string {
 
 function summary(state: Exclude<CodeCellRunState, { phase: "idle" }>): string {
   if (state.phase === "running") return "Running…";
-  if (state.phase === "error") return "Couldn't run the cell";
+  if (state.phase === "error")
+    return state.outcomeUnknown ? "The cell may have run" : "Couldn't run the cell";
   const { result } = state;
   if (result.status === "timed_out") return `Timed out after ${seconds(result.durationMs)}`;
   if (result.status === "failed") return "Couldn't run the cell";

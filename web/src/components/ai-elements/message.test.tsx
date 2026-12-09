@@ -19,7 +19,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { setEmbedRoot } from "@/lib/host";
 import { useChatStore } from "@/store/chatStore";
 import { MermaidPreview } from "@/shell/MermaidPreview";
-import type { CellRunResult } from "@/lib/cellRunsApi";
+import { CellRunOutcomeUnknownError, type CellRunResult } from "@/lib/cellRunsApi";
 import { CellRunContext } from "@/shell/CellRunContext";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
 import { Reasoning, ReasoningContent } from "./reasoning";
@@ -995,7 +995,7 @@ describe("MessageResponse cell runs", () => {
     expect(screen.queryByRole("region", { name: "Cell output" })).toBeNull();
   });
 
-  it("reports nonzero exits, timeouts, refusals and truncation", async () => {
+  it("reports nonzero exits, timeouts, refusals, lost runs and truncation", async () => {
     for (const [outcome, summary, detail] of [
       [
         result({ exitCode: 1, stdout: "", stderr: "Traceback" }),
@@ -1017,6 +1017,11 @@ describe("MessageResponse cell runs", () => {
         new Error("Denied by policy: no python"),
         "Couldn't run the cell",
         "Denied by policy: no python",
+      ],
+      [
+        new CellRunOutcomeUnknownError(),
+        "The cell may have run",
+        "Running it again can repeat its effects.",
       ],
     ] as const) {
       cleanup();
