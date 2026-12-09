@@ -6547,12 +6547,14 @@ function SessionTooltipDetailsBlock({ children }: { children: ReactNode }) {
   return <div className="mt-2.5 flex flex-col gap-1 border-t border-border pt-2.5">{children}</div>;
 }
 
-// Only an absolute http(s) URL; a relative one would resolve to a page of this app.
-function isWebUrl(href: string): boolean {
+// An absolute http(s) URL, as the link will open it. Without `//` the browser would resolve a
+// value like `https:settings` against this app's page, so that and relative paths don't count.
+function webUrl(href: string): string | null {
+  if (!/^https?:\/\//i.test(href)) return null;
   try {
-    return ["http:", "https:"].includes(new URL(href).protocol);
+    return new URL(href).href;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -6567,10 +6569,11 @@ function SessionTooltipLink({
   onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
   children: ReactNode;
 }) {
-  if (!href || !isWebUrl(href)) return children;
+  const url = href ? webUrl(href) : null;
+  if (!url) return children;
   return (
     <a
-      href={href}
+      href={url}
       target="_blank"
       rel="noreferrer"
       className="text-link hover:underline"

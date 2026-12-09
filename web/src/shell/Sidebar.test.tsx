@@ -6055,7 +6055,7 @@ describe("Sidebar view options", () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("onboarding-flow"));
   });
 
-  it.each(["javascript:alert(1)", "/settings"])(
+  it.each(["javascript:alert(1)", "/settings", "https:settings", "https:/settings"])(
     "keeps the PR and branch plain for %s",
     async (url) => {
       usePullRequestInfoMock.mockReturnValue({

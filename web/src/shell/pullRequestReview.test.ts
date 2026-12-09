@@ -429,6 +429,55 @@ describe("sessionCodeHostLinks", () => {
       repoUrl: "https://gitlab.com/team/sub/app",
       branchUrl: null,
     },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "not a url",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "http://gitlab.com/team/sub/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://user:token@gitlab.com/team/sub/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com/team/sub/app?ref=x",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com/team/sub/app#readme",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com:8443/team/sub/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
   ])("links a $provider PR's branch in its source $source", (input) => {
     expect(
       sessionCodeHostLinks({
