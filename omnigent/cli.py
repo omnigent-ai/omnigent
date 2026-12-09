@@ -2852,6 +2852,10 @@ class _SpawnedDaemonProcess:
     process: subprocess.Popen[bytes] | None = None
 
 
+# Pids of host daemons this CLI process spawned that then claimed their record.
+_host_daemon_pids_spawned_here: set[int] = set()
+
+
 def _selected_org_id(server_url: str | None) -> str | None:
     """Return the workspace selected for a workspace-hosted *server_url*, else ``None``.
 
@@ -4047,10 +4051,9 @@ def _ensure_host_daemon(server_url: str | None) -> bool:
         )
     if claimed.pid != spawned.pid:
         action = "started_concurrently_during_launch"
-    elif process_was_running:
-        action = "restarted_during_launch"
     else:
-        action = "started_during_launch"
+        _host_daemon_pids_spawned_here.add(spawned.pid)
+        action = "restarted_during_launch" if process_was_running else "started_during_launch"
     _record_host_state(action)
     return decision.config_changed
 
@@ -4392,26 +4395,47 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
     return True
 
 
-def _restart_daemon_started_before_sign_in(server: str, *, launch_started_at: float) -> None:
+def _daemon_host_stays_offline(record: _HostDaemonRecord) -> bool:
+    """
+    Return whether the server reports a daemon's host offline throughout the reconnect grace.
+
+    :param record: Daemon record to probe.
+    :returns: ``False`` as soon as a probe reports the host online or gives no
+        definitive answer, such as a transport failure or an auth rejection.
+    """
+    deadline = time.monotonic() + _DAEMON_RECONNECT_GRACE_S
+    while _host_status_reports_offline(_daemon_host_status_probe(record)):
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _restart_daemon_started_before_sign_in(server: str) -> None:
     """Replace this launch's host daemon if it cannot connect after sign-in renewed the credential.
 
     The daemon starts while the sign-in pre-flight runs. A fresh daemon stops
     after a few refused dials, so one that dialed with the refused credential
     may already have exited, or exit before its next dial picks up the new one.
+    Daemons this process did not spawn are reused as-is.
 
     :param server: Remote server base URL, e.g. ``"https://app.example.com"``.
-    :param launch_started_at: ``time.time()`` when this launch started its
-        daemon; older and foreground daemons are reused as-is.
+    :raises click.ClickException: If the offline daemon does not stop.
     """
     record = _find_daemon_record(_normalize_daemon_target(server))
     if (
         record is not None
-        and record.log_path is not None
-        and record.started_at >= int(launch_started_at)
+        and record.pid in _host_daemon_pids_spawned_here
         and _daemon_owner_is_live(record)
-        and not _daemon_tunnel_recovers(record)
+        and _daemon_host_stays_offline(record)
     ):
         _terminate_host_unit(record, reason="it started before sign-in renewed the credential")
+        if _daemon_owner_is_live(record):
+            raise click.ClickException(
+                f"The host daemon for {_host_display_url(record.target)!r} could not connect "
+                f"after sign-in and did not stop. Stop it with "
+                f"`{_host_stop_command(record.server_url)} --force` and retry."
+            )
     _ensure_host_daemon(server)
 
 
@@ -4459,7 +4483,6 @@ def _ensure_backend(server: str | None) -> str:
             else:
                 # A known selector is already pinned by URL resolution. Keep
                 # token minting and the auth probe hidden under daemon startup.
-                launch_started_at = time.time()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                     auth_context = contextvars.copy_context()
                     daemon_context = contextvars.copy_context()
@@ -4470,9 +4493,7 @@ def _ensure_backend(server: str | None) -> str:
                     credential_renewed = auth_future.result()
                     daemon_future.result()
                 if credential_renewed:
-                    _restart_daemon_started_before_sign_in(
-                        server, launch_started_at=launch_started_at
-                    )
+                    _restart_daemon_started_before_sign_in(server)
         return server
     # Local mode: the daemon spawns (or reuses) a persistent local Omnigent server.
     # On a cold start this is the longest silent gap between the user pressing
