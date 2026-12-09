@@ -184,8 +184,14 @@ def prepare_codex_worker(
         ):
             raise ValueError("brokered Codex gateway requires one bearer token binding")
         source = bindings[0].source
-        if source.kind not in ("file", "unix_socket") or source.refresh_interval_seconds is None:
-            raise ValueError("brokered Codex gateway requires a renewable file/socket source")
+        renewable_source = (
+            source.kind in ("file", "unix_socket") and source.refresh_interval_seconds is not None
+        ) or source.kind == "databricks_profile"
+        if not renewable_source:
+            raise ValueError(
+                "brokered Codex gateway requires a renewable file/socket source or "
+                "Databricks profile source"
+            )
         host_rules = [
             rule for rule in parse_rules(egress_rules) if rule._host_matches(bindings[0].host)
         ]
@@ -280,6 +286,7 @@ def prepare_codex_worker(
                     parent_env=parent_env,
                     sandbox=policy,
                     cwd=cwd,
+                    allow_managed_codex_gateway=True,
                 )
                 if CODEX_GATEWAY_TOKEN_ENV not in credential_runtime.helper_env_updates:
                     raise ValueError("brokered Codex gateway token placeholder is unavailable")

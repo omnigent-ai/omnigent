@@ -395,11 +395,13 @@ class CredentialSourceSpec:
         access after this interval. ``None`` resolves only at startup.
     """
 
-    kind: Literal["env", "file", "command", "unix_socket"]
+    kind: Literal["env", "file", "command", "unix_socket", "databricks_profile"]
     env: str | None = None
     path: str | None = None
     command: str | None = None
     refresh_interval_seconds: float | None = None
+    databricks_profile: str | None = None
+    workspace_host: str | None = None
 
 
 @dataclass(frozen=True)
