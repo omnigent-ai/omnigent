@@ -3077,6 +3077,7 @@ def create_app(
         return account_authority_scope(owner_id, generation)
 
     app.state.permission_store = permission_store
+    app.state.factory_owner_scope = factory_owner_scope
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
     app.state.mcp_gateway_backend = mcp_gateway_backend

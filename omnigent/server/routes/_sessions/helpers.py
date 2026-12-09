@@ -12037,7 +12037,9 @@ def _scope_muted_label_seed(labels: dict[str, str], user_id: str | None) -> None
 
 
 def _reject_server_reserved_label_seed(
-    labels: dict[str, str] | None, *, at_creation: bool = False
+    labels: dict[str, str] | None,
+    *,
+    at_creation: bool = False,
 ) -> None:
     """
     Reject a client-supplied label map that touches server-internal keys.
@@ -12048,8 +12050,8 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        may carry its predecessor's browser-tool label and copied loop labels
-        are discarded.
+        may carry its predecessor's browser-tool label and copied loop and
+        lifecycle attribution labels are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -12106,11 +12108,21 @@ def _reject_server_reserved_label_seed(
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
+        FACTORY_STARTED_BY_LABEL_KEY,
+        FACTORY_STOPPED_BY_LABEL_KEY,
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
 
+    for key in (FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY):
+        if key in labels:
+            if not at_creation:
+                raise OmnigentError(
+                    "Factory lifecycle attribution is server-owned",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            del labels[key]
     if any(
         key in labels
         for key in (

@@ -1183,6 +1183,8 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  session_started_by?: string;
+  session_stopped_by?: string;
   /** Set when an agent created the identity. */
   created_by_session_id: string | null;
   /** Whether it receives the project's routed events. */
@@ -1199,6 +1201,8 @@ export interface ProjectIdentity {
 
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
+  /** Manager Lead starts and Lead Stop are available only when explicitly supported. */
+  lead_session_controls?: boolean;
   reviewer_identity_id?: string | null;
   /** Ordered reviewers; older servers expose only `reviewer_identity_id`. */
   reviewer_identity_ids?: string[];
@@ -1374,6 +1378,14 @@ export function startIdentitySession(
   identityId: string,
 ): Promise<IdentitySessionStart> {
   return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
+}
+
+export function stopIdentitySession(
+  projectId: string,
+  identityId: string,
+): Promise<{ session_id: string | null; stopped: boolean }> {
+  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
 }
 
 /** Route project events to a role; null restores the server's default. */

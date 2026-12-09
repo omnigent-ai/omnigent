@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
@@ -116,6 +116,7 @@ from omnigent.stores.conversation_store import (
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
@@ -5364,7 +5365,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         delete(SqlConversationLabel).where(
                             SqlConversationLabel.workspace_id == current_workspace_id(),
                             SqlConversationLabel.conversation_id == conversation_id,
-                            SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+                            SqlConversationLabel.key.in_(
+                                (ARCHIVED_AT_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY)
+                            ),
                         )
                     )
                 if archived:
@@ -5478,6 +5481,98 @@ class SqlAlchemyConversationStore(ConversationStore):
             reported_model=reported_model,
         )
         return result.conversation if result is not None else None
+
+    def archive_conversation_if_runner(
+        self,
+        conversation_id: str,
+        *,
+        expected_runner: Conversation,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> Conversation | None:
+        """Commit archive under the runner lock, returning only Factory lifecycle labels."""
+        now = now_epoch()
+
+        def write(metadata_session: Session) -> Conversation | None:
+            if expected_identity is not None:
+                require_active_account(metadata_session, None)
+            metadata = metadata_session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if metadata is None or (
+                metadata.runner_id != expected_runner.runner_id
+                or metadata.host_id != expected_runner.host_id
+                or metadata.project_id != expected_runner.project_id
+                or (expected_identity is not None and metadata.project_id != expected_identity[0])
+            ):
+                return None
+            # Same-DB deployments use one transaction. Separate AP storage commits
+            # its archive while the metadata lock still prevents runner rebinding.
+            archive_session = (
+                nullcontext(metadata_session)
+                if self._engine is self._conv_engine
+                else self._conv_session_immediate("archive_if_runner")
+            )
+            with archive_session as session:
+                row = session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=True,
+                )
+                if row is None:
+                    return None
+                identity = session.scalar(
+                    select(SqlConversationLabel.value)
+                    .where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_((PROJECT_IDENTITY_LABEL_KEY,)),
+                    )
+                    .with_for_update()
+                )
+                if identity != expected_runner.labels.get(PROJECT_IDENTITY_LABEL_KEY) or (
+                    expected_identity is not None and identity != expected_identity[1]
+                ):
+                    return None
+                if not row.archived:
+                    row.archived, row.updated_at = True, now
+                    _upsert_labels(
+                        session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
+                    )
+                    if expected_identity is not None:
+                        if stopped_by is not None:
+                            _upsert_labels(
+                                session,
+                                conversation_id,
+                                {FACTORY_STOPPED_BY_LABEL_KEY: stopped_by},
+                                now,
+                            )
+                        else:
+                            session.execute(
+                                delete(SqlConversationLabel).where(
+                                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                                    SqlConversationLabel.conversation_id == conversation_id,
+                                    SqlConversationLabel.key == FACTORY_STOPPED_BY_LABEL_KEY,
+                                )
+                            )
+                    recovery = _read_session_recovery(session, conversation_id)
+                    if recovery is not None:
+                        _write_session_recovery(
+                            session, conversation_id, replace(recovery, phase="stopped")
+                        )
+                self._clear_stuck_tool_call_labels(conversation_id, session=session)
+                # A retry after a separate AP commit must still schedule teardown.
+                # Keep the original archive time, matching an ordinary redundant archive.
+                labels = _fetch_labels(
+                    session,
+                    conversation_id,
+                    keys=(PROJECT_IDENTITY_LABEL_KEY, ARCHIVED_AT_LABEL_KEY),
+                )
+                return _to_conversation(row, metadata, labels)
+
+        return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
     def restore_session_settings_if_matches(
         self,

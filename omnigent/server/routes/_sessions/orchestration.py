@@ -14373,6 +14373,10 @@ async def _create_session_from_existing_agent(
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
+    if role_session is not None and role_session.started_by is not None:
+        from omnigent.stores.conversation_store import FACTORY_STARTED_BY_LABEL_KEY
+
+        initial_labels[FACTORY_STARTED_BY_LABEL_KEY] = role_session.started_by
     client_surface = resolve_session_surface(
         request.headers,
         parent_labels=_parent_for_routing.labels if _parent_for_routing is not None else None,

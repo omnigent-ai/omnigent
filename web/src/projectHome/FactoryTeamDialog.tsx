@@ -28,6 +28,7 @@ import {
   restoreIdentity,
   retireIdentity,
   startIdentitySession,
+  stopIdentitySession,
   updateIdentity,
   setFactoryRouter,
   setFactoryReviewer,
@@ -44,6 +45,7 @@ import { getCliServerUrl } from "@/lib/host";
 import { ConnectHostInstructions } from "@/shell/NewChatDialog";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { personName } from "./factoryTicketLabels";
 import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
 import {
   APPROVAL_SKIPPING_MODES,
@@ -307,6 +309,7 @@ export function FactoryTeamDialog({
                     identity={current}
                     access={access}
                     betaAvailable={betaAvailable}
+                    leadSessionControls={identities.data.lead_session_controls === true}
                     onDeleted={() => select(LEAD_IDENTITY_ID)}
                   />
                 )}
@@ -802,12 +805,14 @@ function IdentityPane({
   identity,
   access,
   betaAvailable,
+  leadSessionControls,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
   betaAvailable: boolean;
+  leadSessionControls: boolean;
   onDeleted: () => void;
 }) {
   const { refresh, cacheIdentity } = useTeamCache(projectId);
@@ -904,6 +909,8 @@ function IdentityPane({
         projectId={projectId}
         identity={identity}
         owner={access.owner}
+        manager={access.canManage}
+        leadSessionControls={leadSessionControls}
         hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
       />
       <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
@@ -1007,16 +1014,20 @@ function IdentityPane({
   );
 }
 
-/** Owners resume or start via the bodyless start route; others follow existing links. */
+/** Owners and, for the Lead, Managers start or stop through the identity routes. */
 function IdentitySessionAction({
   projectId,
   identity,
   owner,
+  manager,
+  leadSessionControls,
   hasUnsavedChanges,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   owner: boolean;
+  manager: boolean;
+  leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
 }) {
   const navigate = useNavigate();
@@ -1030,6 +1041,13 @@ function IdentitySessionAction({
     },
   });
   const live = identity.active_session_id;
+  const canStart = owner || (leadSessionControls && manager && identity.is_lead);
+  const stop = useMutation({
+    mutationFn: () => stopIdentitySession(projectId, identity.id),
+    onSuccess: () => {
+      void refresh();
+    },
+  });
   const needsHost =
     start.error instanceof ApiError &&
     start.error.code === "factory_role_agent_required" &&
@@ -1041,7 +1059,7 @@ function IdentitySessionAction({
       </p>
     );
   }
-  if (!owner) {
+  if (!canStart) {
     return live ? (
       <div>
         <Button asChild size="sm" variant="outline">
@@ -1050,7 +1068,9 @@ function IdentitySessionAction({
       </div>
     ) : (
       <p className="text-sm text-muted-foreground">
-        Only the project owner starts {identity.name}’s sessions.
+        {identity.is_lead && leadSessionControls
+          ? "Only the project owner or a Manager starts the Lead’s sessions."
+          : `Only the project owner starts ${identity.name}’s sessions.`}
       </p>
     );
   }
@@ -1059,11 +1079,32 @@ function IdentitySessionAction({
       <Button
         size="sm"
         loading={start.isPending}
-        disabled={hasUnsavedChanges}
+        disabled={hasUnsavedChanges || stop.isPending}
         onClick={() => start.mutate()}
       >
         {live ? "Open session" : "Start session"}
       </Button>
+      {live && identity.is_lead && leadSessionControls && (
+        <Button
+          size="sm"
+          variant="outline"
+          loading={stop.isPending}
+          disabled={start.isPending}
+          onClick={() => stop.mutate()}
+        >
+          Stop session
+        </Button>
+      )}
+      {identity.session_started_by && live && (
+        <p className="text-sm text-muted-foreground">
+          Started by {personName(identity.session_started_by)}
+        </p>
+      )}
+      {identity.session_stopped_by && !live && (
+        <p className="text-sm text-muted-foreground">
+          Stopped by {personName(identity.session_stopped_by)}
+        </p>
+      )}
       {hasUnsavedChanges && (
         <p className="text-sm text-muted-foreground">
           Save changes before opening or starting this session.
@@ -1075,6 +1116,7 @@ function IdentitySessionAction({
         </Button>
       )}
       <InlineError error={needsHost ? null : start.error} />
+      <InlineError error={stop.error} />
       <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
