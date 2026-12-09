@@ -408,8 +408,12 @@ export function FactoryTicketPanel({
               </dd>
             </div>
           )}
-          <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
-            <dt id={assigneeLabelId} className="self-start text-muted-foreground">
+          {/* The label takes the picker's height, so it centers on it and stays there above an error. */}
+          <div className="group/assignee flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <dt
+              id={assigneeLabelId}
+              className="self-start text-muted-foreground group-has-[[data-slot=select-trigger]]/assignee:leading-7"
+            >
               Assignee
             </dt>
             <dd data-testid="factory-ticket-assignee" className="min-w-0">

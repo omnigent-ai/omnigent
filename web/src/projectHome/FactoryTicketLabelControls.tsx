@@ -239,7 +239,8 @@ export function TicketLabelEditor({
           size="icon-xs"
           aria-label="Edit labels"
           title="Edit labels"
-          className="text-muted-foreground"
+          // Overhangs the 20px chip line by 2px each way, so it centers on the chips.
+          className="-my-0.5 text-muted-foreground"
         >
           <TagIcon />
         </Button>
