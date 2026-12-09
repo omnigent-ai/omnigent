@@ -729,6 +729,13 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       Object.entries(GENERAL_WEB_HIDES).filter(([id]) => !OTTO_ROWS.includes(id)),
     ),
     states: { "session-title-instructions": ["loaded"] },
+    actions: [
+      {
+        name: "Otto's time zone list",
+        open: () => userEvent.click(screen.getByRole("combobox", { name: "Time zone" })),
+        witness: { option: "Europe/London" },
+      },
+    ],
   },
   {
     section: "general",

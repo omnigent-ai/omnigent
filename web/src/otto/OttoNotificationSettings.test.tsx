@@ -11,6 +11,7 @@ import {
   deviceTimeZone,
 } from "./ottoNotifications";
 import { OTTO_ALERTS_BLOCKED, OttoNotificationsGroup } from "./OttoNotificationSettings";
+import { OTTO_QUERY_KEYS } from "./ottoQueries";
 import { renderWithOtto } from "./testUtils";
 import type * as BrowserNotificationsModule from "@/lib/browserNotifications";
 import type * as OttoApiModule from "./ottoApi";
@@ -35,12 +36,15 @@ beforeEach(() => {
 afterEach(() => vi.clearAllMocks());
 
 describe("Otto's notification settings", () => {
-  it("saves a change to the person's preferences", async () => {
-    renderWithOtto(<OttoNotificationsGroup />);
+  it("saves a change, with this device's zone while none is saved", async () => {
+    const { queryClient } = renderWithOtto(<OttoNotificationsGroup />);
     const sound = await screen.findByRole("switch", {
       name: "Play a sound for Otto's notifications",
     });
     expect(sound).not.toBeChecked();
+    await waitFor(() =>
+      expect(queryClient.getQueryData(OTTO_QUERY_KEYS.notificationPrefs)).toBeDefined(),
+    );
     fireEvent.click(sound);
     await waitFor(() =>
       expect(saveOttoNotificationPrefs).toHaveBeenCalledWith(
@@ -117,9 +121,55 @@ describe("Otto's notification settings", () => {
       ),
     );
     expect(screen.getByRole("combobox", { name: "Working hours start" })).toBeDisabled();
-    expect(screen.getByTestId("otto-quiet-hours-zone")).toHaveTextContent(
-      "Times are in Europe/London.",
+    // The brief still reads the zone, so it stays editable.
+    const zone = screen.getByRole("combobox", { name: "Time zone" });
+    expect(zone).toHaveTextContent("Europe/London");
+    expect(zone).toBeEnabled();
+  });
+
+  it("shows this device's zone until one is saved", async () => {
+    renderWithOtto(<OttoNotificationsGroup />);
+    expect(await screen.findByRole("combobox", { name: "Time zone" })).toHaveTextContent(
+      deviceTimeZone().replaceAll("_", " "),
     );
+  });
+
+  it("saves the zone the person picks", async () => {
+    const user = userEvent.setup();
+    vi.mocked(getOttoNotificationPrefs).mockResolvedValue({
+      ...DEFAULT_OTTO_NOTIFICATION_PREFS,
+      quietHours: { ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, timezone: "Europe/London" },
+    });
+    renderWithOtto(<OttoNotificationsGroup />);
+    const zone = await screen.findByRole("combobox", { name: "Time zone" });
+    await waitFor(() => expect(zone).toHaveTextContent("Europe/London"));
+    await user.click(zone);
+    await user.type(screen.getByRole("combobox", { name: "Search time zones" }), "new york");
+    await user.click(await screen.findByRole("option", { name: "America/New York" }));
+    await waitFor(() =>
+      expect(saveOttoNotificationPrefs).toHaveBeenCalledWith(
+        { quietHours: { timezone: "America/New_York" } },
+        expect.anything(),
+      ),
+    );
+    expect(zone).toHaveTextContent("America/New York");
+  });
+
+  it("keeps a saved zone when another setting changes", async () => {
+    vi.mocked(getOttoNotificationPrefs).mockResolvedValue({
+      ...DEFAULT_OTTO_NOTIFICATION_PREFS,
+      quietHours: { ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, timezone: "Asia/Tokyo" },
+    });
+    renderWithOtto(<OttoNotificationsGroup />);
+    const zone = await screen.findByRole("combobox", { name: "Time zone" });
+    await waitFor(() => expect(zone).toHaveTextContent("Asia/Tokyo"));
+    fireEvent.click(screen.getByRole("switch", { name: "Play a sound for Otto's notifications" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Quiet hours for Otto" }));
+    await waitFor(() => expect(saveOttoNotificationPrefs).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(saveOttoNotificationPrefs).mock.calls.map(([patch]) => patch)).toEqual([
+      { sound: true },
+      { quietHours: { enabled: false } },
+    ]);
   });
 
   it("says when the browser blocks Otto's alerts", async () => {

@@ -222,9 +222,20 @@ export const OTTO_QUIET_HOURS_ENTRY = settingsEntry({
     "quiet hours",
     "do not disturb",
     "working hours",
+    "time zone",
+    "timezone",
+    "brief",
   ],
-  parts: { start: "Working hours start", end: "Working hours end" },
+  parts: {
+    start: "Working hours start",
+    end: "Working hours end",
+    timezone: "Time zone",
+    timezoneSearch: "Search time zones",
+  },
   partChoices: { start: OTTO_HOUR_LABELS, end: OTTO_HOUR_LABELS },
+  presence: { timezoneSearch: { overlay: "timezone" } },
+  // Its list is every zone this browser knows; none of their names is searchable.
+  overlays: { timezone: { runtimeChoices: {} } },
 });
 
 /** The desktop app's shortcut that brings it forward; a row only desktop builds show. */

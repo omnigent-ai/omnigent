@@ -16,7 +16,13 @@ import pytest
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities.assistant_mail import MailSender
 from omnigent.server.assistant_rules import add_rule, delete_rule, set_suggestion_state
-from omnigent.server.assistant_settings import DEFAULT_NOTIFICATIONS, validate_rule_body
+from omnigent.server.assistant_settings import (
+    DEFAULT_NOTIFICATIONS,
+    NOTIFICATIONS_KEY,
+    merge_notifications,
+    validate_notifications,
+    validate_rule_body,
+)
 from omnigent.server.assistant_suggestions import (
     BRIEF_TEXT,
     DAILY_CAPS,
@@ -308,6 +314,34 @@ def test_the_brief_is_written_just_before_eight_once_and_rings_at_eight(
     assert store.read(_OWNER).mail == []
     clock.now = _at(2, 8)
     assert [mail.kind for mail in store.read(_OWNER).mail] == ["brief"]
+
+
+def test_a_picked_zone_moves_the_brief_and_quiet_hours(
+    store: AssistantMailStore,
+    profiles: AssistantProfileStore,
+    suggestions: AssistantSuggestions,
+    sources: _Sources,
+    clock: _Clock,
+) -> None:
+    # Settings sends only the zone when the person picks one.
+    changes = validate_notifications({"quiet_hours": {"timezone": "America/New_York"}})
+    profiles.update_settings(
+        _OWNER,
+        lambda settings: {**settings, NOTIFICATIONS_KEY: merge_notifications(settings, changes)},
+    )
+    _held_back(store, clock)
+    sources.idle = 4
+    # 07:57 UTC is 02:57 in New York: before working hours, and hours before its brief.
+    clock.now = _at(2, 7, 57)
+    suggestions.suggest_for(_OWNER)
+
+    assert _rows(store, "brief") == []
+    (nudge,) = _rows(store, "nudge")
+    assert nudge.deliver_at == _at(2, 9, zone="America/New_York")
+    clock.now = _at(2, 7, 57, zone="America/New_York")
+    suggestions.suggest_for(_OWNER)
+    (brief,) = _rows(store, "brief")
+    assert brief.deliver_at == _at(2, 8, zone="America/New_York")
 
 
 def test_no_brief_when_there_is_nothing_for_it_to_cover(

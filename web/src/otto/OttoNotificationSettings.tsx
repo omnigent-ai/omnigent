@@ -1,8 +1,18 @@
 // Settings → General → Otto: how Otto's notifications reach the person. The same
 // preferences change when the person tells Otto, since both are stored on the server.
-import { useEffect, useState } from "react";
+import { CheckIcon, ChevronDownIcon } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 
 import { SettingsGroup } from "@/components/SettingsGroup";
+import { Button } from "@/components/ui/button";
+import {
+  Command,
+  CommandEmpty,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
@@ -13,6 +23,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { getNotificationPermission } from "@/lib/browserNotifications";
 import { isNativeShell } from "@/lib/nativeBridge";
+import { commonTimezones } from "@/lib/timezones";
 import {
   OTTO_DESKTOP_ENTRY,
   OTTO_HOUR_LABELS,
@@ -23,10 +34,12 @@ import {
 } from "@/pages/settings/search/catalog/general";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
-import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
+import {
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "@/pages/settings/search/settingsOwnership";
 import {
   DEFAULT_OTTO_NOTIFICATION_PREFS,
-  DEFAULT_TIMEZONE,
   type DesktopAlerts,
   type OttoNotificationPrefsPatch,
   type SuggestionFrequency,
@@ -84,16 +97,87 @@ export function OttoAlertsBlockedNote({ className }: { className?: string }) {
   );
 }
 
+/** A zone as people read it, such as "America/New York". */
+function zoneLabel(zone: string): string {
+  return zone.replaceAll("_", " ");
+}
+
+/** The zone Otto reads times in: a searchable list of every zone this browser knows. */
+function OttoTimeZonePicker({
+  zone,
+  onChange,
+}: {
+  zone: string;
+  onChange: (zone: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const zones = useMemo(() => commonTimezones(zone), [zone]);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          variant="outline"
+          role="combobox"
+          aria-expanded={open}
+          {...settingsControlProps(OTTO_QUIET_HOURS_ENTRY, "timezone")}
+          className="w-64 justify-between font-normal"
+          data-testid="otto-timezone"
+          componentId="settings.general.otto_timezone"
+        >
+          <span className="truncate">{zoneLabel(zone)}</span>
+          <ChevronDownIcon className="size-4 shrink-0 opacity-50" aria-hidden />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        {...settingsOverlayProps(OTTO_QUIET_HOURS_ENTRY, "timezone")}
+        align="start"
+        className="w-72 p-0"
+      >
+        <Command label="Search time zones">
+          <CommandInput
+            placeholder="Search time zones…"
+            {...settingsControlProps(OTTO_QUIET_HOURS_ENTRY, "timezoneSearch")}
+          />
+          <CommandList>
+            <CommandEmpty>No time zone matches.</CommandEmpty>
+            {zones.map((option) => (
+              <CommandItem
+                key={option}
+                value={option}
+                keywords={[zoneLabel(option)]}
+                aria-checked={option === zone}
+                {...settingsRuntimeChoiceProps(OTTO_QUIET_HOURS_ENTRY, "timezone")}
+                onSelect={() => {
+                  setOpen(false);
+                  if (option !== zone) onChange(option);
+                }}
+              >
+                <span className="min-w-0 flex-1 truncate">{zoneLabel(option)}</span>
+                {option === zone && <CheckIcon className="size-4 shrink-0" aria-hidden />}
+              </CommandItem>
+            ))}
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export function OttoNotificationsGroup() {
   const enabled = useOttoEnabled();
   const prefsQuery = useOttoNotificationPrefs();
   const save = useSaveOttoNotificationPrefs();
   if (!enabled) return null;
   const prefs = prefsQuery.data ?? DEFAULT_OTTO_NOTIFICATION_PREFS;
-  // Send only what changed, so a stale tab can't undo another change. A change made here is
-  // made on this device, so the hours follow this device's zone.
+  const savedZone = prefsQuery.data?.quietHours.timezone;
+  // Send only what changed, so a stale tab can't undo another change. Until a zone is saved,
+  // a change here also saves this device's; after that, only picking a zone changes it.
   const update = (change: OttoNotificationPrefsPatch) =>
-    save.mutate({ ...change, quietHours: { ...change.quietHours, timezone: deviceTimeZone() } });
+    save.mutate(
+      savedZone === null
+        ? { ...change, quietHours: { timezone: deviceTimeZone(), ...change.quietHours } }
+        : change,
+    );
   const updateQuiet = (change: NonNullable<OttoNotificationPrefsPatch["quietHours"]>) =>
     update({ quietHours: change });
 
@@ -244,8 +328,15 @@ export function OttoNotificationsGroup() {
               </SelectContent>
             </Select>
           </div>
-          <p className="text-sm text-muted-foreground" data-testid="otto-quiet-hours-zone">
-            {`Times are in ${prefs.quietHours.timezone ?? DEFAULT_TIMEZONE}.`}
+          <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+            <span aria-hidden>Time zone</span>
+            <OttoTimeZonePicker
+              zone={prefs.quietHours.timezone ?? deviceTimeZone()}
+              onChange={(timezone) => updateQuiet({ timezone })}
+            />
+          </div>
+          <p className="text-sm text-muted-foreground">
+            Your working hours and Otto's daily brief use this zone.
           </p>
         </SettingsItem>
         {save.isError && (
