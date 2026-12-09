@@ -270,9 +270,10 @@ function LiveSetup({
         return await send(proposal);
       } catch (error) {
         if (!isReplacedError(error)) throw error;
-        // The Lead updated its setup meanwhile: decide again only if this part didn't change.
+        // The Lead updated its setup meanwhile: decide again only if this part didn't change,
+        // and never on an owner's copy that replaced it, which one accept would use up.
         const latest = await getSetupProposal(projectId);
-        if (latest === null || !sameLiveItem(item, proposal, latest)) {
+        if (latest === null || !isLiveSetup(latest) || !sameLiveItem(item, proposal, latest)) {
           throw new Error(
             `The Lead just updated ${liveItemLabel(item)}. Check it, then decide again.`,
             { cause: error },

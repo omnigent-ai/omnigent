@@ -369,6 +369,25 @@ describe("the Lead's proposed setup", () => {
     expect(applySetupProposal).toHaveBeenCalledOnce();
   });
 
+  it("doesn't decide again on an owner's copy that replaced the live setup", async () => {
+    state.proposal = liveProposal();
+    vi.mocked(applySetupProposal).mockImplementationOnce(async () => {
+      // An import from another tab replaced it, with the same role in it.
+      state.proposal = liveProposal({
+        id: "setup-2",
+        proposed_by: { user_id: "owner", session_id: null },
+      });
+      throw new Error("This setup was replaced by a newer proposal from the Lead");
+    });
+    renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    fireEvent.click(within(live).getByRole("button", { name: "Accept Backend Engineer" }));
+    expect(await within(live).findByRole("alert")).toHaveTextContent(
+      "The Lead just updated Backend Engineer. Check it, then decide again.",
+    );
+    expect(applySetupProposal).toHaveBeenCalledOnce();
+  });
+
   it("calls ending the Lead's live setup End setup in its review, too", async () => {
     state.proposal = liveProposal();
     renderBanner();
