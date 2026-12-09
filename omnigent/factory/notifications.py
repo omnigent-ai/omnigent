@@ -926,13 +926,14 @@ class FactoryNotifications:
             # its reply then goes to agents instead of the person.
             if handoff.get("answered"):
                 return NOTIFICATION_QUEUED
-            _record_outcome("skipped")
             return NOTIFICATION_SKIPPED
 
         try:
-            await asyncio.to_thread(
+            recovered_state = await asyncio.to_thread(
                 self._runtime.tickets.recover_notification_handoff, event, recover_state
             )
+            if recovered_state == NOTIFICATION_SKIPPED:
+                _record_outcome("skipped")
         except EnvelopeWorkspaceError:
             raise
         except (SQLAlchemyError, ValueError, EnvelopeDecodeError, EnvelopeCipherUnavailableError):
