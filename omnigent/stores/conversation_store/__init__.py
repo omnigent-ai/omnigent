@@ -41,7 +41,7 @@ class DeliveryClaim:
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
-MAX_STORED_PENDING_INPUTS = 10 * MAX_PENDING_INPUTS
+MAX_STORED_PENDING_INPUTS = 2 * MAX_PENDING_INPUTS
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
 SPAWN_TREE_READ_CAP = 2000

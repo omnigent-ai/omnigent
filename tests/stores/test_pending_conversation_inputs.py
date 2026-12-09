@@ -7,10 +7,11 @@ from contextlib import ExitStack
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import event, select, text, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlConversationItem, workspace_scope
+from omnigent.db.enum_codecs import encode_item_status
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.errors import OmnigentError
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
@@ -344,7 +345,7 @@ def test_retry_plan_avoids_transcript_history(db_uri):
         [_input().model_copy(update={"response_id": "history"}) for _ in range(1000)],
     )
     failed = store.append(
-        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(900)]
+        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(101)]
     )[0]
     store.append(conversation.id, [_input() for _ in range(MAX_PENDING_INPUTS - 1)])
     statements = []
@@ -394,7 +395,11 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
         [_input().model_copy(update={"response_id": "history"}) for _ in range(1000)],
     )
     failures = store.append(
-        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(900)]
+        conversation.id,
+        [
+            _input().model_copy(update={"status": "failed"})
+            for _ in range(196 if path == "count" else 197)
+        ],
     )
     waiting = store.append(
         conversation.id,
@@ -403,6 +408,19 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
             for status in ("completed", "in_progress", "incomplete")
         ],
     )
+    if path == "settle":
+        overflow = store.append(
+            conversation.id, [_input().model_copy(update={"response_id": "history"})]
+        )[0]
+        with store._conv_session_immediate("seed_legacy_saved_input_overflow") as session:
+            session.execute(
+                update(SqlConversationItem)
+                .where(
+                    SqlConversationItem.conversation_id == conversation.id,
+                    SqlConversationItem.id == overflow.id,
+                )
+                .values(response_id=PENDING_INPUT_RESPONSE_ID, status=encode_item_status("failed"))
+            )
     statements = []
 
     def capture(connection, cursor, statement, parameters, context, executemany):
@@ -424,7 +442,8 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
             items, _ = store.pending_input_snapshot(conversation.id, "pending")
             assert {item.id for item in items} == {item.id for item in waiting + failures[-5:]}
         elif path == "settle":
-            assert store.settle_pending_inputs(conversation.id) == [waiting[-1].id]
+            with pytest.raises(OmnigentError, match="Too many startup inputs to settle"):
+                store.settle_pending_inputs(conversation.id)
         else:
             assert store.list_pending_inputs_by_status(conversation.id) == waiting
             assert (
@@ -440,7 +459,8 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
     finally:
         event.remove(store._conv_engine, "before_cursor_execute", capture)
     assert statements
-    assert any("conversation_items.status =" in sql for sql, _ in statements), statements
+    if path != "settle":
+        assert any("conversation_items.status =" in sql for sql, _ in statements), statements
     assert all("conversation_items.status IN" not in sql for sql, _ in statements), statements
     with store._conv_engine.connect() as connection:
         if dialect == "postgresql":
@@ -449,12 +469,17 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
         for statement, parameters in statements:
             plan = str(connection.exec_driver_sql(prefix + statement, parameters).all())
             print(f"{dialect} {path}: {plan}")
-            expected_index = (
-                "ix_conversation_items_pending_status_position"
+            expected_indexes = (
+                ("ix_conversation_items_pending_status_position",)
                 if "conversation_items.status =" in statement
-                else "ix_conversation_items_response_id"
+                else (
+                    "ix_conversation_items_response_id",
+                    "ix_conversation_items_pending_status_position",
+                )
             )
-            assert expected_index in plan, plan
+            assert any(index in plan for index in expected_indexes), plan
+            assert "ix_conversation_items_conversation_id_position" not in plan, plan
+            assert "Seq Scan" not in plan and "SCAN conversation_items" not in plan, plan
             if dialect == "postgresql" and path == "settle":
                 nodes = [
                     connection.exec_driver_sql(
@@ -468,7 +493,7 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
                         + node.get("Rows Removed by Filter", 0)
                         + node.get("Rows Removed by Index Recheck", 0)
                     )
-                    assert examined <= 101, node
+                    assert examined <= 201, node
                     nodes.extend(node.get("Plans", []))
             elif "conversation_items.id >=" not in statement:
                 assert "Sort" not in plan and "TEMP B-TREE" not in plan, plan
@@ -502,7 +527,7 @@ def test_retained_failures_do_not_expand_locked_transaction_work(db_uri, operati
     store.saved_message_delivery_enabled = lambda: True
     conversation = store.create_conversation(labels={STARTUP_LABEL: "pending"})
     failures = store.append(
-        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(900)]
+        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(101)]
     )
     store.append(conversation.id, [_input() for _ in range(98)])
     submitted = store.append(
@@ -530,7 +555,8 @@ def test_retained_failures_do_not_expand_locked_transaction_work(db_uri, operati
     finally:
         event.remove(Session, "do_orm_execute", record_rows)
     print(f"{operation} item rows read per transaction: {list(examined.values())}")
-    assert examined and max(examined.values()) <= 306, examined
+    assert len(examined) == 1, examined
+    assert max(examined.values()) <= (101 if operation == "retry" else 201), examined
     if operation == "retry":
         assert sum(examined.values()) == 100
         assert store.get_item(conversation.id, failures[0].id).status == "in_progress"
@@ -538,5 +564,5 @@ def test_retained_failures_do_not_expand_locked_transaction_work(db_uri, operati
         assert store.list_pending_inputs(conversation.id) == [submitted]
         assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
     else:
-        assert len(store.list_pending_inputs(conversation.id)) == 999
+        assert len(store.list_pending_inputs(conversation.id)) == 200
         assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "ready"}
