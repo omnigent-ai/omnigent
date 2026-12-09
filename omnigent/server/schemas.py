@@ -6583,7 +6583,9 @@ class MandateProposalObject(BaseModel):
     :param text: The proposed addition, section replacement (blank deletes the
         section) or full new mandate.
     :param created_at: Unix epoch seconds when it was proposed.
-    :param session_id: The proposing session, or ``None`` when the owner proposed it.
+    :param session_id: The proposing agent session, or ``None`` when a person proposed it.
+    :param created_by: The signed-in person who proposed it, or whose agent did; ``None``
+        in single-user mode and on proposals made before it was recorded.
     :param mode: ``append``, ``replace_section`` or ``replace_all``.
     :param section: The heading title a ``replace_section`` proposal targets.
     :param current_text: The mandate text accepting it would remove, for a
@@ -6596,6 +6598,7 @@ class MandateProposalObject(BaseModel):
     text: str
     created_at: int
     session_id: str | None = None
+    created_by: str | None = None
     mode: Literal["append", "replace_section", "replace_all"] = "append"
     section: str | None = None
     current_text: str | None = ""

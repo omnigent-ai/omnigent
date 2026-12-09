@@ -359,6 +359,29 @@ describe("Project mandate editor", () => {
     expect(within(cards[2]!).getByRole("button", { name: "Accept" })).toBeEnabled();
   });
 
+  it("names the person who sent a proposal, and the viewer as you", async () => {
+    vi.mocked(api.getProject).mockResolvedValue({
+      id: "project",
+      name: "Shipping",
+      mandate: "Only edit docs/.",
+      owner_user_id: "owner@example.com",
+      mandate_proposals: [
+        {
+          ...PROPOSAL,
+          id: "member",
+          created_at: 2,
+          session_id: null,
+          created_by: "member@example.com",
+        },
+        { ...PROPOSAL, id: "old", created_at: 1, session_id: null },
+      ],
+    });
+    renderDialog();
+    const meta = await screen.findAllByTestId("project-mandate-proposal-meta");
+    expect(meta[0]).toHaveTextContent(/^Proposed by you · /);
+    expect(meta[1]).toHaveTextContent(/^Proposed by a person · /);
+  });
+
   it("does not offer a blank editor when the mandate fails to load", async () => {
     vi.mocked(api.getProject).mockRejectedValue(new Error("Project not found"));
     renderDialog();

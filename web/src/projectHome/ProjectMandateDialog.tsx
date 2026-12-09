@@ -243,7 +243,8 @@ export function ProjectMandateDialog({
                           className="text-xs text-muted-foreground"
                           data-testid="project-mandate-proposal-meta"
                         >
-                          Proposed by {mandateProposalAuthor(proposal, query.data, identities)} ·{" "}
+                          Proposed by{" "}
+                          {mandateProposalAuthor(proposal, query.data, identities, viewerId)} ·{" "}
                           <time
                             dateTime={new Date(proposal.created_at * 1000).toISOString()}
                             title={new Date(proposal.created_at * 1000).toLocaleString()}

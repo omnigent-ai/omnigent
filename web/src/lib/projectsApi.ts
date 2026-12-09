@@ -285,8 +285,10 @@ export interface MandateProposal {
   id: string;
   text: string;
   created_at: number;
-  /** The proposing session, or `null` when the owner proposed it. */
+  /** The proposing agent session, or `null` when a person proposed it. */
   session_id?: string | null;
+  /** Who proposed it, or whose agent did; absent in single-user mode and on older proposals. */
+  created_by?: string | null;
   /** `append` adds `text`; the others replace a section (blank `text` deletes it) or everything. */
   mode?: "append" | "replace_section" | "replace_all";
   /** The heading title a `replace_section` proposal targets. */

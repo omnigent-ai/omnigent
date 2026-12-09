@@ -2487,6 +2487,31 @@ async def test_the_project_list_counts_proposals_only_for_who_may_accept_them(
     assert accepted.json()["mandate"] == "B."
 
 
+async def test_a_mandate_proposal_records_the_person_who_sent_it(
+    multi_user_client: httpx.AsyncClient,
+) -> None:
+    """The owner's and a member's proposals each name their sender, taken from the caller."""
+    client = multi_user_client
+    owner, bob = _as_user(ALICE), _as_user(BOB)
+    created = (await client.post("/v1/projects", json={"name": "M"}, headers=owner)).json()
+    path = f"/v1/projects/{created['id']}"
+    await client.post(f"{path}/shares", json={"user_id": BOB}, headers=owner)
+    proposals = f"{path}/mandate/proposals"
+    mine = await client.post(proposals, json={"text": "A."}, headers=owner)
+    theirs = await client.post(proposals, json={"text": "B."}, headers=bob)
+    assert theirs.status_code == 200, theirs.text
+    assert mine.json()["proposal"]["created_by"] == ALICE
+    assert theirs.json()["proposal"]["created_by"] == BOB
+    # The proposer can't be claimed in the request.
+    spoofed = await client.post(proposals, json={"text": "C.", "created_by": ALICE}, headers=bob)
+    assert spoofed.status_code == 422
+    listed = (await client.get(path, headers=owner)).json()["mandate_proposals"]
+    assert [(entry["text"], entry["created_by"]) for entry in listed] == [
+        ("A.", ALICE),
+        ("B.", BOB),
+    ]
+
+
 async def test_side_chats_of_the_lead_and_a_persona_carry_the_role_but_not_hold_it(
     project_client: httpx.AsyncClient,
 ) -> None:

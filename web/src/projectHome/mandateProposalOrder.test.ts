@@ -66,9 +66,9 @@ describe("supersededMandateProposalIds", () => {
 });
 
 describe("mandateProposalAuthor", () => {
-  const project = { main_session_id: "lead-session" };
+  const project = { main_session_id: "lead-session", owner_user_id: "owner@example.com" };
   const identities = [{ name: "Reviewer", active_session_id: "role-session" }];
-  it("names the Lead, a role, an unknown agent or the owner", () => {
+  it("names the Lead, a role or an unknown agent for an agent's proposal", () => {
     expect(mandateProposalAuthor(proposal({ id: "a" }), project, identities)).toBe("the Lead");
     expect(
       mandateProposalAuthor(proposal({ id: "b", session_id: "role-session" }), project, identities),
@@ -76,9 +76,23 @@ describe("mandateProposalAuthor", () => {
     expect(
       mandateProposalAuthor(proposal({ id: "c", session_id: "gone" }), project, identities),
     ).toBe("an agent");
-    expect(mandateProposalAuthor(proposal({ id: "d", session_id: null }), project, [])).toBe(
-      "the owner",
+  });
+
+  it("names the person who sent it, and the owner only when the owner did", () => {
+    const person = (created_by?: string | null) =>
+      proposal({ id: "p", session_id: null, created_by });
+    expect(mandateProposalAuthor(person("OWNER@example.com"), project, [])).toBe("the owner");
+    expect(mandateProposalAuthor(person("member@example.com"), project, [])).toBe(
+      "member@example.com",
     );
+    expect(
+      mandateProposalAuthor(person("member@example.com"), project, [], "member@example.com"),
+    ).toBe("you");
+    // Older proposals didn't record their sender.
+    expect(mandateProposalAuthor(person(undefined), project, [])).toBe("a person");
+    expect(mandateProposalAuthor(person(null), undefined, [])).toBe("a person");
+    // A single-user server's projects have no owner id.
+    expect(mandateProposalAuthor(person(null), { main_session_id: null }, [])).toBe("the owner");
   });
 });
 

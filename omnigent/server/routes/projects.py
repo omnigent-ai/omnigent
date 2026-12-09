@@ -174,6 +174,7 @@ def _proposal_response(proposal: MandateProposal, mandate: str | None) -> dict[s
         "text": proposal.text,
         "created_at": proposal.created_at,
         "session_id": proposal.session_id,
+        "created_by": proposal.created_by,
         "mode": proposal.mode,
         "section": proposal.section,
         "current_text": proposal_target(mandate, proposal),

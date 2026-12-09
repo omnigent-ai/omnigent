@@ -37,16 +37,36 @@ export function supersededMandateProposalIds(proposals: readonly MandateProposal
   return superseded;
 }
 
-/** Who proposed it, as the server names identity proposals: a role, the Lead or an agent. */
+/**
+ * Who proposed it. An agent's reads as the server names identity proposals: a role, the
+ * Lead or an agent. A person's names them, so a member's change never passes as the owner's.
+ */
 export function mandateProposalAuthor(
   proposal: MandateProposal,
-  project: Pick<Project, "main_session_id"> | undefined,
+  project: Pick<Project, "main_session_id" | "owner_user_id"> | undefined,
   identities: readonly Pick<ProjectIdentity, "name" | "active_session_id">[] | undefined,
+  viewerId: string | null = null,
 ): string {
-  if (!proposal.session_id) return "the owner";
+  if (!proposal.session_id) return personAuthor(proposal.created_by ?? null, project, viewerId);
   if (proposal.session_id === project?.main_session_id) return routerLabel("Lead");
   const role = identities?.find((identity) => identity.active_session_id === proposal.session_id);
   return role ? routerLabel(role.name) : "an agent";
+}
+
+/** "you", "the owner" or a member's sign-in; "a person" when that wasn't recorded. */
+function personAuthor(
+  createdBy: string | null,
+  project: Pick<Project, "owner_user_id"> | undefined,
+  viewerId: string | null,
+): string {
+  const same = (a: string | null | undefined, b: string | null | undefined) =>
+    !!a && !!b && a.toLowerCase() === b.toLowerCase();
+  if (createdBy) {
+    if (same(createdBy, viewerId)) return "you";
+    return same(createdBy, project?.owner_user_id) ? "the owner" : createdBy;
+  }
+  // A single-user server's projects have no owner id; its one person is the owner.
+  return project !== undefined && !project.owner_user_id ? "the owner" : "a person";
 }
 
 /** "Dec 9, 8:56 PM · 2h ago": the local date and time it was proposed, and how long ago. */

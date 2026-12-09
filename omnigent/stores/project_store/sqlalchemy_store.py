@@ -264,6 +264,7 @@ def _decode_proposals(raw: object) -> list[MandateProposal]:
             mode = entry.get("mode", "append")
             section = entry.get("section")
             base_hash = entry.get("base_hash")
+            created_by = entry.get("created_by")
             proposals.append(
                 MandateProposal(
                     id=entry["id"],
@@ -273,6 +274,7 @@ def _decode_proposals(raw: object) -> list[MandateProposal]:
                     mode=mode if mode in MANDATE_PROPOSAL_MODES else "append",
                     section=section if isinstance(section, str) else None,
                     base_hash=base_hash if isinstance(base_hash, str) else None,
+                    created_by=created_by if isinstance(created_by, str) else None,
                 )
             )
     return proposals
@@ -286,6 +288,8 @@ def _encode_proposals(proposals: list[MandateProposal]) -> list[dict[str, Any]] 
             "text": proposal.text,
             "created_at": proposal.created_at,
             "session_id": proposal.session_id,
+            # Older readers ignore it; single-user proposals omit it.
+            **({} if proposal.created_by is None else {"created_by": proposal.created_by}),
             # Append-only readers ignore these; an append omits them entirely.
             **(
                 {}
@@ -937,6 +941,8 @@ class SqlAlchemyProjectStore(ProjectStore):
                 session_id=session_id,
                 mode=mode,
                 section=section_title,
+                # The authenticated caller, never anything the request claims.
+                created_by=user_id,
             )
             if mode != "append":
                 matches = len(section_spans(row.mandate or "", section_title or ""))

@@ -266,9 +266,9 @@ class ProjectStore(ABC):
             replacement (blank deletes it) or the full new mandate.
         :param mode: ``"append"``, ``"replace_section"`` or ``"replace_all"``.
         :param section: The heading title ``replace_section`` targets.
-        :param user_id: The requesting owner.
-        :param session_id: The proposing session, or ``None`` for the owner.
-        :returns: The project and new proposal, or ``None`` if not found / not owned.
+        :param user_id: The requesting member, recorded as the proposal's ``created_by``.
+        :param session_id: The proposing session, or ``None`` for a person.
+        :returns: The project and new proposal, or ``None`` if not found / not a member.
         :raises OmnigentError: ``INVALID_INPUT`` for blank or oversized text,
             ``CONFLICT`` when the pending list is full.
         """

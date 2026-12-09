@@ -81,12 +81,14 @@ class MandateProposal:
     :param text: The proposed text, e.g. ``"Run the UI tests before review."``:
         an addition, a section's replacement (blank deletes it) or a whole new mandate.
     :param created_at: Unix epoch seconds when it was proposed.
-    :param session_id: The session that proposed it, or ``None`` for the owner.
+    :param session_id: The session that proposed it, or ``None`` for a person.
     :param mode: ``"append"`` adds *text* to the end, ``"replace_section"``
         replaces the section headed *section*, ``"replace_all"`` replaces the mandate.
     :param section: The heading title a ``replace_section`` proposal targets, e.g. ``"Stages"``.
     :param base_hash: SHA-256 of the text a replacement was written against, so
         accepting it after that text changed is refused as stale.
+    :param created_by: The signed-in person who proposed it, or whose agent did;
+        ``None`` in single-user mode and on proposals stored before it was recorded.
     """
 
     id: str
@@ -96,6 +98,7 @@ class MandateProposal:
     mode: str = "append"
     section: str | None = None
     base_hash: str | None = None
+    created_by: str | None = None
 
 
 # Most UTF-8 bytes a project mandate may hold. It is added to every project
