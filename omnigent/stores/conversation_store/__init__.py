@@ -273,6 +273,9 @@ _LABEL_SWAP_ATTEMPTS = 5
 
 # Creation provenance only; this does not confer parentage or permissions.
 CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
+# Server-owned: the session a role-restricted continuation (a /clear) replaced, so the
+# replacement keeps its source's lineage. Forks don't copy it.
+ROLE_CONTINUED_FROM_LABEL_KEY = "omnigent.role_continued_from"
 # Server-owned: the project identity a session was started as. Forks don't copy it.
 PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 # Server-owned: creation has reserved the role but can still roll back.
@@ -346,6 +349,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     "omnigent.factory_forwarded_caps",
     "omnigent.factory_inputs_closed",
     CREATED_BY_SESSION_LABEL_KEY,
+    ROLE_CONTINUED_FROM_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,

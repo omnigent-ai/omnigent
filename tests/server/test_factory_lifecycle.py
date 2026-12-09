@@ -789,6 +789,7 @@ async def test_role_continuations_detach_only_deleted_identities(
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        ROLE_CONTINUED_FROM_LABEL_KEY,
     )
     from tests.server.integration._session_continuation import (
         continue_session,
@@ -875,6 +876,9 @@ async def test_role_continuations_detach_only_deleted_identities(
     )
     assert successor is not None
     assert successor.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+    # It links to the session it replaced, whose lineage still lets it coordinate.
+    assert successor.labels[ROLE_CONTINUED_FROM_LABEL_KEY] == source_id
+    app.state.factory.require_coordination(successor.id, "Editing stages")
     assert successor.project_id == (None if identity_state == "deleted_project" else project_id)
     if filed_peer is not None:
         assert response.json()["project_id"] is None

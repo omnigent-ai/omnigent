@@ -6234,6 +6234,11 @@ def register_core_routes(
         # Written after the drop rules, so the continuation keeps its cap whatever they drop.
         if continuation_cap is not None:
             extra_labels[_TURN_LEVEL_CAP_LABEL] = str(continuation_cap)
+        if continue_source and approval_required:
+            from omnigent.stores.conversation_store import ROLE_CONTINUED_FROM_LABEL_KEY
+
+            # The replacement keeps its source's lineage, and so its role restrictions.
+            extra_labels[ROLE_CONTINUED_FROM_LABEL_KEY] = source_id
 
         # Side chats use the source for shared-runner routing and stay hidden
         # from the sidebar while appearing in the Workspace rail.

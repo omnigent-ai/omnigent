@@ -14393,6 +14393,11 @@ async def _create_session_from_existing_agent(
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = continuation.labels[
             CREATED_BY_SESSION_LABEL_KEY
         ]
+    if continuation is not None and approval_required:
+        from omnigent.stores.conversation_store import ROLE_CONTINUED_FROM_LABEL_KEY
+
+        # The replacement keeps its source's lineage, and so its role restrictions.
+        initial_labels[ROLE_CONTINUED_FROM_LABEL_KEY] = continuation.id
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
     if launched_by_scheduled_task_id is not None:

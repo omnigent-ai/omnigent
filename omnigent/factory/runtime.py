@@ -72,6 +72,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ROLE_CONTINUED_FROM_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     DeletedConversation,
 )
@@ -118,6 +119,7 @@ _ROLE_LINEAGE_LABEL_KEYS = (
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    ROLE_CONTINUED_FROM_LABEL_KEY,
 )
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
@@ -1222,8 +1224,8 @@ class FactoryRuntime:
         def role_session(source_id: str) -> str | None:
             """The session holding the role up *source_id*'s lineage, if any.
 
-            Follows side-chat sources, then execution parents, then creators, as the
-            restriction does.
+            Follows side-chat sources, then execution parents, creators and the
+            session a replacement continues, as the restriction does.
             """
             walked: set[str] = set()
             current_id: str | None = source_id
@@ -1239,6 +1241,7 @@ class FactoryRuntime:
                     or current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
                     or current.parent_conversation_id
                     or current.labels.get(CREATED_BY_SESSION_LABEL_KEY)
+                    or current.labels.get(ROLE_CONTINUED_FROM_LABEL_KEY)
                 )
             return None
 
@@ -1276,6 +1279,14 @@ class FactoryRuntime:
                 parent = load(current.parent_conversation_id)
                 if parent is not None:
                     visit(parent)
+            # A role's own session is the role, whichever session it replaced.
+            predecessor_id = current.labels.get(ROLE_CONTINUED_FROM_LABEL_KEY)
+            if predecessor_id and PROJECT_IDENTITY_LABEL_KEY not in current.labels:
+                predecessor = load(predecessor_id)
+                if predecessor is None:
+                    # Deleting the replaced session mustn't lift its restrictions.
+                    raise unavailable()
+                visit(predecessor)
             visiting.remove(current.id)
             checked.add(current.id)
 

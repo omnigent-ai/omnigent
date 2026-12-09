@@ -55,6 +55,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ROLE_CONTINUED_FROM_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -3772,6 +3773,8 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
                     },
                     400,
                 ),
+                # The link to the replaced session is the server's to write.
+                (HEADERS, {"labels": {**labels, ROLE_CONTINUED_FROM_LABEL_KEY: "forged"}}, 400),
             ):
                 refused = await client.post(
                     "/v1/sessions", json={**replacement, **changes}, headers=headers
@@ -3809,6 +3812,10 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
             assert active is not None and active.terminal_launch_args == expected_args
             assert active.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
             assert active.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+            # It links to the session it replaced, and stays the role.
+            assert active.labels[ROLE_CONTINUED_FROM_LABEL_KEY] == snapshot["id"]
+            factory = client._transport.app.state.factory
+            factory.require_coordination(active.id, "Editing stages")
             assert ROLE_CONTINUATION_SOURCE_LABEL_KEY not in active.labels
             assert FACTORY_STARTED_BY_LABEL_KEY not in active.labels
             assert FACTORY_STOPPED_BY_LABEL_KEY not in active.labels
