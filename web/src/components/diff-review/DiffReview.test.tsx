@@ -2144,6 +2144,24 @@ describe("an opt-in presentation", () => {
     }
   });
 
+  it("keeps an added or deleted file's mark in a header with no diff to draw", () => {
+    const prefix = () =>
+      render(<div>{codeView.props?.renderHeaderPrefix?.(codeView.items[0])}</div>).container;
+    // An added binary file, and a deleted one whose diff is still loading.
+    const cases = [
+      { file: reviewFile(PATH, "added", { isBinary: true }), content: ready, label: "Added" },
+      { file: reviewFile(PATH, "deleted"), content: loading, label: "Deleted" },
+    ];
+    for (const { file, content, label } of cases) {
+      render(<DiffReview {...props(content, { files: [file] })} />);
+      expect(within(prefix()).getByRole("img", { name: label })).toBeInTheDocument();
+      cleanup();
+    }
+    // A modified file's placeholder keeps the plain spacer.
+    render(<DiffReview {...props(loading, { files: [reviewFile(PATH, "modified")] })} />);
+    expect(within(prefix()).queryByRole("img")).toBeNull();
+  });
+
   it("uses its code size and line height, and the Appearance font's without", () => {
     render(
       <DiffReview

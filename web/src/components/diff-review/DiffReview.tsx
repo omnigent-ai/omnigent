@@ -41,6 +41,7 @@ import {
   InfoIcon,
   MoreHorizontalIcon,
   RotateCwIcon,
+  SquareMinusIcon,
   SquarePlusIcon,
   UserCheckIcon,
   XIcon,
@@ -1858,7 +1859,7 @@ export function DiffReview<A = undefined>({
       if (!file || !isExpandable(file, contents.get(path))) {
         return (
           <span data-github-file={path} className="inline-flex">
-            <span className="inline-block size-5" aria-hidden="true" />
+            <PlaceholderChangeIcon change={file?.change} />
           </span>
         );
       }
@@ -2986,5 +2987,34 @@ function FileStatusNote({
         {label}
       </PopoverContent>
     </Popover>
+  );
+}
+
+/**
+ * An added or deleted file's mark in the chevron's place while its header has no diff, such as a
+ * binary file or one still loading: the diff's own header icon then shows a plain file.
+ */
+function PlaceholderChangeIcon({ change }: { change: DiffReviewFile["change"] | undefined }) {
+  const mark =
+    change === "added"
+      ? { Icon: SquarePlusIcon, label: "Added", color: "text-[color:var(--diffs-addition-base)]" }
+      : change === "deleted"
+        ? {
+            Icon: SquareMinusIcon,
+            label: "Deleted",
+            color: "text-[color:var(--diffs-deletion-base)]",
+          }
+        : null;
+  if (!mark) return <span className="inline-block size-5" aria-hidden="true" />;
+  return (
+    <span
+      role="img"
+      aria-label={mark.label}
+      title={mark.label}
+      data-placeholder-change={change}
+      className={cn("inline-flex size-5 items-center justify-center", mark.color)}
+    >
+      <mark.Icon className="size-3.5" aria-hidden />
+    </span>
   );
 }
