@@ -399,7 +399,9 @@ def _configure_brokered_codex_with_ucode(
                 assert serialized is not None
             else:
                 payload = dataclasses.asdict(worker_os_env)
-                payload["sandbox"].pop("docker_build")
+                sandbox_payload = payload["sandbox"]
+                assert sandbox_payload is not None
+                sandbox_payload.pop("docker_build")
                 serialized = json.dumps(payload)
             env["HARNESS_CODEX_OS_ENV"] = serialized
         else:
