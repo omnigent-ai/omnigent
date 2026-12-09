@@ -1746,7 +1746,7 @@ function FileViewerBody({
       key: "project-new-tab",
       label: "Open in new tab",
       icon: <SquareArrowOutUpRightIcon className="size-4" />,
-      onSelect: () => guardDirty(onOpenInNewTab),
+      onSelect: onOpenInNewTab,
     });
   if (labelledActions)
     toolbarActions.push({

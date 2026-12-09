@@ -1567,6 +1567,16 @@ describe("Factory files", () => {
         editor.commands.insertContent(" Retain my refused edit.");
       });
       await screen.findByText("Retry");
+      if (surface === "content-push") {
+        const unsaved = editor.getHTML();
+        const savesBefore = saves;
+        fireEvent.click(screen.getByRole("button", { name: "Open in new tab" }));
+        expect(screen.queryByRole("heading", { name: "Unsaved changes" })).toBeNull();
+        expect(editor.isDestroyed).toBe(false);
+        expect(editor.getHTML()).toBe(unsaved);
+        expect(screen.getByText(/Unsaved changes —/)).toBeVisible();
+        expect(saves).toBe(savesBefore);
+      }
       if (surface.startsWith("content-type") || surface === "content-rename") {
         const unsaved = editor.getHTML();
         metadata = {
