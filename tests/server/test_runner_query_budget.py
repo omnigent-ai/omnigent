@@ -20,6 +20,7 @@ from omnigent.entities.conversation import Conversation, MessageData, NewConvers
 from omnigent.runner import create_runner_app
 from omnigent.runtime import get_artifact_store, pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import session_live_state
 from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature
@@ -202,6 +203,10 @@ async def test_idle_runner_query_budget(
                 ),
                 timeout_s=budget(10),
                 interval_s=0.01,
+            )
+            # Drain the ordered writer, as in tests/server/test_app.py:3201.
+            await asyncio.wrap_future(
+                session_live_state.submit("query budget barrier", lambda: None)
             )
             startup = observed.copy()
             # Starting and settling the drain is test setup, outside the reconnect budget.
