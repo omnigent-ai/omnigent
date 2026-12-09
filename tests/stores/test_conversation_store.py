@@ -15,7 +15,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -50,6 +50,7 @@ from omnigent.stores.conversation_store.activity_error import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
+    _latest_message_item_keys,
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -974,6 +975,14 @@ def test_list_latest_message_items_stays_under_the_d1_bind_limit(
     reads = [statement for statement in statements if "conversation_items" in statement]
     assert [statement.count("?") for statement in reads] == [100, 5]
     assert list(result) == conversation_ids
+
+    # The real D1 dialect renders one 20-conversation batch within its limit too.
+    pytest.importorskip("sqlalchemy_cloudflare_d1")
+    d1_dialect = create_engine("cloudflare_d1://account:token@database").dialect
+    batch = select(_latest_message_item_keys(conversation_ids[:20], 10)).compile(
+        dialect=d1_dialect
+    )
+    assert len(batch.params) <= 100
 
 
 def test_ranked_latest_message_items_omits_search_text(
