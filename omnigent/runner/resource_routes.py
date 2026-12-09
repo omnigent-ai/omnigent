@@ -137,10 +137,12 @@ class ResourceRoutes:
 
 
 def _server_tracking_fields(body: Mapping[str, Any]) -> dict[str, Any]:
-    """Read the server's vouching for a POST body's PR (see ``pr_resource.server_tracking``)."""
+    """Read what the server adds to a POST body: its vouching for the PR (see
+    ``pr_resource.server_tracking``) and the owner's expected account for a write."""
     return {
         "server_tracked": body.get("server_tracked"),
         "default_pr_url": body.get("default_pr_url"),
+        "expected_account": body.get("expected_account"),
     }
 
 
@@ -1637,15 +1639,19 @@ def register_resource_routes(
         *,
         server_tracked: object = False,
         default_pr_url: object = None,
+        expected_account: object = None,
         **kwargs: Any,
     ) -> JSONResponse:
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_resource, pr_resource
 
         root = await _github_workspace_root(session_id)
         function = getattr(pr_resource, operation)
 
         def call() -> dict[str, Any]:
-            with pr_resource.server_tracking(server_tracked, default_pr_url):
+            with (
+                pr_resource.server_tracking(server_tracked, default_pr_url),
+                github_resource.expected_account_scope(expected_account),
+            ):
                 return function(root, session_id=session_id, **kwargs)
 
         try:
@@ -2042,6 +2048,7 @@ def register_resource_routes(
         pr_url: str,
         name: str = "",
         server_tracked: bool = False,
+        expected_account: str = "",
     ) -> JSONResponse:
         # The server forwards the file's raw bytes, already capped at its size limit.
         return await _github_call(
@@ -2051,6 +2058,7 @@ def register_resource_routes(
             name=name,
             content=await request.body(),
             server_tracked=server_tracked,
+            expected_account=expected_account,
         )
 
     @app.get(

@@ -4978,11 +4978,14 @@ class HostProcess:
                 error="workspace directory does not exist on host",
             )
         params = {**(frame.params or {}), "session_id": frame.session_id}
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_resource, pr_resource
 
         try:
-            with pr_resource.server_tracking(
-                params.get("server_tracked"), params.get("default_pr_url")
+            with (
+                pr_resource.server_tracking(
+                    params.get("server_tracked"), params.get("default_pr_url")
+                ),
+                github_resource.expected_account_scope(params.get("expected_account")),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:

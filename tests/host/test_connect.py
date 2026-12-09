@@ -12564,6 +12564,47 @@ def test_github_label_ops_are_served_on_host(
     assert calls[1][-3:] == ["repos/example/one/issues/42/labels", "-f", "labels[]=bug"]
 
 
+def test_a_host_write_refuses_an_account_the_owners_client_didnt_show(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over the tunnel, with the runner offline, the server's expected account is checked too."""
+    from omnigent.host.frames import HostFsWriteFrame
+    from omnigent.runner import github_resource
+    from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _k: "octo")
+    calls: list[list[str]] = []
+
+    def gh(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        calls.append(argv)
+        return 0, "octo-token\n" if argv[:2] == ["auth", "token"] else "[]", ""
+
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    url = "https://github.com/example/one/pull/42"
+    SessionPrRegistry("session").record(
+        [PullRequestRef.from_url(url)], relationship="created", source="test"
+    )
+    host = _make_host_process()
+    try:
+        refused = host._handle_fs_write(
+            HostFsWriteFrame(
+                request_id="labels-update",
+                op="github_labels_update",
+                workspace=str(tmp_path),
+                session_id="session",
+                params={"pr_url": url, "add": ["bug"], "expected_account": "monacat"},
+            )
+        )
+    finally:
+        _cleanup_host(host)
+
+    assert refused.status == "error", refused
+    assert refused.error_status == 400
+    assert "now run as @octo" in (refused.error or "")
+    assert calls == []
+
+
 def test_github_commit_ops_are_served_on_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

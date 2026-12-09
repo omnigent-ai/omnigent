@@ -20,7 +20,7 @@ from connectrpc.errors import ConnectError
 from omnigent.api.workspace.v1alpha1 import workspace_pb2 as pb
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_pull_request_input import PullRequestRefused
-from omnigent.runner import github_lookup, github_search, pr_actions, pr_resource
+from omnigent.runner import github_lookup, github_resource, github_search, pr_actions, pr_resource
 from omnigent.runner.github_images import ImageRefused, PullRequestImage
 from omnigent.runner.pull_request_errors import (
     InvalidPullRequestInput,
@@ -39,11 +39,14 @@ class PullRequestCall:
         stores none of the session's PRs yet, so this host's own record decides.
     :param account_rights: Whether the server asked for the host account's rights in a
         review read, which it does only for the session's owner.
+    :param expected_account: The login the owner's client showed; a write as any other
+        account is refused. ``None`` when the server sent none, which checks nothing.
     """
 
     session_id: str
     vouch: PullRequestVouch | None = None
     account_rights: bool = False
+    expected_account: str | None = None
 
 
 # One pull request method: the reader, the call and the request, to the REST payload.
@@ -403,7 +406,8 @@ def _under_vouch(call: PullRequestCall, operation: Callable[[], _Result]) -> _Re
     vouch = call.vouch or PullRequestVouch()
     with pr_resource.server_tracking(vouch.server_tracked is True, vouch.default_pr_url):
         try:
-            return operation()
+            with github_resource.expected_account_scope(call.expected_account):
+                return operation()
         except ValueError as exc:
             raise _refusal(exc) from exc
 

@@ -152,6 +152,9 @@ async def test_capabilities_say_the_info_names_the_write_account_only_with_pull_
     assert "pull_request_account.write_account" in _capabilities(with_session)
     assert "pull_request_account.write_account" not in _capabilities(without)
     assert "pull_request_account.write_account" not in _capabilities(without_gh)
+    # A host that refuses a write as another account than the client's says so the same way.
+    assert "pull_request_account.expected_account" in _capabilities(with_session)
+    assert "pull_request_account.expected_account" not in _capabilities(without)
 
 
 async def test_the_host_refuses_a_pr_another_session_recorded(
@@ -1832,3 +1835,45 @@ async def test_the_servers_account_rights_reach_the_overview_an_account_change_a
 
     assert code is None, message
     assert owner_calls == [(function, str(tmp_path.resolve()), {**kwargs, "account_rights": True})]
+
+
+async def _refusal(frame: HostWorkspaceCallFrame) -> tuple[str | None, str | None]:
+    """The error code and reason a call ended with, or ``(None, None)``."""
+    async for reply in serve_tunnel_call(lambda ws: WorkspaceReader(Path(ws)), frame):
+        if reply.done:
+            return reply.error_code, reply.error_reason
+    raise AssertionError("the call never ended")
+
+
+@pytest.mark.parametrize(
+    ("expected", "code", "reason"),
+    [
+        (None, None, None),
+        ("saved-login", None, None),
+        ("SAVED-LOGIN", None, None),
+        ("another-login", "failed_precondition", "account_changed"),
+        ("-not-a-login", "invalid_argument", "invalid_input"),
+    ],
+    ids=["none-sent", "same", "same-any-case", "another", "not-a-login"],
+)
+async def test_a_write_checks_the_expected_account_the_server_sent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    expected: str | None,
+    code: str | None,
+    reason: str | None,
+) -> None:
+    """The host refuses a write whose account isn't the one the owner's client showed."""
+
+    def update_labels(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        # Where a write takes its account, it checks it against the call's expected one.
+        github_resource._check_expected_account("saved-login")
+        return {"object": "session.github.pr_labels", "labels": []}
+
+    monkeypatch.setattr(pr_resource, "update_pr_labels", update_labels)
+    request = pb.UpdateLabelsRequest(pr_url=_PR, add=["bug"]).SerializeToString()
+    frame = HostWorkspaceCallFrame(
+        "r1", str(tmp_path), "UpdateLabels", request, _SESSION, None, expected_account=expected
+    )
+
+    assert await _refusal(frame) == (code, reason)

@@ -162,6 +162,8 @@ class PullRequestRoute:
         host account's rights. The least trusted by default.
     :param read_only_code_hosts: Host patterns whose pull requests the server serves
         read-only; a change to one is refused before the host.
+    :param expected_account: The login the owner's client showed, sent with the owner's
+        writes only; ``None`` for anyone else, or a client that sent none.
     """
 
     session_id: str
@@ -169,6 +171,7 @@ class PullRequestRoute:
     overview: Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]
     viewer: PullRequestViewer = PullRequestViewer.VIEWER
     read_only_code_hosts: tuple[str, ...] = ()
+    expected_account: str | None = None
 
 
 class HostWorkspaceService(WorkspaceServiceMethods):
@@ -287,6 +290,8 @@ class HostWorkspaceService(WorkspaceServiceMethods):
             vouch=vouch,
             # The host sends its account's rights in a review read or overview only when asked.
             account_rights=shape is not None and owner,
+            # Only the server's own value reaches the host, and only on the owner's writes.
+            expected_account=route.expected_account if writes and owner else None,
             unconfirmed=_unconfirmed_change(method.name) if changes else None,
             timeout=_reply_timeout(method.name, changes=changes),
         )
@@ -314,6 +319,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         session_id: str | None = None,
         vouch: PullRequestVouch | None = None,
         account_rights: bool = False,
+        expected_account: str | None = None,
         unconfirmed: str | None = None,
         timeout: float = _REPLY_TIMEOUT_S,
     ) -> bytes:
@@ -325,6 +331,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                 session_id=session_id,
                 vouch=vouch,
                 account_rights=account_rights,
+                expected_account=expected_account,
                 unconfirmed=unconfirmed,
                 timeout=timeout,
             )
@@ -341,6 +348,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         session_id: str | None = None,
         vouch: PullRequestVouch | None = None,
         account_rights: bool = False,
+        expected_account: str | None = None,
         unconfirmed: str | None = None,
         timeout: float = _REPLY_TIMEOUT_S,
         cancel_when_abandoned: bool = False,
@@ -350,6 +358,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         :param session_id: The authorized session, sent on pull request calls only.
         :param vouch: The server's vouch for a pull request call's PR.
         :param account_rights: Whether to ask for the host account's rights in a review read.
+        :param expected_account: The login a pull request write must run as, if any.
         :param unconfirmed: For a change, the message when it may have been made but its
             answer was lost: once the frame is sent, a timeout is DEADLINE_EXCEEDED, and an
             UNAVAILABLE end, such as a dropped tunnel, or a host's INTERNAL is UNKNOWN.
@@ -375,6 +384,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                 session_id=session_id,
                 vouch=vouch,
                 account_rights=account_rights,
+                expected_account=expected_account,
             )
             frame = encode_host_frame(call)
             # A message over the tunnel's cap would close the host's whole connection. The

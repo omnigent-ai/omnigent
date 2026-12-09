@@ -36,6 +36,19 @@ class SandboxAccountError(PullRequestError):
         super().__init__(SANDBOX_ACCOUNT_MESSAGE)
 
 
+class AccountChangedError(PullRequestError):
+    """A write's account isn't the one the client showed; nothing was written."""
+
+    reason = "account_changed"
+
+    def __init__(self, login: str | None) -> None:
+        super().__init__(
+            f"This pull request's changes now run as @{login}. Check the account and try again."
+            if login
+            else "This pull request's account changed. Check the account and try again."
+        )
+
+
 class PullRequestChangedError(PullRequestError):
     """The pull request's head moved since the user saw it; nothing was written."""
 

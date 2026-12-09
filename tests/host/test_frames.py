@@ -3330,3 +3330,18 @@ def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., obj
 
     assert frames.CAP_CHROME_PROFILE_SETUP_FLOW in frames.HOST_CAPABILITIES
     assert frames.decode_host_frame(frames.encode_host_frame(frame)) == frame  # type: ignore[arg-type]
+
+
+def test_a_write_carries_the_owners_expected_account_and_an_older_frame_none() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    sent = HostWorkspaceCallFrame(
+        "r", "~/p", "MergePullRequest", b"", "conv_1", None, expected_account="mona-cat_octo"
+    )
+    assert decode_host_frame(encode_host_frame(sent)) == sent
+    unsent = HostWorkspaceCallFrame("r", "~/p", "MergePullRequest", b"", "conv_1")
+    assert "expected_account" not in json.loads(encode_host_frame(unsent))
+    older = {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
+    decoded = decode_host_frame(json.dumps(older))
+    assert isinstance(decoded, HostWorkspaceCallFrame)
+    assert decoded.expected_account is None

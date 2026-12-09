@@ -103,7 +103,8 @@ def pull_request_stack(root: str, reference: PullRequestRef) -> dict[str, Any]:
         # The workspace's chosen account, looked up once for the read and every list. With
         # none chosen, or its token unreadable, each call runs as gh's active account.
         token = github._pr_token(root, reference)
-        binding = github._bound_pr_token.set((reference.url, token))
+        # A read, so it binds no login: a write inside would check its own account.
+        binding = github._bound_pr_token.set((reference.url, token, None))
         try:
             current = github._pr_json(root, reference, _FIELDS)
             if current is None:

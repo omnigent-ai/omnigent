@@ -75,6 +75,7 @@ from urllib.parse import quote
 from omnigent import config as _config
 from omnigent.git_providers import EnvInstances, host_of
 from omnigent.git_providers.github import GitHubProvider
+from omnigent.github_login import looks_like_github_login
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_resource
@@ -92,6 +93,7 @@ from omnigent.runner.git_providers import (
     ReviewerRef,
     local_git,
 )
+from omnigent.runner.pull_request_errors import AccountChangedError, InvalidPullRequestInput
 from omnigent.runner.session_prs import PullRequestRef
 from omnigent.runtime.filesystem_registry import _git_timeout_seconds
 
@@ -107,10 +109,13 @@ _gh_deadline: ContextVar[float | None] = ContextVar("gh_deadline", default=None)
 # The host the current panel step's ``gh`` calls are for, set by the provider facet.
 _gh_target_host: ContextVar[str | None] = ContextVar("gh_target_host", default=None)
 _gh_timed_out: ContextVar[bool] = ContextVar("gh_timed_out", default=False)
-# The token one pull request action resolved up front, by the PR's URL (see _one_pr_account).
-_bound_pr_token: ContextVar[tuple[str, str | None] | None] = ContextVar(
+# The token one pull request action resolved up front, by the PR's URL, with the login it is
+# for when one was resolved (see _one_pr_account).
+_bound_pr_token: ContextVar[tuple[str, str | None, str | None] | None] = ContextVar(
     "bound_pr_token", default=None
 )
+# The login the client showed for this call's writes (see expected_account_scope).
+_expected_account: ContextVar[str | None] = ContextVar("expected_account", default=None)
 
 
 @dataclass
@@ -232,6 +237,35 @@ def gh_target_host_scope(host: str | None) -> Iterator[None]:
         yield
     finally:
         _gh_target_host.reset(token)
+
+
+@contextmanager
+def expected_account_scope(login: object) -> Iterator[None]:
+    """Refuse the block's pull request writes unless they run as *login*, the account the
+    client showed; ``None`` or ``""`` checks nothing, as for a client that sends none.
+
+    It never chooses an account or token: a write still runs as the saved or active one.
+
+    :raises InvalidPullRequestInput: When *login* isn't a GitHub login.
+    """
+    if login is None or login == "":
+        expected = None
+    elif isinstance(login, str) and looks_like_github_login(login):
+        expected = login
+    else:
+        raise InvalidPullRequestInput("Expected expected_account to be a GitHub login")
+    token = _expected_account.set(expected)
+    try:
+        yield
+    finally:
+        _expected_account.reset(token)
+
+
+def _check_expected_account(login: str | None) -> None:
+    """Refuse a write as *login* when the client showed another account."""
+    expected = _expected_account.get()
+    if expected is not None and (login is None or login.casefold() != expected.casefold()):
+        raise AccountChangedError(login)
 
 
 def _gh_invocation(argv: list[str], *, token: str | None, host: str | None) -> GhInvocation:
@@ -1659,20 +1693,79 @@ def _signed_out_account(login: str) -> str:
     )
 
 
+def _write_account(
+    root: str, reference: PullRequestRef, *, timed_out: str
+) -> tuple[str | None, str | None]:
+    """The login a write runs as and the token it runs with, refusing before the send.
+
+    The saved login is read once and its own token looked up, so a switch saved meanwhile
+    can't split them, and with no saved login gh's active account is read uncached and its
+    token bound, so gh can't choose another at write time. A sandbox's single identity runs
+    untokened. A call without the client's expected account keeps the older lookup, in which
+    gh's active account runs a write when no login is saved.
+
+    Call it inside the write's deadline scope.
+
+    :returns: ``(login, token)``; the login is ``None`` when none was resolved.
+    :raises AccountChangedError: When the client showed another account.
+    :raises ValueError: When the account's token or gh's listing can't be read.
+    """
+    if _expected_account.get() is None:
+        # Read the login before the lookup, so clearing it mid-write can't let this one through.
+        login = (
+            None if _in_sandbox() else _config.github_account_preference(_repo_argument(reference))
+        )
+        token = _pr_token(root, reference)
+        if _gh_timed_out.get():
+            raise ValueError(timed_out)
+        if login and token is None:
+            raise ValueError(_signed_out_account(login))
+        return login, token
+    if _in_sandbox():
+        login = _resolved_active_login(root, reference, timed_out=timed_out)
+        _check_expected_account(login)
+        return login, None
+    saved = _config.github_account_preference(_repo_argument(reference))
+    if saved:
+        _check_expected_account(saved)
+        token = _gh_auth_token(root, saved, reference.host)
+        if _gh_timed_out.get():
+            raise ValueError(timed_out)
+        if token is None:
+            raise ValueError(_signed_out_account(saved))
+        return saved, token
+    login = _resolved_active_login(root, reference, timed_out=timed_out)
+    _check_expected_account(login)
+    token = _gh_auth_token(root, login, reference.host)
+    if _gh_timed_out.get():
+        raise ValueError(timed_out)
+    if token is None:
+        raise ValueError(_ACTIVE_ACCOUNT_UNREADABLE)
+    return login, token
+
+
+def _resolved_active_login(root: str, reference: PullRequestRef, *, timed_out: str) -> str:
+    """gh's active login on the PR's host, read now, never from the cached listing."""
+    login = _active_login(root, reference.host)
+    if _gh_timed_out.get():
+        raise ValueError(timed_out)
+    if login is None:
+        raise ValueError(_ACTIVE_ACCOUNT_UNREADABLE)
+    return login
+
+
 def _write_token(root: str, reference: PullRequestRef, *, timed_out: str) -> str | None:
     """The token a write runs with; refuses before the send rather than run as another account.
 
-    Call it inside the write's deadline scope. Without the token of the login chosen for the
-    repository, ``gh`` would run as whichever account is active on the host.
+    Call it inside the write's deadline scope. Inside :func:`_one_pr_account`, the action's
+    bound token is used, checked against the client's expected account like any other.
     """
-    # Read the login before the lookup, so clearing it mid-write can't let this one through.
-    login = None if _in_sandbox() else _config.github_account_preference(_repo_argument(reference))
-    token = _pr_token(root, reference)
-    if _gh_timed_out.get():
-        raise ValueError(timed_out)
-    if login and token is None:
-        raise ValueError(_signed_out_account(login))
-    return token
+    bound = _bound_pr_token.get()
+    if bound is not None and bound[0] == reference.url:
+        if _expected_account.get() is not None:
+            _check_expected_account(bound[2])
+        return bound[1]
+    return _write_account(root, reference, timed_out=timed_out)[1]
 
 
 @contextmanager
@@ -1692,14 +1785,14 @@ def _one_pr_account(root: str, reference: PullRequestRef, *, timed_out: str) -> 
         return
     sandbox = _in_sandbox()
     with _gh_deadline_scope(time.monotonic() + _PR_EDIT_REQUEST_SECONDS):
-        token = _write_token(root, reference, timed_out=timed_out)
+        login, token = _write_account(root, reference, timed_out=timed_out)
         if token is None and not sandbox:
             token = _gh_active_token(root, reference.host)
             if _gh_timed_out.get():
                 raise ValueError(timed_out)
             if token is None:
                 raise ValueError(_ACTIVE_ACCOUNT_UNREADABLE)
-    binding = _bound_pr_token.set((reference.url, token))
+    binding = _bound_pr_token.set((reference.url, token, login))
     try:
         yield
     finally:
@@ -2720,16 +2813,14 @@ def _run_pr_merge(
         _host_args(root, reference)
         sandbox_login: str | None = None
         if account is None:
-            token = _pr_token(root, reference)
-            login = (
-                None
-                if _in_sandbox()
-                else _config.github_account_preference(_repo_argument(reference))
-            )
+            login, token = _write_account(root, reference, timed_out=timed_out)
         elif _in_sandbox():
+            _check_expected_account(account)
             token, login = None, None
             sandbox_login = _active_login(root, reference.host)
         else:
+            # A merge as a chosen account names it, so the client must have shown it.
+            _check_expected_account(account)
             token, login = _gh_auth_token(root, account, reference.host), account
         # Without the selected account's token gh would run as another account.
         if _gh_timed_out.get():

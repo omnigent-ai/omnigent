@@ -506,3 +506,39 @@ async def test_runner_routes_list_and_edit_the_selected_prs_labels(
     assert overlapping.status_code == 400
     assert "both added and removed" in overlapping.json()["detail"]
     assert [argv[:2] for argv in calls] == [["label", "list"], ["api", "--hostname"]]
+
+
+async def test_the_runner_route_refuses_a_label_edit_as_an_account_the_client_didnt_show(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+
+    def gh(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        calls.append(argv)
+        if argv[:2] == ["auth", "token"]:
+            return 0, "octo-token\n", ""
+        return 0, json.dumps([_label("bug", "D73A4A")]), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    monkeypatch.setattr(github._config, "github_account_preference", lambda _key: "octo")
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        refused = await client.post(
+            "/v1/sessions/session/resources/github/labels",
+            json={"pr_url": PR_URL, "add": ["bug"], "expected_account": "monacat"},
+        )
+        refused_calls = list(calls)
+        edited = await client.post(
+            "/v1/sessions/session/resources/github/labels",
+            json={"pr_url": PR_URL, "add": ["bug"], "expected_account": "Octo"},
+        )
+
+    assert refused.status_code == 400
+    assert "now run as @octo" in refused.json()["detail"]
+    assert refused_calls == []
+    assert edited.status_code == 200, edited.text

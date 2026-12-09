@@ -717,6 +717,7 @@ def _tunnel(
     vouch: Callable[[str], Any] = _no_vouch,
     read_only_code_hosts: tuple[str, ...] = (),
     overview: Callable[[dict[str, Any], float], Any] = _as_reported,
+    expected_account: str | None = None,
 ) -> _Tunnel:
     registry = HostRegistry()
     hello = HostHelloFrame(version="t", frame_protocol_version=1, name="ws")
@@ -740,6 +741,7 @@ def _tunnel(
             overview=overview,
             viewer=viewer,
             read_only_code_hosts=read_only_code_hosts,
+            expected_account=expected_account,
         ),
     )
     return _Tunnel(registry, host, service, sent)
@@ -2251,3 +2253,54 @@ async def test_anyone_elses_overview_has_the_servers_list_and_no_rights(
     [comment] = overview["pr"]["comments"]
     assert (comment["id"], comment["database_id"], comment["can_update"]) == ("IC_1", 501, False)
     assert overview["owner_only_changes"] is True
+
+
+@pytest.mark.parametrize(
+    ("method", "viewer", "sent"),
+    [
+        ("UpdateLabels", PullRequestViewer.OWNER, "mona-cat_octo"),
+        ("UpdateLabels", PullRequestViewer.EDITOR, None),
+        ("ListPullRequestFiles", PullRequestViewer.OWNER, None),
+        # Choosing the host's account changes nothing on the code host, so nothing is checked.
+        ("SetPullRequestAccount", PullRequestViewer.OWNER, None),
+    ],
+    ids=["owners-write", "editors-write", "owners-read", "account-choice"],
+)
+async def test_the_frame_carries_the_expected_account_on_the_owners_writes_alone(
+    tmp_path: Path, method: str, viewer: PullRequestViewer, sent: str | None
+) -> None:
+    """The value is the server's, from the owner's header; a request message can't carry it."""
+    tunnel = _tunnel(tmp_path, viewer=viewer, expected_account="mona-cat_octo")
+    request = {
+        "UpdateLabels": pb.UpdateLabelsRequest(pr_url=_PR, add=["bug"]),
+        "ListPullRequestFiles": pb.ListPullRequestFilesRequest(pr_url=_PR),
+        "SetPullRequestAccount": pb.SetPullRequestAccountRequest(pr_url=_PR, account="octocat"),
+    }[method]
+    call = asyncio.create_task(tunnel.call(method, request))
+    await tunnel.frame_sent()
+    call.cancel()
+
+    [frame] = tunnel.sent
+    assert frame.expected_account == sent
+
+
+async def test_the_route_sends_the_owners_expected_account_header_with_a_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the server's route to the host: the owner's header is the write's check."""
+    from omnigent.runner import github_resource
+
+    checked: list[str | None] = []
+
+    def update_labels(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        checked.append(github_resource._expected_account.get())
+        return {"object": "session.github.pr_labels", "labels": []}
+
+    monkeypatch.setattr(pr_resource, "update_pr_labels", update_labels)
+    client = _client(tmp_path, monkeypatch, _Store(_linked(_PR)))
+    request = pb.UpdateLabelsRequest(pr_url=_PR, add=["bug"])
+
+    await client.update_labels(request, headers={"X-Omnigent-Expected-Account": "mona-cat_octo"})
+    await client.update_labels(request)
+
+    assert checked == ["mona-cat_octo", None]

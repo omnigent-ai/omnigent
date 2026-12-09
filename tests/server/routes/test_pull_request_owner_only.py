@@ -187,14 +187,16 @@ class _RecordingHost:
         self.reads: list[str] = []
         self.writes: list[str] = []
         self.read_params: dict[str, dict[str, Any]] = {}
+        self.write_params: dict[str, dict[str, Any]] = {}
 
     async def read(self, *, op: str, session_id: str, **kwargs: Any) -> dict[str, Any]:
         self.reads.append(f"{session_id}:{op}")
         self.read_params[op] = kwargs.get("params") or {}
         return copy.deepcopy(_HOST_READS.get(op, {"object": "x"}))
 
-    async def write(self, *, op: str, session_id: str, **_kwargs: Any) -> dict[str, Any]:
+    async def write(self, *, op: str, session_id: str, **kwargs: Any) -> dict[str, Any]:
         self.writes.append(f"{session_id}:{op}")
+        self.write_params[op] = kwargs.get("params") or {}
         return {"object": "session.github.info", "available": True}
 
     @property
@@ -786,4 +788,73 @@ async def test_a_change_the_server_cant_place_off_a_read_only_host_is_refused(
 
     assert response.status_code == 403, response.text
     assert response.json()["error"]["message"] == READ_ONLY_CODE_HOST_MESSAGE
+    assert host.writes == []
+
+
+# The writes that run as the host's account, by how each reaches the host.
+_ACCOUNT_WRITES = [
+    (
+        "/resources/github/merge",
+        "github_merge",
+        {"json": {"pr_url": _PR, "merge_method": "squash"}},
+    ),
+    (
+        "/resources/github/labels",
+        "github_labels_update",
+        {"json": {"pr_url": _PR, "add": ["bug"]}},
+    ),
+    (
+        "/resources/github/attachments",
+        "github_attachment_upload",
+        {"data": {"pr_url": _PR}, "files": {"file": ("a.png", b"\x89PNG\r\n\x1a\n", "image/png")}},
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "op", "options"), _ACCOUNT_WRITES, ids=["merge", "labels", "upload"]
+)
+@pytest.mark.parametrize(
+    ("header", "sent"),
+    [("mona-cat_octo", "mona-cat_octo"), (None, None)],
+    ids=["header", "no-header"],
+)
+async def test_the_owner_s_write_carries_only_the_server_s_expected_account(
+    client: httpx.AsyncClient,
+    host: _RecordingHost,
+    path: str,
+    op: str,
+    options: dict[str, Any],
+    header: str | None,
+    sent: str | None,
+) -> None:
+    """The server sends the owner's header as the write's expected account. A value the
+    client put in the body never reaches the host, with the header or without it."""
+    body_key = "json" if "json" in options else "data"
+    options = {**options, body_key: {**options[body_key], "expected_account": "someone-else"}}
+    headers = {"X-Forwarded-Email": _OWNER}
+    if header is not None:
+        headers[routes_resources.EXPECTED_ACCOUNT_HEADER] = header
+
+    response = await client.request(
+        "POST", f"/v1/sessions/{_ROOT}{path}", headers=headers, **options
+    )
+
+    assert response.status_code == 200, response.text
+    assert host.write_params[op].get("expected_account") == sent
+
+
+@pytest.mark.asyncio
+async def test_an_expected_account_that_isnt_a_login_is_refused_before_the_host(
+    client: httpx.AsyncClient, host: _RecordingHost
+) -> None:
+    response = await client.request(
+        "POST",
+        f"/v1/sessions/{_ROOT}/resources/github/merge",
+        headers={"X-Forwarded-Email": _OWNER, routes_resources.EXPECTED_ACCOUNT_HEADER: "-x"},
+        json={"pr_url": _PR, "merge_method": "squash"},
+    )
+
+    assert response.status_code == 400, response.text
     assert host.writes == []

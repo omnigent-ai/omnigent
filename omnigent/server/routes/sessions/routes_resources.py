@@ -42,6 +42,7 @@ from omnigent.entities.session_resources import (
     session_resource_view_to_dict,
 )
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.github_login import looks_like_github_login
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.native.native_coding_agents import (
@@ -219,6 +220,9 @@ class _RunnerStreamResponse(StreamingResponse):
 # budget for all of its ``gh`` calls, so a slow edit that GitHub applied is not
 # reported as failed.
 _PR_EDIT_PROXY_TIMEOUT_S = 20.0
+# The login the caller's client showed for a pull request write; the host refuses the write
+# as any other account. Read only from an owner's request.
+EXPECTED_ACCOUNT_HEADER = "X-Omnigent-Expected-Account"
 # A terminal resource id as the runner builds it, checked before it goes into a runner path.
 _TERMINAL_RESOURCE_ID_RE = re.compile(r"terminal_[A-Za-z0-9_.-]{1,200}")
 # The shell route's answer when the session's runner is offline or unreachable.
@@ -250,6 +254,13 @@ _FAMILY_FILE_SCOPE_HEADERS = {
 # handler runs, so waiting here serializes only the in-memory materialize +
 # decode — the memory-heavy work — never the network transfer.
 _image_compression_gate: asyncio.Semaphore | None = None
+
+
+def _with_expected_account(params: dict[str, Any], expected: str | None) -> dict[str, Any]:
+    """*params* with ``expected_account`` set to the server's value, or dropped: a body or
+    form field from the client never reaches the host or runner."""
+    sent = {key: value for key, value in params.items() if key != "expected_account"}
+    return sent if expected is None else {**sent, "expected_account": expected}
 
 
 def _get_image_compression_gate() -> asyncio.Semaphore:
@@ -1341,6 +1352,23 @@ def register_resources_routes(
         if not await _caller_is_session_owner(conv, request):
             raise OmnigentError(OWNER_ONLY_CHANGES_MESSAGE, code=ErrorCode.FORBIDDEN)
 
+    def _expected_account(request: Request) -> str | None:
+        """The login the caller's client showed for a pull request write, from its header.
+
+        Only an owner's write is sent with it; the server never forwards one from the body.
+
+        :raises OmnigentError: INVALID_INPUT when the header isn't a GitHub login.
+        """
+        value = request.headers.get(EXPECTED_ACCOUNT_HEADER, "").strip()
+        if not value:
+            return None
+        if not looks_like_github_login(value):
+            raise OmnigentError(
+                f"Expected {EXPECTED_ACCOUNT_HEADER} to be a GitHub login",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        return value
+
     async def _pull_request_viewer(conv: Conversation, request: Request) -> PullRequestViewer:
         """Who reads the session's pull request info; the least trusted when unsure."""
         try:
@@ -1372,17 +1400,20 @@ def register_resources_routes(
         host_op: str,
         params: dict[str, Any],
         failure_detail: str,
+        expected_account: str | None,
         non_idempotent: bool = False,
     ) -> dict[str, Any]:
         """POST a PR edit to the runner, or to the host tunnel when the runner is offline.
 
         :param host_op: Host-side write op, e.g. ``"github_merge"``.
+        :param expected_account: The owner's client's shown login, from
+            :func:`_expected_account`; it replaces any the params carry.
         :param failure_detail: Error detail when the runner's refusal carries none.
         :param non_idempotent: Preserve uncertainty when the host loses a write result.
         :returns: The runner's or host's result.
         :raises HTTPException: With the runner's status and ``detail`` when it refuses.
         """
-        params = await _github_params(session_id, params)
+        params = _with_expected_account(await _github_params(session_id, params), expected_account)
         _refuse_read_only_write(params)
         try:
             status, result = await _proxy_post_to_runner(
@@ -3183,6 +3214,8 @@ def register_resources_routes(
                 ),
                 viewer=PullRequestViewer.OWNER if session_owner else PullRequestViewer.VIEWER,
                 read_only_code_hosts=read_only_patterns,
+                # Read only for the owner, whose writes alone the server sends.
+                expected_account=_expected_account(request) if session_owner else None,
             ),
             # Only GetCapabilities lists methods, and it needs the browse gate.
             callable_methods=callable_methods(
@@ -4550,6 +4583,7 @@ def register_resources_routes(
                 "remove": body.get("remove", []),
             },
             failure_detail="Cannot update labels",
+            expected_account=_expected_account(request),
         )
 
     @router.get(
@@ -4618,6 +4652,7 @@ def register_resources_routes(
                 "expected_head": body.get("expected_head"),
             },
             failure_detail="Cannot merge the pull request",
+            expected_account=_expected_account(request),
         )
 
     @router.post(
@@ -4657,6 +4692,7 @@ def register_resources_routes(
                 "account": account,
             },
             failure_detail="Cannot merge the pull request",
+            expected_account=_expected_account(request),
         )
 
     @router.post(
@@ -4688,6 +4724,7 @@ def register_resources_routes(
             host_op="github_disable_auto_merge",
             params={"pr_url": body["pr_url"]},
             failure_detail="Cannot disable auto-merge",
+            expected_account=_expected_account(request),
         )
 
     @router.get(
@@ -4756,6 +4793,7 @@ def register_resources_routes(
                 "remove": body.get("remove", []),
             },
             failure_detail="Cannot update reviewers",
+            expected_account=_expected_account(request),
         )
 
     @router.get("/sessions/{session_id}/resources/github/review-threads", response_model=None)
@@ -4844,6 +4882,7 @@ def register_resources_routes(
                 "anchor": body.get("anchor"),
             },
             failure_detail="Could not confirm comment posting. Check GitHub before retrying.",
+            expected_account=_expected_account(request),
         )
 
     @router.post(
@@ -4873,6 +4912,7 @@ def register_resources_routes(
             non_idempotent=True,
             params={"pr_url": body["pr_url"], "thread_id": thread_id, "body": body.get("body")},
             failure_detail="Could not confirm comment posting. Check GitHub before retrying.",
+            expected_account=_expected_account(request),
         )
 
     @router.post(
@@ -4895,6 +4935,7 @@ def register_resources_routes(
             non_idempotent=True,
             params={"pr_url": body["pr_url"], "body": body.get("body")},
             failure_detail="Could not confirm comment posting. Check GitHub before retrying.",
+            expected_account=_expected_account(request),
         )
 
     @router.post(
@@ -4930,6 +4971,7 @@ def register_resources_routes(
                 "body": body.get("body"),
             },
             failure_detail="Cannot update the pull request",
+            expected_account=_expected_account(request),
         )
 
     @router.post(
@@ -4963,7 +5005,9 @@ def register_resources_routes(
         _refuse_read_only_write({"pr_url": pr_url})
         content = await _read_upload_capped(file, _MAX_PR_ATTACHMENT_BYTES)
         name = file.filename or ""
-        tracking = await _github_params(session_id, {"pr_url": pr_url})
+        tracking = _with_expected_account(
+            await _github_params(session_id, {"pr_url": pr_url}), _expected_account(request)
+        )
         try:
             resp = await _post_attachment_to_runner(session_id, conv, name, content, tracking)
         except OmnigentError as exc:
