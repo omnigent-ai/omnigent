@@ -866,11 +866,15 @@ def _apply_provider_family(
             ),
         )
 
+    if family.auth is not None and harness_type != "codex":
+        raise HarnessConfigurationError(
+            "Structured Databricks gateway auth is supported only by brokered Codex."
+        )
     cfg = _UCODE_HARNESS_CONFIGS[harness_type]
     env[_HARNESS_GATEWAY_FLAG[harness_type]] = "true"
     env[cfg.base_url_key] = family.base_url
     env[cfg.host_key] = _origin_of(family.base_url)
-    if cfg.auth_key is not None:
+    if cfg.auth_key is not None and family.auth is None:
         env[cfg.auth_key] = _provider_auth_command(family)
     # Model precedence: spec model (already in env via _resolve_spec_model) >
     # provider ``models.default`` > catalog family default > fail loud.
@@ -1623,7 +1627,7 @@ def _apply_codex_provider_env(
         # default model_provider. (Gateway mode never reaches here: it resolves a
         # provider above, and the executor rejects a double pin.)
         env["HARNESS_CODEX_MODEL_PROVIDER"] = "openai"
-    _bind_codex_gateway_credential(env, spec)
+    _bind_codex_gateway_credential(env, spec, provider)
 
 
 def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
@@ -1636,8 +1640,16 @@ def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
     return locked
 
 
-def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None:
+def _bind_codex_gateway_credential(
+    env: dict[str, str], spec: AgentSpec, provider: ProviderEntry | None = None
+) -> None:
     """Use a host-bound placeholder for an explicitly brokered Codex gateway."""
+    from omnigent.inner.datamodel import (
+        CredentialProxyEntry,
+        CredentialProxySpec,
+        CredentialSourceSpec,
+    )
+
     locked = _codex_broker_gateway_enabled(spec)
     base_url = env.get("HARNESS_CODEX_GATEWAY_BASE_URL")
     sandbox = spec.os_env.sandbox if spec.os_env is not None else None
@@ -1647,6 +1659,63 @@ def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None
         if proxy is not None
         else []
     )
+    family = provider.family(OPENAI_FAMILY) if provider is not None else None
+    managed_auth = family.auth if family is not None else None
+    pending_managed_binding = False
+    if managed_auth is not None:
+        if not locked:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires executor.config.broker_gateway: true"
+            )
+        if sandbox is None:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires an active Codex sandbox"
+            )
+        parsed_managed = urlparse(base_url or "")
+        if not parsed_managed.hostname:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires a gateway URL"
+            )
+        expected_host = parsed_managed.hostname.lower()
+        conflicting_host_bindings = [
+            entry
+            for entry in (proxy.entries if proxy is not None else [])
+            if entry.host == expected_host and entry not in reserved_bindings
+        ]
+        if conflicting_host_bindings:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth conflicts with another credential_proxy "
+                "binding for the gateway host"
+            )
+        if reserved_bindings:
+            existing = reserved_bindings[0] if len(reserved_bindings) == 1 else None
+            if (
+                existing is None
+                or existing.host != expected_host
+                or existing.scheme != "bearer"
+                or existing.inject_env != [CODEX_GATEWAY_TOKEN_ENV]
+                or existing.source.kind != "databricks_profile"
+                or existing.source.databricks_profile != managed_auth.profile
+                or existing.source.workspace_host != managed_auth.workspace_host
+            ):
+                raise HarnessConfigurationError(
+                    "Databricks custom-gateway auth conflicts with the configured "
+                    "credential_proxy binding"
+                )
+            binding = existing
+        else:
+            binding = CredentialProxyEntry(
+                host=expected_host,
+                scheme="bearer",
+                source=CredentialSourceSpec(
+                    kind="databricks_profile",
+                    databricks_profile=managed_auth.profile,
+                    workspace_host=managed_auth.workspace_host,
+                ),
+                inject_env=[CODEX_GATEWAY_TOKEN_ENV],
+            )
+            pending_managed_binding = True
+        reserved_bindings = [binding]
     if not locked and not reserved_bindings:
         return
     if not base_url:
@@ -1697,8 +1766,13 @@ def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None
         or binding.host != host
         or binding.scheme != "bearer"
         or binding.inject_env != [CODEX_GATEWAY_TOKEN_ENV]
-        or binding.source.kind not in ("file", "unix_socket")
-        or binding.source.refresh_interval_seconds is None
+        or not (
+            (
+                binding.source.kind in ("file", "unix_socket")
+                and binding.source.refresh_interval_seconds is not None
+            )
+            or (binding.source.kind == "databricks_profile" and managed_auth is not None)
+        )
         or sandbox is None
         or sandbox.type not in ("linux_bwrap", "darwin_seatbelt")
         or len(model_rules) != 1
@@ -1711,9 +1785,16 @@ def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None
     ):
         raise HarnessConfigurationError(
             "Codex gateway credential_proxy requires one matching HTTPS bearer "
-            "renewable file/socket binding with env OMNIGENT_CODEX_GATEWAY_TOKEN "
+            "renewable file/socket binding or Databricks profile binding with env "
+            "OMNIGENT_CODEX_GATEWAY_TOKEN "
             "and the exact POST Responses egress rule",
         )
+    if pending_managed_binding:
+        assert sandbox is not None
+        if sandbox.credential_proxy is None:
+            sandbox.credential_proxy = CredentialProxySpec(entries=[binding])
+        else:
+            sandbox.credential_proxy.entries.append(binding)
     env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] = BROKERED_CODEX_AUTH_COMMAND
     env["HARNESS_CODEX_BROKERED_GATEWAY"] = "true"
     env["HARNESS_CODEX_ENABLE_WEB_SEARCH"] = "false"

@@ -49,6 +49,7 @@ import logging
 import os
 from dataclasses import dataclass, field, replace
 from typing import Literal
+from urllib.parse import urlparse
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
@@ -278,6 +279,14 @@ class ModelPricingConfig:
 
 
 @dataclass(frozen=True)
+class DatabricksGatewayAuth:
+    """Trusted Databricks credential source for a custom gateway."""
+
+    workspace_host: str
+    profile: str
+
+
+@dataclass(frozen=True)
 class FamilyConfig:
     """One provider family (``anthropic`` or ``openai``) for a harness surface.
 
@@ -331,6 +340,7 @@ class FamilyConfig:
     api_key: str | None = None
     api_key_ref: str | None = None
     auth_command: str | None = None
+    auth: DatabricksGatewayAuth | None = None
     wire_api: str | None = None
     models: dict[str, str] = field(default_factory=dict)
     pricing: ModelPricingConfig | None = None
@@ -688,25 +698,31 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
             code=ErrorCode.INVALID_INPUT,
         )
 
-    # Exactly one of {api_key, api_key_ref, auth_command} must be set.
+    # Exactly one credential source must be set.
     api_key_raw = raw.get("api_key")
     api_key_ref_raw = raw.get("api_key_ref")
     auth_command_raw = raw.get("auth_command")
+    auth_raw = raw.get("auth")
     present = [
         ("api_key", api_key_raw),
         ("api_key_ref", api_key_ref_raw),
         ("auth_command", auth_command_raw),
+        ("auth", auth_raw),
     ]
-    set_names = [n for n, v in present if isinstance(v, str) and v]
+    set_names = [
+        name
+        for name, value in present
+        if (isinstance(value, str) and value) or (name == "auth" and value is not None)
+    ]
     if len(set_names) > 1:
         raise OmnigentError(
-            f"{prefix} must set exactly one of 'api_key', 'api_key_ref', or "
-            f"'auth_command', not multiple ({', '.join(set_names)}).",
+            f"{prefix} must set exactly one of 'api_key', 'api_key_ref', "
+            f"'auth_command', or 'auth', not multiple ({', '.join(set_names)}).",
             code=ErrorCode.INVALID_INPUT,
         )
     if not set_names:
         raise OmnigentError(
-            f"{prefix} requires one of 'api_key', 'api_key_ref', or 'auth_command'.",
+            f"{prefix} requires one of 'api_key', 'api_key_ref', 'auth_command', or 'auth'.",
             code=ErrorCode.INVALID_INPUT,
         )
 
@@ -726,6 +742,54 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
     auth_command = (
         auth_command_raw if isinstance(auth_command_raw, str) and auth_command_raw else None
     )
+    auth: DatabricksGatewayAuth | None = None
+    if auth_raw is not None:
+        if family_name != OPENAI_FAMILY or not isinstance(auth_raw, dict):
+            raise OmnigentError(
+                f"{prefix}.auth is supported only as a mapping on an 'openai' family.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        unknown = set(auth_raw) - {"type", "workspace_host", "profile"}
+        if unknown:
+            raise OmnigentError(
+                f"{prefix}.auth has unknown fields: {', '.join(sorted(map(str, unknown)))}.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        auth_type = auth_raw.get("type")
+        workspace_host = auth_raw.get("workspace_host")
+        profile = auth_raw.get("profile")
+        parsed_workspace = urlparse(workspace_host) if isinstance(workspace_host, str) else None
+        if auth_type != "databricks":
+            raise OmnigentError(
+                f"{prefix}.auth.type must be 'databricks'.", code=ErrorCode.INVALID_INPUT
+            )
+        try:
+            valid_workspace = (
+                parsed_workspace is not None
+                and parsed_workspace.scheme.lower() == "https"
+                and bool(parsed_workspace.hostname)
+                and parsed_workspace.username is None
+                and parsed_workspace.port in (None, 443)
+                and parsed_workspace.path in ("", "/")
+                and not parsed_workspace.query
+                and not parsed_workspace.fragment
+            )
+        except ValueError:
+            valid_workspace = False
+        if not valid_workspace:
+            raise OmnigentError(
+                f"{prefix}.auth.workspace_host must be an HTTPS workspace origin.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        assert isinstance(workspace_host, str)
+        if not isinstance(profile, str) or not profile.strip():
+            raise OmnigentError(
+                f"{prefix}.auth.profile must be a non-empty string.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        auth = DatabricksGatewayAuth(
+            workspace_host=workspace_host.rstrip("/"), profile=profile.strip()
+        )
 
     wire_api_raw = raw.get("wire_api")
     wire_api: str | None = None
@@ -806,6 +870,7 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
         api_key=api_key,
         api_key_ref=api_key_ref,
         auth_command=auth_command,
+        auth=auth,
         wire_api=wire_api,
         models=models,
         pricing=pricing,
@@ -1060,6 +1125,11 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
         raise OmnigentError(
             f"provider {name!r} (kind {kind!r}) configures no "
             "'anthropic', 'openai', or 'gemini' family.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if kind != GATEWAY_KIND and any(family.auth is not None for family in families.values()):
+        raise OmnigentError(
+            f"provider {name!r}: structured Databricks auth requires kind 'gateway'.",
             code=ErrorCode.INVALID_INPUT,
         )
     served_for_default = set(families)
@@ -1519,6 +1589,8 @@ def _source_descriptor(family: FamilyConfig) -> str:
         return family.api_key_ref
     if family.auth_command is not None:
         return f"auth_command: {family.auth_command}"
+    if family.auth is not None:
+        return f"Databricks profile: {family.auth.profile}"
     raise OmnigentError(
         "provider family has no credential source.",
         code=ErrorCode.INVALID_INPUT,

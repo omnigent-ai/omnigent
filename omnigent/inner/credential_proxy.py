@@ -59,10 +59,61 @@ CODEX_GATEWAY_TOKEN_ENV = "OMNIGENT_CODEX_GATEWAY_TOKEN"
 _COMMAND_SOURCE_TIMEOUT_SECONDS = 30
 _BROKER_SOURCE_TIMEOUT_SECONDS = 5
 _MAX_BROKER_TOKEN_BYTES = 65536
+_DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
+    {
+        "ARM_CLIENT_ID",
+        "ARM_CLIENT_SECRET",
+        "ARM_ENVIRONMENT",
+        "ARM_TENANT_ID",
+        "ARM_USE_MSI",
+        "DATABRICKS_ACCOUNT_ID",
+        "DATABRICKS_AUTH_TYPE",
+        "DATABRICKS_AZURE_RESOURCE_ID",
+        "DATABRICKS_CLI_PATH",
+        "DATABRICKS_CLIENT_ID",
+        "DATABRICKS_CLIENT_SECRET",
+        "DATABRICKS_CLOUD",
+        "DATABRICKS_CONFIG_FILE",
+        "DATABRICKS_CONFIG_PROFILE",
+        "DATABRICKS_DISCOVERY_URL",
+        "DATABRICKS_GOOGLE_SERVICE_ACCOUNT",
+        "DATABRICKS_HOST",
+        "DATABRICKS_METADATA_SERVICE_URL",
+        "DATABRICKS_OIDC_TOKEN_ENV",
+        "DATABRICKS_OIDC_TOKEN_FILE",
+        "DATABRICKS_OIDC_TOKEN_FILEPATH",
+        "DATABRICKS_PASSWORD",
+        "DATABRICKS_TOKEN",
+        "DATABRICKS_TOKEN_AUDIENCE",
+        "DATABRICKS_USERNAME",
+        "DATABRICKS_WORKSPACE_ID",
+        "GOOGLE_CREDENTIALS",
+    }
+)
 
 
 class CredentialSourceUnavailable(ValueError):
     """A credential source could not supply the requested token."""
+
+
+def _https_origin_key(value: str) -> tuple[str, str, int]:
+    """Return a canonical HTTPS origin key, rejecting non-origin URLs."""
+    parsed = urlsplit(value)
+    try:
+        port = parsed.port or 443
+    except ValueError as error:
+        raise ValueError("Databricks workspace host has an invalid port") from error
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or port != 443
+        or parsed.username is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Databricks workspace host must be an HTTPS origin")
+    return ("https", parsed.hostname.lower(), 443)
 
 
 class _BrokerSocket(socket.socket):
@@ -147,6 +198,8 @@ class CredentialRewriteRule:
         if self.secret_provider is not None:
             try:
                 return self.secret_provider()
+            except CredentialSourceUnavailable:
+                raise
             except Exception as error:
                 raise CredentialSourceUnavailable("Credential source unavailable") from error
         if self.real_secret is not None:
@@ -208,6 +261,7 @@ def prepare_credential_proxy_runtime(
     parent_env: dict[str, str],
     sandbox: SandboxPolicy | None = None,
     cwd: Path | None = None,
+    allow_managed_codex_gateway: bool = False,
 ) -> CredentialProxyRuntime:
     """
     Resolve secrets, mint placeholders, and build the proxy rewrite rules.
@@ -225,6 +279,8 @@ def prepare_credential_proxy_runtime(
         filesystem directly.
     :param sandbox: Effective sandbox policy, required for renewable and socket sources.
     :param cwd: Sandbox workspace, including when it is mounted read-only.
+    :param allow_managed_codex_gateway: Permit the host-created Databricks profile
+        source reserved for the locked Codex gateway path.
     :returns: A :class:`CredentialProxyRuntime` with helper env updates
         (only for ``inject_env`` entries) and the proxy rewrite rules.
     :raises ValueError: If any configured source cannot be resolved to a
@@ -241,7 +297,64 @@ def prepare_credential_proxy_runtime(
     providers: dict[int, RefreshingSecretProvider] = {}
     for entry in spec.entries:
         secret_provider: Callable[[], str] | None = None
-        if entry.source.refresh_interval_seconds is not None:
+        if entry.source.kind == "databricks_profile":
+            source = entry.source
+            if (
+                not allow_managed_codex_gateway
+                or entry.scheme != "bearer"
+                or entry.inject_env != [CODEX_GATEWAY_TOKEN_ENV]
+            ):
+                raise ValueError(
+                    "databricks_profile sources are reserved for the managed Codex gateway"
+                )
+            if not source.databricks_profile or not source.workspace_host:
+                raise ValueError(
+                    "credential_proxy databricks_profile source requires profile and "
+                    "workspace_host"
+                )
+            ambient_overrides = sorted(
+                name for name in _DATABRICKS_AMBIENT_AUTH_ENV if os.environ.get(name)
+            )
+            if ambient_overrides:
+                raise OmnigentError(
+                    "Databricks profile authentication rejects ambient credential overrides: "
+                    + ", ".join(ambient_overrides),
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            databricks_provider = DatabricksProfileTokenProvider(source.databricks_profile)
+            configured_workspace = source.workspace_host.rstrip("/")
+            try:
+                workspace_matches = _https_origin_key(
+                    databricks_provider.workspace_url
+                ) == _https_origin_key(configured_workspace)
+            except ValueError as error:
+                raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
+            if not workspace_matches:
+                raise OmnigentError(
+                    f"Databricks profile {source.databricks_profile!r} resolves to "
+                    f"{databricks_provider.workspace_url!r}, not configured workspace "
+                    f"{configured_workspace!r}.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            profile = source.databricks_profile
+
+            def resolve_databricks_profile(
+                provider: DatabricksProfileTokenProvider = databricks_provider,
+                selected_profile: str = profile,
+            ) -> str:
+                try:
+                    return provider.resolve()
+                except Exception as error:
+                    raise CredentialSourceUnavailable(
+                        f"Databricks profile {selected_profile!r} could not refresh "
+                        "authentication; "
+                        "run `databricks auth login --profile "
+                        f"{selected_profile}` and retry."
+                    ) from error
+
+            secret_provider = resolve_databricks_profile
+            real_secret = None
+        elif entry.source.refresh_interval_seconds is not None:
             source_id = id(entry.source)
             provider = providers.get(source_id)
             if provider is None:

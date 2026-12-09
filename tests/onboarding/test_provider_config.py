@@ -552,6 +552,71 @@ def test_auth_command_still_valid_for_non_gemini_families() -> None:
     assert key_entry.families[OPENAI_FAMILY].auth_command == "mint-tok"
 
 
+def test_gateway_databricks_auth_is_structured_and_exclusive() -> None:
+    family = {
+        "base_url": "https://gateway.example.com/cyber/v1",
+        "auth": {
+            "type": "databricks",
+            "workspace_host": "https://workspace.example.com",
+            "profile": "security-profile",
+        },
+    }
+    entry = load_providers({"providers": {"cyber": {"kind": "gateway", "openai": family}}})[
+        "cyber"
+    ]
+
+    auth = entry.family(OPENAI_FAMILY).auth
+    assert auth is not None
+    assert auth.workspace_host == "https://workspace.example.com"
+    assert auth.profile == "security-profile"
+
+    from omnigent.onboarding.provider_config import describe_active_credential
+
+    credential = describe_active_credential(
+        {"providers": {"cyber": {"kind": "gateway", "default": "openai", "openai": family}}},
+        "codex",
+    )
+    assert credential is not None
+    assert credential.source == "Databricks profile: security-profile"
+
+    for conflicting_field in ("api_key", "api_key_ref", "auth_command"):
+        conflicting = dict(family)
+        conflicting[conflicting_field] = "secret"
+        with pytest.raises(OmnigentError, match="must set exactly one"):
+            load_providers({"providers": {"cyber": {"kind": "gateway", "openai": conflicting}}})
+
+    for kind in ("key", "local"):
+        with pytest.raises(OmnigentError, match="requires kind 'gateway'"):
+            load_providers({"providers": {"cyber": {"kind": kind, "openai": family}}})
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"type": "other", "workspace_host": "https://workspace.example.com", "profile": "p"},
+        {"type": "databricks", "workspace_host": "http://workspace.example.com", "profile": "p"},
+        {
+            "type": "databricks",
+            "workspace_host": "https://workspace.example.com/path",
+            "profile": "p",
+        },
+        {"type": "databricks", "workspace_host": "https://workspace.example.com", "profile": ""},
+    ],
+)
+def test_gateway_databricks_auth_rejects_untrusted_shapes(auth: dict[str, str]) -> None:
+    with pytest.raises(OmnigentError):
+        load_providers(
+            {
+                "providers": {
+                    "cyber": {
+                        "kind": "gateway",
+                        "openai": {"base_url": "https://gateway.example.com/v1", "auth": auth},
+                    }
+                }
+            }
+        )
+
+
 def test_key_with_gemini_block_still_serves_gemini() -> None:
     """A ``key`` provider with a ``gemini:`` block DOES report the Gemini surface.
 
