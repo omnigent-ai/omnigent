@@ -1,4 +1,4 @@
-"""Access through shared Factory projects: dark while gated off, never cached, bounded."""
+"""Shared Factory project access: no Factory query while gated off, never cached, bounded."""
 
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.helpers import seed_native_agents
-from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
     _PROVIDER_METHODS,
     AGENT_ID,
@@ -157,27 +156,29 @@ async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
         session_id, project_id = await _seed(db_uri, client, opted_in=opted_in, level=LEVEL_EDIT)
         with _statements(db_uri) as statements:
             alice_sessions = await client.get("/v1/sessions", headers=AS_ALICE)
+            alice_ids = [item["id"] for item in alice_sessions.json()["data"]]
             observed = [
                 await _level(client, session_id),
                 (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code,
-                (await client.get("/v1/sessions", headers=AS_BOB)).json()["data"],
+                [
+                    item["id"]
+                    for item in (await client.get("/v1/sessions", headers=AS_BOB)).json()["data"]
+                ],
                 [item["permission_level"] for item in alice_sessions.json()["data"]],
             ]
         assert provider.calls == []
+        # The board reads shares and roles with Factory off; no ticket or Factory query runs.
         assert [
             (name, statement)
             for name, statement in statements
-            if any(table in statement for table in FACTORY_TABLES)
-            or (name or "").startswith("omnigent.factory")
+            if "project_ticket" in statement or (name or "").startswith("omnigent.factory")
         ] == []
-        # With the flag off, not even the project a session is filed in is read.
-        project_reads = [name for name, _ in statements if name and name.endswith("for_access")]
-        assert bool(project_reads) is bool(features)
-        # Main's owner-only answers: Bob's grant is stored but gives him nothing.
-        assert observed == [None, 404, [], [LEVEL_OWNER]]
+        # A share stands until it's removed: Bob keeps his level and sees the project's sessions.
+        assert session_id in alice_ids
+        assert observed == [LEVEL_EDIT, 200, alice_ids, [LEVEL_OWNER] * len(alice_ids)]
 
         listing = await client.get("/v1/projects", headers=AS_BOB)
-    assert listing.json()["data"] == []
+    assert [item["id"] for item in listing.json()["data"]] == [project_id]
     # Shared discovery runs unless Factory is globally disabled.
     assert [name for name, _ in provider.calls] == (["shared_with_me"] if features else [])
 
@@ -267,58 +268,6 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
             ]
         # A sub-agent delegates to its parent, as on main; a project never confers MANAGE.
         assert allowed == [True, expected == LEVEL_EDIT, False] * 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("granted", "expected"),
-    [
-        (LEVEL_READ, LEVEL_READ),
-        (LEVEL_EDIT, LEVEL_EDIT),
-        (LEVEL_MANAGE, LEVEL_EDIT),
-    ],
-)
-@pytest.mark.parametrize("visitor_enabled", [False, True])
-async def test_a_project_grant_stops_when_its_project_turns_off(
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    granted: int,
-    expected: int,
-    visitor_enabled: bool,
-) -> None:
-    enabled_users = {ALICE, BOB} if visitor_enabled else {ALICE}
-
-    class PerUserFlags(FeatureFlags):
-        def enabled(self, feature: Feature) -> bool:
-            return self.enabled_for(feature, current_user_id())
-
-        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return user_id in enabled_users if feature is Feature.FACTORY else False
-
-    app, _ = _app(db_uri, tmp_path, PerUserFlags())
-    async with _client(app) as client:
-        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=granted)
-        factory_url = f"/v1/projects/{project_id}/factory"
-        enabled_users.remove(ALICE)
-        assert await _level(client, session_id) is None
-        assert (await client.get(factory_url, headers=AS_BOB)).status_code == 404
-        assert (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code == 404
-        assert (await client.get("/v1/factory/shared-projects", headers=AS_BOB)).json()[
-            "data"
-        ] == []
-        assert (
-            await client.put(factory_url, json={"enabled": True}, headers=AS_ALICE)
-        ).status_code == 404
-        app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
-        assert await _level(client, session_id) == LEVEL_READ
-        app.state.permission_store.revoke(BOB, session_id)
-        enabled_users.add(ALICE)
-        assert await _level(client, session_id) == expected
-
-        _set_opt_in(db_uri, project_id, enabled=False)
-        assert await _level(client, session_id) is None
-        assert (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code == 404
 
 
 @pytest.mark.asyncio

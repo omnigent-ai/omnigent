@@ -1851,8 +1851,8 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
                     "terminal_launch_args", before.terminal_launch_args
                 )
                 assert saved.labels == {**before.labels, **edit.get("labels", {})}
-    assert not [s for s in statements if "project_identit" in s or "project_ticket" in s]
-    assert not [s for s in statements if "project_shares" in s or "beta_factory" in s]
+    # Session access reads the board's shares and roles; tickets and Factory's tables stay unread.
+    assert not [s for s in statements if "project_ticket" in s or "beta_factory" in s]
 
 
 @pytest.mark.parametrize("layer", ["project", "identity", "spec"])

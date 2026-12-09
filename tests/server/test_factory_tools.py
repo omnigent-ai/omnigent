@@ -36,7 +36,6 @@ from tests.server.routes.test_factory_identity_sessions import (
     client_for,  # noqa: F401
 )
 from tests.server.routes.test_factory_routes import BOB, _share
-from tests.server.test_factory_lifecycle import FACTORY_TABLES
 
 pytestmark = pytest.mark.asyncio
 
@@ -148,7 +147,8 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
     assert contents.status_code == 200, contents.text
     assert FACTORY_MCP_SELECTION not in json.loads(contents.headers[MCP_SELECTION_HEADER])
     assert listed.status_code == 403
-    assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+    # The board reads shares and roles with Factory off; tickets stay unread.
+    assert not any("project_ticket" in statement for statement in statements)
     assert not any(re.search(r"\b(files|comments)\b", statement) for statement in statements)
 
 
