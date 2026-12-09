@@ -450,7 +450,8 @@ def test_files_menu_copies_the_path_and_a_link_to_the_file(
 def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
-    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen.
+    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen,
+    in a file tab that starts without the Files tree.
 
     Settings stay as shipped, so the strip takes its pinned pages as the link opens; the
     linked file keeps the selection.
@@ -484,6 +485,11 @@ def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     file_tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(_FILE)}"))
     expect(file_tab).to_have_attribute("aria-selected", "true")
     expect(viewer).to_contain_text("Say goodbye too")
+    # A file opened on its own shows without the Files tree, until the toolbar docks it.
+    tree_header = sidebar.get_by_test_id("files-page-tree-header")
+    expect(tree_header).to_have_count(0)
+    sidebar.get_by_role("button", name="Show Files tree", exact=True).click()
+    expect(tree_header).to_be_visible(timeout=15_000)
 
 
 def test_tabs_sidebar_shell_tab_connects_then_shows_its_terminal(
