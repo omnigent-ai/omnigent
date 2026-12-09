@@ -969,12 +969,10 @@ _ADDS_A_GUIDE = {
 }
 
 
-@pytest.mark.parametrize("color_scheme", ["light", "dark"])
 def test_an_added_markdown_files_rich_diff_shows_the_whole_file(
-    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+    page: Page, built_spa: None, tmp_path: Path
 ) -> None:
     """A file the PR adds shows as a rich diff from its patch, which holds all of it."""
-    page.emulate_media(color_scheme=color_scheme)
     with _pull_request_stack(tmp_path, revisions=_ADDS_A_GUIDE) as session:
         sidebar = _open_pull_request_list(page, session)
         row = _row_in_group(sidebar, "Open")
@@ -992,11 +990,14 @@ def test_an_added_markdown_files_rich_diff_shows_the_whole_file(
         expect(preview.get_by_text("Strip the input before splitting it.")).to_be_visible()
         expect(sidebar.get_by_text("Couldn't load this file's full text")).to_have_count(0)
         expect(sidebar.get_by_role("button", name=re.compile(r"^Retry loading"))).to_have_count(0)
-        page.screenshot(
-            path=str(tmp_path / f"added-markdown-rich-diff-{color_scheme}.png"),
-            animations="disabled",
-        )
-        # The file's text came from its patch: no read of the file's contents was needed.
+        page.screenshot(path=str(tmp_path / "added-markdown-rich-diff.png"), animations="disabled")
+        # The file's text came from its patch: the host never read the PR's revisions for it.
+        reads = [call["args"] for call in gh_calls(session.gh_binary)]
+        assert not [
+            args
+            for args in reads
+            if any("/compare/" in arg or "/contents/" in arg for arg in args)
+        ]
         _assert_no_gh_call_failed(session.gh_binary)
 
 

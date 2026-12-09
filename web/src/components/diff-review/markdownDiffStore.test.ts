@@ -197,14 +197,23 @@ describe("MarkdownDiffStore", () => {
   });
 
   it.each([
-    ["an added", "new", { before: null, after: "# Title\n\nBody.\n" }],
-    ["a deleted", "deleted", { before: "# Title\n\nBody.\n", after: null }],
+    ["an added file", "new", true, { before: null, after: "# Title\n\nBody.\n" }],
+    ["a deleted file", "deleted", true, { before: "# Title\n\nBody.\n", after: null }],
+    [
+      "an added file in a review that can't load full text",
+      "new",
+      false,
+      { before: null, after: "# Title\n\nBody.\n" },
+    ],
   ] as const)(
-    "previews %s file from its patch, which holds the whole file, without loading it",
-    async (_name, change, text) => {
+    "previews %s from its patch, which holds the whole file, without loading it",
+    async (_name, change, withLoader, text) => {
       const { computer, calls } = manualComputer();
       const loadFullText = vi.fn().mockRejectedValue(new Error("no such file at the base"));
-      const store = new MarkdownDiffStore({ computer, loadFullText });
+      const store = new MarkdownDiffStore({
+        computer,
+        ...(withLoader ? { loadFullText } : {}),
+      });
       const fileDiff = wholeFilePatch(change, ["# Title", "", "Body."]);
       expect(fileDiff.isPartial).toBe(true);
       store.request(PATH, fileDiff);
