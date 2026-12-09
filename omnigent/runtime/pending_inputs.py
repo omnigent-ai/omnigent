@@ -113,7 +113,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -238,8 +238,10 @@ class DrainedInput:
         hidden and settles quietly as an uncertain entry.
     :param uncertain: Whether a positional drain may already have mirrored
         this entry. Restore must preserve that evidence even after eviction.
-    :param queued_behind_turn: Whether the agent may have been busy when this
+    :param sent_while_idle: Whether the agent was known to be idle when this
         entry was sent; see :func:`_is_command_entry`. Unknown counts as busy.
+    :param earlier_pending_ids: Ids of the entries still queued ahead of this
+        one when it was sent, any of which may have started a turn first.
     """
 
     pending_id: str
@@ -258,7 +260,8 @@ class DrainedInput:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     uncertain: bool = False
-    queued_behind_turn: bool = True
+    sent_while_idle: bool = False
+    earlier_pending_ids: tuple[str, ...] = ()
     created_at: float | None = None
     retired: bool = False
 
@@ -323,9 +326,10 @@ class _Entry:
         pending, is left out of the snapshot, and a later match that jumps over
         it must not call it undelivered. A mirror of its own text still drains
         it normally: the agent did record it.
-    :param queued_behind_turn: ``True`` unless :func:`record` knew the agent was
-        idle and no earlier entry would start a turn ahead of this one. Claude
-        holds a ``/`` command sent behind a turn until that turn ends.
+    :param sent_while_idle: ``True`` when :func:`record` knew the agent was idle.
+    :param earlier_pending_ids: Ids of the entries still queued ahead of this
+        one at record time. Claude holds a ``/`` command behind any turn one of
+        them starts, so only their loss shows the command ran at once.
     """
 
     pending_id: str
@@ -347,7 +351,8 @@ class _Entry:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
-    queued_behind_turn: bool = True
+    sent_while_idle: bool = False
+    earlier_pending_ids: tuple[str, ...] = ()
     retired: bool = False
     delivery_held_at: float | None = None
 
@@ -456,7 +461,7 @@ def record(
         send one.
     :param agent_idle: The session's agent was known to be idle when the
         message was sent, so a ``/`` command is not held behind a turn unless
-        an earlier queued entry starts one first; see :func:`_is_command_entry`.
+        an earlier queued entry starts one; see :func:`_is_command_entry`.
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run, kept so the committed item carries it. A malformed
         one is dropped, as on a stored message.
@@ -478,13 +483,6 @@ def record(
                     return existing.pending_id
         pending_id = make_pending_id(conversation_id, stable_id)
         entries = _pending.setdefault(conversation_id, {})
-        # An earlier prompt still queued starts a turn ahead of this message even
-        # before the idle status catches up.
-        queued_behind_turn = not agent_idle or any(
-            not earlier.interrupted
-            and (earlier.queued_behind_turn or not is_slash_command(earlier.content))
-            for earlier in entries.values()
-        )
         entry = _Entry(
             pending_id=pending_id,
             content=copy.deepcopy(content),
@@ -493,7 +491,12 @@ def record(
             origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
-            queued_behind_turn=queued_behind_turn,
+            sent_while_idle=agent_idle,
+            earlier_pending_ids=tuple(
+                earlier_id
+                for earlier_id, earlier in _active_entries(entries, _now())
+                if not earlier.interrupted
+            ),
         )
         entries[pending_id] = entry
         _evict_beyond_cap(entries)
@@ -926,7 +929,8 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         reason_code=drained.reason_code,
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
-        queued_behind_turn=drained.queued_behind_turn,
+        sent_while_idle=drained.sent_while_idle,
+        earlier_pending_ids=drained.earlier_pending_ids,
         created_at=(
             drained.created_at
             if _shell_command_text(drained.content) and drained.created_at is not None
@@ -997,7 +1001,7 @@ def resolve_matching_text(
     :param claude_commands: The session runs Claude Code, so its own commands
         (``!`` shell commands and bare exit words) are not known lost either
         when a later match jumps over them, and a ``/`` command is only when
-        it was queued behind a turn; see :func:`_is_command_entry`.
+        no turn could have been running ahead of it; see :func:`_is_command_entry`.
     :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
         without changing normal queue consumption. This is checked under the queue lock.
     :param hold: Keep the matched and skipped entries in place, marked held,
@@ -1090,15 +1094,17 @@ def resolve_matching_text(
         # An entry a positional drain may have settled, or that the person
         # cancelled with Stop, is drained without an undelivered record.
         lost: list[DrainedInput] = []
+        lost_ids: set[str] = set()
         uncertain: list[DrainedInput] = []
-        for _pending_id, entry in skipped_entries:
+        for pending_id, entry in skipped_entries:
             if (
                 entry.uncertain
                 or entry.interrupted
-                or _is_command_entry(entry, claude_commands=claude_commands)
+                or _is_command_entry(entry, claude_commands=claude_commands, lost_ids=lost_ids)
             ):
                 uncertain.append(_drained_input(entry))
             else:
+                lost_ids.add(pending_id)
                 lost.append(_drained_input(entry))
         return MatchedDrain(
             matched=_drained_input(matched_entry),
@@ -1193,7 +1199,8 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         reason_code=entry.reason_code,
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
-        queued_behind_turn=entry.queued_behind_turn,
+        sent_while_idle=entry.sent_while_idle,
+        earlier_pending_ids=entry.earlier_pending_ids,
         created_at=entry.created_at,
         retired=entry.retired,
     )
@@ -1261,7 +1268,9 @@ def _collapse_whitespace(text: str) -> str:
     return " ".join(text.split())
 
 
-def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
+def _is_command_entry(
+    entry: _Entry, *, claude_commands: bool, lost_ids: Collection[str] = ()
+) -> bool:
     """
     Whether a queued entry is a command the agent runs itself, not a prompt.
 
@@ -1270,18 +1279,25 @@ def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
     the older command is recorded after the later prompt. A bare exit word
     quits Claude without recording a prompt at all. Either way, a later match
     jumping over the entry does not show it was lost. A ``/`` command an idle
-    Claude received runs at once, so a later prompt recorded first shows it was
-    not: it opened a terminal-only prompt or was swallowed.
+    Claude received runs at once unless an entry queued ahead of it started a
+    turn, so once those were all lost too, a later prompt recorded first shows
+    it was not: it opened a terminal-only prompt or was swallowed.
 
     :param entry: Queued web entry, e.g. one holding ``"!git status"``.
     :param claude_commands: Also count Claude Code's ``!`` shell commands and
-        exit words, and count a ``/`` command only when it was queued behind a
-        turn; ``/``-led text always counts for other harnesses.
+        exit words, and count a ``/`` command only when a turn could have been
+        running ahead of it; ``/``-led text always counts for other harnesses.
+    :param lost_ids: Pending ids this drain already found lost, which started
+        no turn, e.g. ``{"pending_a1b2c3"}``.
     :returns: Whether the entry is such a command.
     """
     text = _collapse_whitespace(_content_text(entry.content))
     if text.startswith("/"):
-        return entry.queued_behind_turn or not claude_commands
+        return not (
+            claude_commands
+            and entry.sent_while_idle
+            and all(earlier_id in lost_ids for earlier_id in entry.earlier_pending_ids)
+        )
     return claude_commands and (text.startswith("!") or text.lower() in _CLAUDE_EXIT_WORDS)
 
 

@@ -12626,7 +12626,7 @@ async def test_claude_native_unrecorded_slash_command_is_flagged_only_when_sent_
     status_when_sent: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A ``/`` command an idle Claude never recorded is flagged before the next message.
+    """Each ``/`` command an idle Claude never recorded is flagged before the next message.
 
     Claude holds a ``/`` command only behind a running turn, so one sent then may
     still be recorded after the later message and settles quietly.
@@ -12652,7 +12652,7 @@ async def test_claude_native_unrecorded_slash_command_is_flagged_only_when_sent_
     pending_ids = []
 
     try:
-        for text in ("/probe-feedback", "test"):
+        for text in ("/probe-feedback", "/probe-store", "test"):
             result = await _dispatch_session_event_to_runner(
                 sid,
                 conv,
@@ -12668,7 +12668,7 @@ async def test_claude_native_unrecorded_slash_command_is_flagged_only_when_sent_
                 created_by="alice@example.com",
             )
             pending_ids.append(result.pending_id)
-        command_pending, follow_up_pending = pending_ids
+        *command_pendings, follow_up_pending = pending_ids
         await _persist_external_conversation_item(
             sid,
             conv,
@@ -12700,12 +12700,14 @@ async def test_claude_native_unrecorded_slash_command_is_flagged_only_when_sent_
             assert persisted == [
                 ("message", "/probe-feedback"),
                 ("error", "native_prompt_not_recorded"),
+                ("message", "/probe-store"),
+                ("error", "native_prompt_not_recorded"),
                 ("message", "test"),
             ]
             assert (
                 "interactive prompt in the native terminal" in store.appended_items[1].data.message
             )
-            assert receipts == [command_pending, follow_up_pending]
+            assert receipts == [*command_pendings, follow_up_pending]
         else:
             assert persisted == [("message", "test")]
             assert receipts == [follow_up_pending]
