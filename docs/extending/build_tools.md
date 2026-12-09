@@ -93,3 +93,26 @@ agent's device/inode identity and differs from the runner's before allowing the
 fixed relative `host` network provider. That provider is not permission to use
 the host machine's network or grant the `network.host` entitlement. These
 requirements and real CLI CI acceptance remain separate, inactive work.
+
+## Inactive trusted bootstrap
+
+The launcher uses only pinned cache tools, protected runner source and a fixed
+isolated Python interpreter. RootlessKit first obtains the existing host mapping
+helpers' subordinate IDs with `net=none`. It runs no agent command in that stage.
+Bubblewrap then constructs the existing filtered view. The builder gets a child
+user namespace (builder UID 0 maps to outer UID 1), its own PID/mount namespaces,
+and the agent's network namespace. The future agent stays outer UID 0, drops all
+capabilities before admission, and keeps its existing seccomp restrictions.
+
+State and policy remain builder-owned and private. Only a 0600 Unix socket is
+published through traversable, non-writable directories. Before daemon startup,
+the network device/inode must match the post-Bubblewrap agent network and differ
+from the runner's network. A namespace descriptor carries that identity to the
+runner without requiring ptrace access to the protected supervisor. The outer
+mapped supervisor removes state even when startup fails.
+
+Nothing calls this launcher yet. The bootstrap grids check launch, mapping,
+network, input-file and failure-cleanup contracts without creating namespaces.
+The real UID/signal/ptrace isolation, mapped-owner cleanup, RUN seccomp and
+allowed/blocked HTTPS build acceptance must also pass in CI before activation.
+The fresh kernel 5.4 run remains required before real use.

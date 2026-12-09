@@ -1,0 +1,202 @@
+"""Guard the dormant bootstrap's trust, identity, network and failure-cleanup contracts."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from omnigent.inner.sandbox import SandboxPolicy
+from omnigent.sandbox.build_bootstrap import (
+    _configuration,
+    builder_mapping,
+    mapping_count,
+    publish_endpoint,
+    require_network,
+    rootless_launch,
+)
+from omnigent.sandbox.build_launch import (
+    PreparedBuilder,
+    builder_directories,
+    builder_view,
+    mapping_helper,
+    prepare_builder,
+    proxy_environment,
+    trusted_path,
+)
+from omnigent.sandbox.build_policy import daemon_configuration
+from omnigent.sandbox.build_tool_download import FilteredReleaseSource
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targets Linux")
+
+
+# These security contracts catch unsafe launch inputs without creating namespaces locally.
+@pytest.mark.parametrize(
+    "case",
+    [
+        "trusted-bootstrap",
+        "existing-helpers",
+        "mapping-failure",
+        "filtered-view",
+        "builtin-frontend",
+        "private-instance",
+        "separate-uid",
+        "net-mismatch",
+    ],
+)
+def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {
+        "tools": {"rootlesskit": "/verified/rootlesskit"},
+        "python": "/usr/bin/python3",
+        "rootless_state": "/private/rootless",
+    }
+    command, environment = rootless_launch(config, Path("/private/bootstrap.json"))
+    daemon = tomllib.loads(
+        daemon_configuration(
+            Path("/private/state"),
+            Path("/private/ipc/buildkitd.sock"),
+            Path("/private/guard"),
+            "native",
+        )
+    )
+    if case == "trusted-bootstrap":
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+        monkeypatch.setenv("LD_PRELOAD", str(tmp_path / "evil.so"))
+        monkeypatch.setenv("PATH", str(tmp_path))
+        assert rootless_launch(config, Path("/private/bootstrap.json")) == (command, environment)
+        assert command[0] == "/verified/rootlesskit"
+        assert command[command.index("--") + 1 :][:3] == ["/usr/bin/python3", "-I", "-S"]
+        assert set(environment) == {"PATH", "HOME", "LISTEN_PID", "LISTEN_FDS"}
+        assert environment["PATH"] == "/usr/bin:/bin"
+    elif case == "existing-helpers":
+        assert "--subid-source=static" in command
+        assert not any("setuid" in arg or "sudo" in arg for arg in command)
+        with pytest.raises(ValueError, match="existing setuid"):
+            mapping_helper(Path("/bin/false"), ())
+        # Either kind of write grant must be rejected before downloading or launching.
+        for roots, files in [
+            ([Path(sys.executable).resolve().parent], []),
+            ([], [Path(sys.executable).resolve()]),
+        ]:
+            policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
+            with pytest.raises(ValueError, match="write grant"):
+                prepare_builder(
+                    tmp_path / "cache",
+                    FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
+                    policy,
+                    tmp_path,
+                    egress_environment={},
+                    snapshotter="native",
+                )
+    elif case == "mapping-failure":
+        for mapping in ["0 1000 1\n", "1 1000 10\n", "0 1000 0\n"]:
+            with pytest.raises(ValueError):
+                mapping_count(mapping)
+        with pytest.raises(ValueError):
+            builder_mapping(1)
+        assert daemon["worker"]["oci"]["noProcessSandbox"] is False
+    elif case == "filtered-view":
+        assert "--net=none" in command and "--port-driver=none" in command
+        assert not any("slirp" in arg or "cni" in arg or "docker.sock" in arg for arg in command)
+        policy = SandboxPolicy("linux_bwrap", True, None, [], [], False, bind_host_proc=True)
+        view = builder_view(
+            policy,
+            tmp_path,
+            tmp_path / "builder",
+            tmp_path / "tools",
+            Path(sys.executable),
+            Path("/usr/bin/bwrap"),
+        )
+        assert "--unshare-net" in view and "--unshare-pid" in view
+        assert view[view.index("--preserve-fds") + 1] == "1"
+        assert view[view.index("--proc") + 1] == "/proc"
+        assert "--unshare-user" not in view
+        assert all(
+            view[index + 1 : index + 3] != ["/proc", "/proc"]
+            for index, arg in enumerate(view[:-2])
+            if arg == "--bind"
+        )
+        require_network([4, 5], [4, 5], [1, 2])
+        assert proxy_environment({"HTTPS_PROXY": "http://127.0.0.1:8080"}) == {
+            "HTTPS_PROXY": "http://127.0.0.1:8080"
+        }
+        with pytest.raises(ValueError):
+            proxy_environment({"LD_PRELOAD": "/workspace/evil.so"})
+    elif case == "builtin-frontend":
+        assert daemon["frontend"] == {
+            "dockerfile.v0": {"enabled": True},
+            "gateway.v0": {"enabled": False},
+        }
+        assert daemon["insecure-entitlements"] == []
+        assert daemon["worker"]["containerd"]["enabled"] is False
+    elif case == "private-instance":
+        # A real external helper failure must refuse admission and remove both roots.
+        root, state = tmp_path / "builder", tmp_path / "rootless"
+        root.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        templates = builder_directories(root)
+        endpoint = root / "ipc" / "buildkitd.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(endpoint))
+            publish_endpoint(root, os.getuid(), os.getgid())
+            assert endpoint.stat().st_mode & 0o777 == 0o600
+            assert root.stat().st_mode & 0o777 == 0o711
+            assert (root / "ipc").stat().st_mode & 0o777 == 0o711
+            assert templates.stat().st_mode & 0o777 == 0o700
+            assert (root / "state").stat().st_mode & 0o777 == 0o700
+        (root / "state" / "partial").write_text("partial")
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        launch = PreparedBuilder(root, state, ("/bin/false",), parent, child)
+        with pytest.raises(RuntimeError):
+            launch.start()
+        assert not root.exists() and not state.exists()
+        assert parent.fileno() == child.fileno() == -1
+        assert launch._process is not None and launch._process.stderr.closed
+        with pytest.raises(RuntimeError, match="repeated or shared"):
+            launch.start()
+    elif case == "separate-uid":
+        # Distinct physical IDs plus capability removal are required; UID 0 stays the agent.
+        for count in [2, 65537]:
+            rows = [list(map(int, line.split())) for line in builder_mapping(count).splitlines()]
+            assert rows == [[0, 1, count - 1], [count - 1, 0, 1]]
+            assert mapping_count(f"0 1000 1\n1 100000 {count - 1}\n") == count
+        path = tmp_path / "policy.json"
+        path.write_text("{}")
+        with pytest.raises(ValueError):
+            _configuration(path, os.getuid() + 1)
+    else:
+        for actual, agent, runner in [([1, 2], [3, 4], [5, 6]), ([1, 2], [1, 2], [1, 2])]:
+            with pytest.raises(ValueError, match="isolated agent network"):
+                require_network(actual, agent, runner)
+
+
+# Refuse redirected or writable runner configuration before parsing any of its contents.
+@pytest.mark.parametrize("case", ["safe", "symlink", "hardlink", "fifo", "writable", "grant"])
+def test_bootstrap_input_files(case: str, tmp_path: Path) -> None:
+    path = tmp_path / "bootstrap.json"
+    path.write_text(json.dumps({"fixed": True}))
+    if case == "symlink":
+        original = path.with_suffix(".original")
+        path.rename(original)
+        path.symlink_to(original)
+    elif case == "hardlink":
+        os.link(path, path.with_suffix(".link"))
+    elif case == "fifo":
+        path.unlink()
+        os.mkfifo(path)
+    elif case == "writable":
+        path.chmod(0o666)
+    elif case == "grant":
+        with pytest.raises(ValueError, match="write grant"):
+            trusted_path(path, (tmp_path,))
+        return
+    if case == "safe":
+        assert _configuration(path, os.getuid()) == {"fixed": True}
+    else:
+        with pytest.raises((ValueError, OSError)):
+            _configuration(path, os.getuid())
