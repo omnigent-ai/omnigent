@@ -2158,19 +2158,23 @@ it.each([
     "a person's routed comment",
     `reader@example.com commented on ticket \`${"b".repeat(32)}\`. It follows up on the question you asked on this ticket.${commentFence.replace("SOURCE", "reader@example.com")}Only you were asked to answer it. Read the ticket with omnigent_factory__ticket_get, then reply on it with omnigent_factory__ticket_comment in plain words for them, and act on it if it asks for work you can do.`,
     "reader@example.com",
+    true,
   ],
   [
     "a comment relayed in review",
     `Session \`${"c".repeat(32)}\`, the Reviewer, commented on ticket \`${"b".repeat(32)}\`, which is in review.${commentFence.replace("SOURCE", `session ${"c".repeat(32)}`)}Address what it raises, then say on the ticket what changed. Reply with omnigent_factory__ticket_comment.`,
     "The Reviewer",
+    false,
   ],
 ])(
   "shows %s as a ticket comment card, keeping its prompt behind details",
-  async (_name, raw, author) => {
+  async (_name, raw, author, readable) => {
     const projectId = "a".repeat(32);
     const ticketId = "b".repeat(32);
     fetchMock.mockImplementation(async (input) => {
       if (String(input).endsWith("/v1/me")) return jsonResponse({ user_id: "reader@example.com" });
+      if (String(input).endsWith(`/tickets/${ticketId}`))
+        return jsonResponse({ detail: "No access" }, 403);
       throw new Error(`Unexpected request: ${String(input)}`);
     });
     await resolveIdentity();
@@ -2184,12 +2188,13 @@ it.each([
       enabled: true,
       stages: { stages: [{ id: "review", name: "In review", color: "purple", icon: "wrench" }] },
     });
-    client.setQueryData(factoryKeys.ticket(projectId, ticketId), {
-      id: ticketId,
-      title: "Prepare release v2",
-      stage_id: "review",
-      ask: null,
-    });
+    if (readable)
+      client.setQueryData(factoryKeys.ticket(projectId, ticketId), {
+        id: ticketId,
+        title: "Prepare release v2",
+        stage_id: "review",
+        ask: null,
+      });
     const withProviders = (text: string) => (
       <QueryClientProvider client={client}>
         <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
@@ -2210,14 +2215,20 @@ it.each([
     const view = render(withProviders(raw));
     const card = await screen.findByRole("region", { name: "Ticket comment" });
     expect(card).toHaveTextContent(`${author} commented`);
-    // The live title wins over the one the turn quoted.
+    // The live title wins over the one the turn quoted, which stands in for an unreadable ticket.
+    const title = readable ? "Prepare release v2" : "Prepare release";
     expect(
-      within(card).getByRole("link", { name: "Open ticket: Prepare release v2" }),
+      await within(card).findByRole("link", { name: `Open ticket: ${title}` }),
     ).toHaveAttribute(
       "href",
       `/projects/Example%20project?projectId=${projectId}&ticket=${ticketId}`,
     );
-    expect(within(card).getByText("In review")).toBeVisible();
+    if (readable) expect(within(card).getByText("In review")).toBeVisible();
+    else
+      await waitFor(() =>
+        expect(client.getQueryState(factoryKeys.ticket(projectId, ticketId))?.status).toBe("error"),
+      );
+    expect(within(card).queryByText("In review") === null).toBe(!readable);
     expect(await within(card).findByText("Ship it today.")).toBeVisible();
     expect(
       within(card).getByText("notes", { selector: '[data-streamdown="strong"]' }),
@@ -2225,6 +2236,10 @@ it.each([
     const prompt = within(card).getByTestId("ticket-update-system-text");
     expect(prompt.textContent).toBe(raw);
     expect(prompt).not.toBeVisible();
+    if (!readable) {
+      client.clear();
+      return;
+    }
     // A long comment folds as it does in the ticket panel's activity.
     const findings = Array.from({ length: 20 }, (_, index) => `Finding ${index + 1}.`);
     view.rerender(

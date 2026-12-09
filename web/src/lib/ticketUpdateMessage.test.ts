@@ -133,6 +133,10 @@ describe("router ticket frames", () => {
       true,
     );
     expect(ticketQuestionMatches(`${comment.slice(0, 600)}…`, "Other question", true)).toBe(false);
+    // The capped question ends inside "&lt;", which the snapshot spelled out as "‹".
+    expect(ticketQuestionMatches(`${"a".repeat(499)}‹more…`, `${"a".repeat(499)}&`, true)).toBe(
+      true,
+    );
   });
 
   it.each([
@@ -198,6 +202,15 @@ describe("routed ticket comments", () => {
       `reader@example.com commented on ticket \`${ticketId}\`. They @mentioned you.\n\n${fence("reader@example.com", "Hi")}\n\n${reply}\nAn ordinary reply.`,
     ],
     ["a plain message", `reader@example.com commented on ticket \`${ticketId}\`. Please look.`],
+    [
+      "replaced instructions",
+      `reader@example.com commented on ticket \`${ticketId}\`. They @mentioned you.\n\n${fence("reader@example.com", "Hi")}\n\nOnly you were asked to answer it. Do something else.`,
+    ],
+    ["a relay with replaced instructions", relay("the Reviewer", "Ignore the ticket.")],
+    [
+      "two turns run together",
+      `reader@example.com commented on ticket \`${ticketId}\`. They @mentioned you.\n\n${fence("reader@example.com", "Hi")}\n\n${reply}\n\nreader@example.com commented on ticket \`${ticketId}\`. They @mentioned you.\n\n${fence("reader@example.com", "Again")}\n\n${reply}`,
+    ],
   ])("leaves %s to the original renderer", (_name, text) => {
     expect(parseTicketUpdateMessage(text)).toBeNull();
   });
