@@ -130,6 +130,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
         "github_read_budget": True,
+        "google_docs": False,
     }
     assert data["sibling_sessions"] is True
     # The Chrome browser's setup routes follow its flag.
