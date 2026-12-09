@@ -3,12 +3,13 @@
 Journey: several hosts are connected to a server behind a front door. The server
 "restarts": every host tunnel gets a 1012 (service restart) close at the same instant,
 and the front door then rate-limits the reconnect wave with HTTP 429. Most hosts are
-told ``Retry-After: 6``; one gets no hint, the common shape of a platform rate limit.
+told ``Retry-After: 6``; one gets ``Retry-After: 1``, what the platform's own limiter
+sends, and one gets no hint.
 
 Expected:
 - Hosts closed at the same instant don't all reconnect at the same instant.
 - A host told ``Retry-After`` never retries sooner than that.
-- Without a hint, the host backs off past its 3 s network-blip cap.
+- With a 1 s hint or none, the host backs off past its 3 s network-blip cap.
 - Every host reconnects on its own once the limit lifts.
 
 Run with::
@@ -36,7 +37,9 @@ from tests._helpers.host import isolated_host
 from tests.e2e.conftest import POLL_INTERVAL_S
 
 _RETRY_AFTER_S = 6
-# Hosts closed together; one more gets a 429 without a Retry-After header.
+# The platform limiter's hint: a floor for the wait, which must still back off.
+_SHORT_RETRY_AFTER_S = 1
+# Hosts told _RETRY_AFTER_S; two more get _SHORT_RETRY_AFTER_S and no Retry-After.
 _HINTED_HOSTS = 3
 # Long enough for a hint-less host to climb past the 3 s blip cap several times.
 _LIMIT_WINDOW_S = 20.0
@@ -105,16 +108,16 @@ class _RateLimitingFrontDoor:
 
     While open, each connection is piped to the server; host tunnels are forwarded
     frame by frame toward the host. ``limit()`` closes every live tunnel with a real
-    1012 frame at one instant, then answers each new request with HTTP 429, adding
-    ``Retry-After`` except for hosts listed as hint-less. Every tunnel upgrade attempt
-    is recorded with its arrival time.
+    1012 frame at one instant, then answers each new request with HTTP 429 and
+    ``Retry-After: 6`` or the host's own hint (``None``: no header). Every tunnel
+    upgrade attempt is recorded with its arrival time.
     """
 
     def __init__(self, backend_host: str, backend_port: int) -> None:
         self._backend = (backend_host, backend_port)
         self._lock = threading.Lock()
         self._limited = False
-        self._no_hint_hosts: set[str] = set()
+        self._hints: dict[str, int | None] = {}
         self._tunnels: set[_Tunnel] = set()
         # (monotonic seconds, host id, answered status)
         self.attempts: list[tuple[float, str, int]] = []
@@ -150,7 +153,7 @@ class _RateLimitingFrontDoor:
         host_id = match.group(1) if match else None
         with self._lock:
             limited = self._limited
-            hint = host_id not in self._no_hint_hosts
+            hint = self._hints.get(host_id or "", _RETRY_AFTER_S)
             if host_id is not None:
                 self.attempts.append((time.monotonic(), host_id, 429 if limited else 101))
         if limited:
@@ -161,8 +164,8 @@ class _RateLimitingFrontDoor:
                 b"content-length: " + str(len(body)).encode(),
                 b"connection: close",
             ]
-            if hint:
-                headers.append(b"retry-after: " + str(_RETRY_AFTER_S).encode())
+            if hint is not None:
+                headers.append(b"retry-after: " + str(hint).encode())
             with contextlib.suppress(OSError):
                 client.sendall(b"\r\n".join(headers) + b"\r\n\r\n" + body)
             client.close()
@@ -228,11 +231,11 @@ class _RateLimitingFrontDoor:
         except OSError:
             pass
 
-    def limit(self, *, no_hint_hosts: set[str]) -> float:
+    def limit(self, *, hints: dict[str, int | None]) -> float:
         """Close every live tunnel with 1012 at one instant and start answering 429."""
         with self._lock:
             self._limited = True
-            self._no_hint_hosts = set(no_hint_hosts)
+            self._hints = dict(hints)
             tunnels = list(self._tunnels)
             closed_at = time.monotonic()
         for tunnel in tunnels:
@@ -287,10 +290,10 @@ def test_hosts_honor_retry_after_and_spread_reconnects_when_rate_limited(
         with contextlib.ExitStack() as stack:
             hosts = [
                 stack.enter_context(isolated_host(tmp_path / f"host-{index}", door_url, env=env))
-                for index in range(_HINTED_HOSTS + 1)
+                for index in range(_HINTED_HOSTS + 2)
             ]
             ids = [host.host_id for host in hosts]
-            no_hint_id = ids[-1]
+            short_hint_id, no_hint_id = ids[-2:]
             deadline = time.monotonic() + 90.0
             while not set(ids) <= _online_hosts(http_client):
                 assert time.monotonic() < deadline, "hosts never came online via the front door"
@@ -298,7 +301,7 @@ def test_hosts_honor_retry_after_and_spread_reconnects_when_rate_limited(
                     assert host.proc.poll() is None, host.log_path.read_text()[-2000:]
                 time.sleep(POLL_INTERVAL_S)
 
-            closed_at = door.limit(no_hint_hosts={no_hint_id})
+            closed_at = door.limit(hints={short_hint_id: _SHORT_RETRY_AFTER_S, no_hint_id: None})
             time.sleep(_LIMIT_WINDOW_S)
             opened_at = door.open()
 
@@ -336,28 +339,34 @@ def test_hosts_honor_retry_after_and_spread_reconnects_when_rate_limited(
                     f"{restart_waits[0]} s before reconnecting (arrived "
                     f"{[round(at, 3) for at in first_reconnects]} s after the close)"
                 )
-            for host_id in ids[:-1]:
+            hints = dict.fromkeys(ids[:-2], _RETRY_AFTER_S)
+            hints[short_hint_id] = _SHORT_RETRY_AFTER_S
+            for host_id, hint in hints.items():
                 attempts = history[host_id]
                 early = [
                     round(later - earlier, 2)
                     for (earlier, status), (later, _next) in itertools.pairwise(attempts)
-                    if status == 429 and later - earlier < _RETRY_AFTER_S - _CLOCK_SLACK_S
+                    if status == 429 and later - earlier < hint - _CLOCK_SLACK_S
                 ]
                 if early:
                     failures.append(
                         f"host {host_id[:8]} retried {early} s after a 429 that said "
-                        f"Retry-After: {_RETRY_AFTER_S}"
+                        f"Retry-After: {hint}"
                     )
-            gaps = [
-                later - earlier
-                for (earlier, status), (later, _next) in itertools.pairwise(history[no_hint_id])
-                if status == 429
-            ]
-            if not gaps or max(gaps) < 5.0:
-                failures.append(
-                    "without Retry-After the host never backed off past its 3 s blip cap: "
-                    f"gaps after 429s = {[round(gap, 2) for gap in gaps]} s"
-                )
+            for host_id, told in (
+                (short_hint_id, f"told Retry-After: {_SHORT_RETRY_AFTER_S}"),
+                (no_hint_id, "without Retry-After"),
+            ):
+                gaps = [
+                    later - earlier
+                    for (earlier, status), (later, _next) in itertools.pairwise(history[host_id])
+                    if status == 429
+                ]
+                if not gaps or max(gaps) < 5.0:
+                    failures.append(
+                        f"{told}, host {host_id[:8]} never backed off past its 3 s blip cap: "
+                        f"gaps after 429s = {[round(gap, 2) for gap in gaps]} s"
+                    )
             assert not failures, "\n".join(failures)
     finally:
         door.close()
