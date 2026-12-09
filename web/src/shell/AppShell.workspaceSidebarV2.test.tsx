@@ -671,10 +671,17 @@ describe("workspace_sidebar_v2", () => {
     vi.mocked(workspaceTabsSessions.openWorkspacePage).mockClear();
 
     act(() => showTasksTabBesideChat("conv_ws", "session-open"));
-
-    // The request is spent, and the tabs sidebar never asked to show Tasks.
     await waitFor(() => expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull());
-    expect(workspaceTabsSessions.openWorkspacePage).not.toHaveBeenCalledWith("conv_ws", "tasks");
+    // A click goes through the same route to the tabs sidebar, so once it has shown Tasks, any
+    // call the session opening made would have landed too: the click's must be the only one.
+    act(() => openTasksTab("conv_ws"));
+    await waitFor(() =>
+      expect(workspaceTabsSessions.openWorkspacePage).toHaveBeenCalledWith("conv_ws", "tasks"),
+    );
+    const tasksCalls = vi
+      .mocked(workspaceTabsSessions.openWorkspacePage)
+      .mock.calls.filter(([, page]) => page === "tasks");
+    expect(tasksCalls).toHaveLength(1);
   });
 
   it.each([
