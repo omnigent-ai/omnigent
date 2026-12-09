@@ -148,7 +148,7 @@ def dedupe_key(inputs: DedupeInputs, version: str = CURRENT_KEY_VERSION) -> str:
 
 
 def server_card_key(inputs: DedupeInputs) -> str:
-    """The key for a card the server posts itself, outside its session's per-session cap."""
+    """The key for a card the server posts itself, which its session's cap never refuses."""
     return f"{SERVER_CARD_KEY_PREFIX}{dedupe_key(inputs)}"
 
 
