@@ -16,7 +16,7 @@ import {
   ticketQuestionMatches,
 } from "@/lib/ticketUpdateMessage";
 import { StageBadge } from "@/projectHome/FactoryStageAppearance";
-import { TicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
+import { FoldedTicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
 import { askAudience } from "@/projectHome/factoryTicketDecision";
 import { projectHomePath, projectTicketPanelSearch } from "@/projectHome/projectHomeNavigation";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
@@ -109,14 +109,15 @@ export function TicketUpdatePreview({
   createdAtS: number | undefined;
 }) {
   const { project, loading } = useTicketUpdateProject(sessionId);
+  const loadingLabel = props.message.comment ? "Loading ticket" : "Loading ticket activity";
   if (loading)
     return (
       <div
         data-message-id={messageId}
         className="w-full rounded-xl border text-sm text-muted-foreground"
       >
-        <p role="status" aria-label="Loading ticket activity" className="px-3.5 py-2">
-          Loading ticket activity…
+        <p role="status" aria-label={loadingLabel} className="px-3.5 py-2">
+          {loadingLabel}…
         </p>
         <TicketUpdateDetails
           systemText={props.systemText}
@@ -209,11 +210,11 @@ export function TicketUpdateCards({
       receivedAt != null &&
       ask.raised_at <= receivedAt &&
       events.some(
-        ({ kind, payload }) =>
+        ({ kind, payload, cut }) =>
           (kind === "ask" || payload.ask === true) &&
           (typeof (payload.question ?? payload.text) === "string"
             ? ask.question !== null &&
-              ticketQuestionMatches(String(payload.question ?? payload.text), ask.question)
+              ticketQuestionMatches(String(payload.question ?? payload.text), ask.question, cut)
             : kind === "ask" && payload.question === null && payload.reason === ask.reason),
       )
         ? (ask.question ?? "A decision is waiting on you.")
@@ -247,15 +248,21 @@ export function TicketUpdateCards({
             <Link
               to={ticketLink(row.ticketId)}
               aria-label={`Open ticket: ${title}`}
-              className="flex min-w-0 items-center gap-2.5 hover:underline"
+              className="group flex min-w-0 items-center gap-2.5"
             >
               {row.stage && <StageBadge stage={row.stage} className="h-[18px] px-1.5 text-xs" />}
-              <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
+              <span className="min-w-0 flex-1 truncate font-medium group-hover:underline">
+                {title}
+              </span>
             </Link>
-            <div className="line-clamp-6 text-muted-foreground">
-              <TicketMarkdown sessionId={sessionId} className="text-[13px]">
+            <div className="text-muted-foreground">
+              <FoldedTicketMarkdown
+                sessionId={sessionId}
+                projectId={project.projectId}
+                className="text-[13px]"
+              >
                 {row.snippet}
-              </TicketMarkdown>
+              </FoldedTicketMarkdown>
             </div>
           </div>
         )}

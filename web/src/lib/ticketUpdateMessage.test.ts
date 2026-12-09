@@ -92,10 +92,35 @@ describe("router ticket frames", () => {
       },
     ],
     ["no readable text", "created", '{"description": "xxxx… [truncated]', {}],
+    [
+      "a cut comment that asks",
+      "comment",
+      '{"ask": true, "audience": "human", "text": "Approve the rel… [truncated]',
+      { ask: true, text: "Approve the rel…" },
+    ],
+    [
+      "a whole field ending in an escaped backslash",
+      "comment",
+      '{"text": "C:\\\\", "zone": "x… [truncated]',
+      { text: "C:\\" },
+    ],
+    [
+      "an escaped backslash before a cut",
+      "comment",
+      '{"text": "C:\\\\u00… [truncated]',
+      { text: "C:\\u00…" },
+    ],
   ])("keeps a batch with %s as a card", (_name, kind, snapshot, kept) => {
     expect(parseTicketUpdateMessage(frame(snapshot, kind))?.events).toEqual([
-      { ticketId, kind, payload: kept },
+      { ticketId, kind, payload: kept, cut: true },
     ]);
+  });
+
+  it("matches a cut question by its start", () => {
+    expect(ticketQuestionMatches("Which rel…", "Which release?", true)).toBe(true);
+    expect(ticketQuestionMatches("Which rel…", "Which release?")).toBe(false);
+    expect(ticketQuestionMatches("Ship it…", "Which release?", true)).toBe(false);
+    expect(ticketQuestionMatches("…", "Which release?", true)).toBe(false);
   });
 
   it.each([

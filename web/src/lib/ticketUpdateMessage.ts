@@ -4,6 +4,8 @@ export interface TicketUpdateEvent {
   ticketId: string;
   kind: string;
   payload: Record<string, unknown>;
+  /** The server cut this snapshot short; its text keeps only the start. */
+  cut?: true;
 }
 
 /** A ticket comment handed to this session to answer, as `omnigent/factory/responder.py` words it. */
@@ -52,8 +54,10 @@ function parseCommentTurn(text: string): TicketUpdateMessage | null {
 function truncatedField(snapshot: string, key: string): string | undefined {
   const match = new RegExp(`"${key}": "((?:[^"\\\\]|\\\\.)*)(")?`).exec(snapshot);
   if (!match) return undefined;
-  // Drop an escape the cut split before decoding the rest as a JSON string.
-  const value = match[1]!.replace(/\\(?:u[0-9a-fA-F]{0,3})?$/, "");
+  // Drop a `\u` escape the cut split, unless its backslash is itself escaped.
+  const value = match[2]
+    ? match[1]!
+    : match[1]!.replace(/(?<!\\)((?:\\\\)*)\\u[0-9a-fA-F]{0,3}$/, "$1");
   try {
     const decoded = JSON.parse(`"${value}"`) as string;
     return match[2] ? decoded : `${decoded}…`;
@@ -65,7 +69,8 @@ function truncatedField(snapshot: string, key: string): string | undefined {
 function snapshotPayload(snapshot: string): unknown {
   if (snapshot.endsWith(TRUNCATED)) {
     const kept = snapshot.slice(0, -TRUNCATED.length);
-    const payload: Record<string, string> = {};
+    // Keys are sorted, so a comment that asks something starts with its flag.
+    const payload: Record<string, unknown> = kept.startsWith('{"ask": true') ? { ask: true } : {};
     for (const key of ["text", "question"]) {
       const value = truncatedField(kept, key);
       if (value !== undefined) payload[key] = value;
@@ -92,6 +97,7 @@ export function parseTicketUpdateMessage(text: string): TicketUpdateMessage | nu
       ticketId: match[1]!,
       kind: match[2]!,
       payload: payload as Record<string, unknown>,
+      ...(match[3]!.endsWith(TRUNCATED) ? { cut: true as const } : {}),
     });
     remaining = remaining.slice(match[0].length);
   }
@@ -120,9 +126,10 @@ export function ticketQuestionKey(text: string): string {
     .replace(/‹(?: *‹){2,}|>(?: *>){2,}/g, (run) => run.replaceAll(" ", ""));
 }
 
-export function ticketQuestionMatches(snapshot: string, question: string): boolean {
-  const snapshotKey = ticketQuestionKey(snapshot);
+export function ticketQuestionMatches(snapshot: string, question: string, cut = false): boolean {
+  const snapshotKey = ticketQuestionKey(cut ? snapshot.replace(/…$/, "") : snapshot);
   const questionKey = ticketQuestionKey(question);
+  if (cut) return snapshotKey.length > 0 && questionKey.startsWith(snapshotKey);
   if (Array.from(question).length !== 500) return snapshotKey === questionKey;
   if (snapshotKey.startsWith(questionKey)) return true;
   const completedOpening = question.replace(/&(?:l|#(?:0*6?|x0*3?))?$/i, "‹");

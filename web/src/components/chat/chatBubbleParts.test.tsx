@@ -2137,7 +2137,7 @@ it.each([
       stage_id: "review",
       ask: null,
     });
-    render(
+    const withProviders = (text: string) => (
       <QueryClientProvider client={client}>
         <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
           <MemoryRouter>
@@ -2145,15 +2145,16 @@ it.each([
               bubble={{
                 kind: "user",
                 itemId: "comment",
-                content: [{ type: "input_text", text: raw }],
+                content: [{ type: "input_text", text }],
                 createdAtS: 110,
               }}
               isLastAssistant={false}
             />
           </MemoryRouter>
         </CapabilitiesProvider>
-      </QueryClientProvider>,
+      </QueryClientProvider>
     );
+    const view = render(withProviders(raw));
     const card = await screen.findByRole("region", { name: "Ticket comment" });
     expect(card).toHaveTextContent(`${author} commented`);
     // The live title wins over the one the turn quoted.
@@ -2171,6 +2172,19 @@ it.each([
     const prompt = within(card).getByTestId("ticket-update-system-text");
     expect(prompt.textContent).toBe(raw);
     expect(prompt).not.toBeVisible();
+    // A long comment folds as it does in the ticket panel's activity.
+    const findings = Array.from({ length: 20 }, (_, index) => `Finding ${index + 1}.`);
+    view.rerender(
+      withProviders(
+        raw.replace("Ship it today.\n\nThe **notes** are ready.", findings.join("\n\n")),
+      ),
+    );
+    const folded = await screen.findByRole("region", { name: "Ticket comment" });
+    expect(await within(folded).findByText("Finding 1.")).toBeVisible();
+    expect(within(folded).queryByText("Finding 20.")).toBeNull();
+    fireEvent.click(within(folded).getByRole("button", { name: "Show more" }));
+    expect(await within(folded).findByText("Finding 20.")).toBeVisible();
+    expect(within(folded).getByRole("button", { name: "Show less" })).toBeInTheDocument();
     client.clear();
   },
 );
