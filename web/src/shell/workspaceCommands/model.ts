@@ -287,6 +287,8 @@ export interface WorkspaceHistoryStep {
   waitingForPage: boolean;
   /** The place is a browser page this shell reloads by URL rather than stepping to its entry. */
   inexactPage?: boolean;
+  /** The step goes back or forward in the selected browser tab's page, not the workspace. */
+  inPage?: boolean;
 }
 
 export type WorkspaceHistoryFacts = Record<WorkspaceHistoryDirection, WorkspaceHistoryStep>;
@@ -328,7 +330,7 @@ export function workspaceHistoryFacts(
 /** Go back and Go forward, labelled with where each lands; both stay listed when unavailable. */
 export function workspaceHistoryCommands(facts: WorkspaceHistoryFacts): WorkspaceHistoryCommand[] {
   return (["back", "forward"] as const).map((direction) => {
-    const { target, waitingForPage, inexactPage } = facts[direction];
+    const { target, waitingForPage, inexactPage, inPage } = facts[direction];
     const back = direction === "back";
     const verb = back ? "Back" : "Forward";
     const unavailable = waitingForPage
@@ -340,7 +342,13 @@ export function workspaceHistoryCommands(facts: WorkspaceHistoryFacts): Workspac
       kind: "history",
       id: `history:${direction}`,
       direction,
-      label: back ? "Go back in the workspace" : "Go forward in the workspace",
+      label: inPage
+        ? back
+          ? "Go back in the page"
+          : "Go forward in the page"
+        : back
+          ? "Go back in the workspace"
+          : "Go forward in the workspace",
       menuLabel: target === null ? verb : `${verb} to ${target}`,
       keywords: [
         "workspace",

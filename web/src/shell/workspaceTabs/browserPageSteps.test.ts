@@ -36,7 +36,7 @@ describe("stepsPage", () => {
 describe("withPageSteps", () => {
   it("names the page for each way the page can step", () => {
     expect(withPageSteps(FACTS, { canGoBack: true, canGoForward: false }, true)).toEqual({
-      back: { target: PAGE_STEP_TARGETS.back, waitingForPage: false },
+      back: { target: PAGE_STEP_TARGETS.back, waitingForPage: false, inPage: true },
       forward: FACTS.forward,
     });
     expect(withPageSteps(FACTS, BOTH_WAYS, true)?.forward.target).toBe(PAGE_STEP_TARGETS.forward);

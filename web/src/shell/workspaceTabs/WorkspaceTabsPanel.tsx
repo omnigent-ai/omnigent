@@ -1639,8 +1639,9 @@ function WorkspaceTabsPanelImpl({
             conversationId={browserViewId(conversationId, viewKey)}
             agentBrowser={viewKey === AGENT_BROWSER_TAB_ID}
             active={active && browserActive}
-            // This sidebar's Back and Forward step the page, so it needn't show its own.
-            historyOutside={onHistoryGo !== undefined}
+            // This sidebar's Back and Forward step the tab it shows, so that page needn't show
+            // its own; a page in a pane keeps them.
+            historyOutside={onHistoryGo !== undefined && selected && !inPane}
             className="min-h-0 flex-1"
           />
         );

@@ -44,7 +44,7 @@ export function withPageSteps(
   if (!facts) return facts;
   const stepFor = (direction: WorkspaceHistoryDirection) =>
     stepsPage(direction, page, shellStepsPages)
-      ? { target: PAGE_STEP_TARGETS[direction], waitingForPage: false }
+      ? { target: PAGE_STEP_TARGETS[direction], waitingForPage: false, inPage: true }
       : facts[direction];
   const back = stepFor("back");
   const forward = stepFor("forward");

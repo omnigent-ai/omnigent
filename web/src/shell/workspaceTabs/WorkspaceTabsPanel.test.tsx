@@ -171,8 +171,12 @@ vi.mock("./useRecentPullRequestFacts", async (importOriginal) => {
   };
 });
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
-  BrowserPane: ({ active }: { active?: boolean }) => (
-    <div data-testid="browser-pane-stub" data-active={String(active ?? true)} />
+  BrowserPane: ({ active, historyOutside }: { active?: boolean; historyOutside?: boolean }) => (
+    <div
+      data-testid="browser-pane-stub"
+      data-active={String(active ?? true)}
+      data-history-outside={String(historyOutside ?? false)}
+    />
   ),
 }));
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
@@ -2600,6 +2604,41 @@ describe("dragging a tab onto the session's panes", () => {
 
     act(() => setAppPaneHidden(conversationId, tabId, false));
     expect(page).toHaveAttribute("data-active", "true");
+  });
+
+  it("leaves a Browser tab's arrows to the sidebar's only while the sidebar shows it", async () => {
+    const conversationId = "s-browser-history-outside";
+    renderPanels([{ conversationId, appPaneAgentKey: PANE_AGENT_KEY, onHistoryGo: () => {} }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user" });
+      await store.open(
+        { place: { kind: "web", url: "https://example.com" } },
+        { opener: "user", disposition: "new" },
+      );
+    });
+    const tabId = store.snapshot().selectedTabId!;
+    expect(await screen.findByTestId("browser-pane-stub")).toHaveAttribute(
+      "data-history-outside",
+      "true",
+    );
+
+    // In a pane beside the chat, the sidebar shows another tab and its arrows don't step the
+    // page, so the page keeps its own.
+    showAsPane(conversationId, tabId);
+    await waitFor(() => expect(store.snapshot().selectedTabId).not.toBe(tabId));
+    expect(screen.getByTestId("browser-pane-stub")).toHaveAttribute(
+      "data-history-outside",
+      "false",
+    );
+
+    act(() => appPaneTabActions(conversationId)!.moveToSidebar(tabId));
+    act(() => setAppPaneHost(conversationId, tabId, null));
+    expect(store.snapshot().selectedTabId).toBe(tabId);
+    expect(await screen.findByTestId("browser-pane-stub")).toHaveAttribute(
+      "data-history-outside",
+      "true",
+    );
   });
 
   it("reorders the strip by a drag while another tab shows as a pane", async () => {

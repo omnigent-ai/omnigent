@@ -266,6 +266,10 @@ describe("WorkspaceTabsHost", () => {
       publishBrowserPageHistory(viewId, { canGoBack: true, canGoForward: false });
       const { onReveal } = host();
       expect(backLabel()).toBe("Back to the previous page");
+      // ⌘K's row says it too, and runs the same step.
+      const paletteBack = () =>
+        registeredPaletteCommands().find((row) => row.id === "workspace:conv_host:history:back");
+      expect(paletteBack()?.label).toBe("Go back in the page");
 
       await act(async () => captured.panel!.onHistoryGo!("back"));
       expect(bridge.browserGoBack).toHaveBeenCalledWith(viewId);
@@ -273,6 +277,7 @@ describe("WorkspaceTabsHost", () => {
       expect(store.selectedTab()?.place.kind).toBe("web");
       // At the page's first entry, Back is the workspace's again.
       await vi.waitFor(() => expect(backLabel()).toBe("Back to Files"));
+      expect(paletteBack()?.label).toBe("Go back in the workspace");
       await act(async () => captured.panel!.onHistoryGo!("back"));
       await vi.waitFor(() => expect(store.selectedTab()?.place.kind).toBe("files"));
       expect(bridge.browserGoBack).toHaveBeenCalledTimes(1);
