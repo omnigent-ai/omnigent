@@ -11209,6 +11209,45 @@ async def test_workspace_scope_keeps_host_fallback_confined(
     assert "X-Omnigent-File-Scope" not in denied.headers
 
 
+@pytest.mark.parametrize("endpoint", ["changes", "diff/alpha/notes.md"])
+@pytest.mark.asyncio
+async def test_host_fallback_for_runner_only_git_answers_runner_unavailable(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    endpoint: str,
+) -> None:
+    """A multi-repository workspace the host can't read without the runner reads as offline.
+
+    The panel shows its runner-asleep hint for ``503 runner_unavailable``; a 502
+    would surface as "Failed to load".
+    """
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.workspace_fs import WorkspaceReader, WorkspaceReaderError
+
+    git_dir = tmp_path / "workspace" / "alpha" / ".git"
+    (git_dir / "objects").mkdir(parents=True)
+    (git_dir / "refs").mkdir()
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    reader = WorkspaceReader(tmp_path / "workspace")
+
+    async def read_from_host(**kwargs: Any) -> dict[str, Any]:
+        try:
+            if kwargs["op"] == "changes":
+                return reader.changes(_OFFLINE_SESSION)
+            return reader.diff(_OFFLINE_SESSION, kwargs["params"]["path"])
+        except WorkspaceReaderError as exc:
+            raise _host_filesystem.HostFsError(exc.status, exc.code, exc.message) from exc
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", read_from_host)
+    response = await offline_env_client.get(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/{endpoint}"
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "runner_unavailable"
+
+
 @pytest.mark.asyncio
 async def test_offline_environment_advertises_the_same_reach_as_the_runner(
     offline_env_client: httpx.AsyncClient,

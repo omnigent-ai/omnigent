@@ -8,6 +8,7 @@ import {
   type WorkspaceChangedFile,
   type WorkspaceFile,
   PathUnreachableError,
+  RunnerOfflineError,
   useWorkspaceAllFiles,
   useWorkspaceAsleep,
   useWorkspaceChangedFiles,
@@ -18,6 +19,7 @@ import {
 } from "@/hooks/useWorkspaceChangedFiles";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as WorkspacePickerModule from "./WorkspacePicker";
+import type * as RunnerHealthProviderModule from "@/hooks/RunnerHealthProvider";
 
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
 vi.mock("@/hooks/useHostSshTarget", () => ({ useHostSshTarget: () => null }));
@@ -46,7 +48,7 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
   // Real exports consumed by `instanceof` checks (FlatFileList's offline
   // hint, FilesPanel's unreachable-location message); the full module mock
   // would otherwise drop them (undefined → instanceof throws).
-  RunnerOfflineError: class RunnerOfflineError extends Error {},
+  RunnerOfflineError: class extends Error {},
   PathUnreachableError: class extends Error {
     reachableRoots: string[] = [];
   },
@@ -73,6 +75,15 @@ vi.mock("./WorkspacePicker", async (importOriginal) => ({
 let sandboxStarting = false;
 vi.mock("@/hooks/useSessionReconnect", () => ({
   useSandboxStarting: () => sandboxStarting,
+}));
+const runnerHealth = vi.hoisted(() => ({
+  runnerOnline: undefined as boolean | undefined,
+  hostOnline: undefined as boolean | null | undefined,
+}));
+vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
+  ...(await importOriginal<typeof RunnerHealthProviderModule>()),
+  useSessionRunnerOnline: () => runnerHealth.runnerOnline,
+  useSessionHostOnline: () => runnerHealth.hostOnline,
 }));
 vi.mock("@/hooks/useSession", () => ({
   useSession: vi.fn(() => ({ session: { hostId: "host_test" } })),
@@ -511,6 +522,46 @@ describe("FilesPanel on an asleep sandbox", () => {
 
     expect(screen.getByText("README.md")).toBeInTheDocument();
     expect(screen.queryByText("Sandbox is offline")).not.toBeInTheDocument();
+  });
+});
+
+describe("FilesPanel when only the runner can read the workspace", () => {
+  afterEach(() => {
+    runnerHealth.runnerOnline = undefined;
+    runnerHealth.hostOnline = undefined;
+  });
+
+  /** Both lists answer the runner-unavailable 503 the host fallback returns. */
+  function renderRunnerOfflineLists(flatView: boolean) {
+    const view = renderPanel({ conversationId: "conv_runner_only", flatView, files: [] });
+    const offline = { data: undefined, error: new RunnerOfflineError(), isError: true };
+    useChangedFilesMock.mockReturnValue({ ...offline, isLoading: false } as unknown as ReturnType<
+      typeof useWorkspaceChangedFiles
+    >);
+    useAllFilesMock.mockReturnValue({ ...offline, isLoading: false } as unknown as ReturnType<
+      typeof useWorkspaceAllFiles
+    >);
+    view.rerender(panelAt("conv_runner_only", { flatView }));
+  }
+
+  it.each([true, false])(
+    "shows the asleep hint while the host is up but the runner is not (flatView=%s)",
+    (flatView) => {
+      runnerHealth.runnerOnline = false;
+      runnerHealth.hostOnline = true;
+      renderRunnerOfflineLists(flatView);
+
+      expect(screen.getByText("Agent is asleep")).toBeInTheDocument();
+      expect(screen.queryByText("No workspace changes yet")).not.toBeInTheDocument();
+      expect(screen.queryByText("No files in workspace")).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps the empty state while the session's liveness is unknown", () => {
+    renderRunnerOfflineLists(true);
+
+    expect(screen.getByText("No workspace changes yet")).toBeInTheDocument();
+    expect(screen.queryByText("Agent is asleep")).not.toBeInTheDocument();
   });
 });
 

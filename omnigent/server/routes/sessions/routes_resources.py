@@ -1250,6 +1250,9 @@ def register_resources_routes(
         except HostFsUnavailableError:
             return None
         except HostFsError as exc:
+            # The workspace's Git runs only through the runner: answer like an offline runner.
+            if exc.code == "runner_required":
+                return None
             # An older host rejects an op it lacks with a 400; report it as a missing route.
             is_unknown_op = exc.status == 400 and exc.message.startswith("unknown fs op")
             if exc.status == 404 or is_unknown_op:
