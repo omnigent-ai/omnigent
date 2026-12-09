@@ -67,9 +67,10 @@ export function FactoryTicketTitle({
   const composing = useRef(false);
   if (canEdit && editing) {
     return (
-      <div className="flex min-w-0 flex-col gap-1">
+      <div className="flex min-w-0 flex-col gap-2">
+        {/* Negative margins offset the padding, so the text stays where the heading's was. */}
         <div
-          className="flex min-h-9 min-w-0 items-center gap-1 rounded-md bg-muted pr-1 pl-2"
+          className="-my-1 -ml-2 flex min-w-0 items-center gap-1 rounded-md bg-muted pr-1 pl-2"
           onBlur={(event) => {
             if (!event.currentTarget.contains(event.relatedTarget)) onCommit();
           }}
@@ -85,7 +86,7 @@ export function FactoryTicketTitle({
             maxLength={160}
             required
             disabled={busy}
-            className="min-w-0 flex-1 bg-transparent py-1 text-xl font-semibold outline-none disabled:opacity-50"
+            className="min-w-0 flex-1 bg-transparent py-1 text-xl leading-snug font-semibold outline-none disabled:opacity-50"
             onChange={(event) => onChange(event.target.value)}
             onCompositionStart={() => {
               composing.current = true;
