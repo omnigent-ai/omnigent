@@ -277,6 +277,8 @@ CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
 PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 # Server-owned: creation has reserved the role but can still roll back.
 PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
+FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
+FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
@@ -1450,6 +1452,24 @@ class ConversationStore(ABC):
             if the conversation does not exist.
         """
         ...
+
+    def archive_conversation_if_runner(
+        self,
+        conversation_id: str,
+        *,
+        expected_runner: Conversation,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> Conversation | None:
+        """Archive only while the observed runner/host binding still matches.
+
+        The comparison and archive commit share the runner-binding lock. Return
+        None on a changed or missing session; callers must not schedule teardown
+        then. A matching already archived session is an idempotent success.
+        Stores supporting conditional role Stop must implement this operation,
+        including the ordinary archive labels.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def update_conversation_with_changes(

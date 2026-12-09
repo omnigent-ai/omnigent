@@ -1457,24 +1457,93 @@ describe("the Factory Team", () => {
     ]);
   });
 
-  it("links others to a role's live session and starts nothing", async () => {
+  it.each([MANAGER, EDITOR, VIEWER])(
+    "keeps non-Lead starts owner-only at level %s",
+    async (level) => {
+      const recorded = serve({
+        owned: false,
+        level,
+        identities: [LEAD, { ...DESIGNER, active_session_id: LIVE_SESSION }],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      if (level === MANAGER) {
+        expect(within(dialog).getByRole("button", { name: "Start session" })).toBeVisible();
+      } else {
+        expect(within(dialog).queryByRole("button", { name: /session/ })).toBeNull();
+        expect(
+          within(dialog).getByText(
+            "Only the project owner or a Manager starts the Lead’s sessions.",
+          ),
+        ).toBeVisible();
+      }
+      pick(dialog, "Designer");
+      expect(within(dialog).getByRole("link", { name: "Open session" })).toHaveAttribute(
+        "href",
+        `/c/${LIVE_SESSION}`,
+      );
+      expect(writes(recorded)).toEqual([]);
+    },
+  );
+
+  it("lets a Manager start and stop the Lead and shows who did each", async () => {
+    // A shared-project journey guards the controls, bodyless requests and provenance together.
+    let running = false;
+    let stopped = false;
     const recorded = serve({
       owned: false,
       level: MANAGER,
-      identities: [LEAD, { ...DESIGNER, active_session_id: LIVE_SESSION }],
+      override: (method, path) => {
+        if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session`) {
+          running = true;
+          return [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: true }];
+        }
+        if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session/stop`) {
+          running = false;
+          stopped = true;
+          return [200, { session_id: LIVE_SESSION, stopped: true }];
+        }
+        if (method === "GET" && path === `${PROJECT}/identities`) {
+          return [
+            200,
+            {
+              object: "list",
+              next_cursor: null,
+              data: [
+                {
+                  ...LEAD,
+                  active_session_id: running ? LIVE_SESSION : null,
+                  ...(running
+                    ? { session_started_by: "riley.stone@example.com" }
+                    : stopped
+                      ? { session_stopped_by: "riley.stone@example.com" }
+                      : {}),
+                },
+              ],
+              router_identity_id: "orchestrator",
+            },
+          ];
+        }
+        return undefined;
+      },
     });
     renderHome();
     const dialog = await openTeam();
-    expect(within(dialog).queryByRole("button", { name: /session/ })).toBeNull();
-    expect(
-      within(dialog).getByText("Only the project owner starts Lead’s sessions."),
-    ).toBeVisible();
-    pick(dialog, "Designer");
-    expect(within(dialog).getByRole("link", { name: "Open session" })).toHaveAttribute(
-      "href",
-      `/c/${LIVE_SESSION}`,
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
     );
-    expect(writes(recorded)).toEqual([]);
+    cleanup();
+    renderHome();
+    const runningDialog = await openTeam();
+    expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
+    fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
+    expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
+    expect(within(runningDialog).getByRole("button", { name: "Start session" })).toBeVisible();
+    expect(writes(recorded)).toEqual([
+      { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
+      { method: "POST", path: `${PROJECT}/identities/orchestrator/session/stop`, body: undefined },
+    ]);
   });
 
   it("lets a Manager edit the Lead, and retire and delete roles", async () => {

@@ -203,7 +203,12 @@ class HttpRoleSessions(_HttpPlaneClient):
                             json=request.model_dump(
                                 exclude={
                                     field
-                                    for field in ("client_surface", "browser_agent_tools")
+                                    for field in (
+                                        "client_surface",
+                                        "browser_agent_tools",
+                                        "started_by",
+                                        "starter_authority",
+                                    )
                                     if getattr(request, field) is None
                                 }
                             ),
