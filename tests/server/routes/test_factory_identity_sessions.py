@@ -4706,9 +4706,11 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "launch-failed",
         "crash-replicas",
         "exit-budget",
+        "exit-budget-sparse",
         "exit-budget-off",
         "exit-budget-short-off",
         "revoke-during-adoption",
+        "files-deleting",
         "deferred-http-gate",
         "deferred-http-pending",
         "deferred-http-revoke",
@@ -5390,7 +5392,7 @@ async def test_factory_role_keepalive_gates(
                     )
                     await asyncio.gather(*factory._role_finishers.values(), return_exceptions=True)
             return
-        if gate == "revoke-during-adoption":
+        if gate in {"revoke-during-adoption", "files-deleting"}:
             from omnigent.db.db_models import SqlConversation
             from omnigent.db.query_context import current_query_name
             from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
@@ -5423,15 +5425,18 @@ async def test_factory_role_keepalive_gates(
             recovery = asyncio.create_task(keeper.run_pass())
             try:
                 assert await asyncio.to_thread(reached.wait, 10)
-                revoked = await asyncio.to_thread(
-                    factory.settings.set_role_auto_start,
-                    pid,
-                    _role,
-                    actor_user_id=ALICE,
-                    allowed=False,
-                    expected_session_id=original,
-                )
-                assert _role not in revoked.config["factory"]["auto_start_roles"]
+                if gate == "files-deleting":
+                    await asyncio.to_thread(factory.file_lifecycle.mark_project_deleting, pid)
+                else:
+                    revoked = await asyncio.to_thread(
+                        factory.settings.set_role_auto_start,
+                        pid,
+                        _role,
+                        actor_user_id=ALICE,
+                        allowed=False,
+                        expected_session_id=original,
+                    )
+                    assert _role not in revoked.config["factory"]["auto_start_roles"]
             finally:
                 released.set()
                 await recovery
@@ -5443,6 +5448,21 @@ async def test_factory_role_keepalive_gates(
                 if item.id not in before
             ]
             assert len(candidates) == 1 and candidates[0].archived
+            if gate == "files-deleting":
+                stopped = await client.post(
+                    f"/v1/projects/{pid}/identities/orchestrator/session/stop", headers=HEADERS
+                )
+                archived = await client.patch(
+                    f"/v1/sessions/{original}", json={"archived": True}, headers=HEADERS
+                )
+                assert stopped.status_code == archived.status_code == 409
+                before = {item.id for item in store.list_conversations(include_archived=True).data}
+                keeper._retry.clear()
+                factory.wake_role_sessions(pid)
+                await keeper.run_pass()
+                assert {
+                    item.id for item in store.list_conversations(include_archived=True).data
+                } == before
             return
         if gate == "crash-interleaving":
             # SQL-boundary recovery after the reconciler's read must win over archival.
@@ -5782,9 +5802,12 @@ async def test_factory_role_keepalive_gates(
                     other_host = uuid.uuid4().hex
                     rows, ancestors = [], []
                     short_page = gate == "exit-budget-short-off"
-                    for index in range(3 if short_page else 48):
+                    sparse_page = gate == "exit-budget-sparse"
+                    row_count = 3 if short_page else 72 if sparse_page else 48
+                    deleted = {0, *range(24, 48)} if sparse_page else set()
+                    for index in range(row_count):
                         parent = None
-                        if 2 <= index < 47:
+                        if 2 <= index < 47 and index not in deleted:
                             if index == 3:
                                 parent = ancestors[0]
                             else:
@@ -5807,14 +5830,19 @@ async def test_factory_role_keepalive_gates(
                             project_id=pid,
                             labels={
                                 PROJECT_IDENTITY_LABEL_KEY: _role
-                                if index == 47
+                                if index == row_count - 1
                                 else LEAD_IDENTITY_UUID
                             }
                             if index != 0
+                            and (not sparse_page or index < 48 or index == row_count - 1)
                             else {},
                         )
                         store.set_session_live_status(row.id, "running")
                         rows.append(row)
+                    for index in sorted(deleted):
+                        assert await store.delete_conversation(
+                            rows[index].id, preserve_host_binding=host_id
+                        )
                     if not short_page:
                         factory.identities.set_active_session(pid, _role, rows[-1].id)
                         app.state.permission_store.grant(ALICE, rows[-1].id, LEVEL_OWNER)
@@ -5867,15 +5895,16 @@ async def test_factory_role_keepalive_gates(
                         )
                     finally:
                         sa.event.remove(engine, "before_cursor_execute", record_exit_queries)
-                    assert len(queries) == (3 if short_page else 3 * 2 + 1), queries
+                    page_count = 3 if sparse_page else 2
+                    assert len(queries) == (3 if short_page else 3 * page_count + 1), queries
                     assert sum(
                         "FROM omnigent_conversation_metadata" in sql for sql in queries
-                    ) == (1 if short_page else 3)
+                    ) == (1 if short_page else page_count + 1)
                     assert sum("FROM conversations" in sql for sql in queries) == (
-                        1 if short_page else 2
+                        1 if short_page else page_count
                     )
                     assert sum("FROM conversation_labels" in sql for sql in queries) == (
-                        1 if short_page else 2
+                        1 if short_page else page_count
                     )
                     assert len(ancestor_queries) == (0 if gate.endswith("-off") else 17 * 3)
                     expected_crashes = (
@@ -5886,6 +5915,9 @@ async def test_factory_role_keepalive_gates(
                     assert dict(keeper._crashed) == expected_crashes
                     for index, row in enumerate(rows):
                         observed = store.get_conversation(row.id)
+                        if index in deleted:
+                            assert observed is None
+                            continue
                         if index in (1, 4) and not gate.endswith("-off"):
                             assert observed.live_status == "running"
                         else:

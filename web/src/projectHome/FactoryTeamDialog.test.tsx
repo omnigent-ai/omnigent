@@ -9,6 +9,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
 import { SLICE_KEY_HEADER } from "@/lib/routingKey";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
   APPROVAL_SKIPPING_MODES,
@@ -466,6 +467,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  sessionUpdatesSocket.stop();
   vi.unstubAllGlobals();
 });
 
@@ -1509,10 +1511,23 @@ describe("the Factory Team", () => {
     expect(within(dialog).getByRole("alert")).toHaveTextContent(message);
   });
 
-  it("refreshes a starting role until it is running, then stops polling", async () => {
+  it("refreshes a waiting role on the session stream, then stops polling when running", async () => {
     let reads = 0;
+    let starting = false;
     let running = false;
-    serve({
+    const sockets: { onmessage?: (event: MessageEvent) => void }[] = [];
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        constructor() {
+          sockets.push(this);
+        }
+        onmessage?: (event: MessageEvent) => void;
+        close() {}
+      },
+    );
+    sessionUpdatesSocket.start();
+    const recorded = serve({
       owned: true,
       override: (method, path) => {
         if (method !== "GET" || path !== `${PROJECT}/identities`) return undefined;
@@ -1525,8 +1540,12 @@ describe("the Factory Team", () => {
             data: [
               {
                 ...REVIEWER,
-                active_session_id: running ? LIVE_SESSION : "retained-predecessor",
-                ...(!running && { session_start: { state: "starting" } }),
+                active_session_id: running
+                  ? LIVE_SESSION
+                  : starting
+                    ? "retained-predecessor"
+                    : null,
+                ...(!running && { session_start: { state: starting ? "starting" : "waiting" } }),
               },
             ],
             router_identity_id: "orchestrator",
@@ -1538,6 +1557,17 @@ describe("the Factory Team", () => {
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Reviewer");
+    expect(within(dialog).getByRole("button", { name: "Start session" })).toBeVisible();
+    expect(within(dialog).queryByText("Starting session…")).toBeNull();
+    starting = true;
+    act(() =>
+      sockets.at(-1)?.onmessage?.({
+        data: JSON.stringify({
+          type: "changed",
+          items: [{ id: NEW_SESSION, project_id: PROJECT_ID }],
+        }),
+      } as MessageEvent),
+    );
     expect(await within(dialog).findByText("Starting session…")).toBeVisible();
     expect(within(dialog).queryByRole("button", { name: "Open session" })).toBeNull();
     running = true;
@@ -1553,6 +1583,7 @@ describe("the Factory Team", () => {
         }),
     );
     expect(reads).toBe(settledReads);
+    expect(writes(recorded)).toEqual([]);
   }, 15_000);
 
   it("opens the Lead's live session instead of starting another", async () => {

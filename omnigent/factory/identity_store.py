@@ -1028,12 +1028,14 @@ class SqlAlchemyProjectIdentityStore:
         def write(session: Session) -> bool:
             require_active_account(session, None)
             if require_auto_start:
+                from omnigent.factory.file_lifecycle import FILES_DELETING
                 from omnigent.factory.project_settings import auto_start_roles
 
                 project = _locked_project(session, key[1])
                 settings = decode_config(project.config).get(FACTORY_CONFIG_KEY, {})
                 if (
                     settings.get("enabled") is not True
+                    or settings.get(FILES_DELETING)
                     or key[2] not in auto_start_roles(settings)
                     or key[2] in retired_identities(settings)
                 ):

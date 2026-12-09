@@ -2537,6 +2537,15 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    def page_conversations_by_runner_id(
+        self,
+        runner_id: str,
+        *,
+        limit: int,
+        after: str | None = None,
+    ) -> PagedList[Conversation]: ...
+
+    @abstractmethod
     def set_host_id(
         self,
         conversation_id: str,

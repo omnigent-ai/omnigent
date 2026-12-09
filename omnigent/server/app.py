@@ -6005,14 +6005,13 @@ def create_app(
         interrupted_at = int(time.time())
         try:
             while True:
-                page = await asyncio.to_thread(
-                    conversation_store.list_conversations_by_runner_id,
+                scanned = await asyncio.to_thread(
+                    conversation_store.page_conversations_by_runner_id,
                     runner_id,
                     limit=_RUNNER_EXIT_BATCH_SIZE,
                     after=after,
                 )
-                if not page:
-                    break
+                page = scanned.data
                 owners = (
                     await asyncio.to_thread(resolve_owners, page)
                     if factory_on and after is None
@@ -6052,8 +6051,8 @@ def create_app(
                             and conv.host_id == host_id
                         ):
                             app.state.factory.role_session_ended(conv, crashed=True)
-                after = page[-1].id
-                if len(page) < _RUNNER_EXIT_BATCH_SIZE:
+                after = scanned.last_id
+                if not scanned.has_more:
                     break
         except Exception:
             # Never lose the crash event to a failed session lookup.

@@ -2,7 +2,7 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useId, useState, useRef, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, useRef, type FormEvent, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { Textarea } from "@/components/ui/textarea";
 import {
   LEAD_IDENTITY_ID,
@@ -163,6 +164,17 @@ export function FactoryTeamDialog({
         ? 5_000
         : false,
   });
+  const { data: identityList, refetch: refetchIdentities } = identities;
+  useEffect(() => {
+    if (!identityList?.data.some((identity) => identity.session_start?.state === "waiting")) return;
+    return sessionUpdatesSocket.subscribe((frame) => {
+      if (
+        frame.type === "hosts_changed" ||
+        (frame.type === "changed" && frame.items.some((item) => item.project_id === projectId))
+      )
+        void refetchIdentities();
+    });
+  }, [identityList, refetchIdentities, projectId]);
   // The new-member form or an identity's id; Routing opens over it without closing it.
   const [selected, setSelected] = useState<string>(initialSelection);
   const [routingOpen, setRoutingOpen] = useState(false);

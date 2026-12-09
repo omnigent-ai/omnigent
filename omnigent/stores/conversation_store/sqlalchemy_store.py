@@ -6900,6 +6900,18 @@ class SqlAlchemyConversationStore(ConversationStore):
         after: str | None = None,
         label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
+        return self.page_conversations_by_runner_id(
+            runner_id, limit=limit, after=after, label_keys=label_keys
+        ).data
+
+    def page_conversations_by_runner_id(
+        self,
+        runner_id: str,
+        *,
+        limit: int | None,
+        after: str | None = None,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> PagedList[Conversation]:
         """
         Return the conversations bound to the given ``runner_id``.
 
@@ -6909,7 +6921,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
         :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
-        :returns: List of :class:`Conversation` entities.
+        :returns: Hydrated conversations with continuation from the scanned metadata.
         """
         query = select(SqlConversationMetadata).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -6922,7 +6934,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_conversations_by_runner_id") as session:
             meta_rows = session.execute(query).scalars().all()
         if not meta_rows:
-            return []
+            return PagedList()
         conv_ids = [m.id for m in meta_rows]
         meta_by_id = {m.id: m for m in meta_rows}
         with self._conv_session("list_conversations_by_runner_id") as ap_sess:
@@ -6946,10 +6958,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         if limit is not None:
             position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
             ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
-        return [
-            _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
-            for r in ap_rows
-        ]
+        return PagedList(
+            data=[
+                _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
+                for r in ap_rows
+            ],
+            first_id=conv_ids[0],
+            last_id=conv_ids[-1],
+            has_more=limit is not None and len(meta_rows) == limit,
+        )
 
     def set_host_id(
         self,

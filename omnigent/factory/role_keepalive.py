@@ -22,6 +22,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.background import background_scope
+from omnigent.factory.file_lifecycle import FILES_DELETING
 from omnigent.factory.identity_sessions import (
     ROLE_LIFECYCLE_LABEL_KEYS,
     role_host_id,
@@ -257,6 +258,8 @@ class FactoryRoleKeepalive:
     async def _project(self, project_id: str) -> None:
         project = await asyncio.to_thread(self.runtime.project, project_id, refresh_gate=False)
         if project is None or not await asyncio.to_thread(self.runtime.project_active, project):
+            return
+        if factory_settings(project.config).get(FILES_DELETING):
             return
         from omnigent.server.routes._session_create_validation import (
             validate_factory_project_runtime_config,
