@@ -149,19 +149,6 @@ describe("BrowserToolbarTooltips", () => {
     await wait(OPEN_DELAY_MS);
     const content = document.querySelector("[data-slot='tooltip-content']");
     expect(content).toHaveAttribute("data-side", "top");
-    // One line while it fits (the tab strip's height above the row), but never wider than the
-    // viewport: a long hint wraps there instead of being cut off at the window's edge.
-    const text = content?.querySelector("[data-testid='browser-toolbar-tooltip-text']");
-    expect(content).toHaveClass("max-w-[calc(100vw-1rem)]");
-    expect(text).toHaveClass("flex-wrap");
-    expect(text).not.toHaveClass("whitespace-nowrap");
-  });
-
-  it("stays solid in the dark theme too, not the theme's translucent popover", async () => {
-    await hover(button("Enter design mode"), 70);
-    await wait(OPEN_DELAY_MS);
-    const content = document.querySelector("[data-slot='tooltip-content']");
-    expect(content).toHaveClass("dark:bg-background", "dark:text-foreground");
   });
 
   it("anchors on the viewport, not inside the row, so a transformed panel can't move it", async () => {

@@ -144,18 +144,6 @@ describe("design tools: React, in the page's own world", () => {
     assert.equal(marks(t), 0);
   });
 
-  it("passes on no React reply too large to be a real one", async () => {
-    const huge = BRIDGE.replace(
-      'components: [el.id === "app" ? "App" : "Heading"]',
-      'components: ["x".repeat(70000)]',
-    );
-    const t = reactPage({ reactBridge: () => huge });
-    const key = await keyOfHeading(t);
-    assert.deepEqual(await t.ask("react", { target: { key } }), NULL);
-    // A parent pick whose React part is oversized gives null too (the page wrote it).
-    assert.deepEqual(await t.ask("reactParent", { key }), NULL);
-  });
-
   it("bounds a parent pick's DOM hit where it's built, and caps its React part", async () => {
     const t = reactPage();
     const key = await keyOfHeading(t);
@@ -169,7 +157,7 @@ describe("design tools: React, in the page's own world", () => {
     assert.deepEqual(parent.react.components, ["App"]);
   });
 
-  it("caps a React reply in the page's script, before it crosses to main", async () => {
+  it("caps a React reply in the page's script, passing on none too large to be real", async () => {
     const huge = BRIDGE.replace(
       'components: [el.id === "app" ? "App" : "Heading"]',
       'components: ["x".repeat(70000)]',
@@ -183,8 +171,9 @@ describe("design tools: React, in the page's own world", () => {
       if (typeof answer === "string") returned.push(answer.length);
       return answer;
     };
-    await t.ask("react", { target: { key } });
-    await t.ask("reactParent", { key });
+    assert.deepEqual(await t.ask("react", { target: { key } }), NULL);
+    // A parent pick whose React part is oversized gives null too (the page wrote it).
+    assert.deepEqual(await t.ask("reactParent", { key }), NULL);
     assert.ok(Math.max(...returned) <= 64 * 1024, "nothing larger than the cap came back");
   });
 

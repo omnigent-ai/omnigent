@@ -149,14 +149,14 @@ describe("what the page says about an element itself", () => {
   });
 
   it("goes on without a hook that answers late, even synchronously", async () => {
-    offer(() => {
-      const until = performance.now() + 1100;
-      while (performance.now() < until) {
-        // busy, as a slow synchronous hook is: the timer can't fire meanwhile
-      }
-      return { lines: [{ label: "A", value: "b" }] };
-    });
-    expect(await bridge().describe(byTestId("title"))).not.toHaveProperty("page");
+    // A synchronous hook keeps the timer from firing, so lateness shows only on the clock.
+    const clock = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(1100);
+    try {
+      offer(() => ({ lines: [{ label: "A", value: "b" }] }));
+      expect(await bridge().describe(byTestId("title"))).not.toHaveProperty("page");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("copies only the reply's lines, bounded", async () => {

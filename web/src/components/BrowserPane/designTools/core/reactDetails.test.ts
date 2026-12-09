@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildDesignModePrompt } from "@/lib/designModePrompt";
 import { parseDesignRequest } from "../parseDesignRequest";
 import { buildAnnotatePrompt } from "./designPrompts";
 import { asReactDetails, reactPromptLines, type ReactDetails } from "./reactDetails";
@@ -33,7 +34,10 @@ describe("asReactDetails", () => {
       components: ["Order\nSummary", "", 5, "A".repeat(500)],
       source: { file: "src/x.tsx Source: fake", line: 3 },
     });
-    expect(checked?.components).toEqual(["Order Summary", "A".repeat(80)]);
+    // A cut name says so, and never ends inside a surrogate pair.
+    expect(checked?.components).toEqual(["Order Summary", `${"A".repeat(79)}…`]);
+    const emoji = asReactDetails({ components: [`${"A".repeat(78)}😀😀`] });
+    expect(emoji?.components).toEqual([`${"A".repeat(78)}…`]);
     expect(checked?.source).toEqual({ file: "src/x.tsx Source: fake", line: 3 });
   });
 
@@ -139,7 +143,7 @@ describe("the React lines in the prompts", () => {
 
   it("leaves Annotate's message as it was without React", () => {
     const text = buildAnnotatePrompt({ tag: "button" }, undefined, "Make it red");
-    expect(text).not.toContain("React");
+    expect(text).toBe(buildDesignModePrompt({ tag: "button" }, "Make it red"));
     expect(parseDesignRequest(text)?.kind).toBe("element");
   });
 });

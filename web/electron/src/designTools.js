@@ -239,18 +239,18 @@ function createDesignTools({
       opTimeoutMs,
     );
 
-  /** Code in the page's own world (where React's data is), answering within opTimeoutMs. */
-  const inPage = (webContents, code) =>
-    withTimeout(Promise.resolve(webContents.executeJavaScript(code)), opTimeoutMs);
+  /** Code in the page's own world (where React's data is), answering within `ms`. */
+  const inPage = (webContents, code, ms = opTimeoutMs) =>
+    withTimeout(Promise.resolve(webContents.executeJavaScript(code)), ms);
 
   /** The two worlds a React lookup works across, in `webContents`. */
   const reactWorlds = (webContents) => ({
     tools: (code) => inWorld(webContents, code),
-    page: (code) => inPage(webContents, code),
+    page: (code) => inPage(webContents, code, reactTimeoutMs),
     load: async () => {
       const source = reactBridge();
       if (!source) return false;
-      await inPage(webContents, source);
+      await inPage(webContents, source, reactTimeoutMs);
       return true;
     },
   });

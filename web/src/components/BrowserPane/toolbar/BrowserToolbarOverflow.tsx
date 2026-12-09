@@ -14,6 +14,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
+import { getEmbedRoot } from "@/lib/host";
 
 /** Below this, the address bar is too narrow to read a URL: the tools move to the menu... */
 export const MIN_ADDRESS_WIDTH = 180;
@@ -122,6 +123,9 @@ interface Still {
   aspect: number;
 }
 
+/** The longest the menu waits for the page's still before it opens without one. */
+const STILL_WAIT_MS = 2000;
+
 /** How long the still stays after the menu closes, while the page view comes back. */
 const STILL_LINGER_MS = 150;
 
@@ -195,7 +199,13 @@ export function BrowserToolbarOverflow({ active = true }: { active?: boolean }) 
     clearTimeout(linger.current);
     const mine = ++generation.current;
     const shown = entriesOf(moved);
-    const frame = await stillOf(row);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const frame = await Promise.race([
+      stillOf(row),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(resolve, STILL_WAIT_MS, null);
+      }),
+    ]).finally(() => clearTimeout(timer));
     opening.current = false;
     if (generation.current !== mine) return;
     setStill(frame);
@@ -304,7 +314,7 @@ export function BrowserToolbarOverflow({ active = true }: { active?: boolean }) 
               height: Math.min(still.rect.height, still.rect.width * still.aspect),
             }}
           />,
-          document.body,
+          getEmbedRoot() ?? document.body,
         )}
       {moved.length > 0 && (
         <DropdownMenu
@@ -328,8 +338,10 @@ export function BrowserToolbarOverflow({ active = true }: { active?: boolean }) 
           <DropdownMenuContent align="end" className="min-w-56">
             {/* The desktop's page view paints over this menu: hidden meanwhile, its still in its place. */}
             <SuppressBrowserView />
-            {entries.map((entry) => (
-              <Fragment key={entry.label}>
+            {entries.map((entry, index) => (
+              <Fragment
+                key={`${entry.label}:${entries.slice(0, index).filter((e) => e.label === entry.label).length}`}
+              >
                 {entry.newGroup && <DropdownMenuSeparator />}
                 <DropdownMenuItem
                   role={entry.pressed === undefined ? "menuitem" : "menuitemcheckbox"}

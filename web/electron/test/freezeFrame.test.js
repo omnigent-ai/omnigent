@@ -2,7 +2,7 @@
 // and the design tools channel's `freezeFrame` request for it.
 
 const assert = require("node:assert/strict");
-const { describe, it } = require("node:test");
+const { afterEach, beforeEach, describe, it } = require("node:test");
 
 const { freezeFrame } = require("../src/freezeFrame");
 const { registerDesignToolsIpc } = require("../src/designTools");
@@ -22,6 +22,15 @@ function entryWith({ visible = true, capture = async () => image() } = {}) {
     },
   };
 }
+
+// The capture's deadline timer is unreferenced, so it doesn't keep the process alive: this does,
+// so a test awaiting that deadline isn't ended before it fires.
+const { setInterval: keepAlive, clearInterval: letGo } = globalThis;
+let alive;
+beforeEach(() => {
+  alive = keepAlive(() => {}, 1000);
+});
+afterEach(() => letGo(alive));
 
 describe("freezeFrame", () => {
   it("gives the page's image and its view's rect in the app's CSS pixels", async () => {

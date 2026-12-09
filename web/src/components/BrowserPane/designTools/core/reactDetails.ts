@@ -1,7 +1,7 @@
 // What a React page told the design tools about an element (pageReact/bridge.ts), checked,
 // and how the design prompts say it. It comes from the page, so every field is untrusted:
 // kept only with the right shape, control characters stripped and lengths clamped.
-import { asPageDetails, pageDetailLines, type PageDetails } from "./pageDetails";
+import { asPageDetails, clean, pageDetailLines, type PageDetails } from "./pageDetails";
 import { quoted } from "./quotedText";
 
 export interface ReactSource {
@@ -35,14 +35,6 @@ const MAX_COMPONENTS = 8;
 const NAME_MAX = 80;
 const KEY_MAX = 200;
 const FILE_MAX = 300;
-// eslint-disable-next-line no-control-regex -- stripping control characters from page text
-const CONTROL = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
-
-function clean(value: unknown, max: number): string {
-  if (typeof value !== "string") return "";
-  return value.replace(CONTROL, " ").replace(/\s+/g, " ").trim().slice(0, max);
-}
-
 const position = (value: unknown) =>
   typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
 

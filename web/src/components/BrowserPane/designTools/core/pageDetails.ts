@@ -32,7 +32,8 @@ function clamp(text: string, max: number): string {
   return `${/[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut}…`;
 }
 
-function clean(value: unknown, max: number): string {
+/** Page text as one plain line of at most `max` characters (an ellipsis when cut). */
+export function clean(value: unknown, max: number): string {
   return clamp(plain(value), max);
 }
 

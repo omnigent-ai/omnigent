@@ -22,6 +22,8 @@ const HIT = {
   key: "e1",
 };
 
+type Bridge = (args: Call) => Promise<unknown>;
+
 interface Call {
   op: string;
   session?: string;
@@ -261,8 +263,15 @@ describe("DesktopDesignTools: Annotate on a React page", () => {
   it("sends the DOM details alone where main says nothing about React (an older app)", async () => {
     const shell = fakeShell();
     const overlays = fakeOverlays();
-    shell.page.mockImplementation(async (call) =>
-      call.op === "hitTest" ? JSON.stringify(HIT) : "null",
+    shell.page.mockImplementation(async () => JSON.stringify(HIT));
+    // An older main refuses the React operations, as it does any request it doesn't know.
+    const shellBridge = (window as unknown as { omnigentDesktop: { browserDesignTools: Bridge } })
+      .omnigentDesktop;
+    const known = shellBridge.browserDesignTools;
+    shellBridge.browserDesignTools = vi.fn(async (args: Call) =>
+      ["react", "reactParent", "elementRect"].includes(args.op)
+        ? { ok: false, error: "unknown design tools request" }
+        : known(args),
     );
     renderTools();
     await openAnnotate();

@@ -18,6 +18,7 @@ import {
   isSteppingOut,
   pickElement,
   pickEnclosingComponent,
+  REACT_REPLY_MAX,
   SENDING,
   sendAnnotation,
 } from "./toolActions";
@@ -217,6 +218,18 @@ describe("Annotate on a React page", () => {
     step(JSON.stringify({ ...CART_HIT, react: CART }));
     await expect(stepping).resolves.toBe(true);
     expect(tabTools(TAB).picked).toMatchObject({ key: "e9", element: { tag: "section" } });
+  });
+
+  it("keeps the pick when the page's step-out reply is oversized", async () => {
+    unregister = withReact({
+      react: async () => JSON.stringify(BUTTON),
+      reactParent: async () => JSON.stringify({ ...CART_HIT, pad: "x".repeat(REACT_REPLY_MAX) }),
+    });
+    openTool(TAB, "annotate");
+    replies.push(JSON.stringify(HIT));
+    await pickElement(session(), 2, 3);
+    await expect(pickEnclosingComponent(session())).resolves.toBe(false);
+    expect(tabTools(TAB).picked).toMatchObject({ key: "e1" });
   });
 
   it("keeps the pick when the page can't step out", async () => {

@@ -95,6 +95,25 @@ function sendOutcome(notice: string | null, tool: string): CommandResult {
   return { ok: false, error: notice ?? `${tool} closed before it sent.` };
 }
 
+/** Why Annotate's parent-component button can't run now, or undefined. */
+function parentBlocked(picked: Hit | null, steppingOut: boolean): string | undefined {
+  if (!canPickEnclosingComponent(picked)) {
+    return "The picked element isn't in a React component the page told us about.";
+  }
+  return steppingOut ? "Already picking the parent component." : undefined;
+}
+
+/** Why Annotate's Send can't run now, or undefined. */
+function sendBlocked(
+  picked: Hit | null,
+  steppingOut: boolean,
+  request: string,
+): string | undefined {
+  if (!picked) return "Point at an element on the page first.";
+  if (steppingOut) return "Wait for the parent component to be picked first.";
+  return request.trim() ? undefined : "Say what should change first.";
+}
+
 /**
  * The open tool's session (see toolSession.ts). A tool that works in the page (`usesPage`)
  * closes, saying why, when the page can't run it.
@@ -199,11 +218,7 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
   // Steps the pick out to the React component around it (React dev builds).
   const [steppingOut, setSteppingOut] = useState(false);
   const parentCommand: DesignCommand = {
-    blocked: !canPickEnclosingComponent(picked)
-      ? "The picked element isn't in a React component the page told us about."
-      : steppingOut
-        ? "Already picking the parent component."
-        : undefined,
+    blocked: parentBlocked(picked, steppingOut),
     run: async () => {
       if (!session) return { ok: false, error: "The tool closed." };
       // A second step before the first lands is refused here, so it can't clear the flag.
@@ -212,7 +227,7 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
       }
       setSteppingOut(true);
       const stepped = await pickEnclosingComponent(session);
-      if (!session.isEnded) setSteppingOut(false);
+      setSteppingOut(false);
       if (stepped) return { ok: true };
       if (!session.isEnded) onNotice(PARENT_FAILED);
       return { ok: false, error: PARENT_FAILED };
@@ -220,13 +235,11 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
   };
 
   const sendCommand: DesignCommand = {
-    blocked: !picked
-      ? "Point at an element on the page first."
-      : steppingOut || (session !== null && isSteppingOut(session))
-        ? "Wait for the parent component to be picked first."
-        : !request.trim()
-          ? "Say what should change first."
-          : undefined,
+    blocked: sendBlocked(
+      picked,
+      steppingOut || (session !== null && isSteppingOut(session)),
+      request,
+    ),
     run: send,
   };
 

@@ -154,7 +154,9 @@ export async function pickEnclosingComponent(session: ToolSession): Promise<bool
   if (!page?.reactParent || !samePick(session.state().picked, current)) return false;
   steppingOut.add(session);
   try {
-    const reply: unknown = JSON.parse(await page.reactParent(current.key));
+    const raw = await page.reactParent(current.key);
+    if (raw.length > REACT_REPLY_MAX) return false;
+    const reply: unknown = JSON.parse(raw);
     const hit = asHit(reply);
     if (!hit || !samePick(session.state().picked, current)) return false;
     const react = asReactDetails((reply as { react?: unknown }).react);

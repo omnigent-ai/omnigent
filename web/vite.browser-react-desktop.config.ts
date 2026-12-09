@@ -37,7 +37,7 @@ export default defineConfig({
     outDir: path.resolve(__dirname, "electron/browser-react"),
     emptyOutDir: true,
     copyPublicDir: false,
-    // The page is a dev build in the desktop app's own Chromium.
+    // Runs only in Electron's bundled Chromium, so es2020 is safe.
     target: "es2020",
     minify: true,
     sourcemap: false,

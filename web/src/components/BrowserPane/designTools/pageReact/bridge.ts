@@ -9,12 +9,7 @@ import {
   isHostFiber,
 } from "bippy";
 import { getSource, normalizeFileName } from "bippy/source";
-
-export interface ReactSource {
-  file: string;
-  line?: number;
-  column?: number;
-}
+import type { ReactSource } from "../core/reactDetails";
 
 /** What the page's React knows about an element. */
 export interface ReactDetails {
@@ -84,13 +79,18 @@ function namedComponents(fiber: Fiber, limit = MAX_COMPONENTS): Fiber[] {
   return found;
 }
 
-function withTimeout<T>(promise: Promise<T>, fallback: T): Promise<T> {
-  return Promise.race([
-    promise.catch(() => fallback),
-    new Promise<T>((resolve) => {
-      setTimeout(() => resolve(fallback), SOURCE_TIMEOUT_MS);
-    }),
-  ]);
+async function withTimeout<T>(promise: Promise<T>, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.catch(() => fallback),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), SOURCE_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function sourceOf(fiber: Fiber): Promise<ReactSource | undefined> {

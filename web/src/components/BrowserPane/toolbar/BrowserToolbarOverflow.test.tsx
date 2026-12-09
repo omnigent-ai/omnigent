@@ -221,6 +221,33 @@ describe("BrowserToolbarOverflow", () => {
       await waitFor(() => expect(still()).toBeNull());
     });
 
+    it("opens the menu without a still when the page's capture never answers", async () => {
+      vi.useFakeTimers();
+      try {
+        desktop(
+          () =>
+            new Promise(() => {
+              // never settles
+            }),
+        );
+        render(
+          <div data-browser-pane-conversation="conv_1">
+            <Toolbar />
+          </div>,
+        );
+        await layOut(MIN_ADDRESS_WIDTH - 40);
+        await openMore();
+        expect(screen.queryByRole("menu")).toBeNull();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2500);
+        });
+        expect(screen.getByRole("menu")).toBeInTheDocument();
+        expect(still()).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("closes its menu, and drops its still, when its pane goes inactive", async () => {
       const bridge = desktop(STILL);
       const row = (active: boolean) => (
