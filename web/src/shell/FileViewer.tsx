@@ -759,9 +759,10 @@ function FileViewerBody({
     if (project?.readRecoveryRevision) setProjectDownloadError(null);
   }, [project?.readRecoveryRevision]);
   const projectReadError = project
-    ? [fileQuery.error, commentsQuery.error, projectDownloadError].find(
+    ? (project.readRefusalError ??
+      [fileQuery.error, commentsQuery.error, projectDownloadError].find(
         (error) => error && "status" in error && [401, 403].includes(Number(error.status)),
-      )
+      ))
     : undefined;
   const projectReadDenied = !!projectReadError;
   const canEdit = permissionCanEdit && !projectReadDenied;
@@ -2113,115 +2114,121 @@ function FileViewerBody({
   // when it fits, as the visible toolbar. `interactive` is false for the
   // measurement clone so it stays out of the tab order / a11y tree.
   const renderActionButtons = (interactive: boolean) =>
-    toolbarActions.map((action) =>
-      action.menu ? (
-        // A settings menu: one trigger opening a list of independent items
-        // (toggles + actions). Toggles carry `keepOpen` so the menu stays open
-        // as the user flips them; actions close it on select.
-        <DropdownMenu
-          key={action.key}
-          onOpenChange={(isOpen) => {
-            if (isOpen) action.onMenuOpen?.();
-          }}
-        >
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={action.label}
-                    tabIndex={interactive ? undefined : -1}
+    project?.readRefusalError
+      ? null
+      : toolbarActions.map((action) =>
+          action.menu ? (
+            // A settings menu: one trigger opening a list of independent items
+            // (toggles + actions). Toggles carry `keepOpen` so the menu stays open
+            // as the user flips them; actions close it on select.
+            <DropdownMenu
+              key={action.key}
+              onOpenChange={(isOpen) => {
+                if (isOpen) action.onMenuOpen?.();
+              }}
+            >
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={action.label}
+                        tabIndex={interactive ? undefined : -1}
+                      >
+                        {action.icon}
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+              <DropdownMenuContent align="end" className="w-auto min-w-40">
+                {action.menu.map((item) =>
+                  item.link || item.disabledReason ? (
+                    renderLinkOrDisabledMenuItem(item)
+                  ) : (
+                    <DropdownMenuItem
+                      key={item.key}
+                      className="whitespace-nowrap"
+                      onSelect={
+                        interactive
+                          ? (e) => {
+                              if (item.keepOpen) e.preventDefault();
+                              item.onSelect();
+                            }
+                          : undefined
+                      }
+                    >
+                      {item.icon}
+                      {item.label}
+                      {item.shortcut && (
+                        <CompactShortcutKeys keys={item.shortcut} className="ml-auto pl-4" />
+                      )}
+                      {item.active && !item.noActiveCheck && (
+                        <CheckIcon className="ml-auto size-4" />
+                      )}
+                    </DropdownMenuItem>
+                  ),
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : action.options ? (
+            // A picker: one trigger opening a menu of mutually-exclusive choices.
+            <DropdownMenu key={action.key}>
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size={action.textLabel ? "sm" : "icon-sm"}
+                        aria-label={action.label}
+                        tabIndex={interactive ? undefined : -1}
+                      >
+                        {action.icon}
+                        {action.textLabel}
+                        <ChevronDownIcon />
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+              <DropdownMenuContent align="end" className="w-auto min-w-40">
+                <DropdownMenuLabel>{action.tooltip ?? action.label}</DropdownMenuLabel>
+                {action.options.map((option) => (
+                  <DropdownMenuItem
+                    key={option.key}
+                    className={cn("whitespace-nowrap")}
+                    onSelect={interactive ? option.onSelect : undefined}
                   >
-                    {action.icon}
-                  </Button>
-                </DropdownMenuTrigger>
-              </TooltipTrigger>
-              <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-          <DropdownMenuContent align="end" className="w-auto min-w-40">
-            {action.menu.map((item) =>
-              item.link || item.disabledReason ? (
-                renderLinkOrDisabledMenuItem(item)
-              ) : (
-                <DropdownMenuItem
-                  key={item.key}
-                  className="whitespace-nowrap"
-                  onSelect={
-                    interactive
-                      ? (e) => {
-                          if (item.keepOpen) e.preventDefault();
-                          item.onSelect();
-                        }
-                      : undefined
-                  }
-                >
-                  {item.icon}
-                  {item.label}
-                  {item.shortcut && (
-                    <CompactShortcutKeys keys={item.shortcut} className="ml-auto pl-4" />
-                  )}
-                  {item.active && !item.noActiveCheck && <CheckIcon className="ml-auto size-4" />}
-                </DropdownMenuItem>
-              ),
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      ) : action.options ? (
-        // A picker: one trigger opening a menu of mutually-exclusive choices.
-        <DropdownMenu key={action.key}>
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size={action.textLabel ? "sm" : "icon-sm"}
-                    aria-label={action.label}
-                    tabIndex={interactive ? undefined : -1}
-                  >
-                    {action.icon}
-                    {action.textLabel}
-                    <ChevronDownIcon />
-                  </Button>
-                </DropdownMenuTrigger>
-              </TooltipTrigger>
-              <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-          <DropdownMenuContent align="end" className="w-auto min-w-40">
-            <DropdownMenuLabel>{action.tooltip ?? action.label}</DropdownMenuLabel>
-            {action.options.map((option) => (
-              <DropdownMenuItem
-                key={option.key}
-                className={cn("whitespace-nowrap")}
-                onSelect={interactive ? option.onSelect : undefined}
-              >
-                {option.icon}
-                {option.label}
-                {option.active && <CheckIcon className="ml-auto size-4" />}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      ) : (
-        <TooltipProvider key={action.key}>
-          <Tooltip>
-            <TooltipTrigger asChild>{renderActionButton(action, interactive)}</TooltipTrigger>
-            <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
-      ),
-    );
+                    {option.icon}
+                    {option.label}
+                    {option.active && <CheckIcon className="ml-auto size-4" />}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : (
+            <TooltipProvider key={action.key}>
+              <Tooltip>
+                <TooltipTrigger asChild>{renderActionButton(action, interactive)}</TooltipTrigger>
+                <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          ),
+        );
 
   const innerContent = (
     <>
       <div
         ref={toolbarHeaderRef}
+        hidden={!!project?.readRefusalError}
+        style={project?.readRefusalError ? { display: "none" } : undefined}
         className={
           besideSidebar
             ? cn(
@@ -2335,7 +2342,7 @@ function FileViewerBody({
           <SaveStatusChip status={saveStatus} chipRef={toolbarChipRef} />
           {/* Collapse overflowing actions into "⋯". The offscreen clone measures the full row. */}
           <div className="flex items-center justify-end gap-1">
-            {toolbarCollapsed ? (
+            {toolbarCollapsed && !project?.readRefusalError ? (
               <DropdownMenu
                 onOpenChange={(isOpen) => {
                   // The overflow shows every menu's items, so each one opening applies.

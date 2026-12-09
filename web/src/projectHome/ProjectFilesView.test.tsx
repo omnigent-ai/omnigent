@@ -185,42 +185,248 @@ describe("Factory files", () => {
     ]);
   });
 
-  it("lets Viewers browse files and inferred folders without write controls", async () => {
-    show(
-      <>
-        <ProjectFileViewerHost projectId="project" level={LEVEL_READ} />
-        <ProjectFilesView
-          projectId="project"
-          projectName="Example"
-          level={LEVEL_READ}
-          canEdit={false}
-        />
-      </>,
-    );
-    expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
-    expect(await screen.findByRole("button", { name: /Open folder research/ })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
-    expect(screen.queryByLabelText("Upload project file")).toBeNull();
-    expect(screen.queryByRole("button", { name: "New" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Example" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
-    await screen.findByText("<script>unsafe()</script>");
-    expect(screen.getAllByRole("dialog")).toHaveLength(1);
-    expect(screen.queryByLabelText("File comment")).toBeNull();
-    fireEvent.pointerDown(screen.getByRole("button", { name: "File actions" }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    expect(screen.getByRole("menuitem", { name: "Find in file" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Manage file…" })).toBeNull();
-
-    expect(
-      vi
-        .mocked(authenticatedFetch)
-        .mock.calls.every(([, init]) => !init?.method || init.method === "GET"),
-    ).toBe(true);
-  });
+  // A refused origin list must conceal the independent host without losing local edits.
+  it.each([
+    { source: "files", dirty: false, checkOrdering: false },
+    { source: "files", dirty: false, checkOrdering: true },
+    { source: "folders", dirty: false },
+    { source: "attachments", dirty: false },
+    { source: "files", dirty: true },
+    { source: "attachments", dirty: true },
+  ])(
+    "lets Viewers browse files and inferred folders without write controls: %j",
+    async ({ source, dirty, checkOrdering }) => {
+      const sourceKey =
+        source === "attachments"
+          ? factoryKeys.ticketAttachments("project", "ticket")
+          : source === "folders"
+            ? factoryKeys.folders("project")
+            : factoryKeys.fileList("project");
+      const sourcePath =
+        source === "attachments"
+          ? `${base}/tickets/ticket/attachments`
+          : source === "folders"
+            ? `${base}/files/folders`
+            : `${base}/files`;
+      const reads = { source: 0, detail: 0, content: 0, comments: 0, saves: 0 };
+      let refused = false;
+      let holdMetadata = false;
+      let finishMetadata: (() => void) | undefined;
+      serve(async (path, init) => {
+        if (path === sourcePath && (!init?.method || init.method === "GET")) {
+          reads.source += 1;
+          if (refused)
+            return json({ error: { code: "forbidden", message: "Origin list refused" } }, 403);
+        }
+        if (path === `${base}/files/file`) {
+          reads.detail += 1;
+          if (holdMetadata)
+            await new Promise<void>((resolve) => {
+              finishMetadata = resolve;
+            });
+          return json(
+            dirty ? { ...file, filename: "notes.md", content_type: "text/markdown" } : file,
+          );
+        }
+        if (path.endsWith("/content")) {
+          reads.content += 1;
+          if (dirty)
+            return new Response("# Notes\n\nServer text.\n", {
+              headers: { "Content-Type": "text/markdown" },
+            });
+        }
+        if (path.endsWith("/comments")) {
+          reads.comments += 1;
+          return json(
+            page([
+              {
+                ...comment,
+                body: "Cached comment",
+                start_index: 0,
+                end_index: 0,
+                anchor_content: null,
+              },
+            ]),
+          );
+        }
+        if (path === `${base}/files` && init?.method === "POST") {
+          reads.saves += 1;
+          return json({ error: { code: "forbidden", message: "Save refused" } }, 403);
+        }
+        return undefined;
+      });
+      const level = dirty ? LEVEL_EDIT : LEVEL_READ;
+      const client = show(
+        <>
+          <ProjectFileViewerHost projectId="project" level={level} />
+          {source === "attachments" ? (
+            <FactoryTicketAttachments
+              projectId="project"
+              ticketId="ticket"
+              level={level}
+              canEdit={dirty}
+            />
+          ) : (
+            <ProjectFilesView
+              projectId="project"
+              projectName="Example"
+              level={level}
+              canEdit={dirty}
+            />
+          )}
+        </>,
+      );
+      expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+      if (source === "files" && !dirty) {
+        fireEvent.click(screen.getByRole("button", { name: /Open folder design/ }));
+        expect(
+          await screen.findByRole("button", { name: /Open folder research/ }),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+        expect(screen.queryByLabelText("Upload project file")).toBeNull();
+        expect(screen.queryByRole("button", { name: "New" })).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Example" }));
+      }
+      fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+      const content = await screen.findByText(dirty ? "Server text." : "<script>unsafe()</script>");
+      await screen.findByText("Cached comment");
+      expect(screen.getAllByRole("dialog")).toHaveLength(1);
+      let editor: Editor | undefined;
+      let unsaved: string | undefined;
+      if (dirty) {
+        editor = (content.closest(".tiptap") as HTMLElement & { editor: Editor }).editor;
+        act(() => editor!.commands.focus("end", { scrollIntoView: false }));
+        await waitFor(() => expect(editor!.isFocused).toBe(true));
+        act(() => editor!.commands.insertContent(" Retain this hosted edit."));
+        await screen.findByText("Retry", { exact: true });
+        unsaved = editor.getHTML();
+        await fileAction("Move");
+        expect(screen.getByLabelText("Move to folder")).toBeVisible();
+        if (source === "files") {
+          fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+          await screen.findByRole("heading", { name: "Permanently delete this file?" });
+        }
+      } else {
+        expect(screen.queryByLabelText("File comment")).toBeNull();
+        fireEvent.pointerDown(screen.getByRole("button", { name: "File actions" }), {
+          button: 0,
+          ctrlKey: false,
+        });
+        expect(screen.getByRole("menuitem", { name: "Find in file" })).toBeInTheDocument();
+        expect(screen.queryByRole("menuitem", { name: "Manage file…" })).toBeNull();
+        if (source !== "folders")
+          fireEvent.keyDown(screen.getByRole("menuitem", { name: "Find in file" }), {
+            key: "Escape",
+          });
+      }
+      const conceal = async () => {
+        await waitFor(() => {
+          if (dirty) expect(screen.getByText(/Retain this hosted edit/)).not.toBeVisible();
+          else expect(screen.queryByText("<script>unsafe()</script>")).toBeNull();
+        });
+        expect(screen.queryByText("Cached comment")).toBeNull();
+        expect(screen.queryByRole("button", { name: "File actions" })).toBeNull();
+        expect(screen.queryByRole("menuitem", { name: "Find in file" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Delete permanently" })).toBeNull();
+        expect(screen.queryByRole("textbox", { name: "Move to folder" })).toBeNull();
+        expect(screen.queryByLabelText("File comment")).toBeNull();
+        if (editor) {
+          expect(editor.isDestroyed).toBe(false);
+          await waitFor(() => expect(editor!.isEditable).toBe(false));
+        }
+      };
+      const beforeRefusal = { ...reads };
+      refused = true;
+      await client.invalidateQueries({ queryKey: sourceKey, exact: true });
+      await conceal();
+      expect(reads).toEqual({ ...beforeRefusal, source: beforeRefusal.source + 1 });
+      expect(client.getQueryState(factoryKeys.file("project", "file"))?.status).toBe("success");
+      expect(
+        client.getQueryState([...factoryKeys.file("project", "file"), "content", "viewer"])?.status,
+      ).toBe("success");
+      if (dirty && source === "attachments") {
+        const beforeListRecovery = { ...reads };
+        refused = false;
+        await client.invalidateQueries({ queryKey: sourceKey, exact: true });
+        await conceal();
+        expect(reads).toEqual({ ...beforeListRecovery, source: beforeListRecovery.source + 1 });
+      }
+      if (dirty && source === "files") {
+        const beforePendingRetry = { ...reads };
+        holdMetadata = true;
+        refused = false;
+        fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+        await waitFor(() => expect(finishMetadata).toBeTypeOf("function"));
+        refused = true;
+        await client.invalidateQueries({ queryKey: sourceKey, exact: true });
+        act(() => {
+          holdMetadata = false;
+          finishMetadata!();
+        });
+        await waitFor(() =>
+          expect(screen.getByRole("button", { name: "Retry file" })).toBeEnabled(),
+        );
+        await conceal();
+        expect(reads).toEqual({
+          ...beforePendingRetry,
+          source: beforePendingRetry.source + 1,
+          detail: beforePendingRetry.detail + 1,
+          content: beforePendingRetry.content + 1,
+          comments: beforePendingRetry.comments + 1,
+        });
+      }
+      const beforeRetry = { ...reads };
+      refused = false;
+      fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+      await waitFor(() =>
+        expect(
+          screen.getByText(dirty ? /Retain this hosted edit/ : "<script>unsafe()</script>"),
+        ).toBeVisible(),
+      );
+      await screen.findByText("Cached comment");
+      expect(reads).toEqual({
+        ...beforeRetry,
+        detail: beforeRetry.detail + 1,
+        content: beforeRetry.content + 1,
+        comments: beforeRetry.comments + 1,
+      });
+      if (dirty && source === "attachments")
+        expect(client.getQueryState(sourceKey)?.error).toBeNull();
+      else expect(client.getQueryState(sourceKey)?.error).toMatchObject({ status: 403 });
+      if (editor) {
+        expect(editor.isDestroyed).toBe(false);
+        expect(editor.getHTML()).toBe(unsaved);
+        expect(editor.isEditable).toBe(true);
+      }
+      const beforeNewRefusal = { ...reads };
+      refused = true;
+      await client.invalidateQueries({ queryKey: sourceKey, exact: true });
+      await conceal();
+      expect(reads).toEqual({ ...beforeNewRefusal, source: beforeNewRefusal.source + 1 });
+      if (checkOrdering) {
+        const reopen = async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Close" }));
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+          fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+        };
+        const beforeStaleSuccess = { ...reads };
+        act(() => {
+          client.setQueryData(sourceKey, client.getQueryData(sourceKey), { updatedAt: 1 });
+        });
+        await conceal();
+        expect(reads).toEqual(beforeStaleSuccess);
+        await reopen();
+        await screen.findByRole("button", { name: "Retry file" });
+        await conceal();
+        refused = false;
+        await client.invalidateQueries({ queryKey: sourceKey, exact: true });
+        await conceal();
+        await reopen();
+        expect(await screen.findByText("<script>unsafe()</script>")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "Retry file" })).toBeNull();
+      }
+    },
+  );
 
   it("keeps a folder implied by files reachable without a placeholder", async () => {
     const archivedFile = { ...file, folder: "archive" };
@@ -2516,58 +2722,135 @@ it("lets Rename correct an unsafe stored URL instead of silently disabling the f
   });
 });
 
-it("opens and edits saved links without content or comment requests", async () => {
-  let current = {
-    ...file,
-    type: "link",
-    bytes: 0,
-    content_type: "application/x.omnigent-link",
-    link_url: "https://example.com/doc",
-    description: "Existing description",
-  };
-  let updated: unknown;
-  serve((path, init) => {
-    if (path === `${base}/files/file/link` && init?.method === "PATCH") {
-      updated = JSON.parse(String(init.body));
-      current = { ...current, ...(updated as object) };
-      return json(current);
-    }
-    if (path === `${base}/files`) return json(page([current]));
-    if (path === `${base}/files/file`) return json(current);
-    return undefined;
-  });
-  show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
-  const link = await screen.findByRole("link", { name: "Open link: Design notes" });
-  expect(link).toHaveAttribute("href", "https://example.com/doc");
-  expect(link).toHaveAttribute("rel", "noopener noreferrer");
-  fireEvent.click(screen.getByRole("button", { name: "Design notes" }));
-  expect(await screen.findByRole("heading", { name: "Edit link" })).toBeInTheDocument();
-  expect(await screen.findByText("Existing description")).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
-  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Revised title" } });
-  fireEvent.change(screen.getByLabelText("URL"), {
-    target: { value: "https://example.com/revised" },
-  });
-  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-  await waitFor(() =>
-    expect(updated).toEqual({
-      title: "Revised title",
-      link_url: "https://example.com/revised",
+// Saved links must also disappear when an origin list refuses the independently hosted viewer.
+it.each([false, true])(
+  "opens and edits saved links without content or comment requests (hosted: %s)",
+  async (hosted) => {
+    let current = {
+      ...file,
+      type: "link",
+      bytes: 0,
+      content_type: "application/x.omnigent-link",
+      link_url: "https://example.com/doc",
       description: "Existing description",
-    }),
-  );
-  expect(await screen.findByRole("button", { name: "Revised title" })).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "Open link: Revised title" })).toHaveAttribute(
-    "href",
-    "https://example.com/revised",
-  );
-  expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
-  expect(
-    vi
-      .mocked(authenticatedFetch)
-      .mock.calls.some(([path]) => /\/(content|comments)$/.test(String(path))),
-  ).toBe(false);
-});
+    };
+    let updated: unknown;
+    let listRefused = false;
+    let metadataFailure = false;
+    let metadataRefusal = false;
+    serve((path, init) => {
+      if (path === `${base}/files/file/link` && init?.method === "PATCH") {
+        updated = JSON.parse(String(init.body));
+        current = { ...current, ...(updated as object) };
+        return json(current);
+      }
+      if (path === `${base}/files`)
+        return listRefused
+          ? json({ error: { code: "forbidden", message: "Origin list refused" } }, 403)
+          : json(page([current]));
+      if (path === `${base}/files/file`)
+        return metadataRefusal
+          ? json({ error: { code: "forbidden", message: "Link read refused" } }, 403)
+          : metadataFailure
+            ? json({ error: { code: "temporary_failure", message: "Metadata unavailable" } }, 500)
+            : json(current);
+      return undefined;
+    });
+    const client = show(
+      <>
+        {hosted && <ProjectFileViewerHost projectId="project" level={LEVEL_EDIT} />}
+        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />
+      </>,
+    );
+    const link = await screen.findByRole("link", { name: "Open link: Design notes" });
+    expect(link).toHaveAttribute("href", "https://example.com/doc");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    fireEvent.click(screen.getByRole("button", { name: "Design notes" }));
+    expect(await screen.findByRole("heading", { name: "Edit link" })).toBeInTheDocument();
+    expect(await screen.findByText("Existing description")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Revised title" } });
+    fireEvent.change(screen.getByLabelText("URL"), {
+      target: { value: "https://example.com/revised" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(updated).toEqual({
+        title: "Revised title",
+        link_url: "https://example.com/revised",
+        description: "Existing description",
+      }),
+    );
+    expect(await screen.findByRole("button", { name: "Revised title" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open link: Revised title" })).toHaveAttribute(
+      "href",
+      "https://example.com/revised",
+    );
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+    if (hosted) {
+      fireEvent.click(screen.getByRole("button", { name: "Revised title" }));
+      await screen.findByLabelText("Name");
+      const count = () => vi.mocked(authenticatedFetch).mock.calls.length;
+      fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Keep this link edit" } });
+      metadataFailure = true;
+      await client.invalidateQueries({
+        queryKey: factoryKeys.file("project", "file"),
+        exact: true,
+      });
+      await screen.findByText(/Metadata unavailable/);
+      expect(screen.getByLabelText("Name")).toHaveValue("Keep this link edit");
+      const beforeFailedRetry = count();
+      fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+      await waitFor(() => expect(count()).toBe(beforeFailedRetry + 1));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Retry file" })).toBeEnabled());
+      expect(screen.getByLabelText("Name")).toHaveValue("Keep this link edit");
+      metadataFailure = false;
+      fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Retry file" })).toBeNull());
+      expect(screen.getByLabelText("Name")).toHaveValue("Keep this link edit");
+      metadataRefusal = true;
+      await client.invalidateQueries({
+        queryKey: factoryKeys.file("project", "file"),
+        exact: true,
+      });
+      await waitFor(() => expect(screen.queryByLabelText("Name")).toBeNull());
+      metadataRefusal = false;
+      await act(async () => {
+        await client.invalidateQueries({
+          queryKey: factoryKeys.file("project", "file"),
+          exact: true,
+        });
+      });
+      await waitFor(() =>
+        expect(client.getQueryState(factoryKeys.file("project", "file"))?.status).toBe("success"),
+      );
+      await waitFor(() => expect(screen.queryByText(/Link read refused/)).toBeNull());
+      expect(screen.queryByLabelText("Name")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+      await screen.findByLabelText("Name");
+      const beforeRefusal = count();
+      listRefused = true;
+      await client.invalidateQueries({ queryKey: factoryKeys.fileList("project"), exact: true });
+      await waitFor(() => expect(screen.queryByLabelText("Name")).toBeNull());
+      expect(screen.queryByDisplayValue("https://example.com/revised")).toBeNull();
+      expect(screen.queryByRole("link", { name: /Open link/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+      expect(count()).toBe(beforeRefusal + 1);
+      const beforeRetry = count();
+      fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+      await screen.findByLabelText("Name");
+      expect(count()).toBe(beforeRetry + 1);
+      expect(client.getQueryState(factoryKeys.fileList("project"))?.error).toMatchObject({
+        status: 403,
+      });
+    }
+    expect(
+      vi
+        .mocked(authenticatedFetch)
+        .mock.calls.some(([path]) => /\/(content|comments)$/.test(String(path))),
+    ).toBe(false);
+  },
+);
 
 it.each([
   ["edit", 401, true],

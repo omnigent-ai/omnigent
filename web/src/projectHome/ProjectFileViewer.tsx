@@ -224,6 +224,12 @@ function useProjectFileRouteGuard(
   }, [context]);
 }
 
+interface ProjectReadRefusal {
+  error: Error;
+  queryHash: string;
+  refusedAt: number;
+}
+
 function ProjectFileDialog({
   projectId,
   fileId,
@@ -232,7 +238,19 @@ function ProjectFileDialog({
   onDeleted,
   initialAction = "view",
   navigationGuard,
-}: ProjectFileViewerProps & { navigationGuard?: { current: (() => Promise<boolean>) | null } }) {
+  projectReadRefusal: incomingProjectReadRefusal,
+}: ProjectFileViewerProps & {
+  navigationGuard?: { current: (() => Promise<boolean>) | null };
+  projectReadRefusal?: ProjectReadRefusal;
+}) {
+  const [retainedProjectReadRefusal, setRetainedProjectReadRefusal] = useState(
+    incomingProjectReadRefusal,
+  );
+  useLayoutEffect(() => {
+    if (incomingProjectReadRefusal) setRetainedProjectReadRefusal(incomingProjectReadRefusal);
+  }, [incomingProjectReadRefusal]);
+  const projectReadRefusal = incomingProjectReadRefusal ?? retainedProjectReadRefusal;
+  const projectReadError = projectReadRefusal?.error;
   const owner = useWorkspaceDraftOwner();
   const [dialogOpen, setDialogOpen] = useState(true);
   const closing = useRef(false);
@@ -276,9 +294,12 @@ function ProjectFileDialog({
     retry: false,
   });
   const client = useQueryClient();
+  const acknowledgedProjectReadRefusal = useRef<ProjectReadRefusal | undefined>(undefined);
+  const [linkReadRefused, setLinkReadRefused] = useState(false);
   const recovery = useMutation({
     retry: false,
-    mutationFn: async () => {
+    onSuccess: () => setLinkReadRefused(false),
+    mutationFn: async (refusal: ProjectReadRefusal | undefined) => {
       const key = factoryKeys.file(projectId, fileId);
       const content = client
         .getQueryCache()
@@ -323,9 +344,15 @@ function ProjectFileDialog({
         failure ??= error;
       }
       if (failure) throw failure instanceof Error ? failure : new Error(String(failure));
+      acknowledgedProjectReadRefusal.current = refusal;
       return Date.now();
     },
   });
+  const { mutate: recoverRead } = recovery;
+  const retryRead = useCallback(
+    () => recoverRead(projectReadRefusal),
+    [recoverRead, projectReadRefusal],
+  );
   const revalidateReadDenial = useCallback(
     (refusedAt = Infinity) => {
       const state = client.getQueryState(factoryKeys.file(projectId, fileId));
@@ -334,7 +361,21 @@ function ProjectFileDialog({
     },
     [client, projectId, fileId],
   );
-  const accessLost = fileReadDenied(file.error) || recovery.isError;
+  const projectReadRefused =
+    !!projectReadRefusal && projectReadRefusal !== acknowledgedProjectReadRefusal.current;
+  useLayoutEffect(() => {
+    if (
+      file.data?.type === "link" &&
+      (fileReadDenied(file.error) || fileReadDenied(recovery.error))
+    )
+      setLinkReadRefused(true);
+  }, [file.data?.type, file.error, recovery.error]);
+  const accessLost =
+    fileReadDenied(file.error) ||
+    projectReadRefused ||
+    (file.data?.type === "link"
+      ? linkReadRefused || fileReadDenied(recovery.error)
+      : recovery.isError);
   const documentKey = JSON.stringify([owner, projectId, fileId]);
   const [dirtyDocument, setDirtyDocument] = useState<string | null>(null);
   const onDocumentDirtyChange = useCallback(
@@ -443,20 +484,18 @@ function ProjectFileDialog({
           className="pointer-events-none absolute inset-0 [&>*]:pointer-events-auto"
         />
         {file.isPending && <p role="status">Loading file…</p>}
-        {(file.isError || recovery.isError || recovery.isPending) && (
+        {(file.isError || recovery.isError || recovery.isPending || accessLost) && (
           <>
-            {(file.error || recovery.error) && <FileError error={file.error || recovery.error} />}
-            <Button
-              variant="outline"
-              disabled={recovery.isPending}
-              onClick={() => recovery.mutate()}
-            >
+            {(file.error || recovery.error || projectReadRefused) && (
+              <FileError error={file.error || recovery.error || projectReadError} />
+            )}
+            <Button variant="outline" disabled={recovery.isPending} onClick={retryRead}>
               Retry file
             </Button>
           </>
         )}
         {file.data &&
-          (!accessLost || dirtyDocument === documentKey) &&
+          (!accessLost || dirtyDocument === documentKey || projectReadRefused) &&
           (file.data.type !== "link" ? (
             <div
               className={accessLost || recovery.isPending ? "hidden" : "contents"}
@@ -466,7 +505,8 @@ function ProjectFileDialog({
               <ProjectDocumentBody
                 key={documentKey}
                 onDirtyChange={onDocumentDirtyChange}
-                onRetryRead={recovery.mutate}
+                projectReadError={projectReadRefused ? projectReadError : undefined}
+                onRetryRead={retryRead}
                 readRecoveryPending={recovery.isPending}
                 readRecoveryRevision={recovery.data}
                 projectId={projectId}
@@ -481,7 +521,7 @@ function ProjectFileDialog({
                 portalContainer={portalContainer}
               />
             </div>
-          ) : (
+          ) : !accessLost ? (
             <FileBody
               key={fileId}
               projectId={projectId}
@@ -492,7 +532,7 @@ function ProjectFileDialog({
               initialAction={initialAction}
               onClose={onClose}
             />
-          ))}
+          ) : null)}
       </DialogContent>
     </Dialog>
   );
@@ -500,6 +540,7 @@ function ProjectFileDialog({
 
 /** A document uses the shared viewer while its data and permission scope stay project-local. */
 function ProjectDocumentBody({
+  projectReadError,
   onRetryRead,
   readRecoveryPending,
   readRecoveryRevision,
@@ -515,6 +556,7 @@ function ProjectDocumentBody({
   onReadDenied,
   portalContainer,
 }: {
+  projectReadError?: Error;
   onRetryRead: () => void;
   readRecoveryPending: boolean;
   readRecoveryRevision?: number;
@@ -541,12 +583,14 @@ function ProjectDocumentBody({
       owner,
       onReadDenied,
       onReadRefusal: setReadRefused,
+      readRefusalError: projectReadError,
       onRetryRead,
       readRecoveryPending,
       readRecoveryRevision,
     }),
     [
       projectId,
+      projectReadError,
       file,
       level,
       owner,
@@ -564,6 +608,9 @@ function ProjectDocumentBody({
   const [manage, setManage] = useState(false);
   const [folder, setFolder] = useState(file.folder);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  useLayoutEffect(() => {
+    if (projectReadError) setConfirmDelete(false);
+  }, [projectReadError]);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const [moveResult, setMoveResult] = useState<string | null>(null);
   const client = useQueryClient();
@@ -720,7 +767,7 @@ function ProjectDocumentBody({
       )}
       {mutation.error && mutation.variables === "move" && <FileError error={mutation.error} />}
       <Dialog
-        open={confirmDelete}
+        open={confirmDelete && !projectReadError}
         onOpenChange={(open) => {
           if (!mutation.isPending) setConfirmDelete(open);
         }}
@@ -767,10 +814,63 @@ export function ProjectFileViewerHost({
   projectId: string | null;
   level: number | null;
 }) {
+  const client = useQueryClient();
+  const owner = useWorkspaceDraftOwner();
+  const [readRefusal, setReadRefusal] = useState<{
+    projectId: string;
+    owner: string;
+    refusal: ProjectReadRefusal;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (!projectId) return;
+    const observe = (query: {
+      queryHash: string;
+      queryKey: readonly unknown[];
+      state: { error: unknown; errorUpdatedAt: number; dataUpdatedAt: number; status: string };
+    }) => {
+      const [scope, project, resource, item, child] = query.queryKey;
+      const files =
+        resource === "files" &&
+        (item === "list" || item === "folders") &&
+        query.queryKey.length === 4;
+      const attachments =
+        resource === "ticket" && child === "attachments" && query.queryKey.length === 5;
+      const error = query.state.error;
+      if (scope !== "factory" || project !== projectId || (!files && !attachments)) return;
+      if (query.state.status === "success") {
+        setReadRefusal((current) =>
+          current?.projectId === projectId &&
+          current.owner === owner &&
+          current.refusal.queryHash === query.queryHash &&
+          query.state.dataUpdatedAt > current.refusal.refusedAt
+            ? null
+            : current,
+        );
+      } else if (error instanceof Error && fileReadDenied(error)) {
+        setReadRefusal({
+          projectId,
+          owner,
+          refusal: { error, queryHash: query.queryHash, refusedAt: query.state.errorUpdatedAt },
+        });
+      }
+    };
+    const cache = client.getQueryCache();
+    const unsubscribe = cache.subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        (event.action.type === "error" || event.action.type === "success")
+      )
+        observe(event.query);
+    });
+    for (const query of cache.getAll()) observe(query);
+    return unsubscribe;
+  }, [client, projectId, owner]);
   const [search, setSearch] = useSearchParams();
   const rebasePath = useRebasePath();
   const id = search.get("artifact");
   const [displayedId, setDisplayedId] = useState(id);
+  const displayedIdRef = useRef(displayedId);
+  displayedIdRef.current = displayedId;
   const acceptedSearch = useRef(search);
   const closingId = useRef<string | null>(null);
   const opener = useRef<ProjectFileViewerProps | null>(null);
@@ -825,6 +925,14 @@ export function ProjectFileViewerHost({
       request: ProjectFileViewerProps | null,
       comment: string | null = null,
     ) => {
+      if (
+        request &&
+        fileId === displayedIdRef.current &&
+        request.initialAction === opener.current?.initialAction
+      ) {
+        opener.current = request;
+        return;
+      }
       if (navigationGuard.current && !(await navigationGuard.current())) {
         request?.onClose();
         return;
@@ -893,7 +1001,12 @@ export function ProjectFileViewerHost({
   if (!projectId || !displayedId || level === null) return null;
   return (
     <ProjectFileDialog
-      key={displayedId}
+      key={`${owner}:${projectId}:${displayedId}`}
+      projectReadRefusal={
+        readRefusal?.projectId === projectId && readRefusal.owner === owner
+          ? readRefusal.refusal
+          : undefined
+      }
       projectId={projectId}
       fileId={displayedId}
       level={level}

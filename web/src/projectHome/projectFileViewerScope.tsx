@@ -7,6 +7,7 @@ export interface ProjectFileScope {
   level: number;
   owner: string;
   portalContainer?: HTMLElement | null;
+  readRefusalError?: Error;
   onRetryRead?: () => void;
   readRecoveryPending?: boolean;
   readRecoveryRevision?: number;
