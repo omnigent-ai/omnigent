@@ -67,9 +67,11 @@ afterwards, as today; it lives in another store. The response echoes `source_end
 CLI the cursor was stored. In a mixed fleet an older server ignores the fields, and its response
 has no `source_end`.
 
-The labels are server-owned. `_reject_server_reserved_label_seed` reserves the `omnigent.import.`
-prefix, so the sessions API can't edit them. Otherwise a client could move `last_item_id` and get
-past the `diverged` check.
+The three cursor labels are server-owned. `_reject_server_reserved_label_seed` gains them as new
+reserved keys, so the sessions API can't set or edit them. Otherwise a client could move
+`last_item_id` and get past the `diverged` check. Only these three keys are reserved:
+`omnigent session import` already seeds `omnigent.import.source` at creation, and that keeps
+working.
 
 The digest makes "append-only" checkable. A loader that switches to another branch, finds history
 inherited from a parent session, or reads a rewritten transcript changes the prefix, so the digest
@@ -106,14 +108,16 @@ duplicate work within one process, but correctness doesn't depend on it.
 
 ### 4.3 State read
 
-`GET /v1/imports/state?source=&external_session_id=` finds the import by its derived id and requires
+`GET /v1/imports/state?source=&external_session_id=` finds the import by its derived id and checks
 the same session scope and owner access as the append. It always answers 200 on a server that has
 it:
-- `{session_id: null}` when the caller has no import of that session;
+- `{session_id: null}` when there is no import of that session the caller owns;
 - `{session_id, source_end, source_digest, diverged}` otherwise, with `source_end` and
   `source_digest` null for an import that has no labels.
 
-A 404 therefore only means an older server. This is a separate read so that `POST /v1/imports`
+An import the caller can't access reads the same as no import, so nothing is disclosed. The
+normal import that follows then fails with today's access error. The route never answers 404
+itself, so a 404 only means an older server. This is a separate read so that `POST /v1/imports`
 keeps its current 409 contract.
 
 ### 4.4 CLI
@@ -124,9 +128,12 @@ keeps its current 409 contract.
 2. reads the state. With `session_id: null`, it imports the session normally;
 3. compares the digest of its own `items[0:source_end]` with the stored one, and stops if they
    differ;
-4. posts `items[source_end:]` to the append endpoint. If that suffix is too large to send, it is
-   sent in parts (section 5) or, without that, trimmed to its last compaction with the usual note;
-5. reports one of:
+4. reports "Already up to date" when `items[source_end:]` is empty, without calling the append
+   endpoint, which requires at least one item, as `POST /v1/imports` does;
+5. otherwise posts `items[source_end:]` to the append endpoint. If that suffix is too large to
+   send, it is sent in parts (section 5) or, without that, trimmed to its last compaction with the
+   usual note;
+6. reports one of:
    - "Updated: N new item(s)";
    - "Already up to date";
    - "Changed in Omnigent since the import; not updated";
@@ -140,8 +147,9 @@ Further rules:
 - A session that was never imported is imported normally, with the new labels.
 - After a 409 `stale`, the CLI reloads and retries once.
 - After a lost response, the CLI doesn't resend blindly. It reads the state and continues from the
-  stored `source_end`. A create that did land answers the resend with 409, which leads to the same
-  state read.
+  stored `source_end`. If that is already its own end and the digests match, the lost request
+  committed, and the CLI reports it as updated. A create that did land answers the resend with 409,
+  which leads to the same state read.
 
 ## 5. Large sessions (optional, same primitive)
 
@@ -196,16 +204,20 @@ This is worth doing only where such caps are common, so it can ship separately.
   - an Omnigent turn racing an append: the append gets `diverged`;
   - a failed insert leaves the items and the labels unchanged;
   - a create with the new fields stores its items and labels together, and echoes `source_end`;
-  - the sessions API refuses to edit `omnigent.import.*` labels;
+  - the sessions API refuses the three cursor labels, and still accepts the
+    `omnigent.import.source` seed (`tests/host/test_cli_session_import.py`);
   - the session scope and owner checks, on the append and the state read;
+  - the state read for an import the caller can't access answers like no import;
+  - an empty append is refused;
   - a session that only ran natively can't be appended to;
   - a batch over the item or size cap is refused;
   - the state read for no import, an import without labels, and a labeled import;
   - a compaction first in an appended batch;
   - `--force` and plain 409 unchanged.
 - **CLI** (`tests/cli/test_import.py`):
-  - up to date;
+  - up to date, without calling the append endpoint;
   - N new items;
+  - a lost append response whose state read shows the append committed;
   - a trimmed import, then an update: the slice uses untrimmed positions;
   - a rewritten prefix, such as a switched branch or newly found inherited history;
   - diverged;
