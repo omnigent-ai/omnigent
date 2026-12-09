@@ -1,4 +1,4 @@
-"""Polling bursts preserve caller isolation, disconnect cleanup and executor capacity."""
+"""Polling bursts preserve caller isolation and disconnect cleanup."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import json
 import threading
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,25 +35,18 @@ def poll_features() -> str:
 
 
 @pytest.mark.asyncio
-async def test_default_startup_preserves_executor_and_other_middleware(
+async def test_default_startup_preserves_other_middleware(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
-    # A real startup guards against silently increasing concurrency or wrapping every poll.
+    # A real startup guards the sync-work limit and middleware order.
     from anyio import to_thread
 
     app = _build_app(db_uri, tmp_path, None)
-    loop = asyncio.get_running_loop()
-    await asyncio.to_thread(lambda: None)
-    original_executor = loop._default_executor
-    with ThreadPoolExecutor() as default_executor:
-        default_workers = default_executor._max_workers
     async with app.router.lifespan_context(app):
         assert (
-            loop._default_executor._max_workers,
             [middleware.cls.__name__ for middleware in app.user_middleware],
             to_thread.current_default_thread_limiter().total_tokens,
         ) == (
-            default_workers,
             [
                 "_RejectInternalPathsMiddleware",
                 "ProjectSessionAccessMiddleware",
@@ -67,7 +59,6 @@ async def test_default_startup_preserves_executor_and_other_middleware(
             ],
             200,
         )
-        assert loop._default_executor is original_executor
 
 
 @dataclass
@@ -341,25 +332,6 @@ async def test_board_poll_burst_executes_one_store_read(
                     await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         app.state.factory.close()
-
-
-@pytest.mark.asyncio
-async def test_startup_pool_runs_the_configured_number_of_blocking_calls(
-    runtime_init: None, db_uri: str, tmp_path: Path, poll_features: str
-) -> None:
-    # A real executor barrier detects the separate asyncio cap that limiter checks miss.
-    from anyio import to_thread
-
-    app = _build_app(db_uri, tmp_path, None, f"-factory,{poll_features}")
-    async with app.router.lifespan_context(app):
-        size = to_thread.current_default_thread_limiter().total_tokens
-        barrier = threading.Barrier(size)
-        completed = await asyncio.gather(
-            *(asyncio.to_thread(barrier.wait, 10) for _ in range(size)),
-            return_exceptions=True,
-        )
-        assert not any(isinstance(result, BaseException) for result in completed), completed
-        assert set(completed) == set(range(size))
 
 
 @pytest.mark.asyncio

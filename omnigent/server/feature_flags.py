@@ -113,9 +113,7 @@ class FeatureDefinition:
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.SERVING_CAPACITY,
-        description=(
-            "Size the server's blocking-work pool and share identical in-flight polling reads"
-        ),
+        description="Share identical in-flight polling reads",
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
