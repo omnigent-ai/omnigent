@@ -116,23 +116,27 @@ def parse_retry_after(value: str | None) -> float | None:
     return delay
 
 
-def close_reason_retry_after(reason: str | None) -> float | None:
-    """Return the ``retry_after_s`` hint from a rate-limit WebSocket close reason.
+def rate_limit_close_hint(reason: str | None) -> tuple[bool, float | None]:
+    """Return whether a 1013 close reason is a server rate limit, and its hint.
 
-    Servers close a rate-limited socket with 1013 and a compact JSON reason,
-    e.g. ``{"code": "rate_limited", "limit": "ws_messages", "retry_after_s": 5}``.
+    Rate-limited and shed sockets close with 1013 and a compact JSON reason, e.g.
+    ``{"code": "rate_limited", "limit": "ws_messages", "retry_after_s": 5}``. Other
+    1013 closes, such as a handshake timeout, carry plain text and are not limits.
 
     :param reason: The close reason text, or ``None``.
-    :returns: The positive hint in seconds, or ``None`` when the reason carries none.
+    :returns: ``(True, seconds)`` for a rate-limit payload, with ``None`` seconds
+        when it has no positive ``retry_after_s``; ``(False, None)`` otherwise.
     """
-    if not reason:
-        return None
     try:
-        payload = json.loads(reason)
+        payload = json.loads(reason or "")
     except ValueError:
-        return None
-    hint = payload.get("retry_after_s") if isinstance(payload, dict) else None
+        return False, None
+    if not isinstance(payload, dict) or (
+        payload.get("code") not in ("rate_limited", "load_shed") and "retry_after_s" not in payload
+    ):
+        return False, None
+    hint = payload.get("retry_after_s")
     if isinstance(hint, bool) or not isinstance(hint, (int, float)):
-        return None
+        return True, None
     delay = float(hint)
-    return delay if math.isfinite(delay) and delay > 0 else None
+    return True, (delay if math.isfinite(delay) and delay > 0 else None)

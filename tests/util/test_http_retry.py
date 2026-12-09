@@ -90,18 +90,21 @@ def test_transport_failure_retry_uses_jitter(monkeypatch: pytest.MonkeyPatch) ->
     ("reason", "expected"),
     [
         pytest.param(
-            '{"code":"rate_limited","limit":"ws_messages","retry_after_s":5}', 5.0, id="int"
+            '{"code":"rate_limited","limit":"ws_messages","retry_after_s":5}',
+            (True, 5.0),
+            id="int",
         ),
-        pytest.param('{"code":"load_shed","retry_after_s":2.5}', 2.5, id="float"),
-        pytest.param('{"code":"rate_limited"}', None, id="no-hint"),
-        pytest.param('{"retry_after_s":0}', None, id="zero"),
-        pytest.param('{"retry_after_s":true}', None, id="bool"),
-        pytest.param('{"retry_after_s":"5"}', None, id="string"),
-        pytest.param("[5]", None, id="not-an-object"),
-        pytest.param("try again later", None, id="plain-text"),
-        pytest.param(None, None, id="missing"),
+        pytest.param('{"code":"load_shed","retry_after_s":2.5}', (True, 2.5), id="float"),
+        pytest.param('{"code":"rate_limited"}', (True, None), id="no-hint"),
+        pytest.param('{"retry_after_s":0}', (True, None), id="zero"),
+        pytest.param('{"retry_after_s":true}', (True, None), id="bool"),
+        pytest.param('{"code":"rate_limited","retry_after_s":"5"}', (True, None), id="string"),
+        pytest.param('{"code":"other"}', (False, None), id="other-code"),
+        pytest.param("[5]", (False, None), id="not-an-object"),
+        pytest.param("hello timeout", (False, None), id="plain-text"),
+        pytest.param(None, (False, None), id="missing"),
     ],
 )
-def test_close_reason_retry_after(reason: str | None, expected: float | None) -> None:
-    """A 1013 close reason's JSON ``retry_after_s`` is the only accepted hint."""
-    assert http_retry.close_reason_retry_after(reason) == expected
+def test_rate_limit_close_hint(reason: str | None, expected: tuple[bool, float | None]) -> None:
+    """Only the server's JSON rate-limit reason marks a 1013 close as a limit."""
+    assert http_retry.rate_limit_close_hint(reason) == expected
