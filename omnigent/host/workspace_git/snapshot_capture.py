@@ -699,7 +699,10 @@ class WorkingCopySnapshots:
         if state is None or state.store is None or state.store_record is None:
             return None
         if not await asyncio.to_thread(state.store_record.intact):
+            # Dropped now, not when the next capture makes the store again: one made again at
+            # the same path would pass this check without the snapshot's objects.
             state.stale = True
+            state.drop_snapshot()
             return None
         return state.store
 

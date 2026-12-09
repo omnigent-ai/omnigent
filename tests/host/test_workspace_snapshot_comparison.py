@@ -257,27 +257,33 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
         repository = await GitRepository.discover(first, Deadline(10))
         assert repository is not None
         await manager._stores.store_for(repository, first, Deadline(10))
-    # The recapture the next read starts waits, so both reads see it pending.
-    release = asyncio.Event()
-    real_capture = snapshot_capture.capture
+    # The recapture the next read starts waits once it has made the store again, at the same
+    # path: the reads in between must still not offer the snapshot that store lost.
+    remade, release = asyncio.Event(), asyncio.Event()
+    real_store_for = snapshot_store.SnapshotStores.store_for
 
     async def held(*args: Any, **kwargs: Any) -> Any:
+        store = await real_store_for(*args, **kwargs)
+        remade.set()
         await release.wait()
-        return await real_capture(*args, **kwargs)
+        return store
 
-    monkeypatch.setattr(snapshot_capture, "capture", held)
+    monkeypatch.setattr(snapshot_store.SnapshotStores, "store_for", held)
 
     if rebuild_before_reads:
         # Read commits first: _changes' missing-object fallback would hide the stale record.
         listed = await list_branch_commits(first, _commits_request())
         returning = await _changes(first)
+        await asyncio.wait_for(remade.wait(), 30)
     else:
         returning = await _changes(first)
+        await asyncio.wait_for(remade.wait(), 30)
         listed = await list_branch_commits(first, _commits_request())
+    again = await _changes(first)
 
-    for snapshot in (returning.base.snapshot, listed.working_copy):
+    for snapshot in (returning.base.snapshot, listed.working_copy, again.base.snapshot):
         assert not snapshot.commit and snapshot.captured_at_unix == 0 and snapshot.capturing
-    assert list(returning.files) == []
+    assert list(returning.files) == list(again.files) == []
     release.set()
     recaptured = await _captured(first)
     assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0
