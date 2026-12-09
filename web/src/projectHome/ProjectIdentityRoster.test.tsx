@@ -313,6 +313,28 @@ describe("ProjectIdentityRoster with only the Lead", () => {
     await waitFor(() => expect(screen.queryByTestId("team-setup-card")).toBeNull());
   });
 
+  it("shows the Lead's live setup in place of the setup card, without a badge", async () => {
+    roster.only = [lead];
+    project.setup = {
+      id: "setup-1",
+      reason: "Setting up with you.",
+      roles: [],
+      description: null,
+      mandate: null,
+      stages: null,
+      stale: [],
+      created_at: 0,
+      proposed_by: { user_id: null, session_id: "lead-session" },
+    };
+    renderPanel();
+    expect(await screen.findByTestId("live-setup")).toHaveTextContent(
+      "The Lead is asking about your project in its chat",
+    );
+    expect(screen.queryByTestId("team-setup-card")).toBeNull();
+    // Nothing waits for the owner yet, so Edit team shows no count.
+    expect(screen.queryByTestId("project-team-proposals-badge")).toBeNull();
+  });
+
   it("drops a member's copy request from the URL without opening the picker", async () => {
     roster.only = [lead];
     project.record = { ...project.record, shared: true };

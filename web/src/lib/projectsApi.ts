@@ -631,6 +631,33 @@ export async function importSetupProposal(projectId: string, input: ImportSetupI
   return (await res.json()) as SetupProposal & { skipped_roles: string[] };
 }
 
+/** Which parts of a pending setup the owner rejects, with an optional note for the Lead. */
+export interface RejectSetupInput {
+  description?: boolean;
+  mandate?: boolean;
+  stages?: boolean;
+  roles?: string[];
+  note?: string;
+}
+
+/** Drop the chosen parts of a pending setup and tell the Lead (the owner only, in person). */
+export async function rejectSetupProposal(
+  projectId: string,
+  proposalId: string,
+  input: RejectSetupInput,
+) {
+  const res = await authenticatedFetch(
+    `${setupProposalsPath(projectId)}/${encodeURIComponent(proposalId)}/reject`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as { id: string; rejected: string[]; notified: boolean };
+}
+
 /** Drop a pending setup without changing anything (the owner only). */
 export async function dismissSetupProposal(projectId: string, proposalId: string) {
   const res = await authenticatedFetch(

@@ -6,6 +6,7 @@ import { getSessionSlim, postEvent, sendUserMessage } from "@/lib/sessionsApi";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { projectOrchestratorPath, withoutProjectTool } from "./projectHomeNavigation";
+import { useOwnersPendingSetup } from "./SetupProposalReview";
 import { useProjectRecord } from "./useProjectAgentSession";
 
 /** The built-in skill the Lead runs to interview the owner and set up the team. */
@@ -56,26 +57,25 @@ function markProjectSetup(
   });
 }
 
-/** What the Lead chat shows of sends: messages, pending or failed inputs, and errors. */
-function leadChatSendMarks(sessionId: string): number {
+/** What the Lead chat shows of failed sends: errors, denials and failed inputs. */
+function leadChatFailureMarks(sessionId: string): number {
   const state = conversationRegistry.peek(sessionId)?.getState();
   if (state === undefined) return 0;
   const marks = state.blocks.filter(
-    (block) =>
-      block.type === "user_message" || block.type === "error" || block.type === "policy_denied",
+    (block) => block.type === "error" || block.type === "policy_denied",
   );
-  return marks.length + state.pendingUserMessages.length + state.failedInputs.length;
+  return marks.length + state.failedInputs.length;
 }
 
 /**
- * Holds the prompts back until the Lead chat shows the request or its failure, then lets
- * the chat's own state decide. If the chat shows nothing, they come back after a minute.
+ * Holds the prompts back until the Lead opens its live setup, which then keeps them away
+ * itself. They come back if the Lead chat shows the request failed, or after a minute.
  */
 function holdAcceptedSetup(sessionId: string): void {
-  const before = leadChatSendMarks(sessionId);
+  const before = leadChatFailureMarks(sessionId);
   const timer = setTimeout(() => markProjectSetup(sessionId, null), SETUP_ACCEPTED_HOLD_MS);
   const unsubscribe = conversationRegistry.subscribe((changedId) => {
-    if (changedId === sessionId && leadChatSendMarks(sessionId) > before) {
+    if (changedId === sessionId && leadChatFailureMarks(sessionId) > before) {
       markProjectSetup(sessionId, null);
     }
   });
@@ -152,12 +152,14 @@ export function useAskLead(projectId: string | null) {
     onSuccess: openLead,
   });
   const setupSend = useProjectSetupSend(leadSessionId);
+  // A pending setup, even the Lead's empty one, means setup is already under way.
+  const pendingSetup = useOwnersPendingSetup(projectId);
   return {
     available: leadSessionId !== null,
     /** Setting up the team is the owner's call, so only the owner sees the setup prompts. */
     owner: project !== undefined && project.shared !== true,
-    /** The Lead accepted a setup request its chat doesn't show yet; the prompts step aside. */
-    setupStarted: setupSend === "accepted",
+    /** A setup is under way, or the Lead accepted a request for one; the prompts step aside. */
+    setupStarted: setupSend === "accepted" || pendingSetup !== null,
     /** A setup request is on its way from here or another setup button on screen. */
     setupSending: setUp.isPending || setupSend === "sending",
     ask,

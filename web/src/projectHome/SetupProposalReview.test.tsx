@@ -2,8 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as ProjectsApi from "@/lib/projectsApi";
-import { applySetupProposal, dismissSetupProposal, type SetupProposal } from "@/lib/projectsApi";
-import { SetupProposalBanner, setupSummary } from "./SetupProposalReview";
+import {
+  applySetupProposal,
+  dismissSetupProposal,
+  rejectSetupProposal,
+  type SetupProposal,
+} from "@/lib/projectsApi";
+import { mandateHeadings, SetupProposalBanner, setupSummary } from "./SetupProposalReview";
 
 const state = vi.hoisted(() => ({
   shared: false,
@@ -14,7 +19,9 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
 }));
 vi.mock("./useProjectAgentSession", () => ({
   projectRecordKey: (projectId: string | null) => ["project", projectId],
-  useProjectRecord: () => ({ data: { id: "p1", shared: state.shared } }),
+  useProjectRecord: () => ({
+    data: { id: "p1", shared: state.shared, mandate: "## Goal\nShip it someday." },
+  }),
 }));
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof ProjectsApi>()),
@@ -41,6 +48,7 @@ vi.mock("@/lib/projectsApi", async (importOriginal) => ({
     };
   }),
   dismissSetupProposal: vi.fn(async () => ({ id: "setup-1", dismissed: true })),
+  rejectSetupProposal: vi.fn(async () => ({ id: "setup-1", rejected: [], notified: true })),
 }));
 
 function proposal(overrides: Partial<SetupProposal> = {}): SetupProposal {
@@ -71,7 +79,8 @@ function proposal(overrides: Partial<SetupProposal> = {}): SetupProposal {
     },
     stale: [],
     created_at: 0,
-    proposed_by: { user_id: null, session_id: "lead" },
+    // An owner's copied setup; the Lead's live setup has a session (see liveProposal).
+    proposed_by: { user_id: "owner", session_id: null },
     ...overrides,
   };
 }
@@ -105,7 +114,7 @@ describe("the Lead's proposed setup", () => {
     state.proposal = proposal();
     renderBanner();
     const banner = await screen.findByTestId("setup-proposal-banner");
-    expect(banner).toHaveTextContent("The Lead proposed a setup · 2 roles · mandate · stages");
+    expect(banner).toHaveTextContent("A setup is waiting for you · 2 roles · mandate · stages");
     fireEvent.click(within(banner).getByRole("button", { name: "Review" }));
     const dialog = screen.getByTestId("setup-proposal-dialog");
     expect(dialog).toHaveTextContent("From your setup interview.");
@@ -228,4 +237,108 @@ describe("the Lead's proposed setup", () => {
     renderBanner();
     await waitFor(() => expect(screen.queryByTestId("setup-proposal-banner")).toBeNull());
   });
+
+  it("lets the owner accept or reject each part of the Lead's live setup", async () => {
+    state.proposal = liveProposal();
+    // Accepting one part leaves the rest of the live setup pending.
+    vi.mocked(applySetupProposal).mockImplementationOnce(async () => ({
+      id: "setup-1",
+      applied: 1,
+      failed: 0,
+      results: [{ item: "role", name: "Backend Engineer", status: "applied" }],
+      notified: true,
+    }));
+    renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    expect(live).toHaveTextContent("Setting up with the Lead · 3 waiting for you");
+    // The mandate previews as its headings, and as a diff against the current one.
+    expect(live).toHaveTextContent("Goal · Approvals");
+    fireEvent.click(within(live).getByRole("button", { name: "Show changes" }));
+    expect(within(live).getByTestId("live-setup-mandate-diff")).toHaveTextContent(
+      "You approve merges.",
+    );
+    fireEvent.click(within(live).getByRole("button", { name: "Accept Backend Engineer" }));
+    await waitFor(() =>
+      expect(applySetupProposal).toHaveBeenCalledExactlyOnceWith("p1", "setup-1", {
+        roles: ["Backend Engineer"],
+        description: false,
+        mandate: false,
+        stages: false,
+      }),
+    );
+    fireEvent.click(within(live).getByRole("button", { name: "Reject Mandate" }));
+    await waitFor(() =>
+      expect(rejectSetupProposal).toHaveBeenCalledExactlyOnceWith("p1", "setup-1", {
+        mandate: true,
+      }),
+    );
+    fireEvent.click(within(live).getByRole("button", { name: "Reject Reviewer" }));
+    await waitFor(() =>
+      expect(vi.mocked(rejectSetupProposal).mock.calls.at(-1)?.[2]).toEqual({
+        roles: ["Reviewer"],
+      }),
+    );
+  });
+
+  it("accepts everything that can still apply, and shows what failed", async () => {
+    state.proposal = liveProposal({ stale: ["mandate"] });
+    vi.mocked(applySetupProposal).mockImplementationOnce(async () => ({
+      id: "setup-1",
+      applied: 1,
+      failed: 1,
+      results: [
+        { item: "role", name: "Backend Engineer", status: "applied" },
+        {
+          item: "role",
+          name: "Reviewer",
+          status: "failed",
+          detail: "An identity named Reviewer already exists",
+        },
+      ],
+      notified: true,
+    }));
+    renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    expect(within(live).getByRole("button", { name: "Accept Mandate" })).toBeDisabled();
+    fireEvent.click(within(live).getByRole("button", { name: "Accept all" }));
+    await waitFor(() =>
+      expect(applySetupProposal).toHaveBeenCalledExactlyOnceWith("p1", "setup-1", {
+        description: false,
+        mandate: false,
+        stages: false,
+      }),
+    );
+    expect(await within(live).findByRole("alert")).toHaveTextContent(
+      "Reviewer: Failed (An identity named Reviewer already exists)",
+    );
+  });
+
+  it("says the Lead is still asking while nothing waits, and can end the setup", async () => {
+    state.proposal = liveProposal({ roles: [], mandate: null });
+    renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    expect(live).toHaveTextContent("The Lead is asking about your project in its chat");
+    expect(within(live).queryByRole("button", { name: "Accept all" })).toBeNull();
+    fireEvent.click(within(live).getByRole("button", { name: "End setup" }));
+    await waitFor(() =>
+      expect(dismissSetupProposal).toHaveBeenCalledExactlyOnceWith("p1", "setup-1"),
+    );
+  });
+
+  it("previews a mandate by its headings", () => {
+    expect(mandateHeadings("## Goal\nShip.\n\n### Approvals\nMerges.\nNot # a heading")).toBe(
+      "Goal · Approvals",
+    );
+  });
 });
+
+/** The Lead's live setup: two roles and a mandate, proposed by its session. */
+function liveProposal(overrides: Partial<SetupProposal> = {}): SetupProposal {
+  return proposal({
+    reason: "Setting up with you.",
+    mandate: "## Goal\nShip it.\n\n## Approvals\nYou approve merges.",
+    stages: null,
+    proposed_by: { user_id: null, session_id: "lead" },
+    ...overrides,
+  });
+}
