@@ -197,6 +197,23 @@ export function pullRequestRepoUrl(provider: string | null, prUrl: string): stri
   return match ? match[1] : null;
 }
 
+const pathSegments = (branch: string) => branch.split("/").map(encodeURIComponent).join("/");
+const BRANCH_PAGES: Record<string, (branch: string) => string> = {
+  github: (branch) => `/tree/${pathSegments(branch)}`,
+  gitlab: (branch) => `/-/tree/${pathSegments(branch)}`,
+  azure_devops: (branch) => `?version=GB${encodeURIComponent(branch)}`,
+};
+
+/** The web page of `branch` in the repository at `repoUrl`, or null for an unknown provider. */
+export function repositoryBranchUrl(
+  provider: string | null,
+  repoUrl: string,
+  branch: string,
+): string | null {
+  const page = provider && Object.hasOwn(BRANCH_PAGES, provider) ? BRANCH_PAGES[provider] : null;
+  return page ? `${repoUrl}${page(branch)}` : null;
+}
+
 function patchFileStatus(
   diff: FileDiffMetadata,
   previousPath: string | null,

@@ -5970,8 +5970,14 @@ describe("Sidebar view options", () => {
         object: "session.github.info",
         available: true,
         branch: "onboarding-flow",
+        provider: "github",
         repo: { name_with_owner: "omnigent-ai/omnigent" },
-        pr: { number: 419, state: "OPEN", is_draft: true },
+        pr: {
+          number: 419,
+          state: "OPEN",
+          is_draft: true,
+          url: "https://github.com/omnigent-ai/omnigent/pull/419",
+        },
       },
     });
     mockConversations([
@@ -5995,6 +6001,21 @@ describe("Sidebar view options", () => {
         "Branchonboarding-flow",
       );
     });
+    // Each value links to its page on the code host; the branch can also be copied.
+    const tooltip = screen.getByTestId("session-tooltip-content");
+    expect(within(tooltip).getByRole("link", { name: "omnigent" })).toHaveAttribute(
+      "href",
+      "https://github.com/omnigent-ai/omnigent",
+    );
+    expect(within(tooltip).getByRole("link", { name: "#419" })).toHaveAttribute(
+      "href",
+      "https://github.com/omnigent-ai/omnigent/pull/419",
+    );
+    expect(within(tooltip).getByRole("link", { name: "onboarding-flow" })).toHaveAttribute(
+      "href",
+      "https://github.com/omnigent-ai/omnigent/tree/onboarding-flow",
+    );
+    expect(within(tooltip).getByRole("button", { name: "Copy branch name" })).toBeInTheDocument();
     expect(usePullRequestInfoMock).toHaveBeenCalledWith("conv_gh");
   });
 

@@ -80,6 +80,7 @@ import {
   CheckIcon as CheckMarkIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  CopyIcon,
   ClockIcon,
   ClockPlusIcon,
   CircleAlertIcon,
@@ -310,6 +311,13 @@ import {
 } from "@/hooks/useUnseenConversations";
 import { collectUnreadInboxItems } from "@/lib/inbox";
 import { cn } from "@/lib/utils";
+import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { sessionGithubHosts } from "@/lib/pullRequestReferences/reference";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { COPY_BRANCH_NAME_LABEL, copyBranchName } from "@/pullRequestPage/PullRequestBranchRow";
+import { IconButton } from "@/shell/PullRequestPanelControls";
+import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
+import { pullRequestRepoUrl, repositoryBranchUrl } from "@/shell/pullRequestReview";
 import { useFloatingPanes } from "@/shell/useFloatingPanes";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -6494,7 +6502,7 @@ function SessionTooltipDetail({
   label: string;
   icon: LucideIcon;
   testId: string;
-  suffix?: string;
+  suffix?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -6532,6 +6540,44 @@ function SessionCreatorDetail({ sessionId }: { sessionId: string }) {
 // The divider-topped group holding a session card's label/value rows.
 function SessionTooltipDetailsBlock({ children }: { children: ReactNode }) {
   return <div className="mt-2.5 flex flex-col gap-1 border-t border-border pt-2.5">{children}</div>;
+}
+
+// A detail's value as a link to its page on the code host, or plain text without one.
+function SessionTooltipLink({ href, children }: { href: string | null; children: ReactNode }) {
+  if (!href) return children;
+  return (
+    <a href={href} target="_blank" rel="noreferrer" className="hover:underline">
+      {children}
+    </a>
+  );
+}
+
+// The PR opens where the user chose, as a chat's PR links do. Only the session on screen has a
+// sidebar to show it in, so another row's PR opens on its code host, without switching sessions.
+function SessionTooltipPullRequestLink({
+  sessionId,
+  url,
+  githubHosts,
+  children,
+}: {
+  sessionId: string;
+  url: string;
+  githubHosts: readonly string[];
+  children: ReactNode;
+}) {
+  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  const pullRequest = usePullRequestsV2() ? parseCodeHostPullRequestUrl(url, githubHosts) : null;
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+      className="hover:underline"
+      onClick={pullRequest ? (event) => behavior.onClick(pullRequest, event) : undefined}
+    >
+      {children}
+    </a>
+  );
 }
 
 // The tooltip's detail rows. Repo, PR and a non-worktree branch come from the
@@ -6585,6 +6631,15 @@ function SessionTooltipDetails({
   // The stored state may be old while the host is offline; say how old.
   const asOf = fromStored ? stateAsOf(stored?.state_checked_at) : null;
   const branch = conversation.git_branch ?? github?.branch ?? null;
+  const provider = github?.provider ?? stored?.provider ?? null;
+  const prUrl = pr?.url ?? association?.url ?? stored?.url ?? null;
+  // The repo's page from its PR's URL, else, without a PR yet, from gh's GitHub repo name.
+  const repoUrl =
+    (prUrl ? pullRequestRepoUrl(provider, prUrl) : null) ??
+    (provider === "github" && github?.repo?.name_with_owner
+      ? `https://${github.repo.host ?? "github.com"}/${github.repo.name_with_owner}`
+      : null);
+  const branchUrl = repoUrl && branch ? repositoryBranchUrl(provider, repoUrl, branch) : null;
   if (
     !shownFamilyDetail &&
     creatorId === null &&
@@ -6610,7 +6665,7 @@ function SessionTooltipDetails({
       )}
       {repo !== null && (
         <SessionTooltipDetail label="Repo" icon={FolderGit2Icon} testId="session-tooltip-repo">
-          {repo}
+          <SessionTooltipLink href={repoUrl}>{repo}</SessionTooltipLink>
         </SessionTooltipDetail>
       )}
       {prNumber !== null && (
@@ -6619,14 +6674,37 @@ function SessionTooltipDetails({
           icon={prStatus?.Icon ?? GitPullRequestIcon}
           testId="session-tooltip-pr"
         >
-          #{prNumber}
+          {prUrl ? (
+            <SessionTooltipPullRequestLink
+              sessionId={conversation.id}
+              url={prUrl}
+              githubHosts={sessionGithubHosts(github?.prs ?? [])}
+            >
+              #{prNumber}
+            </SessionTooltipPullRequestLink>
+          ) : (
+            `#${prNumber}`
+          )}
           {prStatus ? ` · ${prStatus.label}` : ""}
           {asOf ? ` (as of ${asOf})` : ""}
         </SessionTooltipDetail>
       )}
       {branch !== null && (
-        <SessionTooltipDetail label="Branch" icon={GitBranchIcon} testId="session-tooltip-branch">
-          {branch}
+        <SessionTooltipDetail
+          label="Branch"
+          icon={GitBranchIcon}
+          testId="session-tooltip-branch"
+          suffix={
+            <IconButton
+              label={COPY_BRANCH_NAME_LABEL}
+              onClick={() => copyBranchName(branch)}
+              className="size-5"
+            >
+              <CopyIcon className="size-3" />
+            </IconButton>
+          }
+        >
+          <SessionTooltipLink href={branchUrl}>{branch}</SessionTooltipLink>
         </SessionTooltipDetail>
       )}
     </SessionTooltipDetailsBlock>
@@ -6684,7 +6762,6 @@ function LegacySessionTooltipContent({
   return (
     <HoverCardContent
       id={id}
-      role="tooltip"
       side="right"
       align="start"
       sideOffset={8}
@@ -6756,7 +6833,6 @@ function SessionTooltipContent({
   return (
     <HoverCardContent
       id={id}
-      role="tooltip"
       side="right"
       align="start"
       sideOffset={8}
@@ -8011,7 +8087,6 @@ function PinnedProjectFlyoutContent({
   return (
     <HoverCardContent
       id={id}
-      role="tooltip"
       side="right"
       align="start"
       sideOffset={8}

@@ -11,6 +11,7 @@ import {
   firstMatchAtOrBelow,
   pullRequestFileUrl,
   pullRequestRepoUrl,
+  repositoryBranchUrl,
   refreshedMatchIndex,
   selectVisibleFiles,
   type Match,
@@ -325,6 +326,33 @@ describe("pullRequestRepoUrl", () => {
     [null, "https://github.com/acme/app/pull/7", null],
   ])("derives the repository for %s from %s", (provider, prUrl, expected) => {
     expect(pullRequestRepoUrl(provider, prUrl)).toBe(expected);
+  });
+});
+
+describe("repositoryBranchUrl", () => {
+  it.each([
+    [
+      "github",
+      "https://github.com/acme/app",
+      "feat/a b",
+      "https://github.com/acme/app/tree/feat/a%20b",
+    ],
+    [
+      "gitlab",
+      "https://gitlab.com/acme/app",
+      "feat/x",
+      "https://gitlab.com/acme/app/-/tree/feat/x",
+    ],
+    [
+      "azure_devops",
+      "https://dev.azure.com/acme/web/_git/app",
+      "feat/x",
+      "https://dev.azure.com/acme/web/_git/app?version=GBfeat%2Fx",
+    ],
+    ["unknown", "https://example.com/acme/app", "main", null],
+    [null, "https://github.com/acme/app", "main", null],
+  ])("links %s branch pages", (provider, repoUrl, branch, expected) => {
+    expect(repositoryBranchUrl(provider, repoUrl, branch)).toBe(expected);
   });
 });
 
