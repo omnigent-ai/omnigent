@@ -219,8 +219,7 @@ def validate_agent_bundle(
     :param validate_policy_params: When ``True`` (only with
         *enforce_handler_allowlist*), also dry-run ``cel_policy`` expressions,
         rejecting one that raises on some event type. Set by the upload / create /
-        install entry points. It stays off when an already stored bundle is re-read
-        (edits, redaction), so a bundle stored before this check existed keeps working.
+        install entry points. Stored-bundle rereads skip the dry run.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy

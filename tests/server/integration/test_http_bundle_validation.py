@@ -79,6 +79,7 @@ async def test_http_upload_rejects_unguarded_cel_policy(
     rejected = await upload('event.data.arguments.command == "rm" ? {"result": "DENY"} : null')
     assert rejected.status_code == 400, rejected.text
     assert "block_rm" in rejected.text
+    assert "request event" in rejected.text  # names the failing event type
     if route == "install":
         assert app.state.agent_store.list_user_agents("local").data == []
     else:
