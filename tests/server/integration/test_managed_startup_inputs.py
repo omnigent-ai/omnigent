@@ -2435,6 +2435,7 @@ async def test_cancelled_receipt_wait_uses_a_five_second_off_budget(
         )
     )
     try:
+        deadline = asyncio.get_running_loop().time() + 5.25
         assert await inputs.deliver_pending(app, session.id)
         task, _ = inputs._drains[(current_workspace_id(), session.id)]
         await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
@@ -2457,7 +2458,8 @@ async def test_cancelled_receipt_wait_uses_a_five_second_off_budget(
         else:
             monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
             await inputs._expire_unconfirmed(session.id, item.id, item.id)
-        await asyncio.wait_for(task, timeout=5.25 if receipt == "settled" else 1)
+        remaining = max(0, deadline - asyncio.get_running_loop().time())
+        await asyncio.wait_for(task, timeout=remaining if receipt == "settled" else 1)
         assert store.list_pending_inputs(session.id) == []
         assert not inputs._drains
     finally:
