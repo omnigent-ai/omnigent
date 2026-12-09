@@ -8941,7 +8941,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     until: number | null = null,
   ) => ({ kind, reason, responders, until, raised_at: epoch });
   const cases = [
-    ["Question", { ...status, wait: wait("person", "question", [viewer]) }, "Waiting on you"],
+    // The hand mark says it instead, so the status line stays empty.
+    ["Question", { ...status, wait: wait("person", "question", [viewer]) }, null],
     [
       "Other person",
       { ...status, wait: wait("person", "question", ["pat@example.test"]) },
@@ -9042,13 +9043,13 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
                     id: `status-${index}`,
                     title,
                     card_status,
-                    ...(title === "Question"
+                    ...(title === "Question" || title === "Other person"
                       ? {
                           labels: [{ key: "needs-human", value: "" }],
                           ask: {
                             reason: "question",
                             question: "Please answer",
-                            responders: [viewer],
+                            responders: [title === "Question" ? viewer : "pat@example.test"],
                           },
                         }
                       : {}),
@@ -9073,7 +9074,13 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
         .toHaveTextContent(expected);
     else expect(card(title).queryByTestId("factory-card-status-text")).toBeNull();
   }
-  expect(card("Question").getByRole("img", { name: "Needs you" })).toBeInTheDocument();
+  // A question for the viewer shows once, as the highlighted hand; one for someone else
+  // keeps the quieter label chip and status line.
+  expect(card("Question").getByRole("img", { name: "Needs your input" })).toBeInTheDocument();
+  expect(card("Question").queryByRole("img", { name: "Needs you" })).toBeNull();
+  expect(card("Other person").getByRole("img", { name: "Needs Pat" })).toBeInTheDocument();
+  expect(card("Other person").queryByTestId("factory-card-needs-you")).toBeNull();
+  expect(card("Unrouted").queryByTestId("factory-card-needs-you")).toBeNull();
   expect(card("Hidden").getByText("500+ agents")).toBeVisible();
   expect(card("Hidden").queryByText("Builder")).toBeNull();
   expect(card("Running").getByText(/Last recorded session update:/)).toBeInTheDocument();
@@ -9172,9 +9179,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   expect(card("Old update").getByTestId("factory-card-status-text")).toHaveTextContent(
     "Session activity unknown",
   );
-  expect(card("Question").getByTestId("factory-card-status-text")).toHaveTextContent(
-    "Waiting on you",
-  );
+  expect(card("Question").getByRole("img", { name: "Needs your input" })).toBeInTheDocument();
   for (const direction of ["ahead", "behind"]) {
     expect
       .soft(card(`Timed (${direction})`).getByTestId("factory-card-status-text"), direction)
@@ -9233,6 +9238,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     const gatedBoard = within(screen.getByTestId("factory-ticket-board"));
     expect(gatedBoard.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
     expect(gatedBoard.queryByRole("img", { name: "Needs you" })).toBeNull();
+    expect(gatedBoard.queryByRole("img", { name: "Needs your input" })).toBeNull();
     expect(screen.queryByTestId("factory-card-status")).toBeNull();
     const before = factoryRequests(gated).length;
     await act(async () => {

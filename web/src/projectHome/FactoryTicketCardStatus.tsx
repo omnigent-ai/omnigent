@@ -120,6 +120,14 @@ function isStale(status: TicketCardStatus, now: number): boolean {
   return now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
 }
 
+/** Whether the card's open question waits on the viewer, which its hand mark says. */
+export function askNeedsViewer(
+  ask: TicketAsk | null | undefined,
+  viewerId: string | null,
+): boolean {
+  return ask ? askAudience(ask, viewerId).kind === "you" : false;
+}
+
 /** Recorded list facts only; this hint grants no response or session access. */
 export function TicketCardStatusLine({
   status,
@@ -141,7 +149,10 @@ export function TicketCardStatusLine({
     lastUpdate === null ? null : Math.max(0, (status.observed_at - lastUpdate) * 1000) + elapsed;
   const running = known.some((agent) => agent.state === "running");
   let text: string | null = null;
-  if (status.wait) text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
+  // The card's hand mark already says the ticket waits on the viewer.
+  if (status.wait?.kind === "person" && askNeedsViewer(ask, viewerId)) text = null;
+  else if (status.wait)
+    text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
   else if (running) {
     if (stale) text = "Session activity unknown";
     else if (updateAge !== null && updateAge >= STALL_MS) {

@@ -10,17 +10,22 @@ import {
   type SetStateAction,
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
-import { MessageSquareIcon } from "lucide-react";
+import { HandIcon, MessageSquareIcon } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { TicketCardAgents, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
+import {
+  askNeedsViewer,
+  TicketCardAgents,
+  TicketCardStatusLine,
+  useCardStatus,
+} from "./FactoryTicketCardStatus";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
-import { personName } from "./factoryTicketLabels";
+import { NEEDS_HUMAN_LABEL, personName } from "./factoryTicketLabels";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
 export interface TicketCardsProps {
@@ -210,6 +215,11 @@ export function TicketCard({
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
   const statusContext = useCardStatus();
+  // A question for the viewer shows once, as the hand mark, not also as a label chip.
+  const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
+  const labels = needsYou
+    ? ticket.labels.filter((label) => label.key !== NEEDS_HUMAN_LABEL)
+    : ticket.labels;
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
     onHover?.(refreshing(ticket));
@@ -260,6 +270,7 @@ export function TicketCard({
           </span>
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
+        {needsYou && <NeedsYouMark />}
         {unread && (
           <span
             className={cn(
@@ -271,9 +282,9 @@ export function TicketCard({
           </span>
         )}
       </span>
-      {ticket.labels.length > 0 && (
+      {labels.length > 0 && (
         <TicketLabelChips
-          labels={ticket.labels}
+          labels={labels}
           ask={statusContext.enabled ? ticket.ask : undefined}
           viewerId={statusContext.viewerId}
           compact={desktopPresentation}
@@ -323,6 +334,27 @@ function TicketOwner({ ownerId }: { ownerId: string }) {
         <TooltipContent>{label}</TooltipContent>
       </Tooltip>
       <span className="sr-only">{label}</span>
+    </TooltipProvider>
+  );
+}
+
+/** The card's question waits on the viewer: the hand in the theme's accent, on a tint of it. */
+function NeedsYouMark() {
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            role="img"
+            aria-label="Needs your input"
+            data-testid="factory-card-needs-you"
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-brand-accent/15 text-brand-accent"
+          >
+            <HandIcon aria-hidden className="size-[15px]" />
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>Needs your input</TooltipContent>
+      </Tooltip>
     </TooltipProvider>
   );
 }
