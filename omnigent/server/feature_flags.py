@@ -28,6 +28,7 @@ class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
     SANDBOX_PROFILES = "sandbox_profiles"
+    DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
@@ -114,8 +115,19 @@ class FeatureDefinition:
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
+        feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
+        description="Check and reactivate registered Daytona snapshots before sandbox creation",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.HOST_SAVED_INPUT_SCAN,
-        description="Recover saved inputs through the host scan",
+        description=(
+            "Turning this off pauses saved-input delivery through the host path, "
+            "including newly saved inputs, until it is turned back on"
+        ),
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
@@ -123,7 +135,10 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     ),
     FeatureDefinition(
         feature=Feature.SERVING_CAPACITY,
-        description="Share identical in-flight polling reads",
+        description=(
+            "Share identical in-flight polling reads and let automations wait "
+            "for a reconnecting host"
+        ),
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,

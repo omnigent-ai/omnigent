@@ -1,8 +1,10 @@
 import {
   BellIcon,
   BellOffIcon,
+  ClockIcon,
   Columns3Icon,
   FolderIcon,
+  HouseIcon,
   MessageCirclePlusIcon,
   MoreHorizontalIcon,
   PencilIcon,
@@ -50,11 +52,14 @@ import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { teamAccess } from "./FactoryTeamDialog";
+import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
 
 interface ProjectComposerState {
   open: boolean;
@@ -317,8 +322,17 @@ function ProjectHomeActionsMenu({
     () => navigate("/", { replace: true }),
   );
   const factory = useFactoryProject(projectName);
+  const spacesEnabled = useSpacesEnabled();
+  const unavailableTools = useUnavailableProjectTools();
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
+  const homeSpaceProjectId =
+    ownerActions &&
+    factory.betaAvailable === true &&
+    factory.homeSpaceSupported === true &&
+    spacesEnabled
+      ? factory.projectId
+      : null;
   // Everyone who reads a Factory project reads its mandate; Managers and the owner change it.
   const mandateProjectId = factory.projectId;
   const canEditMandate =
@@ -328,6 +342,9 @@ function ProjectHomeActionsMenu({
   // closes the dialog for good rather than until the access comes back.
   const [editingStages, setEditingStages] = useState<string | null>(null);
   if (editingStages !== null && editingStages !== stagesProjectId) setEditingStages(null);
+  const [editingHomeSpace, setEditingHomeSpace] = useState<string | null>(null);
+  if (editingHomeSpace !== null && editingHomeSpace !== homeSpaceProjectId)
+    setEditingHomeSpace(null);
   const [editingMandate, setEditingMandate] = useState<string | null>(null);
   if (editingMandate !== null && editingMandate !== mandateProjectId) setEditingMandate(null);
   // Only a Manager, the owner included, sees or changes who the project is shared with.
@@ -338,7 +355,7 @@ function ProjectHomeActionsMenu({
   const [sharing, setSharing] = useState<string | null>(null);
   if (sharing !== null && sharing !== shareProjectId) setSharing(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
-  const opening = useRef<"stages" | "mandate" | "share" | "tool" | null>(null);
+  const opening = useRef<"stages" | "mandate" | "share" | "homeSpace" | "tool" | null>(null);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -415,12 +432,13 @@ function ProjectHomeActionsMenu({
             // An opened tool keeps the focus it took rather than returning it here.
             if (dialog === "tool") return;
             if (dialog === "stages") setEditingStages(stagesProjectId);
+            else if (dialog === "homeSpace") setEditingHomeSpace(homeSpaceProjectId);
             else if (dialog === "mandate") setEditingMandate(mandateProjectId);
             else setSharing(shareProjectId);
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
-          {/* Phones have no tool rail, so the menu opens the Files and Team tools. */}
+          {/* Phones have no tool rail, so the menu opens the project's tools full-screen. */}
           {isMobile && factory.projectId !== null && (
             <>
               <DropdownMenuItem
@@ -445,6 +463,18 @@ function ProjectHomeActionsMenu({
                 <UsersIcon className="size-3.5" />
                 Team
               </DropdownMenuItem>
+              {!unavailableTools.has("automations") && (
+                <DropdownMenuItem
+                  className={itemClass}
+                  onSelect={() => {
+                    opening.current = "tool";
+                    replaceSearchParams(projectToolSearch(searchParams, "automations"));
+                  }}
+                >
+                  <ClockIcon className="size-3.5" />
+                  Automations
+                </DropdownMenuItem>
+              )}
             </>
           )}
           {ownerActions && (
@@ -462,6 +492,18 @@ function ProjectHomeActionsMenu({
             >
               <Columns3Icon className="size-3.5" />
               Edit stages
+            </DropdownMenuItem>
+          )}
+          {homeSpaceProjectId !== null && (
+            <DropdownMenuItem
+              className={itemClass}
+              data-testid="project-home-space"
+              onSelect={() => {
+                opening.current = "homeSpace";
+              }}
+            >
+              <HouseIcon className="size-3.5" />
+              Home space
             </DropdownMenuItem>
           )}
           {mandateProjectId !== null && (
@@ -526,6 +568,19 @@ function ProjectHomeActionsMenu({
           onClose={() => setEditingStages(null)}
         />
       )}
+      {editingHomeSpace !== null && editingHomeSpace === homeSpaceProjectId && (
+        <FactoryHomeSpaceDialog
+          projectId={editingHomeSpace}
+          projectName={projectName}
+          onClose={() => setEditingHomeSpace(null)}
+          onSaved={(spaceId) => {
+            const next = new URLSearchParams(searchParams);
+            if (spaceId !== null) next.set("tab", "home");
+            else if (next.get("tab") === "home") next.delete("tab");
+            replaceSearchParams(next);
+          }}
+        />
+      )}
       {editingMandate !== null && editingMandate === mandateProjectId && (
         <FactoryMandateDialog
           projectId={editingMandate}
@@ -546,12 +601,15 @@ function ProjectHomeActionsMenu({
   );
 }
 
-/** Searching a Factory project returns from Summary or Rules to its ticket results. */
+/** Searching a Factory project returns from Home, Summary or Rules to its ticket results. */
 export function useProjectTicketSearchNavigation() {
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   return (query: string) => {
-    if (query.trim() !== "" && ["summary", "rules"].includes(searchParams.get("tab") ?? "")) {
+    if (
+      query.trim() !== "" &&
+      ["home", "summary", "rules"].includes(searchParams.get("tab") ?? "")
+    ) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
       replaceSearchParams(next);

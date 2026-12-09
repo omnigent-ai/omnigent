@@ -58,6 +58,10 @@ class ProjectStore(ABC):
         """Whether deletion may clean up historical SQL grants and member markers."""
         return self.factory_tables_ready()
 
+    def ticket_numbers_ready(self) -> bool:
+        """Whether stable ticket-number storage may be read or cleaned up."""
+        return self.factory_tables_ready()
+
     @contextmanager
     def project_deletion_scope(self) -> Iterator[None]:
         """Allow stores with a readiness gate to snapshot it for a project deletion."""

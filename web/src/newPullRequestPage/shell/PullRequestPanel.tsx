@@ -403,6 +403,7 @@ import {
   subAgentPullRequestTitle,
 } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
+import { CommentTimeLink } from "@/pullRequestComments/CommentTimeLink";
 
 // Upstream's pull request page imports these from the panel.
 export { refreshSessionPullRequests, useSessionHostOffline as useHostOffline };
@@ -1216,13 +1217,14 @@ function PullRequestCommentCard({
           </Badge>
         )}
         {rel && (
-          <span
-            className="shrink-0 text-muted-foreground/70"
+          <CommentTimeLink
+            actions={actions}
+            dateTime={comment.created_at ?? undefined}
             title={absoluteTime(ts)}
-            onClick={actions.onTimeClick}
+            className="shrink-0 text-muted-foreground/70"
           >
             {rel}
-          </span>
+          </CommentTimeLink>
         )}
         <PullRequestCommentMenu
           actions={actions}

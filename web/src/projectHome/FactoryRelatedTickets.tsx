@@ -12,6 +12,7 @@ import {
   PROJECT_PANEL_TICKET_PARAM,
   projectTicketPanelSearch,
 } from "./projectHomeNavigation";
+import { FactoryTicketNumberLabel, factoryTicketNumberWithFallback } from "./FactoryTicketNumber";
 
 export function FactoryRelatedTickets({
   projectId,
@@ -54,9 +55,10 @@ export function FactoryRelatedTickets({
               to={projectTicketPanelSearch(ticket.id, search)}
               className="flex min-w-0 items-center gap-2 rounded-md py-0.5 underline-offset-2 hover:underline group-data-[columns=2]/ticket:p-3"
             >
+              <FactoryTicketNumberLabel number={ticket.number} className="shrink-0" />
               <span
                 className="min-w-0 flex-1 truncate group-data-[columns=2]/ticket:whitespace-normal"
-                title={ticket.title}
+                title={factoryTicketNumberWithFallback(ticket.number, ticket.title)}
               >
                 {ticket.title}
               </span>

@@ -132,7 +132,7 @@ _SOURCE_ID_MAX_CHARS = 256
 _REPLAY_MAX_RECORDS = 500
 _REPLAY_POST_TIMEOUT_SECONDS = 5.0
 _REPLAY_DEADLINE_SECONDS = 30.0
-_DELTA_FLUSH_INTERVAL_SECONDS = 0.05
+_DELTA_FLUSH_INTERVAL_SECONDS = 0.2
 _DELTA_FLUSH_CHAR_THRESHOLD = 8 * 1024
 # Transient output can be discarded because completed items are persisted
 # separately. Bound queued text so a slow relay cannot create hours of lag.
@@ -1879,7 +1879,7 @@ class _OutputTextDeltaCoalescer:
         :param client: HTTP client for Omnigent event posts.
         :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
         :param flush_interval_seconds: Maximum buffering delay in
-            seconds, e.g. ``0.05``.
+            seconds, e.g. ``0.2``.
         :param flush_char_threshold: Character threshold that triggers
             an immediate flush, e.g. ``8192``.
         """

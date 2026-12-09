@@ -20,8 +20,8 @@ to customize.
   draft until the dialog closes, including the schedule and any custom prompt edits.
 - `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
   GitHub and PagerDuty intake presets with the project and initial stage filled in.
-  The generated title follows the provider when starting a new provider draft;
-  each provider restores its own custom title when revisited. Instructions
+  A generated title follows the provider; a custom title carries into new provider
+  drafts, and a revisited provider restores its draft's title. Instructions
   ask for a bounded, best-effort search by source key/title and matching output
   links before commenting on an existing ticket or creating one with `external_ref`.
   They forbid source-status changes and source comments from the task session.

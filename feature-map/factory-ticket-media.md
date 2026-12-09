@@ -45,8 +45,9 @@ From the project's Board, select a completed ticket's card to open its panel.
 When the board groups end stages in a folded **Finished** strip, open that strip
 first. Alternatively, open the direct link,
 `/projects/<project-name>?ticket=<ticket-id>`. Board search results, related-ticket
-links, ticket links in Files and ticket links in Factory chat activity cards open
-the same panel. Chat card links retain the project ID so projects with the same
+links, ticket links in Files and ticket links in Factory chat cards (router
+activity, and comments routed to a role or relayed in review) open the same
+panel. Chat card links retain the project ID so projects with the same
 name open the correct board and ticket. For a completed ticket,
 each entry point shows the latest final update directly below the description.
 It includes the full Markdown, timestamp and authenticated project

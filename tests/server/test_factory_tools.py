@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import REVIEWER_SETTING, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -281,6 +282,14 @@ async def test_tools_call_the_board_in_process_as_the_session(
         ("review", None),
         ("done", "done"),
     ]
+    # An unset limit reads as ten, and the owner's next change shows on the same session's
+    # next read, without a restart.
+    assert project[MAX_CONCURRENT_HELPERS_SETTING] == 10
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={MAX_CONCURRENT_HELPERS_SETTING: 3}
+    )
+    failed, project = await _call(client, agent, "project_get")
+    assert not failed and project[MAX_CONCURRENT_HELPERS_SETTING] == 3, project
     failed, ticket = await _call(client, agent, "ticket_create", title="Release notes")
     assert not failed, ticket
     failed, page = await _call(client, agent, "ticket_list")
@@ -301,7 +310,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert not failed and [(row["id"], row["completed_at"]) for row in page["data"]] == [
         (ticket["id"], finished_at)
     ], page
-    assert sent == ["/v1/factory/mcp"] * 7
+    assert sent == ["/v1/factory/mcp"] * 8
 
 
 async def test_each_tool_takes_the_level_its_service_requires(
