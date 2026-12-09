@@ -9,7 +9,7 @@ Against a real ``omnigent server`` configured with
 ``traffic_limits.websocket.sessions_updates`` these tests check that:
 
 1. a connection that floods ``watch`` frames is closed with ``1013`` and a JSON
-   reason naming the limit, after at most its burst of snapshots, while a
+   reason naming the limit, after about its burst of snapshots, while a
    normal connection opened alongside it keeps working;
 2. a connection that sends an oversized frame is closed with ``1009``.
 
@@ -21,6 +21,7 @@ Runs without an LLM::
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -34,6 +35,7 @@ from websockets.sync.client import ClientConnection, connect
 from tests._helpers.live_server import isolated_local_server
 
 _BURST = 10
+_RATE = 1.0
 _FLOOD_FRAMES = 100
 _MAX_MESSAGE_BYTES = 65_536
 _CLOSE_WAIT_S = 15.0
@@ -47,7 +49,7 @@ def _write_config(path: Path) -> Path:
                     "websocket": {
                         "sessions_updates": {
                             "max_message_bytes": _MAX_MESSAGE_BYTES,
-                            "messages_per_second": 5,
+                            "messages_per_second": _RATE,
                             "burst": _BURST,
                         }
                     }
@@ -137,8 +139,10 @@ def test_flooding_connection_is_closed_after_its_burst(
         assert sorted(_snapshot_ids(normal)) == sorted(session_ids)
 
         with _open_updates(base_url) as flooder:
+            started = time.monotonic()
             _send_all(flooder, [_watch(session_ids)] * _FLOOD_FRAMES)
             snapshots, closed = _drain_until_closed(flooder)
+            elapsed = time.monotonic() - started
         assert closed is not None and closed.rcvd is not None, (
             f"the server never closed the flooding connection; it served {snapshots} "
             f"snapshots for {_FLOOD_FRAMES} watch frames"
@@ -148,7 +152,9 @@ def test_flooding_connection_is_closed_after_its_burst(
         assert reason["code"] == "rate_limited"
         assert reason["limit"] == "ws_messages"
         assert isinstance(reason["retry_after_s"], int) and reason["retry_after_s"] >= 1
-        assert snapshots <= _BURST, f"served {snapshots} snapshots past a burst of {_BURST}"
+        # The bucket refills while the server works through the burst.
+        allowed = _BURST + math.ceil(elapsed * _RATE) + 1
+        assert snapshots <= allowed, f"served {snapshots} snapshots; at most {allowed} allowed"
 
         # The normal connection was untouched by the flooder's close.
         normal.send(_watch(session_ids[:1]))
