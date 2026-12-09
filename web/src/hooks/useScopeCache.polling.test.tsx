@@ -55,7 +55,8 @@ beforeEach(async () => {
   vi.stubGlobal("WebSocket", BrowserSocket);
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
-    if (url.pathname === "/v1/info") return Response.json({ features: {} });
+    if (url.pathname === "/v1/info")
+      return Response.json({ features: { reduced_ui_polling: true } });
     if (url.pathname === "/v1/me") return Response.json({ user_id: "alice" });
     if (url.pathname === "/v1/sessions") {
       requests.push(url);
@@ -73,7 +74,8 @@ beforeEach(async () => {
     }
     throw new Error(`Unexpected request: ${url}`);
   });
-  await resolveServerInfo();
+  const info = await resolveServerInfo();
+  info.features.reduced_ui_polling = true;
   await resolveIdentity();
 });
 
@@ -110,11 +112,15 @@ async function advance(duration: number) {
 
 // Each scope must stop its old HTTP cadence while push is live, then recover after a drop.
 it.each([
-  ["mine", 60_000],
-  ["shared", 180_000],
+  ["mine", 60_000, true],
+  ["shared", 180_000, true],
+  ["mine", 60_000, false],
+  ["shared", 180_000, false],
 ] as const)(
-  "reconciles %s slowly while connected and restores its %i ms fallback after a drop",
-  async (scope, interval) => {
+  "uses %s polling at %i ms with reduced_ui_polling=%s",
+  async (scope, interval, reducedPolling) => {
+    const info = await resolveServerInfo();
+    info.features.reduced_ui_polling = reducedPolling;
     const socket = await connect();
     const { result } = renderHook(() => useScopeCache(scope, interval), { wrapper });
     await act(async () => {
@@ -122,6 +128,13 @@ it.each([
     });
     expect(result.current.data?.pages[0].data.map((row) => row.id)).toEqual(["session"]);
     expect(requests).toHaveLength(1);
+    if (!reducedPolling) {
+      await advance(interval);
+      expect(requests).toHaveLength(2);
+      await advance(interval);
+      expect(requests).toHaveLength(3);
+      return;
+    }
     await advance(interval);
     expect(requests).toHaveLength(1);
     await advance(300_000 - interval);

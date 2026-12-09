@@ -10,6 +10,7 @@ import {
 import { readSavedSessionList, saveSessionList } from "@/lib/savedSessionList";
 import { filterSessionScope } from "@/lib/sessionVisibility";
 import { sidebarConfig } from "@/lib/sidebarConfig";
+import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { useViewerId } from "./useViewerId";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import { isStaleCursorError } from "@/lib/staleCursor";
@@ -94,7 +95,8 @@ export function useScopeCache(
     refetchInterval: (current) => {
       if (!enabled) return false;
       // Push cannot repair a failed list fetch; retain its normal recovery cadence.
-      return streamConnected &&
+      return reducedUiPollingEnabled() &&
+        streamConnected &&
         current.state.status === "success" &&
         current.state.fetchFailureCount === 0 &&
         refreshIntervalMs !== false &&
