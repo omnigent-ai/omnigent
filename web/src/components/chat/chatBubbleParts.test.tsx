@@ -2100,6 +2100,7 @@ it.each(["loading", "history", "polling"] as const)(
 // A cut batch must not fold a question that waits on this viewer into its collapsed count.
 it.each([
   ["keeps more than the question", `"text": "${"word ".repeat(120).slice(0, 600)}`],
+  ["keeps less than the question", `"text": "${"word ".repeat(20)}`],
   ["lost the question", `"te`],
 ])("shows a cut asking comment that %s as needing an answer", async (_name, cutField) => {
   const projectId = "a".repeat(32);
