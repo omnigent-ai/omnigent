@@ -63,6 +63,8 @@ class _FakeAuthServer:
     mcp_statuses: list[int] = field(default_factory=list)
     forbidden_tokens: set[str] = field(default_factory=set)
     forbidden_www_authenticate: str | None = None
+    # Advertised in the metadata instead of the real token endpoint when set.
+    advertised_token_endpoint: str | None = None
 
     def revoke_access_tokens(self) -> None:
         """Invalidate every issued access token (refresh tokens stay valid)."""
@@ -97,7 +99,7 @@ def _build_app(state: _FakeAuthServer) -> Callable[..., Any]:
             {
                 "issuer": f"{state.base}/as",
                 "authorization_endpoint": f"{state.base}/as/authorize",
-                "token_endpoint": f"{state.base}/as/token",
+                "token_endpoint": state.advertised_token_endpoint or f"{state.base}/as/token",
                 "registration_endpoint": f"{state.base}/as/register",
                 "response_types_supported": ["code"],
                 "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -544,3 +546,19 @@ def test_callback_listener_serves_the_redirect_over_loopback() -> None:
         assert listener.result.result(timeout=5) == ("c1", "s1")
     finally:
         listener.close()
+
+
+async def test_plain_http_token_endpoint_is_refused_before_the_code_is_sent(
+    fake_server: _FakeAuthServer, browser: list[str]
+) -> None:
+    fake_server.advertised_token_endpoint = "http://auth.example.com/as/token"
+    conn = McpServerConnection(config=_config(fake_server))
+    try:
+        with pytest.raises(
+            McpOAuthError, match=r"http://auth\.example\.com/as/token uses plain http"
+        ):
+            await asyncio.wait_for(conn.connect(), timeout=30)
+    finally:
+        await conn.close()
+    assert len(browser) == 1
+    assert fake_server.token_requests == []

@@ -356,6 +356,21 @@ def _open_browser(url: str) -> bool:
         return False
 
 
+def _insecure_metadata_urls(
+    oauth_metadata: OAuthMetadata | None,
+    resource_metadata: ProtectedResourceMetadata | None,
+) -> list[str]:
+    """Endpoints in discovered metadata that fail the https-or-loopback rule."""
+    urls: list[object] = list(resource_metadata.authorization_servers) if resource_metadata else []
+    if oauth_metadata is not None:
+        urls += [
+            oauth_metadata.authorization_endpoint,
+            oauth_metadata.token_endpoint,
+            oauth_metadata.registration_endpoint,
+        ]
+    return [str(u) for u in urls if u is not None and mcp_oauth_url_problem(str(u))]
+
+
 class OmnigentOAuthClientProvider(OAuthClientProvider):
     """The SDK's OAuth provider, adjusted for loopback sign-in and refresh.
 
@@ -407,10 +422,19 @@ class OmnigentOAuthClientProvider(OAuthClientProvider):
         # The SDK loads the tokens but not when they expire, so it would
         # treat an expired token as valid and never refresh it up front.
         self.context.token_expiry_time = self._storage.expires_at
+        stored_oauth = self._storage.oauth_metadata
+        stored_resource = self._storage.protected_resource_metadata
+        if _insecure_metadata_urls(stored_oauth, stored_resource):
+            # Nothing has been sent yet; discover again, where each request is checked.
+            _logger.warning(
+                "MCP server %r: ignoring stored OAuth endpoints that aren't https",
+                self._server_name,
+            )
+            stored_oauth = stored_resource = None
         if self.context.oauth_metadata is None:
-            self.context.oauth_metadata = self._storage.oauth_metadata
+            self.context.oauth_metadata = stored_oauth
         if self.context.protected_resource_metadata is None:
-            self.context.protected_resource_metadata = self._storage.protected_resource_metadata
+            self.context.protected_resource_metadata = stored_resource
 
     async def _handle_refresh_response(self, response: Response) -> bool:
         previous = self.context.current_tokens
@@ -443,11 +467,14 @@ class OmnigentOAuthClientProvider(OAuthClientProvider):
         try:
             outgoing = await flow.__anext__()
             while True:
+                self._require_secure_url(str(outgoing.url))
                 response = yield outgoing
                 if outgoing is request and not handled_first_response:
                     handled_first_response = True
                     if response.status_code == 401 and self.context.can_refresh_token():
-                        refresh_response = yield await self._refresh_token()
+                        refresh_request = await self._refresh_token()
+                        self._require_secure_url(str(refresh_request.url))
+                        refresh_response = yield refresh_request
                         if await self._handle_refresh_response(refresh_response):
                             self._add_auth_header(request)
                             response = yield request
@@ -500,7 +527,19 @@ class OmnigentOAuthClientProvider(OAuthClientProvider):
         self.context.client_metadata.redirect_uris = [AnyUrl(listener.redirect_uri)]
         return listener
 
+    def _require_secure_url(self, url: str) -> None:
+        """Refuse to send OAuth traffic (codes, verifiers, tokens) over plain http.
+
+        :raises McpOAuthError: If *url* isn't https or loopback http.
+        """
+        problem = mcp_oauth_url_problem(url)
+        if problem is not None:
+            raise McpOAuthError(
+                f"MCP server {self._server_name!r}: the OAuth endpoint {url} {problem}"
+            )
+
     async def _open_authorization_url(self, authorization_url: str) -> None:
+        self._require_secure_url(authorization_url)
         if not _open_browser(authorization_url):
             raise McpOAuthError(
                 f"MCP server {self._server_name!r} needs a browser sign-in, but Omnigent "
@@ -512,7 +551,8 @@ class OmnigentOAuthClientProvider(OAuthClientProvider):
         _logger.info("MCP server %r requires sign-in; opened the browser", self._server_name)
         print(
             f"\nSign in to connect the '{self._server_name}' MCP server. "
-            f"If your browser didn't open, visit:\n  {authorization_url}\n"
+            f"If your browser didn't open, visit:\n  {authorization_url}\n",
+            file=sys.stderr,
         )
 
     async def _wait_for_callback(self) -> tuple[str, str | None]:

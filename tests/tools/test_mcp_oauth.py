@@ -291,6 +291,18 @@ class TestBrowserHandling:
         finally:
             listener.close()
 
+    async def test_plain_http_authorization_url_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        opened: list[str] = []
+        monkeypatch.setattr(mcp_oauth, "_open_browser", lambda url: opened.append(url) or True)
+        provider = build_oauth_client_provider(_oauth_config())
+        assert provider is not None
+
+        with pytest.raises(McpOAuthError, match="plain http"):
+            await provider._open_authorization_url("http://auth.example.com/authorize?x=1")
+        assert opened == []
+
     def test_find_oauth_error_unwraps_exception_groups(self) -> None:
         inner = McpOAuthError("sign in first")
         nested = ExceptionGroup("n", [inner])
@@ -436,3 +448,37 @@ class TestBuildOAuthClientProvider:
         await provider._initialize()
         assert not provider.context.is_token_valid()
         assert provider.context.can_refresh_token()
+
+
+# ── stored metadata ──────────────────────────────────────────────────
+
+
+def _metadata(token_endpoint: str) -> OAuthMetadata:
+    return OAuthMetadata.model_validate(
+        {
+            "issuer": "https://auth.example.com",
+            "authorization_endpoint": "https://auth.example.com/authorize",
+            "token_endpoint": token_endpoint,
+            "response_types_supported": ["code"],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("token_endpoint", "restored"),
+    [("https://auth.example.com/token", True), ("http://auth.example.com/token", False)],
+)
+async def test_stored_metadata_is_restored_only_when_https(
+    token_endpoint: str, restored: bool
+) -> None:
+    writer = build_oauth_client_provider(_oauth_config())
+    assert writer is not None
+    writer.context.oauth_metadata = _metadata(token_endpoint)
+    await writer._storage.set_tokens(OAuthToken(access_token="a", token_type="Bearer"))
+
+    provider = build_oauth_client_provider(_oauth_config())
+    assert provider is not None
+    await provider._initialize()
+
+    assert provider.context.current_tokens is not None
+    assert (provider.context.oauth_metadata is not None) is restored

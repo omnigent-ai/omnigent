@@ -544,3 +544,27 @@ async def test_lru_evicts_least_recently_used_at_capacity(
     )
 
     await pool.shutdown_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_oauth", [False, True])
+async def test_oauth_servers_connect_only_when_the_pool_allows_it(
+    patch_mcp_connection: dict[str, _FakeConn], allow_oauth: bool
+) -> None:
+    """OAuth tokens are stored per MCP URL, so a multi-user pool must not sign in.
+
+    Failure means one person's browser sign-in on the server is used by every
+    account's agents.
+    """
+    patch_mcp_connection["tracker"] = _FakeConn(tools=[_make_tool("search")])
+    patch_mcp_connection["docs"] = _FakeConn(tools=[_make_tool("read")])
+    oauth = MCPServerConfig(name="tracker", transport="http", url="https://t/mcp", oauth=True)
+    pool = ServerMcpPool(allow_oauth=allow_oauth)
+
+    try:
+        entries = await pool.list_tools("agent_1", _make_spec(oauth, _make_config("docs")))
+    finally:
+        await pool.shutdown_all()
+
+    expected = {"tracker", "docs"} if allow_oauth else {"docs"}
+    assert {e.server_name for e in entries} == expected
