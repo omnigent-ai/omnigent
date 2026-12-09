@@ -241,7 +241,7 @@ export function TicketUpdateCards({
       >
         <p className="flex min-w-0 items-center gap-1.5 px-3.5 py-2 text-muted-foreground">
           <MessageSquareIcon aria-hidden className="size-3.5 shrink-0" />
-          <span className="min-w-0 truncate">
+          <span className="min-w-0 truncate" title={`${comment.author} commented`}>
             <span className="font-medium text-foreground">{comment.author}</span> commented
           </span>
         </p>
@@ -253,7 +253,10 @@ export function TicketUpdateCards({
               className="group flex min-w-0 items-center gap-2.5"
             >
               {row.stage && <StageBadge stage={row.stage} className="h-[18px] px-1.5 text-xs" />}
-              <span className="min-w-0 flex-1 truncate font-medium group-hover:underline">
+              <span
+                className="min-w-0 flex-1 truncate font-medium group-hover:underline"
+                title={title}
+              >
                 {title}
               </span>
             </Link>

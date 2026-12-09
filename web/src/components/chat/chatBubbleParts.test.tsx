@@ -2229,6 +2229,9 @@ it.each([
       );
     expect(within(card).queryByText("In review") === null).toBe(!readable);
     expect(within(card).queryByText("Prepare release v2")).toBeNull();
+    // Both one-line fields truncate, so their full text is a hover away.
+    expect(within(card).getByTitle("Prepare release")).toHaveTextContent("Prepare release");
+    expect(within(card).getByTitle(`${author} commented`)).toBeInTheDocument();
     expect(await within(card).findByText("Ship it today.")).toBeVisible();
     expect(
       within(card).getByText("notes", { selector: '[data-streamdown="strong"]' }),
