@@ -3,7 +3,6 @@ import { rateLimitWaitMs } from "@/lib/throttleWindow";
 // Reconnect backoff shared by the session-updates WebSocket and the chat SSE
 // pump. Visible retries jitter to 50–100% of the capped 250 ms → 5 s delay; a
 // hidden page has nothing to refresh, so every retry waits a stretched 45–60 s.
-// Neither redials before the page's rate-limit window passes.
 
 export const RECONNECT_BASE_MS = 250;
 export const RECONNECT_MAX_MS = 5_000;
@@ -55,15 +54,21 @@ export function awaitReconnectDelay(failedAttempts: number, signal: AbortSignal)
       if (hidden) document.removeEventListener("visibilitychange", onVisibilityChange);
       resolve();
     };
+    // A later 429 can extend the rate-limit window while this wait runs.
+    const finishOutsideRateLimit = (): void => {
+      const waitMs = rateLimitWaitMs();
+      if (waitMs > 0) timer = setTimeout(finishOutsideRateLimit, waitMs);
+      else finish();
+    };
     const onVisibilityChange = (): void => {
       if (document.hidden) return;
       // Every waiting pump wakes on this one event; a short jittered delay
       // keeps them from redialing a just-failing server in the same tick.
       document.removeEventListener("visibilitychange", onVisibilityChange);
       clearTimeout(timer);
-      timer = setTimeout(finish, nextReconnectDelay(1, false));
+      timer = setTimeout(finishOutsideRateLimit, nextReconnectDelay(1, false));
     };
-    let timer = setTimeout(finish, nextReconnectDelay(failedAttempts, hidden));
+    let timer = setTimeout(finishOutsideRateLimit, nextReconnectDelay(failedAttempts, hidden));
     signal.addEventListener("abort", finish, { once: true });
     if (hidden) document.addEventListener("visibilitychange", onVisibilityChange);
     // Register first, then re-check: an abort that fired before the listener

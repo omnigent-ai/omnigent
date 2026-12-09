@@ -64,14 +64,23 @@ describe("the page's rate-limit window", () => {
     );
   });
 
+  it("keeps escalating through a success that arrives while the window is open", () => {
+    noteRateLimited(null);
+    // A request sent before the limit hit can still succeed inside the window.
+    noteAnswered();
+    vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
+    noteRateLimited(null);
+    expect(rateLimitWaitMs()).toBe(stretched(2 * RATE_LIMIT_BASE_MS));
+  });
+
   it("starts the backoff over after a success", () => {
     noteRateLimited(null);
     vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
     noteRateLimited(null);
     expect(rateLimitWaitMs()).toBe(stretched(2 * RATE_LIMIT_BASE_MS));
 
-    noteAnswered();
     vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
+    noteAnswered();
     noteRateLimited(null);
     expect(rateLimitWaitMs()).toBe(stretched(RATE_LIMIT_BASE_MS));
   });
@@ -93,8 +102,8 @@ describe("the page's rate-limit window", () => {
     await platform429();
     expect(rateLimitWaitMs()).toBe(stretched(2 * RATE_LIMIT_BASE_MS));
 
-    await observeServerResponse(async () => Promise.resolve(new Response("{}", { status: 200 })));
     vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
+    await observeServerResponse(async () => Promise.resolve(new Response("{}", { status: 200 })));
     await platform429();
     expect(rateLimitWaitMs()).toBe(stretched(RATE_LIMIT_BASE_MS));
   });

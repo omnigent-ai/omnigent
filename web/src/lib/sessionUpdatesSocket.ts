@@ -22,7 +22,7 @@ import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
 import { isPageHidden, nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
-import { closeReasonRetryAfterMs, noteRateLimited } from "@/lib/throttleWindow";
+import { closeReasonRetryAfterMs, noteRateLimited, rateLimitWaitMs } from "@/lib/throttleWindow";
 import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import {
@@ -369,10 +369,20 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (document.hidden || !this.started) return;
     if (this.reconnectTimer !== null && this.ws === null && this.hiddenRetryPending) {
       clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-      this.hiddenRetryPending = false;
-      this.connect();
+      this.redialOutsideRateLimit();
     }
+  };
+
+  /** Redial now, or once the page's rate-limit window passes if it is still open. */
+  private readonly redialOutsideRateLimit = (): void => {
+    const waitMs = rateLimitWaitMs();
+    this.hiddenRetryPending = false;
+    if (waitMs > 0) {
+      this.reconnectTimer = setTimeout(this.redialOutsideRateLimit, waitMs);
+      return;
+    }
+    this.reconnectTimer = null;
+    if (this.started) this.connect();
   };
 
   /**
@@ -386,11 +396,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
     const delay = nextReconnectDelay(this.failedAttempts, hidden);
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.hiddenRetryPending = false;
-      if (this.started) this.connect();
-    }, delay);
+    // A later 429 can extend the rate-limit window before this fires.
+    this.reconnectTimer = setTimeout(this.redialOutsideRateLimit, delay);
   }
 
   private sendWatch(): void {

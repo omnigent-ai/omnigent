@@ -77,9 +77,10 @@ export function noteRateLimited(retryAfterMs: number | null): void {
   limitedUntil = Math.max(limitedUntil, now + waitMs);
 }
 
-/** A request got through, so the next 429 without a Retry-After starts the backoff over. */
+/** A request got through, so a 429 after the window starts the backoff over. */
 export function noteAnswered(): void {
-  refusals = 0;
+  // A success inside the window can be a request sent before the limit hit.
+  if (Date.now() >= limitedUntil) refusals = 0;
 }
 
 /**

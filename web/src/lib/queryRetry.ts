@@ -5,8 +5,7 @@ import { rateLimitWaitMs } from "@/lib/throttleWindow";
 // Pacing for automatic query retries. The delay doubles from 1 s up to 30 s and
 // is jittered to 50–150% of that, so clients that failed together (a pod
 // restart, a throttling burst) don't come back together. A server's
-// Retry-After wins, stretched by up to a quarter for the same reason, and no
-// retry comes before the page's rate-limit window (throttleWindow.ts) passes.
+// Retry-After wins, stretched by up to a quarter for the same reason.
 
 export const QUERY_RETRY_BASE_MS = 1_000;
 export const QUERY_RETRY_MAX_MS = 30_000;

@@ -6,7 +6,11 @@ import {
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
 } from "./reconnectBackoff";
-import { RATE_LIMIT_WAIT_JITTER, resetRateLimitWindowForTests } from "./throttleWindow";
+import {
+  RATE_LIMIT_WAIT_JITTER,
+  noteRateLimited,
+  resetRateLimitWindowForTests,
+} from "./throttleWindow";
 import {
   HEALTHY_CONNECTION_MS,
   HEARTBEAT_WATCHDOG_MS,
@@ -348,6 +352,7 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
 
   afterEach(() => {
     sessionUpdatesSocket.stop();
+    resetRateLimitWindowForTests();
     Reflect.deleteProperty(document, "visibilityState");
     Reflect.deleteProperty(document, "hidden");
     vi.clearAllTimers();
@@ -481,7 +486,6 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
 
   it("waits the retry_after_s a rate-limit close names before redialing", () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
-    resetRateLimitWindowForTests();
     sessionUpdatesSocket.start();
     latestWs().open();
     vi.advanceTimersByTime(HEALTHY_CONNECTION_MS);
@@ -494,7 +498,35 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     expect(FakeWebSocket.instances.length).toBe(dials);
     vi.advanceTimersByTime(1);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
-    resetRateLimitWindowForTests();
+  });
+
+  it("holds a scheduled redial while a later 429 extends the rate-limit window", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    latestWs().close();
+    const dials = FakeWebSocket.instances.length;
+
+    // The redial was due within the base delay; a 429 elsewhere now asks for 8 s.
+    noteRateLimited(8_000);
+    vi.advanceTimersByTime(8_000 - 1);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("waits out the rate-limit window instead of redialing at once when the page shows", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    setPageHidden(true);
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    latestWs().close(1013, '{"code":"rate_limited","limit":"ws_connect","retry_after_s":8}');
+    const dials = FakeWebSocket.instances.length;
+
+    fireVisibilityChange(false);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(8_000);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
   });
 
   it("restarts the ramp from the base once a connection stays up", () => {
