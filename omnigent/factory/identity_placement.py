@@ -219,7 +219,12 @@ class PlacementChoices:
             label = f"{label} (server default)"
         if agent is not None and usable_by_identities(agent, self.project):
             try:
-                _validate_model(self.factory, agent, effective.get("model"))
+                _validate_model(
+                    self.factory,
+                    agent,
+                    effective.get("model"),
+                    harness_override=effective.get("harness"),
+                )
             except (OmnigentError, ValueError, OSError):
                 unavailable["model"] = (
                     "The saved model cannot be verified for the owner's agent. "
@@ -312,7 +317,8 @@ class PlacementChoices:
                     overrides.pop(key, None)
                 else:
                     overrides[key] = changes[key]
-        self.validate_runtime(self.effective(overrides))
+        effective = self.effective(overrides)
+        self.validate_runtime(effective)
         agent_id = changes.get("agent_id", self.identity.agent_id) or self.project.config.get(
             "agent_id"
         )
@@ -332,7 +338,10 @@ class PlacementChoices:
                 ) from exc
             try:
                 _validate_model(
-                    self.factory, agent, overrides.get("model", self.project.config.get("model"))
+                    self.factory,
+                    agent,
+                    effective.get("model"),
+                    harness_override=effective.get("harness"),
                 )
             except OmnigentError as exc:
                 raise HTTPException(status_code=422, detail=exc.message) from exc

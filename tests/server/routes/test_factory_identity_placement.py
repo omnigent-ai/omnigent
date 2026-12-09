@@ -237,13 +237,38 @@ async def test_choice_resource_grid_and_sparse_copy(
             },
         }
     ):
-        incompatible = await client.put(
+        native_override = await client.put(
             url,
             headers=AS_BOB,
             json={"agent": {"from": "server", "agent_id": acp_id}, "expected": copied.json()},
         )
-    assert incompatible.status_code == 422 and "model" in incompatible.text.lower(), (
-        incompatible.text
+        assert native_override.status_code == 200, native_override.text
+        for harness, model, valid in (
+            ("claude-native", "example-model", True),
+            (None, "example-model", False),
+            ("acp", "example-model", False),
+            ("acp", "model-a", True),
+        ):
+            overrides = {**kept, "model": model}
+            if harness is None:
+                overrides.pop("harness")
+            else:
+                overrides["harness"] = harness
+            identities.update_identity(
+                project_id, identity_id, actor_user_id=ALICE, session_overrides=overrides
+            )
+            current = (await client.get(url, headers=AS_BOB)).json()
+            assert ("model" not in current["unavailable"]) == valid, current
+            repaired = await client.put(
+                url,
+                headers=AS_BOB,
+                json={"placement": {"from": "project"}, "expected": current["expected"]},
+            )
+            assert repaired.status_code == (200 if valid else 422), repaired.text
+            if not valid:
+                assert "model" in repaired.text.lower(), repaired.text
+    identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, session_overrides=kept
     )
     for choice, agent_id in (
         ({"from": "identity", "identity_id": source.id}, owner_agent_id),
