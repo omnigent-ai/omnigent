@@ -1147,6 +1147,16 @@ async def test_list_card_status_preserves_session_privacy(
     }
     assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
     assert agents[2]["identity_id"] is None
+    # The card's tooltip reads every link's name later, under the same session access.
+    named = (await board.request("GET", f"/{ticket['id']}/sessions?names=true"))["data"]
+    assert {row["session_id"]: (row["name"], row["identity_id"]) for row in named} == {
+        linked[3]: ("Builder", role.id),
+        linked[2]: (None, None),
+        linked[1]: ("test-agent", None),
+        linked[0]: ("test-agent", None),
+    }
+    plain = (await board.request("GET", f"/{ticket['id']}/sessions"))["data"]
+    assert all("name" not in row for row in plain)
     assert agents[2]["can_respond"] is False
     await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
     answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]

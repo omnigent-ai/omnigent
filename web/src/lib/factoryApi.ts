@@ -386,6 +386,12 @@ export interface TicketSession {
   involvement: string | null;
 }
 
+/** A linked session with its card name and role id, both null when the viewer can't read it. */
+export interface NamedTicketSession extends TicketSession {
+  name: string | null;
+  identity_id: string | null;
+}
+
 /**
  * One linked pull request's state as the viewer saw it: read when the ticket opens (reusing
  * one from the last minute), when its page's links change, and when a chat over it closes. The
@@ -613,6 +619,8 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
+/** Linked sessions an agent tooltip names; the server's largest ticket page. */
+const TICKET_SESSION_NAMES = 100;
 
 function projectPath(projectId: string, rest = ""): string {
   return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
@@ -1056,6 +1064,20 @@ export function listTicketSessions(
   after: string | null = null,
 ): Promise<Page<TicketSession>> {
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
+}
+
+/** The first page of the ticket's linked sessions, named as its card names them. */
+export function listTicketSessionNames(
+  projectId: string,
+  ticketId: string,
+): Promise<Page<NamedTicketSession>> {
+  return request(
+    ticketPath(
+      projectId,
+      ticketId,
+      `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
+    ),
+  );
 }
 
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */

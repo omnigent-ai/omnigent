@@ -8,6 +8,8 @@ import { useChatStore } from "@/store/chatStore";
 
 /** Circles shown before the overflow `+N` chip collapses the rest. */
 const MAX_VISIBLE_AVATARS = 3;
+/** Past this, the overflow chip reads "99+", so it never grows past three characters. */
+const MAX_OVERFLOW_COUNT = 99;
 
 export interface AvatarStackItem {
   id: string;
@@ -23,7 +25,6 @@ export interface AvatarStackItem {
 export function AvatarStack({
   items,
   more = 0,
-  moreCapped = false,
   tooltip,
   overlap = false,
   overflowTestId,
@@ -34,11 +35,9 @@ export function AvatarStack({
   items: readonly AvatarStackItem[];
   /** Members counted beyond `items`, such as ones the server didn't list. */
   more?: number;
-  /** `more` is a lower bound, so the chip reads `+N+`. */
-  moreCapped?: boolean;
   /** One tooltip for the whole group, in place of a tooltip per circle. */
   tooltip?: ReactNode;
-  /** Overlap the circles, each ringed in the solid card color, instead of spacing them apart. */
+  /** Overlap 20px circles by half, each ringed in the solid card color, instead of spacing them. */
   overlap?: boolean;
   overflowTestId?: string;
   countClassName?: string;
@@ -64,7 +63,7 @@ export function AvatarStack({
       className={cn(
         "flex shrink-0 items-center",
         overlap
-          ? "-space-x-1 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-card-solid"
+          ? "-space-x-2.5 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-card-solid"
           : "gap-1",
         className,
       )}
@@ -75,10 +74,13 @@ export function AvatarStack({
           "more",
           <AvatarGroupCount
             data-testid={overflowTestId}
-            className={cn(overlap && "ring-card-solid", countClassName)}
+            // Overlapping circles show through a translucent chip, so it gets the solid card color.
+            className={cn(
+              overlap && "border border-border bg-card-solid ring-card-solid",
+              countClassName,
+            )}
           >
-            +{count}
-            {moreCapped && "+"}
+            {count > MAX_OVERFLOW_COUNT ? `${MAX_OVERFLOW_COUNT}+` : `+${count}`}
           </AvatarGroupCount>,
           hidden.map((item) => item.name).join(", "),
         )}

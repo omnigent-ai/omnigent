@@ -282,7 +282,7 @@ export function TicketCard({
           {ticket.owner_id && <TicketOwner ownerId={ticket.owner_id} />}
         </span>
         <span className="flex shrink-0 items-center gap-2">
-          <TicketCardAgents status={ticket.card_status} />
+          <TicketCardAgents ticketId={ticket.id} status={ticket.card_status} />
           {ticket.comment_count > 0 && (
             <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
               {desktopPresentation ? (

@@ -8,10 +8,15 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AvatarStack } from "@/components/PresenceAvatars";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { factoryKeys, type TicketAsk, type TicketCardStatus } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  listTicketSessionNames,
+  type TicketAsk,
+  type TicketCardStatus,
+} from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { askAudience, waitingOnText } from "./factoryTicketDecision";
@@ -23,6 +28,7 @@ const STALL_MS = 30 * 60_000;
 const CardStatusContext = createContext({
   enabled: false,
   viewerId: null as string | null,
+  projectId: "",
 });
 const CardStatusClock = createContext(0);
 export const useCardStatus = () => useContext(CardStatusContext);
@@ -71,7 +77,7 @@ export function CardStatusProvider({
       document.removeEventListener("visibilitychange", tick);
     };
   }, [client, projectId, enabled, visible]);
-  const value = useMemo(() => ({ enabled, viewerId }), [enabled, viewerId]);
+  const value = useMemo(() => ({ enabled, viewerId, projectId }), [enabled, viewerId, projectId]);
   return (
     <CardStatusContext.Provider value={value}>
       <CardStatusClock.Provider value={now}>{children}</CardStatusClock.Provider>
@@ -161,8 +167,14 @@ export function TicketCardStatusLine({
 }
 
 /** The card footer's linked agents: overlapping avatars named in one tooltip, then `+N`. */
-export function TicketCardAgents({ status }: { status: TicketCardStatus | null | undefined }) {
-  const { enabled } = useCardStatus();
+export function TicketCardAgents({
+  ticketId,
+  status,
+}: {
+  ticketId: string;
+  status: TicketCardStatus | null | undefined;
+}) {
+  const { enabled, projectId } = useCardStatus();
   const now = useContext(CardStatusClock);
   if (!enabled || !status) return null;
   const total = status.agents_total;
@@ -173,7 +185,6 @@ export function TicketCardAgents({ status }: { status: TicketCardStatus | null |
   const named = (agents ?? []).flatMap((agent) =>
     agent.name !== null ? [{ ...agent, name: agent.name }] : [],
   );
-  const more = Math.max(0, total - named.length);
   const stale = isStale(status, now);
   return (
     <span className="flex shrink-0 items-center tabular-nums">
@@ -187,8 +198,7 @@ export function TicketCardAgents({ status }: { status: TicketCardStatus | null |
             aria-hidden
             data-testid="factory-card-agents"
             overflowTestId="factory-card-agents-more"
-            // A long count such as "+497+" widens the chip into a pill.
-            countClassName="size-5 w-auto min-w-5 px-1 text-[0.5625rem] font-semibold"
+            countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
             items={named.map((agent) => ({
               id: agent.session_id,
               name: agent.name,
@@ -200,23 +210,16 @@ export function TicketCardAgents({ status }: { status: TicketCardStatus | null |
                 />
               ),
             }))}
-            more={more}
-            moreCapped={capped}
+            more={Math.max(0, total - named.length)}
             tooltip={
-              <span className="flex flex-col gap-0.5">
-                <span className="text-muted-foreground">{count}</span>
-                {named.map((agent) => (
-                  <span key={agent.session_id} className="font-medium">
-                    {agent.name}
-                  </span>
-                ))}
-                {more > 0 && (
-                  <span className="text-muted-foreground">
-                    and {more}
-                    {capped && "+"} more
-                  </span>
-                )}
-              </span>
+              <TicketAgentNames
+                projectId={projectId}
+                ticketId={ticketId}
+                count={count}
+                known={named}
+                total={total}
+                capped={capped}
+              />
             }
           />
         </TooltipProvider>
@@ -230,6 +233,72 @@ export function TicketCardAgents({ status }: { status: TicketCardStatus | null |
           return `${agent.name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
         })}
       </span>
+    </span>
+  );
+}
+
+/** Past this many names, the tooltip wraps them as one list so it stays on screen. */
+const NAME_LINES_MAX = 8;
+
+/**
+ * Every linked agent the viewer can read, read once the tooltip opens. The card's own names
+ * show until then, so the tooltip is never only a loading message.
+ */
+function TicketAgentNames({
+  projectId,
+  ticketId,
+  count,
+  known,
+  total,
+  capped,
+}: {
+  projectId: string;
+  ticketId: string;
+  count: string;
+  known: readonly { session_id: string; name: string }[];
+  total: number;
+  capped: boolean;
+}) {
+  const read = useQuery({
+    queryKey: [...factoryKeys.ticket(projectId, ticketId), "session-names"],
+    queryFn: () => listTicketSessionNames(projectId, ticketId),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const rows = read.data?.data;
+  // The card's names lead, so the list only grows once the rest arrive.
+  const shown = new Set(known.map((agent) => agent.session_id));
+  const names = [
+    ...known.map((agent) => ({ id: agent.session_id, name: agent.name })),
+    ...(rows ?? []).flatMap((row) =>
+      row.name !== null && !shown.has(row.session_id)
+        ? [{ id: row.session_id, name: row.name }]
+        : [],
+    ),
+  ];
+  const closed = rows?.filter((row) => row.name === null).length ?? 0;
+  const unread = rows ? Math.max(0, total - rows.length) : 0;
+  return (
+    <span className="flex max-w-64 flex-col gap-0.5">
+      <span className="text-muted-foreground">{count}</span>
+      {names.length > NAME_LINES_MAX ? (
+        <span className="font-medium">{names.map((agent) => agent.name).join(", ")}</span>
+      ) : (
+        names.map((agent) => (
+          <span key={agent.id} className="font-medium">
+            {agent.name}
+          </span>
+        ))
+      )}
+      {closed > 0 && (
+        <span className="text-muted-foreground">{`${closed} more you can't open`}</span>
+      )}
+      {unread > 0 && (
+        <span className="text-muted-foreground">
+          {unread}
+          {capped && "+"} more
+        </span>
+      )}
     </span>
   );
 }

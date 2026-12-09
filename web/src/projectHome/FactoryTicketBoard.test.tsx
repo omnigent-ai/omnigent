@@ -9059,11 +9059,37 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
     raised_ask: false,
     can_respond: false,
   });
+  const link = (session_id: string, name: string | null) => ({
+    session_id,
+    involvement: null,
+    name,
+    identity_id: null,
+  });
+  const allNames: Reply = [
+    200,
+    {
+      data: [
+        link("role", "Builder"),
+        link("named", "Claude Code"),
+        link("hidden", null),
+        link("later", "Reviewer"),
+        link("private", null),
+      ],
+      next_cursor: null,
+    },
+  ];
+  let releaseNames: (() => void) | undefined;
   serve({
     owned: true,
     level: LEVEL_READ,
     betaAvailable: true,
     override: (method, path, _body, url) => {
+      if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/sessions`) {
+        if (url.searchParams.get("names") !== "true") return;
+        return new Promise((resolve) => {
+          releaseNames = () => resolve(allNames);
+        });
+      }
       if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
       const card_status = {
         observed_at: Math.floor(Date.now() / 1000),
@@ -9106,8 +9132,17 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
     fireEvent.pointerLeave(target, { pointerType: "mouse" });
   };
   expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+3");
-  // One tooltip names the whole group, so nobody has to hover each small circle.
-  await hover(chips, "5 agentsBuilderClaude Codeand 3 more");
+  // One tooltip names the whole group: the card's names at once, then every readable one.
+  const tooltips = () => screen.queryAllByRole("tooltip").map((tooltip) => tooltip.textContent);
+  expect(releaseNames).toBeUndefined();
+  fireEvent.pointerMove(chips, { pointerType: "mouse" });
+  await waitFor(() => expect(tooltips()).toContain("5 agentsBuilderClaude Code"));
+  await waitFor(() => expect(releaseNames).toBeDefined());
+  await act(async () => releaseNames!());
+  await waitFor(() =>
+    expect(tooltips()).toContain("5 agentsBuilderClaude CodeReviewer2 more you can't open"),
+  );
+  fireEvent.pointerLeave(chips, { pointerType: "mouse" });
   const people = within(card)
     .getAllByTestId("factory-avatar")
     .filter((avatar) => !chips.contains(avatar));
