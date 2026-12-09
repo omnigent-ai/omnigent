@@ -277,7 +277,7 @@ def server_runner(
     artifact_location: Path | None = None,
     binding_token: str | None = None,
     health_timeout: float = 120.0,
-    poll_interval: float = 1.0,
+    poll_interval: float = 0.1,
     wait_ready: bool = True,
     server_args: Sequence[str] = (),
 ) -> Iterator[ServerRunner]:

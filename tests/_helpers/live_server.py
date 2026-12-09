@@ -178,7 +178,7 @@ def isolated_local_server(
     tmp_path: Path,
     *,
     bootstrap: str = "from omnigent.cli import main\n\nmain()\n",
-    poll_interval: float = 0.5,
+    poll_interval: float = 0.1,
     health_timeout: float = 120.0,
     env: Mapping[str, str | None] | None = None,
     base_env: Mapping[str, str] | None = None,

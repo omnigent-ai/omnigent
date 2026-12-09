@@ -315,7 +315,9 @@ def _build_hello_world_bundle() -> bytes:
 # DBOS init + uvicorn boot, all of which take a few seconds on a cold
 # venv.
 _HEALTH_TIMEOUT_S = 30.0
-_HEALTH_POLL_INTERVAL_S = 0.5
+# Each readiness poll is a loopback GET, so a short interval only trims the
+# idle time between the server becoming ready and the next poll.
+_HEALTH_POLL_INTERVAL_S = 0.1
 
 # Fork-into-another-agent target built-ins (test_fork_switch_agent.py).
 # Built-ins can only be seeded at server

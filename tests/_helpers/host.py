@@ -31,7 +31,7 @@ class Host:
         client: httpx.Client,
         *,
         timeout: float = 30,
-        poll_interval: float = 0.5,
+        poll_interval: float = 0.1,
         require_readiness: bool = True,
     ) -> dict[str, Any]:
         """Read this host's real tunnel registration, retaining startup diagnostics.
