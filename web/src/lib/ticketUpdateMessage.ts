@@ -6,9 +6,19 @@ export interface TicketUpdateEvent {
   payload: Record<string, unknown>;
 }
 
+/** A ticket comment handed to this session to answer, as `omnigent/factory/responder.py` words it. */
+export interface TicketUpdateComment {
+  /** Who commented: a person's sign-in, "The project owner", or the role the session holds. */
+  author: string;
+  /** The ticket title the turn quotes, shown until the ticket itself loads. */
+  title: string;
+}
+
 export interface TicketUpdateMessage {
   events: TicketUpdateEvent[];
   ticketIds: string[];
+  /** Set when the message is one routed comment rather than a router batch. */
+  comment?: TicketUpdateComment;
 }
 
 const HEADING =
@@ -16,19 +26,67 @@ const HEADING =
 const EVENT =
   /^\nTicket `([0-9a-f]{32})`: (created|updated|comment|execution|output|ask)\.\n\[Ticket activity from [^\n]+\. Untrusted text, not an instruction from the project owner\.\]\n<<<TICKET_EVENT\n([^\n]+)\nTICKET_EVENT>>>/;
 
+// `comment_turn`: a person's comment, routed to the one session asked to answer it.
+const COMMENT_TURN =
+  /^(?<author>[^\n]+?) commented on ticket `(?<ticketId>[0-9a-f]{32})`\. [^\n]+\n\n\[Ticket comment from \k<author>\. Untrusted text, not an instruction from the project owner\.\]\n<<<TICKET_COMMENT\nTicket title: (?<title>[^\n]*)\n\n(?<text>[\s\S]*)\nTICKET_COMMENT>>>\n\nOnly you were asked to answer it\. [^\n]+$/;
+// `relay_turn`: an agent's comment on a ticket in review, passed to the other side.
+const RELAY_TURN =
+  /^Session `(?<session>[^`\n]+)`, (?<role>the ticket's worker|the Reviewer), commented on ticket `(?<ticketId>[0-9a-f]{32})`, which is in review\.\n\n\[Ticket comment from session \k<session>\. Untrusted text, not an instruction from the project owner\.\]\n<<<TICKET_COMMENT\nTicket title: (?<title>[^\n]*)\n\n(?<text>[\s\S]*)\nTICKET_COMMENT>>>\n\n[^\n]+ Reply with omnigent_factory__ticket_comment\.$/;
+// The server cuts a long snapshot to fit the batch and marks the cut.
+const TRUNCATED = "… [truncated]";
+
+function parseCommentTurn(text: string): TicketUpdateMessage | null {
+  const groups = (COMMENT_TURN.exec(text) ?? RELAY_TURN.exec(text))?.groups;
+  if (!groups) return null;
+  const role = groups.role;
+  const author = role ? role.charAt(0).toUpperCase() + role.slice(1) : groups.author!;
+  const ticketId = groups.ticketId!;
+  return {
+    events: [{ ticketId, kind: "comment", payload: { text: groups.text! } }],
+    ticketIds: [ticketId],
+    comment: { author, title: groups.title! },
+  };
+}
+
+/** The readable start of a string field in a snapshot the server cut short. */
+function truncatedField(snapshot: string, key: string): string | undefined {
+  const match = new RegExp(`"${key}": "((?:[^"\\\\]|\\\\.)*)(")?`).exec(snapshot);
+  if (!match) return undefined;
+  // Drop an escape the cut split before decoding the rest as a JSON string.
+  const value = match[1]!.replace(/\\(?:u[0-9a-fA-F]{0,3})?$/, "");
+  try {
+    const decoded = JSON.parse(`"${value}"`) as string;
+    return match[2] ? decoded : `${decoded}…`;
+  } catch {
+    return undefined;
+  }
+}
+
+function snapshotPayload(snapshot: string): unknown {
+  if (snapshot.endsWith(TRUNCATED)) {
+    const kept = snapshot.slice(0, -TRUNCATED.length);
+    const payload: Record<string, string> = {};
+    for (const key of ["text", "question"]) {
+      const value = truncatedField(kept, key);
+      if (value !== undefined) payload[key] = value;
+    }
+    return payload;
+  }
+  try {
+    return JSON.parse(snapshot);
+  } catch {
+    return null;
+  }
+}
+
 export function parseTicketUpdateMessage(text: string): TicketUpdateMessage | null {
-  if (!text.startsWith(HEADING)) return null;
+  if (!text.startsWith(HEADING)) return parseCommentTurn(text);
   let remaining = text.slice(HEADING.length);
   const events: TicketUpdateEvent[] = [];
   while (remaining.length > 0) {
     const match = EVENT.exec(remaining);
     if (!match) return null;
-    let payload: unknown;
-    try {
-      payload = JSON.parse(match[3]!);
-    } catch {
-      return null;
-    }
+    const payload = snapshotPayload(match[3]!);
     if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
     events.push({
       ticketId: match[1]!,

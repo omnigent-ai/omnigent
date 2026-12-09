@@ -1,8 +1,8 @@
-// Compact router snapshots keep their original provenance and payload behind System details.
+// Compact router snapshots and routed comments keep their original prompt behind System details.
 
 import { type ReactNode, useState } from "react";
 import { queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, CircleAlertIcon } from "lucide-react";
+import { ChevronRightIcon, CircleAlertIcon, MessageSquareIcon } from "lucide-react";
 import { useSession } from "@/hooks/useSession";
 import { useProjects } from "@/hooks/useConversations";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -16,6 +16,7 @@ import {
   ticketQuestionMatches,
 } from "@/lib/ticketUpdateMessage";
 import { StageBadge } from "@/projectHome/FactoryStageAppearance";
+import { TicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
 import { askAudience } from "@/projectHome/factoryTicketDecision";
 import { projectHomePath, projectTicketPanelSearch } from "@/projectHome/projectHomeNavigation";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
@@ -221,6 +222,47 @@ export function TicketUpdateCards({
     const latest = events.at(-1)!;
     return { ticketId, ticket, stage, currentAsk, snippet: ticketUpdateSnippet(latest) };
   });
+  const ticketLink = (ticketId: string) =>
+    `${projectHomePath(project.projectName)}${projectTicketPanelSearch(
+      ticketId,
+      new URLSearchParams({ projectId: project.projectId }),
+    )}`;
+  const comment = message.comment;
+  if (comment) {
+    const [row] = rows;
+    const title = row?.ticket?.title ?? comment.title;
+    return (
+      <section
+        aria-label="Ticket comment"
+        className="w-full overflow-hidden rounded-xl border bg-background text-sm shadow-xs"
+      >
+        <p className="flex min-w-0 items-center gap-1.5 px-3.5 py-2 text-muted-foreground">
+          <MessageSquareIcon aria-hidden className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate">
+            <span className="font-medium text-foreground">{comment.author}</span> commented
+          </span>
+        </p>
+        {row && (
+          <div className="flex min-w-0 flex-col gap-1 border-t px-3.5 py-2">
+            <Link
+              to={ticketLink(row.ticketId)}
+              aria-label={`Open ticket: ${title}`}
+              className="flex min-w-0 items-center gap-2.5 hover:underline"
+            >
+              {row.stage && <StageBadge stage={row.stage} className="h-[18px] px-1.5 text-xs" />}
+              <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
+            </Link>
+            <div className="line-clamp-6 text-muted-foreground">
+              <TicketMarkdown sessionId={sessionId} className="text-[13px]">
+                {row.snippet}
+              </TicketMarkdown>
+            </div>
+          </div>
+        )}
+        <TicketUpdateDetails systemText={systemText} author={author} createdAtS={createdAtS} />
+      </section>
+    );
+  }
   return (
     <section
       aria-label="Ticket activity"
@@ -245,10 +287,7 @@ export function TicketUpdateCards({
         .map((row) => (
           <Link
             key={row.ticketId}
-            to={`${projectHomePath(project.projectName)}${projectTicketPanelSearch(
-              row.ticketId,
-              new URLSearchParams({ projectId: project.projectId }),
-            )}`}
+            to={ticketLink(row.ticketId)}
             aria-label={`Open ticket: ${row.ticket?.title ?? "Ticket"}${row.currentAsk ? `. Needs your answer: ${row.currentAsk}` : ""}`}
             className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t px-3.5 py-2 hover:bg-muted/50 sm:flex-nowrap"
           >
