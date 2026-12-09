@@ -13,7 +13,7 @@ import {
   setFullScreenSpace,
 } from "@/lib/spaceRailTabs";
 import { getSpaceSession, getSpaceShelf, linkSpaceToSession } from "@/spaces/api/spaceApi";
-import { openSpaceInSession } from "@/spaces/host/spaceSession";
+import { openSpaceFullScreen, openSpaceInSession } from "@/spaces/host/spaceSession";
 import { SpaceSidebarNav } from "./SpaceSidebarNav";
 import { spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
 import { renderWithSpaces } from "./testUtils";
@@ -178,6 +178,53 @@ describe("Space in the sidebar", () => {
       await waitFor(async () =>
         expect(await stateOf("Launch board")).toHaveAttribute("data-state", "unseen"),
       );
+    });
+
+    it.each([
+      {
+        path: "the space is shown beside a session to take its actions",
+        change: async () => {
+          vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+          await openSpaceInSession("kpi", "session-2", () => {});
+        },
+      },
+      {
+        path: "the space code reads the space's session itself",
+        change: async () => {
+          // The read tells of the session; the show after it fails and tells nothing more.
+          vi.mocked(linkSpaceToSession).mockRejectedValue(new Error("offline"));
+          const space = { id: "kpi", name: "KPI story", permissions: { publish: true } };
+          await openSpaceFullScreen(space as never, () => {}).catch(() => undefined);
+        },
+      },
+    ])("keeps what it learned when $path over a lookup asked before it", async ({ change }) => {
+      let answerFirstLookup: (sessionId: string | null) => void = () => {};
+      let lookups = 0;
+      vi.mocked(getSpaceSession).mockImplementation((spaceId) => {
+        if (spaceId !== "kpi") return Promise.resolve(null);
+        lookups += 1;
+        return lookups === 1
+          ? new Promise((resolve) => {
+              answerFirstLookup = resolve;
+            })
+          : Promise.resolve("session-2");
+      });
+      withRows([session({ id: "session-2", status: "running" })]);
+      await waitFor(() => expect(lookups).toBe(1));
+
+      await act(change);
+      await waitFor(async () =>
+        expect(await stateOf("KPI story")).toHaveAttribute("data-state", "running"),
+      );
+
+      // The row's first lookup answers last, with what was true before the change.
+      await act(async () => {
+        answerFirstLookup(null);
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(await stateOf("KPI story")).toHaveAttribute("data-state", "running");
     });
 
     it("does not read the space's session again when the space is hidden from a session", async () => {

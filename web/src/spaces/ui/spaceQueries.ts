@@ -226,15 +226,28 @@ export function useLinkedSpacesSync(): void {
   // A space's session, as the space code reads or changes it.
   useEffect(
     () =>
-      onSpaceSessionKnown((spaceId, sessionId) => {
-        if (sessionId === undefined) {
-          void queryClient.invalidateQueries({ queryKey: spaceSessionKey(spaceId) });
-        } else {
-          queryClient.setQueryData(spaceSessionKey(spaceId), sessionId);
-        }
-      }),
+      onSpaceSessionKnown((spaceId, sessionId) =>
+        updateSpaceSession(queryClient, spaceId, sessionId),
+      ),
     [queryClient],
   );
+}
+
+/**
+ * Takes what is now known of a space's session: the session, or `undefined` to read it again.
+ * A lookup still on its way was asked before this, so it is cancelled rather than left to land
+ * over the newer answer.
+ */
+function updateSpaceSession(
+  queryClient: QueryClient,
+  spaceId: string,
+  sessionId: string | null | undefined,
+): void {
+  const queryKey = spaceSessionKey(spaceId);
+  void queryClient.cancelQueries({ queryKey }).then(() => {
+    if (sessionId === undefined) void queryClient.invalidateQueries({ queryKey });
+    else queryClient.setQueryData(queryKey, sessionId);
+  });
 }
 
 /** Replaces a space wherever it is cached, for example after a rename. */
@@ -298,9 +311,7 @@ export function useShowSpaceInSession() {
       queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
       void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
       // A session shown the space to take its actions may now be the viewer's space session.
-      if (shown && handlesActions) {
-        void queryClient.invalidateQueries({ queryKey: spaceSessionKey(spaceId) });
-      }
+      if (shown && handlesActions) updateSpaceSession(queryClient, spaceId, undefined);
     },
   });
 }
