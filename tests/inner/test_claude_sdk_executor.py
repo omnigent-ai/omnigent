@@ -6631,6 +6631,46 @@ async def test_result_message_auth_failure_remediation_follows_the_transport(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_env", "expected_disable"),
+    [
+        pytest.param({"CLAUDE_CODE_USE_GATEWAY": "1"}, None, id="runner-opt-in"),
+        pytest.param({}, "1", id="default"),
+    ],
+)
+async def test_generic_gateway_cli_env_follows_runner_gateway_opt_in(
+    monkeypatch: pytest.MonkeyPatch, runner_env: dict[str, str], expected_disable: str | None
+) -> None:
+    """A runner's gateway opt-in also clears an inherited beta disable before the CLI starts."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    monkeypatch.delenv("CLAUDE_CODE_USE_GATEWAY", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1")
+    for name, value in runner_env.items():
+        monkeypatch.setenv(name, value)
+    fake_sdk = _failed_result_sdk("done")
+    cli_env: dict[str, str] = {}
+
+    class _CapturingClient(fake_sdk.ClaudeSDKClient):
+        async def connect(self):
+            cli_env.update({**os.environ, **self.options.env})
+
+    fake_sdk.ClaudeSDKClient = _CapturingClient
+    executor = ClaudeSDKExecutor(
+        gateway=True,
+        gateway_host="https://gateway.example.com",
+        base_url_override="https://gateway.example.com/anthropic",
+        gateway_auth_command="printf token",
+    )
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        [event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+
+    assert cli_env
+    cli_beta_disable = cli_env.get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
+    assert cli_beta_disable == expected_disable
+
+
+@pytest.mark.asyncio
 async def test_endpoint_not_found_retry_stays_unclassified() -> None:
     """A 404 api_retry ends the turn with the endpoint hint and no authentication code."""
     from claude_agent_sdk.types import ClaudeAgentOptions as SDKClaudeAgentOptions

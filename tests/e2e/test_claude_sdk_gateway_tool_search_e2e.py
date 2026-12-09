@@ -35,8 +35,8 @@ def runner_exports_use_gateway(restart_live_runner: Callable[[], None]) -> Itera
         yield
         return
     runner_env["CLAUDE_CODE_USE_GATEWAY"] = "1"
-    restart_live_runner()
     try:
+        restart_live_runner()
         yield
     finally:
         if previous is None:
@@ -104,3 +104,6 @@ def test_runner_gateway_opt_in_defers_mcp_tools_on_generic_gateway(
         f"tool search; betas={first['betas']}; first tools: {inline_mcp_tools[:5]}"
     )
     assert "ToolSearch" in tool_names, f"ToolSearch missing from the request: {tool_names}"
+    assert any(beta.startswith("advanced-tool-use-") for beta in first["betas"]), (
+        f"tool search beta missing from the request: {first['betas']}"
+    )
