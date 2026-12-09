@@ -1,4 +1,4 @@
-"""Accepted managed input uses normal dispatch after the creating request is gone."""
+"""Saved managed inputs dispatch normally while live gates bound recovery scan and poll load."""
 
 from __future__ import annotations
 
@@ -2113,6 +2113,9 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     from omnigent.server import startup_inputs
 
     env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
     session_id = await _create(env, initial_input=None)
     conversation = env.conv_store.get_conversation(session_id)
     assert conversation is not None
@@ -2288,3 +2291,170 @@ async def test_saved_delivery_identifies_failed_boundary(
             if getattr(r, "event_name", None) == "scheduled_run_prompt_sent"
         ]
     ) == int(reported_stage == "post_delivery")
+
+
+@pytest.mark.parametrize("site", ["runner", "host"])
+@pytest.mark.parametrize("live_disable", [False, True], ids=["off-entry", "live-off"])
+async def test_saved_input_scans_obey_live_load_gates(
+    db_uri: str, site: str, live_disable: bool
+) -> None:
+    """Statement budgets catch a disabled scan creating work or traversing another page."""
+    from types import SimpleNamespace
+
+    import sqlalchemy as sa
+
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_host_registry import FakeWebSocket, _make_hello
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id, runner_id = uuid4().hex, uuid4().hex
+    for _ in range(40):
+        store.create_conversation(
+            agent_id=uuid4().hex, runner_id=runner_id, host_id=host_id, workspace="/repo"
+        )
+    hosts = HostRegistry()
+    hosts.register(
+        host_id, FakeWebSocket(), _make_hello(), owner=None, registered_with_managed_token=True
+    )
+    enabled = {"host_saved_input_scan", "saved_message_delivery"}
+    gate = "saved_message_delivery" if site == "runner" else "host_saved_input_scan"
+    if not live_disable:
+        enabled.remove(gate)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=FeatureFlags(enabled_features=frozenset(enabled)),
+            tunnel_registry={runner_id: object()},
+        )
+    )
+    inputs = ManagedStartupInputs(store, hosts)
+    item_reads: list[str] = []
+
+    def flip(_conn: Any, _cursor: Any, sql: str, *_: Any) -> None:
+        if sql.startswith("SELECT") and "FROM conversation_items" in sql:
+            item_reads.append(sql)
+            if live_disable and len(item_reads) == 1:
+                app.state.feature_flags = FeatureFlags(
+                    enabled_features=frozenset(enabled - {gate})
+                )
+
+    sa.event.listen(store._conv_engine, "before_cursor_execute", flip)
+    try:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            if site == "runner":
+                inputs.runner_changed(app, runner_id)
+                worker = next(iter(inputs._runner_workers.values()))[1] if live_disable else None
+            else:
+                inputs.host_changed(app, host_id)
+                worker = next(iter(inputs._workers.values()))[1] if live_disable else None
+            if worker is not None:
+                await asyncio.wait_for(worker, timeout=5)
+                assert 0 < len(item_reads) <= (64 if site == "runner" else 32)
+            else:
+                assert statements == []
+            assert not inputs._runner_workers and not inputs._workers
+    finally:
+        sa.event.remove(store._conv_engine, "before_cursor_execute", flip)
+        await inputs.shutdown()
+
+
+async def test_host_scan_resumes_saved_input_on_next_event_after_enable(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live switch flip must recover inputs saved while the host scan was disabled."""
+    from tests._helpers.statements import recorded_statements
+
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "-host_saved_input_scan"}
+    )
+    session_id = await _create(env)
+    _bind(env, session_id)
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.host_id is not None
+    env.conv_store.set_runner_id(session_id, uuid4().hex)
+    _connect_host(env, conv.host_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    try:
+        with recorded_statements(
+            engines=[env.conv_store._engine, env.conv_store._conv_engine]
+        ) as statements:
+            startup.host_changed(env.app, conv.host_id)
+            await asyncio.sleep(0)
+        assert statements == []
+        assert not startup._workers
+        assert len(env.conv_store.list_pending_inputs(session_id)) == 1
+        env.app.state.feature_flags = resolve_feature_flags({})
+        startup.host_changed(env.app, conv.host_id)
+        await poll_until_async(
+            lambda: not env.conv_store.list_pending_inputs(session_id), timeout_s=5
+        )
+        assert len([event for event in forwarded if event.get("type") == "message"]) == 1
+    finally:
+        await startup.shutdown()
+        await runner.aclose()
+
+
+@pytest.mark.parametrize("receipt", ["settled", "expired"])
+async def test_cancelled_receipt_wait_uses_a_five_second_off_budget(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, receipt: str
+) -> None:
+    """A stopped session stays idle for four seconds and still releases on receipt completion."""
+    from types import SimpleNamespace
+
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+    from tests._helpers.statements import recorded_statements
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(agent_id=uuid4().hex, runner_id="receipt-runner")
+    [item] = store.append(
+        session.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="incomplete",
+                data=MessageData(role="user", content=[]),
+            )
+        ],
+    )
+    store.set_labels(session.id, {STARTUP_LABEL: "cancelled"})
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=FeatureFlags(),
+            tunnel_registry={"receipt-runner": object()},
+        )
+    )
+    try:
+        assert await inputs.deliver_pending(app, session.id)
+        task, _ = inputs._drains[(current_workspace_id(), session.id)]
+        await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as quiet:
+            await asyncio.sleep(4.05)
+        assert quiet == []
+        if receipt == "settled":
+            store.append(
+                session.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="receipt",
+                        stable_id=item.id,
+                        replaces_pending_id=item.id,
+                        data=MessageData(role="user", content=[]),
+                    )
+                ],
+            )
+        else:
+            monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+            await inputs._expire_unconfirmed(session.id, item.id, item.id)
+        await asyncio.wait_for(task, timeout=5.25 if receipt == "settled" else 1)
+        assert store.list_pending_inputs(session.id) == []
+        assert not inputs._drains
+    finally:
+        await inputs.shutdown()

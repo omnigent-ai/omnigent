@@ -2790,6 +2790,9 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         assert pending.id != initial_input_id(winner)
         assert pending.created_by == ALICE
         app = first._transport.app
+        app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory,saved_message_delivery"}
+        )
         inputs = ManagedStartupInputs(conversations, app.state.host_registry)
         sent = []
 

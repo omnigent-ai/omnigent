@@ -28,7 +28,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
-from omnigent.server.feature_flags import factory_may_be_enabled
+from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -79,6 +79,13 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
+
+
+def _feature_enabled(app: Any, feature: Feature) -> bool:
+    flags = getattr(app.state, "feature_flags", None)
+    if flags is None:
+        flags = resolve_feature_flags({})
+    return flags.enabled(feature)
 
 
 def _settled_startup(conv: Conversation) -> str | None:
@@ -776,6 +783,8 @@ class ManagedStartupInputs:
         return [item.id for item in preceding.data], [item.id for item in following.data]
 
     def host_changed(self, app: Any, host_id: str) -> None:
+        if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
+            return
         key = (current_workspace_id(), host_id)
         connection = self.hosts.get(host_id)
         existing = self._workers.get(key)
@@ -793,6 +802,8 @@ class ManagedStartupInputs:
             after = None
             delay = 0.25
             while self.hosts.get(host_id) is connection:
+                if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
+                    return
                 busy = False
                 try:
                     ids = await asyncio.to_thread(
@@ -826,6 +837,10 @@ class ManagedStartupInputs:
         tunnels = app.state.tunnel_registry
         connection = tunnels.get(runner_id)
         existing = self._runner_workers.get(key)
+        if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+            if existing is not None:
+                existing[1].cancel()
+            return
         if existing is not None:
             if existing[0] is connection and not existing[1].done():
                 return
@@ -837,7 +852,9 @@ class ManagedStartupInputs:
             after = None
             idle_delay = 0.25
             scan_busy = False
-            while tunnels.get(runner_id) is connection:
+            while tunnels.get(runner_id) is connection and _feature_enabled(
+                app, Feature.SAVED_MESSAGE_DELIVERY
+            ):
                 try:
                     conversations = await asyncio.to_thread(
                         self.conversations.list_conversations_by_runner_id,
@@ -966,7 +983,12 @@ class ManagedStartupInputs:
                             for item in interrupted:
                                 self._watch_receipt(session_id, item.id)
                             with contextlib.suppress(TimeoutError):
-                                await asyncio.wait_for(wake.wait(), timeout=0.25)
+                                await asyncio.wait_for(
+                                    wake.wait(),
+                                    timeout=0.25
+                                    if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
+                                    else 5.0,
+                                )
                             continue
                         await self._finish(session_id)
                     head = next((item for item in items if item.status != "failed"), None)

@@ -1,4 +1,4 @@
-"""Tests for the scheduled-task fire path (:mod:`omnigent.server.scheduled.fire`).
+"""Scheduled fires preserve authorization, failure history and live reconnect admission.
 
 Exercises the ``on_fire`` callback the scheduler invokes when a task is due:
 
@@ -5457,9 +5457,11 @@ _WORKFLOW_STEPS = [
 ]
 
 
-def _workflows_on(enabled: bool = True) -> SimpleNamespace:
+def _workflows_on(enabled: bool = True, *, serving_capacity: bool = False) -> SimpleNamespace:
     """An ``app.state`` whose server enables workflows, or disables them."""
     features = "workflows" if enabled else "-workflows"
+    if serving_capacity:
+        features += ",serving_capacity"
     return SimpleNamespace(feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}))
 
 
@@ -5727,7 +5729,7 @@ async def test_a_workflow_automation_stops_once_its_shared_workflow_is_unshared(
             host_registry=registry,
             agent_cache=cache,
             artifact_store=artifacts,
-            app_state=_workflows_on(),
+            app_state=_workflows_on(serving_capacity=True),
             host_reconnect_grace_s=180,
         )
         launched = []
