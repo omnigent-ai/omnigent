@@ -1,9 +1,9 @@
-# PipesHub MCP server — search, chat, and read across your org's connected
-# knowledge sources (Slack, Drive, Confluence, etc.) through PipesHub's
-# governed connector layer.
+# PipesHub MCP server — search and read across your org's connected
+# knowledge sources (Slack, Jira, Drive, Confluence, GitHub, etc.), with each
+# result checked against your own PipesHub permissions.
 # Auto-discovered from tools/mcp/; no need to reference it from config.yaml.
 name: pipeshub
-description: Search and chat over your organization's PipesHub-connected knowledge sources.
+description: Search and read your organization's PipesHub-connected knowledge sources, with sources.
 transport: http
 
 # Your PipesHub deployment's MCP endpoint, e.g. https://my-org.pipeshub.com/mcp.
@@ -12,12 +12,15 @@ transport: http
 url: ${PIPESHUB_MCP_URL}
 
 headers:
-  # Mint this from PipesHub: Workspace Settings → Developer Settings →
-  # Personal Access Tokens → New token. Runs as you, so results respect your own
+  # Mint this from PipesHub: Workspace settings → Developer settings →
+  # Personal access tokens → New token. Runs as you, so results respect your own
   # per-user permissions (unlike an OAuth app's client-credentials flow).
   Authorization: "Bearer ${PIPESHUB_MCP_TOKEN}"
 
-# No `tools:` allow-list, so the agent gets every tool the server advertises:
-# pipeshub_sources, pipeshub_chat, pipeshub_search, pipeshub_download_record,
-# pipeshub_get_record_content, pipeshub_directory, pipeshub_agents.
+# No `tools:` allow-list, so the agent gets every tool PipesHub offers this
+# token, which depends on the token's scopes and your admin's MCP access
+# settings. The default token scopes give the read tools (pipeshub_search,
+# pipeshub_get_record_content, pipeshub_sources and others) and, when you have
+# an indexed code repository, the experimental pipeshub_code_* tools.
+# pipeshub_chat needs the conversation:chat scope as well.
 # To expose only some, add e.g. `tools: [pipeshub_search, pipeshub_get_record_content]`.

@@ -1,8 +1,8 @@
 # pipeshub
 
 A single-agent example that answers questions using your organization's
-knowledge — Slack, Drive, Confluence, and whatever else is connected — through
-the [PipesHub](https://pipeshub.com) MCP server.
+knowledge — Slack, Jira, Drive, Confluence, GitHub, and whatever else is
+connected — through the [PipesHub](https://pipeshub.com) MCP server.
 
 ## What it does
 
@@ -23,11 +23,15 @@ pipeshub/
 ## Prerequisites
 
 - A PipesHub deployment you have access to.
-- A **personal access token**: in PipesHub, go to Workspace Settings →
-  Developer Settings → Personal Access Tokens → New token. Pick an expiry (30 / 90 /
-  365 days, or never) and the default scope set — it's already tuned for MCP
-  access. The token panel gives you a ready-to-paste block with both
-  environment variables below.
+- A **personal access token**: in PipesHub, go to Workspace settings →
+  Developer settings → Personal access tokens → New token. Pick an expiry (7,
+  30, 90 or 365 days; 30 by default) and keep the default scopes, which cover
+  searching and reading records and, if you have an indexed code repository,
+  PipesHub's experimental `pipeshub_code_*` tools. Tick `conversation:chat` as
+  well if you want the agent to use `pipeshub_chat`. The token panel gives you
+  a ready-to-paste block with both environment variables below. **Change
+  access** on the token's row limits it to the sources you pick, without
+  replacing the token.
 - This example's brain uses the `claude-sdk` harness, so it needs a Claude
   provider configured (`omnigent setup`) — an Anthropic API key, a Claude
   subscription, an OpenAI-compatible gateway, or a Databricks workspace.
@@ -85,9 +89,13 @@ but without PipesHub's tools, and the chat shows no notice about it. The
 agent's instructions tell it to say it has no PipesHub access rather than
 answer from its own training data. The reason is in the runner log:
 `omnigent debug logs` shows a `runner mcp connect failed ... server=pipeshub`
-line with the error. A revoked token is the most common cause, so check
-Workspace Settings → Developer Settings → Personal Access Tokens before assuming the
-deployment itself is down.
+line with the error. An expired or revoked token is the most common cause, so
+check Workspace settings → Developer settings → Personal access tokens before
+assuming the deployment itself is down.
+
+If the session connects but a PipesHub tool you expected is missing, the token
+lacks the scope it needs, or a PipesHub admin turned the tool off under
+**MCP access**.
 
 ## Why MCP (not a custom connector)
 

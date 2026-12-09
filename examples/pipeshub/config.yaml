@@ -1,10 +1,10 @@
-# PipesHub — chat over your organization's connected knowledge sources
-# (Slack, Drive, Confluence, and whatever else your org has wired into
-# PipesHub) through PipesHub's MCP server.
+# PipesHub — answers from your organization's connected knowledge sources
+# (Slack, Jira, Drive, Confluence, GitHub, and whatever else your org has
+# connected to PipesHub) through PipesHub's MCP server.
 #
 # Prerequisites:
-#   - A PipesHub deployment with a Personal Access Token: Workspace
-#     Settings → Developer Settings → Personal Access Tokens → New token.
+#   - A PipesHub deployment with a personal access token: Workspace
+#     settings → Developer settings → Personal access tokens → New token.
 #   - PIPESHUB_MCP_URL and PIPESHUB_MCP_TOKEN set in the environment (the
 #     token panel gives you a ready-to-paste block with both).
 #
