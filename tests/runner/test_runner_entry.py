@@ -1539,6 +1539,62 @@ async def test_runner_auth_waits_out_a_rate_limited_mint(
     assert factory.calls == 3
 
 
+class _HungRetryMintFactory:
+    """Rate-limits the first mint, then the retry's mint hangs until released."""
+
+    declined = False
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.release = threading.Event()
+
+    def __call__(self) -> str | None:
+        return None
+
+    def call_with_rate_limit(self) -> tuple[str | None, bool, tuple[float, float] | None]:
+        self.calls += 1
+        if self.calls > 1:
+            self.release.wait(10)
+        return None, False, (0.05, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_runner_auth_gives_up_on_time_while_a_retry_mint_is_still_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The callback budget also bounds a retry whose mint is still in flight.
+
+    :param monkeypatch: Pytest patch fixture for the wait bound and environment.
+    :returns: None.
+    """
+    monkeypatch.setattr("omnigent.runner._entry._MINT_RATE_LIMIT_CALLBACK_WAIT_S", 0.3)
+    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
+    sent: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    factory = _HungRetryMintFactory()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler),
+            auth=_RunnerDatabricksAuth(factory),
+            base_url="http://server.test",
+        ) as client:
+            started = time.monotonic()
+            with pytest.raises(RunnerAuthRateLimitedError):
+                await client.get("/v1/sessions/conv_test/items")
+            elapsed_s = time.monotonic() - started
+    finally:
+        factory.release.set()
+    await asyncio.sleep(0.05)
+
+    assert factory.calls == 2
+    assert elapsed_s < 3.0
+    assert sent == []
+
+
 class _MintedRightAfterSnapshotFactory:
     """Reports the cooldown in its snapshot; another callback's mint then lands at once."""
 

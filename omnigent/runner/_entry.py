@@ -84,8 +84,8 @@ _MANAGED_MINT_REFRESH_SKEW_S = 300.0
 # doubles per consecutive 429 from this start up to the cap.
 _MINT_RATE_LIMIT_INITIAL_BACKOFF_S = 1.0
 _MINT_RATE_LIMIT_MAX_BACKOFF_S = 60.0
-# Callbacks wait up to this long, from a run's first 429, for a rate-limited mint
-# (under the server's 60s wait for the runner to take a message).
+# Callbacks give up on a rate-limited mint this long after its first 429 (under the
+# server's 60s wait for the runner to take a message).
 _MINT_RATE_LIMIT_CALLBACK_WAIT_S = 45.0
 _logger = logging.getLogger(__name__)
 
@@ -458,23 +458,29 @@ class _RunnerDatabricksAuth(ThreadedAuth):
         self,
         request: httpx.Request,
     ) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        """Run :meth:`auth_flow`, first waiting out a rate-limited token mint.
-
-        Nothing is sent while the mint is rate limited: the request waits until
-        the mint may be retried. Once the mint has been limited for
-        ``_MINT_RATE_LIMIT_CALLBACK_WAIT_S`` the request raises
-        :class:`RunnerAuthRateLimitedError`.
+        """Run :meth:`auth_flow`, waiting out a rate-limited mint within the callback budget.
 
         :param request: The outgoing httpx request.
         :yields: The authenticated request, then any retry :meth:`auth_flow` makes.
+        :raises RunnerAuthRateLimitedError: When the mint is still rate limited
+            ``_MINT_RATE_LIMIT_CALLBACK_WAIT_S`` after its first 429.
         """
+        loop = asyncio.get_running_loop()
+        give_up_at: float | None = None
         while True:
             flow = super().async_auth_flow(request)
             try:
-                next_request = await anext(flow)
+                if give_up_at is None:
+                    next_request = await anext(flow)
+                else:
+                    next_request = await _first_request_by(flow, give_up_at)
                 break
             except RunnerAuthRateLimitedError as error:
-                wait_left_s = _MINT_RATE_LIMIT_CALLBACK_WAIT_S - error.limited_for_s
+                if give_up_at is None:
+                    give_up_at = (
+                        loop.time() - error.limited_for_s + _MINT_RATE_LIMIT_CALLBACK_WAIT_S
+                    )
+                wait_left_s = give_up_at - loop.time()
                 if wait_left_s <= 0:
                     raise
                 await asyncio.sleep(min(error.retry_after_s, wait_left_s))
@@ -560,6 +566,36 @@ class _RunnerDatabricksAuth(ThreadedAuth):
             if token:
                 request.headers["Authorization"] = f"Bearer {token}"
                 yield request
+
+
+async def _first_request_by(
+    flow: AsyncGenerator[httpx.Request, httpx.Response], deadline: float
+) -> httpx.Request:
+    """Advance *flow* to its first request, giving up at the loop-time *deadline*.
+
+    A mint still running then finishes in the background, caching its token for
+    later callbacks; *flow* closes when it is collected.
+
+    :param flow: A fresh :meth:`ThreadedAuth.async_auth_flow` generator.
+    :param deadline: ``loop.time()`` value at which to stop waiting.
+    :returns: The flow's first request.
+    :raises RunnerAuthRateLimitedError: When *deadline* passes first.
+    """
+    step = asyncio.ensure_future(anext(flow))
+    try:
+        await asyncio.wait({step}, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+    finally:
+        if not step.done():
+            step.add_done_callback(_retrieve_abandoned_auth_step)
+    if not step.done():
+        raise RunnerAuthRateLimitedError(0.0, _MINT_RATE_LIMIT_CALLBACK_WAIT_S)
+    return step.result()
+
+
+def _retrieve_abandoned_auth_step(step: asyncio.Future[httpx.Request]) -> None:
+    """Consume an abandoned auth step's outcome so it is not logged as unretrieved."""
+    if not step.cancelled():
+        step.exception()
 
 
 def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
