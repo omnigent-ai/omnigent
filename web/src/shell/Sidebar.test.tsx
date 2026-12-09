@@ -41,7 +41,8 @@ import {
   within,
 } from "@testing-library/react";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
-import { useEffect } from "react";
+import { type ComponentType, type ContextType, type ReactNode, useEffect, useMemo } from "react";
+import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
 import * as readStateHooks from "@/hooks/useUnseenConversations";
 import { getOmnigentServerIdentity } from "@/lib/host";
@@ -308,6 +309,8 @@ function renderSidebar(
   extensions: ExtensionCatalogItem[] = [],
   onClose = vi.fn(),
   config: SidebarConfig = sidebarConfig,
+  // Around the whole tree, as AppShell's providers are around the real sidebar.
+  wrapper?: ComponentType<{ children: ReactNode }>,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let currentOpen = open;
@@ -327,7 +330,7 @@ function renderSidebar(
     </QueryClientProvider>
   );
   onTestFinished(() => qc.clear());
-  const result = render(tree());
+  const result = render(tree(), { wrapper });
   // Re-render the same tree, as a query does when the hook mocks return new data.
   return {
     ...result,
@@ -339,6 +342,29 @@ function renderSidebar(
       result.rerender(tree());
     },
   };
+}
+
+// A session on screen with Pull Requests v2's tabs sidebar, whose chat shows no PR link.
+function OnScreenSession({
+  id,
+  showPullRequests,
+  children,
+}: {
+  id: string;
+  showPullRequests: () => void;
+  children: ReactNode;
+}) {
+  const value = useMemo(
+    () =>
+      ({
+        conversationId: id,
+        showPullRequests,
+        showsPullRequestTabs: true,
+        openGithubTab: () => {},
+      }) as unknown as NonNullable<ContextType<typeof FileViewerContext>>,
+    [id, showPullRequests],
+  );
+  return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
 // Owner and Archived live in the sidebar's filter menu; the default owner is Me.
@@ -6022,6 +6048,63 @@ describe("Sidebar view options", () => {
     expect(within(tooltip).getByRole("button", { name: "Copy branch name" })).toBeInTheDocument();
     expect(usePullRequestInfoMock).toHaveBeenCalledWith("conv_gh");
   });
+
+  it.each([
+    { row: "conv_gh", inSidebar: true },
+    { row: "conv_other", inSidebar: false },
+  ])(
+    "opens a flyout PR in the sidebar only for the session on screen: $row",
+    async ({ row, inSidebar }) => {
+      const url = "https://github.com/omnigent-ai/omnigent/pull/419";
+      usePullRequestInfoMock.mockReturnValue({
+        data: {
+          object: "session.github.info",
+          available: true,
+          provider: "github",
+          repo: { name_with_owner: "omnigent-ai/omnigent" },
+          pr: { number: 419, state: "OPEN", url },
+        },
+      });
+      mockConversations([
+        conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent" }),
+        conv("conv_other", "Codex", { workspace: "/Users/me/omnigent" }),
+      ]);
+      const showPullRequests = vi.fn();
+      renderSidebar(
+        true,
+        "/",
+        undefined,
+        {
+          ...FALLBACK_SERVER_INFO,
+          features: {
+            ...FALLBACK_SERVER_INFO.features,
+            sidebar_grouping_ui: true,
+            workspace_sidebar_v2: true,
+            pull_requests_v2: true,
+            pull_request_open_in_omnigent: true,
+          },
+        },
+        [],
+        vi.fn(),
+        sidebarConfig,
+        ({ children }) => (
+          <OnScreenSession id="conv_gh" showPullRequests={showPullRequests}>
+            {children}
+          </OnScreenSession>
+        ),
+      );
+
+      fireEvent.pointerEnter(screen.getByRole("link", { name: row }), { pointerType: "mouse" });
+      const prLink = await screen.findByRole("link", { name: "#419" });
+      // A click the app doesn't take follows the link to the code host.
+      expect(fireEvent.click(prLink)).toBe(!inSidebar);
+      if (inSidebar) {
+        expect(showPullRequests).toHaveBeenCalledWith({ kind: "pull", url }, { classic: "stay" });
+      } else {
+        expect(showPullRequests).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it.each([
     { reason: "its PR's head is another branch", pr: { head_ref: "feature/remote" }, prLink: true },

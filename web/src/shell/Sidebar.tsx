@@ -318,6 +318,12 @@ import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { COPY_BRANCH_NAME_LABEL, copyBranchName } from "@/pullRequestPage/PullRequestBranchRow";
 import { IconButton } from "@/shell/PullRequestPanelControls";
 import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
+import { useRegisterPullRequestTabOpener } from "@/shell/pullRequestLinks/linkRequests";
+import {
+  useFileViewerConversationId,
+  useShowPullRequests,
+  useShowsPullRequestTabs,
+} from "@/shell/FileViewerContext";
 import { pullRequestRepoUrl, repositoryBranchUrl } from "@/shell/pullRequestReview";
 import { useFloatingPanes } from "@/shell/useFloatingPanes";
 import { useOmnigentAnalytics } from "@/lib/analytics";
@@ -6581,6 +6587,13 @@ function SessionTooltipPullRequestLink({
   githubHosts: readonly string[];
   children: ReactNode;
 }) {
+  // The on-screen session's sidebar opens PRs only while a link offers it, as each of its chat's
+  // PR links does; a chat with none would otherwise send this click to the code host.
+  useRegisterPullRequestTabOpener(
+    useFileViewerConversationId(),
+    useShowPullRequests(),
+    useShowsPullRequestTabs(),
+  );
   const behavior = useChatPullRequestLinkBehavior(sessionId);
   const pullRequest = usePullRequestsV2() ? parseCodeHostPullRequestUrl(url, githubHosts) : null;
   return (
