@@ -11,7 +11,11 @@ import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { endSpaceOpening } from "@/lib/spaceRailTabs";
 import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
-import { markSpaceFramesUsed, usedSpaceFrameContent } from "@/spaces/host/spaceFrameCache";
+import {
+  markSpaceFramesRevisionChanged,
+  markSpaceFramesUsed,
+  usedSpaceFrameContent,
+} from "@/spaces/host/spaceFrameCache";
 import type { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
@@ -40,6 +44,11 @@ function previousRevisionOfSameSpace(space: Space) {
     const sameAccess = before[key.length - 1] === key[key.length - 1];
     return sameSpace && sameAccess ? previous : undefined;
   };
+}
+
+/** What a kept frame is asked for by: the space, its revision, the viewer and their access. */
+function spaceFrameKey(space: Space, content: SpaceContent): string {
+  return `${space.id}:${content.revision_id}:${space.viewer_id}:${permissionsKey(space)}`;
 }
 
 function PublishedSpace({
@@ -78,31 +87,38 @@ function PublishedSpace({
   const shownRevision = content.isPlaceholderData ? undefined : content.data?.revision_id;
   // The new version arrived: its notice is done. A used page shows its latched content, so a
   // newer query result is not the version on screen and leaves the notice in place.
+  // Only once another version shows: a notice taken over with a kept frame is not yet done.
+  const noticeRevisionRef = useRef(shownRevision);
   useEffect(() => {
+    if (noticeRevisionRef.current === shownRevision) return;
+    noticeRevisionRef.current = shownRevision;
     if (!pageUsed && shownRevision !== undefined) setRevisionChanged(false);
   }, [pageUsed, shownRevision]);
   // The page learned that a newer revision is published: load it now rather than at the next
   // poll, so the page does not sit on errors about a revision that is gone. A used page waits.
+  const shownRef = useRef<SpaceContent | undefined>(undefined);
   const onRevisionChanged = useCallback(() => {
     setRevisionChanged(true);
+    // The page is told once, so its kept frame carries it for the place that shows it next.
+    if (shownRef.current) markSpaceFramesRevisionChanged(spaceFrameKey(space, shownRef.current));
     if (!pageUsed) onReloadSpace();
-  }, [onReloadSpace, pageUsed]);
+  }, [onReloadSpace, pageUsed, space]);
+  // The frame this page got was kept from an earlier one: it takes that page's notes over.
+  const onRestored = useCallback((state: { used: boolean; revisionChanged: boolean }) => {
+    if (state.used) setUsedContent((current) => current ?? shownRef.current);
+    if (state.revisionChanged) setRevisionChanged(true);
+  }, []);
   const pageFrameRef = useRef<HTMLDivElement>(null);
   // What the frame shows: the content the viewer has used, or else the query's, which is the
   // previous version while a new one loads.
   const shownContent = usedContent ?? content.data;
-  // The same space, revision, viewer and access shows the frame kept for them, as it was left.
-  const frameKey = useCallback(
-    (shown: SpaceContent) =>
-      `${space.id}:${shown.revision_id}:${space.viewer_id}:${permissionsKey(space)}`,
-    [space],
-  );
+  shownRef.current = shownContent;
   const markPageUsed = useCallback(() => {
     if (usedContent || !content.data) return;
     setUsedContent(content.data);
     // The kept frame carries it: this page's own note goes when the viewer leaves.
-    markSpaceFramesUsed(frameKey(content.data));
-  }, [content.data, usedContent, frameKey]);
+    markSpaceFramesUsed(spaceFrameKey(space, content.data));
+  }, [content.data, usedContent, space]);
   // Focus moving into the sandboxed frame blurs this window and leaves the frame as the active
   // element; focus events don't cross into this document, so that is how the page is seen used.
   useEffect(() => {
@@ -213,10 +229,11 @@ function PublishedSpace({
       <div ref={pageFrameRef} className="flex min-h-0 flex-1 flex-col">
         <CachedSpaceFrame
           // A change to the viewer's access starts the page again, with what it may do now.
-          cacheKey={frameKey(shownContent)}
+          cacheKey={spaceFrameKey(space, shownContent)}
           app={space}
           content={shownContent}
           onRevisionChanged={onRevisionChanged}
+          onRestored={onRestored}
           sessionId={sessionId}
           onAddComment={onAddComment}
           commentsStacked={commentsStacked}

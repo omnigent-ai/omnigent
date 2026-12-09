@@ -21,27 +21,37 @@ import {
 type CachedSpaceFrameProps = Omit<SpaceFrameProps, "parked" | "onStopped"> & {
   /** What the frame runs: a place asking with the same key gets the same running frame. */
   cacheKey: string;
+  /**
+   * Told when the frame this place got was kept from an earlier place with state of its own:
+   * a page the viewer used, or one that already learned a newer revision is published.
+   */
+  onRestored?: (state: { used: boolean; revisionChanged: boolean }) => void;
 };
 
 /**
  * The place that shows a kept frame; the frame itself renders in `SpaceFrameCacheHost`. A page
  * with no cache mounted by the time this place is runs its own frame here instead.
  */
-function SpaceFrameSlot({ cacheKey, ...props }: CachedSpaceFrameProps) {
+function SpaceFrameSlot({ cacheKey, onRestored, ...props }: CachedSpaceFrameProps) {
   const cached = useSyncExternalStore(subscribeSpaceFrames, spaceFrameCacheReady);
   const [own, setOwn] = useState(false);
   const slotRef = useRef<HTMLDivElement>(null);
   const frameIdRef = useRef<string | null>(null);
   const propsRef = useRef(props);
   propsRef.current = props;
+  const onRestoredRef = useRef(onRestored);
+  onRestoredRef.current = onRestored;
   useLayoutEffect(() => {
     const slot = slotRef.current;
     // Read here, not while rendering: a cache mounting in the same commit is ready by now.
     const ready = slot !== null && spaceFrameCacheReady();
     setOwn(!ready);
     if (!ready) return undefined;
-    const { id } = showSpaceFrame(cacheKey, slot, propsRef.current);
+    const { id, used, revisionChanged } = showSpaceFrame(cacheKey, slot, propsRef.current);
     frameIdRef.current = id;
+    // Told here, where the frame is handed over: a place rendered before the last one let
+    // go of the frame could not have seen its state.
+    if (used || revisionChanged) onRestoredRef.current?.({ used, revisionChanged });
     return () => {
       frameIdRef.current = null;
       hideSpaceFrame(id);
@@ -62,9 +72,9 @@ function SpaceFrameSlot({ cacheKey, ...props }: CachedSpaceFrameProps) {
  * one the cache keeps when this place goes. A preview runs its own, as does every place in a
  * browser that would reload a moved frame.
  */
-export function CachedSpaceFrame({ cacheKey, ...props }: CachedSpaceFrameProps) {
+export function CachedSpaceFrame({ cacheKey, onRestored, ...props }: CachedSpaceFrameProps) {
   if (props.preview || !canMoveSpaceFrames()) return <SpaceFrame key={cacheKey} {...props} />;
-  return <SpaceFrameSlot key={cacheKey} cacheKey={cacheKey} {...props} />;
+  return <SpaceFrameSlot key={cacheKey} cacheKey={cacheKey} onRestored={onRestored} {...props} />;
 }
 
 // Off screen, out of the layout and out of reach of focus and assistive technology. A kept frame

@@ -143,6 +143,48 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     expect(onReload).toHaveBeenCalledTimes(1);
   });
 
+  it("still asks when the page that used it is replaced by another in the same step", async () => {
+    const onReload = vi.fn();
+    // Two places for the same space, as when a layout change moves it from one to the other.
+    const placed = (place: string, space: Space = BOARD) => (
+      <>
+        <SpaceFrameCacheHost />
+        <SpaceView
+          key={place}
+          space={space}
+          sessionId="conv_1"
+          onReloadSpace={onReload}
+          toolbarTarget={null}
+          renderToolbar={(commentsButton) => commentsButton}
+        />
+      </>
+    );
+    const { rerender } = renderWithSpaces(placed("panel"));
+    await screen.findByTestId("space-frame");
+    const input = await useFrame();
+    fireEvent.change(input, { target: { value: "half written" } });
+    // The page learns of a newer version, which it is told only once.
+    act(() => frameProps?.onRevisionChanged());
+
+    // The new place renders before the old one lets the frame go.
+    rerender(placed("drawer"));
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
+      ).not.toBeNull(),
+    );
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    // It took the page's notes with the frame: used, and with a newer version waiting.
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+
+    rerender(placed("drawer", { ...BOARD, published_revision: "rev-2" }));
+    expect(onReload).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(input).toHaveValue("half written");
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     {
       change: "access",

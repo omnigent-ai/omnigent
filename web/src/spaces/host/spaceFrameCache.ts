@@ -17,13 +17,15 @@ export interface CachedSpaceFrame {
   props: SpaceFrameProps;
   /** Whether a place shows it now. */
   shown: boolean;
+  /** The viewer has used its page (typed in it, say), so nothing may replace it unasked. */
+  used: boolean;
+  /** Its page learned that a newer revision is published, which it is told only once. */
+  revisionChanged: boolean;
 }
 
 interface FrameRecord extends CachedSpaceFrame {
   /** Its page stopped or its space changed: it goes when its place does, rather than being kept. */
   stopped: boolean;
-  /** The viewer has used its page (typed in it, say), so nothing may replace it unasked. */
-  used: boolean;
   /** Orders the kept frames, least recently shown first. */
   hiddenAt: number;
 }
@@ -129,6 +131,7 @@ export function showSpaceFrame(
     shown: true,
     stopped: false,
     used: false,
+    revisionChanged: false,
     hiddenAt: 0,
   };
   publish([...records, created]);
@@ -170,7 +173,9 @@ export function hideSpaceFrame(id: string): void {
       ...current.props,
       onAddComment: undefined,
       onRevisionChanged: () => {
-        if (!records.some((record) => record.id === id && record.used)) stopSpaceFrame(id);
+        const kept = records.find((record) => record.id === id);
+        if (kept?.used) kept.revisionChanged = true;
+        else stopSpaceFrame(id);
       },
     },
   };
@@ -184,6 +189,13 @@ export function hideSpaceFrame(id: string): void {
   records = next;
   if (overflow.size > 0) remove(overflow);
   else publish(next);
+}
+
+/** Notes that the pages of the frames shown for `key` learned of a newer revision. */
+export function markSpaceFramesRevisionChanged(key: string): void {
+  for (const record of records) {
+    if (record.shown && record.key === key) record.revisionChanged = true;
+  }
 }
 
 /** Notes that the viewer has used the page of the frames shown for `key`. */
