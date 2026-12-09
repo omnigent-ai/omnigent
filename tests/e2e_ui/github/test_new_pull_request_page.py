@@ -949,6 +949,57 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     _assert_no_gh_call_failed(session.gh_binary)
 
 
+_NEW_GUIDE = "docs/GUIDE.md"
+# A PR that adds a Markdown file: its patch is the whole file, and the base has no such file.
+_ADDS_A_GUIDE = {
+    HEAD: {
+        "files": [{"filename": _NEW_GUIDE, "status": "added", "additions": 3, "deletions": 0}],
+        "patch": (
+            f"diff --git a/{_NEW_GUIDE} b/{_NEW_GUIDE}\n"
+            "new file mode 100644\n"
+            "index 0000000..3b18e51\n"
+            "--- /dev/null\n"
+            f"+++ b/{_NEW_GUIDE}\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+# Splitting guide\n"
+            "+\n"
+            "+Strip the input before splitting it.\n"
+        ),
+    }
+}
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_an_added_markdown_files_rich_diff_shows_the_whole_file(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """A file the PR adds shows as a rich diff from its patch, which holds all of it."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path, revisions=_ADDS_A_GUIDE) as session:
+        sidebar = _open_pull_request_list(page, session)
+        row = _row_in_group(sidebar, "Open")
+        expect(row).to_be_visible(timeout=60_000)
+        sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE)).click()
+        row.get_by_text(_TITLE, exact=True).click()
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+        changes.click()
+        expect(changes).to_have_attribute("aria-selected", "true")
+        sidebar.get_by_role("button", name=f"Rich diff of {_NEW_GUIDE}").click(timeout=60_000)
+
+        preview = sidebar.get_by_test_id("markdown-diff-preview")
+        expect(preview.locator("[data-markdown-diff-complete]")).to_have_count(1, timeout=60_000)
+        expect(preview.get_by_role("heading", name="Splitting guide")).to_be_visible()
+        expect(preview.get_by_text("Strip the input before splitting it.")).to_be_visible()
+        expect(sidebar.get_by_text("Couldn't load this file's full text")).to_have_count(0)
+        expect(sidebar.get_by_role("button", name=re.compile(r"^Retry loading"))).to_have_count(0)
+        page.screenshot(
+            path=str(tmp_path / f"added-markdown-rich-diff-{color_scheme}.png"),
+            animations="disabled",
+        )
+        # The file's text came from its patch: no read of the file's contents was needed.
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_options(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:
