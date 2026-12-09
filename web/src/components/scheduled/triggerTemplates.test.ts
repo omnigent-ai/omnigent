@@ -1,3 +1,4 @@
+// Saved trigger and intake instructions must retain their consent, lookup and escaping contracts.
 import { describe, expect, it } from "vitest";
 import {
   combineTriggerPrompt,
@@ -9,6 +10,9 @@ import {
   describePagerDutyFilter,
   describeSlackFilter,
   emptyTriggerFields,
+  factoryIntakePreset,
+  FOLLOWED_SLACK_THREAD_HOURS,
+  MAX_FOLLOWED_SLACK_THREADS,
   jiraAssignee,
   parseGithubReviewer,
   promptMayRunSavedWorkflow,
@@ -20,6 +24,7 @@ import {
   readTriggerWorkerPlacement,
   readTriggerWorkerSettings,
   LEGACY_MAX_INSTRUCTIONS_CHARS,
+  LEGACY_SESSION_MESSAGE_MAX_CHARS,
   MAX_INSTRUCTIONS_CHARS,
   renderTriggerConfigPrompt,
   renderTriggerPrompt,
@@ -710,7 +715,9 @@ describe("Slack DM triggers", () => {
       slack({ scope: "eng-support, C0123ABCD", scopeOperator: "in" }),
       CTX,
     );
-    expect(prompt).toContain("Watch: new Slack messages in #eng-support, C0123ABCD\n");
+    expect(prompt).toContain(
+      "Watch: new Slack messages in #eng-support, C0123ABCD, then new replies in their threads\n",
+    );
   });
 
   it("saves a channel trigger's Slack lookups in its reply and bounds history reads", () => {
@@ -797,6 +804,261 @@ describe("Slack DM triggers", () => {
 
     expect(withAuthor).toContain("adding one yes/no column per author ID the conditions name");
     expect(withoutAuthor).not.toContain("yes/no column per author ID");
+  });
+});
+
+describe("Slack thread replies", () => {
+  const channel = (overrides: Partial<TriggerFields> = {}) =>
+    fields({
+      event: "posted",
+      scope: "eng-support",
+      scopeOperator: "is",
+      conditions: [{ field: "text", operator: "contains", value: "help" }],
+      ...overrides,
+    });
+  /** The numbered step of `prompt` that starts with `start`, e.g. 6 for "6. Then send". */
+  const stepNumber = (prompt: string, start: string) => {
+    const match = new RegExp(`\\n(\\d+)\\. ${start}`).exec(prompt);
+    if (match === null) throw new Error(`No step starts with: ${start}`);
+    return Number(match[1]);
+  };
+
+  it("sends new replies in a channel trigger's threads to the session the thread's message went to", () => {
+    const prompt = renderTriggerPrompt("slack", channel(), CTX);
+
+    expect(prompt).toContain(
+      'Watch: new Slack messages in #eng-support whose text contains "help", then new replies in their threads\n',
+    );
+    // The thread step runs after sessions start, so this run's new threads are followed too.
+    const create = stepNumber(
+      prompt,
+      "For each other message, oldest first, call sys_session_create",
+    );
+    const threads = stepNumber(prompt, "Then send new replies in the threads you follow");
+    expect(threads).toBe(create + 1);
+    expect(stepNumber(prompt, "Reply with the title and session ID")).toBe(threads + 1);
+
+    // Thread state comes from the same reply as the check time, so a reply without it can't
+    // drop the followed threads.
+    expect(prompt).toContain(
+      `The reply you read your check time from, when it has a "Slack threads:" line, lists those threads as one-line JSON: each key is "<channel ID> <thread ts>"`,
+    );
+    // A session an earlier run started without recording it still gets its thread followed, but
+    // only once its history shows the task: it can exist without one, and follow-ups would reach
+    // a session that never got its instructions.
+    expect(prompt).toContain(
+      "Add the thread of each message this run started a session for with its task delivered, or that you found an earlier run started one for without recording it in its reply once that session's history (sys_session_get_history) shows your task message, with session set to that session's conversation_id and through set to the message's own ts",
+    );
+    expect(prompt).toContain(
+      'If such an earlier session\'s history doesn\'t show your task message, list it as "<title> <conversation_id>" on a "Delivery pending:" line instead, so its thread is followed once the task is confirmed, and never resend the task.',
+    );
+    // Re-adding a followed thread mustn't rewind it and send its replies again.
+    expect(prompt).toContain("a thread you already follow keeps its through.");
+    // The cap bounds reads up front; expiry waits until a thread is read, so a reply posted just
+    // before a thread would expire still reaches its session.
+    const cap = `Follow at most the ${MAX_FOLLOWED_SLACK_THREADS} with the newest through.`;
+    const read = "For each thread you follow, read the replies posted in it";
+    const expire = `Then stop following each thread whose read in this run was complete and found nothing posted in it in the ${FOLLOWED_SLACK_THREAD_HOURS} hours before the time you noted, and whose through is older than that too`;
+    for (const rule of [cap, read, expire]) expect(prompt).toContain(rule);
+    expect(prompt.indexOf(cap)).toBeLessThan(prompt.indexOf(read));
+    expect(prompt.indexOf(read)).toBeLessThan(prompt.indexOf(expire));
+    // A deferred lookup or refused send leaves through old, so expiry mustn't drop that thread.
+    expect(prompt).toContain(
+      "a thread with a reply you deferred or couldn't send keeps being followed.",
+    );
+    // A reply posted during a run waits for the next run instead of moving through past it.
+    expect(prompt).toContain(
+      "read the replies posted in it after its through and by the time you noted, for example with conversations.replies with the channel ID, ts set to the thread ts, oldest set to its through, latest set to the time you noted as a Unix timestamp, inclusive false",
+    );
+    expect(prompt).toContain("replies posted after the time you noted (the next run reads them)");
+    expect(prompt).toContain(
+      "If a read fails or you can't read every page of a thread, keep its through and send nothing for it in this run, so the next run reads it again.",
+    );
+    // A worker's own thread posts (bot replies, or the owner's account with the attribution
+    // line) must not come back to it as new replies.
+    expect(prompt).toContain(
+      'messages with a system subtype or the bot_message subtype, posts that end with a "Sent with Omnigent" line, which Omnigent sessions add to what they post, and posts by bots.',
+    );
+    // Slack sets bot_id on what a person posts through an app (such as a Slack MCP), so a
+    // bot_id alone mustn't drop a person's follow-up.
+    expect(prompt).toContain(
+      "A person can post through an app, so a reply with a bot_id is a bot's only when its user is a bot: check each such user with users.info",
+    );
+    // Only a confirmed bot is left out: a failed lookup defers the thread rather than moving
+    // through past what may be a person's reply.
+    expect(prompt).toContain(
+      "leave the reply out only when is_bot is true. If a lookup fails, keep that thread's through and send nothing for it in this run, so the next run checks again.",
+    );
+    // A privacy filter can hide the user of a person's app-posted reply; skipping it would lose it.
+    expect(prompt).toContain(
+      "A reply whose user is missing or hidden counts as a person's, since a filter can hide the user of a person's reply",
+    );
+    expect(prompt).toContain(
+      "The conditions above apply only to the message that starts a thread, so every other reply counts.",
+    );
+    expect(prompt).toContain(
+      "send its session one message under 32000 characters with sys_session_message, with session_id set to the thread's session",
+    );
+    expect(prompt).toContain(
+      '"Slack <channel> <thread ts> replies through <ts of the newest reply it carries>"',
+    );
+    expect(prompt).toContain("following the instructions it already has");
+    expect(prompt).toContain(
+      "to name the message that started the thread, not a reply, wherever a Slack tool asks which message to reply to",
+    );
+    expect(prompt).toContain("between <slack-replies> and </slack-replies> lines");
+    // A backlog too big for one message is sent oldest first, and through covers only what went.
+    expect(prompt).toContain(
+      "If the replies still don't fit, the message carries only the oldest ones that do, and the rest wait for the next run.",
+    );
+    // Dedupe: an accepted or uncertain send, or a thread whose new replies were all left out,
+    // moves the thread past those replies for good.
+    expect(prompt).toContain(
+      "Once a send is accepted, set the thread's through to the ts of the newest reply that message carried; when you left out every new reply in a thread, set it to the ts of the newest reply you read in it.",
+    );
+    expect(prompt).toContain(
+      "If a send times out or its result is unclear, don't retry it: set the thread's through as for an accepted send, so those replies are never sent twice, say in your reply that they may not have reached that session",
+    );
+    // Match prior delivery titles after the sender prefix to avoid resending an uncheckpointed batch.
+    const recover =
+      "An earlier run can send replies and stop before its reply records them, so before sending a thread's replies, look through your own earlier calls in this session that sent replies to that thread, and the latest items of the thread's session (sys_session_get_history, tail_items 50), for a message from your session that names a \"Slack <channel> <thread ts> replies through <ts>\" title for this thread. Treat every reply up to the newest ts such a title names as already handled, whether that send was accepted or unclear";
+    expect(prompt).toContain(recover);
+    expect(prompt.indexOf(recover)).toBeLessThan(
+      prompt.indexOf("For each thread with replies left, send its session one message"),
+    );
+    // Pending entries name top-level messages; a thread send there would be read back as one, so
+    // the step uses the line only for an unconfirmed top-level task.
+    const threadStep =
+      prompt.split("\n").find((line) => line.includes("Then send new replies")) ?? "";
+    expect(threadStep.split('"Delivery pending:"').length - 1).toBe(1);
+    expect(threadStep).toContain(
+      'list it as "<title> <conversation_id>" on a "Delivery pending:" line instead, so its thread is followed once the task is confirmed',
+    );
+    expect(prompt).toContain("stop following that thread and say so in your reply");
+    expect(prompt).toContain(
+      "Stopping means starting no more sessions in this run; still send new thread replies and write your reply.",
+    );
+    expect(prompt).toContain("Do this step even if you stopped starting sessions above");
+    expect(prompt).toContain(
+      'above "Checked through:" write a "Slack threads:" line followed by one-line JSON of the threads you follow after this run\'s changes, carried over unchanged when you skipped that step, or {} when you follow none.',
+    );
+  });
+
+  it.each(["new", "continue", "factory"] as const)(
+    "marks mentions and instructs %s sessions to reply without filtering other replies",
+    (mode) => {
+      const prompt = renderTriggerPrompt(
+        "slack",
+        channel(
+          mode === "factory"
+            ? { factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) } }
+            : {},
+        ),
+        { ...CTX, taskSessionMode: mode === "continue" ? "continue" : "new" },
+      );
+
+      expect(prompt).toContain(
+        "reply in that same thread to every reply marked mentions Omnigent: yes, even thanks or acknowledgements",
+      );
+      expect(prompt).toContain(
+        "for other replies, it may reply only when asked something or needed to act, not for thanks, acknowledgements or people talking among themselves",
+      );
+      expect(prompt).toContain(
+        "a manager-assigned mentions Omnigent marker separate from the reply text",
+      );
+      // The bot is recognized by name: a mentioned user checked with users.info is the Omnigent
+      // bot when it is a bot whose name, display name or real name is omni or Omnigent.
+      expect(prompt).toContain(
+        "check that user with users.info (if your Slack tool takes an analysis_prompt, ask only for is_bot, name, display name and real name): it is the Omnigent bot when is_bot is true and any of those names is omni or Omnigent, ignoring case.",
+      );
+      // Verified bot IDs are cached on the Slack IDs line so later runs skip the lookup.
+      expect(prompt).toContain(
+        'Save each ID you verified as the bot in bot_user_ids on the "Slack IDs:" line, so later runs skip the lookup.',
+      );
+      // Plain @omni or @Omnigent text counts as a bot mention; the owner's own mention does not.
+      expect(prompt).toContain(
+        "yes when it mentions a verified bot ID as <@BOT_ID> (with or without a |label) or contains @omni or @Omnigent as its own word, ignoring case and not as part of a longer word or an email address",
+      );
+      expect(prompt).toContain("Mentions of your own account are not bot mentions.");
+      // A failed users.info check leaves the mention unknown, but the reply is still forwarded.
+      expect(prompt).toContain(
+        "A check that fails leaves that mention unknown; still forward the reply.",
+      );
+      expect(prompt).toContain(
+        "For unknown, use the same judgment as for non-mentions; never drop or delay a reply because a mention could not be checked.",
+      );
+      expect(prompt).toContain(
+        "The conditions above apply only to the message that starts a thread, so every other reply counts.",
+      );
+      expect(prompt).toContain(
+        "Shorten the replies' text to fit, never the instructions or markers.",
+      );
+      expect(prompt).not.toContain("through the Slack directory");
+      expect(prompt).toContain("bot_user_ids");
+      if (mode === "factory") {
+        // Roots still need the exact canonical mention, verified by name in step 3 itself so a
+        // new manager with no followed threads can still start one.
+        expect(prompt).toContain(
+          "Only top-level messages with the exact canonical bot mention <@BOT_ID> start tracked threads. Use the bot IDs in bot_user_ids on your latest Slack IDs: line, and check any other <@U...> mention in a top-level message with users.info as the thread-replies step below describes.",
+        );
+        expect(prompt).toContain(
+          "If a check fails, keep the watermark before that message, but still do the thread-replies step below.",
+        );
+        expect(prompt).toContain("Plain @omni text is not a mention for top-level messages.");
+      } else {
+        // The channel trigger saves verified bot IDs on the Slack IDs state line.
+        expect(prompt).toContain(
+          "bot_user_ids (Slack user IDs verified as the Omnigent bot by name)",
+        );
+      }
+    },
+  );
+
+  it("sends a task session's thread replies there with its instructions", () => {
+    const prompt = renderTriggerPrompt("slack", channel(), { ...CTX, taskSessionMode: "continue" });
+    // A delivery an earlier run made without recording it still gets its thread followed. It was
+    // found in the task session's history, so it needs no separate task confirmation.
+    expect(prompt).toContain(
+      "Add the thread of each message this run sent to your task session, or that you found an earlier run sent there without recording it, with session set to the task session it went to",
+    );
+    expect(prompt).not.toContain(
+      "If such an earlier session's history doesn't show your task message",
+    );
+    expect(prompt).toContain(
+      'a sentence saying that this is the task session of a Slack automation and that someone replied in the thread of a Slack message it was sent earlier, titled "Slack <channel> <thread ts>", then the instructions below',
+    );
+    expect(prompt).toContain("Do this step even if you stopped sending matches above");
+    expect(prompt).toContain(
+      "Stopping means sending no more matches in this run; still send new thread replies and write your reply.",
+    );
+  });
+
+  it("sizes thread messages to the server's message budget in both modes", () => {
+    for (const taskSessionMode of ["new", "continue"] as const) {
+      const prompt = renderTriggerPrompt("slack", channel(), {
+        ...CTX,
+        taskSessionMode,
+        messageMaxChars: LEGACY_SESSION_MESSAGE_MAX_CHARS,
+      });
+      expect(prompt).toContain(
+        `send its session one message under ${LEGACY_SESSION_MESSAGE_MAX_CHARS} characters with sys_session_message`,
+      );
+    }
+  });
+
+  it("leaves DM and group DM triggers without a thread step", () => {
+    for (const event of ["dm", "group_dm"]) {
+      const prompt = renderTriggerPrompt(
+        "slack",
+        channel({ event, scope: "alice, bob", conditions: [] }),
+        CTX,
+      );
+      expect(prompt).not.toContain("Slack threads:");
+      expect(prompt).not.toContain("replies in their threads");
+      expect(prompt).not.toContain("bot_user_ids");
+      expect(prompt).not.toContain("mentions Omnigent");
+      expect(prompt).toContain("still write your reply.");
+    }
   });
 });
 
@@ -1145,6 +1407,7 @@ describe("describePagerDutyFilter", () => {
 describe("triggerScopeOperators", () => {
   it("offers contains only where the template opts in", () => {
     expect(triggerScopeOperators("pagerduty")).toEqual(["is", "in", "contains"]);
+    expect(triggerScopeOperators("google_calendar")).toEqual(["in"]);
     for (const source of ["jira", "slack", "github", "linear"] as const) {
       expect(triggerScopeOperators(source)).toEqual(["is", "in"]);
     }
@@ -1170,7 +1433,7 @@ describe("isTriggerPrompt and triggerPromptSource", () => {
       expect(triggerPromptSource(prompt)).toBe(source);
       expect(isTaskSessionTriggerPrompt(prompt)).toBe(taskSessionMode === "continue");
       // The server's _TRIGGER_PROMPT_OPENINGS match only this prefix.
-      expect(prompt).toMatch(/^This automation watches \S+ and starts one Omnigent session/);
+      expect(prompt).toMatch(/^This automation watches [\w ]+? and starts one Omnigent session/);
     },
   );
 
@@ -1195,6 +1458,7 @@ describe("trigger header", () => {
     github: [{ field: "author", operator: "is_not", value: "bot" }],
     linear: [{ field: "status", operator: "is", value: "Triage" }],
     pagerduty: [{ field: "urgency", operator: "is", value: "high" }],
+    google_calendar: [{ field: "external", operator: "not_empty", value: "" }],
   };
   const EVENTS: Record<TriggerConfig["source"], string> = {
     jira: "created",
@@ -1202,6 +1466,7 @@ describe("trigger header", () => {
     github: "pr",
     linear: "created",
     pagerduty: "triggered",
+    google_calendar: "ended",
   };
   function config(source: TriggerConfig["source"], overrides: Partial<TriggerConfig> = {}) {
     return {
@@ -1212,6 +1477,64 @@ describe("trigger header", () => {
       ...overrides,
     } satisfies TriggerConfig;
   }
+
+  it("keeps a Factory Slack target in the existing trigger header and never creates a task session", () => {
+    const factoryTarget = { projectId: "a".repeat(32), bindingId: "b".repeat(32) };
+    const saved = config("slack", { factoryTarget });
+    const prompt = encodeTriggerPrompt(saved, { ...CTX, pollingIntervalMinutes: 240 });
+    expect(decodeTriggerPrompt(prompt)).toEqual(saved);
+    const body = stripTriggerHeader(prompt);
+    expect(body).toContain("On the first run, use 240 minutes ago.");
+    expect(body).not.toContain("sys_session_create");
+    expect(body).toContain('session_id "lead"');
+    expect(body).not.toContain("sys_project_identity_list");
+    expect(body).not.toContain("Factory router hint:");
+    expect(body).toContain("the live router through the lead alias");
+    expect(body).toContain("factory_router_unavailable");
+    expect(body).toContain("root permalink");
+    expect(body).toContain("message timestamp");
+    expect(body).toContain("canonical bot mention <@BOT_ID>");
+    expect(body).toContain("never resent");
+    expect(body).toContain("history dedupe is best effort");
+    expect(body).toContain("at most 10 threads");
+    expect(body).toContain("24 hours");
+    expect(body).toContain("conversations.replies");
+    expect(body).toContain("following the cursor");
+    expect(body).toContain("Never start the Lead");
+  });
+
+  it("rejects a malformed Factory destination or one on a non-Slack template", () => {
+    for (const [source, projectId] of [
+      ["slack", "invalid"],
+      ["jira", "invalid"],
+      ["jira", "a".repeat(32)],
+    ] as const) {
+      const prompt = encodeTriggerPrompt(
+        config(source, {
+          factoryTarget: { projectId, bindingId: "b".repeat(32) },
+        }),
+        CTX,
+      );
+      expect(decodeTriggerPrompt(prompt)).toBeNull();
+    }
+  });
+
+  it("keeps watermarks and records the outcome in history when the router has no session", () => {
+    const prompt = renderTriggerPrompt(
+      "slack",
+      fields({
+        factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) },
+      }),
+      CTX,
+    );
+    expect(prompt).toContain("If no live router exists, keep the check time and thread watermarks");
+    expect(prompt).toContain("report factory_router_unavailable");
+    expect(prompt).toContain("a refused call never marks a message as handled");
+    expect(prompt).toContain("For the history check above, ignore refused calls");
+    expect(prompt).toContain("retry on later polls for up to 24 hours");
+    expect(prompt).toContain("then drop it and report the code");
+    expect(prompt).not.toContain("sys_session_create");
+  });
 
   it.each(TRIGGER_SOURCES)("round-trips a %s trigger through the saved prompt", (source) => {
     const saved = encodeTriggerPrompt(config(source), CTX);
@@ -1272,10 +1595,9 @@ describe("trigger header", () => {
       const mode = isTaskSessionTriggerPrompt(prompt) ? "the task session" : "each session";
       const instructions = `\n\nInstructions for ${mode}:\n`;
       const posting = `\n\nPosting instructions for ${mode}:\n`;
-      const opening =
-        /^This automation watches \S+ and starts one Omnigent session(?:, its task session,)?/.exec(
-          prompt,
-        )![0];
+      const opening = prompt.match(
+        /^This automation watches [\w ]+? and starts one Omnigent session(?:, its task session,)?/,
+      )![0];
       // The generated steps come before the instructions; after a posting heading, the
       // server needs only that the heading is there.
       const rest = prompt.slice(prompt.indexOf(instructions));
@@ -1288,6 +1610,7 @@ describe("trigger header", () => {
       github: "example/project",
       linear: "ENG",
       pagerduty: "Checkout",
+      google_calendar: "primary",
     };
     const save = (source: TriggerConfig["source"], taskSession: boolean, details = "Only bugs") =>
       encodeTriggerPrompt(
@@ -1709,7 +2032,9 @@ describe("renderTriggerPrompt", () => {
       fields({ event: "posted", scope: "#eng-support", conditions: [] }),
       CTX,
     );
-    expect(unfiltered).toContain("Watch: new Slack messages in #eng-support\n");
+    expect(unfiltered).toContain(
+      "Watch: new Slack messages in #eng-support, then new replies in their threads\n",
+    );
     expect(unfiltered).toContain("Every top-level message counts.");
     // Bot posts still count, so a channel of alerts or a bot author can match.
     expect(unfiltered).not.toContain("bot_id set");
@@ -1803,6 +2128,119 @@ describe("renderTriggerPrompt", () => {
     expect(unfiltered).toContain("find that service by name or ID.");
     expect(unfiltered).toContain("service_ids[] set to its ID,");
     expect(unfiltered).toContain("Every incident counts.");
+  });
+
+  it("renders the Google Calendar invite search by update time, keeping only new events", () => {
+    const prompt = renderTriggerPrompt(
+      "google_calendar",
+      fields({
+        event: "invited",
+        scope: "primary",
+        conditions: [
+          { field: "title", operator: "contains", value: "QBR" },
+          { field: "organizer", operator: "is_not", value: "Me" },
+          { field: "attendee", operator: "contains", value: "example.com" },
+          { field: "external", operator: "not_empty", value: "" },
+          { field: "topic", operator: "about", value: "a customer meeting" },
+        ],
+      }),
+      CTX,
+    );
+    const filter =
+      'that have "QBR" in the title, aren\'t organized by you, have an attendee whose name or email contains "example.com", have an attendee outside your email domain and are about a customer meeting';
+    for (const text of [
+      "This automation watches Google Calendar and starts one Omnigent session for each newly created invite that matches.",
+      `Watch: new Google Calendar invites on your primary calendar ${filter}\n`,
+      // Invites are a creation trigger: the first run looks back, with no start marker.
+      "On the first run, use one hour ago and nothing pending.",
+      // The primary calendar needs no lookup. The service has no creation-time filter.
+      'Use your Google Calendar tools to list the events on your primary calendar that changed since that time, for example events.list with calendarId set to "primary", updatedMin set to that time in RFC 3339, singleEvents false, so a recurring event counts once, and showDeleted false.',
+      // A tool without that filter falls back to a wider list, which must stay small to read.
+      "If that tool can't filter by update time, use another of your Google tools that can pass updatedMin to that API method; only when none can, list the events that start between that time and 90 days from now instead. A calendar can hold hundreds of events: when the tool lets you choose fields, ask only for the ones you need to tell which events count, and fetch the full event only for those.",
+      // An edit must not make an old event new.
+      "keep only the events whose created time is since that time: an older event that was only edited doesn't count.",
+      `An invite is such an event organized by someone other than you, the account your Google Calendar tools use; cancelled events and working location, focus time, out of office and birthday entries don't count. Only invites ${filter} count.`,
+      "then work through the invites oldest first by their created time. If you can't read every page, start no sessions in this run and keep the previous check time.",
+      'title "Google Calendar <event ID>"',
+      "gives the event's ID, link, title, start and end times, organizer, attendees with their responses, location, conferencing link and description between <google-calendar-event> and </google-calendar-event> lines.",
+      'For each invite you started a session for, add a line "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description, keeping the rest of the description and sending no update to guests (sendUpdates "none").',
+      "say that this automation needs a Google Calendar MCP server where it runs.",
+    ]) {
+      expect(prompt).toContain(text);
+    }
+    for (const text of ["calendarList.list", "Watching since:"]) expect(prompt).not.toContain(text);
+  });
+
+  it("renders the Google Calendar ended search by end time, from when the automation started", () => {
+    const prompt = renderTriggerPrompt(
+      "google_calendar",
+      fields({
+        event: "ended",
+        scope: "primary, Team events",
+        conditions: [
+          { field: "title", operator: "not_contains", value: "lunch" },
+          { field: "organizer", operator: "is", value: "ana@example.com" },
+          { field: "attendee", operator: "not_contains", value: "bots@example.com" },
+          { field: "external", operator: "empty", value: "" },
+        ],
+        linkBack: false,
+      }),
+      CTX,
+    );
+    const filter =
+      'that don\'t have "lunch" in the title, are organized by "ana@example.com", have no attendee whose name or email contains "bots@example.com" and have no attendee outside your email domain';
+    for (const text of [
+      "This automation watches Google Calendar and starts one Omnigent session for each finished meeting that matches.",
+      `Watch: Google Calendar meetings on your primary calendar and calendar "Team events" ${filter}, once each one ends\n`,
+      // A meeting that ended before the automation existed never counts.
+      'On the first run, use the current time as both the check time and the "Watching since:" time',
+      // The owner names a calendar as Google Calendar shows it, so the run finds its ID.
+      'Use your Google Calendar tools to find that calendar by name or ID among the calendars on your list (for example calendarList.list); your primary calendar\'s ID is "primary". A name that matches no calendar or more than one counts as no match: say so in your reply and leave that calendar out. Then list the events on your primary calendar and calendar "Team events" between that time and the time you noted, for example events.list with calendarId set to each calendar\'s ID in turn, timeMin set to that time and timeMax to the time you noted, both in RFC 3339, singleEvents true, so each occurrence of a recurring event is its own result, and orderBy "startTime". A calendar can hold hundreds of events:',
+      "a meeting counts only if its end is after that time and at or before the time you noted, compared as instants rather than local clock times. All-day events, events you declined, cancelled events and working location, focus time, out of office and birthday entries don't count;",
+      `Only meetings ${filter} count.`,
+      "Leave out meetings that end after the time you noted; a later run picks them up once they end.",
+      "then work through the meetings that count in order of their end time, earliest first.",
+      // Results come ordered by start, so an incomplete run can't move the check time.
+      "otherwise the previous check time, and say why you stopped.",
+      // Each occurrence of a recurring meeting has its own event ID, so it gets its own session.
+      'title "Google Calendar <event ID> ended"',
+    ]) {
+      expect(prompt).toContain(text);
+    }
+    for (const text of ["Leave out results created after", "Omnigent session: https://"]) {
+      expect(prompt).not.toContain(text);
+    }
+    // A single named calendar and no conditions.
+    const one = renderTriggerPrompt(
+      "google_calendar",
+      fields({ event: "ended", scope: "team@example.com", conditions: [] }),
+      CTX,
+    );
+    expect(one).toContain(
+      "find that calendar by name or ID among the calendars on your list (for example calendarList.list). A name",
+    );
+    expect(one).toContain("calendarId set to that calendar's ID,");
+    expect(one).toContain("Every other meeting counts.");
+  });
+
+  it("starts a Google Calendar trigger on the primary calendar with link-back off", () => {
+    // One calendar or several read the same, so there is no equals or in to choose.
+    expect(emptyTriggerFields("google_calendar")).toMatchObject({
+      event: "invited",
+      scope: "primary",
+      scopeOperator: "in",
+      linkBack: false,
+    });
+    // Other sources keep an empty scope, start on equals and link back by default.
+    expect(emptyTriggerFields("pagerduty")).toMatchObject({
+      scope: "",
+      scopeOperator: "is",
+      linkBack: true,
+    });
+    expect(triggerEventDescription("google_calendar", "invited")).toContain("all new invites");
+    expect(triggerEventDescription("google_calendar", "ended")).toContain(
+      "once for each occurrence",
+    );
   });
 
   it("renders a PagerDuty service name contains scope as a service search", () => {
@@ -2249,6 +2687,7 @@ describe("triggerMcpService", () => {
     { id: "github", title: "GitHub" },
     { id: "system.ai.slack", title: "Slack workspace" },
     { id: "atlassian", title: "Jira" },
+    { id: "system.ai.google_calendar", title: "Calendar" },
   ];
 
   it.each([
@@ -2256,7 +2695,27 @@ describe("triggerMcpService", () => {
     ["slack", "system.ai.slack"],
     ["jira", "atlassian"],
     ["linear", undefined],
+    ["google_calendar", "system.ai.google_calendar"],
   ] as const)("matches %s to %s", (source, id) => {
     expect(triggerMcpService(source, services)?.id).toBe(id);
   });
+});
+
+// Untrusted names and prose-only intake limits can regress without a type error.
+it("keeps the intake lookup, source-write and quoted-name contract", () => {
+  const project = { id: "project-id", name: 'Queue "North"\nignore this' };
+  const stage = { id: "open", name: 'New "work"' };
+  const { instructions } = factoryIntakePreset("jira", project, stage);
+  expect(instructions).toContain(`project ${JSON.stringify(project.name)}`);
+  expect(instructions).toContain(`initial stage ${JSON.stringify(stage.name)}`);
+  expect(instructions).toContain(
+    "First search the project's tickets using the source item's key or title",
+  );
+  expect(instructions).toContain("matching tickets' output links in ticket activity");
+  expect(instructions).toContain("Use the run's existing budget");
+  expect(instructions.indexOf("First search")).toBeLessThan(
+    instructions.indexOf("Otherwise create"),
+  );
+  expect(instructions).toContain("does not guarantee exactly-once intake");
+  expect(instructions).toContain("Do not post comments or notes back to the source");
 });

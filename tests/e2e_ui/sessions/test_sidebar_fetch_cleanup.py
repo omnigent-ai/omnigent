@@ -8,7 +8,16 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from playwright.sync_api import Page, Route, expect
 
+from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, run_palette_command
 from tests.e2e_ui.sessions._sidebar_helpers import choose_session_filter
+
+
+def choose_all_owners(page: Page) -> None:
+    """The palette retains the all-owner view on a loopback-only test server."""
+    run_palette_command(page, "sidebar owner", "Sidebar: Owner")
+    page.get_by_role("dialog").get_by_role("option", name="Me and Others", exact=True).click()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
 
 
 def test_scope_requests_and_bounded_automatic_pagination(
@@ -104,8 +113,16 @@ def test_scope_requests_and_bounded_automatic_pagination(
         page.wait_for_load_state("networkidle")
     page.clock.run_for(100)
     start_count = len(requests)
-    page.clock.fast_forward(60_000)
-    page.wait_for_load_state("networkidle")
+    # An earlier networkidle event does not wait for this intercepted refresh.
+    with page.expect_response(
+        lambda response: (
+            urlparse(response.url).path == "/v1/sessions"
+            and parse_qs(urlparse(response.url).query).get("visibility") == ["mine"]
+            and "after" not in parse_qs(urlparse(response.url).query)
+            and "pinned" not in parse_qs(urlparse(response.url).query)
+        )
+    ):
+        page.clock.fast_forward(60_000)
     assert len(requests[start_count:]) == 1
     assert requests[-1]["limit"] == ["100"]
     load_more.click()
@@ -146,6 +163,7 @@ def test_scope_requests_and_bounded_automatic_pagination(
 def test_mine_filters_a_mixed_visibility_response(
     page: Page, request: pytest.FixtureRequest, permission_level: int | None
 ) -> None:
+    enable_quick_pick_palette(page)
     base_url = request.config.getoption("--ui-base-url") or request.getfixturevalue("live_server")
     page.route("**/v1/me", lambda route: route.fulfill(json={"user_id": "alice@example.test"}))
     rows = [
@@ -185,7 +203,7 @@ def test_mine_filters_a_mixed_visibility_response(
     page.goto(base_url)
     expect(page.get_by_text("Owned from mixed response", exact=True)).to_be_visible()
     expect(page.get_by_text("Shared from mixed response", exact=True)).to_have_count(0)
-    choose_session_filter(page, "all")
+    choose_all_owners(page)
     expect(page.get_by_text("Owned from mixed response", exact=True)).to_be_visible()
     expect(page.get_by_text("Shared from mixed response", exact=True)).to_be_visible()
 
@@ -194,6 +212,7 @@ def test_mine_filters_a_mixed_visibility_response(
 def test_shared_loading_keeps_pins_and_projects_mounted(
     page: Page, request: pytest.FixtureRequest, fail_shared: bool
 ) -> None:
+    enable_quick_pick_palette(page)
     base_url = request.config.getoption("--ui-base-url") or request.getfixturevalue("live_server")
     held: list[Route] = []
     hold_shared = True
@@ -255,7 +274,7 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
     assert pin_element is not None and folder_element is not None
 
     # All needs the pending Shared cache even on a loopback-only test server.
-    choose_session_filter(page, "all")
+    choose_all_owners(page)
     sessions = page.locator("section").filter(
         has=page.get_by_role("button", name="Sessions", exact=True)
     )
@@ -385,7 +404,7 @@ def test_archived_refreshes_on_entry_without_polling(
 
     def select(scope: str) -> None:
         choose_session_filter(page, scope)
-        option = page.get_by_test_id(f"session-filter-{scope}")
+        option = page.get_by_test_id("session-display-menu")
         expect(option).to_have_count(0)
         page.wait_for_load_state("networkidle")
 

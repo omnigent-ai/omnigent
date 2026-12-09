@@ -44,6 +44,7 @@ from omnigent.runner import subagent_work
 from omnigent.runner._entry import (
     _DEFAULT_RUNNER_IDLE_TIMEOUT_S,
     _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS,
+    AgentSpecFetchError,
     _agent_cache_dest,
     _AgentSpecCache,
     _apply_host_interactive_shells,
@@ -3943,7 +3944,7 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
         transport=httpx.MockTransport(_handler),
         base_url="http://server.test",
     ) as client:
-        with pytest.raises(RuntimeError, match="HTTP 429"):
+        with pytest.raises(AgentSpecFetchError, match="HTTP 429"):
             await _resolve_agent_spec_from_server(
                 client, _AgentSpecCache(tmp_path), "ag_throttled", session_id="conv_test"
             )
@@ -3953,10 +3954,10 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [401, 403, 500, 502])
+@pytest.mark.parametrize("status_code", [401, 403, 500, 502, None])
 async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
     tmp_path: Path,
-    status_code: int,
+    status_code: int | None,
 ) -> None:
     """Auth and server failures are not reported as missing agents.
 
@@ -3974,6 +3975,8 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
         :returns: A response with ``status_code``.
         """
         assert request.url.path == "/v1/sessions/conv_test/agent/contents"
+        if status_code is None:
+            raise httpx.ConnectError("connection unavailable", request=request)
         return httpx.Response(status_code)
 
     async with httpx.AsyncClient(
@@ -3986,7 +3989,13 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
             )
 
     message = str(exc_info.value)
-    assert f"HTTP {status_code}" in message
+    assert isinstance(exc_info.value, AgentSpecFetchError) is (
+        status_code is None or status_code >= 500
+    )
+    if status_code is None:
+        assert isinstance(exc_info.value.__cause__, httpx.ConnectError)
+    else:
+        assert f"HTTP {status_code}" in message
     assert "/v1/sessions/conv_test/agent/contents" in message
 
 
@@ -4506,11 +4515,22 @@ async def test_runner_offers_memory_tools_only_when_the_server_says_memory_is_av
 async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path):
     import json
 
-    from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX
+    from omnigent.mcp_selection import (
+        FACTORY_MCP_SELECTION,
+        FACTORY_MCP_SERVICE,
+        MCP_SELECTION_HEADER,
+        MCP_SELECTION_PREFIX,
+    )
     from tests.server.helpers import build_agent_bundle
 
     bundle = build_agent_bundle("selected-agent")
-    labels = [{MCP_SELECTION_PREFIX + "tracker": "1"}, {MCP_SELECTION_PREFIX + "tracker": "0"}, {}]
+    labels = [
+        {MCP_SELECTION_PREFIX + "tracker": "1"},
+        {MCP_SELECTION_PREFIX + "tracker": "0"},
+        {},
+        # The server's Factory service loads like any registry selection.
+        {FACTORY_MCP_SELECTION: "1"},
+    ]
 
     def handler(request):
         assert request.headers[MCP_SELECTION_HEADER] == "1"
@@ -4531,14 +4551,15 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
             await _resolve_agent_spec_from_server(
                 client, _AgentSpecCache(tmp_path), "ag_selected", session_id="session"
             )
-            for _ in range(3)
+            for _ in range(4)
         ]
     assert [[s.name for s in result.spec.mcp_servers] for result in results] == [
         ["tracker"],
         [],
         [],
+        [FACTORY_MCP_SERVICE],
     ]
-    assert len({result.workdir for result in results}) == 3
+    assert len({result.workdir for result in results}) == 4
     assert "registry" not in (results[0].workdir / "config.yaml").read_text()
 
 

@@ -180,6 +180,7 @@ def log_task_created(
         "github",
         "linear",
         "pagerduty",
+        "google_calendar",
         "follow-up-monitor",
         "pr-sweep",
         "news-digest",

@@ -133,6 +133,11 @@ class Harness:
         self.inboxes: dict[str, Any] = {}
         self.async_tasks: dict[str, Any] = {}
         self.agent_ids: dict[str, str] = {SESSION: "ag_1"}
+        self.compaction_requests: list[str] = []
+
+        def _request_compaction(session_id: str) -> dict[str, object]:
+            self.compaction_requests.append(session_id)
+            return {"queued": True}
 
         async def _recover(session_id: str) -> None:
             self.recovered.append(session_id)
@@ -151,6 +156,9 @@ class Harness:
         async def _runtime_cwd(session_id: str) -> Path | None:
             return Path("/tmp/runtime-cwd")
 
+        async def _explicit_workspace(session_id: str) -> Path | None:
+            return Path("/tmp/session-workspace")
+
         mcp_routes.register_mcp_routes(
             self.app,
             _publish_event=lambda sid, payload: self.published.append((sid, payload)),
@@ -163,6 +171,7 @@ class Harness:
             _session_harness_name=lambda sid: "claude-sdk",
             _session_inboxes=self.inboxes,
             _session_runtime_cwd=_runtime_cwd,
+            _session_explicit_workspace=_explicit_workspace,
             _session_spec_cache=self.spec_cache,
             filesystem_registry=None,
             mcp_execution_registry=self.registry,
@@ -174,6 +183,7 @@ class Harness:
             spec_resolver=spec_resolver,  # type: ignore[arg-type]
             terminal_registry=None,
             wake_on_async_result=None,
+            request_compaction=_request_compaction,
         )
 
     @asynccontextmanager
@@ -362,6 +372,78 @@ async def test_elicitation_reply_resumes_the_tool_with_the_user_input() -> None:
 # ── tools/call: built-in tools dispatched through execute_tool ─────────────
 
 
+async def test_builtin_self_compaction_uses_the_route_session() -> None:
+    h = Harness()
+    status, body = await h.execute(_call("sys_session_compact"))
+
+    assert status == 200
+    assert json.loads(body["result"]["output"]) == {"queued": True}
+    assert h.compaction_requests == [SESSION]
+
+
+@pytest.mark.parametrize("stale", ["replaced", "released"])
+async def test_compaction_policy_reply_keeps_its_origin_after_a_new_turn(stale: str) -> None:
+    """A late policy reply cannot acquire the turn that replaced its caller."""
+    from omnigent.runner.mcp_execution_registry import MCP_OPERATION_ID_PARAM
+    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+
+    h = Harness()
+    epoch = 1
+    calls: list[dict[str, Any]] = []
+
+    async def policy_reply(request: httpx.Request) -> httpx.Response:
+        nonlocal epoch
+        payload = json.loads(request.content)
+        operation_id = payload["params"][MCP_OPERATION_ID_PARAM]
+        body = {
+            **_call("sys_session_compact", arguments={}),
+            "_omnigent_operation": {"id": operation_id, "step": "call"},
+        }
+        calls.append(body)
+        if len(calls) == 1:
+            # Policy approval arrives only after the original turn was stopped.
+            epoch = 2
+            if stale == "released":
+                h.registry.release_operation(SESSION, operation_id)
+        status, result = await h.execute(body)
+        return httpx.Response(
+            status,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"content": [{"type": "text", "text": result["result"]["output"]}]},
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(policy_reply)
+    ) as client:
+        original = ProxyMcpManager(
+            SESSION,
+            client,
+            execution_registry=h.registry,
+            compaction_admission_guard=lambda: epoch == 1,
+        )
+        refused = await original.call_tool(None, "sys_session_compact", {})
+        assert json.loads(refused)["error"] == "The requesting turn is no longer active."
+        assert h.compaction_requests == []
+        replacement = ProxyMcpManager(
+            SESSION,
+            client,
+            execution_registry=h.registry,
+            compaction_admission_guard=lambda: epoch == 2,
+        )
+        accepted = await replacement.call_tool(None, "sys_session_compact", {})
+        assert json.loads(accepted) == {"queued": True}
+        assert h.compaction_requests == [SESSION]
+        # Reattaching to the accepted result must never execute the request again.
+        epoch = 3
+        replayed_status, replayed = await h.execute(calls[-1])
+        assert replayed_status == 200
+        assert json.loads(replayed["result"]["output"]) == {"queued": True}
+        assert h.compaction_requests == [SESSION]
+
+
 async def test_builtin_tool_dispatch_passes_session_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -375,14 +457,15 @@ async def test_builtin_tool_dispatch_passes_session_context(
     h = Harness()
     spec = _spec()
     h.spec_cache[SESSION] = ResolvedSpec(spec=spec, workdir=Path("/tmp/bundle"))
-    status, body = await h.execute(_call("sys_list_files", arguments={"path": "."}))
+    status, body = await h.execute(_call("sys_files_list", arguments={"path": "."}))
     assert status == 200
     assert body == {"result": {"output": "listed"}}
-    assert seen["tool_name"] == "sys_list_files"
+    assert seen["tool_name"] == "sys_files_list"
     assert json.loads(seen["arguments"]) == {"path": "."}
     assert seen["agent_spec"] is spec
     assert seen["local_tool_workdir"] == Path("/tmp/bundle")
     assert seen["runner_workspace"] == Path("/tmp/runtime-cwd")
+    assert seen["session_workspace"] == Path("/tmp/session-workspace")
     assert seen["conversation_id"] == seen["task_id"] == SESSION
     assert seen["agent_id"] == "ag_1"
     assert seen["effective_harness"] == "claude-sdk"
@@ -427,7 +510,7 @@ async def test_builtin_tool_resolves_the_spec_entry_when_uncached(
     h = Harness(spec_resolver=object())
     spec = _spec()
     h.resolved_entry = ResolvedSpec(spec=spec, workdir=Path("/tmp/resolved"))
-    await h.execute(_call("sys_list_files"))
+    await h.execute(_call("sys_files_list"))
     assert seen["agent_spec"] is spec
     assert seen["local_tool_workdir"] == Path("/tmp/resolved")
 
@@ -444,11 +527,24 @@ async def test_builtin_tool_tolerates_a_failed_spec_resolution(
     monkeypatch.setattr("omnigent.runner.tool_dispatch.execute_tool", _execute_tool)
     h = Harness(spec_resolver=object())
     h.resolve_error = OmnigentError("agent gone", code=ErrorCode.NOT_FOUND)
-    status, body = await h.execute(_call("sys_list_files"))
+    status, body = await h.execute(_call("sys_files_list"))
     assert status == 200
     assert body == {"result": {"output": "ok"}}
     assert seen["agent_spec"] is None
     assert seen["local_tool_workdir"] == Path("/tmp/runner-workspace")
+
+
+async def test_file_tool_is_refused_when_the_spec_fails_to_resolve() -> None:
+    """
+    The real dispatch can't see a ``tool_groups.files`` opt-in without the
+    spec, so it refuses the file tool instead of calling the server's file API.
+    """
+    h = Harness(spec_resolver=object())
+    h.resolve_error = OmnigentError("agent gone", code=ErrorCode.NOT_FOUND)
+    status, body = await h.execute(_call("sys_files_list"))
+    assert status == 200
+    output = json.loads(body["result"]["output"])
+    assert output["error"].startswith("tool 'sys_files_list' is not enabled"), output
 
 
 async def test_builtin_tool_failure_is_generic_to_the_client(
@@ -460,7 +556,7 @@ async def test_builtin_tool_failure_is_generic_to_the_client(
     monkeypatch.setattr("omnigent.runner.tool_dispatch.execute_tool", _execute_tool)
     h = Harness()
     h.spec_cache[SESSION] = _spec()
-    status, body = await h.execute(_call("sys_list_files"))
+    status, body = await h.execute(_call("sys_files_list"))
     assert status == 200
     assert body["error"]["code"] == -32000
     assert "/etc/shadow" not in body["error"]["message"]

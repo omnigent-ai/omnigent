@@ -63,16 +63,34 @@ def _stored_document(db_uri: str, session: str = SESSION) -> bytes | None:
 
 
 @pytest.fixture()
-def conversations(db_uri: str) -> SqlAlchemyConversationStore:
-    conversations = SqlAlchemyConversationStore(db_uri)
+def conversation_db_uri(request: pytest.FixtureRequest, tmp_path) -> str | None:
+    """The conversation database; ``separate`` keeps it apart from the PR database."""
+    if getattr(request, "param", "shared") == "shared":
+        return None
+    return f"sqlite:///{tmp_path / 'conversations.db'}"
+
+
+# Run labels live in the conversation database, which deployments may keep separate.
+conversation_databases = pytest.mark.parametrize(
+    "conversation_db_uri", ["shared", "separate"], indirect=True
+)
+
+
+@pytest.fixture()
+def conversations(db_uri: str, conversation_db_uri: str | None) -> SqlAlchemyConversationStore:
+    conversations = SqlAlchemyConversationStore(
+        db_uri, conversation_storage_location=conversation_db_uri
+    )
     for session in (SESSION, OTHER):
         conversations.create_conversation(conversation_id=session)
     return conversations
 
 
 @pytest.fixture()
-def store(db_uri: str, conversations: SqlAlchemyConversationStore) -> SessionPullRequestStore:
-    return SessionPullRequestStore(db_uri)
+def store(
+    db_uri: str, conversation_db_uri: str | None, conversations: SqlAlchemyConversationStore
+) -> SessionPullRequestStore:
+    return SessionPullRequestStore(db_uri, conversation_db_uri)
 
 
 def _forbid_writes(store: SessionPullRequestStore, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -296,6 +314,10 @@ def test_an_unreadable_document_is_left_alone(store: SessionPullRequestStore, db
     stored = store.read(SESSION)
     assert stored is not None and (stored.entries, stored.synced) == ([], False)
     assert not store.summaries([SESSION])[SESSION].synced
+    fallback = store.read_many([SESSION])[SESSION]
+    assert (fallback.entries, fallback.synced) == ([], False)
+    with pytest.raises(UnreadablePullRequestsError):
+        store.read_many([SESSION], strict=True)
     with pytest.raises(UnreadablePullRequestsError):
         store.apply_report(SESSION, [_report(B)])
     with pytest.raises(UnreadablePullRequestsError):
@@ -350,8 +372,9 @@ def test_one_report_stores_every_fetched_state_each_ordered_on_its_own(
     assert stored.get(B).title == "Abandoned"  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("strict", [False, True])
 def test_read_many_reads_each_session_in_one_query(
-    store: SessionPullRequestStore, db_uri: str
+    store: SessionPullRequestStore, db_uri: str, strict: bool
 ) -> None:
     from omnigent.db.utils import get_or_create_engine
 
@@ -365,7 +388,8 @@ def test_read_many_reads_each_session_in_one_query(
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
-        read = store.read_many([SESSION, OTHER, MISSING, SESSION])
+        read = store.read_many([SESSION, OTHER, MISSING, SESSION], strict=strict)
+        assert store.read_many([], strict=strict) == {}
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
     assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) == 1
@@ -373,9 +397,9 @@ def test_read_many_reads_each_session_in_one_query(
     assert [entry.url for entry in read[SESSION].entries] == [A]
     assert read[SESSION].entries[0].state == "OPEN"
     assert (read[OTHER].synced, read[SESSION].synced) == (True, False)
-    assert store.read_many([]) == {}
 
 
+@conversation_databases
 def test_a_pr_keeps_the_run_its_session_served_when_the_server_first_stored_it(
     store: SessionPullRequestStore, conversations: SqlAlchemyConversationStore
 ) -> None:
@@ -408,6 +432,7 @@ def test_a_pr_keeps_the_run_its_session_served_when_the_server_first_stored_it(
     assert store.read(OTHER).entries[0].run_id is None  # type: ignore[union-attr]
 
 
+@conversation_databases
 def test_a_persons_message_ends_the_runs_pr_attribution_until_another_run(
     store: SessionPullRequestStore, conversations: SqlAlchemyConversationStore
 ) -> None:
@@ -416,9 +441,11 @@ def test_a_persons_message_ends_the_runs_pr_attribution_until_another_run(
 
     C = "https://github.com/example/three/pull/3"
     run, next_run = "a" * 32, "b" * 32
-    conversations.set_labels(SESSION, {SCHEDULED_TASK_RUN_LABEL_KEY: run})
+    conversations.update_scheduled_run_label(SESSION, run, action="begin")
     store.apply_report(SESSION, [_report(A)])
-    store.end_run_turn(SESSION, run)
+    # A prompt still being dispatched keeps its run until the run finishes.
+    assert not store.end_run_turn(SESSION, run)
+    assert store.end_run_turn(SESSION, run, run_finished=True)
     store.apply_report(SESSION, [_report(B)])
     conversations.set_labels(SESSION, {SCHEDULED_TASK_RUN_LABEL_KEY: next_run})
     store.apply_report(SESSION, [_report(C)])
@@ -427,6 +454,7 @@ def test_a_persons_message_ends_the_runs_pr_attribution_until_another_run(
     assert {entry.url: entry.run_id for entry in stored.entries} == {A: run, B: None, C: next_run}
 
 
+@conversation_databases
 def test_initial_run_ids_read_only_the_sessions_a_run_created(
     store: SessionPullRequestStore, conversations: SqlAlchemyConversationStore
 ) -> None:

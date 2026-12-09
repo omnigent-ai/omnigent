@@ -59,10 +59,10 @@ class MemorySearchTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Search your long-term memory for notes saved in earlier sessions, on any "
-            "harness or model: user preferences, project knowledge and procedures. "
-            "Search before starting non-trivial work and when the user refers to "
-            "something from the past."
+            "Find notes from earlier sessions when the answer depends on a user "
+            "preference, past decision, or prior work. For example, search by project "
+            "and topic when the user asks where they left off. If you already know "
+            "the path, use memory_get."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -95,7 +95,11 @@ class MemoryGetTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return "Read the full text of one memory by its path."
+        return (
+            "Read a saved note by path when its index description matches the task. "
+            "Use its details to recall a preference, resume earlier work, or check "
+            "what the user previously decided."
+        )
 
     def get_schema(self) -> dict[str, Any]:
         """:returns: The OpenAI-format tool schema."""
@@ -119,9 +123,9 @@ class MemoryListTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "List saved memories as paths with one-line summaries, without their full "
-            "text. Use memory_get to read one. A result with a next_page_token has more: "
-            "pass it back as page_token for the next page."
+            "Browse saved paths and summaries when you need prior context for a user "
+            "or project. Use memory_get to read a matching note. Pass next_page_token "
+            "back as page_token to read the next page."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -152,10 +156,11 @@ class MemoryWriteTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Save something worth remembering in future sessions: a user preference, a "
-            "durable fact about a project, or a procedure that worked. Writing to an "
-            "existing path replaces it, so read it first to extend it. Do not save "
-            "secrets, credentials or one-off task details."
+            "Save a preference, correction, or durable project decision for future "
+            "sessions. Use this when the user asks you to remember something or "
+            "corrects an earlier note. Writing to an existing path replaces it, so "
+            "read it first and preserve details that still apply. Do not save secrets, "
+            "credentials or one-off task details."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -187,7 +192,10 @@ class MemoryDeleteTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return "Delete a memory that is wrong or no longer useful."
+        return (
+            "Remove a saved note when the user asks you to forget it or the whole "
+            "note is obsolete. Use memory_write if only part of the note changed."
+        )
 
     def get_schema(self) -> dict[str, Any]:
         """:returns: The OpenAI-format tool schema."""

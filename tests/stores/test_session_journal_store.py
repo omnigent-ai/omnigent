@@ -341,14 +341,40 @@ def test_concurrent_appends_get_unique_positions_without_gaps(
     assert positions == list(range(60))
 
 
+@pytest.mark.parametrize("hooked", [False, True])
 def test_deleting_a_session_deletes_its_journal_in_batches(
-    db_uri: str, conversations: SqlAlchemyConversationStore, journal: SessionJournalStore
+    db_uri: str,
+    conversations: SqlAlchemyConversationStore,
+    journal: SessionJournalStore,
+    hooked: bool,
 ) -> None:
     for index in range(JOURNAL_DELETE_BATCH + 7):
         _note(journal, f"k{index}")
     _note(journal, "k0", session=OTHER)
 
-    assert asyncio.run(conversations.delete_conversation(SESSION)) is True
+    # Commit boundaries expose lock growth that bounded DELETE statements alone conceal.
+    if hooked:
+        conversations.on_delete(lambda _deleted: None)
+    committed = []
+    pending = {}
+
+    def record_delete(connection, cursor, statement, *_args):
+        if statement.startswith("DELETE FROM session_journal_entries"):
+            pending[connection] = pending.get(connection, 0) + cursor.rowcount
+
+    def record_commit(connection):
+        removed = pending.pop(connection, 0)
+        if removed:
+            committed.append(removed)
+
+    sa.event.listen(conversations._engine, "after_cursor_execute", record_delete)
+    sa.event.listen(conversations._engine, "commit", record_commit)
+    try:
+        assert asyncio.run(conversations.delete_conversation(SESSION)) is True
+    finally:
+        sa.event.remove(conversations._engine, "after_cursor_execute", record_delete)
+        sa.event.remove(conversations._engine, "commit", record_commit)
+    assert committed == [JOURNAL_DELETE_BATCH, 7]
     assert _count(db_uri, "session_journal_entries", SESSION) == 0
     assert _count(db_uri, "session_journal_heads", SESSION) == 0
     assert [entry.position for entry in journal.list_entries(OTHER).entries] == [0]

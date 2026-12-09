@@ -18,7 +18,7 @@ def multi_user(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_gateway_checks_session_permissions_before_backend(
-    auth_app, auth_client, monkeypatch
+    auth_app, auth_client, monkeypatch, db_uri
 ):
     monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     registry = McpRegistry(
@@ -61,6 +61,39 @@ async def test_gateway_checks_session_permissions_before_backend(
             backend.list_tools.assert_not_awaited()
     backend.list_tools.assert_awaited_once()
     assert backend.list_tools.await_args.args[1] == "alice@example.test"
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(sid, "a" * 32)
+    caller = {
+        "X-Forwarded-Email": "alice@example.test",
+        **_bind_runner(db_uri, sid),
+        ORCHESTRATION_SOURCE_HEADER: sid,
+    }
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    for project_id, expected in (("a" * 32, 403), ("b" * 32, 404), (None, 200)):
+        target_id = sid
+        if project_id is not None:
+            target = conversations.create_conversation(agent_id=agent["id"], project_id=project_id)
+            target_id = target.id
+            SqlAlchemyPermissionStore(db_uri).grant("alice@example.test", target_id, LEVEL_OWNER)
+        backend.list_tools.reset_mock()
+        result = await auth_client.post(
+            "/v1/mcp/tracker",
+            headers={**caller, "X-Omnigent-Session-Id": target_id},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert result.status_code == expected, result.text
+        if expected == 200:
+            backend.list_tools.assert_awaited_once()
+        else:
+            backend.list_tools.assert_not_awaited()
 
 
 @pytest.mark.asyncio
