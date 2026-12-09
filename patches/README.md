@@ -56,3 +56,18 @@ shows a note in place of that file's diff and logs the failure's shape to the co
 Remove these hunks once upstream lets a caller own render errors.
 `renderErrorHandling.test.ts` fails if a version bump drops them, and
 `DiffReview.library.test.tsx` ("a file the library can't draw") covers the review's use.
+
+## `@radix-ui/react-hover-card@1.2.1`
+
+Clears a hover card's pending open timer before scheduling another, and its pending close
+timer likewise. Upstream keeps one ref for each and overwrites it, so the first of two open
+or close requests is never cleared. A click on a trigger points at it, then focuses it, so
+the card asks to open twice. The orphaned timer then opens a card after the pointer and
+focus have left, shuts it again just after the pointer comes back, or calls `onOpenChange`
+after the card has unmounted. In vitest, that late call can land after jsdom's teardown,
+where React's `setState` throws `window is not defined`. Both `dist/index.mjs` and
+`dist/index.js` are patched; source maps remain upstream's.
+
+1.2.2, the latest release when the patch was written, has the same code. On an upgrade, redo
+the patch for the new version, or drop it once upstream clears the previous timer.
+`components/ui/hover-card.test.tsx` fails if a version bump drops the fix.
