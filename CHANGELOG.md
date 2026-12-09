@@ -142,7 +142,7 @@ under `/releases`.
 - [Bug fix] fix(runner): apply session instructions from an init that joins one in flight ([#15522](https://github.com/omnigent-ai/omnigent/pull/15522), [@aarondav](https://github.com/aarondav))
 - [Test/CI] test(server): pin the agent-origin check order when two checks fail ([#15523](https://github.com/omnigent-ai/omnigent/pull/15523), [@aarondav](https://github.com/aarondav))
 - [Bug fix] fix(runner): retry transient startup snapshot HTTP 500 errors ([#15526](https://github.com/omnigent-ai/omnigent/pull/15526), [@yaoharry](https://github.com/yaoharry))
-- [Chore / Breaking] Gadgets are renamed to Spaces: the feature flag is now `spaces`, the tools are ([#15528](https://github.com/omnigent-ai/omnigent/pull/15528), [@Leemoonsoo](https://github.com/Leemoonsoo))
+- [Chore / Breaking] Gadgets are renamed to Spaces: the feature flag is now `spaces`, tools are `sys_space_*`, capabilities use `space_*`, the API is `/v1/spaces`, and data is stored under `<data_dir>/spaces`. The old `gadgets` flag is ignored; update custom `sys_gadget_*` policies, and note that existing gadget apps are not migrated. ([#15528](https://github.com/omnigent-ai/omnigent/pull/15528), [@Leemoonsoo](https://github.com/Leemoonsoo))
 - [Feature] feat(web): cache space content and watch data across remounts ([#15529](https://github.com/omnigent-ai/omnigent/pull/15529), [@Leemoonsoo](https://github.com/Leemoonsoo))
 - [UI / Bug fix / Feature / Docs] fix(sessions): preserve message origins and match native receipts [/loop stack 1/3] ([#15531](https://github.com/omnigent-ai/omnigent/pull/15531), [@afterdusk](https://github.com/afterdusk))
 - [Bug fix / Feature / Docs] feat(scheduler): add a durable recurring prompt slot per session [/loop stack 2/3] ([#15532](https://github.com/omnigent-ai/omnigent/pull/15532), [@afterdusk](https://github.com/afterdusk))
@@ -509,7 +509,7 @@ under `/releases`.
 - [UI / Feature] feat(web): open a chat's pull request links in Omnigent or on GitHub, as the user chooses ([#16160](https://github.com/omnigent-ai/omnigent/pull/16160), [@olafurpg](https://github.com/olafurpg))
 - Exercise the session and project planes as separate processes ([#16161](https://github.com/omnigent-ai/omnigent/pull/16161), [@aarondav](https://github.com/aarondav))
 - [UI / Feature] feat(web): take files pasted or dropped on a terminal instead of losing them (behind terminal_file_upload) ([#16162](https://github.com/omnigent-ai/omnigent/pull/16162), [@olafurpg](https://github.com/olafurpg))
-- [Bug fix] spaces: check the request origin on grant and revoke ([#16163](https://github.com/omnigent-ai/omnigent/pull/16163), [@Leemoonsoo](https://github.com/Leemoonsoo))
+- [Bug fix] Spaces: harden sharing requests ([#16163](https://github.com/omnigent-ai/omnigent/pull/16163), [@Leemoonsoo](https://github.com/Leemoonsoo))
 - spaces: fix small bugs in the built-in templates ([#16164](https://github.com/omnigent-ai/omnigent/pull/16164), [@Leemoonsoo](https://github.com/Leemoonsoo))
 - [UI] spaces: clearer wording and loading display ([#16165](https://github.com/omnigent-ai/omnigent/pull/16165), [@Leemoonsoo](https://github.com/Leemoonsoo))
 - [UI / Bug fix] spaces: visual polish for quotes, chips, sheets and headings ([#16166](https://github.com/omnigent-ai/omnigent/pull/16166), [@Leemoonsoo](https://github.com/Leemoonsoo))
@@ -775,7 +775,7 @@ under `/releases`.
 - [Bug fix] Agents link and unlink pull requests several times faster, and removing pull requests from a session no longer waits on GitHub ([#16576](https://github.com/omnigent-ai/omnigent/pull/16576), [@olafurpg](https://github.com/olafurpg))
 - [Bug fix] fix(web): let the runner list a workspace the snapshot host can't compare as one repository ([#16577](https://github.com/omnigent-ai/omnigent/pull/16577), [@olafurpg](https://github.com/olafurpg))
 - [Bug fix / Breaking] Policy denials now name the denying policy, and uploading an agent bundle whose CEL policy fails to evaluate on some event type returns 400 naming the policy and event type. Guard phase-specific fields with `event.type`. ([#16582](https://github.com/omnigent-ai/omnigent/pull/16582), [@TomeHirata](https://github.com/TomeHirata))
-- [Bug fix] Pull requests on a GitHub host you haven't set up (not github.com, `GH_HOST`, a configured host or a `gh auth login`) are no longer read with `gh`, so an environment enterprise token can't reach them. Set `GH_HOST` or sign in with gh to read a GitHub Enterprise host's pull requests. ([#16583](https://github.com/omnigent-ai/omnigent/pull/16583), [@olafurpg](https://github.com/olafurpg))
+- [Bug fix] Pull requests on a GitHub host you haven't set up (not github.com, `GH_HOST`, a configured host or a `gh auth login`) are no longer read with `gh`. Set `GH_HOST` or sign in with gh to read a GitHub Enterprise host's pull requests. ([#16583](https://github.com/omnigent-ai/omnigent/pull/16583), [@olafurpg](https://github.com/olafurpg))
 - [Bug fix] Cloning a long session no longer sends one INSERT per copied item on MySQL when statements carry a leading SQL comment ([#16596](https://github.com/omnigent-ai/omnigent/pull/16596), [@TomeHirata](https://github.com/TomeHirata))
 - [Bug fix] Linking a pull request from the Pull Requests panel shows it almost at once instead of after several seconds ([#16599](https://github.com/omnigent-ai/omnigent/pull/16599), [@olafurpg](https://github.com/olafurpg))
 - [UI / Feature] feat(web): show chat PR links' cards and copy their titles from what the session already knows ([#16600](https://github.com/omnigent-ai/omnigent/pull/16600), [@olafurpg](https://github.com/olafurpg))
@@ -857,8 +857,6 @@ under `/releases`.
 
 ## [v0.24.0] — 2026-12-01
 
-- [Bug fix] Improve workspace file transfers and agent-bundle download validation. ([#15457](https://github.com/omnigent-ai/omnigent/pull/15457), [@dhruv0811](https://github.com/dhruv0811))
-- [Bug fix / Breaking change] Improve local agent config reads and bundle validation; local config uploads require safe directory traversal support. ([#15462](https://github.com/omnigent-ai/omnigent/pull/15462), [@dhruv0811](https://github.com/dhruv0811))
 - [Bug fix] Sessions on named non-default providers are now priced at their configured rate rather than the harness-default provider's rate. ([#5651](https://github.com/omnigent-ai/omnigent/pull/5651), [@omni-resolve-agent[bot]](https://github.com/apps/omni-resolve-agent))
 - [Bug fix] Managed Kubernetes sandbox launches fail within seconds when the workspace-prep init container crash-loops, and the error includes that container's log tail instead of waiting out the 90s pod-ready budget. ([#7043](https://github.com/omnigent-ai/omnigent/pull/7043), [@omni-resolve-agent[bot]](https://github.com/apps/omni-resolve-agent))
 - [Bug fix] fix(hermes-native): defer the bridge's sqlite3 import so the orphan sweep survives a no-_sqlite3 Python ([#7165](https://github.com/omnigent-ai/omnigent/pull/7165), [@omni-resolve-agent[bot]](https://github.com/apps/omni-resolve-agent))
