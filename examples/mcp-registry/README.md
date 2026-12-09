@@ -394,7 +394,8 @@ respect their own PipesHub permissions, and the server refreshes their token.
 
 To use personal access tokens instead, set `auth: bearer` and remove the
 `oauth` block. Each person then pastes a PipesHub token
-(**Developer settings → Personal access tokens**) in Settings → MCP.
+(**Personal settings → Developer settings → Personal access tokens**) in
+Settings → MCP.
 
 ## Embedding and downstream compatibility
 

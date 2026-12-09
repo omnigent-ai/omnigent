@@ -9,7 +9,8 @@ services:
     description: Search your company's Slack, Jira, Confluence, Drive and GitHub, with sources.
     url: https://pipeshub.example.com/mcp
     auth: oauth
-    tools: [pipeshub_search, pipeshub_get_record_content]
+    # pipeshub_show_citations: the server asks for it before the answer, to cite the passages used.
+    tools: [pipeshub_search, pipeshub_get_record_content, pipeshub_show_citations]
     oauth:
       # Copy both endpoints from https://pipeshub.example.com/.well-known/oauth-authorization-server.
       authorize_url: https://pipeshub.example.com/api/v1/oauth2/authorize
@@ -18,6 +19,7 @@ services:
       client_secret_env: PIPESHUB_OAUTH_CLIENT_SECRET
       resource: https://pipeshub.example.com/mcp
       # offline_access: refresh tokens. semantic:write: pipeshub_search.
-      # connector:read: pipeshub_get_record_content. For PipesHub's experimental
-      # code graph, add code:read and the pipeshub_code_* tools you want above.
+      # connector:read: pipeshub_get_record_content and pipeshub_show_citations.
+      # For PipesHub's experimental code graph, add code:read and the
+      # pipeshub_code_* tools you want above.
       scopes: [offline_access, semantic:write, connector:read]
