@@ -614,20 +614,41 @@ def setup_outcome_text(results: list[dict[str, Any]], *, live: bool = False) -> 
     lines = []
     for result in results:
         label = result["name"] if result["item"] == "role" else result["item"]
-        detail = f" ({result['detail']})" if result.get("detail") else ""
+        notes = [
+            *([f"renamed from {result['proposed_name']}"] if result.get("proposed_name") else []),
+            *(["persona edited by the owner"] if result.get("persona_edited") else []),
+            *(["as the owner edited it"] if result.get("edited") else []),
+            *([result["detail"]] if result.get("detail") else []),
+        ]
+        detail = f" ({'; '.join(notes)})" if notes else ""
         lines.append(f"- {label}: {result['status']}{detail}")
+    edited = any(
+        result.get(key)
+        for result in results
+        for key in ("proposed_name", "persona_edited", "edited")
+    )
+    owner_wording = (
+        " Edited parts are in the owner's own words: treat them as final, and don't propose "
+        "your earlier text again."
+        if edited
+        else ""
+    )
     if live:
         return (
             "The project owner accepted parts of your setup proposal in the Team panel:\n"
             + "\n".join(lines)
-            + "\nWhat was applied is in effect now, so leave it out of your next update. For "
-            "anything stale or failed, say why and propose it again if it's still wanted. "
-            "Acknowledge it in one line, then carry on with the setup."
+            + "\nWhat was applied is in effect now, so leave it out of your next update."
+            + owner_wording
+            + " For anything stale or failed, say why and propose it again if it's still "
+            "wanted. Acknowledge it in one line, then carry on with the setup."
         )
     return (
         "The project owner applied your setup proposal. Each part:\n"
         + "\n".join(lines)
-        + "\nTell them in chat what is now set up. For anything stale or failed, say why and "
+        + "\n"
+        + owner_wording.strip()
+        + ("\n" if owner_wording else "")
+        + "Tell them in chat what is now set up. For anything stale or failed, say why and "
         "propose it again if it's still wanted. Then offer to file the first tickets."
     )
 
@@ -2033,7 +2054,7 @@ def create_projects_router(
         if pending.id != normalized:
             raise OmnigentError(SETUP_REPLACED_MESSAGE, code=ErrorCode.CONFLICT)
         proposed_names = {role.name.casefold() for role in pending.roles}
-        named = [*(body.roles or []), *body.instructions]
+        named = [*(body.roles or []), *body.instructions, *body.names]
         unknown = [name for name in named if name.casefold() not in proposed_names]
         if unknown:
             raise OmnigentError(
@@ -2054,7 +2075,34 @@ def create_projects_router(
                     f"{PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES:,} bytes",
                     code=ErrorCode.INVALID_INPUT,
                 )
+        renames = {name.casefold(): new.strip() for name, new in body.names.items()}
+        for name, new in body.names.items():
+            if not new.strip():
+                raise OmnigentError(
+                    f"{name}'s new name can't be blank", code=ErrorCode.INVALID_INPUT
+                )
         chosen_parts = [part for part in _setup_parts(pending) if getattr(body, part)]
+        # The owner's own wording for a part, applied as written; only on parts being accepted.
+        rewritten: dict[str, Any] = {
+            part: value
+            for part, value in (
+                ("description", body.description_text),
+                ("mandate", body.mandate_text),
+                (
+                    "stages",
+                    None
+                    if body.stages_document is None
+                    else body.stages_document.model_dump(mode="json", exclude_unset=True),
+                ),
+            )
+            if value is not None
+        }
+        unaccepted = [part for part in rewritten if part not in chosen_parts]
+        if unaccepted:
+            raise OmnigentError(
+                f"The edited {unaccepted[0]} isn't among the parts being accepted",
+                code=ErrorCode.INVALID_INPUT,
+            )
         current = await _setup_part_hashes(project, user_id)
         stale = [
             part for part in chosen_parts if pending.base_hashes.get(part) != current.get(part)
@@ -2107,14 +2155,17 @@ def create_projects_router(
                 logger.exception("Applying a project setup's %s failed", part)
                 results.append({"item": part, "status": "failed", "detail": "Unexpected error"})
                 return
-            results.append({"item": part, "status": "applied"})
+            applied: dict[str, Any] = {"item": part, "status": "applied"}
+            if part in rewritten:
+                applied["edited"] = True
+            results.append(applied)
 
         async def apply_description() -> None:
             await asyncio.to_thread(
                 project_store.set_description,
                 project.id,
                 user_id=user_id,
-                description=proposal.description or "",
+                description=rewritten.get("description", proposal.description) or "",
                 expected_hash=proposal.base_hashes.get("description"),
             )
 
@@ -2123,7 +2174,7 @@ def create_projects_router(
                 project_store.update,
                 project.id,
                 user_id=user_id,
-                mandate=proposal.mandate,
+                mandate=rewritten.get("mandate", proposal.mandate),
                 expected_mandate_hash=proposal.base_hashes.get("mandate"),
             )
             if updated is not None:
@@ -2134,7 +2185,7 @@ def create_projects_router(
             await asyncio.to_thread(
                 ticket_store.update_stages,
                 project.id,
-                UpdateTicketStages.model_validate(proposal.stages),
+                UpdateTicketStages.model_validate(rewritten.get("stages", proposal.stages)),
                 TicketActor(user_id),
                 expected_hash=proposal.base_hashes.get("stages"),
             )
@@ -2147,8 +2198,15 @@ def create_projects_router(
             await apply_part("stages", apply_stages)
         created: list[ProjectIdentity] = []
         for role in proposal.roles:
-            outcome: dict[str, Any] = {"item": "role", "name": role.name}
-            if role.name.casefold() not in chosen_roles:
+            key = role.name.casefold()
+            name = renames.get(key) or role.name
+            persona = edits.get(key, role.instructions)
+            outcome: dict[str, Any] = {"item": "role", "name": name}
+            if name != role.name:
+                outcome["proposed_name"] = role.name
+            if persona != role.instructions:
+                outcome["persona_edited"] = True
+            if key not in chosen_roles:
                 results.append({**outcome, "status": "skipped"})
                 continue
             try:
@@ -2158,8 +2216,8 @@ def create_projects_router(
                     project.id,
                     uuid.uuid4().hex,
                     user_id=user_id,
-                    name=role.name,
-                    instructions=edits.get(role.name.casefold(), role.instructions),
+                    name=name,
+                    instructions=persona,
                     agent_id=None,
                     model=None,
                     effort=None,

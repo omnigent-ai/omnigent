@@ -394,14 +394,93 @@ describe("the Lead's proposed setup", () => {
     expect(applySetupProposal).toHaveBeenCalledOnce();
   });
 
-  it("calls ending the Lead's live setup End setup in its review, too", async () => {
+  it("edits a role's name and persona, then accepts it as edited", async () => {
     state.proposal = liveProposal();
+    keepPending();
     renderBanner();
     const live = await screen.findByTestId("live-setup");
-    fireEvent.click(within(live).getByRole("button", { name: "Review and edit" }));
-    const dialog = screen.getByTestId("setup-proposal-dialog");
-    expect(within(dialog).getByRole("button", { name: "End setup" })).toBeInTheDocument();
-    expect(within(dialog).queryByRole("button", { name: "Dismiss" })).toBeNull();
+    fireEvent.click(within(live).getByRole("button", { name: "Edit Backend Engineer" }));
+    fireEvent.change(within(live).getByLabelText("Backend Engineer name"), {
+      target: { value: "API Engineer" },
+    });
+    fireEvent.change(within(live).getByLabelText("Backend Engineer persona"), {
+      target: { value: "You own the API." },
+    });
+    fireEvent.click(within(live).getByRole("button", { name: "Accept edited Backend Engineer" }));
+    await waitFor(() =>
+      expect(applySetupProposal).toHaveBeenCalledExactlyOnceWith("p1", "setup-1", {
+        roles: ["Backend Engineer"],
+        description: false,
+        mandate: false,
+        stages: false,
+        names: { "Backend Engineer": "API Engineer" },
+        instructions: { "Backend Engineer": "You own the API." },
+      }),
+    );
+  });
+
+  it("edits the mandate and the stages as text", async () => {
+    state.proposal = liveProposal({
+      stages: {
+        stages: [
+          { id: "open", name: "Open" },
+          { id: "design", name: "Design", instructions: "Plan first." },
+        ],
+      },
+    });
+    keepPending(2);
+    renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    fireEvent.click(within(live).getByRole("button", { name: "Edit Mandate" }));
+    fireEvent.change(within(live).getByLabelText("Mandate text"), {
+      target: { value: "## Goal\nShip it weekly." },
+    });
+    fireEvent.click(within(live).getByRole("button", { name: "Accept edited Mandate" }));
+    await waitFor(() =>
+      expect(vi.mocked(applySetupProposal).mock.calls.at(-1)?.[2]).toMatchObject({
+        mandate: true,
+        mandate_text: "## Goal\nShip it weekly.",
+      }),
+    );
+    fireEvent.click(within(live).getByRole("button", { name: "Edit Stages" }));
+    fireEvent.change(within(live).getByLabelText("Stage 2 name"), { target: { value: "Plan" } });
+    // A blank stage name can't be accepted.
+    fireEvent.change(within(live).getByLabelText("Stage 1 name"), { target: { value: " " } });
+    expect(within(live).getByRole("button", { name: "Accept edited Stages" })).toBeDisabled();
+    fireEvent.change(within(live).getByLabelText("Stage 1 name"), { target: { value: "Inbox" } });
+    fireEvent.click(within(live).getByRole("button", { name: "Accept edited Stages" }));
+    await waitFor(() =>
+      expect(vi.mocked(applySetupProposal).mock.calls.at(-1)?.[2]).toMatchObject({
+        stages: true,
+        stages_document: {
+          stages: [
+            { id: "open", name: "Inbox", instructions: "" },
+            { id: "design", name: "Plan", instructions: "Plan first." },
+          ],
+        },
+      }),
+    );
+  });
+
+  it("keeps a draft through the Lead's update, and drops it on Cancel", async () => {
+    state.proposal = liveProposal();
+    const client = renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    fireEvent.click(within(live).getByRole("button", { name: "Edit Mandate" }));
+    fireEvent.change(within(live).getByLabelText("Mandate text"), {
+      target: { value: "## Goal\nMy own words." },
+    });
+    // The Lead's next round arrives while the owner is editing.
+    state.proposal = liveProposal({ id: "setup-2" });
+    await client.invalidateQueries({ queryKey: ["project", "p1", "setup-proposal"] });
+    expect(await within(live).findByLabelText("Mandate text")).toHaveValue(
+      "## Goal\nMy own words.",
+    );
+    fireEvent.click(within(live).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(live).getByRole("button", { name: "Edit Mandate" }));
+    expect(within(live).getByLabelText("Mandate text")).toHaveValue(
+      "## Goal\nShip it.\n\n## Approvals\nYou approve merges.",
+    );
   });
 
   it("previews each part by what it adds", () => {
@@ -432,6 +511,18 @@ describe("the Lead's proposed setup", () => {
     expect(firstPlainLine("## Mission")).toBe("Mission");
   });
 });
+
+/** The next *times* accepts leave the rest of the live setup pending, as the real route does. */
+function keepPending(times = 1) {
+  for (let index = 0; index < times; index += 1)
+    vi.mocked(applySetupProposal).mockImplementationOnce(async () => ({
+      id: "setup-1",
+      applied: 1,
+      failed: 0,
+      results: [],
+      notified: true,
+    }));
+}
 
 /** The Lead's live setup: two roles and a mandate, proposed by its session. */
 function liveProposal(overrides: Partial<SetupProposal> = {}): SetupProposal {

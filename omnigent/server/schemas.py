@@ -7045,6 +7045,10 @@ class ApplySetupRequest(BaseModel):
     :param stages: Apply the proposed stages.
     :param roles: Names of the roles to hire; ``None`` hires every proposed role.
     :param instructions: The owner's edited persona for a role, by role name.
+    :param names: The owner's new name for a role, by its proposed name.
+    :param description_text: The owner's edited description, applied instead.
+    :param mandate_text: The owner's edited mandate, applied instead.
+    :param stages_document: The owner's edited stages, applied instead.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -7056,6 +7060,10 @@ class ApplySetupRequest(BaseModel):
     instructions: dict[str, str] = Field(
         default_factory=dict, max_length=PROJECT_IDENTITY_MAX_COUNT
     )
+    names: dict[str, str] = Field(default_factory=dict, max_length=PROJECT_IDENTITY_MAX_COUNT)
+    description_text: str | None = None
+    mandate_text: str | None = None
+    stages_document: UpdateTicketStages | None = None
 
 
 class RejectSetupRequest(BaseModel):

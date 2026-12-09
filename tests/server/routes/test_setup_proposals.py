@@ -964,3 +964,79 @@ async def test_the_snapshot_keeps_the_description_from_a_slack_channel_open_to_o
     store.update(project["id"], user_id=ALICE, config={"slack_members_only": True})
     members_only = (await _propose(client, project, project["lead"])).json()["project"]
     assert members_only["description"] == "Internal plans."
+
+
+@pytest.mark.asyncio
+async def test_the_owner_edits_parts_before_accepting_and_the_lead_hears_it(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    delivered: list[str] = []
+
+    class RecordingNotifications:
+        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+            delivered.append(text)
+            return True
+
+    monkeypatch.setattr(
+        multi_user_app.state,
+        "project_ticket_notifications",
+        RecordingNotifications(),
+        raising=False,
+    )
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposal = (
+        await _propose(
+            client,
+            project,
+            project["lead"],
+            roles=[_role("PM")],
+            description="Ship it.",
+            mandate="## Goal\nShip.",
+            stages=STAGES,
+        )
+    ).json()
+    apply = f"{project['path']}/setup/proposals/{proposal['id']}/apply"
+    edited_stages = {
+        "stages": [
+            {**stage, "name": "Inbox"} if stage["id"] == "open" else stage
+            for stage in STAGES["stages"]
+        ]
+    }
+    for body, words in (
+        ({"names": {"PM": " "}}, "can't be blank"),
+        ({"names": {"Designer": "Design Lead"}}, "no role named"),
+        ({"mandate": False, "mandate_text": "## Goal\nMine."}, "isn't among the parts"),
+    ):
+        refused = await client.post(apply, json=body, headers=OWNER)
+        assert refused.status_code == 400 and words in refused.text, (body, refused.text)
+    accepted = await client.post(
+        apply,
+        json={
+            "names": {"PM": "Product Lead"},
+            "instructions": {"PM": "You own the roadmap."},
+            "description_text": "Ship the export weekly.",
+            "mandate_text": "## Goal\nShip weekly.",
+            "stages_document": edited_stages,
+        },
+        headers=OWNER,
+    )
+    assert accepted.status_code == 200, accepted.text
+    results = {result.get("name", result["item"]): result for result in accepted.json()["results"]}
+    assert results["Product Lead"]["proposed_name"] == "PM"
+    assert results["Product Lead"]["persona_edited"] is True
+    assert all(results[part]["edited"] for part in ("description", "mandate", "stages"))
+    # Each edited part applies exactly as the owner wrote it.
+    roles = await _roles(client, project)
+    assert list(roles) == ["Product Lead"]
+    assert roles["Product Lead"]["instructions"] == "You own the roadmap."
+    stored = (await client.get(project["path"], headers=OWNER)).json()
+    assert stored["description"] == "Ship the export weekly."
+    assert stored["mandate"] == "## Goal\nShip weekly."
+    stages = (await client.get(f"{project['path']}/tickets/stages", headers=OWNER)).json()
+    assert stages["stages"][0]["name"] == "Inbox"
+    # The Lead hears what changed, and that the owner's wording is final.
+    [notice] = delivered
+    assert "- Product Lead: applied (renamed from PM; persona edited by the owner)" in notice
+    assert "- mandate: applied (as the owner edited it)" in notice
+    assert "don't propose your earlier text again" in notice

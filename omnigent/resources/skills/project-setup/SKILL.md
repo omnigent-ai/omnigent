@@ -278,6 +278,9 @@ You get a message for each accept or reject in the Team panel:
 
 - **Accepted:** it's in effect now (a role's session starts), so leave it out
   of later updates. Acknowledge it in a few words the next time you write.
+- **Accepted as edited:** the message says what the owner changed, such as a new
+  role name, a persona or a part in their own words. Their version is final:
+  use their names from then on, and never propose your earlier text again.
 - **Rejected:** leave it out unless they ask for it again. If a pending part
   mentions a rejected role, such as a mandate rule or a stage named for it, fix
   that part in your next update. If you can't tell why they rejected it, ask

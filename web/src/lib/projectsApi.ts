@@ -550,6 +550,12 @@ export interface ApplySetupInput {
   stages?: boolean;
   roles?: string[];
   instructions?: Record<string, string>;
+  /** The owner's new name for a proposed role, by its proposed name. */
+  names?: Record<string, string>;
+  /** The owner's own wording for a part, applied as written. */
+  description_text?: string;
+  mandate_text?: string;
+  stages_document?: NonNullable<SetupProposal["stages"]>;
 }
 
 /** What happened to one part or role when the owner applied a setup. */
@@ -559,6 +565,11 @@ export interface SetupApplyResult {
   status: "applied" | "skipped" | "stale" | "failed";
   detail?: string;
   identity_id?: string;
+  /** A role the owner renamed: the name the Lead proposed. */
+  proposed_name?: string;
+  persona_edited?: boolean;
+  /** A part applied in the owner's own wording. */
+  edited?: boolean;
 }
 
 function setupProposalsPath(projectId: string): string {

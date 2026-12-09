@@ -243,6 +243,8 @@ def test_project_setup_skill_interviews_on_cards_and_proposes_as_it_goes():
         "never its Lead's charter, chats, tickets or memory",
         "Never drop a stage that holds tickets unless you add `moves`",
         "## 5. After each decision",
+        "**Accepted as edited:**",
+        "never propose your earlier text again",
         "fix that part in your next update",
         "call `sys_project_setup_propose` with `done: true` and only a reason",
         "If they end the setup in the Team panel instead, stop proposing",

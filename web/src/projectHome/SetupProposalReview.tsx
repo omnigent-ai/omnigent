@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
@@ -163,12 +164,7 @@ export function SetupProposalBanner({
   return (
     <>
       {latest !== null && isLiveSetup(latest) && (
-        <LiveSetup
-          projectId={projectId}
-          proposal={latest}
-          onReview={() => setReviewing(latest)}
-          className={className}
-        />
+        <LiveSetup projectId={projectId} proposal={latest} className={className} />
       )}
       {latest !== null && !isLiveSetup(latest) && (
         <section
@@ -226,6 +222,81 @@ function liveItemRejection(item: LiveItem): RejectSetupInput {
   return item.kind === "role" ? { roles: [item.name] } : { [item.part]: true };
 }
 
+/** The owner's edit of one proposed part, kept until they accept it or cancel. */
+type LiveDraft =
+  | { kind: "role"; name: string; persona: string }
+  | { kind: "text"; text: string }
+  | { kind: "stages"; stages: { id: string; name: string; instructions: string }[] };
+
+function liveItemKey(item: LiveItem): string {
+  return item.kind === "role" ? `role:${item.name}` : item.part;
+}
+
+/** A draft of *item* that starts from what the Lead proposed. */
+function liveDraft(item: LiveItem, proposal: SetupProposal): LiveDraft {
+  if (item.kind === "role") {
+    const role = proposal.roles.find((each) => each.name === item.name);
+    return { kind: "role", name: item.name, persona: role?.instructions ?? "" };
+  }
+  if (item.part === "stages")
+    return {
+      kind: "stages",
+      stages: (proposal.stages?.stages ?? []).map((stage) => ({
+        id: stage.id,
+        name: stage.name,
+        instructions: stage.instructions ?? "",
+      })),
+    };
+  return { kind: "text", text: proposal[item.part] ?? "" };
+}
+
+/** Whether a draft can be accepted: names and personas can't be blank. */
+function liveDraftComplete(draft: LiveDraft): boolean {
+  if (draft.kind === "role") return Boolean(draft.name.trim() && draft.persona.trim());
+  if (draft.kind === "stages") return draft.stages.every((stage) => stage.name.trim());
+  return true;
+}
+
+/** Accepting *item* as the owner edited it: what the Lead proposed, plus the owner's wording. */
+function liveEditedPick(
+  item: LiveItem,
+  draft: LiveDraft,
+  proposal: SetupProposal,
+): ApplySetupInput {
+  const pick = liveItemPick(item);
+  if (item.kind === "role" && draft.kind === "role") {
+    const role = proposal.roles.find((each) => each.name === item.name);
+    const name = draft.name.trim();
+    return {
+      ...pick,
+      ...(name !== item.name ? { names: { [item.name]: name } } : {}),
+      ...(role && draft.persona !== role.instructions
+        ? { instructions: { [item.name]: draft.persona } }
+        : {}),
+    };
+  }
+  if (item.kind === "part" && draft.kind === "stages" && proposal.stages) {
+    const edits = new Map(draft.stages.map((stage) => [stage.id, stage]));
+    return {
+      ...pick,
+      stages_document: {
+        ...proposal.stages,
+        stages: proposal.stages.stages.map((stage) => {
+          const edit = edits.get(stage.id);
+          return edit
+            ? { ...stage, name: edit.name.trim(), instructions: edit.instructions }
+            : stage;
+        }),
+      },
+    };
+  }
+  if (item.kind === "part" && draft.kind === "text")
+    return item.part === "mandate"
+      ? { ...pick, mandate_text: draft.text }
+      : { ...pick, description_text: draft.text };
+  return pick;
+}
+
 /** The server refused a decision because the Lead's newer update replaced the proposal. */
 function isReplacedError(error: unknown): boolean {
   return error instanceof Error && error.message.includes("replaced by a newer proposal");
@@ -253,12 +324,10 @@ export function sameLiveItem(item: LiveItem, before: SetupProposal, after: Setup
 function LiveSetup({
   projectId,
   proposal,
-  onReview,
   className,
 }: {
   projectId: string;
   proposal: SetupProposal;
-  onReview: () => void;
   className?: string;
 }) {
   const client = useQueryClient();
@@ -268,6 +337,9 @@ function LiveSetup({
   const [shown, setShown] = useState(true);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  // The part being edited, and every draft so far; a Lead update never overwrites a draft.
+  const [editing, setEditing] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, LiveDraft>>({});
   const parts = proposedParts(proposal);
   const waiting = setupWaiting(proposal);
   const ready = (part: SetupPart) => parts.includes(part) && !proposal.stale.includes(part);
@@ -293,10 +365,19 @@ function LiveSetup({
     );
   };
   const decide = useMutation({
-    mutationFn: async ({ item, accept }: { item: LiveItem; accept: boolean }) => {
+    mutationFn: async ({
+      item,
+      accept,
+      draft,
+    }: {
+      item: LiveItem;
+      accept: boolean;
+      draft?: LiveDraft;
+    }) => {
+      const pick = draft ? liveEditedPick(item, draft, proposal) : liveItemPick(item);
       const send = async (target: SetupProposal) =>
         accept
-          ? (await applySetupProposal(projectId, target.id, liveItemPick(item))).results
+          ? (await applySetupProposal(projectId, target.id, pick)).results
           : (await rejectSetupProposal(projectId, target.id, liveItemRejection(item)), []);
       try {
         return await send(proposal);
@@ -314,7 +395,13 @@ function LiveSetup({
         return send(latest);
       }
     },
-    onSuccess: reportFailures,
+    onSuccess: (results, { item }) => {
+      reportFailures(results);
+      // A decided part is done with: drop its draft.
+      const key = liveItemKey(item);
+      setDrafts(({ [key]: _decided, ...rest }) => rest);
+      setEditing((current) => (current === key ? null : current));
+    },
     onError: (error) => setProblem(error.message),
     onSettled: refresh,
   });
@@ -342,19 +429,124 @@ function LiveSetup({
     onSettled: refresh,
   });
   const busy = decide.isPending || acceptAll.isPending || end.isPending;
+  const startEditing = (item: LiveItem) => {
+    const key = liveItemKey(item);
+    setDrafts((current) =>
+      current[key] ? current : { ...current, [key]: liveDraft(item, proposal) },
+    );
+    setExpanded(null);
+    setEditing(key);
+  };
+  const updateDraft = (key: string, draft: LiveDraft) =>
+    setDrafts((current) => ({ ...current, [key]: draft }));
+  const editor = (item: LiveItem, draft: LiveDraft) => {
+    const key = liveItemKey(item);
+    const label = liveItemLabel(item);
+    return (
+      <div className="flex flex-col gap-2" data-testid="live-setup-editor">
+        {draft.kind === "role" && (
+          <>
+            <Input
+              aria-label={`${label} name`}
+              value={draft.name}
+              disabled={busy}
+              onChange={(event) => updateDraft(key, { ...draft, name: event.target.value })}
+            />
+            <Textarea
+              aria-label={`${label} persona`}
+              className="min-h-32 text-xs"
+              value={draft.persona}
+              disabled={busy}
+              onChange={(event) => updateDraft(key, { ...draft, persona: event.target.value })}
+            />
+          </>
+        )}
+        {draft.kind === "text" && (
+          <Textarea
+            aria-label={`${label} text`}
+            // The mandate is long; its box starts tall and can be resized.
+            className={cn(
+              "text-xs",
+              item.kind === "part" && item.part === "mandate" ? "min-h-64" : "min-h-24",
+            )}
+            value={draft.text}
+            disabled={busy}
+            onChange={(event) => updateDraft(key, { ...draft, text: event.target.value })}
+          />
+        )}
+        {draft.kind === "stages" &&
+          draft.stages.map((stage, index) => (
+            <div key={stage.id} className="flex flex-col gap-1">
+              <Input
+                aria-label={`Stage ${index + 1} name`}
+                value={stage.name}
+                disabled={busy}
+                onChange={(event) =>
+                  updateDraft(key, {
+                    ...draft,
+                    stages: draft.stages.map((each, at) =>
+                      at === index ? { ...each, name: event.target.value } : each,
+                    ),
+                  })
+                }
+              />
+              <Textarea
+                aria-label={`Stage ${index + 1} instructions`}
+                className="min-h-12 text-xs"
+                placeholder="No instructions"
+                value={stage.instructions}
+                disabled={busy}
+                onChange={(event) =>
+                  updateDraft(key, {
+                    ...draft,
+                    stages: draft.stages.map((each, at) =>
+                      at === index ? { ...each, instructions: event.target.value } : each,
+                    ),
+                  })
+                }
+              />
+            </div>
+          ))}
+        <div className="flex justify-end gap-1">
+          <Button
+            variant="ghost"
+            size="xs"
+            disabled={busy}
+            onClick={() => {
+              setDrafts(({ [key]: _cancelled, ...rest }) => rest);
+              setEditing(null);
+            }}
+          >
+            Cancel
+          </Button>
+          <Button
+            size="xs"
+            aria-label={`Accept edited ${label}`}
+            disabled={busy || !liveDraftComplete(draft)}
+            onClick={() => decide.mutate({ item, accept: true, draft })}
+          >
+            Accept edited
+          </Button>
+        </div>
+      </div>
+    );
+  };
   const row = (item: LiveItem, summary: string, detail: ReactNode, detailLabel: string) => {
     const label = liveItemLabel(item);
     const stale = item.kind === "part" && proposal.stale.includes(item.part);
-    const key = item.kind === "role" ? `role:${item.name}` : item.part;
+    const key = liveItemKey(item);
+    const draft = editing === key ? drafts[key] : undefined;
     return (
       <li
         key={key}
         className="flex flex-col gap-1 rounded-md border bg-background p-2"
         data-testid="live-setup-item"
       >
-        <div className="flex items-start gap-2">
-          <div className="min-w-0 flex-1">
-            <span className="block font-medium">{label}</span>
+        <span className="block font-medium">{label}</span>
+        {draft ? (
+          editor(item, draft)
+        ) : (
+          <>
             {summary && (
               <span className="line-clamp-2 text-xs text-muted-foreground">{summary}</span>
             )}
@@ -363,37 +555,49 @@ function LiveSetup({
                 It changed since the Lead proposed this. Reject it, or ask the Lead for a new one.
               </span>
             )}
-          </div>
-          <Button
-            variant="ghost"
-            size="xs"
-            aria-label={`Reject ${label}`}
-            disabled={busy}
-            onClick={() => decide.mutate({ item, accept: false })}
-          >
-            Reject
-          </Button>
-          <Button
-            size="xs"
-            aria-label={`Accept ${label}`}
-            disabled={busy || stale}
-            onClick={() => decide.mutate({ item, accept: true })}
-          >
-            Accept
-          </Button>
-        </div>
-        {detail && (
-          <>
-            <Button
-              variant="link"
-              size="xs"
-              className="h-auto self-start p-0 text-xs"
-              aria-expanded={expanded === key}
-              onClick={() => setExpanded(expanded === key ? null : key)}
-            >
-              {expanded === key ? "Hide" : detailLabel}
-            </Button>
-            {expanded === key && <div className="max-h-64 overflow-y-auto text-xs">{detail}</div>}
+            {detail && expanded === key && (
+              <div className="max-h-64 overflow-y-auto text-xs">{detail}</div>
+            )}
+            <div className="flex items-center gap-1">
+              {detail && (
+                <Button
+                  variant="link"
+                  size="xs"
+                  className="h-auto p-0 text-xs"
+                  aria-expanded={expanded === key}
+                  onClick={() => setExpanded(expanded === key ? null : key)}
+                >
+                  {expanded === key ? "Hide" : detailLabel}
+                </Button>
+              )}
+              <span className="flex-1" />
+              <Button
+                variant="ghost"
+                size="xs"
+                aria-label={`Reject ${label}`}
+                disabled={busy}
+                onClick={() => decide.mutate({ item, accept: false })}
+              >
+                Reject
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                aria-label={`Edit ${label}`}
+                disabled={busy || stale}
+                onClick={() => startEditing(item)}
+              >
+                Edit
+              </Button>
+              <Button
+                size="xs"
+                aria-label={`Accept ${label}`}
+                disabled={busy || stale}
+                onClick={() => decide.mutate({ item, accept: true })}
+              >
+                Accept
+              </Button>
+            </div>
           </>
         )}
       </li>
@@ -482,11 +686,6 @@ function LiveSetup({
         {waiting > 1 && (
           <Button size="xs" disabled={busy} onClick={() => acceptAll.mutate()}>
             Accept all
-          </Button>
-        )}
-        {waiting > 0 && (
-          <Button size="xs" variant="outline" disabled={busy} onClick={onReview}>
-            Review and edit
           </Button>
         )}
         <Button
@@ -731,8 +930,7 @@ export function SetupProposalDialog({
           ) : (
             <>
               <Button variant="ghost" disabled={busy} onClick={() => dismiss.mutate()}>
-                {/* Dismissing the Lead's live setup ends it, as End setup does. */}
-                {isLiveSetup(proposal) ? "End setup" : "Dismiss"}
+                Dismiss
               </Button>
               <Button
                 disabled={busy || nothingChosen || blankEdit || replacedBy !== null}
