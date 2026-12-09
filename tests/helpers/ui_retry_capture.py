@@ -1,11 +1,12 @@
 """Record Playwright artifacts only on the test attempts whose failure is reported.
 
-pytest-playwright traces, films and screenshots every test, then deletes it all
-when the test passes. When pytest-rerunfailures will retry a failed attempt, the
-first attempt's artifacts are never needed: a failure there is retried, and the
-retry records its own. So the first attempt of a retryable test runs with
-``--tracing``, ``--video`` and ``--screenshot`` off, and every other attempt
-records as configured.
+With ``retain-on-failure`` and ``only-on-failure``, pytest-playwright traces,
+films and screenshots every test, then deletes it all when the test passes.
+When pytest-rerunfailures will retry a failed attempt, the first attempt's
+artifacts are never needed: a failure there is retried, and the retry records
+its own. So the first attempt of a retryable test runs with those options off,
+and every other attempt records as configured. An option set to ``on`` keeps
+every test's artifacts, so it stays on.
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ import pytest
 import pytest_rerunfailures
 
 CAPTURE_OPTIONS = ("tracing", "video", "screenshot")
+# The modes that keep a test's artifacts only when it fails.
+_FAILURE_ONLY_MODES = ("retain-on-failure", "only-on-failure")
 # pytest-rerunfailures' option dests, which are also its flaky marker's kwargs.
 _RERUN_FILTERS = ("only_rerun", "rerun_except")
 
@@ -65,7 +68,13 @@ def start_attempt(item: pytest.Item) -> None:
     if records_attempt(attempt, effective_reruns(item)):
         _apply(item.config, configured)
     else:
-        _apply(item.config, dict.fromkeys(configured, "off"))
+        _apply(
+            item.config,
+            {
+                name: "off" if value in _FAILURE_ONLY_MODES else value
+                for name, value in configured.items()
+            },
+        )
 
 
 def finish_attempt(config: pytest.Config) -> None:

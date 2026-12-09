@@ -22,10 +22,8 @@ _CAPTURE_ARGS = (
     "--screenshot=only-on-failure",
 )
 
-# Loads the E2E UI conftest and logs the capture options each attempt sees, one
-# JSON line per point: before the attempt starts (what the previous attempt or
-# test left behind), while the teardown report is made, and once the attempt
-# has finished.
+# Loads the E2E UI conftest and logs each attempt's capture options as JSON lines:
+# before it starts, while its teardown report is made, and once it has finished.
 _CONFTEST = """
 import json
 import os
@@ -245,6 +243,20 @@ def test_retried_tests_record_only_on_their_retries(
         "test_not_retried_by_its_condition": [_attempt(True)],
         "test_not_retried_by_its_marker": [_attempt(True)],
     }
+
+
+def test_an_option_set_to_on_still_records_a_first_attempt(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, attempts = _run_journeys(
+        pytester, monkeypatch, _JOURNEYS, "-p", "pytest_rerunfailures", "--reruns=1", "--video=on"
+    )
+
+    # --video=on keeps every test's video, so only the failure-only options turn off.
+    assert _outcomes(result) == {"passed": 4, "rerun": 3}
+    first, retry = attempts["test_retried_by_the_command_line"]
+    assert (first["setup"], first["record_video_dir"]) == (["off", "on", "off"], True)
+    assert retry["setup"] == ["retain-on-failure", "on", "only-on-failure"]
 
 
 def test_setup_and_teardown_failures_are_retried_and_restore_the_options(

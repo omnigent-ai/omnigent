@@ -96,11 +96,12 @@ def test_closed_by_the_test(context):
     "errors",
     [
         {"first": "first page is gone"},
+        {"context": "context is gone"},
         {"first": "first page is gone", "context": "context is gone"},
         {"first": "first page is gone", "close": "close failed"},
         {"close": "close failed"},
     ],
-    ids=["page", "page-and-context", "page-and-close", "close"],
+    ids=["page", "context", "page-and-context", "page-and-close", "close"],
 )
 def test_a_cleanup_step_fails(browser, new_context, errors):
     browser.errors = errors
@@ -144,7 +145,7 @@ def test_contexts_unroute_before_they_close(
 
     # A cleanup error surfaces in its own test's teardown, after every target
     # was unrouted and the context still closed; only the first error is raised.
-    result.assert_outcomes(passed=7, errors=4)
+    result.assert_outcomes(passed=8, errors=5)
     page_error = 'failed on teardown with "RuntimeError: first page is gone"'
     teardown_errors = {
         case.get("name"): error.get("message")
@@ -153,6 +154,9 @@ def test_contexts_unroute_before_they_close(
     }
     assert teardown_errors == {
         "test_a_cleanup_step_fails[chromium-page]": page_error,
+        "test_a_cleanup_step_fails[chromium-context]": (
+            'failed on teardown with "RuntimeError: context is gone"'
+        ),
         "test_a_cleanup_step_fails[chromium-page-and-context]": page_error,
         "test_a_cleanup_step_fails[chromium-page-and-close]": page_error,
         "test_a_cleanup_step_fails[chromium-close]": (
@@ -168,7 +172,7 @@ def test_contexts_unroute_before_they_close(
         "test_closed_by_the_test[chromium]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE, "body"],
         **{
             f"test_a_cleanup_step_fails[chromium-{case}]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE]
-            for case in ("page", "page-and-context", "page-and-close", "close")
+            for case in ("page", "context", "page-and-context", "page-and-close", "close")
         },
         "test_a_context_the_test_opens_itself_is_left_alone[chromium]": ["context.close"],
     }
