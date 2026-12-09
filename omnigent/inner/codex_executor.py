@@ -1145,7 +1145,8 @@ def populate_codex_skills_from_bundle(
     :param source_codex_home: When set, the resolved host Codex home to read
         skills from instead of ``~/.codex``. The native launch passes the
         ``$CODEX_HOME``-resolved home so the seeded skills match what the CLI
-        loads; the wrapped executor omits it and keeps ``~/.codex``.
+        loads; the wrapped Codex executor omits it and keeps ``~/.codex``,
+        and a CLI with its own home (genie) passes that home.
     :param include_host_skills: Include host Codex and shared skills. Brokered
         gateway sessions use only bundle skills.
     :returns: None.
@@ -3527,16 +3528,20 @@ class _CodexAppServerSession:
                 exc,
             )
         brokered_gateway = self._env.get(BROKERED_CODEX_ENV) == "1"
+        # Subscription sessions bridge host auth and provider config into the
+        # temp home. Brokered sessions use only generated provider config.
+        config_source = _codex_home_config_source_from_env(self._home_env_var, self._home_dir_name)
         populate_codex_skills_from_bundle(
             self._codex_home_dir,
             self._bundle_dir,
             self._skills_filter,
             copy_skills=True,
+            # A CLI with its own home (genie) loads skills from it, not ~/.codex.
+            source_codex_home=(
+                config_source if self._home_env_var != _DEFAULT_HOME_ENV_VAR else None
+            ),
             include_host_skills=not brokered_gateway,
         )
-        # Subscription sessions bridge host auth and provider config into the
-        # temp home. Brokered sessions use only generated provider config.
-        config_source = _codex_home_config_source_from_env(self._home_env_var, self._home_dir_name)
         # When the runner advertises a subagent-routing endpoint, the user's
         # hooks.json is merged into a generated file registering the routing
         # hooks instead of being symlinked in untouched. Only an auto-harness
