@@ -9554,7 +9554,7 @@ async def _execute_os_env_tool(
             result = await read_for_agent(
                 os_env,
                 {"path": "", **args},
-                pdf=agent_spec is not None
+                media=agent_spec is not None
                 and _effective_harness_name(agent_spec, effective_harness) == "claude-sdk",
             )
         elif tool_name == SysOsWriteTool.name():

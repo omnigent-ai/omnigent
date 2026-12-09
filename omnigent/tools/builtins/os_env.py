@@ -218,7 +218,9 @@ class SysOsReadTool(_OSEnvBackedTool):
     @classmethod
     def description(cls) -> str:
         """:returns: Description shown to the LLM."""
-        return "Read a text file, or (claude-sdk only) a PDF as page text plus images."
+        return (
+            "Read a text file, or (claude-sdk only) an image, or a PDF as page text plus images."
+        )
 
     @classmethod
     def get_schema(cls) -> dict[str, Any]:
@@ -246,12 +248,13 @@ class SysOsReadTool(_OSEnvBackedTool):
 
 
 async def read_for_agent(
-    os_env: OSEnvironment, args: Mapping[str, Any], *, pdf: bool = False
+    os_env: OSEnvironment, args: Mapping[str, Any], *, media: bool = False
 ) -> dict[str, Any]:
     """Run ``sys_os_read``; shared by the tool and the runner dispatch.
 
-    :param pdf: Render PDFs as page text plus images (claude-sdk only).
-    :returns: The read OpResult, or a text + image envelope for a PDF.
+    :param media: Return PDFs as page text plus images, and images resized for
+        the model (claude-sdk only).
+    :returns: The read OpResult, or a text + image envelope for a PDF or image.
     """
     result = dict(
         await os_env.read(
@@ -263,13 +266,15 @@ async def read_for_agent(
             # forwarded to os_env.read for validation rather than silently
             # replaced with the default.
             limit=(lv if (lv := args.get("limit")) is not None else _DEFAULT_READ_LIMIT),
-            pdf=pdf,
+            media=media,
             # Models sometimes send a single page as a number.
             pages=str(pages) if type(pages := args.get("pages")) is int else pages,
         )
     )
     if isinstance(result.get("pages"), list):
         return _pdf_pages_envelope(result)
+    if "image_base64" in result:
+        return _image_envelope(result)
     return result
 
 
@@ -285,6 +290,19 @@ def _pdf_pages_envelope(result: dict[str, Any]) -> dict[str, Any]:
         blocks.append(
             {"type": "image", "mimeType": page["media_type"], "data": page["image_base64"]}
         )
+    return cast(dict[str, Any], json.loads(encode_mcp_image_result(blocks, is_error=False)))
+
+
+def _image_envelope(result: dict[str, Any]) -> dict[str, Any]:
+    """Wrap ``read_image`` output as the MCP text + image envelope."""
+    summary = {
+        key: result[key]
+        for key in ("path", "media_type", "width", "height", "original_width", "original_height")
+    }
+    blocks: list[JsonObject] = [
+        {"type": "text", "text": json.dumps(summary)},
+        {"type": "image", "mimeType": result["media_type"], "data": result["image_base64"]},
+    ]
     return cast(dict[str, Any], json.loads(encode_mcp_image_result(blocks, is_error=False)))
 
 

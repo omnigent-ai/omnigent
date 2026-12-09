@@ -86,10 +86,8 @@ def native_image_payload(data: str, media_type: str) -> str | None:
         return None
     from PIL import Image
 
-    from omnigent.runtime.content_resolver import (
-        IMAGE_MAX_DECODED_PIXELS,
-        MAX_IMAGE_UPLOAD_BYTES,
-    )
+    from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+    from omnigent.util.image_limits import IMAGE_MAX_DECODED_PIXELS
 
     if len(canonical) // 4 * 3 > MAX_IMAGE_UPLOAD_BYTES:
         return None

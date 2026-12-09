@@ -1277,11 +1277,10 @@ def test_compress_image_format_aware_pixel_cap() -> None:
     from PIL import Image
 
     from omnigent.runtime.content_resolver import (
-        IMAGE_MAX_DECODED_PIXELS,
-        IMAGE_MAX_SOURCE_PIXELS,
         ImageCompressionError,
         compress_image_attachment,
     )
+    from omnigent.util.image_limits import IMAGE_MAX_DECODED_PIXELS, IMAGE_MAX_SOURCE_PIXELS
 
     # ~36 MP: over the (PNG) decode cap but under the (JPEG) source cap.
     side = 6000
@@ -1359,10 +1358,10 @@ def test_compress_image_rejects_over_source_cap() -> None:
     from PIL import Image
 
     from omnigent.runtime.content_resolver import (
-        IMAGE_MAX_SOURCE_PIXELS,
         ImageCompressionError,
         compress_image_attachment,
     )
+    from omnigent.util.image_limits import IMAGE_MAX_SOURCE_PIXELS
 
     # A wide JPEG just over the source cap (kept under Pillow's ~89.5 MP bomb
     # threshold so building it doesn't warn).
@@ -1374,6 +1373,41 @@ def test_compress_image_rejects_over_source_cap() -> None:
 
     with pytest.raises(ImageCompressionError):
         compress_image_attachment(buffer.getvalue(), "image/jpeg")
+
+
+def test_compress_image_refuses_oversized_png_before_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A PNG over the decode cap is refused from its header, before getexif() decodes it."""
+    from io import BytesIO
+
+    from PIL import Image, ImageFile
+
+    from omnigent.runtime import content_resolver
+    from omnigent.runtime.content_resolver import (
+        ImageCompressionError,
+        compress_image_attachment,
+    )
+    from omnigent.util import image_limits
+
+    buffer = BytesIO()
+    Image.new("RGB", (20, 20)).save(buffer, format="PNG")
+    # Skip the already-small fast path so the image is probed.
+    monkeypatch.setattr(content_resolver, "IMAGE_MODEL_BUDGET_BYTES", 1)
+    monkeypatch.setattr(image_limits, "IMAGE_MAX_DECODED_PIXELS", 100)
+    decodes: list[object] = []
+    real_load = ImageFile.ImageFile.load
+
+    def _spy(self: ImageFile.ImageFile) -> object:
+        decodes.append(self)
+        return real_load(self)
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", _spy)
+
+    with pytest.raises(ImageCompressionError) as excinfo:
+        compress_image_attachment(buffer.getvalue(), "image/png")
+    assert decodes == []
+    assert str(excinfo.value) == image_limits.pixel_limit_message(20, 20)
 
 
 def test_compress_image_reports_source_dims_on_downscale() -> None:

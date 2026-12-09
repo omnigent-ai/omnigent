@@ -25,6 +25,11 @@ from omnigent.inner.native_attachments import (
     uses_filesystem_delivery,
 )
 from omnigent.stores import ArtifactStore, FileStore
+from omnigent.util.image_limits import (
+    IMAGE_MAX_DECODED_PIXELS,
+    exceeds_source_pixel_cap,
+    pixel_limit_message,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -174,24 +179,6 @@ IMAGE_MODEL_BUDGET_BYTES: int = 3_500_000
 # ~2048 px (OpenAI) anyway, so a larger edge is never seen by the model. 2048
 # keeps full model-visible detail with margin across providers.
 IMAGE_MAX_EDGE_PX: int = 2048
-
-# Decompression-bomb / memory guard on a format we must decode at full size
-# (PNG/WebP/GIF have no scale-decode). A decoded RGBA frame is 4 bytes/px, so
-# this caps that raw allocation (32 MP ≈ 128 MB). 32 MP still covers 8K
-# screenshots and ~24 MP camera photos.
-IMAGE_MAX_DECODED_PIXELS: int = 32 * 1024 * 1024
-
-# JPEG/MPO decode at a reduced DCT scale via Image.draft(), so a large source
-# never fully materializes — a higher source ceiling is safe (and welcome: phone
-# photos are large JPEGs). The actual decode is bounded by the post-draft check
-# against IMAGE_MAX_DECODED_PIXELS; this is a sanity limit on the declared
-# header. Kept under Pillow's own MAX_IMAGE_PIXELS (~89.5 MP) so opening a valid
-# large photo doesn't emit its "decompression bomb" warning into server logs.
-IMAGE_MAX_SOURCE_PIXELS: int = 80 * 1024 * 1024
-
-# Pillow formats whose decoder honours draft() scale-down (so the source cap,
-# not the decoded cap, applies). MPO is multi-picture JPEG.
-_DRAFTABLE_IMAGE_FORMATS: frozenset[str] = frozenset({"JPEG", "MPO"})
 
 # How many image uploads may hold their raw bytes in memory and
 # decode/re-encode concurrently. The heavy step is bounded per-op (read up to
@@ -393,22 +380,16 @@ def compress_image_attachment(
 
     try:
         with Image.open(BytesIO(content), formats=allowed_formats) as probe:
-            # Cheap header dimensions first — bail before walking frames
-            # (n_frames enumerates every GIF frame) or decoding. Draftable
-            # formats (JPEG) decode scaled-down so they get the higher source
-            # ceiling; others decode at full size, so cap the raw allocation.
+            # Cheap header dimensions first — bail before reading EXIF (which
+            # decodes a whole PNG), walking frames (n_frames enumerates every
+            # GIF frame) or decoding.
+            if exceeds_source_pixel_cap(probe):
+                raise ImageCompressionError(pixel_limit_message(probe.width, probe.height))
             probe_format = probe.format
             # Capture dimensions before draft scaling and transpose.
             source_size = (probe.width, probe.height)
             if probe.getexif().get(274) in {5, 6, 7, 8}:
                 source_size = (probe.height, probe.width)
-            max_source_px = (
-                IMAGE_MAX_SOURCE_PIXELS
-                if probe_format in _DRAFTABLE_IMAGE_FORMATS
-                else IMAGE_MAX_DECODED_PIXELS
-            )
-            if probe.width * probe.height > max_source_px:
-                raise ImageCompressionError("the image's dimensions are too large to process")
             n_frames = int(getattr(probe, "n_frames", 1))
         # True animation can't be re-encoded here and would be rejected by the
         # provider at turn time — reject cleanly now. MPO is multi-frame but not

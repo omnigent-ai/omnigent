@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import tracemalloc
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
@@ -41,6 +42,7 @@ from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
 )
+from tests.inner.test_os_env_image import make_image
 from tests.inner.test_os_env_pdf import make_pdf
 
 
@@ -517,31 +519,51 @@ def test_read_impl_nul_byte_file_classified_binary(tmp_path: Path) -> None:
 
 
 def test_read_impl_pdf_returns_pages_for_agent(tmp_path: Path) -> None:
-    result = _read_impl(make_pdf(tmp_path, ["Alpha"]), 1, None, pdf=True)
+    result = _read_impl(make_pdf(tmp_path, ["Alpha"]), 1, None, media=True)
 
     assert result["total_pages"] == 1
     assert result["pages"][0]["image_base64"]
 
 
-def test_read_impl_pdf_bytes_unchanged_for_filesystem_service(tmp_path: Path) -> None:
-    result = _read_impl(make_pdf(tmp_path, ["Alpha"]), 1, None, max_bytes=1_000_000, pdf=True)
+def test_read_impl_image_returns_image_for_agent(tmp_path: Path) -> None:
+    result = _read_impl(make_image(tmp_path, (4000, 3000)), 1, None, media=True)
+
+    assert result["media_type"] == "image/png"
+    assert (result["original_width"], result["original_height"]) == (4000, 3000)
+
+
+_MEDIA_FILES = [
+    pytest.param(lambda directory: make_pdf(directory, ["Alpha"]), id="pdf"),
+    pytest.param(lambda directory: make_image(directory, (4, 4)), id="image"),
+]
+
+
+@pytest.mark.parametrize("make_file", _MEDIA_FILES)
+def test_read_impl_media_bytes_unchanged_for_filesystem_service(
+    tmp_path: Path, make_file: Callable[[Path], Path]
+) -> None:
+    result = _read_impl(make_file(tmp_path), 1, None, max_bytes=1_000_000, media=True)
 
     assert result["encoding"] == "base64"
     assert "pages" not in result
+    assert "image_base64" not in result
 
 
 def test_read_impl_pages_on_text_file_errors(tmp_path: Path) -> None:
     path = tmp_path / "notes.txt"
     path.write_text("hello\n")
 
-    assert _read_impl(path, 1, None, pdf=True, pages="1") == {
+    assert _read_impl(path, 1, None, media=True, pages="1") == {
         "error": "pages applies only to PDF files"
     }
 
 
-def test_read_impl_pdf_descriptor_unless_requested(tmp_path: Path) -> None:
-    """ACP fs delegation reads without ``pdf`` and keeps the binary descriptor."""
-    result = _read_impl(make_pdf(tmp_path, ["Alpha"]), 1, None)
+@pytest.mark.parametrize("make_file", _MEDIA_FILES)
+def test_read_impl_media_descriptor_unless_requested(
+    tmp_path: Path, make_file: Callable[[Path], Path]
+) -> None:
+    """ACP fs delegation reads without ``media`` and keeps the binary descriptor."""
+    result = _read_impl(make_file(tmp_path), 1, None)
 
     assert result["encoding"] == "base64"
     assert result["content"] == ""
@@ -554,7 +576,7 @@ def test_caller_process_read_forwards_pages(tmp_path: Path) -> None:
     )
     assert os_env is not None
     try:
-        result = asyncio.run(os_env.read(str(path), pdf=True, pages="2"))
+        result = asyncio.run(os_env.read(str(path), media=True, pages="2"))
     finally:
         os_env.close()
 
