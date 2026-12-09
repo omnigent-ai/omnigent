@@ -252,7 +252,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                             and host.user_id == (caller.project.user_id or RESERVED_USER_LOCAL)
                             and host_is_live(host)
                         )
-                    if not host_online.get(effective_host, False):
+                    if not effective_host or not host_online.get(effective_host, False):
                         start_state["error"] = {
                             "code": "factory_role_agent_required",
                             "message": f"Connect a host to start the {item['name']}",
