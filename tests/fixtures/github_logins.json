@@ -1,0 +1,31 @@
+{
+  "accepted": [
+    "octo",
+    "o",
+    "mona-cat",
+    "mona-cat_octo",
+    "a1-b2-c3",
+    "OctoCat",
+    "monacat_ab12",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_bbbbbbbb"
+  ],
+  "rejected": [
+    "",
+    "-octo",
+    "octo-",
+    "mona--cat",
+    "mona_cat_octo",
+    "_octo",
+    "octo_",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_bbbbbbbb",
+    "octo cat",
+    "octö",
+    "octo/cat",
+    "<b>octo</b>",
+    "octo.cat",
+    "--user",
+    "octo\n"
+  ]
+}
