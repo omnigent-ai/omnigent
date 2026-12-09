@@ -69,6 +69,15 @@ class CodexElicitationRequest:
         return self.response_builder(result, self.method, self.codex_params)
 
     @property
+    def is_blocking(self) -> bool:
+        """
+        Return whether this request holds up its turn until answered.
+
+        :returns: ``False`` only when the request sets ``isBlocking: false``.
+        """
+        return self.codex_params.get("isBlocking") is not False
+
+    @property
     def interrupts_on_decline(self) -> bool:
         """
         Return whether declining this request should interrupt Codex.
@@ -78,7 +87,7 @@ class CodexElicitationRequest:
 
         :returns: ``False`` when the request sets ``isBlocking: false``.
         """
-        return self.codex_params.get("isBlocking") is not False
+        return self.is_blocking
 
 
 def parse_codex_elicitation_request(payload: dict[str, Any]) -> CodexElicitationRequest:

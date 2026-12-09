@@ -380,10 +380,25 @@ _APPROVAL_REQUEST = {
 }
 
 
+# An optional question (genie marks questions outside plan mode non-blocking).
+_NON_BLOCKING_QUESTION = {
+    "id": 11,
+    "method": "item/tool/requestUserInput",
+    "params": {
+        "threadId": "thread-1",
+        "turnId": "turn-1",
+        "itemId": "item-2",
+        "isBlocking": False,
+        "questions": [{"id": "0", "question": "Which option?", "options": [{"label": "A"}]}],
+    },
+}
+
+
 async def _run_turn_with_approval_request(
     ex: GenieExecutor,
+    request: dict[str, Any] = _APPROVAL_REQUEST,
 ) -> tuple[_CodexAppServerSession, AsyncMock]:
-    """Run one turn in which genie asks to approve a command; return the session."""
+    """Run one turn in which genie sends one request (by default, a command approval)."""
     session = _CodexAppServerSession(
         codex_path="/usr/bin/genie", cwd="/work", env={}, tool_executor=None
     )
@@ -397,7 +412,7 @@ async def _run_turn_with_approval_request(
     sent = AsyncMock()
     session._send_message = sent  # type: ignore[method-assign]
     session.interrupt_turn = AsyncMock(return_value=True)  # type: ignore[method-assign]
-    session._events.put_nowait(_APPROVAL_REQUEST)
+    session._events.put_nowait(request)
     session._events.put_nowait({"method": "turn/completed", "params": {"turn": {"id": "turn-1"}}})
     async for _event in session.run_turn(
         messages=[{"role": "user", "content": "make notes"}],
@@ -432,6 +447,27 @@ class TestApprovalRelay:
         interrupt = session.interrupt_turn
         assert isinstance(interrupt, AsyncMock)
         assert interrupt.await_count == (1 if interrupts else 0)
+
+    async def test_non_blocking_question_is_dismissed_without_waiting_on_the_ui(self) -> None:
+        ex = _genie_executor()
+        never_answered = asyncio.Event()
+
+        async def _ui(
+            _elicitation_id: str, _params: ElicitationRequestParams
+        ) -> ElicitationResult:
+            await never_answered.wait()
+            raise AssertionError("an optional question must not wait on its card")
+
+        ex._form_elicitation_handler = _ui
+        session, sent = await asyncio.wait_for(
+            _run_turn_with_approval_request(ex, _NON_BLOCKING_QUESTION), timeout=5
+        )
+
+        [response] = [c.args[0] for c in sent.await_args_list if c.args[0].get("id") == 11]
+        assert "result" in response
+        interrupt = session.interrupt_turn
+        assert isinstance(interrupt, AsyncMock)
+        interrupt.assert_not_awaited()
 
     async def test_approval_request_is_declined_without_a_ui(self) -> None:
         ex = _genie_executor()
