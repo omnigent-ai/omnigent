@@ -215,6 +215,12 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
       state.realPrHooks
         ? original.usePullRequestMergeOptions(...args)
         : { data: undefined, isPending: true, isError: false },
+    usePullRequestMergeCommitMessages: (
+      ...args: Parameters<typeof original.usePullRequestMergeCommitMessages>
+    ) =>
+      state.realPrHooks
+        ? original.usePullRequestMergeCommitMessages(...args)
+        : { data: undefined, isPending: true, isError: false },
     useMergePullRequest: (id: string) =>
       state.realPrHooks
         ? original.useMergePullRequest(id)
