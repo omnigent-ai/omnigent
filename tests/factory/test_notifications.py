@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import delete
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
@@ -24,9 +25,11 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
@@ -64,12 +67,18 @@ from omnigent.factory.ticket_store import (
     TicketEvent,
 )
 from omnigent.factory.tools import FactoryTools
+from omnigent.planes.api import TurnDeliveryRequest
+from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
+from omnigent.server.host_registry import HostRegistry
+from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
+from tests.factory._beta_helpers import FakeClock
 
 OWNER = "owner@example.com"
 EDITOR = "editor@example.com"
@@ -1362,6 +1371,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
     monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
     monkeypatch.setattr(notifications, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(notifications, "LEASE_POLL_SECONDS", 0.01)
     project = board.project()
     lead = board.lead(project)
     legacy_inflight = recovery == "router-legacy-inflight"
@@ -1753,13 +1763,12 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features, interval", [("", 30.0), ("factory_digest_writes", 5.0)])
+@pytest.mark.parametrize("features", ["", "factory_digest_writes"])
 async def test_background_recovery_reads_nothing_while_disabled(
     board: _Board,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     features: str,
-    interval: float,
 ) -> None:
     """A disabled background worker performs no SQL regardless of digest polling cadence."""
     from tests._helpers.statements import recorded_statements
@@ -1774,16 +1783,249 @@ async def test_background_recovery_reads_nothing_while_disabled(
         return await wait_for(awaitable, timeout)
 
     monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
+    project = board.project()
+    session = board.conversations.get_conversation(board.lead(project))
+    assert session is not None
     board.flags = resolve_feature_flags({FEATURES_ENV_VAR: features})
-    with recorded_statements(db_uri) as statements:
-        board.worker.start(turn_end_enabled=lambda: board.flags.enabled(Feature.FACTORY))
-        try:
+    board.worker.start(turn_end_enabled=lambda: board.flags.enabled(Feature.FACTORY))
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
             await wait_for(checked.wait(), 2)
-        finally:
-            await board.worker.stop()
-            board.factory.close()
-    assert statements == []
-    assert intervals == [interval]
+        assert statements == []
+        assert intervals == [60.0]
+        # The callback must survive starting disabled, then wake a newly elected owner.
+        board.flags = resolve_feature_flags({FEATURES_ENV_VAR: f"factory,{features}"})
+        checked.clear()
+        board.worker.wake()
+        await wait_for(checked.wait(), 5)
+        checked.clear()
+        await asyncio.to_thread(board.factory.turn_end, session, OWNER, "idle")
+        await wait_for(checked.wait(), 5)
+        board.flags = resolve_feature_flags({FEATURES_ENV_VAR: ""})
+        checked.clear()
+        with recorded_statements(engines=[sa.Engine]) as off_again:
+            board.worker.wake()
+            await wait_for(checked.wait(), 5)
+            await asyncio.to_thread(board.factory.turn_end, session, OWNER, "idle")
+        assert off_again == []
+        assert board.worker._lease_until == 0
+    finally:
+        await board.worker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digests, scans", [(False, 5), (True, 7)])
+@pytest.mark.parametrize("state", ["holder", "loser", "off", "not-ready", "unavailable"])
+async def test_outbox_election_statement_budget(
+    board: _Board,
+    db_uri: str,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+    digests: bool,
+    scans: int,
+    state: str,
+) -> None:
+    # Real engines catch hidden loser/off reads and preserve delivery when beta cannot open.
+    clock = FakeClock()
+    ready = state != "not-ready"
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: ready,
+    )
+    beta = SqlAlchemyBetaFactoryStore(
+        db_uri,
+        gate=lambda _: True,
+        clock=clock,
+        engine_factory=(
+            lambda _: sa.create_engine(f"sqlite:///{tmp_path / 'missing' / 'beta.db'}")
+        )
+        if state == "unavailable"
+        else None,
+    )
+    runtime._stores["beta"] = beta
+    worker = FactoryNotifications(
+        runtime, board.sent, monotonic=clock, batch_writes_enabled=lambda: digests
+    )
+    worker._enabled = lambda: state != "off"
+    try:
+        # Prime the idle reader outside the budget, including dialect/connection setup.
+        runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
+        if state in {"holder", "loser"}:
+            beta.acquire_lease(
+                notifications.OUTBOX_LEASE,
+                worker._holder if state == "holder" else "another-owner",
+                120,
+            )
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            await worker._run_owned_pass()
+        queries = [s for s in statements if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
+        outbox = [s for s in queries if "project_ticket_events" in s]
+        lease = [s for s in queries if "beta_factory_queue" in s]
+        assert len(outbox) == (0 if state in {"off", "loser"} else scans)
+        assert len(lease) == {"holder": 2, "loser": 1}.get(state, 0)
+        assert len(queries) == len(outbox) + len(lease)
+        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == int(
+            db_uri.startswith("sqlite") and state in {"holder", "loser"}
+        )
+        if state == "off":
+            assert statements == []
+            assert worker._lease_until == 0
+        if state == "loser":
+            clock.now += 59
+            with recorded_statements(engines=[sa.Engine]) as backoff:
+                for _ in range(3):
+                    await worker._run_owned_pass()
+            assert backoff == []
+            clock.now += 1
+            with recorded_statements(engines=[sa.Engine]) as election:
+                await worker._run_owned_pass()
+            assert sum("beta_factory_queue" in s for s in election) == 1
+            assert not any("project_ticket_events" in s for s in election)
+        if state in {"not-ready", "unavailable"}:
+            assert worker._legacy_polling
+            await worker._run_owned_pass()
+            assert (
+                sum(
+                    record.name == notifications.__name__
+                    and record.levelno == logging.WARNING
+                    and "using legacy polling" in record.getMessage()
+                    for record in caplog.records
+                )
+                == 1
+            )
+    finally:
+        runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digests", [False, True])
+async def test_unavailable_beta_preserves_retry_cadence_after_a_scan_error(
+    board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, digests: bool
+) -> None:
+    # Simultaneous storage failures must retain the legacy retry budget, even with digests.
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: False,
+    )
+    runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
+    engine = get_or_create_engine(db_uri)
+    checked = asyncio.Event()
+    intervals = []
+
+    def unavailable_outbox(cursor, statement, parameters, context):
+        if "project_ticket_events" in statement:
+            cursor.execute("SELECT * FROM unavailable_notification_outbox")
+
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await asyncio.wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(
+        notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait}))
+    )
+    worker = FactoryNotifications(runtime, board.sent, batch_writes_enabled=lambda: digests)
+    sa.event.listen(engine, "do_execute", unavailable_outbox)
+    try:
+        worker.start(turn_end_enabled=lambda: True)
+        await asyncio.wait_for(checked.wait(), 5)
+        assert intervals == [30.0]
+    finally:
+        await worker.stop()
+        sa.event.remove(engine, "do_execute", unavailable_outbox)
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_outbox_lease_race_and_live_off_handover(board: _Board, db_uri: str) -> None:
+    # Competing real transactions and expired ownership expose dialect-specific election bugs.
+    clock = FakeClock()
+    runtimes = [
+        FactoryRuntime(
+            db_uri, enabled_for=lambda _: True, access_provider=SqlProjectShareProvider(db_uri)
+        )
+        for _ in range(2)
+    ]
+    workers = []
+    enabled = [True, True]
+    for index, runtime in enumerate(runtimes):
+        runtime._stores["beta"] = SqlAlchemyBetaFactoryStore(
+            db_uri, gate=lambda _: True, clock=clock
+        )
+        runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
+        worker = FactoryNotifications(runtime, board.sent, monotonic=clock)
+        worker._enabled = lambda index=index: enabled[index]
+        workers.append(worker)
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            await asyncio.gather(*(w._run_owned_pass() for w in workers))
+        assert sum("project_ticket_events" in s for s in statements) == 5
+        owner = next(i for i, w in enumerate(workers) if w._lease_until > clock())
+        successor = 1 - owner
+        enabled[owner] = False
+        with recorded_statements(engines=[sa.Engine]) as off:
+            await workers[owner]._run_owned_pass()
+        assert off == [] and workers[owner]._lease_until == 0
+        clock.now += 121
+        await workers[successor]._run_owned_pass()
+        assert workers[successor]._lease_until > clock()
+        runtimes[owner].beta.release_lease(notifications.OUTBOX_LEASE, workers[owner]._holder)
+        enabled[owner] = True
+        with recorded_statements(engines=[sa.Engine]) as retry:
+            await workers[owner]._run_owned_pass()
+        assert not any("project_ticket_events" in s for s in retry)
+        assert workers[owner]._lease_until == 0
+    finally:
+        for runtime in runtimes:
+            runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_leased_and_legacy_scanners_share_durable_delivery_ids(board: _Board) -> None:
+    # Mixed versions may overlap after claiming; real saved inputs must deduplicate the turn.
+    project = board.project()
+    lead = board.conversations.create_conversation(
+        project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="outbox-runner"
+    ).id
+    board.conversations.set_labels(lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead)
+    board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "@Lead please investigate")
+    inputs = ManagedStartupInputs(board.conversations, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(host_sharded=True, feature_flags=board.flags, tunnel_registry={})
+    )
+    delivery = InProcessTurnDelivery(app, inputs)
+
+    async def deliver(session, text, *, actor, stable_id, automatic):
+        result = await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=session.project_id,
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+            ),
+        )
+        return True if result else result
+
+    current = FactoryNotifications(board.factory, deliver)
+    legacy = FactoryNotifications(board.factory, deliver)
+    try:
+        await asyncio.gather(current._run_owned_pass(), legacy.run_pass())
+        await legacy.run_pass()
+        pending = board.conversations.list_pending_inputs(lead)
+        assert len(pending) == 1
+        assert "please investigate" in str(pending[0].data)
+    finally:
+        await inputs.shutdown()
 
 
 @pytest.mark.asyncio

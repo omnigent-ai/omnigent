@@ -32,6 +32,7 @@ import contextlib
 import hashlib
 import logging
 import time
+import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -42,7 +43,7 @@ from typing import TYPE_CHECKING, Protocol
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.account_authority import account_authority_scope
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import (
     EnvelopeCipherUnavailableError,
     EnvelopeDecodeError,
@@ -112,6 +113,9 @@ RETRY_SECONDS = 30.0
 RETRY_MAX_SECONDS = 300.0
 POLL_SECONDS = 30.0
 DIGEST_POLL_SECONDS = 5.0
+LEASE_POLL_SECONDS = 60.0
+LEASE_SECONDS = 120
+OUTBOX_LEASE = "factory-notifications"
 # Fixed rollout boundary, 2026-12-04 07:15 UTC; never derived from server startup.
 LEGACY_DIGEST_CUTOFF = 1796368500
 NO_ROUTER_MAX_AGE_SECONDS = 24 * 3600
@@ -268,12 +272,18 @@ class FactoryNotifications:
             owner_account_scope
         ),
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
     ) -> None:
         self._runtime = runtime
         self._deliver = deliver
         self._owner_scope = owner_scope
         self._clock = clock
+        self._monotonic = monotonic
+        self._holder = uuid.uuid4().hex
+        self._lease_until = 0.0
+        self._election_at = 0.0
+        self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
         self._cursor: str | None = None
         self._lane_cursors: dict[int, str | None] = {}
@@ -296,7 +306,14 @@ class FactoryNotifications:
         self._loop = asyncio.get_running_loop()
         self._stops = [
             self._runtime.on_ticket_events(lambda _change: self.wake()),
-            self._runtime.on_turn_end(lambda _end: self.wake(), enabled=turn_end_enabled),
+            self._runtime.on_turn_end(
+                lambda _end: self.wake(),
+                enabled=lambda: True,
+                eligible=lambda: (
+                    (self._legacy_polling or self._monotonic() < self._lease_until)
+                    and self._enabled()
+                ),
+            ),
         ]
         self._task = asyncio.create_task(self._run(), name="factory-notifications")
 
@@ -323,16 +340,72 @@ class FactoryNotifications:
 
     async def _run(self) -> None:
         while True:
-            interval = POLL_SECONDS
+            interval = LEASE_POLL_SECONDS
             try:
-                await self.run_pass()
-                if await asyncio.to_thread(self._batch_writes_enabled):
-                    interval = DIGEST_POLL_SECONDS
+                await self._run_owned_pass()
+                if self._legacy_polling:
+                    interval = (
+                        DIGEST_POLL_SECONDS
+                        if await asyncio.to_thread(self._batch_writes_enabled)
+                        else POLL_SECONDS
+                    )
             except Exception:
+                if self._legacy_polling:
+                    interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), interval)
             self._wake.clear()
+
+    def _set_legacy_polling(self, enabled: bool) -> None:
+        if self._legacy_polling == enabled:
+            return
+        self._legacy_polling = enabled
+        if enabled:
+            _logger.warning("Notification lease unavailable; using legacy polling")
+        else:
+            _logger.info("Stopped legacy polling for Factory notifications")
+
+    def _take_lease(self) -> bool:
+        """Elect one scanner, retaining legacy polling if beta storage is unavailable."""
+        self._lease_until = 0.0
+        started = self._monotonic()
+        try:
+            if not self._runtime.beta_ready():
+                self._set_legacy_polling(True)
+                return True
+            with workspace_scope(DEFAULT_WORKSPACE_ID):
+                saved = self._runtime.beta.acquire_lease(OUTBOX_LEASE, self._holder, LEASE_SECONDS)
+        except Exception:
+            if not self._legacy_polling:
+                _logger.warning(
+                    "Notification lease unavailable; using legacy polling", exc_info=True
+                )
+            self._legacy_polling = True
+            return True
+        self._set_legacy_polling(False)
+        if saved is None:
+            self._election_at = self._monotonic() + LEASE_POLL_SECONDS
+            return False
+        self._election_at = 0.0
+        self._lease_until = started + LEASE_SECONDS
+        return True
+
+    async def _background_open(self) -> bool:
+        if await asyncio.to_thread(self._enabled):
+            return True
+        # Let the database lease expire, without issuing a write while disabled.
+        self._lease_until = self._election_at = 0.0
+        self._set_legacy_polling(False)
+        return False
+
+    async def _run_owned_pass(self) -> bool:
+        """Run a background pass only after election, with read-free loser backoff."""
+        if not await self._background_open() or self._monotonic() < self._election_at:
+            return False
+        if not await asyncio.to_thread(self._take_lease):
+            return False
+        return await self.run_pass()
 
     async def run_pass(self) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
@@ -343,8 +416,13 @@ class FactoryNotifications:
         exhausted: set[int] = set()
         self._attempted_batches.clear()
         for _ in range(PAGES_PER_PASS):
-            if not await asyncio.to_thread(self._enabled):
+            if not await self._background_open():
                 return False
+            if self._lease_until and self._monotonic() >= self._lease_until:
+                if not await asyncio.to_thread(self._take_lease):
+                    return False
+                if not await self._background_open():
+                    return False
             available = [
                 (self._next_lane + offset) % len(_LANES)
                 for offset in range(len(_LANES))
