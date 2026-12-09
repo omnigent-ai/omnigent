@@ -742,7 +742,8 @@ the header menu), and each place is a separate entry point.
   Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
   board controls row, or choose **New ticket**. The same row holds view navigation
   and the **All tickets**, **Needs you**, **Needs input** and **Yours** filters;
-  **All tickets** clears the needs and Yours filters.
+  **All tickets** clears the needs and Yours filters. The chosen view's chip takes
+  the brand accent, and **Yours** shows the viewer's initials.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
