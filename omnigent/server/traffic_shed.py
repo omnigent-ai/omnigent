@@ -1,0 +1,312 @@
+"""Shed whole classes of traffic, lowest priority first, during an incident.
+
+Every ``/v1/`` request and WebSocket falls into one class, highest priority first:
+
+1. ``control``: runner and host tunnels, and any request from a runner, host or
+   harness process (transcript events, policy and elicitation hooks).
+2. ``interactive_write``: writes from people's clients (web, desktop, mobile,
+   CLI), such as messages, session creation and approvals.
+3. ``interactive_read``: reads from people's clients.
+4. ``automated``: SDKs, scripts, Slack and clients that don't identify themselves.
+5. ``background``: searches and child-session tree reads from people's clients.
+
+A request in a shed class is answered before authentication or any route work:
+HTTP gets ``429`` with ``Retry-After`` and
+``{"error": {"code": "load_shed", "message": ..., "limit": {"name": <class>,
+"scope": "class", "retry_after_s": N}}}``; a WebSocket is accepted and closed
+with ``1013`` and the JSON reason ``{"code":"load_shed","limit":<class>,
+"retry_after_s":N}``. The client surface comes from self-reported headers, so
+this is an availability tool, not access control.
+
+Nothing is shed unless configured. In the server config::
+
+    traffic_shed:
+      classes: [background]         # shed from startup
+      override_file: /path/to/shed  # optional: one class per line, re-read on change
+      retry_after_s: 30
+
+An operator can shed at runtime by writing class names to the override file
+(checked at most once a second) and stop by emptying it. Embedders may instead
+pass ``create_app(traffic_shed=...)`` a :class:`TrafficShedPolicy` or a zero-arg
+callable returning one; a callable is read on every request, so keep it cheap.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from starlette._utils import get_route_path
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from omnigent.debug_logging import debug_event
+from omnigent.telemetry.surface import resolve_client_surface
+
+_logger = logging.getLogger(__name__)
+
+#: Server config key holding the load-shedding block.
+TRAFFIC_SHED_CONFIG_KEY = "traffic_shed"
+
+#: Traffic classes, highest priority first.
+TRAFFIC_CLASSES: tuple[str, ...] = (
+    "control",
+    "interactive_write",
+    "interactive_read",
+    "automated",
+    "background",
+)
+
+WS_CLOSE_TRY_AGAIN_LATER = 1013
+DEFAULT_RETRY_AFTER_S = 30
+_MAX_RETRY_AFTER_S = 3600
+# Seconds between checks of an override file, and between shed log lines per class.
+_OVERRIDE_CHECK_INTERVAL_S = 1.0
+_LOG_INTERVAL_S = 10.0
+
+_EXEMPT_PATHS = frozenset({"/v1/info"})
+_TUNNEL_PATH = re.compile(r"/v1/(?:hosts|runners)/[^/]+/tunnel")
+_CHILD_SESSIONS_PATH = re.compile(r"/v1/sessions/[^/]+/child_sessions")
+_COMPONENT_SURFACES = frozenset({"runner", "host", "harness"})
+_PEOPLE_SURFACES = frozenset({"web", "desktop", "ios", "android", "mobile", "cli"})
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _client_headers(scope: Scope) -> dict[str, str]:
+    """The two headers the client-surface classifier reads, lower-cased."""
+    headers: dict[str, str] = {}
+    for name, value in scope.get("headers") or ():
+        if name in (b"user-agent", b"x-omnigent-client"):
+            headers[name.decode("latin-1")] = value.decode("latin-1")
+    return headers
+
+
+def traffic_class(scope: Scope) -> str | None:
+    """Return the traffic class of an HTTP or WebSocket scope.
+
+    :param scope: ASGI scope of the request.
+    :returns: One of :data:`TRAFFIC_CLASSES`, or ``None`` for requests that are
+        never shed (anything outside ``/v1/``, and ``/v1/info``).
+    """
+    path = get_route_path(scope)
+    if not path.startswith("/v1/") or path in _EXEMPT_PATHS:
+        return None
+    if scope["type"] == "websocket" and _TUNNEL_PATH.fullmatch(path):
+        return "control"
+    surface = resolve_client_surface(_client_headers(scope))
+    if surface in _COMPONENT_SURFACES:
+        return "control"
+    if surface not in _PEOPLE_SURFACES:
+        return "automated"
+    if scope["type"] == "http" and scope.get("method", "GET") not in _READ_METHODS:
+        return "interactive_write"
+    if (path == "/v1/sessions" and b"search_query=" in scope.get("query_string", b"")) or (
+        _CHILD_SESSIONS_PATH.fullmatch(path)
+    ):
+        return "background"
+    return "interactive_read"
+
+
+@dataclass(frozen=True)
+class TrafficShedPolicy:
+    """Which traffic classes to shed, and how long shed clients should wait.
+
+    :param classes: Class names from :data:`TRAFFIC_CLASSES` to shed, e.g.
+        ``frozenset({"background", "automated"})``.
+    :param retry_after_s: ``Retry-After`` seconds sent with a shed response.
+    """
+
+    classes: frozenset[str] = frozenset()
+    retry_after_s: int = DEFAULT_RETRY_AFTER_S
+
+    def __post_init__(self) -> None:
+        unknown = sorted(self.classes - set(TRAFFIC_CLASSES))
+        if unknown:
+            raise ValueError(f"unknown traffic class(es) {unknown}; expected {TRAFFIC_CLASSES}")
+        if not 1 <= self.retry_after_s <= _MAX_RETRY_AFTER_S:
+            raise ValueError(f"retry_after_s must be between 1 and {_MAX_RETRY_AFTER_S}")
+
+
+NO_SHEDDING = TrafficShedPolicy()
+
+TrafficShedSource = TrafficShedPolicy | Callable[[], TrafficShedPolicy]
+
+
+class _OverrideFileSource:
+    """Static classes plus the classes named in an operator-edited file.
+
+    The file holds one class per line (``#`` starts a comment). It is checked at
+    most once per :data:`_OVERRIDE_CHECK_INTERVAL_S` and re-read only when its
+    modification time changes; a missing file sheds only the static classes.
+    """
+
+    def __init__(self, base: TrafficShedPolicy, path: Path) -> None:
+        self._base = base
+        self._path = path
+        self._policy = base
+        self._mtime_ns: int | None = None
+        self._next_check = 0.0
+
+    def __call__(self) -> TrafficShedPolicy:
+        now = time.monotonic()
+        if now < self._next_check:
+            return self._policy
+        self._next_check = now + _OVERRIDE_CHECK_INTERVAL_S
+        try:
+            mtime_ns = self._path.stat().st_mtime_ns
+        except FileNotFoundError:
+            self._mtime_ns = None
+            self._policy = self._base
+            return self._policy
+        except OSError:
+            _logger.warning("traffic shed override file unreadable: %s", self._path, exc_info=True)
+            return self._policy
+        if mtime_ns != self._mtime_ns:
+            self._mtime_ns = mtime_ns
+            self._policy = self._read()
+        return self._policy
+
+    def _read(self) -> TrafficShedPolicy:
+        try:
+            text = self._path.read_text(encoding="utf-8")
+        except OSError:
+            _logger.warning("traffic shed override file unreadable: %s", self._path, exc_info=True)
+            return self._policy
+        named = {line.split("#", 1)[0].strip().lower() for line in text.splitlines()}
+        named.discard("")
+        unknown = sorted(named - set(TRAFFIC_CLASSES))
+        if unknown:
+            _logger.warning(
+                "traffic shed override file %s names unknown classes %s; ignoring them",
+                self._path,
+                unknown,
+            )
+        classes = self._base.classes | (named & set(TRAFFIC_CLASSES))
+        _logger.log(
+            logging.WARNING if classes else logging.INFO,
+            "Traffic shedding now: %s",
+            sorted(classes) or "nothing",
+            extra=debug_event("traffic_shed_changed", classes=",".join(sorted(classes))),
+        )
+        return TrafficShedPolicy(
+            classes=frozenset(classes), retry_after_s=self._base.retry_after_s
+        )
+
+
+def traffic_shed_from_config(config: Mapping[str, Any]) -> TrafficShedSource | None:
+    """Parse ``traffic_shed`` from a server config.
+
+    :param config: The whole server config mapping.
+    :returns: ``None`` when the block is absent (nothing is installed), else the
+        static policy or, with ``override_file``, a callable source.
+    :raises ValueError: If the block is malformed or names an unknown class.
+    """
+    section = config.get(TRAFFIC_SHED_CONFIG_KEY)
+    if section is None:
+        return None
+    if not isinstance(section, Mapping):
+        raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY} must be a mapping")
+    raw_classes = section.get("classes") or []
+    if not isinstance(raw_classes, list) or not all(isinstance(c, str) for c in raw_classes):
+        raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY}.classes must be a list of class names")
+    retry_after = section.get("retry_after_s", DEFAULT_RETRY_AFTER_S)
+    if isinstance(retry_after, bool) or not isinstance(retry_after, int):
+        raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY}.retry_after_s must be a whole number")
+    policy = TrafficShedPolicy(
+        classes=frozenset(c.strip().lower() for c in raw_classes), retry_after_s=retry_after
+    )
+    override_file = section.get("override_file")
+    if override_file is None:
+        return policy
+    if not isinstance(override_file, str) or not override_file.strip():
+        raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY}.override_file must be a path")
+    return _OverrideFileSource(policy, Path(override_file).expanduser())
+
+
+class TrafficShedMiddleware:
+    """Answer requests in shed traffic classes before any other work.
+
+    :param app: Downstream ASGI app.
+    :param source: The policy, or a callable read on every request.
+    """
+
+    def __init__(self, app: ASGIApp, source: TrafficShedSource) -> None:
+        self._app = app
+        self._source = source
+        self._shed_since_log: dict[str, int] = {}
+        self._last_log: dict[str, float] = {}
+
+    def _policy(self) -> TrafficShedPolicy:
+        if not callable(self._source):
+            return self._source
+        try:
+            return self._source()
+        except Exception:  # a broken source must not shed anything
+            _logger.warning("traffic shed source failed; not shedding", exc_info=True)
+            return NO_SHEDDING
+
+    def _note_shed(self, traffic: str) -> None:
+        self._shed_since_log[traffic] = self._shed_since_log.get(traffic, 0) + 1
+        now = time.monotonic()
+        if now - self._last_log.get(traffic, -_LOG_INTERVAL_S) < _LOG_INTERVAL_S:
+            return
+        count = self._shed_since_log.pop(traffic)
+        self._last_log[traffic] = now
+        _logger.warning(
+            "Shed %d %s request(s) since the last report",
+            count,
+            traffic,
+            extra=debug_event("traffic_shed", traffic_class=traffic, count=count),
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self._app(scope, receive, send)
+            return
+        policy = self._policy()
+        traffic = traffic_class(scope) if policy.classes else None
+        if traffic is None or traffic not in policy.classes:
+            await self._app(scope, receive, send)
+            return
+        self._note_shed(traffic)
+        retry_after = policy.retry_after_s
+        if scope["type"] == "websocket":
+            await receive()  # websocket.connect
+            await send({"type": "websocket.accept"})
+            reason = json.dumps(
+                {"code": "load_shed", "limit": traffic, "retry_after_s": retry_after},
+                separators=(",", ":"),
+            )
+            await send(
+                {"type": "websocket.close", "code": WS_CLOSE_TRY_AGAIN_LATER, "reason": reason}
+            )
+            return
+        body = json.dumps(
+            {
+                "error": {
+                    "code": "load_shed",
+                    "message": (
+                        f"The server is shedding {traffic} traffic to stay available; "
+                        f"retry in {retry_after} s."
+                    ),
+                    "limit": {"name": traffic, "scope": "class", "retry_after_s": retry_after},
+                }
+            }
+        ).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 429,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                    (b"retry-after", str(retry_after).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
