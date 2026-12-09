@@ -4121,7 +4121,12 @@ def test_databricks_setup_recovers_from_malformed_profile(
     assert "databricks-gemini-broken" not in _config_yaml(isolated_config).get("providers", {})
 
 
-def _drive_copilot_menu(monkeypatch, picks: list[str], prompts: list[str] | None = None):
+def _drive_copilot_menu(
+    monkeypatch,
+    picks: list[str],
+    prompts: list[str] | None = None,
+    profiles: list[str] | None = None,
+):
     """Run ``_manage_copilot_harness`` with scripted menu picks and text prompts.
 
     :param picks: Row labels (prefix match) to choose, in order; the loop exits
@@ -4152,7 +4157,8 @@ def _drive_copilot_menu(monkeypatch, picks: list[str], prompts: list[str] | None
         "omnigent.onboarding.databricks_config.databricks_sdk_installed", lambda: True
     )
     monkeypatch.setattr(
-        "omnigent.onboarding.databricks_config.list_databricks_profiles", lambda: ["ws", "other"]
+        "omnigent.onboarding.databricks_config.list_databricks_profiles",
+        lambda: profiles or ["ws", "other"],
     )
     for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(var, raising=False)
@@ -4281,3 +4287,62 @@ def test_overview_copilot_row_reports_selected_databricks_backend(
     names = _overview_row_names(options, selectable)
     row = Text.from_markup(options[names.index("Copilot")]).plain
     assert "Databricks" in row and "ws" in row
+
+
+def test_copilot_menu_databricks_name_collision_keeps_other_provider(
+    isolated_config, monkeypatch
+) -> None:
+    """A non-Databricks provider named ``databricks`` is not overwritten."""
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "databricks": {
+                        "kind": "key",
+                        "default": True,
+                        "openai": {"api_key": "env:ROUTER_KEY", "base_url": "https://example.com"},
+                    }
+                }
+            }
+        )
+    )
+    before = load_config()["providers"]["databricks"]
+    _drive_copilot_menu(monkeypatch, ["Use Databricks"], prompts=["ws"])
+    cfg = load_config()
+    assert cfg["providers"]["databricks"] == before
+    assert cfg["providers"]["databricks-2"] == {"kind": "databricks", "profile": "ws"}
+    assert cfg["copilot"] == {"backend": "databricks", "databricks_provider": "databricks-2"}
+    assert get_default_provider(cfg, OPENAI_FAMILY).name == "databricks"
+
+
+def test_copilot_menu_databricks_unreadable_providers_changes_nothing(
+    isolated_config, monkeypatch
+) -> None:
+    """A malformed providers block is reported, not treated as empty."""
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"broken": {"kind": "nonsense"}}})
+    )
+    before = (isolated_config / "config.yaml").read_text()
+    renders = _drive_copilot_menu(monkeypatch, ["Use Databricks"], prompts=["ws"])
+    assert (isolated_config / "config.yaml").read_text() == before
+    assert "Could not read" in (renders[-1][2] or "")
+
+
+def test_copilot_menu_dotted_profile_name_is_not_treated_as_url(
+    isolated_config, monkeypatch
+) -> None:
+    """A listed profile such as ``team.dev`` is selected without a workspace login."""
+
+    def _no_login(*_a, **_k):
+        raise AssertionError("workspace login must not run for a listed profile")
+
+    monkeypatch.setattr("omnigent.onboarding.setup.login_databricks_workspace", _no_login)
+    _drive_copilot_menu(
+        monkeypatch,
+        ["Use Databricks"],
+        prompts=["team.dev"],
+        profiles=["team.dev", "other"],
+    )
+    cfg = load_config()
+    assert cfg["providers"]["databricks"] == {"kind": "databricks", "profile": "team.dev"}
+    assert cfg["copilot"]["backend"] == "databricks"

@@ -2845,8 +2845,14 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
         default = copilot_databricks_default_provider()
         if default is not None:
             return default
-    if databricks_model or (model is None and _copilot_relies_on_ambient_databricks()):
+    if databricks_model:
         return _synthesize_databricks_provider(None)
+    if model is None and _copilot_relies_on_ambient_databricks():
+        # Keep the named profile that made readiness pass: host discovery alone
+        # would drop it and the SDK mint would not find that profile's credentials.
+        from omnigent.onboarding.harness_readiness import _databricks_credentialed_profile_name
+
+        return _synthesize_databricks_provider(_databricks_credentialed_profile_name())
     return None
 
 

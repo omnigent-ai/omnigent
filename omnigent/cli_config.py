@@ -3157,14 +3157,18 @@ def _set_copilot_databricks() -> str | None:
             "✗ Databricks routing needs the databricks extra — "
             f"{escape(DATABRICKS_EXTRA_INSTALL_HINT)}"
         )
+    config = _load_global_config()
     try:
-        existing = {
-            name: entry
-            for name, entry in load_providers(_load_global_config()).items()
-            if entry.kind == DATABRICKS_KIND and entry.profile
-        }
-    except OmnigentError:
-        existing = {}
+        all_providers = load_providers(config)
+    except OmnigentError as exc:
+        # Never treat an unreadable providers block as empty: adding an entry
+        # on top of it could replace a provider we failed to parse.
+        return f"✗ Could not read the providers in your config: {escape(str(exc))}"
+    existing = {
+        name: entry
+        for name, entry in all_providers.items()
+        if entry.kind == DATABRICKS_KIND and entry.profile
+    }
 
     chosen: str | None = None
     if existing:
@@ -3190,19 +3194,22 @@ def _set_copilot_databricks() -> str | None:
         ).strip()
         if not entered:
             return None
-        if "://" in entered or "." in entered:
+        if entered in profiles:
+            # A listed profile wins over URL detection (e.g. a profile named
+            # ``team.dev``).
+            profile = entered
+        elif "://" in entered or "." in entered:
             from omnigent.onboarding.setup import login_databricks_workspace
 
             url = entered if "://" in entered else f"https://{entered}"
             profile = login_databricks_workspace(normalize_workspace_url(url), console=console)
-        elif entered in profiles:
-            profile = entered
         else:
             return f"✗ No profile named {escape(entered)!r} in ~/.databrickscfg"
         match = next((n for n, e in existing.items() if e.profile == profile), None)
-        chosen = match or (
-            "databricks" if "databricks" not in existing else f"databricks-{profile}"
-        )
+        # Allocate against every provider (not just Databricks ones): the save
+        # below merges one level deep, so a clashing name would replace another
+        # provider's entry wholesale.
+        chosen = match or _unique_provider_name(config, "databricks")
         if match is None:
             _save_global_config(
                 provider_entry_settings(

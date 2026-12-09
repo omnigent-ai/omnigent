@@ -219,7 +219,8 @@ def test_unset_model_without_github_credential_uses_ambient_databricks(
     env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
     if expect_gateway:
         assert env["HARNESS_COPILOT_GATEWAY"] == "true"
-        assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == ""
+        # The named profile that made readiness pass is the one forwarded.
+        assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == "ws"
         assert env["HARNESS_COPILOT_MODEL"] == "databricks-catalog-default"
     else:
         assert env["HARNESS_COPILOT_GATEWAY"] == ""
@@ -406,3 +407,18 @@ def test_setup_databricks_choice_with_missing_provider_falls_back(
     env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
     assert env["HARNESS_COPILOT_GATEWAY"] == ""
     assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_ambient"
+
+
+def test_unset_model_with_environment_credentials_forwards_no_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Environment credentials have no profile name; the gateway resolves them itself.
+    monkeypatch.setattr(
+        harness_readiness,
+        "_databricks_credential_source",
+        lambda: "Databricks environment variables",
+    )
+    _use_catalog_default(monkeypatch, "databricks-catalog-default")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == "true"
+    assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == ""

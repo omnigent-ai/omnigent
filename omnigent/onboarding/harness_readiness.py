@@ -734,6 +734,23 @@ def _databricks_credential_source() -> str | None:
         return None
 
 
+def _databricks_credentialed_profile_name() -> str | None:
+    """Return the named profile behind the ambient Databricks credential, if any.
+
+    Mirrors :func:`_databricks_credential_source`: environment credentials win
+    and carry no profile name, so only a config-file profile is returned.
+
+    :returns: The credentialed ``~/.databrickscfg`` (or
+        ``DATABRICKS_CONFIG_FILE``) profile that made readiness pass, or
+        ``None`` when the source is the environment or nothing resolves.
+    """
+    source = _databricks_credential_source()
+    prefix = "Databricks profile "
+    if source is None or not source.startswith(prefix):
+        return None
+    return source[len(prefix) :]
+
+
 def _databricks_workspace_configured() -> bool:
     """Whether an ambient Databricks credential source is resolvable here.
 
