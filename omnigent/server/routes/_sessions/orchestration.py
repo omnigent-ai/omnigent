@@ -134,7 +134,7 @@ from omnigent.runtime.policies.builder import (
     ancestor_ids_from_tree,
     load_session_tree,
     load_session_usage,
-    load_session_usage_and_tree,
+    load_session_usage_and_tree_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
@@ -1585,7 +1585,9 @@ def _publish_subtree_cost_to_ancestors(
     _publish_ancestor_subtree_costs(tree, session_id)
 
 
-def _publish_ancestor_subtree_costs(tree: list[Conversation], session_id: str) -> None:
+def _publish_ancestor_subtree_costs(
+    tree: Sequence[Conversation | SpawnTreeUsage], session_id: str
+) -> None:
     """
     Publish each ancestor's subtree cost from an already-loaded spawn tree.
 
@@ -1601,7 +1603,7 @@ def _publish_ancestor_subtree_costs(tree: list[Conversation], session_id: str) -
     :func:`asyncio.to_thread`.
 
     :param tree: The session's spawn tree as returned by
-        :func:`load_session_tree` or :func:`load_session_usage_and_tree`,
+        :func:`load_session_tree` or :func:`load_session_usage_and_tree_usage`,
         which verify that it is the tree the session currently belongs to.
     :param session_id: The session whose usage just changed, e.g.
         ``"conv_child123"``.
@@ -2694,7 +2696,7 @@ async def _persist_external_session_usage(
     # itself, so this equals own cost — one indexed tree query per flush. The
     # caller's row supplies the root so the tree scan needs no extra row read.
     subtree_usage, tree = await asyncio.to_thread(
-        load_session_usage_and_tree,
+        load_session_usage_and_tree_usage,
         session_id,
         conversation_store,
         root_conversation_id=conv.root_conversation_id if conv is not None else None,
@@ -11633,7 +11635,7 @@ async def _relay_runner_stream_once(
                             # row read) serves both the subtree sum and the
                             # ancestor publish below.
                             _subtree_usage, _usage_tree = await asyncio.to_thread(
-                                load_session_usage_and_tree,
+                                load_session_usage_and_tree_usage,
                                 session_id,
                                 conversation_store,
                             )

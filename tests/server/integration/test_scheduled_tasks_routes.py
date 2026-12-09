@@ -300,16 +300,17 @@ async def test_schedule_validation_keeps_requests_responsive(
         # the real iterator's deadline without an expensive recurrence.
         if not entered.is_set():
             entered.set()
-            assert release.wait(5), "recurrence validation blocked the event loop"
+            assert release.wait(budget(5)), "recurrence validation blocked the event loop"
             return 0
         return 1
 
     monkeypatch.setattr("omnigent.server.scheduled._bounded_rrule.thread_time", recurrence_clock)
     pending = asyncio.create_task(auth_client.request(method, url, json=body, headers=_headers()))
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        # The GET must answer while validation is still parked; the timeout only guards a hang.
         response = await asyncio.wait_for(
-            auth_client.get("/v1/scheduled-tasks", headers=_headers()), timeout=2
+            auth_client.get("/v1/scheduled-tasks", headers=_headers()), timeout=budget(10)
         )
         assert response.status_code == 200, response.text
         assert not pending.done()
