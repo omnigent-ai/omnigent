@@ -19170,7 +19170,7 @@ def test_tool_call_timeout_follows_requested_timeout(
 
 
 @pytest.mark.asyncio
-def test_run_relay_tool_timeout_error_names_tool_and_duration(
+async def test_run_relay_tool_timeout_error_names_tool_and_duration(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A relay timeout yields a readable error, not an empty exception message."""
