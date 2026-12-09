@@ -5414,6 +5414,7 @@ async def _wait_for_host_bound_runner_client(
                 if (
                     status_task.result() == "alive"
                     and alive_deadline is not None
+                    and sign_in_deadline is None
                     and (budget_s := alive_deadline - time.monotonic()) > 0
                 ):
                     _logger.info(

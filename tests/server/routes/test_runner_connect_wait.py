@@ -716,3 +716,43 @@ async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) 
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_runner_that_finished_sign_in_gets_no_alive_extension(monkeypatch) -> None:
+    """Sign-in keeps its own bounds: once it finishes, only the ordinary startup grace applies."""
+    from omnigent.server.routes._sessions import orchestration
+
+    clock = _VirtualTime()
+    monkeypatch.setattr(orchestration, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0)
+    monkeypatch.setattr("omnigent.runner.identity.RUNNER_SIGN_IN_PENDING_WAIT_S", 150.0)
+    connection = SimpleNamespace(host_id="host-sign-in")
+    registry = SimpleNamespace(get=lambda _host_id: connection)
+    waits: list[float] = []
+    statuses = iter(["sign_in_pending"])
+
+    async def wait(*_args: Any, timeout_s: float, **_kwargs: Any) -> None:
+        waits.append(timeout_s)
+        if len(waits) < 3:
+            await asyncio.Event().wait()  # the grace, then the sign-in wait, are replaced
+        clock.now += timeout_s  # startup after sign-in runs out
+
+    async def status(*_args: Any) -> str:
+        return next(statuses, "alive")
+
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
+    monkeypatch.setattr(orchestration, "_query_host_runner_status", status)
+    async with asyncio.timeout(budget(5)):
+        result = await orchestration._wait_for_host_bound_runner_client(
+            "session-sign-in",
+            None,
+            None,
+            runner_id="runner-sign-in",
+            timeout_s=10.0,
+            runner_exit_reports=None,
+            host_conn=connection,
+            host_registry=registry,
+            alive_timeout_s=60.0,
+        )
+    assert result is None
+    assert waits == [10.0, 150.0, 10.0], "a finished sign-in must not get the alive extension"
