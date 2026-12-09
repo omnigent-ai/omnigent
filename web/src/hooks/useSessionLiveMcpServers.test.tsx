@@ -13,6 +13,7 @@ import {
   sessionLiveMcpServersQueryKey,
   useReconnectLiveMcpServer,
   useSessionLiveMcpServers,
+  useSetLiveMcpServerEnabled,
 } from "./useSessionLiveMcpServers";
 
 function json(body: unknown, status = 200): Response {
@@ -261,6 +262,62 @@ describe("useReconnectLiveMcpServer", () => {
   });
 });
 
+describe("useSetLiveMcpServerEnabled", () => {
+  it("sends the choice, shows it pending, and writes the harness's snapshot", async () => {
+    let answer!: (response: Response) => void;
+    authenticatedFetch.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const { result } = renderHook(() => useSetLiveMcpServerEnabled("conv_a"), {
+      wrapper: wrapperFor(client),
+    });
+    act(() => result.current.setEnabled("docs", false));
+    await waitFor(() => expect(result.current.pending).toEqual({ name: "docs", enabled: false }));
+    const [path, init] = authenticatedFetch.mock.calls[0]!;
+    expect(path).toBe("/v1/sessions/conv_a/live-mcp-servers/enabled");
+    expect(JSON.parse((init as RequestInit).body as string)).toEqual({
+      name: "docs",
+      enabled: false,
+    });
+
+    const snapshot = {
+      live: true,
+      partial: true,
+      can_toggle: true,
+      servers: [{ name: "docs", status: "disabled" }],
+    };
+    answer(json(snapshot));
+    await waitFor(() => expect(result.current.pending).toBeNull());
+    expect(client.getQueryData(sessionLiveMcpServersQueryKey("conv_a"))).toEqual(snapshot);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("keeps a refusal with the action it refused", async () => {
+    authenticatedFetch.mockImplementation((path: string) =>
+      Promise.resolve(
+        path.endsWith("/enabled")
+          ? json({ error: { code: "conflict", message: "Wait until it is idle." } }, 409)
+          : json({ live: true, partial: true, can_toggle: true, servers: [] }),
+      ),
+    );
+    const { result } = renderHook(() => useSetLiveMcpServerEnabled("conv_a"), {
+      wrapper: wrapperFor(client),
+    });
+    act(() => result.current.setEnabled("docs", true));
+    await waitFor(() =>
+      expect(result.current.error).toEqual({
+        name: "docs",
+        enabled: true,
+        message: "Wait until it is idle.",
+      }),
+    );
+    act(() => result.current.clearError());
+    expect(result.current.error).toBeNull();
+  });
+});
+
 describe("liveMcpStatusNote", () => {
   it.each([
     [
@@ -281,6 +338,11 @@ describe("liveMcpStatusNote", () => {
     [undefined, true, "Couldn’t read this session’s live MCP connections."],
     [{ live: false, reason: "unsupported" as const, servers: [] }, false, undefined],
     [{ live: true, servers: [] }, false, undefined],
+    [
+      { live: true, partial: true, can_toggle: true, servers: [] },
+      false,
+      "Enable and Disable run Claude Code’s /mcp in this session and are saved for this project folder.",
+    ],
     [undefined, false, undefined],
   ])("explains %j (failed read: %s)", (result, failed, note) => {
     expect(liveMcpStatusNote(result, failed)).toBe(note);

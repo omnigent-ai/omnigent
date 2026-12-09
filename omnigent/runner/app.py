@@ -114,6 +114,7 @@ from omnigent.runner.background_titles import (
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
+from omnigent.runner.claude_native_mcp_controls import ClaudeNativeMcpControls
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
@@ -9677,7 +9678,16 @@ def create_runner_app(
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
-    register_live_mcp_routes(app, process_manager=process_manager)
+    register_live_mcp_routes(
+        app,
+        process_manager=process_manager,
+        claude_native=ClaudeNativeMcpControls(
+            session_harness_name=_session_harness_name,
+            native_pane_status=_native_pane_status,
+            resource_registry=resource_registry,
+            server_client=server_client,
+        ),
+    )
     register_model_option_routes(
         app,
         _claude_model_options_rows=_claude_model_options_rows,
