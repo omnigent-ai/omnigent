@@ -11130,6 +11130,8 @@ async def _delete_native_bridge_dirs(
     cache_targets = {attachment_cache_dir(target) for target in ownership}
     for target in targets | cache_targets:
         try:
+            if not target.exists():
+                continue
             if target in cache_targets:
                 shutil.rmtree(target, ignore_errors=False)
                 continue

@@ -181,6 +181,19 @@ async def test_cleanup_resources_removes_native_bridge_dir(
     assert not attachment_cache_dir(bridge_dir).exists()
 
 
+async def test_cleanup_absent_bridges_creates_no_roots(
+    client: httpx.AsyncClient, tmp_path: Path
+) -> None:
+    # Empty deletes must not accumulate persistent locks across unused harness roots.
+    bridge_roots = tmp_path / "native-bridges"
+    assert not bridge_roots.exists()
+
+    resp = await client.delete("/v1/sessions/absent-session/resources")
+
+    assert resp.status_code == 200
+    assert not bridge_roots.exists(), "absent bridges must not create roots or lock files"
+
+
 # ── #3728: spec-fill generation guard ───────────────────────────────────────
 
 _AGENT_ID_GENERATION = "ag_test_generation"
