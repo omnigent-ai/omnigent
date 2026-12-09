@@ -580,6 +580,53 @@ def _build_alembic_config(db_uri: str) -> Config:
     return config
 
 
+# Alembic's batch mode rebuilds a SQLite table through a copy named with this prefix.
+_BATCH_COPY_PREFIX = "_alembic_tmp_"
+_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
+
+
+def drop_interrupted_batch_copies(connection: Connection) -> None:
+    """Drop the copies that interrupted SQLite batch rebuilds left behind.
+
+    SQLite commits a rebuild's ``CREATE TABLE`` for its copy at once, but the copy's
+    fill, the original's drop and the rename roll back together. After a failed step the
+    original still holds every row, and the leftover copy only makes the retry fail with
+    "already exists". A copy whose original is gone may hold the only rows, so it stays.
+
+    :param connection: The migration connection. Work it begins is committed here.
+    """
+    if connection.dialect.name not in _SQLITE_FAMILY:
+        return
+    from alembic.operations.batch import ApplyBatchImpl
+
+    began = not connection.in_transaction()
+    tables = set(inspect(connection).get_table_names())
+    for copy in sorted(name for name in tables if name.startswith(_BATCH_COPY_PREFIX)):
+        originals = [
+            name
+            for name in tables
+            if not name.startswith(_BATCH_COPY_PREFIX)
+            and ApplyBatchImpl._calc_temp_name(name) == copy
+        ]
+        if len(originals) == 1:
+            connection.exec_driver_sql(f'DROP TABLE "{copy}"')
+            _logger.warning(
+                "Dropped %s, left by an interrupted rebuild of %s; %s keeps its rows",
+                copy,
+                originals[0],
+                originals[0],
+            )
+            continue
+        _logger.error(
+            "Kept %s: the table it was rebuilding isn't there, so it may hold the only "
+            "copy of those rows. Check its rows, rename it to that table or drop it, "
+            "then run the migration again",
+            copy,
+        )
+    if began and connection.in_transaction():
+        connection.commit()
+
+
 def _run_migrations(engine: Engine, db_uri: str) -> None:
     """
     Bring the database schema up to head.

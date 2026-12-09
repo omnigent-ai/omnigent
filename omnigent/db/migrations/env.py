@@ -9,7 +9,7 @@ from alembic import context
 from sqlalchemy import Connection, engine_from_config, pool
 
 from omnigent.db import ConversationBase, OmnigentBase
-from omnigent.db.utils import _set_alembic_database_url
+from omnigent.db.utils import _set_alembic_database_url, drop_interrupted_batch_copies
 
 config = context.config
 
@@ -86,6 +86,8 @@ def run_migrations_online() -> None:
 
 
 def _run_with_connection(connection: Connection) -> None:
+    # A step that failed part way may have left a batch copy that blocks its retry.
+    drop_interrupted_batch_copies(connection)
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
