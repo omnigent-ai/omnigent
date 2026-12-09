@@ -607,8 +607,9 @@ def test_an_oversized_summary_drops_the_title_then_defers_to_the_document(
     store: SessionPullRequestStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store.apply_report(SESSION, [_report(A, title=secrets.token_hex(64))])
-    # Too small for the titled summary, which is the only one stored so far.
-    limit = len(_stored_summary(db_uri) or b"") - 1
+    # Too small for any 128-character random title, whose compressed size varies by
+    # a few bytes, yet large enough for the summary without it.
+    limit = len(_stored_summary(db_uri) or b"") - 32
     monkeypatch.setattr(session_pull_request_store, "PULL_REQUEST_SUMMARY_MAX_STORED_BYTES", limit)
 
     store.apply_report(SESSION, [_report(A, title=secrets.token_hex(64))])
