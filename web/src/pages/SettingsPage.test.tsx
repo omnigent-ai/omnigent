@@ -768,6 +768,12 @@ describe("SettingsPage", () => {
     fireEvent.click(toggle);
     expect(toggle).not.toBeChecked();
     expect(localStorage.getItem(PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY)).toBeNull();
+
+    // Turning boards off leaves nothing for the switch to change.
+    fireEvent.click(within(projects).getByRole("switch", { name: "Kanban board views" }));
+    expect(toggle).toBeDisabled();
+    fireEvent.click(within(projects).getByRole("switch", { name: "Kanban board views" }));
+    expect(toggle).toBeEnabled();
   });
 
   it("renders session auto-rename enabled by default", async () => {

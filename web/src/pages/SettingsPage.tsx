@@ -2070,6 +2070,8 @@ function ProjectKanbanBoardControl() {
 /** Off by default: a family shares one card, in its most urgent member's lane. */
 function ProjectKanbanNestedCardsControl() {
   const enabled = useProjectKanbanNestedCardsPreference();
+  // Only boards show cards, so the switch waits until boards are on.
+  const boardsOn = useProjectKanbanBoardPreference();
   return (
     <SettingsItem
       entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY}
@@ -2080,6 +2082,7 @@ function ProjectKanbanNestedCardsControl() {
         {...settingsControlProps(PROJECT_KANBAN_NESTED_CARDS_ENTRY)}
         checked={enabled}
         onCheckedChange={writeProjectKanbanNestedCards}
+        disabled={!boardsOn}
         data-testid="project-kanban-nested-cards-toggle"
         className="mt-0.5 shrink-0"
         componentId="settings.general.project_kanban_nested_cards"

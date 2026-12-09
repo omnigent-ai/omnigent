@@ -5,13 +5,17 @@ import { isFeatureEnabled } from "./capabilities";
 import { useServerInfo } from "./CapabilitiesContext";
 import { createStoredPreference } from "./storedChoicePreference";
 
+function parseStoredBoolean(stored: string): boolean | undefined {
+  return stored === "true" || stored === "false" ? stored === "true" : undefined;
+}
+
 export const PROJECT_KANBAN_BOARD_STORAGE_KEY = "omnigent:project-kanban-board";
 
 export const DEFAULT_PROJECT_KANBAN_BOARD = true;
 
 const boardPreference = createStoredPreference<boolean>(
   PROJECT_KANBAN_BOARD_STORAGE_KEY,
-  (stored) => (stored === "true" || stored === "false" ? stored === "true" : undefined),
+  parseStoredBoolean,
   DEFAULT_PROJECT_KANBAN_BOARD,
 );
 
@@ -37,7 +41,7 @@ export const DEFAULT_PROJECT_KANBAN_NESTED_CARDS = false;
 // Per-device choice of whether each nested session gets its own card in its own lane.
 const nestedCardsPreference = createStoredPreference<boolean>(
   PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY,
-  (stored) => (stored === "true" || stored === "false" ? stored === "true" : undefined),
+  parseStoredBoolean,
   DEFAULT_PROJECT_KANBAN_NESTED_CARDS,
 );
 
