@@ -6095,10 +6095,7 @@ def test_fork_batches_item_inserts(
         assert conversation_store.list_items(source.id, limit=1000).data == source_items
 
         if item_count >= 3:
-            # Forced boundary: shrink the bind ceiling and fork the same
-            # source again. The chunk size must follow the live ceiling,
-            # proving chunking is derived per statement, not baked in at
-            # import time.
+            # Force two-row chunks to exercise the bind-limit boundary.
             monkeypatch.setattr(store_mod, "_SQLITE_MAX_BOUND_PARAMETERS", 30)
             with recorded_item_inserts() as forced_calls:
                 forced_fork = conversation_store.fork_conversation(source.id)
@@ -6148,10 +6145,9 @@ def test_estimated_row_bytes_counts_every_bound_value_and_escaping() -> None:
         store_mod._estimated_row_bytes(row)
         == (headroom * 16 + overhead) + 2 * (headroom * 100 + overhead) + overhead
     )
-    # Independent lower bound: MySQL's text protocol escapes every backslash
-    # to two bytes, so the estimate must at least cover the true escaped
-    # wire bytes of the backslash-heavy values. A lowered escape multiplier
-    # fails this even if the equality above were updated to match it.
+    # Independently require enough space for worst-case escaped values; a
+    # lowered escape multiplier fails this even if the equality above were
+    # updated to match it.
     assert store_mod._estimated_row_bytes(row) >= 2 * (16 + 100 + 100)
     # Text is measured in UTF-8 bytes, so a multi-byte payload estimates
     # larger than its character count.
