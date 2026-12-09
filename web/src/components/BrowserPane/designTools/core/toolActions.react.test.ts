@@ -220,6 +220,34 @@ describe("Annotate on a React page", () => {
     expect(tabTools(TAB).picked).toMatchObject({ key: "e9", element: { tag: "section" } });
   });
 
+  it("keeps the pick when the step-out reply names no element key", async () => {
+    const { key: _key, ...keyless } = CART_HIT;
+    unregister = withReact({
+      react: async () => JSON.stringify(BUTTON),
+      reactParent: async () => JSON.stringify({ ...keyless, react: CART }),
+    });
+    openTool(TAB, "annotate");
+    replies.push(JSON.stringify(HIT));
+    await pickElement(session(), 2, 3);
+    await expect(pickEnclosingComponent(session())).resolves.toBe(false);
+    expect(tabTools(TAB).picked).toMatchObject({ key: "e1" });
+  });
+
+  it("refuses a second step while the first is still finding the page", async () => {
+    unregister = withReact({
+      react: async () => JSON.stringify(BUTTON),
+      reactParent: async () => JSON.stringify({ ...CART_HIT, react: CART }),
+    });
+    openTool(TAB, "annotate");
+    replies.push(JSON.stringify(HIT));
+    await pickElement(session(), 2, 3);
+    const first = pickEnclosingComponent(session());
+    expect(isSteppingOut(session())).toBe(true);
+    await expect(pickEnclosingComponent(session())).resolves.toBe(false);
+    await expect(first).resolves.toBe(true);
+    expect(isSteppingOut(session())).toBe(false);
+  });
+
   it("keeps the pick when the page's step-out reply is oversized", async () => {
     unregister = withReact({
       react: async () => JSON.stringify(BUTTON),

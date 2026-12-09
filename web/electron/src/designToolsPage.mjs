@@ -8,7 +8,7 @@ export const DESCRIBE_JS =
   "const describe = (el) => { const cut = (s) => String(s).slice(0, 200); " +
   "const classes = typeof el.className === 'string' && el.className.trim() " +
   "? cut('.' + el.className.trim().split(/\\s+/).slice(0, 4).join('.')) : ''; " +
-  "return { tag: el.tagName.toLowerCase(), id: el.id ? cut('#' + el.id) : '', classes, " +
+  "return { tag: cut(el.tagName.toLowerCase()), id: el.id ? cut('#' + el.id) : '', classes, " +
   "text: (el.innerText || el.textContent || '').trim().slice(0, 200), " +
   "testId: cut(el.getAttribute('data-testid') || ''), ariaLabel: cut(el.getAttribute('aria-label') || ''), " +
   "role: cut(el.getAttribute('role') || '') }; }; ";

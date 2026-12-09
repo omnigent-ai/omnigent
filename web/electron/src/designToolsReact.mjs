@@ -124,7 +124,7 @@ export function reactDescribeScript(mark, brief = false) {
     `(async () => { ${BRIDGE_JS}${takeMarkedJs(mark)}const react = bridge(); ` +
     "if (!marked || !react) return 'null'; " +
     `const json = JSON.stringify(await react.describe(marked${optionsJs})); ` +
-    `return typeof json === 'string' && json.length > ${REACT_REPLY_MAX} ? 'null' : json; })()`
+    `return typeof json !== 'string' || json.length > ${REACT_REPLY_MAX} ? 'null' : json; })()`
   );
 }
 
@@ -138,7 +138,7 @@ export function reactParentScript(mark, upMark) {
     "if (!marked || !react) return 'null'; const up = react.enclosingComponentElement(marked); " +
     `if (!up) return 'null'; up.setAttribute(${JSON.stringify(markAttr(upMark))}, ''); ` +
     "const json = JSON.stringify(await react.describe(up)); " +
-    `return typeof json === 'string' && json.length > ${REACT_REPLY_MAX} ? 'null' : json; })()`
+    `return typeof json !== 'string' || json.length > ${REACT_REPLY_MAX} ? 'null' : json; })()`
   );
 }
 

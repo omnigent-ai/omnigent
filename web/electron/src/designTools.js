@@ -16,6 +16,7 @@ const {
   reactParent,
 } = require("./designToolsReact.mjs");
 const { freezeFrame: freezeFrameOf } = require("./freezeFrame");
+const { withTimeout: timeoutAfter } = require("./withTimeout");
 
 /** An empty preload, so an overlay never inherits the shell's bridges. */
 const NO_BRIDGE_PRELOAD = path.join(__dirname, "popup_preload.js");
@@ -64,7 +65,7 @@ const NOTICE_GAP = 4;
  */
 
 /** Requests whose points or rects are in the page's CSS pixels at the overlay's zoom. */
-const POSITIONED_OPS = new Set(["capture", "hitTest", "scroll"]);
+const POSITIONED_OPS = new Set(["capture", "hitTest", "scroll", "elementRect", "reactParent"]);
 
 const isFiniteNumber = (value) => typeof value === "number" && Number.isFinite(value);
 
@@ -186,14 +187,7 @@ function asSize(value) {
 }
 
 /** `promise`, or a rejection with NO_ANSWER after `ms`. */
-function withTimeout(promise, ms) {
-  let timer;
-  const late = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(NO_ANSWER)), ms);
-    timer.unref?.();
-  });
-  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
-}
+const withTimeout = (promise, ms) => timeoutAfter(promise, ms, NO_ANSWER);
 
 let bridgeSource;
 /** The React bridge the app ships, read once; null in a build without it. */
@@ -201,7 +195,8 @@ function shippedReactBridge() {
   if (bridgeSource === undefined) {
     try {
       bridgeSource = fs.readFileSync(REACT_BRIDGE_FILE, "utf8");
-    } catch {
+    } catch (error) {
+      console.warn("design tools: no React bridge at", REACT_BRIDGE_FILE, error?.message);
       bridgeSource = null;
     }
   }

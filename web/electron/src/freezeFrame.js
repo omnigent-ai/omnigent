@@ -4,18 +4,10 @@
 // view over the app, so the app's menu shows only once the view is hidden; the app shows this
 // still in the page's place meanwhile, so the page doesn't go blank behind the menu.
 
+const { withTimeout } = require("./withTimeout");
+
 /** How long the page may take to paint before the menu opens without its still. */
 const CAPTURE_TIMEOUT_MS = 1500;
-
-/** A rejection after `ms`, with the timer it set (cleared once the capture answers). */
-function deadline(ms) {
-  let timer;
-  const late = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error("capture timed out")), ms);
-    timer.unref?.();
-  });
-  return { late, clear: () => clearTimeout(timer) };
-}
 
 /**
  * Entry `entry`'s page as a PNG data URL, its view's rect in the app page `sender`'s CSS
@@ -25,9 +17,8 @@ async function freezeFrame(entry, sender, { timeoutMs = CAPTURE_TIMEOUT_MS } = {
   const view = entry.view;
   // A view that isn't shown needs no stand-in (and paints nothing).
   if (view.getVisible?.() === false) return { ok: false, error: "not shown" };
-  const { late, clear } = deadline(timeoutMs);
   try {
-    const image = await Promise.race([view.webContents.capturePage(), late]);
+    const image = await withTimeout(view.webContents.capturePage(), timeoutMs, "capture timed out");
     const size = image.getSize();
     if (image.isEmpty() || size.width < 2 || size.height < 2) {
       return { ok: false, error: "empty capture" };
@@ -52,8 +43,6 @@ async function freezeFrame(entry, sender, { timeoutMs = CAPTURE_TIMEOUT_MS } = {
     };
   } catch (error) {
     return { ok: false, error: error && error.message ? error.message : String(error) };
-  } finally {
-    clear();
   }
 }
 

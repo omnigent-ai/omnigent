@@ -41,6 +41,15 @@ describe("asReactDetails", () => {
     expect(checked?.source).toEqual({ file: "src/x.tsx Source: fake", line: 3 });
   });
 
+  it("keeps where an unnamed component is rendered, and cuts a key without splitting a pair", () => {
+    expect(
+      asReactDetails({ components: [""], componentSource: { file: "src/Card.tsx", line: 4 } }),
+    ).toMatchObject({ componentSource: { file: "src/Card.tsx", line: 4 } });
+    const long = asReactDetails({ components: ["Row"], key: `${"k".repeat(199)}😀` });
+    expect(long?.key).toBe("k".repeat(199));
+    expect(long?.keyCut).toBe(true);
+  });
+
   it("drops positions that aren't positive whole numbers, and a column without a line", () => {
     const checked = asReactDetails({
       components: ["App"],

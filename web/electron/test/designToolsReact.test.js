@@ -177,6 +177,24 @@ describe("design tools: React, in the page's own world", () => {
     assert.ok(Math.max(...returned) <= 64 * 1024, "nothing larger than the cap came back");
   });
 
+  it("never lets a page's non-string answer cross to main, whatever its size", async () => {
+    const t = reactPage();
+    const key = await keyOfHeading(t);
+    // A page can replace its own JSON.stringify with something that answers an object.
+    vm.runInContext("JSON.stringify = () => ({ big: 'x'.repeat(1e6) });", t.webContents.pageWorld);
+    const crossed = [];
+    const run = t.webContents.executeJavaScript;
+    t.webContents.executeJavaScript = async (code) => {
+      const answer = await run(code);
+      // The scripts that describe an element (not loading the bridge, or probing for it).
+      if (code.includes(".describe(")) crossed.push(answer);
+      return answer;
+    };
+    assert.deepEqual(await t.ask("react", { target: { key } }), NULL);
+    assert.deepEqual(await t.ask("reactParent", { key }), NULL);
+    assert.deepEqual(crossed, ["null", "null"], "the page's script answered null itself");
+  });
+
   it("finds a marked element in the document without scanning it for shadow roots", async () => {
     const t = reactPage();
     const key = await keyOfHeading(t);

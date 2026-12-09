@@ -280,5 +280,16 @@ describe("DesktopDesignTools: Annotate on a React page", () => {
     expect(overlays.view().getByText('button "Track order"')).toBeInTheDocument();
     expect(overlays.view().queryByRole("button", { name: "Parent component" })).toBeNull();
     expect(tabTools(VIEW).picked?.react).toBeUndefined();
+    const field = overlays.view().getByLabelText("What should change?");
+    fireEvent.change(field, { target: { value: "More padding" } });
+    await act(async () => {
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    await settle();
+    // The request goes out with the element's DOM details and no React lines.
+    expect(queued).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringContaining("Track order") }),
+    );
+    expect(JSON.stringify(queued.mock.calls.at(-1))).not.toContain("React");
   });
 });

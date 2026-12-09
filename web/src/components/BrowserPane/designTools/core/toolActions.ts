@@ -150,17 +150,18 @@ export async function pickEnclosingComponent(session: ToolSession): Promise<bool
   if (!current?.key || !canPickEnclosingComponent(current) || steppingOut.has(session)) {
     return false;
   }
-  const page = await pageOf(session);
-  if (!page?.reactParent || !samePick(session.state().picked, current)) return false;
+  // Marked before the first await, so a second call meanwhile is refused.
   steppingOut.add(session);
   try {
+    const page = await pageOf(session);
+    if (!page?.reactParent || !samePick(session.state().picked, current)) return false;
     const raw = await page.reactParent(current.key);
     if (raw.length > REACT_REPLY_MAX) return false;
     const reply: unknown = JSON.parse(raw);
     const hit = asHit(reply);
-    if (!hit || !samePick(session.state().picked, current)) return false;
+    // The parent has no point of its own, so only its key can find it again.
+    if (!hit?.key || !samePick(session.state().picked, current)) return false;
     const react = asReactDetails((reply as { react?: unknown }).react);
-    // No point of its own: under the click is what was picked first, not this.
     return session.edit({ picked: react ? { ...hit, react } : hit });
   } catch {
     return false;

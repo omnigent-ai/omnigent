@@ -15,16 +15,24 @@ const EMPTY_MODULE =
  * DevTools hook on import. The page has its own React and hook, so both resolve to nothing.
  */
 function withoutPageSideEffects(): Plugin {
+  let stubbedHook = false;
   return {
     name: "omnigent-browser-react-empty-imports",
     enforce: "pre",
     resolveId(source, importer) {
       if (source === "react") return EMPTY;
-      if (source.endsWith("install-hook-only.js") && importer?.includes("bippy")) return EMPTY;
+      if (source.endsWith("install-hook-only.js") && importer?.includes("bippy")) {
+        stubbedHook = true;
+        return EMPTY;
+      }
       return null;
     },
     load(id) {
       return id === EMPTY ? EMPTY_MODULE : null;
+    },
+    buildEnd() {
+      // A bippy that imports its hook installer another way would put a hook in the page.
+      if (!stubbedHook) this.error("bippy's DevTools hook installer was not stubbed out");
     },
   };
 }

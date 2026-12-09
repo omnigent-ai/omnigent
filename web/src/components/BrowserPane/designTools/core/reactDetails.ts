@@ -62,13 +62,15 @@ export function asReactDetails(value: unknown): ReactDetails | null {
   const componentSource = asSource(raw.componentSource);
   const containerSource = source ? undefined : asSource(raw.containerSource);
   // A key is kept as written (spaces matter); a long one is cut and said to be.
-  const key = typeof raw.key === "string" ? raw.key.slice(0, KEY_MAX) : undefined;
+  const cut = typeof raw.key === "string" ? raw.key.slice(0, KEY_MAX) : undefined;
+  const key = cut !== undefined && /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
   const keyCut = typeof raw.key === "string" && raw.key.length > KEY_MAX;
   const outsideReact = raw.outsideReact === true;
   const page = asPageDetails(raw.page);
   if (
     components.length === 0 &&
     !source &&
+    !componentSource &&
     !containerSource &&
     key === undefined &&
     !outsideReact &&
