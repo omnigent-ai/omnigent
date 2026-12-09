@@ -66,10 +66,19 @@ export function FactoryHomeSpaceDialog({
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open && !save.isPending) onClose();
       }}
     >
-      <DialogContent className="sm:max-w-md" data-testid="factory-home-space-dialog">
+      <DialogContent
+        className="sm:max-w-md"
+        data-testid="factory-home-space-dialog"
+        onEscapeKeyDown={(event) => {
+          if (save.isPending) event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (save.isPending) event.preventDefault();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>Home space</DialogTitle>
           <DialogDescription>

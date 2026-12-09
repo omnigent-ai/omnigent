@@ -111,6 +111,7 @@ function stubServer({
   const state = {
     homeSpaceId,
     spaceStatusOverride: null as number | null,
+    saveGate: null as Promise<void> | null,
     requests: [] as { method: string; path: string; body: unknown }[],
   };
   const settings = () => ({
@@ -146,6 +147,7 @@ function stubServer({
         return Response.json(settings());
       }
       if (url.pathname === `${PROJECT}/factory/settings` && method === "PATCH") {
+        if (state.saveGate) await state.saveGate;
         const patch = body as { home_space_id?: string | null };
         if ("home_space_id" in patch) state.homeSpaceId = patch.home_space_id ?? null;
         return Response.json(settings());
@@ -214,7 +216,10 @@ function renderWithProviders(
   }: { initialEntry?: string; spaces?: boolean } = {},
 ) {
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    defaultOptions: {
+      queries: { retry: false, retryDelay: 0 },
+      mutations: { retry: false },
+    },
   });
   return render(
     <QueryClientProvider client={client}>
@@ -337,18 +342,20 @@ describe("Factory Home Space", () => {
 
     // Transient server failure during refresh keeps the running SpaceView and its draft mounted.
     server.spaceStatusOverride = 500;
-    fireEvent.click(screen.getByRole("button", { name: "Refresh Home space" }));
+    const refreshButton = screen.getByRole("button", { name: "Refresh Home space" });
+    fireEvent.click(refreshButton);
     await waitFor(() =>
       expect(
         server.requests.filter((r) => r.path === "/v1/spaces/overview_1").length,
       ).toBeGreaterThan(1),
     );
+    await waitFor(() => expect(refreshButton).not.toBeDisabled());
     expect(screen.getByTestId("mock-space-view")).toBeInTheDocument();
     expect(screen.getByLabelText("Space draft")).toHaveValue("unsaved note");
 
     // Genuine unavailability (404) replaces the mounted SpaceView with the recovery notice.
     server.spaceStatusOverride = 404;
-    fireEvent.click(screen.getByRole("button", { name: "Refresh Home space" }));
+    fireEvent.click(refreshButton);
     expect(await screen.findByText(/This Home space is no longer available/i)).toBeInTheDocument();
   });
 
@@ -369,9 +376,20 @@ describe("Factory Home Space", () => {
     expect(radios.map((r) => r.textContent)).toEqual(["Ops Board", "Project Overview"]);
     expect(radios[1]).toHaveAttribute("aria-checked", "true");
 
+    let releaseSave!: () => void;
+    server.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+
     fireEvent.click(radios[0]);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
+    // Dismissing via Escape while the PATCH is pending keeps the dialog open until it settles.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled());
+    fireEvent.keyDown(screen.getByTestId("factory-home-space-dialog"), { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    releaseSave();
     await waitFor(() => {
       expect(onSaved).toHaveBeenCalledWith("ops_2");
     });
@@ -381,6 +399,7 @@ describe("Factory Home Space", () => {
       body: { home_space_id: "ops_2" },
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+    server.saveGate = null;
     unmount();
 
     onClose.mockClear();

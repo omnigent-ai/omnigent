@@ -60,6 +60,13 @@ An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 
+When both `factory` and `spaces` are enabled and the server reports `home_space_id`,
+the project owner can open **⋯ → Home space** to link or remove one of their non-template
+Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while Board stays
+the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
+`/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
+Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+
 ## Driving it with the repro environment
 
 Preconditions: A Factory-enabled server, beta availability and a project shared
