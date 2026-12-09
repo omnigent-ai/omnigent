@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import traceback
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -69,6 +70,7 @@ _FACTORY_SQL = re.compile(
     r'(?:[\w"`]+\.)?["`]?(' + "|".join(map(re.escape, sorted(_FACTORY_TABLES))) + r")\b",
     re.IGNORECASE,
 )
+_SQL_COMMENTS = re.compile(r"/\*.*?\*/|--[^\r\n]*", re.DOTALL)
 
 
 def _shape(statement: str) -> str:
@@ -156,7 +158,7 @@ async def test_factory_off_core_flows(
                     "thread": threading.current_thread().name,
                 }
             )
-        if _FACTORY_SQL.search(statement):
+        if _FACTORY_SQL.search(_SQL_COMMENTS.sub(" ", statement)):
             offending.append(
                 {
                     "flow": flow,
@@ -170,6 +172,31 @@ async def test_factory_off_core_flows(
     loop.set_task_factory(task_factory)
     sa.event.listen(sa.Engine, "before_cursor_execute", capture_sql)
     resources = []
+    owned_sessions: set[str] = set()
+
+    async def cleanup_resources() -> None:
+        for peer in resources:
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(
+                    peer.send_input({"type": "websocket.disconnect", "code": 1000}),
+                    timeout=budget(2),
+                )
+            with suppress(asyncio.CancelledError, Exception):
+                await peer.wait(timeout=budget(2))
+        resources.clear()
+        relays = [
+            handle.task
+            for session_id, handle in sessions._runner_relay_tasks.items()
+            if session_id in owned_sessions
+        ]
+        for relay in relays:
+            relay.cancel()
+        for relay in relays:
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(relay), timeout=budget(2))
+        for session_id in owned_sessions:
+            sessions._runner_relay_tasks.pop(session_id, None)
+
     try:
         with recorded_statements(engines=[sa.Engine]) as statements:
             async with app.router.lifespan_context(app):
@@ -179,6 +206,7 @@ async def test_factory_off_core_flows(
                     flow = "session create/list/get/events"
                     agent = await create_test_agent(client, name="factory-off-sweep")
                     session_id = agent["_session_id"]
+                    owned_sessions.add(session_id)
                     for path in (
                         "/v1/sessions",
                         f"/v1/sessions/{session_id}",
@@ -264,18 +292,7 @@ async def test_factory_off_core_flows(
                             "managed_sandbox_unavailable",
                         )
                         flow = "disconnect and settle"
-                        for connected in resources:
-                            await connected.send_input(
-                                {"type": "websocket.disconnect", "code": 1000}
-                            )
-                        await asyncio.gather(
-                            *(connected.wait(timeout=budget(5)) for connected in resources)
-                        )
-                        resources.clear()
-                        relays = [handle.task for handle in sessions._runner_relay_tasks.values()]
-                        for relay in relays:
-                            relay.cancel()
-                        await asyncio.gather(*relays, return_exceptions=True)
+                        await cleanup_resources()
                         flow = "notifications pass"
                         notification_task = next(
                             task
@@ -328,15 +345,17 @@ async def test_factory_off_core_flows(
                                 stream.write(json.dumps(observation) + "\n")
                         assert not notification_sql, observation
                         assert not offending, observation
+                        assert not factory_thread_sql, observation
+                        assert set(starts) <= _ALLOWED_FACTORY_TASKS, observation
                         assert set(factory_tasks) == _ALLOWED_FACTORY_TASKS, observation
                         assert len(factory_tasks) == len(_ALLOWED_FACTORY_TASKS), observation
                         assert set(timers) <= _ALLOWED_FACTORY_TASKS, observation
                         assert not threads, observation
                         assert app.state.factory_retention_task in live
     finally:
-        for peer in resources:
-            await peer.send_input({"type": "websocket.disconnect", "code": 1000})
-        await asyncio.gather(*(peer.wait(timeout=budget(5)) for peer in resources))
-        loop.set_task_factory(original_factory)
-        sa.event.remove(sa.Engine, "before_cursor_execute", capture_sql)
-        sessions._session_status_cache.clear()
+        try:
+            await cleanup_resources()
+        finally:
+            loop.set_task_factory(original_factory)
+            sa.event.remove(sa.Engine, "before_cursor_execute", capture_sql)
+            sessions._session_status_cache.clear()
