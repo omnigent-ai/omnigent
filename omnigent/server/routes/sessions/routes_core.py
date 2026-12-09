@@ -4421,6 +4421,9 @@ def register_core_routes(
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
+            from omnigent.server.startup_inputs import forget_factory_idle
+
+            forget_factory_idle(normalize_uuid(session_id) or session_id)
             _prune_session_read_state(session_id)
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
