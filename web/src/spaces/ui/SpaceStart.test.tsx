@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useNavigate } from "@/lib/routing";
@@ -172,6 +173,12 @@ describe("New space", () => {
     );
     fireEvent.keyDown(dialog, { key: "Escape" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(onOpenChange).not.toHaveBeenCalled();
+    // Nor can a template start another space, which would close New space on its own.
+    expect(within(dialog).getByRole("button", { name: "Blank" })).toBeDisabled();
+    // A click as the browser delivers it, which a disabled group's buttons never get.
+    await userEvent.click(within(dialog).getByRole("button", { name: "Blank" }));
+    expect(createSpace).toHaveBeenCalledTimes(1);
     expect(onOpenChange).not.toHaveBeenCalled();
 
     await act(async () => {

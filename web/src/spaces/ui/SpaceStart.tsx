@@ -163,7 +163,8 @@ function SpaceStartContent({
     if (!dismissed.current) onLeave?.();
   };
   const onTemplateCreated = (space: Space, template: SpaceTemplate) => {
-    if (dismissed.current) {
+    // A Build that started meanwhile is where New space goes: this one is not opened.
+    if (dismissed.current || launching.current) {
       // A template's space is complete; a blank one has nothing in it yet.
       if (!template.revision) void deleteSpace(space.id).catch(() => undefined);
       return;
@@ -197,16 +198,19 @@ function SpaceStartContent({
           />
         }
       />
-      <SpaceTemplatesSection
-        onCreated={onTemplateCreated}
-        onCreatedFromShared={(space) => {
-          if (dismissed.current) return;
-          // A space made from a shared template is complete and published, and its owner can
-          // change it from its own space session.
-          navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN });
-          onLeave?.();
-        }}
-      />
+      {/* A Build's session is starting: New space goes there, so nothing else starts here. */}
+      <fieldset disabled={launchingNow} className="flex min-w-0 flex-col gap-3">
+        <SpaceTemplatesSection
+          onCreated={onTemplateCreated}
+          onCreatedFromShared={(space) => {
+            if (dismissed.current || launching.current) return;
+            // A space made from a shared template is complete and published, and its owner can
+            // change it from its own space session.
+            navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN });
+            onLeave?.();
+          }}
+        />
+      </fieldset>
     </>
   );
 }
