@@ -12291,6 +12291,12 @@
       "SessionLiveMCPServers": {
         "description": "The MCP connections a session's running harness reports.",
         "properties": {
+          "can_toggle": {
+            "default": false,
+            "description": "`True` when the harness can enable and disable servers in place.",
+            "title": "Can Toggle",
+            "type": "boolean"
+          },
           "detail": {
             "anyOf": [
               {
@@ -12306,6 +12312,12 @@
           "live": {
             "description": "`True` when the harness answered; `servers` is then current.",
             "title": "Live",
+            "type": "boolean"
+          },
+          "partial": {
+            "default": false,
+            "description": "`True` when `servers` lists only servers in a known non-default state, e.g. claude-native's disabled ones; an omitted server is then enabled with no known connection state, not unloaded.",
+            "title": "Partial",
             "type": "boolean"
           },
           "reason": {
@@ -15573,6 +15585,29 @@
           "timezone"
         ],
         "title": "SetDefaultTimezoneRequest",
+        "type": "object"
+      },
+      "SetLiveMCPServerEnabledRequest": {
+        "additionalProperties": false,
+        "description": "Body for enabling or disabling one MCP server in a session's running harness.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "enabled"
+        ],
+        "title": "SetLiveMCPServerEnabledRequest",
         "type": "object"
       },
       "SetProactiveAgentPrompt": {
@@ -25944,6 +25979,59 @@
           }
         },
         "summary": "Get Live Mcp Servers",
+        "tags": [
+          "session_mcp_servers"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/live-mcp-servers/enabled": {
+      "post": {
+        "description": "Enable or disable one MCP server in the session's running harness.\n\nclaude-native runs Claude Code's own `/mcp enable|disable`, which saves\nthe choice for the session's project folder.",
+        "operationId": "set_live_mcp_server_enabled_v1_sessions__session_id__live_mcp_servers_enabled_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetLiveMCPServerEnabledRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLiveMCPServers"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Live Mcp Server Enabled",
         "tags": [
           "session_mcp_servers"
         ]
