@@ -692,6 +692,10 @@ def test_provision_activates_an_inactive_snapshot_first(
     create from it; provision activates it (or finds that a concurrent
     launch did) and creates once it is active.
     """
+    ticks = iter([0.0])
+    monkeypatch.setattr(
+        "omnigent.onboarding.sandboxes.daytona.time.monotonic", lambda: next(ticks, 840.0)
+    )
     monkeypatch.setattr("omnigent.onboarding.sandboxes.daytona.time.sleep", lambda _s: None)
     fake_daytona.snapshots.states = [
         _FakeSnapshotState.INACTIVE,
@@ -706,6 +710,7 @@ def test_provision_activates_an_inactive_snapshot_first(
     [create] = fake_daytona.create_calls
     assert isinstance(create.params, _SnapshotParams)
     assert create.params.snapshot == "host-release"
+    assert create.timeout == 60.0
 
 
 class _FakeApiError(Exception):
@@ -732,8 +737,15 @@ class _FakeApiError(Exception):
         ),
         ([_FakeSnapshotState.ERROR], None, "is in state 'error': image pull failed"),
         ([_FakeSnapshotState.PENDING], None, "Timed out waiting for Daytona snapshot"),
+        ([_FakeSnapshotState.ACTIVE], None, "Timed out waiting for Daytona snapshot"),
     ],
-    ids=["activation-refused", "activation-failed", "failed-state", "never-active"],
+    ids=[
+        "activation-refused",
+        "activation-failed",
+        "failed-state",
+        "never-active",
+        "active-too-late",
+    ],
 )
 def test_provision_fails_loud_on_an_unusable_snapshot(
     fake_daytona: _FakeDaytonaState,

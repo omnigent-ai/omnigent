@@ -544,10 +544,10 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         click.echo(f"▸ Creating Daytona sandbox '{name}' from {source}")
         try:
             if self._snapshot is not None:
-                self._ensure_snapshot_active(self._snapshot)
+                remaining = self._ensure_snapshot_active(self._snapshot)
                 handle = self._daytona().create(
                     daytona.CreateSandboxFromSnapshotParams(snapshot=self._snapshot, **options),
-                    timeout=_CREATE_TIMEOUT_S,
+                    timeout=remaining,
                 )
             else:
                 handle = self._daytona().create(
@@ -575,7 +575,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         click.echo(f"  → created {sandbox_id}")
         return sandbox_id
 
-    def _ensure_snapshot_active(self, snapshot: str) -> None:
+    def _ensure_snapshot_active(self, snapshot: str) -> float:
         """
         Wait until *snapshot* is active, activating it first if inactive.
 
@@ -583,10 +583,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         create from an inactive snapshot fails.
 
         :param snapshot: Name of the registered snapshot.
+        :returns: Seconds remaining from the sandbox creation timeout.
         :raises click.ClickException: When activation is refused, the
             snapshot is in a failed state, or it is not active within the
             create timeout.
         """
+        deadline = time.monotonic() + _CREATE_TIMEOUT_S
         client = self._daytona()
         info = client.snapshot.get(snapshot)
         if _snapshot_state(info) == "inactive":
@@ -602,20 +604,23 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                     raise click.ClickException(
                         f"Could not activate Daytona snapshot '{snapshot}': {reason}"
                     ) from exc
-        deadline = time.monotonic() + _CREATE_TIMEOUT_S
-        while (state := _snapshot_state(info)) != "active":
+        while True:
+            state = _snapshot_state(info)
             if state in _SNAPSHOT_FAILED_STATES:
                 reason = getattr(info, "error_reason", None)
                 raise click.ClickException(
                     f"Daytona snapshot '{snapshot}' is in state {state!r}"
                     f"{f': {reason}' if reason else ''}; it cannot create sandboxes."
                 )
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise click.ClickException(
                     f"Timed out waiting for Daytona snapshot '{snapshot}' to become active "
                     f"(state: {state!r})."
                 )
-            time.sleep(1.0)
+            if state == "active":
+                return remaining
+            time.sleep(min(1.0, remaining))
             info = client.snapshot.get(snapshot)
 
     def _wait_for_archive(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
