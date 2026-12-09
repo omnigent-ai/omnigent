@@ -16,6 +16,7 @@ from omnigent.policies.shell_approval import (
     SHELL_COMMAND_MAX_CHARS,
     sanitize_agent_purpose,
     shell_approval_details,
+    shell_call_too_long_to_review,
 )
 from omnigent.policies.types import EvaluationContext
 from omnigent.spec.types import Phase
@@ -174,3 +175,23 @@ def test_details_bound_the_other_arguments() -> None:
     assert len(other) == 20
     assert isinstance(other["note"], str) and len(other["note"]) == 1000
     assert other["note"].endswith("…")
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "too_long"),
+    [
+        ("sys_os_shell", {"command": "x" * SHELL_COMMAND_MAX_CHARS}, False),
+        ("sys_os_shell", {"command": "x" * (SHELL_COMMAND_MAX_CHARS + 1)}, True),
+        ("Bash", {"command": "ls", "description": "d" * 5000}, False),
+        ("Bash", {"command": "ls", "note": "y" * 5000}, True),
+        ("Bash", {"command": "ls", "k" * 1001: 1}, True),
+        ("Bash", {"command": "ls", **{f"extra_{index}": index for index in range(20)}}, False),
+        ("Bash", {"command": "ls", **{f"extra_{index}": index for index in range(21)}}, True),
+        # Only shell commands get the structured card.
+        ("sys_os_read", {"command": "x" * (SHELL_COMMAND_MAX_CHARS + 1)}, False),
+        ("sys_os_shell", "x" * (SHELL_COMMAND_MAX_CHARS + 1), False),
+    ],
+)
+def test_shell_call_too_long_to_review(tool_name: str, arguments: object, too_long: bool) -> None:
+    """A call the card would have to cut is reported, so it can be refused, not approved unseen."""
+    assert shell_call_too_long_to_review(tool_name, arguments) is too_long
