@@ -8,8 +8,9 @@ in the tab is not enough. :class:`ChromeProfileSetup` runs the one-time sign-in:
    Chrome can't list them), and hold the host's Chrome
    (:meth:`ChromeBrowserHost.hold_for_setup`).
 2. Launch Chrome VISIBLE on the same profile at the deployment's
-   ``setup_start_url``. Its DevTools connection is a pipe only the host holds,
-   so runners and agents see the usual port refuse and can't drive the window.
+   ``setup_start_url``, or at a start page the owner chose, which needs no
+   setting. Its DevTools connection is a pipe only the host holds, so runners
+   and agents see the usual port refuse and can't drive the window.
 3. Follow the sign-in. A work account moves into a new profile window and
    closes the first tab; that window's tab is adopted, not taken as the end.
 4. Finish when a tab in a profile other than the first window's reaches
@@ -410,8 +411,15 @@ class ChromeProfileSetup:
 
         update_state(self._chrome.state_file, change)
 
-    async def start(self, setup_id: str, session_id: str) -> SetupStartResult:
-        """Start setup for *session_id*, or say why not; returns once it is under way."""
+    async def start(
+        self, setup_id: str, session_id: str, start_url: str | None = None
+    ) -> SetupStartResult:
+        """Start setup for *session_id*, or say why not; returns once it is under way.
+
+        :param start_url: The page the window opens at, in place of the setting's
+            ``setup_start_url``. With it, setup runs without a setting and, unless
+            the setting has a ``setup_done_pattern``, finishes when the window closes.
+        """
         running = self.running_setup_id
         if running is not None:
             return SetupStartResult(START_ALREADY_RUNNING, setup_id=running)
@@ -419,6 +427,16 @@ class ChromeProfileSetup:
         if unavailable is not None:
             return SetupStartResult(START_UNAVAILABLE, error=unavailable)
         setting = self._setting()
+        if start_url is not None:
+            if navigable_url(start_url) is None:
+                return SetupStartResult(
+                    START_UNAVAILABLE, error="The start page must be an http(s) address."
+                )
+            setting = (
+                ChromeBrowserProfileSetup(setup_start_url=start_url)
+                if setting is None
+                else setting.model_copy(update={"setup_start_url": start_url})
+            )
         if setting is None:
             return SetupStartResult(
                 START_UNAVAILABLE, error="Browser setup isn't configured for this host."
@@ -438,11 +456,14 @@ class ChromeProfileSetup:
         self._starts.append(now)
         self._setup_id = setup_id
         self._cancel = asyncio.Event()
+        # Only a chosen start page says so: a configured setup keeps its card as it was.
+        close_when_done = start_url is not None and setting.setup_done_pattern is None
         began: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         # The task exists before any await, so a concurrent start joins it and a
         # cancel reaches it; it also finishes on its own if this handler is cancelled.
         self._task = asyncio.create_task(
-            self._run(setup_id, session_id, setting, began), name="chrome-profile-setup"
+            self._run(setup_id, session_id, setting, began, close_when_done=close_when_done),
+            name="chrome-profile-setup",
         )
         await asyncio.shield(began)
         return SetupStartResult(START_STARTED, setup_id=setup_id)
@@ -514,16 +535,28 @@ class ChromeProfileSetup:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(reset), timeout=_CLOSE_GRACE_S * 3)
 
-    def _unavailable_reason(self) -> str | None:
-        if self._resetting:
-            return "The browser is being reset."
+    def can_sign_in(self) -> bool:
+        """Whether this host could open a sign-in window, so the tab may offer one."""
+        return self._no_window_reason() is None and self._chrome_binary() is not None
+
+    def _no_window_reason(self) -> str | None:
         if sys.platform == "win32":
             return "Browser setup isn't supported on Windows hosts yet."
         if not self._can_show_window():
             return "This host has no screen to show the sign-in window on."
+        return None
+
+    def _chrome_binary(self) -> str | None:
+        return self._binary or find_chrome_binary()
+
+    def _unavailable_reason(self) -> str | None:
+        if self._resetting:
+            return "The browser is being reset."
+        if (no_window := self._no_window_reason()) is not None:
+            return no_window
         if self._chrome.mode is not ChromeBrowserMode.RUNNING:
             return "The host's Chrome isn't running."
-        if (self._binary or find_chrome_binary()) is None:
+        if self._chrome_binary() is None:
             return "Google Chrome is not installed on this host."
         return None
 
@@ -533,6 +566,8 @@ class ChromeProfileSetup:
         session_id: str,
         setting: ChromeBrowserProfileSetup,
         began: asyncio.Future[None],
+        *,
+        close_when_done: bool = False,
     ) -> None:
         reason: str | None = REASON_FAILED
         held = recorded = False
@@ -545,6 +580,7 @@ class ChromeProfileSetup:
                         state=SETUP_RUNNING,
                         started_by_session=session_id,
                         message=f"Finish signing in in the Chrome window on {host_name}.",
+                        close_when_done=close_when_done,
                     )
                 )
                 _logger.info("Chrome browser setup %s started", setup_id)
@@ -607,7 +643,7 @@ class ChromeProfileSetup:
         :param already_set_up: The window opens in a profile an earlier setup signed in,
             so the done page there counts.
         """
-        binary = self._binary or find_chrome_binary()
+        binary = self._chrome_binary()
         if binary is None:
             return REASON_LAUNCH_FAILED
         command = list(

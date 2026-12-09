@@ -38,6 +38,7 @@ import {
   SERVER_SETUP_NOT_SUPPORTED_TEXT,
   SETUP_NOT_SUPPORTED_TEXT,
 } from "./ChromeBrowserSetupCard";
+import { ChromeBrowserSignInDialog } from "./ChromeBrowserSignInDialog";
 import {
   decodeFrame,
   fitPage,
@@ -61,6 +62,7 @@ import {
 import {
   type ChromeBrowserSetupResult,
   cancelChromeBrowserSetup,
+  chromeBrowserSignInAvailable,
   getChromeBrowserSetup,
   resetChromeBrowser,
   startChromeBrowserSetup,
@@ -98,6 +100,8 @@ interface PendingSetup {
   baseline: string | null;
   /** The user's page-action count when it started; any later action keeps them where they are. */
   userActions: number;
+  /** The start page chosen in the sign-in dialog; null for the host's configured setup. */
+  startUrl: string | null;
 }
 
 function delay(ms: number): Promise<void> {
@@ -228,6 +232,11 @@ export function ChromeBrowserPane({
   const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
+  // Whether the host can open a sign-in window at a page the owner picks, asked once per session.
+  const [signInAvailable, setSignInAvailable] = useState(false);
+  const [signInOpen, setSignInOpen] = useState(false);
+  // Why a setup started from the sign-in dialog failed; the runner reports none without a setting.
+  const [signInFailure, setSignInFailure] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -247,6 +256,10 @@ export function ChromeBrowserPane({
   const shownSinceTypedRef = useRef(new Set<string>());
   const cardRef = useRef<HTMLElement | null>(null);
   const pendingSetupRef = useRef<PendingSetup | null>(null);
+  // The start page of the last setup started here, which Try again reuses.
+  const lastStartUrlRef = useRef<string | null>(null);
+  // The session whose host was asked whether it can open a sign-in window.
+  const signInAskedRef = useRef<string | null>(null);
   // Set while the host's setup runs, so the next ready profile can finish it.
   const setupSeenRef = useRef(false);
   const setupDropsLeftRef = useRef(0);
@@ -314,6 +327,10 @@ export function ChromeBrowserPane({
     // A confirmation or reset asked for one session's host never acts on another's.
     setResetConfirmOpen(false);
     setResetBusy(false);
+    setSignInAvailable(false);
+    setSignInOpen(false);
+    setSignInFailure(null);
+    lastStartUrlRef.current = null;
     setSetupBusy(false);
     setSetupError(null);
     setSetupNotSupported(false);
@@ -397,6 +414,10 @@ export function ChromeBrowserPane({
     // No answer yet: keep it, so the next ready profile asks again.
     if (setup.status === "error" || setup.status === "running") return;
     pendingSetupRef.current = null;
+    if (setup.status === "failed" && pending.startUrl !== null) {
+      setSignInFailure(setup.error ?? "Browser setup didn't finish.");
+      return;
+    }
     const signedIn =
       setup.status === "idle" &&
       setup.setupCompletedAt !== undefined &&
@@ -576,7 +597,30 @@ export function ChromeBrowserPane({
     return () => clearTimeout(timer);
   }, [notice]);
 
-  const cardProfile = setupCardProfile(status, profile, viewOnly, dismissedUrl, browser?.url ?? "");
+  const runnerCardProfile = setupCardProfile(
+    status,
+    profile,
+    viewOnly,
+    dismissedUrl,
+    browser?.url ?? "",
+  );
+  // An older server has no setup routes, so it offers neither setup nor reset.
+  const serverHasSetup = info !== "loading" && info.chrome_browser_profile_setup === true;
+  const canAskSignIn = status === "live" && !viewOnly && !readOnly && serverHasSetup;
+  useEffect(() => {
+    if (!canAskSignIn || signInAskedRef.current === conversationId) return;
+    signInAskedRef.current = conversationId;
+    const session = conversationId;
+    void chromeBrowserSignInAvailable(session).then((available) => {
+      if (sessionRef.current === session && available) setSignInAvailable(true);
+    });
+  }, [canAskSignIn, conversationId]);
+
+  const cardProfile: ChromeBrowserProfile | null =
+    runnerCardProfile ??
+    (signInFailure !== null && status === "live" && !viewOnly
+      ? { status: "setup_failed", message: signInFailure }
+      : null);
   // The card hides the page, so input must not reach it.
   const interactive = status === "live" && !viewOnly && cardProfile === null;
 
@@ -718,7 +762,8 @@ export function ChromeBrowserPane({
     sendUserAction({ type: "navigate", url });
   };
 
-  const startSetup = async () => {
+  /** Start setup, at *startUrl* when given; resolves true once it runs. */
+  const startSetup = async (startUrl?: string): Promise<boolean> => {
     const session = conversationId;
     const returnUrl = pageAskedFor(
       typedUrlRef.current,
@@ -730,30 +775,42 @@ export function ChromeBrowserPane({
     setSetupError(null);
     // The last completion before this setup, to tell afterwards whether it signed in.
     const before = await getChromeBrowserSetup(session);
-    if (sessionRef.current !== session) return;
+    if (sessionRef.current !== session) return false;
     if (before.status === "error") {
       setSetupBusy(false);
       setSetupError(before.error ?? "Browser setup couldn't start.");
-      return;
+      return false;
     }
-    const result = await startChromeBrowserSetup(session);
-    if (sessionRef.current !== session) return;
+    const result = await (startUrl === undefined
+      ? startChromeBrowserSetup(session)
+      : startChromeBrowserSetup(session, startUrl));
+    if (sessionRef.current !== session) return false;
     setSetupBusy(false);
     if (result.status === "started" || result.status === "already_running") {
       pendingSetupRef.current = {
         returnUrl,
         baseline: before.setupCompletedAt ?? null,
         userActions,
+        startUrl: startUrl ?? null,
       };
+      lastStartUrlRef.current = startUrl ?? null;
+      setSignInFailure(null);
       noteSetupRunning();
       if (result.status === "started") {
         setProfile({ status: "setting_up", startedBySession: session });
       }
-    } else if (result.status === "not_supported") {
+      return true;
+    }
+    if (result.status === "not_supported" && startUrl === undefined) {
       setSetupNotSupported(true);
     } else {
       setSetupError(result.error ?? "Browser setup couldn't start.");
     }
+    return false;
+  };
+
+  const signIn = async (startUrl: string) => {
+    if (await startSetup(startUrl)) setSignInOpen(false);
   };
 
   const cancelSetup = async () => {
@@ -791,8 +848,6 @@ export function ChromeBrowserPane({
     status === "setting-up" && profile.status !== "setting_up" ? { status: "setting_up" } : profile;
   const profileMessage =
     viewOnly && (status === "live" || status === "setting-up") ? profileText(shownProfile) : null;
-  // An older server has no setup routes, so it offers neither setup nor reset.
-  const serverHasSetup = info !== "loading" && info.chrome_browser_profile_setup === true;
   let setupUnsupportedText: string | null = null;
   if (!serverHasSetup) setupUnsupportedText = SERVER_SETUP_NOT_SUPPORTED_TEXT;
   else if (setupNotSupported) setupUnsupportedText = SETUP_NOT_SUPPORTED_TEXT;
@@ -893,6 +948,16 @@ export function ChromeBrowserPane({
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                {signInAvailable && status === "live" && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      setSetupError(null);
+                      setSignInOpen(true);
+                    }}
+                  >
+                    Sign in to this browser…
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem variant="destructive" onSelect={() => setResetConfirmOpen(true)}>
                   Reset browser…
                 </DropdownMenuItem>
@@ -900,6 +965,17 @@ export function ChromeBrowserPane({
             </DropdownMenu>
           )}
       </div>
+      <ChromeBrowserSignInDialog
+        open={signInOpen && !viewOnly && status === "live"}
+        onOpenChange={(open) => {
+          setSignInOpen(open);
+          if (!open) setSetupError(null);
+        }}
+        currentUrl={browser?.url ?? ""}
+        busy={setupBusy}
+        error={setupError}
+        onSubmit={(startUrl) => void signIn(startUrl)}
+      />
       <Dialog
         open={resetConfirmOpen && !viewOnly}
         onOpenChange={(open) => !resetBusy && setResetConfirmOpen(open)}
@@ -985,8 +1061,17 @@ export function ChromeBrowserPane({
             busy={setupBusy}
             unsupportedText={setupUnsupportedText}
             error={setupError}
-            onStart={() => void startSetup()}
-            onDismiss={() => setDismissedUrl(browser?.url ?? "")}
+            onStart={() =>
+              void startSetup(
+                cardProfile.status === "setup_failed"
+                  ? (lastStartUrlRef.current ?? undefined)
+                  : undefined,
+              )
+            }
+            onDismiss={() => {
+              setDismissedUrl(browser?.url ?? "");
+              setSignInFailure(null);
+            }}
             onCancel={() => void cancelSetup()}
             focusRef={cardRef}
           />

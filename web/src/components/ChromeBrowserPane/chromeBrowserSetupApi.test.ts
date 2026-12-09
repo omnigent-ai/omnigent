@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "@/lib/identity";
 import {
   cancelChromeBrowserSetup,
+  chromeBrowserSignInAvailable,
   getChromeBrowserSetup,
   resetChromeBrowser,
   startChromeBrowserSetup,
@@ -114,5 +115,31 @@ describe("chromeBrowserSetupApi", () => {
       status: "error",
       error: "Couldn't reach the server. Try again.",
     });
+  });
+
+  it("sends a chosen start page as the setup's body", async () => {
+    answer(200, { status: "started", setup_id: "s1" });
+
+    await startChromeBrowserSetup("conv_1", "https://sso.example.com/");
+
+    expect(vi.mocked(authenticatedFetch).mock.calls).toEqual([
+      [
+        "/v1/sessions/conv_1/resources/chrome_browser/setup",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ start_url: "https://sso.example.com/" }),
+        },
+      ],
+    ]);
+  });
+
+  it("reads whether the host can open a sign-in window", async () => {
+    answer(200, { status: "idle", sign_in_available: true });
+    expect(await chromeBrowserSignInAvailable("conv_1")).toBe(true);
+    answer(200, { status: "idle" });
+    expect(await chromeBrowserSignInAvailable("conv_1")).toBe(false);
+    answer(403, { error: { code: "forbidden" } });
+    expect(await chromeBrowserSignInAvailable("conv_1")).toBe(false);
   });
 });

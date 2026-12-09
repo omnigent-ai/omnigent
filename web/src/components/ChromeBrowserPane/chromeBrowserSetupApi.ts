@@ -25,6 +25,8 @@ export interface ChromeBrowserSetupResult {
   startedBySession?: string;
   /** When the host's profile last finished setup; a newer value means a setup succeeded. */
   setupCompletedAt?: string;
+  /** The host can open a sign-in window at a start page the owner chooses. */
+  signInAvailable?: boolean;
 }
 
 const UNREACHABLE = "Couldn't reach the server. Try again.";
@@ -55,10 +57,20 @@ async function callSetupRoute(
   sessionId: string,
   action: string,
   method: "GET" | "POST",
+  payload?: Record<string, unknown>,
 ): Promise<ChromeBrowserSetupResult> {
   let response: Response;
   try {
-    response = await authenticatedFetch(setupPath(sessionId, action), { method });
+    response = await authenticatedFetch(
+      setupPath(sessionId, action),
+      payload === undefined
+        ? { method }
+        : {
+            method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+    );
   } catch {
     return { status: "error", error: UNREACHABLE };
   }
@@ -79,12 +91,30 @@ async function callSetupRoute(
   if (typeof fields.setup_completed_at === "string" && fields.setup_completed_at) {
     result.setupCompletedAt = fields.setup_completed_at;
   }
+  if (fields.sign_in_available === true) result.signInAvailable = true;
   return result;
 }
 
-/** Open the sign-in window on the session's host, or join a setup already running. */
-export function startChromeBrowserSetup(sessionId: string): Promise<ChromeBrowserSetupResult> {
-  return callSetupRoute(sessionId, "setup", "POST");
+/**
+ * Open the sign-in window on the session's host, or join a setup already running.
+ *
+ * @param startUrl The page the window opens at; without it, the host's profile setup setting's.
+ */
+export function startChromeBrowserSetup(
+  sessionId: string,
+  startUrl?: string,
+): Promise<ChromeBrowserSetupResult> {
+  return callSetupRoute(
+    sessionId,
+    "setup",
+    "POST",
+    startUrl === undefined ? undefined : { start_url: startUrl },
+  );
+}
+
+/** Whether the session's host can open a sign-in window at a page the owner chooses. */
+export async function chromeBrowserSignInAvailable(sessionId: string): Promise<boolean> {
+  return (await callSetupRoute(sessionId, "setup", "GET")).signInAvailable === true;
 }
 
 /** The host's setup state: `running`, `idle` or `failed`, read from the host. */

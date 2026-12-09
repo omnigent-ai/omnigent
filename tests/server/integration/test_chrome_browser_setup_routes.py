@@ -13,6 +13,7 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
+    CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
     HostChromeProfileResetFrame,
@@ -269,3 +270,91 @@ async def test_an_admin_who_owns_the_host_still_needs_to_own_the_session(db_uri:
     assert not conn.pending_chrome_profile_setup_starts
     assert not conn.pending_chrome_profile_setup_statuses
     assert not conn.pending_chrome_profile_resets
+
+
+_MANUAL_SIGN_IN_HOST = [
+    CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_FLOW,
+    CAP_CHROME_MANUAL_SIGN_IN,
+]
+
+
+async def _status_reply(
+    client: AsyncClient, host: ApplicationCommunicator, path: str, *, can_sign_in: bool
+) -> dict[str, object]:
+    """GET the setup state while the host answers idle with *can_sign_in*."""
+    status_request = asyncio.create_task(client.get(path, headers=_OWNER))
+    asked = await _next_frame(host, HostChromeProfileSetupStatusFrame)
+    await _reply(
+        host,
+        HostChromeProfileSetupStatusResultFrame(
+            request_id=asked.request_id, status="ok", state="idle", can_sign_in=can_sign_in
+        ),
+    )
+    return (await status_request).json()
+
+
+async def test_owner_starts_sign_in_at_a_start_page_they_choose(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(app, registry, capabilities=_MANUAL_SIGN_IN_HOST)
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
+    body = {"start_url": " https://sso.example.com/start?next=%2F "}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert await _status_reply(client, host, path, can_sign_in=True) == {
+            "status": "idle",
+            "sign_in_available": True,
+        }
+        assert await _status_reply(client, host, path, can_sign_in=False) == {"status": "idle"}
+
+        for headers in (_VIEWER, _ADMIN):
+            assert (await client.post(path, json=body, headers=headers)).status_code == 403
+        for bad in ("javascript:alert(1)", "file:///etc/passwd", "sso.example.com", "https://"):
+            refused = await client.post(path, json={"start_url": bad}, headers=_OWNER)
+            assert (refused.status_code, refused.json()) == (400, {"code": "invalid_input"}), bad
+        conn = registry.get(_HOST_ID)
+        assert conn is not None and not conn.pending_chrome_profile_setup_starts
+
+        start = asyncio.create_task(client.post(path, json=body, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeProfileSetupFrame)
+        assert (sent.session_id, sent.start_url) == (
+            session_id,
+            "https://sso.example.com/start?next=%2F",
+        )
+        await _reply(
+            host,
+            HostChromeProfileSetupResultFrame(
+                request_id=sent.request_id, status="started", setup_id=sent.setup_id
+            ),
+        )
+        assert (await start).json() == {"status": "started", "setup_id": sent.setup_id}
+
+        # Without a body, setup runs on the host's setting, as before.
+        start = asyncio.create_task(client.post(path, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeProfileSetupFrame)
+        assert sent.start_url is None
+        await _reply(
+            host,
+            HostChromeProfileSetupResultFrame(
+                request_id=sent.request_id, status="already_running", setup_id="earlier"
+            ),
+        )
+        assert (await start).json() == {"status": "already_running", "setup_id": "earlier"}
+
+
+async def test_a_host_without_manual_sign_in_offers_none_and_refuses_a_start_page(
+    db_uri: str,
+) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert await _status_reply(client, host, path, can_sign_in=True) == {"status": "idle"}
+        response = await client.post(
+            path, json={"start_url": "https://sso.example.com/"}, headers=_OWNER
+        )
+    assert response.status_code == 409
+    assert response.json()["status"] == "not_supported"
+    conn = registry.get(_HOST_ID)
+    assert conn is not None and not conn.pending_chrome_profile_setup_starts

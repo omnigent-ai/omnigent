@@ -113,6 +113,9 @@ CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
 # The host runs ``host.chrome_profile_setup*`` and ``host.chrome_profile_reset``
 # for its host-owned Chrome:
 CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
+# The host's setup takes a ``start_url`` and runs without a profile setup
+# setting, and its setup status says whether it can open the sign-in window:
+CAP_CHROME_MANUAL_SIGN_IN = "chrome_manual_sign_in"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -139,6 +142,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_MEMORY_IMPORT_SKILL,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
+    CAP_CHROME_MANUAL_SIGN_IN,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
@@ -1779,11 +1783,15 @@ class HostChromeProfileSetupFrame:
     :param request_id: Correlates the result, e.g. ``"9f2c41d0a7b3e6c5"``.
     :param setup_id: Server-assigned id the completion frame carries back.
     :param session_id: The session whose owner asked, e.g. ``"conv_abc123"``.
+    :param start_url: The http(s) page the sign-in window opens at, in place of
+        the setting's ``setup_start_url``; with it, setup runs without a setting.
+        Sent only to hosts advertising :data:`CAP_CHROME_MANUAL_SIGN_IN`.
     """
 
     request_id: str
     setup_id: str
     session_id: str
+    start_url: str | None = None
 
 
 @dataclass
@@ -1850,6 +1858,8 @@ class HostChromeProfileSetupStatusResultFrame:
     :param state: ``"idle"``, ``"setting_up"`` or ``"setup_failed"``.
     :param message: The fixed, user-facing text for *state*, if any.
     :param setup_completed_at: ISO-8601 UTC time setup last finished.
+    :param can_sign_in: Whether the host can open a sign-in window, so the tab
+        may offer one; always false from a host without :data:`CAP_CHROME_MANUAL_SIGN_IN`.
     """
 
     request_id: str
@@ -1860,6 +1870,7 @@ class HostChromeProfileSetupStatusResultFrame:
     message: str | None = None
     setup_completed_at: str | None = None
     error: str | None = None
+    can_sign_in: bool = False
 
 
 @dataclass
@@ -2776,14 +2787,15 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostChromeProfileSetupFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.CHROME_PROFILE_SETUP.value,
-                "request_id": frame.request_id,
-                "setup_id": frame.setup_id,
-                "session_id": frame.session_id,
-            }
-        )
+        setup_payload: _JsonObject = {
+            "kind": HostFrameKind.CHROME_PROFILE_SETUP.value,
+            "request_id": frame.request_id,
+            "setup_id": frame.setup_id,
+            "session_id": frame.session_id,
+        }
+        if frame.start_url is not None:
+            setup_payload["start_url"] = frame.start_url
+        return _encode_payload(setup_payload)
     if isinstance(frame, HostChromeProfileSetupResultFrame):
         return _encode_payload(
             {
@@ -2840,6 +2852,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "message": frame.message,
                 "setup_completed_at": frame.setup_completed_at,
                 "error": frame.error,
+                "can_sign_in": frame.can_sign_in,
             }
         )
     if isinstance(frame, HostChromeProfileResetFrame):
@@ -3364,6 +3377,7 @@ def _decode_known_host_frame(
                 request_id=_required_str(msg, "request_id"),
                 setup_id=_required_str(msg, "setup_id"),
                 session_id=_required_str(msg, "session_id"),
+                start_url=_optional_nullable_str(msg, "start_url"),
             )
         case HostFrameKind.CHROME_PROFILE_SETUP_RESULT:
             return HostChromeProfileSetupResultFrame(
@@ -3402,6 +3416,7 @@ def _decode_known_host_frame(
                 message=_optional_nullable_str(msg, "message"),
                 setup_completed_at=_optional_nullable_str(msg, "setup_completed_at"),
                 error=_optional_nullable_str(msg, "error"),
+                can_sign_in=_optional_bool(msg, "can_sign_in"),
             )
         case HostFrameKind.CHROME_PROFILE_RESET:
             return HostChromeProfileResetFrame(

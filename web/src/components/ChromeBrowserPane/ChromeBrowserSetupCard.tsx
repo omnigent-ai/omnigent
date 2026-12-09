@@ -98,11 +98,21 @@ export function ChromeBrowserSetupCard({
           <LoaderCircleIcon aria-hidden className="size-4 shrink-0 animate-spin" />
           {profile.message ?? "Finish signing in in the Chrome window on this session's host."}
         </p>
-        <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
-          <li>Sign in to your work account.</li>
-          <li>Accept when Chrome asks to make this a work profile.</li>
-          <li>Keep going in the new window until the work page loads.</li>
-        </ol>
+        {profile.closeWhenDone ? (
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
+            <li>Sign in to your account.</li>
+            <li>
+              If Chrome asks to make this a work profile, accept. It may move you to a new window.
+            </li>
+            <li>Close the Chrome window when you&apos;re done.</li>
+          </ol>
+        ) : (
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
+            <li>Sign in to your work account.</li>
+            <li>Accept when Chrome asks to make this a work profile.</li>
+            <li>Keep going in the new window until the work page loads.</li>
+          </ol>
+        )}
         <div className="mt-4 flex items-center gap-3">
           <span className="text-muted-foreground text-xs">
             This tab comes back by itself and reopens the page you asked for.

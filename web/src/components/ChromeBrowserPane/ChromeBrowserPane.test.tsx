@@ -8,6 +8,7 @@ import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import {
   cancelChromeBrowserSetup,
+  chromeBrowserSignInAvailable,
   getChromeBrowserSetup,
   resetChromeBrowser,
   startChromeBrowserSetup,
@@ -18,6 +19,7 @@ vi.mock("./chromeBrowserSetupApi", () => ({
   getChromeBrowserSetup: vi.fn(),
   cancelChromeBrowserSetup: vi.fn(),
   resetChromeBrowser: vi.fn(),
+  chromeBrowserSignInAvailable: vi.fn(),
 }));
 
 // Whether the server serves the setup routes; an older server doesn't.
@@ -153,6 +155,7 @@ beforeEach(() => {
     getChromeBrowserSetup,
     cancelChromeBrowserSetup,
     resetChromeBrowser,
+    chromeBrowserSignInAvailable,
   ]) {
     vi.mocked(call).mockReset();
   }
@@ -161,6 +164,7 @@ beforeEach(() => {
   vi.mocked(getChromeBrowserSetup).mockResolvedValue({ status: "idle" });
   vi.mocked(cancelChromeBrowserSetup).mockResolvedValue({ status: "ok" });
   vi.mocked(resetChromeBrowser).mockResolvedValue({ status: "ok" });
+  vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(false);
   FakeWebSocket.instances = [];
   vi.stubGlobal("WebSocket", FakeWebSocket);
   vi.stubGlobal(
@@ -1054,6 +1058,127 @@ describe("ChromeBrowserPane", () => {
       await screen.findByText("Browser setup is running on this host. Try again when it ends."),
     ).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("offers Sign in to this browser… only when the session's host can open a sign-in window", async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await waitFor(() => expect(chromeBrowserSignInAvailable).toHaveBeenCalledWith("conv_1"));
+
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    expect(screen.queryByRole("menuitem", { name: "Sign in to this browser…" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Reset browser…" })).toBeInTheDocument();
+    unmount();
+
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOn(1);
+    await user.click(await screen.findByRole("button", { name: "Browser menu" }));
+    expect(
+      await screen.findByRole("menuitem", { name: "Sign in to this browser…" }),
+    ).toBeInTheDocument();
+  });
+
+  it("doesn't ask a view-only viewer's host whether it can sign in", async () => {
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive(true);
+
+    expect(chromeBrowserSignInAvailable).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Browser menu" })).toBeNull();
+  });
+
+  it("signs the browser in at the start page chosen in the dialog", async () => {
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Sign in to this browser…" }));
+
+    const dialog = screen.getByRole("dialog", { name: "Sign in to this browser" });
+    const field = within(dialog).getByRole("textbox", { name: "Start page" });
+    expect(field).toHaveValue("https://example.com/");
+    expect(dialog).toHaveTextContent(
+      "Every agent on this host can use this sign-in and act as that account.",
+    );
+    expect(within(dialog).queryByRole("checkbox")).toBeNull();
+
+    await user.clear(field);
+    await user.type(field, "sso.example.com");
+    await user.click(within(dialog).getByRole("button", { name: "Open sign-in window" }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "Enter an http:// or https:// address.",
+    );
+    expect(startChromeBrowserSetup).not.toHaveBeenCalled();
+
+    await user.clear(field);
+    await user.type(field, "https://sso.example.com/start");
+    await user.click(within(dialog).getByRole("button", { name: "Open sign-in window" }));
+
+    expect(startChromeBrowserSetup).toHaveBeenCalledWith("conv_1", "https://sso.example.com/start");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await showProfile({
+      status: "setting_up",
+      started_by_session: "conv_1",
+      close_when_done: true,
+    });
+    expect(screen.getByText("Close the Chrome window when you're done.")).toBeInTheDocument();
+  });
+
+  it("keeps the sign-in dialog open with the reason the host refused", async () => {
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(startChromeBrowserSetup).mockResolvedValue({
+      status: "rate_limited",
+      error: "Browser setup was started 3 times in 10 minutes. Try again later.",
+    });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Sign in to this browser…" }));
+    await user.click(screen.getByRole("button", { name: "Open sign-in window" }));
+
+    const dialog = screen.getByRole("dialog", { name: "Sign in to this browser" });
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("3 times in 10 minutes");
+    expect(within(dialog).getByRole("button", { name: "Open sign-in window" })).toBeEnabled();
+  });
+
+  it("shows why a sign-in from the dialog failed, and tries again at the same start page", async () => {
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(getChromeBrowserSetup)
+      .mockResolvedValueOnce({ status: "idle" })
+      .mockResolvedValueOnce({
+        status: "failed",
+        error: "Browser setup stopped: the Chrome window closed before sign-in ended.",
+      })
+      .mockResolvedValue({ status: "idle" });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Sign in to this browser…" }));
+    const field = screen.getByRole("textbox", { name: "Start page" });
+    await user.clear(field);
+    await user.type(field, "https://sso.example.com/start");
+    await user.click(screen.getByRole("button", { name: "Open sign-in window" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Without a profile setup setting the runner reports the page as ready once setup ends.
+    await showProfile({ status: "ready" });
+
+    expect(
+      await screen.findByText(
+        "Browser setup stopped: the Chrome window closed before sign-in ended.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(startChromeBrowserSetup).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(startChromeBrowserSetup).mock.calls[1]).toEqual([
+      "conv_1",
+      "https://sso.example.com/start",
+    ]);
   });
 
   it("hides the browser menu while the session isn't running", async () => {

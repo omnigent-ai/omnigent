@@ -355,6 +355,79 @@ async def test_setup_is_unavailable_without_a_setting_or_a_screen(
     assert host_can_show_window({"DISPLAY": ":0"}, "linux")
 
 
+def _recording_window(script: str, start_urls: list[str]) -> Any:
+    """A fake window that also notes each start page the setup command opens."""
+    build = _fake_window(script)
+
+    def record(binary: str, **kwargs: Any) -> Sequence[str]:
+        start_urls.append(kwargs["start_url"])
+        return build(binary, **kwargs)
+
+    return record
+
+
+@pytest.mark.parametrize(
+    ("setting", "script", "close_when_done"),
+    [
+        # No setting: the chosen page opens, and closing the signed-in window finishes.
+        (None, "sign_in_then_close", True),
+        # A setting's done page still decides when setup ends; only its start page is replaced.
+        (_SETTING, "switch_profile", False),
+    ],
+    ids=["no-setting", "setting-done-page"],
+)
+async def test_setup_opens_at_a_chosen_start_page(
+    host: ChromeBrowserHost,
+    setting: ChromeBrowserProfileSetup | None,
+    script: str,
+    close_when_done: bool,
+) -> None:
+    outcomes: list[SetupOutcome] = []
+    start_urls: list[str] = []
+    setup = _setup(
+        host,
+        outcomes,
+        setting=setting,
+        command_builder=_recording_window(script, start_urls),
+    )
+
+    started = await setup.start("setup-1", "session-a", start_url="https://login.example.com/")
+
+    assert started.status == "started"
+    running = read_state(host.state_file).setup
+    assert (running.state, running.close_when_done) == (SETUP_RUNNING, close_when_done)
+    assert await _finished(outcomes) == SetupOutcome("setup-1", success=True)
+    assert start_urls == ["https://login.example.com/"]
+    state = read_state(host.state_file)
+    assert state.setup == ChromeBrowserSetup(state=SETUP_IDLE)
+    assert state.setup_completed_at is not None
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+
+
+async def test_a_chosen_start_page_must_be_http_and_shares_the_start_limit(
+    host: ChromeBrowserHost,
+) -> None:
+    clock = _Clock()
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle", setting=None, clock=clock)
+
+    for bad in ("--renderer-cmd-prefix=/bin/sh", "file:///etc/passwd", "javascript:alert(1)"):
+        refused = await setup.start("s", "a", start_url=bad)
+        assert refused.status == "unavailable", bad
+    for setup_id in ("setup-1", "setup-2", "setup-3"):
+        started = await setup.start(setup_id, "a", start_url="https://login.example.com/")
+        assert started.status == "started"
+        assert await setup.cancel(setup_id)
+    limited = await setup.start("setup-4", "a", start_url="https://login.example.com/")
+    assert limited.status == "rate_limited"
+    assert setup.can_sign_in()
+    no_screen = _setup(host, outcomes, setting=None, can_show_window=lambda: False)
+    assert not no_screen.can_sign_in()
+    assert (await no_screen.start("s", "a", start_url="https://login.example.com/")).error == (
+        "This host has no screen to show the sign-in window on."
+    )
+
+
 async def test_a_host_killed_mid_setup_leaves_no_stuck_setup_on_next_start(tmp_path: Path) -> None:
     first = _new_host(tmp_path)
     first.prepare()

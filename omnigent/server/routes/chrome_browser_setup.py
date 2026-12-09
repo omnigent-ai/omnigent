@@ -4,7 +4,8 @@ Only the session's owner who also owns its host may call them. The server forwar
 session's host as a ``host.chrome_profile_setup*`` or ``host.chrome_profile_reset``
 frame; the host runs the setup and its runners show progress from the host's
 state file. A host too old to advertise :data:`CAP_CHROME_PROFILE_SETUP_FLOW` gets
-``not_supported`` without a frame.
+``not_supported`` without a frame, as does a setup with a ``start_url`` on a host
+without :data:`CAP_CHROME_MANUAL_SIGN_IN`.
 """
 
 from __future__ import annotations
@@ -15,15 +16,18 @@ from typing import Any, Final
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import (
+    CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP_FLOW,
     HostChromeProfileResetFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupStatusFrame,
 )
+from omnigent.runner.chrome_browser import navigable_url
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
@@ -52,6 +56,14 @@ _STATUS_CODES: Final[dict[str, int]] = {
     "idle": 200,
     "failed": 200,
 }
+
+
+class ChromeBrowserSetupStartRequest(BaseModel):
+    """Optional body for starting setup."""
+
+    start_url: str | None = None
+    """An http(s) page to open the sign-in window at, in place of the profile
+    setup setting's start page. With it, setup runs even without a setting."""
 
 
 def _response(status: str, http_status: int | None = None, **fields: Any) -> JSONResponse:
@@ -131,11 +143,30 @@ def create_chrome_browser_setup_router(
         return conn
 
     @router.post("/sessions/{session_id}/resources/chrome_browser/setup")
-    async def start_chrome_browser_setup(request: Request, session_id: str) -> JSONResponse:
+    async def start_chrome_browser_setup(
+        request: Request, session_id: str, body: ChromeBrowserSetupStartRequest | None = None
+    ) -> JSONResponse:
         """Open the sign-in window on the session's host; joins one already running."""
         conn = await owned_host(request, session_id)
         if isinstance(conn, JSONResponse):
             return conn
+        start_url = body.start_url if body is not None else None
+        if start_url is not None:
+            start_url = navigable_url(start_url)
+            if start_url is None:
+                raise OmnigentError(
+                    "The start page must be an http:// or https:// address",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if CAP_CHROME_MANUAL_SIGN_IN not in conn.hello.capabilities:
+                return _response(
+                    "not_supported",
+                    409,
+                    error=(
+                        "This session's host is too old to sign the browser in from a start "
+                        "page. Update it."
+                    ),
+                )
         request_id = secrets.token_hex(8)
         setup_id = secrets.token_hex(16)
         result = await proxy_host_rpc(
@@ -144,7 +175,10 @@ def create_chrome_browser_setup_router(
             request_id=request_id,
             pending=conn.pending_chrome_profile_setup_starts,
             frame=HostChromeProfileSetupFrame(
-                request_id=request_id, setup_id=setup_id, session_id=session_id
+                request_id=request_id,
+                setup_id=setup_id,
+                session_id=session_id,
+                start_url=start_url,
             ),
             timeout_s=_START_TIMEOUT_S,
             action="start Chrome browser setup",
@@ -155,7 +189,11 @@ def create_chrome_browser_setup_router(
 
     @router.get("/sessions/{session_id}/resources/chrome_browser/setup")
     async def get_chrome_browser_setup(request: Request, session_id: str) -> JSONResponse:
-        """The host's setup state: ``running``, ``idle`` or ``failed``, read from the host."""
+        """The host's setup state: ``running``, ``idle`` or ``failed``, read from the host.
+
+        ``sign_in_available`` is true when the host can open a sign-in window at a
+        start page the owner chooses.
+        """
         conn = await owned_host(request, session_id)
         if isinstance(conn, JSONResponse):
             return conn
@@ -180,6 +218,10 @@ def create_chrome_browser_setup_router(
             setup_id=result.get("setup_id"),
             started_by_session=result.get("started_by_session"),
             setup_completed_at=result.get("setup_completed_at"),
+            sign_in_available=(
+                CAP_CHROME_MANUAL_SIGN_IN in conn.hello.capabilities
+                and result.get("can_sign_in") is True
+            ),
             # A running setup's message is progress, not an error.
             **{"message" if status == "running" else "error": result.get("message")},
         )

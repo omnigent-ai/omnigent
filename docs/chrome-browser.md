@@ -134,10 +134,32 @@ account, accept the managed-profile prompt, then restart Chrome with the
 profile it moved the account into (`--profile-directory`). These manual steps
 have not been verified end to end with Omnigent yet.
 
-Host-owned Chrome on a host with a screen can run that sign-in for you. It is
-opt-in twice over: the host must own its Chrome (above), and the deployment
-must have a profile setup setting (below) that says where sign-in starts and
-which pages need it.
+Host-owned Chrome on a host with a screen can run that sign-in for you, in a
+visible Chrome window on the host. The host must own its Chrome (above). Start
+it yourself from the tab's menu (below), or, when the deployment has a profile
+setup setting (further below), from the card the tab shows on a page that needs
+a signed-in profile.
+
+### Sign in from the tab's menu
+
+Choose **⋯** > **Sign in to this browser…** in the tab's toolbar. The item is
+there when you own the session and its host, the host owns its Chrome, has a
+screen (macOS, or Linux with `DISPLAY` or `WAYLAND_DISPLAY`) and has Google
+Chrome installed, and the host's Omnigent is new enough. It needs no profile
+setup setting.
+
+The dialog asks for a **Start page**, filled in with the tab's current page:
+the page the sign-in window opens at. Use your sign-in page if the current one
+keeps refusing. It must be an `http://` or `https://` address. **Open sign-in
+window** then runs the same setup as below at that page: sign in, accept the
+work-profile prompt if Chrome shows one, and close the Chrome window when you
+are done. Setup finishes when the window closes and Chrome shows a signed-in
+account. When the deployment has a profile setup setting, the page you chose
+replaces its `setup_start_url`, and its `setup_done_pattern`, if any, still
+decides when setup ends.
+
+If the window closes before Chrome shows an account, the tab says why and
+offers **Try again**, which opens the same start page.
 
 ### Set up the browser from the tab
 
@@ -168,8 +190,8 @@ it again. A window with no
 page change for 10 minutes, or closed without an account, ends setup: Chrome
 comes back as it was, and the tab shows why with **Try again**.
 
-One setup runs per host, and at most 3 start in 10 minutes, because each one
-restarts the Chrome every session uses. While it runs, the Chrome browser tab
+One setup runs per host, and at most 3 start in 10 minutes, whichever way they
+start, because each one restarts the Chrome every session uses. While it runs, the Chrome browser tab
 of every other session on the host says "Browser setup is running (started
 from <session>)." and comes back on its own page when it ends. A host whose
 Omnigent predates setup says it is too old to set the browser up; update
@@ -209,6 +231,10 @@ calls these server routes, which other clients can call too:
 `POST /v1/sessions/{session_id}/resources/chrome_browser/setup` (and
 `GET .../setup` for the host's current setup state, `.../setup/cancel`,
 `.../reset`). They are for the session's owner, who must also own the host.
+The `POST` takes an optional JSON body `{"start_url": "https://..."}` to open
+the window at that page, with or without a setting; a host too old for it
+answers `not_supported`. The `GET` answers `"sign_in_available": true` when the
+host can open the window.
 
 ### Telling the tab which pages need a signed-in profile
 

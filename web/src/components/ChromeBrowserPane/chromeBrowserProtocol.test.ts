@@ -9,6 +9,7 @@ import {
   keyMessage,
   modifierMask,
   mouseButtonName,
+  navigableStartUrl,
   pagePoint,
   parseServerMessage,
   chromeBrowserAttachPath,
@@ -110,6 +111,9 @@ describe("parseServerMessage", () => {
       type: "profile",
       profile: { status: "setting_up", message: "Finish signing in.", startedBySession: "conv_2" },
     });
+    expect(
+      parseServerMessage('{"type":"profile","status":"setting_up","close_when_done":true}'),
+    ).toEqual({ type: "profile", profile: { status: "setting_up", closeWhenDone: true } });
     expect(parseServerMessage('{"type":"profile","status":"future"}')).toBeNull();
   });
 });
@@ -208,5 +212,23 @@ describe("keyMessage", () => {
     expect(
       keyMessage({ ...NO_MODIFIERS, key: "ArrowUp", code: "ArrowUp", keyCode: 38 }, "down"),
     ).not.toHaveProperty("text");
+  });
+
+  it("accepts only an http(s) start page with a host, as the runner's navigable_url does", () => {
+    expect(navigableStartUrl("  https://sso.example.com/start?x=1 ")).toBe(
+      "https://sso.example.com/start?x=1",
+    );
+    expect(navigableStartUrl("http://localhost:8080/")).toBe("http://localhost:8080/");
+    for (const refused of [
+      "",
+      "sso.example.com",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "chrome://settings",
+      "about:blank",
+      `https://example.com/${"a".repeat(8200)}`,
+    ]) {
+      expect(navigableStartUrl(refused)).toBeNull();
+    }
   });
 });
