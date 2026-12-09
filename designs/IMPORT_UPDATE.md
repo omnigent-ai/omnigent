@@ -43,9 +43,10 @@ A plain re-import is refused with 409, so a caller can't append without destroyi
 
 ### 4.1 Record where an import ends
 
-Positions count items in the loader's **untrimmed** list: what it returns with no trimming to the
-last compaction (`--full-history` for Claude; Codex is never trimmed). A trimmed import and a full
-one of the same transcript therefore have the same end.
+Positions count items in the loader's **untrimmed** list, taken before any trimming: Claude's
+default cut to its last compaction, and the import caps every loader applies
+(`_items_within_import_cap`). A trimmed import and a full one of the same transcript therefore
+have the same end, and crossing a cap doesn't look like a rewrite.
 
 `_persist_import` already labels an import with `omnigent.import.source` and
 `omnigent.import.external_session_id`. It also writes:
@@ -57,9 +58,18 @@ one of the same transcript therefore have the same end.
 | `omnigent.import.last_item_id` | Stored id of the last item the import appended. |
 
 Only the CLI has the untrimmed list, so the loader reports both values alongside the items it
-keeps, and `POST /v1/imports` gains optional `source_end` and `source_digest` fields, which the
-server stores as labels. A request without them gets no labels,
-like an import made before this change (section 6).
+keeps, and `POST /v1/imports` gains optional `source_end` and `source_digest` fields. A request
+without them gets no labels, like an import made before this change (section 6).
+
+When the fields are present, the create writes its items and the three labels in one conversation
+store transaction, so an import either has its cursor or has no items. Ownership is granted
+afterwards, as today; it lives in another store. The response echoes `source_end`, which tells the
+CLI the cursor was stored. In a mixed fleet an older server ignores the fields, and its response
+has no `source_end`.
+
+The labels are server-owned. `_reject_server_reserved_label_seed` reserves the `omnigent.import.`
+prefix, so the sessions API can't edit them. Otherwise a client could move `last_item_id` and get
+past the `diverged` check.
 
 The digest makes "append-only" checkable. A loader that switches to another branch, finds history
 inherited from a parent session, or reads a rewritten transcript changes the prefix, so the digest
@@ -73,15 +83,20 @@ ids instead of item JSON.
 source_end, source_digest, items}`. `after` is the state the caller read; the top-level pair
 describes the source after these items.
 
-The server finds the import with `_find_existing_session` and requires owner access, as `--force`
-does. The rest is one conversation store operation in one database transaction:
+The server finds the import by its derived id (`_import_conversation_id`). It doesn't use
+`_find_existing_session`'s fallback, which reads every session carrying the external id; a session
+that only ran the source natively isn't an import and can't be appended to. It requires the session
+scope and owner access, as `--force` does. The batch has the bounds of `POST /v1/imports`: at most
+`MAX_IMPORT_ITEMS` items and the same reassembled-size cap. The rest is one conversation store
+operation in one database transaction:
 
 1. take the conversation's row lock (`_lock_conversation`: `SELECT … FOR UPDATE`, or the write lock
    on SQLite). `append()` takes the same lock for every Omnigent write, so the check below can't
    race another server replica or a turn added in Omnigent;
 2. answer 409 `stale` unless `after` equals both stored labels, so the caller reloads and retries;
 3. answer 409 `diverged` unless the conversation's latest item is still
-   `omnigent.import.last_item_id`, which means it has turns added in Omnigent;
+   `omnigent.import.last_item_id`, which means it has turns added in Omnigent. This is one indexed
+   lookup of the highest position, limit one;
 4. insert the items. A compaction first in the batch is anchored to the stored last item, where
    `_anchor_compactions` would otherwise anchor it to itself;
 5. write the three labels, commit, and return `{session_id, item_count, source_end}`.
@@ -91,7 +106,8 @@ duplicate work within one process, but correctness doesn't depend on it.
 
 ### 4.3 State read
 
-`GET /v1/imports/state?source=&external_session_id=` always answers 200 on a server that has
+`GET /v1/imports/state?source=&external_session_id=` finds the import by its derived id and requires
+the same session scope and owner access as the append. It always answers 200 on a server that has
 it:
 - `{session_id: null}` when the caller has no import of that session;
 - `{session_id, source_end, source_digest, diverged}` otherwise, with `source_end` and
@@ -123,6 +139,9 @@ Further rules:
   count.
 - A session that was never imported is imported normally, with the new labels.
 - After a 409 `stale`, the CLI reloads and retries once.
+- After a lost response, the CLI doesn't resend blindly. It reads the state and continues from the
+  stored `source_end`. A create that did land answers the resend with 409, which leads to the same
+  state read.
 
 ## 5. Large sessions (optional, same primitive)
 
@@ -134,7 +153,9 @@ session from its last compaction and prints a note. With the append endpoint, it
    session-size cap;
 3. after a 413, halve that part and retry it;
 4. move on only after the server confirms a part, taking `source_end` from its response, so a retry
-   resumes where the server is rather than where the CLI thought it was.
+   resumes where the server is rather than where the CLI thought it was;
+5. stop sending parts when a response has no `source_end`, or an append answers 404: an older
+   server in a mixed fleet took the request. The CLI then reports the session as partly imported.
 
 If a single item is still too large on its own:
 - before anything is committed, the CLI falls back to today's behavior: the import from the last
@@ -174,7 +195,11 @@ This is worth doing only where such caps are common, so it can ship separately.
   - two appends racing with the same `after`: one wins, the other gets `stale`;
   - an Omnigent turn racing an append: the append gets `diverged`;
   - a failed insert leaves the items and the labels unchanged;
-  - the owner check;
+  - a create with the new fields stores its items and labels together, and echoes `source_end`;
+  - the sessions API refuses to edit `omnigent.import.*` labels;
+  - the session scope and owner checks, on the append and the state read;
+  - a session that only ran natively can't be appended to;
+  - a batch over the item or size cap is refused;
   - the state read for no import, an import without labels, and a labeled import;
   - a compaction first in an appended batch;
   - `--force` and plain 409 unchanged.
@@ -187,5 +212,7 @@ This is worth doing only where such caps are common, so it can ship separately.
   - a session never imported, and an older server;
   - `--update` with `--force` is a usage error;
   - a batch with mixed outcomes;
+  - a lost response: the CLI reads the state and continues from the stored end;
   - if section 5 is taken: part uploads after a 413, an oversized first part, a single item too
-    large before and after a committed part, and resuming from the server's `source_end`.
+    large before and after a committed part, resuming from the server's `source_end`, and a
+    response without `source_end` from an older server.
