@@ -556,26 +556,21 @@ def test_a_chat_pull_request_link_opens_its_menu(
     link.click(button="right")
     menu = page.get_by_test_id("chat-pull-request-link-menu")
     expect(menu).to_be_visible(timeout=30_000)
-    # The session links this PR already, so linking it again is offered greyed out, with why.
+    # The session links this PR already, so the menu offers removing it, and not linking it.
+    remove = menu.get_by_role("menuitem", name="Remove from this session", exact=True)
+    expect(menu.get_by_role("menuitem").last).to_have_accessible_name(
+        "Remove from this session", timeout=30_000
+    )
     link_item = menu.get_by_role("menuitem", name=re.compile(r"^Link to this session"))
-    expect(link_item).to_have_attribute("aria-disabled", "true", timeout=30_000)
-    expect(link_item).to_have_accessible_description("Already linked to this session.")
+    expect(link_item).to_have_count(0)
     expect(menu.get_by_role("menuitem", name="Open on GitHub", exact=True)).to_be_visible()
     expect(menu.get_by_role("menuitem", name="Copy GitHub link", exact=True)).to_be_visible()
-    # Shift+F10 opens the same menu from the keyboard.
+    # Shift+F10 opens the same menu from the keyboard; Escape closes it and focus returns.
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)
     link.focus()
     page.keyboard.press("Shift+F10")
     expect(menu).to_be_visible(timeout=10_000)
-    # Focus starts on the greyed-out Link item, whose reason shows as a tooltip: Escape closes
-    # the tooltip, then the menu, and focus returns to the link.
-    expect(
-        page.get_by_role("tooltip").filter(has_text="Already linked to this session.")
-    ).to_be_visible(timeout=10_000)
-    page.keyboard.press("Escape")
-    expect(page.get_by_role("tooltip")).to_have_count(0)
-    expect(menu).to_be_visible()
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)
     expect(link).to_be_focused()
@@ -587,13 +582,9 @@ def test_a_chat_pull_request_link_opens_its_menu(
     expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
         timeout=60_000
     )
-    # The menu ends with removing the linked PR from the session, which unlinks it.
+    # Removing the linked PR from the session unlinks it.
     link.click(button="right")
     expect(menu).to_be_visible(timeout=10_000)
-    remove = menu.get_by_role("menuitem", name="Remove from this session", exact=True)
-    expect(menu.get_by_role("menuitem").last).to_have_accessible_name(
-        "Remove from this session", timeout=30_000
-    )
     remove.click()
     expect(page.get_by_text(f"Removed {_REPO}#{_NUMBER} from this session")).to_be_visible(
         timeout=30_000
@@ -613,7 +604,8 @@ def test_a_chat_pull_request_link_opens_its_menu(
     link.click(button="right")
     expect(menu).to_be_visible(timeout=30_000)
     link_item = menu.get_by_role("menuitem", name=re.compile(r"^Link to this session"))
-    expect(link_item).not_to_have_attribute("aria-disabled", "true", timeout=30_000)
+    expect(link_item).to_be_visible(timeout=30_000)
+    expect(link_item).not_to_have_attribute("aria-disabled", "true")
     expect(remove).to_have_count(0)
     _assert_no_gh_call_failed(session.gh_binary)
 

@@ -379,7 +379,8 @@ describe("a chat PR link's menu", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it("names a PR the session already links, by host, repository and number", async () => {
+  it("names a PR the session already links, by host, repository and number, to a viewer who can't remove it", async () => {
+    state.canChange = false;
     state.stored = [
       {
         url: "https://github.com/ACME/app/pull/12",
@@ -419,9 +420,10 @@ describe("a chat PR link's menu", () => {
       return view;
     };
 
-    it("ends with removing it from the session, after a separator", async () => {
+    it("ends with removing it from the session, after a separator, and offers no linking", async () => {
       renderLinked();
       const menu = await openMenu(githubLink());
+      expect(screen.queryByRole("menuitem", { name: /Link to this session/ })).toBeNull();
       const entries = [...menu.querySelectorAll('[role="menuitem"], [role="separator"]')];
       expect(entries.at(-1)).toHaveAccessibleName("Remove from this session");
       expect(entries.at(-2)).toHaveAttribute("role", "separator");
@@ -477,7 +479,7 @@ describe("a chat PR link's menu", () => {
       expect(screen.queryByRole("menuitem", { name: /Remove from this session/ })).toBeNull();
     });
 
-    it("is offered in ⌘K while the link has focus", async () => {
+    it("is offered in ⌘K while the link has focus, in place of linking it", async () => {
       renderLinked();
       act(() => githubLink().focus());
       await waitFor(() =>
@@ -485,6 +487,9 @@ describe("a chat PR link's menu", () => {
           "Remove #12 from this session",
         ),
       );
+      expect(
+        registeredPaletteCommands().find((command) => command.label === "Link #12 to this session"),
+      ).toBeUndefined();
     });
 
     it("removes the PR by the URL the session's live info names, before its stored list loads", async () => {
@@ -895,7 +900,8 @@ describe("a chat PR link on a GitHub Enterprise host", () => {
     const nearby = screen.getByRole("link", { name: "7" });
     expect(nearby).toHaveAttribute("href", "https://git.example.com/acme/app/pull/7");
     await openMenu(linked);
-    expect(menuItem("Link to this session")).toHaveAttribute("aria-disabled", "true");
+    expect(menuItem("Remove from this session")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Link to this session/ })).toBeNull();
     fireEvent.keyDown(screen.getByTestId("chat-pull-request-link-menu"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull());
     await openMenu(nearby);
@@ -993,7 +999,8 @@ describe("a focused chat PR link in ⌘K", () => {
     expect(state.attachedThrough).toEqual(["conv_1"]);
   });
 
-  it("greys the command out with the menu's reason", async () => {
+  it("greys the command out with the menu's reason for a viewer who can't remove the PR", async () => {
+    state.canChange = false;
     state.stored = [
       {
         url: GITHUB_PR,

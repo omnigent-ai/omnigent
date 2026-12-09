@@ -18,7 +18,7 @@ import {
   useSessionUnlinkPending,
   useUnlinkSessionPr,
 } from "@/newPullRequestPage/hooks/useSessionPullRequests";
-import { isCommandListed } from "@/store/paletteCommands";
+import { HIDDEN, isCommandListed } from "@/store/paletteCommands";
 
 import { pullRequestShortLabel } from "../attachPullRequestItems";
 import {
@@ -113,7 +113,8 @@ export function useChatPullRequestLinkCommands(
       reviewSite: null,
       removal,
       removalPendingReason,
-      link,
+      // A menu that offers removing the PR already says it's linked, so it doesn't offer linking.
+      link: removal === "hidden" ? link : HIDDEN,
       workspaceTab,
     })
       .filter(({ availability }) => isCommandListed(availability))
