@@ -9304,6 +9304,11 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   expect(card("Hidden").queryByText("Builder")).toBeNull();
   // Only the corner mark reads a working session; the agents' text keeps the rest.
   expect(card("Running").queryByText(/Builder: running/)).toBeNull();
+  // The hand outranks the activity mark, so the agents' text reads the working session instead.
+  expect(activity("Question")).toBeNull();
+  expect(
+    card("Question").getByText(/Builder: running\. Last recorded session update:/),
+  ).toBeInTheDocument();
   expect(
     card("Idle").getByText(/Builder: idle\. Last recorded session update:/),
   ).toBeInTheDocument();

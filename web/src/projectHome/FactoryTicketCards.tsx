@@ -273,8 +273,15 @@ export function TicketCard({
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
         {/* Numbered cards drop the marks to the title's first line, below the number. */}
-        {needsYou && <NeedsYouMark className={numbered ? "mt-4" : undefined} />}
-        <TicketCardActivity status={ticket.card_status} className={numbered ? "mt-5" : undefined} />
+        {/* Needs you outranks session activity, so the corner shows one mark. */}
+        {needsYou ? (
+          <NeedsYouMark className={numbered ? "mt-4" : undefined} />
+        ) : (
+          <TicketCardActivity
+            status={ticket.card_status}
+            className={numbered ? "mt-5" : undefined}
+          />
+        )}
       </span>
       {labels.length > 0 && (
         <TicketLabelChips
@@ -308,7 +315,11 @@ export function TicketCard({
           {ticket.owner_id && <TicketOwner ownerId={ticket.owner_id} />}
         </span>
         <span className="flex shrink-0 items-center gap-2">
-          <TicketCardAgents ticketId={ticket.id} status={ticket.card_status} />
+          <TicketCardAgents
+            ticketId={ticket.id}
+            status={ticket.card_status}
+            activityMark={!needsYou}
+          />
           {(ticket.comment_count > 0 || unread) && (
             <span
               data-testid="factory-card-comments"
