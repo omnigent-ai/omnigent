@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+from omnigent.entities.conversation import ResourceEventData
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT
 from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
@@ -943,3 +946,52 @@ def test_failed_upload_releases_quota_and_can_retry(
     files = SqlAlchemyFileStore(db_uri).list(session_id).data
     assert [stored.id for stored in files] == [retried.json()["id"]]
     assert len(conversations.list_items(session_id, type="resource_event").data) == 1
+
+
+async def test_cancelled_upload_still_records_its_file_before_the_next_quota_check(
+    upload_client: tuple[TestClient, str],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request cancelled mid-write finishes the file and its event under the quota lock."""
+    monkeypatch.setattr(
+        "omnigent.server.server_config.filesystem_attachment_file_limit", lambda: 1
+    )
+    writing, release = threading.Event(), threading.Event()
+    real_put = LocalArtifactStore.put
+
+    def blocked_put(store: LocalArtifactStore, key: str, data: bytes) -> None:
+        writing.set()
+        assert release.wait(10), "test never released the blob write"
+        real_put(store, key, data)
+
+    monkeypatch.setattr(LocalArtifactStore, "put", blocked_put)
+    client, session_id = upload_client
+    url = f"/v1/sessions/{session_id}/resources/files"
+    transport = httpx.ASGITransport(app=client.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        first = asyncio.create_task(
+            http.post(url, files={"file": ("first.zip", b"PK\x03\x04 a", "application/zip")})
+        )
+        assert await asyncio.to_thread(writing.wait, 10)
+        first.cancel()
+        second = asyncio.create_task(
+            http.post(url, files={"file": ("second.zip", b"PK\x03\x04 b", "application/zip")})
+        )
+        await asyncio.sleep(0.3)
+        # The cancelled upload waits for its write; the next one waits for the lock.
+        assert not first.done()
+        assert not second.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        # The first file holds the session's only slot.
+        assert (await second).status_code == 413
+
+    stored = SqlAlchemyFileStore(db_uri).list(session_id=session_id, limit=10).data
+    assert [f.filename for f in stored] == ["first.zip"]
+    (event,) = (
+        SqlAlchemyConversationStore(db_uri).list_items(session_id, type="resource_event").data
+    )
+    assert isinstance(event.data, ResourceEventData)
+    assert event.data.resource_id == stored[0].id
