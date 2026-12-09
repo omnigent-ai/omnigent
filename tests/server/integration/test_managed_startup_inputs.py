@@ -2390,7 +2390,11 @@ async def test_host_scan_resumes_saved_input_on_next_event_after_enable(
         env.app.state.feature_flags = resolve_feature_flags({})
         startup.host_changed(env.app, conv.host_id)
         await poll_until_async(
-            lambda: not env.conv_store.list_pending_inputs(session_id), timeout_s=5
+            lambda: (
+                not env.conv_store.list_pending_inputs(session_id)
+                and len([event for event in forwarded if event.get("type") == "message"]) == 1
+            ),
+            timeout_s=5,
         )
         assert len([event for event in forwarded if event.get("type") == "message"]) == 1
     finally:
