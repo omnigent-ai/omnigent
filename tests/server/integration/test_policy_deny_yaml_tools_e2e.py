@@ -403,7 +403,7 @@ async def test_request_phase_policies_check_a_users_synthetic_input(
 
     def denials() -> list[object]:
         items = SqlAlchemyConversationStore(db_uri).list_items(session_id).data
-        return [item for item in items if "[Denied by policy:" in str(item.data)]
+        return [item for item in items if "[Denied by policy" in str(item.data)]
 
     if action == "allow":
         await check()
