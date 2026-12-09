@@ -8,9 +8,10 @@ import { latestErrorFromLabels } from "@/lib/sessionError";
 
 /**
  * Session label recording the user's acceptance of a session's work. The client
- * sends the `board_revision` it reviewed; the server stores a stamp one second
- * past `updated_at` if that revision is still current, and every later write
- * that advances `updated_at` deletes the label, so new activity reopens it.
+ * sends the `board_revision` it reviewed; the server stores `<stamp>:<write id>`,
+ * the stamp one second past `updated_at`, if that revision is still current. A
+ * reopen, and every later write that advances `updated_at`, stores a stampless
+ * `:<write id>`. No two writes store the same value.
  */
 export const BOARD_ACCEPTED_LABEL_KEY = "omnigent.board.accepted";
 
@@ -32,13 +33,13 @@ export const BOARD_COLUMNS: readonly BoardColumn[] = [
 ];
 
 /**
- * The server's acceptance stamp, or null when the session was never accepted
- * (or the label was cleared to an empty value).
+ * The server's acceptance stamp, or null when the session was never accepted or
+ * was reopened. Values without a write id are a bare stamp, or empty.
  */
 export function boardAcceptedAt(row: Pick<Conversation, "labels">): number | null {
-  const raw = row.labels?.[BOARD_ACCEPTED_LABEL_KEY];
-  if (!raw) return null;
-  const value = Number(raw);
+  const stamp = row.labels?.[BOARD_ACCEPTED_LABEL_KEY]?.split(":")[0];
+  if (!stamp) return null;
+  const value = Number(stamp);
   return Number.isFinite(value) ? value : null;
 }
 

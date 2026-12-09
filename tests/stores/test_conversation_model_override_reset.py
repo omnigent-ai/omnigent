@@ -17,6 +17,7 @@ from sqlalchemy.sql.dml import Update
 from omnigent.db import current_query_name
 from omnigent.db.db_models import (
     SqlConversation,
+    SqlConversationLabel,
     SqlConversationMetadata,
     current_workspace_id,
     workspace_scope,
@@ -280,7 +281,10 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
     statements: list[object] = []
 
     class _Session:
-        def scalar(self, _statement: object) -> str:
+        def scalar(self, statement: object) -> str | None:
+            # The session has no Board acceptance to reopen.
+            if SqlConversationLabel.__table__ in statement.get_final_froms():  # type: ignore[attr-defined]
+                return None
             return original
 
         def execute(self, statement: object) -> SimpleNamespace:

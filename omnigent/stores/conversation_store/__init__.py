@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import math
+import secrets
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -155,9 +156,34 @@ PINNED_LABEL_KEY = "omnigent.pinned"
 # under this bare key exactly like ``PINNED_LABEL_KEY``; deleted on unmute.
 MUTED_LABEL_KEY = "omnigent.muted"
 
-# The web Board's acceptance stamp: one second past the reviewed ``updated_at``,
-# written only by session PATCH (see ``omnigent.server.session_board``).
+# The web Board's acceptance, written by session PATCH and activity writers (see
+# ``omnigent.server.session_board``); values come from ``board_acceptance_value``.
 BOARD_ACCEPTED_LABEL_KEY = "omnigent.board.accepted"
+
+
+def board_acceptance_value(stamp: int | None) -> str:
+    """
+    Build a fresh acceptance label value: ``"<stamp>:<write id>"``, or
+    ``":<write id>"`` for reopened work.
+
+    The random write id keeps any two writes from storing the same value, so a
+    client can tell a lagging read of the label it replaced from a later write.
+
+    :param stamp: One second past the accepted ``updated_at``, or ``None`` to reopen.
+    :returns: e.g. ``"1700000101:9f2c4e1a7b03"`` or ``":9f2c4e1a7b03"``.
+    """
+    return f"{'' if stamp is None else stamp}:{secrets.token_hex(6)}"
+
+
+def is_board_acceptance_value(value: str | None) -> bool:
+    """
+    Whether an acceptance label value records an acceptance rather than a reopen.
+
+    :param value: The stored label value, or ``None`` when absent. Values written
+        before write ids existed are a bare stamp or ``""``.
+    :returns: ``True`` when the value carries a stamp.
+    """
+    return value is not None and value != "" and not value.startswith(":")
 
 
 def board_revision(conversation: Conversation) -> str:
@@ -1685,20 +1711,21 @@ class ConversationStore(ABC):
         Store a web Board acceptance unless the session changed since review.
 
         Stores override this to check and write in one transaction that
-        serializes with activity writers, which drop the acceptance label
+        serializes with activity writers, which reopen the acceptance label
         (``BOARD_ACCEPTED_LABEL_KEY``) whenever they advance ``updated_at``.
 
         :param conversation_id: The session being accepted, e.g. ``"conv_abc123"``.
         :param reviewed_revision: The :func:`board_revision` the user reviewed.
-        :returns: The stored stamp, one second past the reviewed ``updated_at``,
-            or ``None`` when the session is missing or changed since review.
+        :returns: The stored :func:`board_acceptance_value`, stamped one second
+            past the reviewed ``updated_at``, or ``None`` when the session is
+            missing or changed since review.
         """
         conversation = self.get_conversation(conversation_id)
         if conversation is None or board_revision(conversation) != reviewed_revision:
             return None
-        stamp = str(conversation.updated_at + 1)
-        self.set_labels(conversation_id, {BOARD_ACCEPTED_LABEL_KEY: stamp})
-        return stamp
+        value = board_acceptance_value(conversation.updated_at + 1)
+        self.set_labels(conversation_id, {BOARD_ACCEPTED_LABEL_KEY: value})
+        return value
 
     @abstractmethod
     def delete_label(

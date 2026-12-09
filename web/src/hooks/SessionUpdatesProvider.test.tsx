@@ -1050,7 +1050,13 @@ describe("SessionUpdatesProvider label write in flight", () => {
     expect(labels()).toEqual({});
   });
 
-  it("lets frames after a label write landed restore the earlier value", async () => {
+  it.each([
+    // A server that reuses values ends the write.
+    ["the replaced value, after a confirming frame", ["101", ""], false],
+    // Values never repeat, so lagging list reads show the latest write instead.
+    ["another write's value", [":elsewhere"], true],
+    ["another write's value, after a confirming frame", ["101", ":elsewhere"], true],
+  ])("lets frames after a label write landed show %s", async (_case, frames, tracked) => {
     const client = new QueryClient();
     const key = ["conversations", "", false];
     const at = (accepted: string) => ({
@@ -1074,13 +1080,14 @@ describe("SessionUpdatesProvider label write in flight", () => {
     markLabelWrite("conv_a", accept);
     renderProvider(client, ["/"]);
 
-    act(() => frameHandler()({ type: "changed", items: [at("101")] }));
-    act(() => frameHandler()({ type: "changed", items: [{ ...at(""), title: "Later" }] }));
+    for (const [index, accepted] of frames.entries())
+      act(() =>
+        frameHandler()({ type: "changed", items: [{ ...at(accepted), title: `Frame ${index}` }] }),
+      );
     expect(client.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data[0].labels).toEqual({
-      accepted: "",
+      accepted: frames.at(-1),
     });
-    // The frame superseded the Accept, so a list read in its grace window keeps the reopen.
-    expect(isLatestLabelWrite("conv_a", accept)).toBe(false);
+    expect(isLatestLabelWrite("conv_a", accept)).toBe(tracked);
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => ({
@@ -1100,7 +1107,8 @@ describe("SessionUpdatesProvider label write in flight", () => {
       ),
     });
     await waitFor(() => expect(result.current.data).toBeDefined());
-    expect(result.current.data!.pages[0].data[0].labels).toEqual({ accepted: "" });
+    // A lagging list read still showing the replaced value takes the latest frame's.
+    expect(result.current.data!.pages[0].data[0].labels).toEqual({ accepted: frames.at(-1) });
   });
 
   it("keeps a landed label write on list reads after a frame read before it committed", async () => {

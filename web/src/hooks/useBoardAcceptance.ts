@@ -6,6 +6,7 @@ import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import { LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
 import {
   expireLabelWrite,
+  hasLabelWrite,
   isLatestLabelWrite,
   markLabelWrite,
   overlayLabelIntoCaches,
@@ -21,8 +22,8 @@ import { fetchConversationById } from "./useOpenSessionRow";
  * PATCH the board acceptance label. `reviewedRevision` is the session's
  * `board_revision` the user reviewed; the server refuses it (409) once the
  * session has changed, and otherwise stores a stamp one second past its
- * `updated_at`. `null` reopens the session by clearing the label to an empty
- * value (labels are upsert-only).
+ * `updated_at`. `null` sends an empty value, which reopens the session (labels
+ * are upsert-only). Either way the server stores a value no other write repeats.
  */
 export async function setSessionBoardAccepted(
   id: string,
@@ -104,11 +105,24 @@ export function useSetBoardAccepted() {
       value,
       (copy) => atActedOnState(copy, row) && holds(copy.labels?.[BOARD_ACCEPTED_LABEL_KEY]),
     );
+  // Once the grace window passes with no frame confirming the write, read the
+  // session back from the database: a later write elsewhere may have gone unseen.
+  const reconcile = async (row: Conversation, settled: LabelWriteTombstone) => {
+    if (settled.confirmed) return;
+    const current = await fetchConversationById(row.id, queryClient).catch(() => null);
+    // A newer write from this tab owns the label.
+    if (!current || hasLabelWrite(row.id, settled.key)) return;
+    writeLabel(
+      row,
+      current.labels[BOARD_ACCEPTED_LABEL_KEY],
+      (label) => label === settled.value || label === settled.before,
+    );
+  };
   // Apply the server's label, including to a copy an older read put back.
   const settle = (row: Conversation, context: BoardAcceptContext, value: string | undefined) => {
-    const settled = { ...context.entry, value, landed: true };
+    const settled: LabelWriteTombstone = { ...context.entry, value, landed: true };
     markLabelWrite(row.id, settled);
-    expireLabelWrite(row.id, settled);
+    expireLabelWrite(row.id, settled, () => void reconcile(row, settled));
     writeLabel(
       row,
       value,

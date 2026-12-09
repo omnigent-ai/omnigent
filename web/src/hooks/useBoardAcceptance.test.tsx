@@ -471,6 +471,130 @@ describe("useSetBoardAccepted", () => {
     await waitFor(() => expect(cachedRow(client, LIST_KEY)?.board_revision).toBe("rev_newer"));
   });
 
+  it("follows a remote Reopen of a landed Accept that no frame confirmed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      // The server never repeats a value, so another tab's Reopen differs from the earlier one.
+      const reopened = row({ [BOARD_ACCEPTED_LABEL_KEY]: ":earlier" });
+      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101:mine" };
+      const reopenedElsewhere = row({ [BOARD_ACCEPTED_LABEL_KEY]: ":elsewhere" });
+      let listed = reopened;
+      let detail = row(mine);
+      vi.mocked(authenticatedFetch).mockImplementation(async (url, init) => {
+        if (init?.method === "PATCH")
+          return new Response(JSON.stringify(row(mine)), { status: 200 });
+        const body = String(url).startsWith("/v1/sessions?") ? page(listed) : detail;
+        return new Response(JSON.stringify(body), { status: 200 });
+      });
+      const client = seededClient(reopened);
+      // A copy that newer activity already reached is not the Accept's to correct.
+      const backfill = ["conversation-backfill", "conv_a"];
+      const newer = row(mine, "rev_newer");
+      client.setQueryData(backfill, newer);
+      const { result } = renderMutation(client);
+
+      act(() => result.current.mutate({ row: reopened, reviewedRevision: "rev_reviewed" }));
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      // The index has not caught up with the Accept, so the list read keeps it.
+      await act(() => client.refetchQueries({ queryKey: LIST_KEY }));
+      expect(cachedLabels(client, LIST_KEY)).toEqual({ keep: "1", ...mine });
+      expect(boardColumn(cachedRow(client, LIST_KEY)!)).toBe("done");
+
+      // Another tab reopens it; neither write streams in, and the index catches up.
+      listed = reopenedElsewhere;
+      detail = reopenedElsewhere;
+      await act(() => client.refetchQueries({ queryKey: LIST_KEY }));
+      expect(cachedRow(client, LIST_KEY)).toEqual(reopenedElsewhere);
+      expect(boardColumn(cachedRow(client, LIST_KEY)!)).toBe("needs_review");
+      // Copies no list read reached keep the Accept until the grace window ends,
+      // then follow the session read back from the database.
+      expect(cachedLabels(client, FOLDER_KEY)).toEqual({ keep: "1", ...mine });
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      await waitFor(() => expect(cachedRow(client, FOLDER_KEY)).toEqual(reopenedElsewhere));
+      expect(pinnedLabels(client)).toEqual(reopenedElsewhere.labels);
+      expect(cachedRow(client, LIST_KEY)).toEqual(reopenedElsewhere);
+      expect(client.getQueryData(backfill)).toEqual(newer);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("skips expiry's read-back once a newer write owns the label", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101:mine" };
+      const respond = deferredResponses();
+      const client = seededClient(row());
+      const { result } = renderMutation(client);
+
+      act(() => result.current.mutate({ row: row(), reviewedRevision: "rev_reviewed" }));
+      await waitFor(() => expect(respond).toHaveLength(1));
+      respond[0](new Response(JSON.stringify(row(mine)), { status: 200 }));
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      act(() => result.current.mutate({ row: row(mine), reviewedRevision: null }));
+      await waitFor(() => expect(respond).toHaveLength(2));
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+
+      // The superseded Accept reads nothing back; the Reopen still owns the label.
+      const urls = vi.mocked(authenticatedFetch).mock.calls.map(([url]) => String(url));
+      expect(urls.filter((url) => url.startsWith("/v1/sessions/conv_a?"))).toEqual([]);
+      for (const key of [LIST_KEY, FOLDER_KEY])
+        expect(cachedLabels(client, key)?.[BOARD_ACCEPTED_LABEL_KEY]).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops expiry's read-back when a newer write starts while it loads", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101:mine" };
+      let readBack: (response: Response) => void = () => {};
+      vi.mocked(authenticatedFetch).mockImplementation(async (url, init) => {
+        if (init?.method === "PATCH")
+          return new Response(JSON.stringify(row(mine)), { status: 200 });
+        if (String(url).startsWith("/v1/sessions?"))
+          return new Response(JSON.stringify(page(row())), { status: 200 });
+        return new Promise<Response>((resolve) => {
+          readBack = resolve;
+        });
+      });
+      const client = seededClient(row());
+      const { result } = renderMutation(client);
+
+      act(() => result.current.mutate({ row: row(), reviewedRevision: "rev_reviewed" }));
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      // Another write of the label starts before the read-back answers.
+      markLabelWrite("conv_a", {
+        key: BOARD_ACCEPTED_LABEL_KEY,
+        before: mine[BOARD_ACCEPTED_LABEL_KEY],
+        value: "",
+        boardRevision: "rev_reviewed",
+        updatedAt: 1_700_000_100,
+      });
+      readBack(
+        new Response(JSON.stringify(row({ [BOARD_ACCEPTED_LABEL_KEY]: ":elsewhere" })), {
+          status: 200,
+        }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      for (const key of [LIST_KEY, FOLDER_KEY])
+        expect(cachedLabels(client, key)).toEqual({ keep: "1", ...mine });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ["stored", () => accepted(), { keep: "1", ...ACCEPTED }, false],
     ["not stored", () => new Response(JSON.stringify(row()), { status: 200 }), { keep: "1" }, true],
@@ -532,13 +656,19 @@ describe("withLabelWrite", () => {
   it("drops a landed write after the reindex grace window", () => {
     vi.useFakeTimers();
     try {
+      const onExpire = vi.fn();
+      const superseded = { ...entry, value: "1700000101:superseded" };
+      markLabelWrite("conv_a", superseded);
+      expireLabelWrite("conv_a", superseded, onExpire);
       markLabelWrite("conv_a", entry);
-      expireLabelWrite("conv_a", entry);
+      expireLabelWrite("conv_a", entry, onExpire);
       vi.advanceTimersByTime(59_999);
       expect(isLatestLabelWrite("conv_a", entry)).toBe(true);
       vi.advanceTimersByTime(1);
       expect(isLatestLabelWrite("conv_a", entry)).toBe(false);
       expect(withLabelWrite(row())).toEqual(row());
+      // Only the write still current when it expires reconciles.
+      expect(onExpire).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

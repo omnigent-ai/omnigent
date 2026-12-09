@@ -157,8 +157,10 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     SessionTodosUpdate,
     SpawnTreeUsage,
+    board_acceptance_value,
     board_revision,
     family_pinned_label_key,
+    is_board_acceptance_value,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -753,23 +755,32 @@ def _drop_board_acceptance(session: Session, conversation_id: str) -> None:
     Reopen web Board work the user accepted, inside an activity write.
 
     Every write that advances a session's ``updated_at`` calls this in its own
-    transaction, so a writer that commits after an acceptance clears it
-    whatever timestamp the writer sampled. Writes nothing when there is no
-    acceptance; the locking read sees the latest commit, as a DELETE would.
+    transaction, so a writer that commits after an acceptance reopens it
+    whatever timestamp the writer sampled. It stores a fresh reopen value rather
+    than deleting the label, so the reopen never repeats a value a client saw
+    before. Writes nothing when there is no acceptance; the locking read sees
+    the latest commit.
 
     :param session: The activity write's session.
     :param conversation_id: The session whose activity is being written.
     """
-    acceptance = (
-        SqlConversationLabel.workspace_id == current_workspace_id(),
-        SqlConversationLabel.conversation_id == conversation_id,
-        SqlConversationLabel.key == BOARD_ACCEPTED_LABEL_KEY,
+    stored = session.scalar(
+        select(SqlConversationLabel.value)
+        .where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+            SqlConversationLabel.key == BOARD_ACCEPTED_LABEL_KEY,
+        )
+        .limit(1)
+        .with_for_update()
     )
-    accepted = session.scalar(
-        select(SqlConversationLabel.key).where(*acceptance).limit(1).with_for_update()
-    )
-    if accepted is not None:
-        session.execute(delete(SqlConversationLabel).where(*acceptance))
+    if is_board_acceptance_value(stored):
+        _upsert_prepared_labels(
+            session,
+            conversation_id,
+            _prepare_label_updates({BOARD_ACCEPTED_LABEL_KEY: board_acceptance_value(None)}),
+            now_epoch(),
+        )
 
 
 def _fetch_labels(
@@ -4562,13 +4573,13 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         Re-checks the reviewed :func:`board_revision` and writes the label under
         the conversation's write lock, so it serializes with activity writers:
-        one that commits afterwards drops the label (see
+        one that commits afterwards reopens it (see
         :func:`_drop_board_acceptance`).
 
         :param conversation_id: The session being accepted, e.g. ``"conv_abc123"``.
         :param reviewed_revision: The :func:`board_revision` the user reviewed.
-        :returns: The stored stamp, or ``None`` when the session is missing or
-            changed since review.
+        :returns: The stored :func:`board_acceptance_value`, or ``None`` when the
+            session is missing or changed since review.
         """
 
         def write(session: Session) -> str | None:
@@ -4576,14 +4587,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
             if row is None or board_revision(_to_conversation(row)) != reviewed_revision:
                 return None
-            stamp = str(row.updated_at + 1)
+            value = board_acceptance_value(row.updated_at + 1)
             _upsert_prepared_labels(
                 session,
                 conversation_id,
-                _prepare_label_updates({BOARD_ACCEPTED_LABEL_KEY: stamp}),
+                _prepare_label_updates({BOARD_ACCEPTED_LABEL_KEY: value}),
                 now_epoch(),
             )
-            return stamp
+            return value
 
         return run_write_transaction(self._conv_session_immediate, "accept_board_review", write)
 

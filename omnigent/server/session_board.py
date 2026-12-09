@@ -1,11 +1,13 @@
 """Server-owned acceptance for the web session Board.
 
-The Board treats a session as accepted while its acceptance label is present
-and newer than the session's ``updated_at``. The client sends the
+The Board treats a session as accepted while its acceptance label carries a
+stamp newer than the session's ``updated_at``. Every write stores a fresh
+:func:`~omnigent.stores.conversation_store.board_acceptance_value`, so a
+client can tell a lagging read of a label from a later write. The client sends the
 :func:`~omnigent.stores.conversation_store.board_revision` it reviewed (from
 the session list); the store writes the label only if that revision is still
 current, under the conversation's write lock. Every store write that later
-advances ``updated_at`` drops the label in its own transaction, so later
+advances ``updated_at`` reopens the label in its own transaction, so later
 activity reopens the work whatever timestamp its writer sampled.
 """
 
@@ -16,7 +18,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.stores.conversation_store import BOARD_ACCEPTED_LABEL_KEY, board_revision
+from omnigent.stores.conversation_store import (
+    BOARD_ACCEPTED_LABEL_KEY,
+    board_acceptance_value,
+    board_revision,
+)
 
 if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
@@ -93,7 +99,9 @@ async def write_board_acceptance(
     """
     if acceptance.reviewed_revision is None:
         await asyncio.to_thread(
-            conversation_store.set_labels, session_id, {BOARD_ACCEPTED_LABEL_KEY: ""}
+            conversation_store.set_labels,
+            session_id,
+            {BOARD_ACCEPTED_LABEL_KEY: board_acceptance_value(None)},
         )
         return
     stamp = await asyncio.to_thread(

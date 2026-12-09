@@ -1624,28 +1624,44 @@ async def test_patch_board_acceptance_stores_a_stamp_and_keeps_activity_time(
         json={"labels": {"omnigent.board.accepted": reviewed["board_revision"]}},
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["labels"]["omnigent.board.accepted"] == str(reviewed_at + 1)
+    accepted = resp.json()["labels"]["omnigent.board.accepted"]
+    assert accepted.startswith(f"{reviewed_at + 1}:")
     row = await _listed_session(client, session_id)
-    assert row["labels"]["omnigent.board.accepted"] == str(reviewed_at + 1)
+    assert row["labels"]["omnigent.board.accepted"] == accepted
     assert row["updated_at"] == reviewed_at
     assert row["board_revision"] == reviewed["board_revision"]
 
-    # Reopening clears the value without bumping the activity time either.
+    # Reopening stores a stampless value without bumping the activity time either.
+    reopened = []
+    for _ in range(2):
+        resp = await client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"labels": {"omnigent.board.accepted": ""}},
+        )
+        assert resp.status_code == 200, resp.text
+        reopened.append(resp.json()["labels"]["omnigent.board.accepted"])
+    row = await _listed_session(client, session_id)
+    assert row["labels"]["omnigent.board.accepted"] == reopened[-1]
+    assert all(value.startswith(":") for value in reopened)
+    assert row["updated_at"] == reviewed_at
+
+    # No two writes store the same value, so a client can tell a lagging read
+    # of the label it replaced from another tab's later write.
     resp = await client.patch(
         f"/v1/sessions/{session_id}",
-        json={"labels": {"omnigent.board.accepted": ""}},
+        json={"labels": {"omnigent.board.accepted": reviewed["board_revision"]}},
     )
     assert resp.status_code == 200, resp.text
-    row = await _listed_session(client, session_id)
-    assert row["labels"].get("omnigent.board.accepted", "") == ""
-    assert row["updated_at"] == reviewed_at
+    reaccepted = resp.json()["labels"]["omnigent.board.accepted"]
+    assert reaccepted.startswith(f"{reviewed_at + 1}:")
+    assert len({accepted, *reopened, reaccepted}) == 4
 
 
 async def test_activity_after_board_acceptance_reopens_it(
     client: httpx.AsyncClient,
     session_id: str,
 ) -> None:
-    """A rename after Accept drops the acceptance in its own write (the store
+    """A rename after Accept reopens the acceptance in its own write (the store
     tests cover a delayed writer and same-second output)."""
     reviewed = await _listed_session(client, session_id)
     resp = await client.patch(
@@ -1657,24 +1673,36 @@ async def test_activity_after_board_acceptance_reopens_it(
     assert resp.status_code == 200, resp.text
 
     row = await _listed_session(client, session_id)
-    assert "omnigent.board.accepted" not in row["labels"]
+    assert row["labels"]["omnigent.board.accepted"].startswith(":")
 
 
+@pytest.mark.parametrize("transport", ["json", "multipart"])
 async def test_new_session_starts_without_a_seeded_board_acceptance(
     client: httpx.AsyncClient,
     db_uri: str,
+    transport: str,
 ) -> None:
-    """A new session has had no review, so a copied acceptance label is dropped."""
-    agent = await create_test_agent(client, name="board-seed")
-    resp = await client.post(
-        "/v1/sessions",
-        json={
-            "agent_id": agent["id"],
-            "labels": {"omnigent.board.accepted": "9999999999", "kept": "yes"},
-        },
-    )
+    """A new session has had no review, so a copied acceptance label is dropped,
+    whether created from a stored agent or with an uploaded bundle."""
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    labels = {"omnigent.board.accepted": "9999999999:copied", "kept": "yes"}
+    if transport == "json":
+        agent = await create_test_agent(client, name="board-seed")
+        resp = await client.post("/v1/sessions", json={"agent_id": agent["id"], "labels": labels})
+    else:
+        resp = await post_session_bundle(
+            client.post,
+            "/v1/sessions",
+            build_agent_bundle(name="board_seed"),
+            metadata={"labels": labels},
+        )
     assert resp.status_code == 201, resp.text
-    created = SqlAlchemyConversationStore(db_uri).get_conversation(resp.json()["id"])
+    body = resp.json()
+    created = SqlAlchemyConversationStore(db_uri).get_conversation(
+        body.get("session_id", body.get("id"))
+    )
     assert created is not None
     assert created.labels["kept"] == "yes"
     assert "omnigent.board.accepted" not in created.labels

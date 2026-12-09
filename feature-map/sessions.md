@@ -1465,7 +1465,9 @@ composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Board** in the sidebar's primary navigation (desktop and the mobile drawer),
 or open `/board` directly. With the flag off the route shows Page not found and
 the sidebar has no Board row. If the session list fails to load, the page shows
-an error with a **Retry** button that reloads it.
+an error with a **Retry** button that reloads it. A card's branch and pull
+request link appear when the session has them; the pull request link opens the
+provider's page in a new browser tab.
 
 **Desktop browser:** choose **+ → Browser** in the Workspace panel or press
 ⌘/Ctrl+T. Agent browser requests and chat links with in-app opening enabled
@@ -2308,11 +2310,14 @@ its discoverability.
   and is refused with a message if the session changed after the card was
   shown, including output in the same second. A server that sends no revision
   offers no **Accept**. Errored activity the sidebar flags lands in Needs you.
-  Every write that advances `updated_at` deletes the label, so new sessions,
-  forks and native `/clear` replacements start unaccepted, and renaming,
-  archiving, filing a session into a project, or changing its model, effort or
-  harness moves an accepted card back to Needs review. The board lists only the sessions the sidebar has loaded; use **Load
-  more sessions** for older ones.
+  Every write that advances `updated_at` stores a reopened value, and new
+  sessions, forks and native `/clear` replacements start unaccepted, so new
+  output, renaming, or changing a session's model, effort or harness moves an
+  accepted card back to Needs review. Archiving removes the card from the
+  board; filing a session into a project leaves its acceptance as it was. No
+  two acceptance writes store the same value, so a tab can tell a lagging list
+  read from another tab's later Accept or Reopen. The board lists only the
+  sessions the sidebar has loaded; use **Load more sessions** for older ones.
 
 - Existing side chats on separate runners must still be closed individually.
   Hostless CLI Stop keeps its existing per-conversation behavior.

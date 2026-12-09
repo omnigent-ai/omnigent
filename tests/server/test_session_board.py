@@ -12,7 +12,11 @@ from omnigent.server.session_board import (
     resolve_board_acceptance,
     write_board_acceptance,
 )
-from omnigent.stores.conversation_store import board_revision
+from omnigent.stores.conversation_store import (
+    board_acceptance_value,
+    board_revision,
+    is_board_acceptance_value,
+)
 
 
 def _conversation(**overrides: object) -> Conversation:
@@ -98,11 +102,25 @@ async def test_write_refuses_when_the_session_changed_after_validation() -> None
     assert raised.value.code == ErrorCode.CONFLICT
 
 
-async def test_reopen_clears_the_label() -> None:
+async def test_reopen_stores_a_fresh_stampless_value() -> None:
     store = _Store(_conversation())
-    await write_board_acceptance(store, "conv_a", BoardAcceptance(None))  # type: ignore[arg-type]
-    assert store.labels == [{"omnigent.board.accepted": ""}]
+    for _ in range(2):
+        await write_board_acceptance(store, "conv_a", BoardAcceptance(None))  # type: ignore[arg-type]
+    values = [labels["omnigent.board.accepted"] for labels in store.labels]
+    assert all(value.startswith(":") and not is_board_acceptance_value(value) for value in values)
+    assert values[0] != values[1]
     assert store.accepted == []
+
+
+def test_acceptance_values_carry_a_stamp_and_never_repeat() -> None:
+    accepted = board_acceptance_value(1_700_000_101)
+    assert accepted.startswith("1700000101:")
+    assert accepted != board_acceptance_value(1_700_000_101)
+    assert is_board_acceptance_value(accepted)
+    # Values from before write ids: a bare stamp, or empty for reopened work.
+    assert is_board_acceptance_value("1700000101")
+    for reopened in (None, "", board_acceptance_value(None)):
+        assert not is_board_acceptance_value(reopened)
 
 
 def test_new_session_labels_drop_an_inherited_acceptance() -> None:

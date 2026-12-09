@@ -366,12 +366,11 @@ def test_board_acceptance_needs_an_unchanged_review(
 
     assert conversation_store.accept_board_review(session.id, "stale") is None
     assert conversation_store.accept_board_review(uuid.uuid4().hex, reviewed) is None
-    assert conversation_store.accept_board_review(session.id, reviewed) == str(
-        session.updated_at + 1
-    )
+    stored = conversation_store.accept_board_review(session.id, reviewed)
+    assert stored is not None and stored.startswith(f"{session.updated_at + 1}:")
     saved = conversation_store.get_conversation(session.id)
     assert saved is not None
-    assert saved.labels[BOARD_ACCEPTED_LABEL_KEY] == str(session.updated_at + 1)
+    assert saved.labels[BOARD_ACCEPTED_LABEL_KEY] == stored
     assert saved.updated_at == session.updated_at
     # Labels and the acceptance itself are not part of the reviewed state.
     assert board_revision(saved) == reviewed
@@ -461,7 +460,13 @@ def test_activity_writers_drop_the_board_acceptance(
 
     saved = conversation_store.get_conversation(session.id)
     assert saved is not None
-    assert BOARD_ACCEPTED_LABEL_KEY not in saved.labels
+    # A fresh stampless value rather than a deletion, so it repeats no earlier value.
+    reopened = saved.labels[BOARD_ACCEPTED_LABEL_KEY]
+    assert reopened.startswith(":")
+    # Later activity leaves reopened work's value alone.
+    conversation_store.append(session.id, [_user_message("later")])
+    later = conversation_store.get_conversation(session.id)
+    assert later is not None and later.labels[BOARD_ACCEPTED_LABEL_KEY] == reopened
 
 
 def test_same_second_output_after_review_blocks_accept(
@@ -520,7 +525,7 @@ def test_delayed_activity_writer_reopens_the_board_acceptance(
 
     saved = conversation_store.get_conversation(session.id)
     assert saved is not None
-    assert BOARD_ACCEPTED_LABEL_KEY not in saved.labels
+    assert saved.labels[BOARD_ACCEPTED_LABEL_KEY].startswith(":")
 
 
 @pytest.mark.parametrize("closed_by", ["label", "legacy_title"])

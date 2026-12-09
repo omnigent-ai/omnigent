@@ -580,7 +580,9 @@ export function withMoveTombstone<
 // list fetch while it is in flight, or soon after it lands, would repaint the
 // old value. The latest write of each session's label keeps its value on rows
 // that still show the label it replaced, at the session state it was made
-// against. Any other label value, or newer activity, is left alone.
+// against. Any other label value, or newer activity, is left alone; labels whose
+// server writes never repeat a value (the Board's) are thus safe from a later
+// write in another tab that a lagging read could otherwise look like.
 export interface LabelWriteTombstone {
   key: string;
   /** The label the write replaces; only rows still showing it are overridden. */
@@ -592,7 +594,7 @@ export interface LabelWriteTombstone {
   updatedAt: number;
   /** The server answered; streamed rows then win (see `confirmed`). */
   landed?: boolean;
-  /** A streamed row has shown `value` since it landed, so later frames are newer. */
+  /** A streamed row has shown a written value since it landed; `value` follows it. */
   confirmed?: boolean;
 }
 
@@ -618,9 +620,25 @@ export function unmarkLabelWrite(id: string, entry: LabelWriteTombstone): void {
   if (entries.size === 0) labelWrites.delete(id);
 }
 
-/** Drop a landed write once the server's reindex has caught up. */
-export function expireLabelWrite(id: string, entry: LabelWriteTombstone): void {
-  setTimeout(() => unmarkLabelWrite(id, entry), DELETED_TOMBSTONE_MS);
+/** Whether a write of this label on this session is still tracked. */
+export function hasLabelWrite(id: string, key: string): boolean {
+  return labelWrites.get(id)?.has(key) ?? false;
+}
+
+/**
+ * Drop a landed write once the server's reindex has caught up, then call
+ * `onExpire` unless a newer write or a streamed frame retired it first.
+ */
+export function expireLabelWrite(
+  id: string,
+  entry: LabelWriteTombstone,
+  onExpire?: () => void,
+): void {
+  setTimeout(() => {
+    if (!isLatestLabelWrite(id, entry)) return;
+    unmarkLabelWrite(id, entry);
+    onExpire?.();
+  }, DELETED_TOMBSTONE_MS);
 }
 
 /**
@@ -645,10 +663,18 @@ export function withLabelWrite<
         ? row.board_revision === entry.boardRevision
         : row.updated_at === entry.updatedAt;
     if (streamed && entry.landed) {
-      // Once a frame confirmed the write, a frame showing another value supersedes
-      // it, and lagging list reads must not put the superseded value back.
-      if (labels[entry.key] === entry.value) entry.confirmed = true;
-      else if (entry.confirmed) unmarkLabelWrite(row.id, entry);
+      // Frames come from the database in order. A frame showing the replaced
+      // value was read before the write committed; any other value is the
+      // latest write, which lagging list reads then show in its place.
+      const streamedValue = labels[entry.key];
+      // A frame without the label carries no write of it.
+      if (streamedValue !== undefined && streamedValue !== entry.before) {
+        entry.value = streamedValue;
+        entry.confirmed = true;
+      } else if (entry.confirmed) {
+        // A server that reuses values reopened it to the replaced one.
+        unmarkLabelWrite(row.id, entry);
+      }
       continue;
     }
     if (!sameState) continue;

@@ -23,12 +23,19 @@ function row(overrides: Partial<Conversation> = {}): Conversation {
   };
 }
 
-const accepted = (at: number) => ({ [BOARD_ACCEPTED_LABEL_KEY]: String(at) });
+const accepted = (at: number) => ({ [BOARD_ACCEPTED_LABEL_KEY]: `${at}:3f9a0c1d2e4b` });
 
 describe("boardAcceptedAt", () => {
-  it("reads the accepted timestamp and ignores empty or malformed values", () => {
+  it("reads the accepted timestamp and ignores reopened or malformed values", () => {
     expect(boardAcceptedAt(row({ labels: accepted(1_700_000_101) }))).toBe(1_700_000_101);
     expect(boardAcceptedAt(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "" } }))).toBeNull();
+    expect(
+      boardAcceptedAt(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: ":3f9a0c1d2e4b" } })),
+    ).toBeNull();
+    // A value stored before write ids is a bare stamp.
+    expect(boardAcceptedAt(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101" } }))).toBe(
+      1_700_000_101,
+    );
     expect(boardAcceptedAt(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "soon" } }))).toBeNull();
     expect(boardAcceptedAt(row())).toBeNull();
   });
