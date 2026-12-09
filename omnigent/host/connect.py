@@ -1008,6 +1008,16 @@ _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 _UPGRADE_BODY_MAX_CHARS = 300
 
 
+async def _close_blob_readers() -> None:
+    """Stop this host's long-lived blob readers; a failure is logged, never ends shutdown."""
+    try:
+        from omnigent.host.workspace_git import blob_reader
+
+        await blob_reader.close_all()
+    except Exception:
+        _logger.warning("Couldn't stop the working-copy blob readers", exc_info=True)
+
+
 async def _close_working_copy_snapshots() -> None:
     """Remove this host's working-copy stores; a failure is logged, never ends shutdown."""
     try:
@@ -5797,6 +5807,7 @@ class HostProcess:
             self._workspace_binding = None
             # After the socket stops, so no request is left to ask for the stores again.
             await _close_working_copy_snapshots()
+            await _close_blob_readers()
             if self._lifecycle_task is not None:
                 self._lifecycle_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):

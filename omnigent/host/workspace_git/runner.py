@@ -464,6 +464,8 @@ class OwnedProcess:
         self.pid = process.pid
         self.stdout = stdout
         self.stderr = stderr
+        # The child's input, when it was started with ``interactive_stdin``.
+        self.stdin: asyncio.StreamWriter | None = None
         self.returncode: int | None = None
         self._process = process
         self._transports = transports
@@ -513,18 +515,22 @@ async def start_owned_process(
     stdin: bytes | None = None,
     pipe_stderr: bool = True,
     limit: int = 2**16,
+    interactive_stdin: bool = False,
 ) -> OwnedProcess:
     """Start ``argv`` in its own session, with its output as streams.
 
     :param stdin: Written to the child's input from a thread; otherwise it reads nothing.
     :param limit: The output stream's line-length limit, for ``readline``.
+    :param interactive_stdin: Give the child's input as :attr:`OwnedProcess.stdin`, a stream
+        the caller writes to for as long as the child runs. Excludes ``stdin``.
     :raises OSError: When the program can't start.
     """
+    assert not (interactive_stdin and stdin is not None)
     process = subprocess.Popen(
         argv,
         cwd=cwd,
         env=env,
-        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin is not None or interactive_stdin else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE if pipe_stderr else subprocess.DEVNULL,
         start_new_session=True,
@@ -532,6 +538,7 @@ async def start_owned_process(
     loop = asyncio.get_running_loop()
     transports: list[asyncio.BaseTransport] = []
     streams: list[asyncio.StreamReader] = []
+    writer: asyncio.StreamWriter | None = None
     try:
         for pipe in (process.stdout, process.stderr):
             if pipe is None:
@@ -542,6 +549,13 @@ async def start_owned_process(
             )
             transports.append(transport)
             streams.append(reader)
+        if interactive_stdin:
+            assert process.stdin is not None
+            input_transport, input_protocol = await loop.connect_write_pipe(
+                lambda: asyncio.streams.FlowControlMixin(), process.stdin
+            )
+            transports.append(input_transport)
+            writer = asyncio.StreamWriter(input_transport, input_protocol, None, loop)
     except BaseException:
         # Still unreaped, so the group id is still this child's.
         with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -551,6 +565,7 @@ async def start_owned_process(
         process.wait()
         raise
     owned = OwnedProcess(process, streams[0], streams[1] if pipe_stderr else None, transports)
+    owned.stdin = writer
     if stdin is not None:
         assert process.stdin is not None
         feeding = asyncio.ensure_future(asyncio.to_thread(_feed, process.stdin, stdin))
@@ -583,10 +598,7 @@ async def _run(
                     held.callback(semaphore.release)
         except TimeoutError:
             raise GitError(GitProblem.TIMEOUT) from None
-        argv = ["git"]
-        for setting in _FIXED_CONFIGURATION:
-            argv += ["-c", setting]
-        argv += arguments
+        argv = git_argv(arguments)
         try:
             process = await start_owned_process(
                 argv,
@@ -621,6 +633,29 @@ async def _run(
             stderr=stderr.decode("utf-8", "replace"),
             overflowed=overflowed,
         )
+
+
+def git_argv(arguments: Sequence[str], configuration: Sequence[str] = ()) -> list[str]:
+    """``git`` with the fixed configuration, then ``configuration``, then ``arguments``."""
+    argv = ["git"]
+    for setting in (*_FIXED_CONFIGURATION, *configuration):
+        argv += ["-c", setting]
+    return [*argv, *arguments]
+
+
+def git_environment() -> dict[str, str]:
+    """The environment every Git child of a checkout gets, a snapshot store's aside."""
+    return _environment()
+
+
+async def git_version(deadline: Deadline) -> tuple[int, int] | None:
+    """The host's Git version, e.g. ``(2, 54)``, or ``None`` when it can't be read."""
+    return await _git_version(deadline)
+
+
+def host_semaphore() -> asyncio.Semaphore:
+    """The slots every Git child on this host shares."""
+    return _host_semaphore()
 
 
 async def _git_version(deadline: Deadline) -> tuple[int, int] | None:
@@ -844,6 +879,21 @@ class GitRepository:
         await repository._read_behavior(deadline)
         return repository
 
+    @property
+    def slots(self) -> asyncio.Semaphore:
+        """The slots this repository's Git children share."""
+        assert self._slots is not None
+        return self._slots
+
+    def repository_arguments(self) -> list[str]:
+        """The options every command on this repository starts with, before its subcommand."""
+        return [
+            *_filter_overrides(self.filter_drivers),
+            f"--git-dir={self.git_directory}",
+            f"--work-tree={self.top_level}",
+            "--no-optional-locks",
+        ]
+
     async def run(
         self,
         arguments: Sequence[str],
@@ -888,12 +938,7 @@ class GitRepository:
         assert self._slots is not None
         subcommand, *rest = arguments
         command = [subcommand, *_SUBCOMMAND_OPTIONS.get(subcommand, ()), *rest]
-        repository = [
-            *_filter_overrides(self.filter_drivers),
-            f"--git-dir={self.git_directory}",
-            f"--work-tree={self.top_level}",
-            "--no-optional-locks",
-        ]
+        repository = self.repository_arguments()
         # The repository's slot first, then the host's, always in that order.
         slots = [_background_semaphore()] if background else [self._slots, _host_semaphore()]
         return await _run(

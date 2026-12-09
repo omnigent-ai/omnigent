@@ -1050,19 +1050,35 @@ async def read_base_file(
 
         # A snapshot commit lives in the host's store; read its blobs from there.
         repository = await snapshot_reader(repository, request.commit, deadline) or repository
-        size = await _blob_size_at(repository, request, relative, deadline)
         # Larger requests are lowered to the server's limit, as for ReadFile.
         limit = min(
             request.maximum_bytes or DEFAULT_MAXIMUM_READ_BYTES, DEFAULT_MAXIMUM_READ_BYTES
         )
+        from omnigent.host.workspace_git import blob_reader
+
+        read = await blob_reader.read_blob(
+            repository,
+            request.commit,
+            repository.prefix + relative,
+            request.object,
+            limit,
+            deadline,
+        )
+        if read is None:
+            # Anything the batch process didn't answer exactly, refusals included, as before.
+            size = await _blob_size_at(repository, request, relative, deadline)
+            content = None
+        else:
+            size, content = read.size, read.content
         if size > limit:
             yield ReadBaseFileResponse(
                 metadata=FileMetadata(size=0, truncated=True, content_type=content_type)
             )
             return
-        content = await repository.run(
-            ["cat-file", "blob", request.object], deadline=deadline, stdout_bytes=size
-        )
+        if content is None:
+            content = await repository.run(
+                ["cat-file", "blob", request.object], deadline=deadline, stdout_bytes=size
+            )
     except GitError as error:
         raise connect_error(error) from error
     yield ReadBaseFileResponse(
