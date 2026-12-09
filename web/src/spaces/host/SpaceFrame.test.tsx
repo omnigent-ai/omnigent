@@ -401,6 +401,37 @@ describe("SpaceFrame", () => {
     expect(JSON.stringify(init)).not.toContain("viewer@example.com");
   });
 
+  it("tells space code which Factory project it is the Home of, only when bound", () => {
+    const initFor = (ticketsProject?: { id: string; name: string }) => {
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+            onRevisionChanged={() => {}}
+            ticketsProject={ticketsProject}
+          />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const { frameId, nonce } = mountOf(frame);
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, frameId, nonce });
+      const channel = FakeMessageChannel.created.at(-1) as FakeMessageChannel;
+      const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      view.unmount();
+      return init;
+    };
+
+    const bound = initFor({ id: "project-1", name: "Payments" });
+    expect(bound.context.capabilities).toEqual(["data.read", "tickets.read"]);
+    expect(bound.context.ticketProject).toEqual({ id: "project-1", name: "Payments" });
+
+    const standalone = initFor(undefined);
+    expect(standalone.context).not.toHaveProperty("ticketProject");
+  });
+
   describe("watch cache hand-off", () => {
     const frameContext: SpaceWatchCacheContext = {
       origin: window.location.origin,

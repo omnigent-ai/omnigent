@@ -435,6 +435,33 @@ def test_new_server_capabilities_do_not_automatically_expand_an_existing_publica
     assert "sessions.read" in service.content(app["id"])["capabilities"]
 
 
+def test_tickets_read_is_a_known_capability_and_unknown_names_are_refused(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = publish_board(service)
+    with pytest.raises(InvalidInput, match=r"sessions\.read or tickets\.read"):
+        service.create_revision(
+            app["id"],
+            {
+                "html": "<main>x</main>",
+                "sdk_version": 1,
+                "capabilities": ["tickets.write"],
+                "collections": CARDS,
+            },
+        )
+    # A revision may declare the ticket capability, and publishing it grants it.
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main>x</main>",
+            "sdk_version": 1,
+            "capabilities": ["tickets.read"],
+            "collections": CARDS,
+        },
+    )
+    service.publish(app["id"], {"revision_id": revision["id"], "if_version": app["version"]})
+    assert "tickets.read" in service.content(app["id"])["capabilities"]
+
+
 def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) -> None:
     service = spaces.service()
     app = publish_board(service)

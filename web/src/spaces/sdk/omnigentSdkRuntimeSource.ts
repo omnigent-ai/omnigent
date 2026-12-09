@@ -1718,6 +1718,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return blockedReason(context, requirement) === null;
       },
       data: Object.freeze({ collection: makeCollection }),
+      tickets: Object.freeze({
+        // Only a Home space of a Factory project has a project to read; it is bound by the host.
+        canRead: hasCapability('tickets.read') && Boolean(context.ticketProject),
+        summary: function (options) {
+          return call('tickets.v1.summary', {}, options);
+        },
+        list: function (params, options) {
+          return call('tickets.v1.list', params || {}, options);
+        },
+      }),
       sessions: Object.freeze({
         canList: hasCapability('sessions.read'),
         list: function (params, options) {

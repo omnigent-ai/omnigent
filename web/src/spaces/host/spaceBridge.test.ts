@@ -1608,6 +1608,135 @@ describe("startSpaceBridge", () => {
   });
 });
 
+describe("ticket reads", () => {
+  const BOUND_CONTEXT = {
+    ...CONTEXT,
+    capabilities: ["data.read" as const, "tickets.read" as const],
+    ticketProject: { id: "project-1", name: "Payments" },
+  };
+  const summary = { stages: [{ id: "open", name: "Open", outcome: null, count: 3, more: false }] };
+  const page = {
+    items: [
+      {
+        id: "t1",
+        number: 7,
+        title: "Synthetic ticket",
+        stageId: "open",
+        needsInput: false,
+        updatedAt: 1_700_000_000,
+      },
+    ],
+    nextCursor: null,
+  };
+
+  it("answers summary and list from the host's bound-project read", async () => {
+    const read = vi
+      .fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>()
+      .mockResolvedValueOnce(summary)
+      .mockResolvedValueOnce(page);
+    const { port, callRpc } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.summary", {}));
+    port.fromFrame(request("r2", "tickets.v1.list", { stageId: "open", limit: 5, cursor: "c1" }));
+
+    await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true, result: page }));
+    expect(port.responseFor("r1")).toMatchObject({ ok: true, result: summary });
+    expect(read).toHaveBeenNthCalledWith(1, { kind: "summary" }, expect.any(AbortSignal));
+    expect(read).toHaveBeenNthCalledWith(
+      2,
+      { kind: "list", limit: 5, stageId: "open", cursor: "c1" },
+      expect.any(AbortSignal),
+    );
+    expect(callRpc).not.toHaveBeenCalled();
+  });
+
+  it("defaults the list limit and refuses a limit over the page size", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.list", {}));
+    port.fromFrame(
+      request("r2", "tickets.v1.list", { limit: SPACE_LIMITS.maxTicketListLimit + 1 }),
+    );
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true, result: page }));
+    expect(read).toHaveBeenCalledWith({ kind: "list", limit: 20 }, expect.any(AbortSignal));
+    expect(port.responseFor("r2")).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a project parameter: the frame never names the project", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.list", { projectId: "project-2" }));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      }),
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("answers UNSUPPORTED without asking when no project is bound", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>();
+    const { port } = start({
+      context: { ...BOUND_CONTEXT, ticketProject: undefined },
+      tickets: undefined,
+      callRpc: vi.fn<CallRpc>(),
+    });
+
+    port.fromFrame(request("r1", "tickets.v1.summary", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED" },
+      }),
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("answers UNSUPPORTED without the tickets.read capability", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({
+      context: { ...CONTEXT, ticketProject: { id: "project-1", name: "Payments" } },
+      tickets: { read },
+    });
+
+    port.fromFrame(request("r1", "tickets.v1.list", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED", message: expect.stringContaining("tickets.read") },
+      }),
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("passes the reader's error code through to the frame", async () => {
+    const read = vi
+      .fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>()
+      .mockRejectedValue(new BridgeError("PERMISSION_DENIED", "No access to this project."));
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.summary", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED", message: "No access to this project." },
+      }),
+    );
+  });
+});
+
 describe("bridge reports", () => {
   it("reports the wire code of a data call the server refused", async () => {
     const onRpcFailed = vi.fn<(code: string) => void>();

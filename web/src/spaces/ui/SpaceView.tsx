@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { endSpaceOpening } from "@/lib/spaceRailTabs";
-import { SpaceFrame } from "@/spaces/host/SpaceFrame";
+import { SpaceFrame, type SpaceFrameProps } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
@@ -48,6 +48,8 @@ function PublishedSpace({
   onContentLoaded,
   onAddComment,
   commentsStacked,
+  ticketsProject,
+  ticketsViewerId,
 }: {
   space: Space;
   revision: string;
@@ -56,6 +58,8 @@ function PublishedSpace({
   onContentLoaded?: (content: SpaceContent) => void;
   onAddComment?: Parameters<typeof SpaceFrame>[0]["onAddComment"];
   commentsStacked?: boolean;
+  ticketsProject?: SpaceFrameProps["ticketsProject"];
+  ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
 }) {
   // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
@@ -203,6 +207,8 @@ function PublishedSpace({
           sessionId={sessionId}
           onAddComment={onAddComment}
           commentsStacked={commentsStacked}
+          ticketsProject={ticketsProject}
+          ticketsViewerId={ticketsViewerId}
         />
       </div>
     </div>
@@ -224,6 +230,9 @@ export interface SpaceViewProps {
   fullScreen?: boolean;
   /** Shows the session it is shown with, leaving full screen. */
   onOpenSession?: () => void;
+  /** The Factory project whose Home tab shows this space; its tickets are readable to the space. */
+  ticketsProject?: SpaceFrameProps["ticketsProject"];
+  ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
 }
 
 export function SpaceView({
@@ -235,6 +244,8 @@ export function SpaceView({
   onContentLoaded,
   fullScreen = false,
   onOpenSession,
+  ticketsProject,
+  ticketsViewerId,
 }: SpaceViewProps) {
   const navigate = useSpaceNavigate();
   const queryClient = useQueryClient();
@@ -312,6 +323,8 @@ export function SpaceView({
               onContentLoaded={onContentLoaded}
               onAddComment={comments.canComment ? comments.startComment : undefined}
               commentsStacked={comments.open}
+              ticketsProject={ticketsProject}
+              ticketsViewerId={ticketsViewerId}
             />
           ) : (
             <SpaceBuildingState

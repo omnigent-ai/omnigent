@@ -49,6 +49,7 @@ import type {
   SpaceSelection,
 } from "./spaceBridge";
 import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
+import { createSpaceTicketReader } from "./spaceTickets";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
@@ -257,6 +258,7 @@ const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set<SpaceCapability>([
   "data.read",
   "data.write",
   "sessions.read",
+  "tickets.read",
 ]);
 
 function grantedCapabilities(content: SpaceContent): SpaceCapability[] {
@@ -336,6 +338,13 @@ export interface SpaceFrameProps {
   onAddComment?: (selection: SpaceSelection) => void;
   /** The comments panel stacks below it on small screens, so the frame may shrink to fit. */
   commentsStacked?: boolean;
+  /**
+   * The Factory project whose Home tab shows this space. Its tickets are readable by the space's
+   * `tickets.v1.*` calls; without it (a space opened on its own) those calls are refused.
+   */
+  ticketsProject?: { id: string; name: string };
+  /** The signed-in viewer's Factory user id, so ticket reads can say which tickets are theirs. */
+  ticketsViewerId?: string | null;
 }
 
 interface PendingConfirmation {
@@ -445,8 +454,12 @@ export function SpaceFrame({
   sessionId,
   onAddComment,
   commentsStacked = false,
+  ticketsProject,
+  ticketsViewerId = null,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
+  // One reader per mount, so identical ticket reads within its window share one request.
+  const [ticketReader] = useState(() => createSpaceTicketReader());
   // A preview's data is seeded once, when its frame mounts; a new set of records remounts it.
   const [previewRpc] = useState(() => createPreviewRpc(undefined, previewRecords));
   const colorScheme = useResolvedThemeMode();
@@ -470,8 +483,24 @@ export function SpaceFrame({
   );
 
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
-  const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
-  latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+  const latestRef = useRef({
+    app,
+    content,
+    onRevisionChanged,
+    colorScheme,
+    sessionId,
+    ticketsProject,
+    ticketsViewerId,
+  });
+  latestRef.current = {
+    app,
+    content,
+    onRevisionChanged,
+    colorScheme,
+    sessionId,
+    ticketsProject,
+    ticketsViewerId,
+  };
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
   // reporter (see the effect below); a preview reports nothing.
@@ -950,7 +979,10 @@ export function SpaceFrame({
         },
         colorScheme: latest.colorScheme === "dark" ? "dark" : "light",
         ...(preview ? { preview: true } : {}),
+        // A preview has no project; its ticket calls are refused like any unbound space.
+        ...(latest.ticketsProject && !preview ? { ticketProject: latest.ticketsProject } : {}),
       };
+      const ticketsBoundTo = preview ? undefined : latest.ticketsProject;
       // A preview's data is in memory and a different one each time, so it is never kept.
       const watchCache = preview
         ? undefined
@@ -993,6 +1025,16 @@ export function SpaceFrame({
         actionProgress: preview ? async () => [] : actionProgress,
         onSelection: preview ? undefined : showSelection,
         listSessions: preview ? undefined : listSessions,
+        tickets: ticketsBoundTo
+          ? {
+              read: (request, signal) =>
+                ticketReader.read(
+                  { projectId: ticketsBoundTo.id, viewerId: latest.ticketsViewerId },
+                  request,
+                  signal,
+                ),
+            }
+          : undefined,
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
         onRevisionChanged: () => {
           reportFrameError("revision_changed", "REVISION_CHANGED");
@@ -1031,6 +1073,7 @@ export function SpaceFrame({
       requestAction,
       showPendingInput,
       showSelection,
+      ticketReader,
     ],
   );
 

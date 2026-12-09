@@ -66,6 +66,9 @@ Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while B
 the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
 `/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+Inside Home, the Space may read this project's tickets (stage counts and a page of tickets) through
+its `tickets.read` capability; the host reads them as the viewer, shares identical reads for about
+5 seconds, and refuses those calls when the Space is opened outside Home.
 
 ## Driving it with the repro environment
 
