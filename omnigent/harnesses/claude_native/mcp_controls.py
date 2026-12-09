@@ -206,12 +206,15 @@ def find_mcp_command_reply(
         content = None if record is None else _record_content(record)
         if record is None or content is None:
             continue
-        if not command_seen:
+        # A reply belongs to the latest command, so another one in between ends the match.
+        if "<command-name>" in content:
             command_seen = (
                 "<command-name>/mcp</command-name>" in content
                 and f"<command-args>{arguments}</command-args>" in content
                 and _recorded_since(record, not_before)
             )
+            continue
+        if not command_seen:
             continue
         start = content.find("<local-command-stdout>")
         end = content.find("</local-command-stdout>")

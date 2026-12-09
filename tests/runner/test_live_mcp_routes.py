@@ -150,6 +150,8 @@ class _ClaudeCode:
     def __init__(self, replies: dict[str, str | BaseException | None]) -> None:
         self.replies = replies
         self.disabled: set[str] | None = set()
+        # Commands whose choice is saved without a recorded reply, as mid-turn.
+        self.applied_silently: set[str] = set()
         self.typed: list[str] = []
 
     def run(self, bridge_dir: Any, action: str, name: str, **_kwargs: Any) -> Any:
@@ -168,6 +170,8 @@ class _ClaudeCode:
             elif "enabled" in reply:
                 self.disabled.discard(name)
         if reply is None:
+            if f"{action} {name}" in self.applied_silently and self.disabled is not None:
+                (self.disabled.add if action == "disable" else self.disabled.discard)(name)
             raise McpCommandUnconfirmed("no reply")
         return McpCommandReply(reply)
 
@@ -345,10 +349,30 @@ async def test_claude_native_toggle_outcome_is_the_saved_choice(
     )
     assert (unconfirmed.status_code, unconfirmed.json()["error"]) == (504, "mcp_disable_timeout")
 
+    # A silent enable is confirmed only for a server seen disabled, never an unknown name.
+    claude.applied_silently = {"enable quiet", "enable ghost"}
+    reenabled = await _call_native(
+        controls, "POST", ENABLED, json={"name": "quiet", "enabled": True}
+    )
+    assert reenabled.status_code == 200, reenabled.text
+    assert reenabled.json()["servers"] == [{"name": "quiet", "status": "enabled"}]
+    ghost = await _call_native(controls, "POST", ENABLED, json={"name": "ghost", "enabled": True})
+    assert (ghost.status_code, ghost.json()["error"]) == (504, "mcp_enable_timeout")
+    assert (await _call_native(controls, "GET", STATUS)).json()["servers"] == [
+        {"name": "quiet", "status": "enabled"}
+    ]
+
     # An unreadable config still answers, as status the panel cannot show.
     claude.disabled = None
     status = await _call_native(controls, "GET", STATUS)
     assert status.json() == {"running": True, "servers": [], "status_unavailable": True}
+    claude.replies["disable quiet"] = 'MCP server "quiet" disabled'
+    unconfirmed = await _call_native(
+        controls, "POST", ENABLED, json={"name": "quiet", "enabled": False}
+    )
+    assert unconfirmed.status_code == 503
+    assert unconfirmed.json()["error"] == "mcp_disable_unconfirmed"
+    assert "Reopen /mcp" in unconfirmed.json()["detail"]
 
 
 async def test_claude_native_controls_name_what_blocks_the_pane(

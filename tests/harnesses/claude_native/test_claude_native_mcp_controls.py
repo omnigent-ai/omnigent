@@ -67,7 +67,6 @@ def test_find_reply_matches_only_the_command_typed_after_the_offset(
     transcript = tmp_path / "session.jsonl"
     _append(
         transcript,
-        {"type": "user", "message": {"role": "user", "content": "line\u2028separator\x1cinside"}},
         _command_record("disable docs", system=system),
         _stdout_record('MCP server "docs" disabled', system=system),
     )
@@ -82,12 +81,20 @@ def test_find_reply_matches_only_the_command_typed_after_the_offset(
     )
     assert find_mcp_command_reply(transcript, "disable docs", offset=offset) is None
 
+    # A reply after another command belongs to that command.
     _append(
         transcript,
         _command_record("disable docs", system=system),
-        "not a record",  # type: ignore[arg-type]
-        _stdout_record('MCP server "docs" not found', system=system),
+        _command_record("reconnect search", system=system),
+        _stdout_record("Successfully reconnected to search", system=system),
     )
+    assert find_mcp_command_reply(transcript, "disable docs", offset=offset) is None
+
+    _append(transcript, _command_record("disable docs", system=system), "not a record")  # type: ignore[arg-type]
+    with transcript.open("ab") as handle:
+        handle.write(b'{"type": "user", \xff truncated\n')
+    # JSON.stringify leaves these line separators raw, so only "\n" ends a record.
+    _append(transcript, _stdout_record('MCP server "docs" not found\u2028\u0085', system=system))
     reply = find_mcp_command_reply(transcript, "disable docs", offset=offset)
     assert reply is not None
     assert (reply.text, reply.unknown_server, reply.reconnected) == (

@@ -4121,8 +4121,7 @@ function ComposerImpl(
       const live = liveByName.get(liveName);
       if (live === undefined) {
         if (!liveMcp) return {};
-        // A partial answer lists only disabled servers, so an omitted one is enabled,
-        // unless Omnigent's Settings kept it from loading.
+        // A partial answer omits servers it hasn't seen; those are on unless Settings kept them off.
         if (liveMcpPartial && hostEnabled !== false)
           return { live: { status: "enabled" }, liveName };
         // A full answer that omits a server means the session did not load it.

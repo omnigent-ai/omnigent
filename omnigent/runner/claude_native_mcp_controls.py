@@ -38,6 +38,9 @@ _BUSY_DETAIL = (
     "Claude Code is working on a turn or waiting for an answer. "
     "Try again once the session is idle."
 )
+_UNCONFIRMED_DETAIL = (
+    "Couldn't read Claude Code's saved MCP choices to confirm the change. Reopen /mcp to check."
+)
 
 
 class ClaudeNativeMcpControls:
@@ -95,6 +98,10 @@ class ClaudeNativeMcpControls:
             reply_timeout_s = (
                 _RECONNECT_REPLY_TIMEOUT_S if action == "reconnect" else _TOGGLE_REPLY_TIMEOUT_S
             )
+            if action == "enable":
+                # A silent enable is confirmed only for a server already seen disabled.
+                before = await asyncio.to_thread(read_disabled_mcp_servers, bridge_dir)
+                self._known_servers.setdefault(session_id, set()).update(before or ())
             reply: McpCommandReply | None
             try:
                 reply = await asyncio.to_thread(
@@ -138,16 +145,22 @@ class ClaudeNativeMcpControls:
         if reply is not None and reply.unknown_server:
             known.discard(name)
             return JSONResponse({"error": "mcp_server_unknown"}, status_code=404)
-        if reply is not None:
-            known.add(name)
         if action == "reconnect":
             if reply is None:
                 return JSONResponse({"error": "mcp_reconnect_timeout"}, status_code=504)
+            known.add(name)
             refusal = None if reply.reconnected else reply.text or "Reconnect failed."
             return await self._snapshot(session_id, bridge_dir, reconnect_error=refusal)
         disabled = await asyncio.to_thread(read_disabled_mcp_servers, bridge_dir)
-        # The saved choice is the outcome; the reply only explains a refusal.
-        if disabled is not None and (name in disabled) == (action == "disable"):
+        if disabled is None:
+            return JSONResponse(
+                {"error": f"mcp_{action}_unconfirmed", "detail": _UNCONFIRMED_DETAIL},
+                status_code=503,
+            )
+        # The saved choice is the outcome; the reply only explains a refusal. A name
+        # absent from the list proves nothing until Claude answers or it was seen before.
+        applied = (name in disabled) == (action == "disable")
+        if applied and (action == "disable" or name in known or reply is not None):
             known.add(name)
             return _snapshot_response(disabled, known)
         if reply is None:
