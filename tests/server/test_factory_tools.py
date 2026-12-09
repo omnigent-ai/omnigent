@@ -559,7 +559,7 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
             ("PATCH", ticket_url, {"title": "Renamed"}),
             ("PUT", f"{ticket_url}/sessions/{session.id}", {}),
             ("DELETE", f"{ticket_url}/sessions/{session.id}", None),
-            ("POST", f"{base}/identities/{identity_id}/session", None),
+            ("POST", f"{base}/identities/{identity_id}/session", {}),
             ("POST", f"{base}/identities", {"name": "Helper"}),
             ("PATCH", f"{base}/identities/{identity_id}", {"instructions": "Coordinate"}),
         ):

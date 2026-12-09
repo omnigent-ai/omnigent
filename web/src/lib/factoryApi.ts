@@ -1201,6 +1201,8 @@ export interface ProjectIdentity {
 
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
+  /** Manager Lead starts and Lead Stop are available only when explicitly supported. */
+  lead_session_controls?: boolean;
   reviewer_identity_id?: string | null;
   /** Ordered reviewers; older servers expose only `reviewer_identity_id`. */
   reviewer_identity_ids?: string[];

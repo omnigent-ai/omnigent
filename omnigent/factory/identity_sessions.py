@@ -539,7 +539,12 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
         """
         factory = factory_for(request, caller.project.user_id)
         if await request.body():
-            raise HTTPException(status_code=422, detail="This route takes no body")
+            try:
+                empty_object = await request.json() == {}
+            except (ValueError, RecursionError):
+                empty_object = False
+            if not empty_object:
+                raise HTTPException(status_code=422, detail="This route accepts no launch fields")
         return await start_identity_session(request, factory, caller, identity_id)
 
     @router.post("/projects/{project_id}/identities/{identity_id}/session/stop")
@@ -570,7 +575,11 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                 "Session storage is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
             )
         session = (
-            await asyncio.to_thread(conversations.get_conversation, identity.active_session_id)
+            await asyncio.to_thread(
+                conversations.get_conversation,
+                identity.active_session_id,
+                label_keys=(PROJECT_IDENTITY_LABEL_KEY,),
+            )
             if identity.active_session_id
             else None
         )

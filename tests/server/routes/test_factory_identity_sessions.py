@@ -2003,6 +2003,7 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
         "revoked-start",
         "revoked-stop",
         "manager-default-agent",
+        "manager-empty-object",
     ],
 )
 async def test_lead_lifecycle_actor_grid(
@@ -2039,7 +2040,7 @@ async def test_lead_lifecycle_actor_grid(
         headers = _from_agent(db_uri, BOB)
     headers = {**headers, "X-Omnigent-Browser-Agent-Tools": "on"}
     url = f"/v1/projects/{project_id}/identities/orchestrator/session"
-    manager = actor in {"manager", "manager-default-agent"}
+    manager = actor in {"manager", "manager-default-agent", "manager-empty-object"}
     allowed = actor == "owner" or manager
     expected = 200 if allowed else 404 if actor == "revoked" else 403
     store = app.state.factory.conversation_store
@@ -2082,7 +2083,9 @@ async def test_lead_lifecycle_actor_grid(
             assert not store.get_conversation(session_id).archived
         return
     for phase in ("start", "restart"):
-        response = await client.post(url, headers=headers)
+        response = await client.post(
+            url, headers=headers, **({"json": {}} if actor == "manager-empty-object" else {})
+        )
         assert response.status_code == expected, (phase, response.text)
         if not allowed:
             continue
@@ -2110,9 +2113,11 @@ async def test_lead_lifecycle_actor_grid(
     assert session.archived is allowed
     assert session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY) == (BOB if manager else None)
     if allowed:
-        roster = (
+        roster_response = (
             await client.get(f"/v1/projects/{project_id}/identities", headers=headers)
-        ).json()["data"]
+        ).json()
+        assert roster_response["lead_session_controls"] is True
+        roster = roster_response["data"]
         lead = next(item for item in roster if item["is_lead"])
         assert lead["active_session_id"] is None
         assert lead.get("session_stopped_by") == (BOB if manager else None)
@@ -2144,8 +2149,19 @@ async def test_lead_lifecycle_actor_grid(
             {"host_id": "other-host"},
             {"agent_id": IDENTITY_AGENT_ID},
             {"labels": {FACTORY_STARTED_BY_LABEL_KEY: ALICE}},
+            {"unexpected": True},
         ):
             assert (await client.post(url, json=payload, headers=AS_BOB)).status_code == 422
+        for content in (b"null", b"[]", b"false", b"1", b'"text"', b"{", b" "):
+            assert (await client.post(url, content=content, headers=AS_BOB)).status_code == 422
+        if actor == "manager-empty-object":
+
+            async def undecodable(_request):
+                raise RecursionError
+
+            with monkeypatch.context() as parser:
+                parser.setattr(Request, "json", undecodable)
+                assert (await client.post(url, content=b"[", headers=AS_BOB)).status_code == 422
         SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
         assert (await client.post(url, headers=AS_BOB)).status_code == 404
         assert (await client.post(url + "/stop", headers=AS_BOB)).status_code == 404

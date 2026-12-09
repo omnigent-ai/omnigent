@@ -150,11 +150,13 @@ function serve({
   override,
   projectConfig = {},
   betaAvailable = false,
+  leadSessionControls = true,
   roleKpis = {},
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
   betaAvailable?: boolean;
+  leadSessionControls?: boolean;
   /** Each role's own KPI values, by identity id; a role left out has none. */
   roleKpis?: Record<string, FactoryKpiValue[]>;
   optedIn?: boolean;
@@ -278,6 +280,7 @@ function serve({
         200,
         {
           ...list(storedIdentities),
+          ...(leadSessionControls && { lead_session_controls: true }),
           router_identity_id: routerId,
           reviewer_identity_id: reviewerId,
           ...(reviewerIds !== undefined && { reviewer_identity_ids: reviewerIds }),
@@ -1461,6 +1464,39 @@ describe("the Factory Team", () => {
     ]);
   });
 
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])("keeps older-server Lead actions at owner=%s live=%s", async (owned, live) => {
+    const recorded = serve({
+      owned,
+      level: MANAGER,
+      leadSessionControls: false,
+      identities: [{ ...LEAD, active_session_id: live ? LIVE_SESSION : null }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).queryByRole("button", { name: "Stop session" })).toBeNull();
+    if (owned) {
+      expect(
+        within(dialog).getByRole("button", { name: live ? "Open session" : "Start session" }),
+      ).toBeVisible();
+    } else if (live) {
+      fireEvent.click(within(dialog).getByRole("link", { name: "Open session" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
+      );
+    } else {
+      expect(within(dialog).queryByRole("button", { name: "Start session" })).toBeNull();
+      expect(
+        within(dialog).getByText("Only the project owner starts Lead’s sessions."),
+      ).toBeVisible();
+    }
+    expect(writes(recorded)).toEqual([]);
+  });
+
   it.each([MANAGER, EDITOR, VIEWER])(
     "keeps non-Lead starts owner-only at level %s",
     async (level) => {
@@ -1541,6 +1577,7 @@ describe("the Factory Team", () => {
                   },
                 ],
                 router_identity_id: "orchestrator",
+                lead_session_controls: true,
               },
             ];
           }

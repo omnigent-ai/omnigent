@@ -309,6 +309,7 @@ export function FactoryTeamDialog({
                     identity={current}
                     access={access}
                     betaAvailable={betaAvailable}
+                    leadSessionControls={identities.data.lead_session_controls === true}
                     onDeleted={() => select(LEAD_IDENTITY_ID)}
                   />
                 )}
@@ -804,12 +805,14 @@ function IdentityPane({
   identity,
   access,
   betaAvailable,
+  leadSessionControls,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
   betaAvailable: boolean;
+  leadSessionControls: boolean;
   onDeleted: () => void;
 }) {
   const { refresh, cacheIdentity } = useTeamCache(projectId);
@@ -907,6 +910,7 @@ function IdentityPane({
         identity={identity}
         owner={access.owner}
         manager={access.canManage}
+        leadSessionControls={leadSessionControls}
         hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
       />
       <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
@@ -1016,12 +1020,14 @@ function IdentitySessionAction({
   identity,
   owner,
   manager,
+  leadSessionControls,
   hasUnsavedChanges,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   owner: boolean;
   manager: boolean;
+  leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
 }) {
   const navigate = useNavigate();
@@ -1035,7 +1041,7 @@ function IdentitySessionAction({
     },
   });
   const live = identity.active_session_id;
-  const canStart = owner || (manager && identity.is_lead);
+  const canStart = owner || (leadSessionControls && manager && identity.is_lead);
   const stop = useMutation({
     mutationFn: () => stopIdentitySession(projectId, identity.id),
     onSuccess: () => {
@@ -1062,7 +1068,7 @@ function IdentitySessionAction({
       </div>
     ) : (
       <p className="text-sm text-muted-foreground">
-        {identity.is_lead
+        {identity.is_lead && leadSessionControls
           ? "Only the project owner or a Manager starts the Lead’s sessions."
           : `Only the project owner starts ${identity.name}’s sessions.`}
       </p>
@@ -1078,7 +1084,7 @@ function IdentitySessionAction({
       >
         {live ? "Open session" : "Start session"}
       </Button>
-      {live && identity.is_lead && (
+      {live && identity.is_lead && leadSessionControls && (
         <Button
           size="sm"
           variant="outline"

@@ -171,6 +171,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
         result = await run(request, caller, identities.list_identities, after=after, limit=limit)
+        result["lead_session_controls"] = True
         conversations = factory_for(request, caller.project.user_id).conversation_store
         for item in result["data"]:
             if item["is_lead"] and item["active_session_id"] and conversations is not None:
