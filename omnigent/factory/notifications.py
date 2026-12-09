@@ -37,8 +37,9 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from itertools import chain, groupby
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
+from opentelemetry import metrics as otel_metrics
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.account_authority import account_authority_scope
@@ -94,6 +95,7 @@ from omnigent.factory.ticket_store import (
     notification_batch,
     notification_singleton_recipient,
 )
+from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.util.backoff import retry_delay
@@ -104,6 +106,16 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
+
+
+@telemetry_guarded
+def _record_outcome(outcome: Literal["delivered", "skipped", "failed"]) -> None:
+    """Count turn-delivery attempts and outbox skip decisions; a digest is one attempt."""
+    otel_metrics.get_meter("omnigent.factory.notifications").create_counter(
+        "omnigent.factory.notification.outcomes",
+        description="Notification delivery attempts and outbox skip decisions.",
+    ).add(1, attributes={"outcome": outcome})
+
 
 #: Most outbox pages one pass reads; the next pass continues where it stopped.
 PAGES_PER_PASS = 8
@@ -489,7 +501,7 @@ class FactoryNotifications:
     ) -> None:
         for event in events:
             self._candidate_cursors.pop((event.workspace_id, event.id), None)
-            await asyncio.to_thread(
+            settled = await asyncio.to_thread(
                 self._runtime.tickets.set_notification_state,
                 event,
                 state,
@@ -497,6 +509,8 @@ class FactoryNotifications:
                 if state != NOTIFICATION_SKIPPED and event.notification_state in _IMMEDIATE_STATES
                 else event.notification_state,
             )
+            if settled and state == NOTIFICATION_SKIPPED:
+                _record_outcome("skipped")
 
     def _router(self, project: Project) -> Conversation | None:
         roles = self._roles(project)
@@ -661,12 +675,14 @@ class FactoryNotifications:
             recipient = None
         if recipient is None:
             if expired:
-                await asyncio.to_thread(
+                settled = await asyncio.to_thread(
                     self._runtime.tickets.set_notification_state,
                     event,
                     NOTIFICATION_SKIPPED,
                     expected=NOTIFICATION_SINGLETON_PENDING,
                 )
+                if settled:
+                    _record_outcome("skipped")
                 self._forget_batch(input_id)
                 return False
             self._defer_batch(input_id)
@@ -686,15 +702,19 @@ class FactoryNotifications:
         self, batch: NotificationBatch, state: int, singleton: TicketEvent | None
     ) -> bool:
         if singleton is None:
-            return await asyncio.to_thread(
+            settled = await asyncio.to_thread(
                 self._runtime.tickets.settle_notification_batch, batch, state
             )
-        return await asyncio.to_thread(
-            self._runtime.tickets.set_notification_state,
-            singleton,
-            state,
-            expected=NOTIFICATION_SINGLETON_PENDING,
-        )
+        else:
+            settled = await asyncio.to_thread(
+                self._runtime.tickets.set_notification_state,
+                singleton,
+                state,
+                expected=NOTIFICATION_SINGLETON_PENDING,
+            )
+        if settled and state == NOTIFICATION_SKIPPED:
+            _record_outcome("skipped")
+        return settled
 
     async def _deliver_digest(
         self,
@@ -764,13 +784,19 @@ class FactoryNotifications:
         self._latest_delivery[input_id] = None
         self._defer_batch(input_id)
         if session is not None:
-            accepted = await self._deliver(
-                session,
-                batch.text,
-                actor=actor,
-                stable_id=input_id,
-                automatic="ticket_update",
-            )
+            try:
+                accepted = await self._deliver(
+                    session,
+                    batch.text,
+                    actor=actor,
+                    stable_id=input_id,
+                    automatic="ticket_update",
+                )
+            except Exception:
+                _record_outcome("failed")
+                raise
+            if accepted is not None:
+                _record_outcome("delivered" if accepted else "failed")
         if input_id in self._retry_at:
             self._latest_delivery[input_id] = accepted
         if accepted is True:
@@ -851,10 +877,16 @@ class FactoryNotifications:
                     )
                 except TimeoutError:
                     _logger.warning("Ticket event delivery timed out for %s", event.id)
+                    _record_outcome("failed")
                     accepted = None
+                except Exception:
+                    _record_outcome("failed")
+                    raise
                 finally:
                     if not attempt.done():
                         attempt.cancel()
+                if accepted is not None:
+                    _record_outcome("delivered" if accepted else "failed")
                 if accepted is None:
                     pending = True
                 elif accepted:
@@ -892,12 +924,16 @@ class FactoryNotifications:
                 return NOTIFICATION_HANDOFF_PENDING
             # A database save stuck past the grace can still land after settlement;
             # its reply then goes to agents instead of the person.
-            return NOTIFICATION_QUEUED if handoff.get("answered") else NOTIFICATION_SKIPPED
+            if handoff.get("answered"):
+                return NOTIFICATION_QUEUED
+            return NOTIFICATION_SKIPPED
 
         try:
-            await asyncio.to_thread(
+            recovered_state = await asyncio.to_thread(
                 self._runtime.tickets.recover_notification_handoff, event, recover_state
             )
+            if recovered_state == NOTIFICATION_SKIPPED:
+                _record_outcome("skipped")
         except EnvelopeWorkspaceError:
             raise
         except (SQLAlchemyError, ValueError, EnvelopeDecodeError, EnvelopeCipherUnavailableError):
