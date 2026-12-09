@@ -121,6 +121,7 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.product_approval import may_accept_mandate_proposals
 from omnigent.server.project_main_session import (
     MainSessionCreation,
     default_project_agent_id,
@@ -2734,6 +2735,12 @@ def register_core_routes(
                 for proj in project_store.list(user_id=user_id):
                     icon = proj.config.get("icon")
                     home_page = proj.config.get("home_page")
+                    # Proposals wait on the Inbox of whoever may accept them.
+                    waiting = (
+                        proj.mandate_proposals
+                        if may_accept_mandate_proposals(proj, user_id)
+                        else []
+                    )
                     summaries.append(
                         SessionProjectSummary(
                             id=proj.id,
@@ -2741,6 +2748,10 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             owner_user_id=proj.user_id,
                             home_page=home_page if isinstance(home_page, str) else None,
+                            mandate_proposals_waiting=len(waiting),
+                            mandate_proposals_since=max(
+                                (entry.created_at for entry in waiting), default=None
+                            ),
                         )
                     )
             first_class_names = {summary.name for summary in summaries}

@@ -22,6 +22,7 @@ import time
 import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request
 from sqlalchemy.exc import IntegrityError
@@ -47,11 +48,6 @@ from omnigent.runner.identity import (
 from omnigent.server import session_live_state
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC, AuthProvider
 from omnigent.server.board_readers import validate_board_readers
-from omnigent.server.mandate_proposal_cards import (
-    mandate_review_path,
-    post_proposal_card,
-    resolve_proposal_card,
-)
 from omnigent.server.permissions import acts_as_admin
 from omnigent.server.persona_mentions import Mention, PersonaMentionTargets
 from omnigent.server.product_approval import OWNER_ONLY_CONFIG_KEYS
@@ -164,6 +160,11 @@ def _to_response(project: Project) -> dict[str, Any]:
         "router_identity_id": project.router_identity_id,
         "lead_removed": project.lead_removed,
     }
+
+
+def mandate_review_path(project_id: str) -> str:
+    """The app path that opens a project's pending mandate proposals for review."""
+    return f"/projects/{quote(project_id, safe='')}?tab=rules&section=mandate&review=1"
 
 
 def _proposal_response(proposal: MandateProposal, mandate: str | None) -> dict[str, Any]:
@@ -962,34 +963,12 @@ def create_projects_router(
         if source_session is not None:
             # The owner must accept or dismiss it, so the proposing session needs their eyes.
             session_live_state.raise_attention(source_session)
-        await post_proposal_card(
-            request.app.state,
-            project,
-            proposal,
-            proposer=await proposer_label(project, source_session),
-            source_session_id=source_session,
-            conversation_store=conversation_store,
-        )
         announce_projects_changed(user_id)
         return {
             "proposal": _proposal_response(proposal, project.mandate),
             "project": await response(project, user_id),
             "review_path": mandate_review_path(project.id),
         }
-
-    async def proposer_label(project: Project, source_session: str | None) -> str | None:
-        """Who proposed a change, as the owner's card names them; ``None`` for a person."""
-        if source_session is None:
-            return None
-        if source_session == project.main_session_id:
-            return "Your Lead"
-        identities = await asyncio.to_thread(
-            project_store.list_identities, project.id, user_id=project.user_id
-        )
-        role = next(
-            (item for item in identities if item.active_session_id == source_session), None
-        )
-        return f"Your {role.name}" if role is not None else "An agent"
 
     def refresh_stale_sessions(request: Request, project: Project, change: TextChange) -> None:
         """Relaunch, once idle, sessions whose runner can't bring them this edit."""
@@ -1018,7 +997,6 @@ def create_projects_router(
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if accept:
             refresh_stale_sessions(request, project, TextChange())
-        await resolve_proposal_card(request.app.state, project.user_id, proposal_id)
         announce_projects_changed(user_id)
         return await response(project, user_id)
 

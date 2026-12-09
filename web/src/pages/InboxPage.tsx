@@ -65,6 +65,7 @@ import {
   InboxIcon,
   LightbulbIcon,
   Loader2Icon,
+  ScrollTextIcon,
   SquarePenIcon,
   ChevronDownIcon,
   type LucideIcon,
@@ -169,6 +170,12 @@ import {
 } from "@/lib/proactiveInbox";
 import { relativeTime } from "@/lib/relativeTime";
 import { Link, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import {
+  type MandateReview,
+  mandateReviewPath,
+  mandateReviews,
+  mandateReviewTitle,
+} from "@/projectHome/mandateReviews";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import {
   ApiError,
@@ -251,6 +258,7 @@ type InboxEntry =
   | { kind: "unread"; key: string; at: number; item: UnreadInboxItem }
   | { kind: "automation"; key: string; at: number; item: AutomationFailure }
   | { kind: "ticket"; key: string; at: number; item: TicketRequest }
+  | { kind: "mandate"; key: string; at: number; item: MandateReview }
   | { kind: "suggestion"; key: string; at: number; item: Suggestion };
 
 const TILE_TONES = {
@@ -453,6 +461,7 @@ export function InboxPage() {
   }, [settledReplyKey, queryClient]);
 
   const visibleApprovals = showApprovals ? items : [];
+  const visibleMandateReviews = showApprovals ? mandateReviews(projectsQuery.data) : [];
   const visibleComments = showUnread ? commentInbox.items : [];
   const visibleUnread = showUnread ? unreadItems : [];
   const visibleAutomations = showUnread ? automationInbox.items : [];
@@ -530,6 +539,12 @@ export function InboxPage() {
       at: item.raised_at,
       item,
     })),
+    ...visibleMandateReviews.map((item) => ({
+      kind: "mandate" as const,
+      key: `mandate:${item.projectId}`,
+      at: item.since,
+      item,
+    })),
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
       key: `suggestion:${item.id}`,
@@ -565,6 +580,8 @@ export function InboxPage() {
     switch (entry.kind) {
       case "ticket":
         return entry.item.project_id;
+      case "mandate":
+        return entry.item.projectId;
       case "suggestion":
         return rowsById.get(entry.item.sourceSessionId)?.project_id ?? null;
       case "automation":
@@ -596,7 +613,9 @@ export function InboxPage() {
   const groups = groupInboxEntriesByApproval<InboxEntry>(
     visibleEntries,
     (entry) =>
-      entry.kind === "approval" || (entry.kind === "ticket" && isTicketApprovalRequest(entry.item)),
+      entry.kind === "approval" ||
+      entry.kind === "mandate" ||
+      (entry.kind === "ticket" && isTicketApprovalRequest(entry.item)),
     undefined,
     (entry) => entry.kind === "ticket" && isTicketQuestion(entry.item),
     (entry) => entry.kind === "ticket" && entry.item.reason === "answered",
@@ -996,6 +1015,37 @@ export function InboxPage() {
                 componentId="inbox.ticket.open"
               >
                 Open ticket <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
+          </InboxActions>
+        </InboxCard>
+      );
+    }
+    if (entry.kind === "mandate") {
+      const { item } = entry;
+      const reviewTitle = mandateReviewTitle(item);
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-mandate-review"
+          tile={<KindTile icon={ScrollTextIcon} tone="yellow" />}
+          kindLabel="Mandate change"
+          title={reviewTitle}
+          preview="Nothing changes until you accept it."
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <p className="text-ui font-medium">{reviewTitle}</p>
+          <p className="mt-2 text-ui text-muted-foreground">
+            Nothing changes until you accept it. This card goes once every proposal is accepted or
+            dismissed.
+          </p>
+          <InboxActions>
+            <Button asChild size="xs" className={PRIMARY_ACTION}>
+              <Link to={mandateReviewPath(item.projectId)} componentId="inbox.mandate_review.open">
+                Review <ArrowRightIcon className="size-3.5" />
               </Link>
             </Button>
           </InboxActions>

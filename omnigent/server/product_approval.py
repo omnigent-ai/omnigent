@@ -43,6 +43,16 @@ def product_approvers(project: Any) -> set[str]:
     return approvers
 
 
+def may_accept_mandate_proposals(project: Any, user_id: str | None) -> bool:
+    """Whether *user_id* may accept the project's mandate proposals: its owner or an approver."""
+    if user_id is None:
+        return False
+    if project.user_id is None:
+        # A single-user server keeps no owner; its one user owns everything.
+        return True
+    return user_id.lower() in {approver.lower() for approver in product_approvers(project)}
+
+
 def approver_list(project: Any) -> list[str]:
     """:func:`product_approvers` in a stable order to show people: the owner first."""
     others = sorted(product_approvers(project) - {project.user_id})

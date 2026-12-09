@@ -6853,6 +6853,10 @@ class SessionProjectSummary(BaseModel):
         single-user server.
     :param home_page: The ID of the HTML project file the project opens on in
         place of its board, read from its ``config``; ``None`` when unset.
+    :param mandate_proposals_waiting: How many mandate proposals wait on the
+        caller: ``0`` unless they may accept them (the owner or a product approver).
+    :param mandate_proposals_since: When the newest of those was proposed, in epoch
+        seconds; ``None`` when none wait on the caller.
     """
 
     id: str | None = None
@@ -6860,6 +6864,8 @@ class SessionProjectSummary(BaseModel):
     icon: str | None = None
     owner_user_id: str | None = None
     home_page: str | None = None
+    mandate_proposals_waiting: int = 0
+    mandate_proposals_since: int | None = None
 
 
 class CreateProjectRequest(BaseModel):

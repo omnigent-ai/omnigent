@@ -15921,6 +15921,26 @@
             "description": "First-class project id when one exists, or `None` for a label-only project not yet promoted to the `projects` table.",
             "title": "Id"
           },
+          "mandate_proposals_since": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the newest of those was proposed, in epoch seconds; `None` when none wait on the caller.",
+            "title": "Mandate Proposals Since"
+          },
+          "mandate_proposals_waiting": {
+            "default": 0,
+            "description": "How many mandate proposals wait on the caller: `0` unless they may accept them (the owner or a product approver).",
+            "format": "int64",
+            "title": "Mandate Proposals Waiting",
+            "type": "integer"
+          },
           "name": {
             "description": "Project name (the folder's display name).",
             "title": "Name",

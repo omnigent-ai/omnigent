@@ -2337,6 +2337,10 @@ export interface ProjectSummary {
   owner_user_id?: string | null;
   /** The HTML project file the project opens on, from `config.home_page`. */
   home_page?: string | null;
+  /** Mandate proposals waiting on the viewer: zero unless they may accept them. */
+  mandate_proposals_waiting?: number;
+  /** When the newest waiting proposal was made, in epoch seconds. */
+  mandate_proposals_since?: number | null;
 }
 
 /**

@@ -46,8 +46,10 @@ import { useAutomationInbox } from "./useAutomationInbox";
 import { useTicketRequests } from "./useTicketRequests";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
+import { mandateReviews } from "@/projectHome/mandateReviews";
 import {
   usePinnedConversations,
+  useProjects,
   PINNED_CONVERSATIONS_KEY,
   type Conversation,
   type SessionSortBy,
@@ -253,11 +255,20 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const automationInbox = useAutomationInbox(identityReady);
   const proactiveInbox = useProactiveInbox(identityReady);
   const ticketRequests = useTicketRequests(identityReady);
+  // The sidebar's Projects section loads the list; the badge only reads it.
+  const projects = useProjects({ enabled: false });
+  const mandateDecisions = mandateReviews(projects.data).reduce(
+    (total, review) => total + review.waiting,
+    0,
+  );
   // What needs the viewer's decision: the only number the Inbox nav badge shows.
   const inboxApprovalCount =
-    sumPendingApprovals(inboxRows) + ticketRequests.items.filter(isTicketApprovalRequest).length;
+    sumPendingApprovals(inboxRows) +
+    ticketRequests.items.filter(isTicketApprovalRequest).length +
+    mandateDecisions;
   const inboxCount =
     sumPendingApprovals(inboxRows) +
+    mandateDecisions +
     // The viewer's recent answers are receipts, not things waiting on them.
     ticketRequests.items.filter((item) => item.reason !== "answered").length +
     comments.items.length +
