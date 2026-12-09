@@ -156,17 +156,17 @@ def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
     upload instead of silently abstaining at runtime. The error names the
     policy and the failing event type, and never echoes the expression.
     """
-    from omnigent.policies.registry import validate_factory_params
+    from omnigent.policies.registry import resolve_function_policy, validate_factory_params
     from omnigent.spec.types import FunctionPolicySpec
 
     guardrails = spec.guardrails
     for policy in (guardrails.policies if guardrails is not None else None) or []:
         if not isinstance(policy, FunctionPolicySpec) or policy.function is None:
             continue
-        arguments = policy.function.arguments
-        if arguments is None:
+        handler, params = resolve_function_policy(policy.function.path, policy.function.arguments)
+        if params is None:
             continue
-        error = validate_factory_params(policy.function.path, dict(arguments))
+        error = validate_factory_params(handler, dict(params))
         if error is not None:
             raise OmnigentError(
                 f"guardrails policy {policy.name!r} is invalid: {error}",

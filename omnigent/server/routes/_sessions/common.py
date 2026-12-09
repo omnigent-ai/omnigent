@@ -1034,15 +1034,7 @@ _DENY_SENTINEL_PREFIX = "[Denied by policy: "
 
 
 def deny_sentinel(reason: str) -> str:
-    """Build the ``[Denied by policy: ...]`` text shown for a denial.
-
-    A reason that already names the policy (``"Denied by policy 'x': ..."``,
-    see :attr:`~omnigent.policies.types.PolicyResult.denial_reason`) is
-    bracketed as-is so the prefix is not repeated.
-
-    :param reason: Denial reason, e.g. ``"Denied by policy 'x': blocked"``.
-    :returns: Sentinel text, e.g. ``"[Denied by policy 'x': blocked]"``.
-    """
+    """Bracket denial text without repeating an existing policy prefix."""
     if reason.startswith("Denied by policy '"):
         return f"[{reason}]"
     return f"{_DENY_SENTINEL_PREFIX}{reason}]"
