@@ -1,9 +1,13 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
   PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_TOOL_PARAM,
   projectHomePath,
   projectNameFromHomePath,
   projectSessionPanelSearch,
+  projectToolSearch,
+  withLegacyFilesTool,
 } from "./projectHomeNavigation";
 
 describe("project home navigation", () => {
@@ -21,5 +25,33 @@ describe("project home navigation", () => {
     const search = projectSessionPanelSearch("a b/c&d");
     expect(search).toBe("?session=a+b%2Fc%26d");
     expect(new URLSearchParams(search).get(PROJECT_PANEL_SESSION_PARAM)).toBe("a b/c&d");
+  });
+
+  it("rewrites an old Files view to the Files tool in its place, keeping its folder", () => {
+    const rewritten = withLegacyFilesTool(new URLSearchParams("view=files&folder=design%2Fnotes"));
+    expect(rewritten?.toString()).toBe("tool=files&folder=design%2Fnotes");
+    expect(withLegacyFilesTool(new URLSearchParams("tab=summary&view=files"))?.toString()).toBe(
+      "tab=summary&tool=files",
+    );
+    expect(withLegacyFilesTool(new URLSearchParams("tool=team&view=files"))?.toString()).toBe(
+      "tool=files",
+    );
+  });
+
+  it("leaves a search without the old Files view alone", () => {
+    expect(withLegacyFilesTool(new URLSearchParams("tool=files&folder=notes"))).toBeNull();
+    expect(withLegacyFilesTool(new URLSearchParams("view=chat"))).toBeNull();
+  });
+
+  it("opens a tool, and Files also closes a ticket and its chat", () => {
+    const search = new URLSearchParams("tab=summary&ticket=t1&chat=s1&folder=notes");
+    expect(projectToolSearch(search, "team").toString()).toBe(
+      "tab=summary&ticket=t1&chat=s1&folder=notes&tool=team",
+    );
+    const files = projectToolSearch(search, "files");
+    expect(files.get(PROJECT_TOOL_PARAM)).toBe("files");
+    expect(files.has("ticket")).toBe(false);
+    expect(files.has("chat")).toBe(false);
+    expect(files.get("folder")).toBe("notes");
   });
 });

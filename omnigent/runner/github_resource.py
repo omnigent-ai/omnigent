@@ -55,6 +55,7 @@ Design notes:
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import logging
 import os
@@ -62,21 +63,25 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 from urllib.parse import quote
 
 from omnigent import config as _config
-from omnigent.git_providers import host_of
+from omnigent.git_providers import EnvInstances, host_of
+from omnigent.git_providers.github import GitHubProvider
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_resource
 from omnigent.runner.git_providers import (
     COMMIT_OBJECT,
     MERGE_OPTIONS_OBJECT,
+    NO_REMOTE,
     PR_ATTACHMENT_OBJECT,
     PR_DETAILS_OBJECT,
     PR_DIFF_OBJECT,
@@ -102,6 +107,20 @@ _gh_deadline: ContextVar[float | None] = ContextVar("gh_deadline", default=None)
 # The host the current panel step's ``gh`` calls are for, set by the provider facet.
 _gh_target_host: ContextVar[str | None] = ContextVar("gh_target_host", default=None)
 _gh_timed_out: ContextVar[bool] = ContextVar("gh_timed_out", default=False)
+# The token one pull request action resolved up front, by the PR's URL (see _one_pr_account).
+_bound_pr_token: ContextVar[tuple[str, str | None] | None] = ContextVar(
+    "bound_pr_token", default=None
+)
+
+
+@dataclass
+class GhCallCount:
+    """How many ``gh`` processes started inside a :func:`_gh_call_count_scope`."""
+
+    started: int = 0
+
+
+_gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", default=None)
 
 # Always pass --json (bare gh pr view opens a pager); body, comments,
 # reviews, labels, and the merge fields feed the Summary and Comments tabs.
@@ -197,7 +216,8 @@ class GhInvocation:
     """
 
     argv: list[str]
-    env: dict[str, str] | None
+    # Out of the repr, since it can hold GH_TOKEN.
+    env: dict[str, str] | None = field(repr=False)
     host: str | None = None
 
 
@@ -262,6 +282,8 @@ def _gh(
             _gh_timed_out.set(True)
             return None, "", "gh deadline exceeded"
     invocation = _gh_invocation(argv, token=token, host=_gh_target_host.get())
+    if (count := _gh_call_count.get()) is not None:
+        count.started += 1
     result = _run(invocation.argv, cwd=cwd, timeout=timeout, env=invocation.env)
     if (
         deadline is not None
@@ -286,6 +308,17 @@ def _gh_deadline_scope(deadline: float) -> Iterator[None]:
     finally:
         _gh_timed_out.reset(timed_out_token)
         _gh_deadline.reset(deadline_token)
+
+
+@contextmanager
+def _gh_call_count_scope() -> Iterator[GhCallCount]:
+    """Count every ``gh`` process the block starts, including inside other helpers."""
+    count = GhCallCount()
+    token = _gh_call_count.set(count)
+    try:
+        yield count
+    finally:
+        _gh_call_count.reset(token)
 
 
 # ── Account selection ────────────────────────────────────────────────────────
@@ -330,52 +363,276 @@ def _owner_repo_from_pr_url(url: str | None) -> str | None:
     return f"{match.group(1)}/{match.group(2)}" if match else None
 
 
+# Every PR row asks for the host's accounts on each poll, and ``gh auth status`` checks each
+# signed-in host over the network. One listing serves every read for this long.
+_ACCOUNTS_FRESH_SECONDS = 30.0
+# A check that gave no answer (timed out, or a rate-limited ``gh``) keeps the last listing gh
+# answered for this long, rather than reading as signed out.
+_ACCOUNTS_LAST_GOOD_SECONDS = 600.0
+# The caches' own clock, so a test stepping ``time.monotonic`` for a deadline doesn't age them.
+_accounts_clock = time.monotonic
+_accounts_lock = threading.Lock()
+# One listing runs at a time; the reads waiting on it take its answer.
+_accounts_refresh_lock = threading.Lock()
+# ``(listed_at, authenticated, accounts, listed_at_wall)``: logins, hosts and states only,
+# never a token.
+_accounts_listed: tuple[float, bool, list[dict[str, Any]], float] | None = None
+
+
+class _AccountsAnswer(NamedTuple):
+    """One read of gh's accounts, and what it says about the check behind it."""
+
+    authenticated: bool
+    accounts: list[dict[str, Any]]
+    # The check gave no answer, so these are the last good accounts, or none.
+    unanswered: bool = False
+    # When the accounts were listed, in seconds since the epoch; None when none were.
+    listed_at: float | None = None
+
+
+_NO_ACCOUNTS = _AccountsAnswer(False, [], unanswered=True)
+# Each finished refresh, answered or not, and what it returned, so the reads that waited on
+# it share its outcome instead of each running another.
+_accounts_refreshes = 0
+_accounts_refreshed = _NO_ACCOUNTS
+# When the last refresh finished, answered or not: one that gave no answer isn't retried
+# until the freshness window has passed again, so a rate-limited gh isn't asked on every read.
+_accounts_refreshed_at: float | None = None
+
+
+@dataclass
+class AccountsCheck:
+    """What one info read's sign-in checks found: whether any gave no answer, and when the
+    accounts it reports were listed."""
+
+    unanswered: bool = False
+    listed_at: float | None = None
+
+    def report(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Add ``accounts_check`` and ``accounts_checked_at`` to *info*, and return it.
+
+        ``accounts_check`` is ``"failed"`` only when a check gave no answer, so the page can
+        tell a check it couldn't make from a real sign-out.
+        """
+        if self.listed_at is not None:
+            info["accounts_checked_at"] = self.listed_at
+        if self.unanswered:
+            info["accounts_check"] = "failed"
+        return info
+
+
+_accounts_check: ContextVar[AccountsCheck | None] = ContextVar("accounts_check", default=None)
+
+
+@contextmanager
+def accounts_check_scope() -> Iterator[AccountsCheck]:
+    """Record what the sign-in checks in the block find, for one info read's payload."""
+    check = AccountsCheck()
+    token = _accounts_check.set(check)
+    try:
+        yield check
+    finally:
+        _accounts_check.reset(token)
+
+
+def _note_accounts_check(*, unanswered: bool = False, listed_at: float | None = None) -> None:
+    if (check := _accounts_check.get()) is None:
+        return
+    check.unanswered = check.unanswered or unanswered
+    if listed_at is not None:
+        check.listed_at = listed_at
+
+
+def _reporting_accounts_check(
+    build: Callable[..., dict[str, Any]],
+) -> Callable[..., dict[str, Any]]:
+    """Run an info read inside :func:`accounts_check_scope` and report its checks."""
+
+    @functools.wraps(build)
+    def read(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        with accounts_check_scope() as check:
+            return check.report(build(*args, **kwargs))
+
+    return read
+
+
+def _forget_gh_accounts() -> None:
+    """Drop the cached listing, so the next read asks ``gh``; for tests."""
+    global _accounts_listed, _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
+    with _accounts_lock:
+        _accounts_listed = None
+        _accounts_refreshes = 0
+        _accounts_refreshed = _NO_ACCOUNTS
+        _accounts_refreshed_at = None
+
+
+def _cached_accounts(max_age: float) -> _AccountsAnswer | None:
+    with _accounts_lock:
+        listed = _accounts_listed
+    if listed is None or _accounts_clock() - listed[0] > max_age:
+        return None
+    return _AccountsAnswer(listed[1], [dict(a) for a in listed[2]], listed_at=listed[3])
+
+
 def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
     """Return ``(authenticated, accounts)`` from ``gh auth status --json hosts``.
 
     ``accounts`` is ``[{login, active, state, host}]``; ``authenticated`` is true
     when at least one account validates (``state == "success"``). Falls back to a
     plain ``gh auth status`` for the boolean on an older ``gh`` without ``--json``.
+
+    A listing serves every read for :data:`_ACCOUNTS_FRESH_SECONDS`. A listing ``gh`` answers
+    always replaces it, even with no accounts; one that gives no answer keeps the last for
+    :data:`_ACCOUNTS_LAST_GOOD_SECONDS`. Inside :func:`accounts_check_scope`, it records
+    which of these it was.
+    """
+    answer = _shared_accounts(root)
+    _note_accounts_check(unanswered=answer.unanswered, listed_at=answer.listed_at)
+    return answer.authenticated, [dict(a) for a in answer.accounts]
+
+
+def _recent_accounts() -> _AccountsAnswer | None:
+    """A listing or refresh outcome under :data:`_ACCOUNTS_FRESH_SECONDS` old, or ``None``.
+
+    After a refresh that gave no answer, its outcome stands until the window passes, with any
+    last good listing it kept still dated from its own listing and aged against
+    :data:`_ACCOUNTS_LAST_GOOD_SECONDS`.
+    """
+    if (fresh := _cached_accounts(_ACCOUNTS_FRESH_SECONDS)) is not None:
+        return fresh
+    with _accounts_lock:
+        refreshed_at, refreshed = _accounts_refreshed_at, _accounts_refreshed
+    if refreshed_at is None or _accounts_clock() - refreshed_at > _ACCOUNTS_FRESH_SECONDS:
+        return None
+    if not refreshed.unanswered or refreshed.listed_at is None:
+        return refreshed
+    return _last_good_unanswered() or _NO_ACCOUNTS
+
+
+def _shared_accounts(root: str) -> _AccountsAnswer:
+    global _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
+    if (recent := _recent_accounts()) is not None:
+        return recent
+    with _accounts_lock:
+        seen = _accounts_refreshes
+    if not _accounts_refresh_lock.acquire(blocking=False):
+        # Wait for the refresh in flight no longer than the caller's own gh deadline allows.
+        deadline = _gh_deadline.get()
+        wait = _gh_timeout_seconds() * 2 if deadline is None else deadline - time.monotonic()
+        if not _accounts_refresh_lock.acquire(timeout=max(0.0, wait)):
+            if deadline is not None:
+                _gh_timed_out.set(True)
+            return _last_good_unanswered() or _NO_ACCOUNTS
+    try:
+        with _accounts_lock:
+            if _accounts_refreshes != seen:
+                # A refresh finished while this read waited: its outcome, failed or not.
+                return _accounts_refreshed
+        # One may also have finished between the first look and taking the lock.
+        if (recent := _recent_accounts()) is not None:
+            return recent
+        answer = _read_accounts(root)
+        with _accounts_lock:
+            _accounts_refreshes += 1
+            _accounts_refreshed = answer
+            _accounts_refreshed_at = _accounts_clock()
+        return answer
+    finally:
+        _accounts_refresh_lock.release()
+
+
+def _listed_accounts(root: str) -> list[dict[str, Any]] | None:
+    """``gh``'s accounts from ``gh auth status --json hosts``, read now, never cached.
+
+    A ``gh`` that runs answers in JSON on stdout, whatever the sign-in: ``{"hosts": {}}`` when
+    signed out, and each account's ``state`` when its check fails. That JSON is the answer,
+    whatever the exit code. Without it ``gh`` gave none (a rate-limiting wrapper refused the
+    call, it timed out, or it's too old for ``--json``), and ``None`` is returned. Nothing on
+    stderr is read.
     """
     _, out, _ = _gh(["auth", "status", "--json", "hosts"], cwd=root)
     try:
         data = json.loads(out)
     except ValueError:
-        data = None
+        return None
     hosts = data.get("hosts") if isinstance(data, dict) else None
-    if isinstance(hosts, dict):
-        accounts: list[dict[str, Any]] = []
-        for host, entries in hosts.items():
-            if not isinstance(entries, list):
+    if not isinstance(hosts, dict):
+        return None
+    accounts: list[dict[str, Any]] = []
+    for host, entries in hosts.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("login"):
                 continue
-            for entry in entries:
-                if not isinstance(entry, dict) or not entry.get("login"):
-                    continue
-                accounts.append(
-                    {
-                        "login": entry.get("login"),
-                        "active": bool(entry.get("active")),
-                        "state": entry.get("state"),
-                        "host": entry.get("host") or host,
-                    }
-                )
-        return any(a.get("state") == "success" for a in accounts), accounts
-    # Older gh (no --json hosts): fall back to the plain status exit code.
+            accounts.append(
+                {
+                    "login": entry.get("login"),
+                    "active": bool(entry.get("active")),
+                    "state": entry.get("state"),
+                    "host": entry.get("host") or host,
+                }
+            )
+    return accounts
+
+
+def _read_accounts(root: str) -> _AccountsAnswer:
+    global _accounts_listed
+    accounts = _listed_accounts(root)
+    if accounts is not None:
+        authenticated = any(a.get("state") == "success" for a in accounts)
+        listed_at = time.time()
+        with _accounts_lock:
+            _accounts_listed = (
+                _accounts_clock(),
+                authenticated,
+                [dict(a) for a in accounts],
+                listed_at,
+            )
+        return _AccountsAnswer(authenticated, accounts, listed_at=listed_at)
+    # No listing: keep the last one gh gave, if there is one young enough.
+    if (last_good := _last_good_unanswered()) is not None:
+        return last_good
+    # Nothing to keep, as on an old gh without --json: the plain check's exit code decides.
+    # It names no accounts, so it's never kept. One that never finished, or that a
+    # rate-limiting wrapper refused, said nothing about the sign-in: a failed check.
     rc, _, _ = _gh(["auth", "status"], cwd=root)
-    return rc == 0, []
+    if rc is None or rc == _EX_TEMPFAIL:
+        return _NO_ACCOUNTS
+    return _AccountsAnswer(rc == 0, [])
 
 
-def _gh_signed_in_to_host(root: str, host: str) -> bool:
-    """Whether ``gh`` reports a login on ``host``.
+# sysexits' "temporary failure, try again": how a rate-limiting gh wrapper refuses a call.
+# gh itself never exits with it.
+_EX_TEMPFAIL = 75
 
-    Some setups sign ``gh`` in to an enterprise host only when a command names that host,
-    so a host missing from the global listing is asked about directly.
+
+def _last_good_unanswered() -> _AccountsAnswer | None:
+    """The last good listing, marked as standing in for a check that gave no answer."""
+    last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
+    return last_good._replace(unanswered=True) if last_good else None
+
+
+def _known_github_host(host: str) -> bool:
+    """Whether the user set ``host`` up for GitHub: github.com, ``GH_HOST``, a configured
+    GitHub instance, or a host with a stored ``gh`` login.
+
+    It never runs ``gh``. A pull request URL can name any host, and with an enterprise token
+    in the environment ``gh`` treats every host but github.com as signed in, so a command or
+    check naming an unknown host would send that token there.
     """
-    _, accounts = _list_accounts(root)
-    if host in {account.get("host") for account in accounts}:
-        return True
-    rc, _, _ = _gh(["auth", "status", "-h", host], cwd=root)
-    return rc == 0
+    return GitHubProvider().matches_host(host, EnvInstances())
+
+
+def unknown_github_host_message(host: str) -> str:
+    """The refusal for a host :func:`_known_github_host` doesn't know.
+
+    It names no command: the host may come from a URL someone else chose.
+    """
+    return (
+        f"This pull request is on {host}, which isn't set up for GitHub here. If it's your GitHub "
+        "Enterprise host, sign in to it with gh or set GH_HOST."
+    )
 
 
 def _resolved_base_nwo(root: str) -> str | None:
@@ -414,8 +671,28 @@ def _workspace_key(root: str) -> str | None:
 
 
 def _gh_auth_token(root: str, login: str, host: str = "github.com") -> str | None:
-    """Return *login*'s GitHub token via ``gh auth token --user`` (never logged)."""
+    """Return *login*'s GitHub token via ``gh auth token --user`` (never logged).
+
+    ``None`` for a host that isn't set up for GitHub, where gh would answer with an
+    environment token.
+    """
+    if not _known_github_host(host):
+        return None
     rc, out, _ = _gh(["auth", "token", "--user", login, "-h", host], cwd=root)
+    if rc != 0:
+        return None
+    return out.strip() or None
+
+
+def _gh_active_token(root: str, host: str = "github.com") -> str | None:
+    """Return the token of ``gh``'s active account on *host* (never logged).
+
+    ``None`` for a host that isn't set up for GitHub, where gh would answer with an
+    environment token.
+    """
+    if not _known_github_host(host):
+        return None
+    rc, out, _ = _gh(["auth", "token", "-h", host], cwd=root)
     if rc != 0:
         return None
     return out.strip() or None
@@ -550,14 +827,26 @@ def _shape_comments(
         if not isinstance(comment, dict) or comment.get("isMinimized"):
             continue
         author = comment.get("author")
-        shaped.append(
-            {
-                "author": author.get("login") if isinstance(author, dict) else None,
-                "body": str(comment.get("body") or ""),
-                "created_at": comment.get("createdAt") or None,
-                "url": comment.get("url") or None,
-            }
-        )
+        entry: dict[str, Any] = {
+            "author": author.get("login") if isinstance(author, dict) else None,
+            "body": str(comment.get("body") or ""),
+            "created_at": comment.get("createdAt") or None,
+            "url": comment.get("url") or None,
+        }
+        node_id = comment.get("id")
+        if isinstance(node_id, str) and review_fields.NODE_ID.fullmatch(node_id):
+            entry["id"] = node_id
+        number = _issue_comment_number(comment.get("url"))
+        if number is not None:
+            entry["database_id"] = number
+        # Only GitHub's GraphQL read says who reacted, and what the host's account may do.
+        if "viewerCanReact" in comment:
+            entry["reactions"] = review_fields.reactions(comment.get("reactionGroups"))
+            entry["can_react"] = comment.get("viewerCanReact") is True
+            entry["can_update"] = comment.get("viewerCanUpdate") is True
+            entry["can_delete"] = comment.get("viewerCanDelete") is True
+            entry["viewer_did_author"] = comment.get("viewerDidAuthor") is True
+        shaped.append(entry)
     for review in reviews if isinstance(reviews, list) else []:
         if (
             not isinstance(review, dict)
@@ -578,6 +867,45 @@ def _shape_comments(
         )
     shaped.sort(key=lambda comment: comment["created_at"] or "")
     return shaped[-_MAX_COMMENTS:] if cap else shaped
+
+
+# Bounded, so an anchor too long for an exact ID can't fail the read.
+_ISSUE_COMMENT_ANCHOR = re.compile(r"#issuecomment-(\d{1,19})$")
+
+
+def _issue_comment_number(url: Any) -> int | None:
+    """A conversation comment's number, from the anchor GitHub's URL for it ends with."""
+    match = _ISSUE_COMMENT_ANCHOR.search(url) if isinstance(url, str) else None
+    return review_fields.database_id(match.group(1)) if match else None
+
+
+# What GitHub's read adds to a comment gh listed: its reactions and the account's rights.
+_COMMENT_ACCOUNT_KEYS = (
+    "viewerCanReact",
+    "viewerCanUpdate",
+    "viewerCanDelete",
+    "viewerDidAuthor",
+    "reactionGroups",
+)
+
+
+def _with_comment_rights(listed: Any, latest: list[Any]) -> Any:
+    """gh's comments, each with what GitHub's read said of it; its text stays gh's."""
+    if not isinstance(listed, list):
+        return listed
+    read = {
+        node["id"]: node
+        for node in latest
+        if isinstance(node, dict) and isinstance(node.get("id"), str)
+    }
+    merged = []
+    for comment in listed:
+        node_id = comment.get("id") if isinstance(comment, dict) else None
+        node = read.get(node_id) if isinstance(node_id, str) else None
+        if node is not None:
+            comment = {**comment, **{key: node.get(key) for key in _COMMENT_ACCOUNT_KEYS}}
+        merged.append(comment)
+    return merged
 
 
 def _comments_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -656,6 +984,8 @@ def _timeline_payload(raw: Any) -> dict[str, Any]:
 _LABEL_COLOR = re.compile(r"[0-9a-fA-F]{6}")
 # The label picker lists at most this many of the repository's labels.
 _MAX_REPO_LABELS = 1000
+# A label search answers its best matches, enough for one picker page.
+_MAX_LABEL_MATCHES = 50
 # Every ``gh`` call of one label, reviewer, or merge request shares this budget,
 # under the 20-second waits of the server and the host tunnel.
 _PR_EDIT_REQUEST_SECONDS = 15.0
@@ -868,13 +1198,24 @@ def _refused_pr_fields(stderr: str) -> set[str]:
 
 
 def _gh_pr_view(
-    args: list[str], fields: str, *, cwd: str, token: str | None = None
+    args: list[str],
+    fields: str,
+    *,
+    cwd: str,
+    token: str | None = None,
+    expected_host: str | None = None,
 ) -> dict[str, Any] | None:
     """Return ``gh pr view <args> --json <fields>`` as a dict, or ``None``.
 
     Retry without optional checks, reviewer, or merge fields only when the error
     names them. Each retry removes fields, so unrelated failures never retry here.
+
+    :param expected_host: The host the PR and *token* are for. The conversation is read
+        only there; ``None`` reads it on any known host, which only an untokened call may.
     """
+    if token is not None and expected_host is None:
+        # A workspace's chosen account is a github.com login.
+        expected_host = "github.com"
     rc, out, err = _gh(["pr", "view", *args, "--json", fields], cwd=cwd, token=token)
     while rc != 0:
         refused = _refused_pr_fields(err) & set(fields.split(","))
@@ -893,28 +1234,73 @@ def _gh_pr_view(
     if not isinstance(data, dict):
         return None
     if "comments" in fields.split(","):
-        _refresh_conversation(data, cwd=cwd, token=token)
+        _refresh_conversation(data, cwd=cwd, token=token, expected_host=expected_host)
     return data
 
 
-def _refresh_conversation(data: dict[str, Any], *, cwd: str, token: str | None) -> None:
-    """Read recent comments and activity, preserving gh's comments if this read fails."""
+# How long gh keeps a conversation read, and the PRs whose conversation changed since.
+_CONVERSATION_CACHE_SECONDS = 30
+_CHANGED_CONVERSATIONS: dict[str, float] = {}
+_CHANGED_CONVERSATIONS_LOCK = threading.Lock()
+
+
+def conversation_changed(pr_url: str) -> None:
+    """Read ``pr_url``'s conversation past gh's cache until the copy it holds expires."""
+    now = time.monotonic()
+    with _CHANGED_CONVERSATIONS_LOCK:
+        # Drop expired marks here too, so the table stays bounded without later reads.
+        expired = [
+            url
+            for url, changed_at in _CHANGED_CONVERSATIONS.items()
+            if now - changed_at >= _CONVERSATION_CACHE_SECONDS
+        ]
+        for url in expired:
+            del _CHANGED_CONVERSATIONS[url]
+        _CHANGED_CONVERSATIONS[pr_url] = now
+
+
+def _conversation_changed_recently(pr_url: str) -> bool:
+    with _CHANGED_CONVERSATIONS_LOCK:
+        changed_at = _CHANGED_CONVERSATIONS.get(pr_url)
+        if changed_at is None:
+            return False
+        if time.monotonic() - changed_at < _CONVERSATION_CACHE_SECONDS:
+            return True
+        del _CHANGED_CONVERSATIONS[pr_url]
+        return False
+
+
+def _refresh_conversation(
+    data: dict[str, Any], *, cwd: str, token: str | None, expected_host: str | None
+) -> None:
+    """Read recent comments and activity, preserving gh's comments if this read fails.
+
+    The PR's URL comes from gh's answer, so the read is skipped when it names another
+    host than *expected_host*: the token was looked up for that one.
+    """
     url = data.get("url")
     if not isinstance(url, str):
         return
     try:
         reference = PullRequestRef.from_url(url)
+        if expected_host is not None and reference.host != expected_host.lower():
+            return
         host = _host_args(cwd, reference)
     except ValueError:
         return
-    comments = data.get("comments")
-    refresh_comments = isinstance(comments, list) and len(comments) >= _MAX_COMMENTS
+    comments_listed = data.get("comments")
+    refresh_comments = isinstance(comments_listed, list) and len(comments_listed) >= _MAX_COMMENTS
+    cached = not refresh_comments and not _conversation_changed_recently(reference.url)
     owner, name = reference.repository.split("/", 1)
-    query = """query($owner: String!, $name: String!, $number: Int!, $includeComments: Boolean!) {
+    query = """query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) {
-          comments(last: 100) @include(if: $includeComments) {
-            nodes { author { login } body createdAt url isMinimized }
+          comments(last: 100) {
+            nodes {
+              id author { login } body createdAt url isMinimized
+              viewerCanReact viewerCanUpdate viewerCanDelete viewerDidAuthor
+              reactionGroups { content viewerHasReacted reactors { totalCount } }
+            }
           }
           timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
             pageInfo { hasPreviousPage }
@@ -939,8 +1325,8 @@ def _refresh_conversation(data: dict[str, Any], *, cwd: str, token: str | None) 
             "api",
             *host,
             "graphql",
-            # ponytail: gh handles token-scoped caching; busy comment tails stay fresh.
-            *([] if refresh_comments else ["--cache", "30s"]),
+            # gh caches per token; busy tails and just-changed comments read fresh.
+            *(["--cache", f"{_CONVERSATION_CACHE_SECONDS}s"] if cached else []),
             "-f",
             f"query={query}",
             "-f",
@@ -949,8 +1335,6 @@ def _refresh_conversation(data: dict[str, Any], *, cwd: str, token: str | None) 
             f"name={name}",
             "-F",
             f"number={reference.number}",
-            "-F",
-            f"includeComments={str(refresh_comments).lower()}",
         ],
         cwd=cwd,
         token=token,
@@ -966,8 +1350,12 @@ def _refresh_conversation(data: dict[str, Any], *, cwd: str, token: str | None) 
     data["timelineItems"] = conversation.get("timelineItems")
     comments = conversation.get("comments")
     latest = comments.get("nodes") if isinstance(comments, dict) else None
-    if isinstance(latest, list):
-        data["comments"] = latest
+    if not isinstance(latest, list):
+        return
+    # A busy PR's latest comments come from this uncached read; gh's are fresher otherwise.
+    data["comments"] = (
+        latest if refresh_comments else _with_comment_rights(comments_listed, latest)
+    )
 
 
 def _checks_fields(data: dict[str, Any]) -> dict[str, Any]:
@@ -1036,7 +1424,8 @@ def _pr_view_json(root: str, fields: str, *, token: str | None = None) -> dict[s
     # manual `gh repo set-default` is never overridden; best-effort — resolution
     # itself doesn't need it (the explicit ``-R`` below carries the base).
     if not _resolved_base_nwo(root):
-        _gh(["repo", "set-default", base_repo], cwd=root, token=token)
+        # After `--`, the repository can't be read as one of gh's flags.
+        _gh(["repo", "set-default", "--", base_repo], cwd=root, token=token)
     return _gh_pr_view([str(number), "-R", base_repo], fields, cwd=root, token=token)
 
 
@@ -1049,6 +1438,7 @@ def _repo_payload(name_with_owner: str | None, url: object) -> dict[str, Any]:
     return repo
 
 
+@_reporting_accounts_check
 def _workspace_github_info(root: str) -> dict[str, Any]:
     """Resolve GitHub context for the workspace: repo, branch, base, and PR.
 
@@ -1059,7 +1449,9 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
 
     :param root: Absolute path to the session workspace.
     :returns: A ``session.github.info`` object. ``available`` is false only when
-        this isn't a git repo (``reason: not_a_git_repo``). ``gh_available`` /
+        this isn't a git repo (``reason: not_a_git_repo``). A checkout with no remote,
+        whose repo ``gh`` couldn't resolve otherwise or with no ``gh`` at all, stays
+        available with ``reason: no_remote`` and no accounts. ``gh_available`` /
         ``authenticated`` report whether the ``gh`` CLI is present and signed in;
         ``repo`` / ``pr`` / ``base_ref`` are null without it. ``accounts`` /
         ``selected_account`` are populated only when the repo can't be reached (to
@@ -1092,6 +1484,9 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     # renders; the UI notes the missing CLI / sign-in from these flags.
     if shutil.which("gh") is None:
         payload.update(gh_available=False, authenticated=False)
+        # Installing gh can't help a checkout with no remote either.
+        if not _has_remote(root):
+            payload["reason"] = NO_REMOTE
         return payload
     payload["gh_available"] = True
 
@@ -1146,16 +1541,44 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
             payload["workspace_repo"] = dict(payload["repo"])
             return payload  # -> no-pr
 
+    # With no remote and no repository gh found otherwise (e.g. ``GH_REPO``), there's
+    # nothing to look up, and no account choice would change that.
+    if not _has_remote(root):
+        payload["reason"] = NO_REMOTE
+        return payload
+
     # Repo unreachable / not signed in — enumerate accounts so the panel can offer
     # the account selector (the only state where it's shown).
     authenticated, accounts = _list_accounts(root)
     payload["authenticated"] = authenticated
-    payload["accounts"] = accounts
     workspace_key = _workspace_key(root)
     pref_login = _config.github_account_preference(workspace_key) if workspace_key else None
-    active_login = next((a["login"] for a in accounts if a.get("active")), None)
-    payload["selected_account"] = pref_login or active_login
+    payload["accounts"], payload["selected_account"] = _reported_accounts(accounts, pref_login)
     return payload
+
+
+def _has_remote(root: str) -> bool:
+    """Whether the checkout has a git remote; a failed check counts as having one."""
+    rc, out, _ = _git(["remote"], cwd=root)
+    return rc != 0 or bool(out.strip())
+
+
+def _reported_accounts(
+    accounts: list[dict[str, Any]], preferred: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The accounts the info offers and the one it names, as the account writes run as.
+
+    A sandbox's writes run as its one identity, gh's active account, whatever login is
+    saved, so there it offers only that account and names it.
+
+    :param accounts: ``gh``'s accounts, e.g. ``[{"login": "octo", "active": True}]``.
+    :param preferred: The login saved for the repository or workspace, if any.
+    :returns: The accounts to list, and the selected login or ``None``.
+    """
+    active = next((a["login"] for a in accounts if a.get("active")), None)
+    if _in_sandbox():
+        return [a for a in accounts if a.get("active")], active
+    return accounts, preferred or active
 
 
 def _repo_argument(ref: PullRequestRef) -> str:
@@ -1169,6 +1592,9 @@ def _repo_argument(ref: PullRequestRef) -> str:
 
 
 def _pr_token(root: str, reference: PullRequestRef) -> str | None:
+    bound = _bound_pr_token.get()
+    if bound is not None and bound[0] == reference.url:
+        return bound[1]
     if _in_sandbox():
         return None
     login = _config.github_account_preference(_repo_argument(reference))
@@ -1177,14 +1603,74 @@ def _pr_token(root: str, reference: PullRequestRef) -> str | None:
     return None
 
 
+_ACTIVE_ACCOUNT_UNREADABLE = (
+    "Couldn't read the host's GitHub sign-in. Nothing was sent; sign in with gh and try again."
+)
+
+
+def _signed_out_account(login: str) -> str:
+    return (
+        f"The selected GitHub account {login} isn't signed in on the host. "
+        "Sign in with gh or choose another account."
+    )
+
+
+def _write_token(root: str, reference: PullRequestRef, *, timed_out: str) -> str | None:
+    """The token a write runs with; refuses before the send rather than run as another account.
+
+    Call it inside the write's deadline scope. Without the token of the login chosen for the
+    repository, ``gh`` would run as whichever account is active on the host.
+    """
+    # Read the login before the lookup, so clearing it mid-write can't let this one through.
+    login = None if _in_sandbox() else _config.github_account_preference(_repo_argument(reference))
+    token = _pr_token(root, reference)
+    if _gh_timed_out.get():
+        raise ValueError(timed_out)
+    if login and token is None:
+        raise ValueError(_signed_out_account(login))
+    return token
+
+
+@contextmanager
+def _one_pr_account(root: str, reference: PullRequestRef, *, timed_out: str) -> Iterator[None]:
+    """Run every read and write in the block as one account: the one chosen at its start.
+
+    The token is looked up once, and a chosen login without one refuses before anything is
+    read, so a check can't run as one account and the write it guards as another. With no
+    login chosen, the active account's token is bound, so switching it mid-action can't
+    split one either. Only a sandbox, which has a single identity, runs without a token.
+    """
+    if not _known_github_host(reference.host):
+        raise ValueError(unknown_github_host_message(reference.host))
+    bound = _bound_pr_token.get()
+    if bound is not None and bound[0] == reference.url:
+        yield
+        return
+    sandbox = _in_sandbox()
+    with _gh_deadline_scope(time.monotonic() + _PR_EDIT_REQUEST_SECONDS):
+        token = _write_token(root, reference, timed_out=timed_out)
+        if token is None and not sandbox:
+            token = _gh_active_token(root, reference.host)
+            if _gh_timed_out.get():
+                raise ValueError(timed_out)
+            if token is None:
+                raise ValueError(_ACTIVE_ACCOUNT_UNREADABLE)
+    binding = _bound_pr_token.set((reference.url, token))
+    try:
+        yield
+    finally:
+        _bound_pr_token.reset(binding)
+
+
 def _pr_json(root: str, reference: PullRequestRef, fields: str) -> dict[str, Any] | None:
-    if reference.host != "github.com" and not _gh_signed_in_to_host(root, reference.host):
+    if not _known_github_host(reference.host):
         return None
     return _gh_pr_view(
         [str(reference.number), "-R", _repo_argument(reference)],
         fields,
         cwd=root,
         token=_pr_token(root, reference),
+        expected_host=reference.host,
     )
 
 
@@ -1198,6 +1684,7 @@ def _head_repository_url(reference: PullRequestRef, head: object, owner: object)
     return None
 
 
+@_reporting_accounts_check
 def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
     info: dict[str, Any] = {
         "object": "session.github.info",
@@ -1210,11 +1697,11 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
     }
     if not info["gh_available"]:
         return info
-    _, accounts = _list_accounts(root)
-    info["accounts"] = [a for a in accounts if a.get("host") == reference.host]
-    preferred = _config.github_account_preference(_repo_argument(reference))
-    info["selected_account"] = preferred or next(
-        (a["login"] for a in info["accounts"] if a.get("active")), None
+    # Listing accounts runs gh, so a host that isn't set up reads as signed out.
+    accounts = _list_accounts(root)[1] if _known_github_host(reference.host) else []
+    info["accounts"], info["selected_account"] = _reported_accounts(
+        [a for a in accounts if a.get("host") == reference.host],
+        _config.github_account_preference(_repo_argument(reference)),
     )
     data = _pr_json(
         root,
@@ -1295,24 +1782,28 @@ def _pr_status_before(
         data = _pr_json(root, reference, _PR_STATUS_FIELDS)
         if data is None:
             return None, _gh_timed_out.get()
+    return _pr_status(data), False
+
+
+def _pr_status(data: dict[str, Any]) -> PullRequestStatus:
+    """The title, state and draft flag of a ``gh pr view`` answer that asked for them."""
     state = data.get("state")
-    return (
-        PullRequestStatus(
-            title=_pr_title(data),
-            state=state if state in ("OPEN", "MERGED", "CLOSED") else None,
-            is_draft=data.get("isDraft") is True,
-        ),
-        False,
+    return PullRequestStatus(
+        title=_pr_title(data),
+        state=state if state in ("OPEN", "MERGED", "CLOSED") else None,
+        is_draft=data.get("isDraft") is True,
     )
 
 
-def _verify_pr_access(root: str, reference: PullRequestRef) -> None:
-    """Raise unless ``gh`` on the host can read the PR.
+def _verify_pr_access(root: str, reference: PullRequestRef) -> PullRequestStatus:
+    """Raise unless ``gh`` on the host can read the PR; return its title and state.
 
     :raises ValueError: When ``gh`` cannot read it.
     """
-    if _pr_json(root, reference, "number,url") is None:
+    data = _pr_json(root, reference, f"number,url,{_PR_STATUS_FIELDS}")
+    if data is None:
         raise ValueError("Cannot access this pull request using gh on the host")
+    return _pr_status(data)
 
 
 def _adopt_workspace_account(root: str, reference: PullRequestRef) -> None:
@@ -1349,7 +1840,8 @@ def _set_preference(
             _config.set_github_account_preference(_repo_argument(reference), account or None)
         return
     if remote:
-        _gh(["repo", "set-default", remote], cwd=root)
+        # After `--`, a remote can't be read as one of gh's flags.
+        _gh(["repo", "set-default", "--", remote], cwd=root)
     if account is not None:
         key = _workspace_key(root)
         if key:
@@ -1357,10 +1849,18 @@ def _set_preference(
 
 
 def github_info(
-    root: str, *, session_id: str | None = None, pr_url: str | None = None
+    root: str,
+    *,
+    session_id: str | None = None,
+    pr_url: str | None = None,
+    account_rights: bool = False,
 ) -> dict[str, Any]:
-    """Return the panel payload; see :func:`pr_resource.pr_info`."""
-    return pr_resource.pr_info(root, session_id=session_id, pr_url=pr_url)
+    """Return the panel payload; see :func:`pr_resource.pr_info`.
+
+    :param account_rights: Whether to include what the host's account may do with each comment.
+    """
+    info = pr_resource.pr_info(root, session_id=session_id, pr_url=pr_url)
+    return info if account_rights else review_fields.info_without_account_rights(info)
 
 
 def update_session_pr(root: str, session_id: str, url: str, action: str) -> dict[str, Any]:
@@ -1466,12 +1966,12 @@ def _pr_changed_files(root: str, reference: PullRequestRef | None) -> dict[str, 
         / ``status`` / ``lines_added`` / ``lines_removed``.
     """
     empty: dict[str, Any] = {"object": "list", "data": [], "has_more": False}
+    host_args = _host_args(root, reference) if reference else []
     token = _pr_token(root, reference) if reference else _account_token_for(root)
     number = reference.number if reference else _pr_number(root, token=token)
     if number is None:
         return empty
     repository = reference.repository if reference else "{owner}/{repo}"
-    host_args = _host_args(root, reference) if reference else []
     rc, out, _ = _gh(
         [
             "api",
@@ -1632,12 +2132,12 @@ def _pr_patch(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
         (empty when there's no PR / no changes).
     """
     empty: dict[str, Any] = {"object": "session.github.pr_diff", "patch": ""}
+    if reference:
+        _host_args(root, reference)
     token = _pr_token(root, reference) if reference else _account_token_for(root)
     number = reference.number if reference else _pr_number(root, token=token)
     if number is None:
         return empty
-    if reference:
-        _host_args(root, reference)
     repo_args = ["-R", _repo_argument(reference)] if reference else []
     rc, out, _ = _gh(["pr", "diff", str(number), *repo_args], cwd=root, token=token)
     if rc != 0:
@@ -1863,8 +2363,10 @@ def _pr_compare(
 
 
 def _host_args(root: str, reference: PullRequestRef) -> list[str]:
-    if reference.host != "github.com" and not _gh_signed_in_to_host(root, reference.host):
-        raise ValueError("Sign in to this GitHub host with gh before viewing its PRs")
+    """``--hostname`` for the PR's host; refuses a host that isn't set up for GitHub."""
+    del root
+    if not _known_github_host(reference.host):
+        raise ValueError(unknown_github_host_message(reference.host))
     return ["--hostname", reference.host]
 
 
@@ -1959,11 +2461,15 @@ def _pr_file_contents(
     }
 
 
-def _repo_labels(root: str, reference: PullRequestRef) -> dict[str, Any]:
-    """List the PR repository's labels by name for the label picker.
+def _repo_labels(root: str, reference: PullRequestRef, *, text: str = "") -> dict[str, Any]:
+    """List the PR repository's labels for the label picker, by name or by best match.
 
+    :param text: Words to match in a label's name or description; empty lists them all.
     :raises ValueError: When ``gh`` cannot list them within :data:`_PR_EDIT_REQUEST_SECONDS`.
     """
+    limit = _MAX_LABEL_MATCHES if text else _MAX_REPO_LABELS
+    # ``--search=`` keeps text that starts with a dash from reading as a flag.
+    search = [f"--search={text}"] if text else []
     with _gh_deadline_scope(time.monotonic() + _PR_EDIT_REQUEST_SECONDS):
         _host_args(root, reference)
         rc, out, _ = _gh(
@@ -1972,11 +2478,12 @@ def _repo_labels(root: str, reference: PullRequestRef) -> dict[str, Any]:
                 "list",
                 "-R",
                 _repo_argument(reference),
+                *search,
                 "--json",
                 "name,color,description",
                 "--limit",
                 # One past the cap tells a full list from a truncated one.
-                str(_MAX_REPO_LABELS + 1),
+                str(limit + 1),
             ],
             cwd=root,
             token=_pr_token(root, reference),
@@ -1988,10 +2495,11 @@ def _repo_labels(root: str, reference: PullRequestRef) -> dict[str, Any]:
     except ValueError as exc:
         raise ValueError("GitHub returned an unexpected label list") from exc
     raw = raw if isinstance(raw, list) else []
-    labels = sorted(
-        _shape_labels(raw[:_MAX_REPO_LABELS]), key=lambda label: str(label["name"]).casefold()
-    )
-    return {"object": "list", "data": labels, "has_more": len(raw) > _MAX_REPO_LABELS}
+    labels = _shape_labels(raw[:limit])
+    if not text:
+        labels.sort(key=lambda label: str(label["name"]).casefold())
+    # A search keeps gh's best-match order.
+    return {"object": "list", "data": labels, "has_more": len(raw) > limit}
 
 
 def _labels_api(
@@ -2052,10 +2560,7 @@ def _apply_label_edit(
     A final read supplies the labels when every removed label was already absent.
     """
     host = _host_args(root, reference)
-    token = _pr_token(root, reference)
-    if _gh_timed_out.get():
-        # The selected account's token is unknown, so the edit must not run as another.
-        raise ValueError(_LABEL_EDIT_TIMED_OUT)
+    token = _write_token(root, reference, timed_out=_LABEL_EDIT_TIMED_OUT)
     endpoint = f"repos/{reference.repository}/issues/{reference.number}/labels"
     labels: list[Any] | None = None
     for name in remove:
@@ -2135,8 +2640,11 @@ def _merge_error(stderr: str, *, action: str) -> str:
 
 
 def _active_login(root: str, host: str) -> str | None:
-    """``gh``'s active account on ``host``, or ``None`` when there is none."""
-    _, accounts = _list_accounts(root)
+    """``gh``'s active account on ``host`` now, or ``None`` when there is none or ``gh`` gave
+    no listing. Read uncached: a guard on who a write runs as can't take an older answer."""
+    accounts = _listed_accounts(root)
+    if accounts is None:
+        return None
     return next(
         (a.get("login") for a in accounts if a.get("host") == host and a.get("active")), None
     )
@@ -2188,10 +2696,7 @@ def _run_pr_merge(
                 + (f", {sandbox_login}." if sandbox_login else ".")
             )
         if login and token is None:
-            raise ValueError(
-                f"The selected GitHub account {login} isn't signed in on the host. "
-                "Sign in with gh or choose another account."
-            )
+            raise ValueError(_signed_out_account(login))
         rc, _, err = _gh(
             ["pr", "merge", str(reference.number), "-R", _repo_argument(reference), *flags],
             cwd=root,
@@ -2427,10 +2932,7 @@ def _apply_reviewer_edit(
 ) -> dict[str, Any]:
     """Make the edit's requests, then read the PR's reviewers with their review states."""
     host = _host_args(root, reference)
-    token = _pr_token(root, reference)
-    if _gh_timed_out.get():
-        # The selected account's token is unknown, so the edit must not run as another.
-        raise ValueError(_REVIEWER_EDIT_TIMED_OUT)
+    token = _write_token(root, reference, timed_out=_REVIEWER_EDIT_TIMED_OUT)
     endpoint = f"repos/{reference.repository}/pulls/{reference.number}/requested_reviewers"
     if remove:
         _reviewers_api(root, host, token, ["-X", "DELETE", endpoint, *_reviewer_fields(remove)])
@@ -2441,6 +2943,7 @@ def _apply_reviewer_edit(
         ",".join(sorted(_PR_REVIEW_FIELDS)),
         cwd=root,
         token=token,
+        expected_host=reference.host,
     )
     if data is None or not _PR_REVIEW_FIELDS.issubset(data):
         raise ValueError(
@@ -2456,6 +2959,7 @@ _DETAILS_EDIT_TIMED_OUT = (
 # so a video has time to reach GitHub.
 _ATTACHMENT_REQUEST_SECONDS = 110.0
 _ATTACHMENT_TIMED_OUT = "GitHub took too long to upload the file. Try again."
+COMMENT_AUTHENTICATION_TIMED_OUT = "GitHub authentication timed out. Your comment was not sent."
 
 
 def _pr_json_write(
@@ -2507,9 +3011,7 @@ def _post_comment(
     """Publish once within the caller's deadline; preserve uncertainty after dispatch."""
     uncertain = "Could not confirm comment posting. Check GitHub before retrying."
     host = _host_args(root, reference)
-    token = _pr_token(root, reference)
-    if _gh_timed_out.get():
-        raise ValueError("GitHub authentication timed out. Your comment was not sent.")
+    token = _write_token(root, reference, timed_out=COMMENT_AUTHENTICATION_TIMED_OUT)
     rc, out, err = _pr_json_write(
         root,
         host=host,
@@ -2545,10 +3047,7 @@ def _edit_details(
     """
     with _gh_deadline_scope(time.monotonic() + _PR_EDIT_REQUEST_SECONDS):
         host = _host_args(root, reference)
-        token = _pr_token(root, reference)
-        if _gh_timed_out.get():
-            # The selected account's token is unknown, so the edit must not run as another.
-            raise ValueError(_DETAILS_EDIT_TIMED_OUT)
+        token = _write_token(root, reference, timed_out=_DETAILS_EDIT_TIMED_OUT)
         fields = {
             key: value for key, value in (("title", title), ("body", body)) if value is not None
         }
@@ -2605,10 +3104,7 @@ def _upload_attachment(
     """
     with _gh_deadline_scope(time.monotonic() + _ATTACHMENT_REQUEST_SECONDS):
         host = _host_args(root, reference)
-        token = _pr_token(root, reference)
-        if _gh_timed_out.get():
-            # The selected account's token is unknown, so the upload must not run as another.
-            raise ValueError(_ATTACHMENT_TIMED_OUT)
+        token = _write_token(root, reference, timed_out=_ATTACHMENT_TIMED_OUT)
         rc, out, _ = _gh(
             ["api", *host, f"repos/{reference.repository}", "--jq", ".id"],
             cwd=root,

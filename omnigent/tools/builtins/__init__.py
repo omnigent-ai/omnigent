@@ -77,6 +77,7 @@ from omnigent.tools.builtins.session_projects import (
     SysSessionUpdateTool,
 )
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
+from omnigent.tools.builtins.spaces import SPACE_TOOLS
 from omnigent.tools.builtins.spawn import (
     SysSessionCloseTool,
     SysSessionCreateTool,
@@ -98,6 +99,7 @@ from omnigent.tools.builtins.web_search import WebSearchTool
 __all__ = [
     "BUILTIN_NAMES",
     "INSTANTIABLE_BUILTINS",
+    "SPACE_TOOLS",
     "ListCommentsTool",
     "LoadSkillTool",
     "MemoryDeleteTool",

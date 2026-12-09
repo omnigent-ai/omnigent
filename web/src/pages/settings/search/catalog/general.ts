@@ -64,6 +64,15 @@ export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   keywords: ["sessions", "sub-agents", "subagents", "workspace", "panel", "side by side"],
 });
 
+export const HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY = settingsEntry({
+  id: "hold-notifications-for-background-work",
+  section: "general",
+  label: "Wait for background work before notifying",
+  description:
+    "Don't notify about a finished turn, or mark the session unread, while its background tasks, sub-agents or MCP tasks are still running. Approvals and questions still notify.",
+  keywords: ["notifications", "unread", "badge", "background tasks", "sub-agents", "mcp", "quiet"],
+});
+
 export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
   id: "terminal-clipboard",
   section: "general",
@@ -77,11 +86,23 @@ export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
 
 export const OPEN_LINKS_IN_APP_ENTRY = settingsEntry({
   id: "open-links-in-app",
-  available: (availability) => availability.inAppBrowser,
+  // With the Chrome browser, Default browser takes this switch's place.
+  available: (availability) => availability.inAppBrowser && !availability.chromeBrowser,
   section: "general",
   label: "Open links in the in-app browser",
   description: `Open chat links in-app, reusing matching tabs. ${MOD_KEY}+click also opens in-app; Shift+click opens your default browser.`,
   keywords: ["links", "browser", "in-app", "tabs", "click"],
+});
+
+export const DEFAULT_BROWSER_ENTRY = settingsEntry({
+  id: "default-browser",
+  available: (availability) => availability.chromeBrowser,
+  section: "general",
+  label: "Default browser",
+  description: `Where chat links and the workspace's new browser tab open. ${MOD_KEY}+click also opens there; Shift+click opens your system browser.`,
+  keywords: ["links", "browser", "in-app", "chrome", "tabs", "click", "open links"],
+  // As the preference select names them; a plain browser offers no in-app browser.
+  choices: ["System browser", "In-app browser", "Chrome browser"],
 });
 
 export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
@@ -92,6 +113,17 @@ export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
   description:
     "When a conversation link opens in this browser and the Omnigent desktop app is running, open it there. Your browser may ask once to let this site reach apps on this device.",
   keywords: ["desktop", "app", "links", "browser", "open", "conversation", "hand off"],
+});
+
+export const PULL_REQUEST_OPEN_DESTINATION_ENTRY = settingsEntry({
+  id: "pull-request-open-destination",
+  available: (availability) => availability.pullRequestsV2,
+  section: "general",
+  label: "Open pull requests in",
+  description: `Where a click on a pull request link opens it: in its own tab of the chat's workspace sidebar, or on its code host. ${MOD_KEY}+click or Shift+click opens the link as usual.`,
+  keywords: ["links", "pull requests", "sidebar", "workspace", "click", "github", "destination"],
+  // The select's base labels; it shows Automatic with what it gives now, e.g. "Automatic (Omnigent)".
+  choices: ["Automatic", "Omnigent", "GitHub"],
 });
 
 export const ADMIN_VIEW_ENTRY = settingsEntry({
@@ -236,9 +268,12 @@ export const GENERAL_SETTINGS = [
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
+  DEFAULT_BROWSER_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
+  PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,

@@ -26,14 +26,15 @@ import {
   Link2Icon,
   Loader2Icon,
   PencilIcon,
+  RepeatIcon,
   SplitIcon,
   SquareTerminalIcon,
   XIcon,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { LOOP_TIMER_ORIGIN } from "@/lib/sessionTimersApi";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { askUserQuestionPayloadOf } from "@/lib/askUserQuestion";
 import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
 import {
   Message,
@@ -65,6 +66,8 @@ import {
 } from "@/components/blocks/StatusBlocks";
 import { SystemMessageView } from "@/components/blocks/SystemMessage";
 import { ActivityNotice } from "@/components/blocks/TaskActivityMessage";
+import { TicketUpdatePreview } from "./TicketUpdateCards";
+import { parseTicketUpdateMessage } from "@/lib/ticketUpdateMessage";
 import {
   isSystemUserContent,
   parseSystemMessage,
@@ -74,7 +77,6 @@ import { Button } from "@/components/ui/button";
 import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
 import { formatMessageTimestamp } from "@/lib/relativeTime";
-import { throttleAnimations } from "@/lib/throttledAnimations";
 import { cn } from "@/lib/utils";
 import {
   splitKnownSlashCommand,
@@ -86,6 +88,7 @@ import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
 import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
+  answeredElicitationItemId,
   attachmentLabel,
   ELICITATION_RESPONSE_PREFIX,
   hasPendingOwnElicitation,
@@ -94,6 +97,7 @@ import {
   isTextBlock,
   keyedAttachments,
   PENDING_FILE_PREFIX,
+  slashCommandEchoItemId,
 } from "@/lib/blocks";
 import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
 import { isCommandListed } from "@/store/paletteCommands";
@@ -351,15 +355,117 @@ function isStartupFailureBubble(bubble: Bubble): boolean {
   );
 }
 
-/**
- * Place undelivered messages above the startup failure notice that explains
- * them, or at the end of the transcript when that notice isn't loaded.
- */
-export function placeUndeliveredBubbles(committed: Bubble[], undelivered: Bubble[]): Bubble[] {
-  if (undelivered.length === 0) return committed;
+interface BubbleSpan {
+  first: number;
+  last: number;
+}
+
+/** The first and last committed bubble showing each transcript item. */
+function bubbleSpansByItemId(committed: Bubble[]): Map<string, BubbleSpan> {
+  const spans = new Map<string, BubbleSpan>();
+  committed.forEach((bubble, index) => {
+    for (const id of bubble.kind === "assistant" ? (bubble.itemIds ?? []) : [bubble.itemId]) {
+      const span = spans.get(id);
+      if (span === undefined) spans.set(id, { first: index, last: index });
+      else span.last = index;
+    }
+  });
+  return spans;
+}
+
+// A skill receipt also shows the user's typed command, and an answered question or plan call
+// shows its rebuilt card, each under an id derived from the item's.
+function itemSpan(spans: Map<string, BubbleSpan>, id: string): BubbleSpan | undefined {
+  let combined: BubbleSpan | undefined;
+  for (const key of [id, slashCommandEchoItemId(id), answeredElicitationItemId(id)]) {
+    const span = spans.get(key);
+    if (span === undefined) continue;
+    combined =
+      combined === undefined
+        ? span
+        : { first: Math.min(combined.first, span.first), last: Math.max(combined.last, span.last) };
+  }
+  return combined;
+}
+
+// A skill's typed echo and an answered card render under ids derived from their item, and
+// itemSpan already places them with it. Ordering them on their own would split the pair.
+function withoutDerivedItemIds(ids: string[]): string[] {
+  const derived = new Set(
+    ids.flatMap((id) => [slashCommandEchoItemId(id), answeredElicitationItemId(id)]),
+  );
+  return ids.filter((id) => !derived.has(id));
+}
+
+function undeliveredIndex(
+  input: PendingInput,
+  spans: Map<string, BubbleSpan>,
+  loadedItemIds: string[],
+  itemIndexes: Map<string, number>,
+  notice: number,
+  end: number,
+): number {
+  if (input.precedingItemIds === undefined) return notice === -1 ? end : notice;
+  if (input.precedingItemIds.length === 0) return 0;
+  const following = input.followingItemIds ?? [];
+  let position: number | undefined;
+  for (const id of input.precedingItemIds) {
+    const index = itemIndexes.get(id);
+    if (index !== undefined) {
+      position = index + 1;
+      break;
+    }
+  }
+  if (position === undefined) {
+    for (const id of following) {
+      const index = itemIndexes.get(id);
+      if (index !== undefined) {
+        position = index;
+        break;
+      }
+    }
+  }
+  if (position === undefined) return following.length === 0 ? end : 0;
+  for (let index = position - 1; index >= 0; index -= 1) {
+    const span = itemSpan(spans, loadedItemIds[index]!);
+    if (span !== undefined) return span.last + 1;
+  }
+  for (let index = position; index < loadedItemIds.length; index += 1) {
+    const span = itemSpan(spans, loadedItemIds[index]!);
+    if (span !== undefined) return span.first;
+  }
+  return 0;
+}
+
+/** Place undelivered messages where they were sent, in submission order. */
+export function placeUndeliveredBubbles(
+  committed: Bubble[],
+  failedInputs: PendingInput[],
+  selfAuthor: string | null,
+  loadedItemIds?: string[],
+): Bubble[] {
+  if (failedInputs.length === 0) return committed;
+  const bubbles = buildUndeliveredBubbles(failedInputs, selfAuthor);
+  const spans = bubbleSpansByItemId(committed);
+  const orderedIds = withoutDerivedItemIds(loadedItemIds ?? [...spans.keys()]);
+  const itemIndexes = new Map(orderedIds.map((id, index) => [id, index]));
   const notice = committed.findIndex(isStartupFailureBubble);
-  if (notice === -1) return [...committed, ...undelivered];
-  return [...committed.slice(0, notice), ...undelivered, ...committed.slice(notice)];
+  const placed = new Map<number, Bubble[]>();
+  let previous = 0;
+  for (const [index, input] of failedInputs.entries()) {
+    const at = Math.max(
+      previous,
+      undeliveredIndex(input, spans, orderedIds, itemIndexes, notice, committed.length),
+    );
+    previous = at;
+    placed.set(at, [...(placed.get(at) ?? []), bubbles[index]!]);
+  }
+  const result: Bubble[] = [];
+  for (let index = 0; index <= committed.length; index += 1) {
+    result.push(...(placed.get(index) ?? []));
+    if (index < committed.length) result.push(committed[index]!);
+  }
+  return result;
 }
 
 /** Submission order within one second: the optimistic bubble's sequence number from its temp id. */
@@ -383,6 +489,7 @@ function sendsAfter(earlier: PendingUserMessage, later: PendingUserMessage): boo
  * @param failedInputs - The snapshot's undelivered startup messages.
  * @param selfAuthor - The viewer's attribution id, or null.
  * @param failedUploads - Sends whose upload failed before posting, shown in send order.
+ * @param loadedItemIds - Ordered loaded items, including invisible ones.
  */
 export function withUncommittedUserBubbles(
   committed: Bubble[],
@@ -390,10 +497,13 @@ export function withUncommittedUserBubbles(
   failedInputs: PendingInput[],
   selfAuthor: string | null,
   failedUploads: PendingUserMessage[] = [],
+  loadedItemIds?: string[],
 ): Bubble[] {
   const withUndelivered = placeUndeliveredBubbles(
     committed,
-    buildUndeliveredBubbles(failedInputs, selfAuthor),
+    failedInputs,
+    selfAuthor,
+    loadedItemIds,
   );
   // Pending sends keep their own order; each parked upload goes where its send time falls.
   const uncommitted = [...withoutFailedInputs(pendingUserMessages, failedInputs)];
@@ -478,18 +588,6 @@ export function collectPendingElicitations(bubbles: Bubble[]): ElicitationItem[]
     }
   }
   return pending;
-}
-
-// Keyboard input drives the newest pending AskUserQuestion. A newer one still
-// awaiting delivery holds the keys, so older questions stay inert.
-export function keyboardActiveQuestionId(pending: ElicitationItem[]): string | null {
-  for (let index = pending.length - 1; index >= 0; index -= 1) {
-    const item = pending[index]!;
-    if (askUserQuestionPayloadOf(item) === null) continue;
-    const awaitingDelivery = item.nativeDelivery && item.nativeDelivery.state !== "ready";
-    return awaitingDelivery ? null : item.elicitationId;
-  }
-  return null;
 }
 
 // Drop the pending elicitation cards from the transcript bubbles so they
@@ -752,7 +850,7 @@ export function WorkingIndicator() {
       </span>
       <Message from="assistant" data-testid="working-indicator" aria-hidden="true">
         <MessageContent>
-          <div ref={throttleAnimations} className="flex items-center gap-1.5 py-0.5">
+          <div className="flex items-center gap-1.5 py-0.5">
             <BrandLogo variant="icon" className="otto-working h-4 w-auto shrink-0" />
             <Shimmer className="text-sm" duration={1.5}>
               {label}
@@ -775,7 +873,7 @@ const WORKING_ROW_CLOSE: KeyframeAnimationOptions = {
  * The Working row, kept while it eases closed after the turn ends, so a
  * transcript scrolled to its end doesn't drop by the row's height in one frame.
  */
-export function WorkingIndicatorRow({ show }: { show: boolean }) {
+export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: { show: boolean }) {
   const rowRef = useRef<HTMLDivElement>(null);
   const [shown, setShown] = useState(show);
   const [closing, setClosing] = useState(false);
@@ -811,7 +909,7 @@ export function WorkingIndicatorRow({ show }: { show: boolean }) {
       <WorkingIndicator />
     </div>
   );
-}
+});
 
 /**
  * Decide whether to render the main chat's "Working…" indicator.
@@ -1072,6 +1170,7 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 
   return {
     actionsId,
+    isMobile,
     visibilityToggle: isMobile ? (
       <button
         type="button"
@@ -1104,7 +1203,13 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 // How a composer reply quote is serialized into the sent text (see serializeReplyDraft).
 const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
 
-function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+function UserBubble({
+  bubble,
+  skipTicketUpdates = false,
+}: {
+  bubble: Extract<Bubble, { kind: "user" }>;
+  skipTicketUpdates?: boolean;
+}) {
   // Scoped so a side-chat bubble builds attachment URLs against the CHILD, not
   // the main conversation the root store projects.
   const sessionId = useScopedConversationId();
@@ -1138,6 +1243,10 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const fileChips = bubble.content.filter(
     (c): c is Extract<MessageContentBlock, { type: "input_file" }> => c.type === "input_file",
   );
+  const ticketUpdate =
+    !skipTicketUpdates && !origin && !isShellCommand && !images.length && !fileChips.length
+      ? parseTicketUpdateMessage(text)
+      : null;
   // "@"-tagged files and sessions ride in as text markers; render them as
   // inline pills where they sit in the sentence.
   const renderedText = isShellCommand ? text : userMarkdownText(bubble.content);
@@ -1146,8 +1255,8 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const { isCopied, handleCopy } = useCopyMessage(() => text);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
-  const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
-    useMessageActionVisibility(awaitingAgent, awaitingAgent && !text);
+  const { toggleActions, visibilityClassName, visibilityToggle, actionsId, isMobile } =
+    useMessageActionVisibility(awaitingAgent);
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
@@ -1173,6 +1282,19 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   if (!origin && images.length === 0 && fileChips.length === 0) {
     const parsed = parseSystemMessage(text);
     if (parsed) return <SystemMessageView message={parsed} />;
+  }
+  if (ticketUpdate && !bubble.pending && !bubble.undelivered) {
+    return (
+      <TicketUpdatePreview
+        message={ticketUpdate}
+        messageId={bubble.itemId}
+        author={bubble.createdBy}
+        systemText={joinTextBlocks(bubble.content)}
+        sessionId={sessionId}
+        createdAtS={bubble.createdAtS}
+        fallback={<UserBubble bubble={bubble} skipTicketUpdates />}
+      />
+    );
   }
   // Parsed from the rendered text, so its words keep their mention pills.
   const designRequest = isShellCommand || origin ? null : parseDesignRequest(renderedText);
@@ -1210,7 +1332,27 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
     >
       <div className="ml-auto flex w-fit max-w-full flex-col items-end">
         {/* Keep the avatar beside the attachments and text as one aligned message. */}
-        <div className="flex w-fit max-w-full items-end gap-1.5">
+        <div
+          data-testid="user-message-body"
+          className={cn(
+            "flex w-fit max-w-full items-end gap-1.5 transition-opacity",
+            awaitingAgent && "opacity-70",
+          )}
+        >
+          {bubble.origin === LOOP_TIMER_ORIGIN && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  data-testid="message-origin"
+                  className="flex shrink-0 items-center gap-1 text-muted-foreground text-xs"
+                >
+                  <RepeatIcon className="size-3.5" aria-hidden="true" />
+                  Loop
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>Sent by /loop</TooltipContent>
+            </Tooltip>
+          )}
           {showAuthorBadge && author && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1415,13 +1557,14 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
         )}
         {visibilityToggle}
         <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
-          {/* Outside the hover-revealed actions: a mid-turn message can wait
-              minutes behind a long tool call and must not look delivered. */}
           {awaitingAgent && (
             <span
-              className="min-w-0 truncate text-sm leading-4 text-muted-foreground"
+              tabIndex={!text && !isMobile ? 0 : undefined}
+              className={cn(
+                "max-w-full text-balance text-right text-sm leading-4 text-muted-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring",
+                isMobile ? "opacity-100" : visibilityClassName,
+              )}
               data-testid="message-awaiting-agent"
-              title="The agent will read this after its current step"
             >
               The agent will read this after its current step
             </span>
@@ -1789,7 +1932,7 @@ export function ScrollToBottomOnSend({ nonce }: { nonce: number }) {
 const POINTER_STATE_EVENTS = ["pointerdown", "pointerup", "pointercancel"] as const;
 
 /** Keep bottom-locked readers pinned when the viewport or the transcript changes height. */
-export function KeepBottomOnResize() {
+export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
   const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
     scrollRef?: React.RefObject<HTMLElement>;
   };
@@ -1869,7 +2012,7 @@ export function KeepBottomOnResize() {
   }, [scrollRef, contentRef, scrollToBottom, state]);
 
   return null;
-}
+});
 
 export function HistoryLoadingIndicator() {
   return (
@@ -1936,7 +2079,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-export function HistoryAutoLoader({
+export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   scrollElement,
   rowCount,
 }: {
@@ -2213,7 +2356,7 @@ export function HistoryAutoLoader({
 
   // No visible control — history loads purely on reader input.
   return null;
-}
+});
 
 /** Top inset for a pinned anchor: 16px beyond the fade's fully opaque edge. */
 const PINNED_ANCHOR_TOP_GAP_PX = 96;
@@ -2237,6 +2380,7 @@ export function LatestTurnSpacer({
   conversationId,
   blockCount: blockCountProp,
   committedUserIds,
+  anchorBubbles,
   hasCommittedAnchor: hasCommittedAnchorProp,
   // Gap left above the pinned anchor. Defaults to clearing the top fade band;
   // with the Plan accordion pinned above (fade dropped, container already below
@@ -2258,6 +2402,7 @@ export function LatestTurnSpacer({
   conversationId?: string | null;
   blockCount?: number;
   committedUserIds?: ReadonlySet<string>;
+  anchorBubbles?: readonly Bubble[];
   hasCommittedAnchor?: boolean;
   topGapPx?: number;
   measureRef?: React.RefObject<(() => void) | null>;
@@ -2322,6 +2467,21 @@ export function LatestTurnSpacer({
         }
       }
       initialCommittedUserIdsRef.current = ids;
+    }
+    // Pick the latest committed user from the model, not the current window.
+    const user = anchorBubbles?.findLast(
+      (bubble) => bubble.kind === "user" && initialCommittedUserIdsRef.current!.has(bubble.itemId),
+    );
+    if (user?.kind === "user") {
+      initialAnchorRef.current = { kind: "user", id: user.itemId };
+    } else {
+      const assistant = anchorBubbles?.findLast(
+        (bubble) =>
+          bubble.kind === "assistant" && bubble.items.some((item) => item.kind === "text"),
+      );
+      if (assistant?.kind === "assistant") {
+        initialAnchorRef.current = { kind: "assistant", id: assistant.stableId };
+      }
     }
   }
 
@@ -2538,7 +2698,7 @@ export function ConversationScrollRefBridge({
  * @param scroller - Scroll container + lock controls (ConversationScrollRefBridge).
  * @param hasMoreHistory - Whether older messages exist before the loaded window.
  */
-export function JumpToTopButton({
+export const JumpToTopButton = memo(function JumpToTopButton({
   containerEl,
   scroller,
   hasMoreHistory,
@@ -2693,4 +2853,4 @@ export function JumpToTopButton({
       </Button>
     </div>
   );
-}
+});

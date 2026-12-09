@@ -23,6 +23,8 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
+    HostDiskVolume,
     HostFsRequestFrame,
     HostFsResultFrame,
     HostFsWriteFrame,
@@ -3126,6 +3128,101 @@ def test_workspace_call_and_reply_frames_round_trip_bytes() -> None:
     assert decode_host_frame(encode_host_frame(end)) == end
 
 
+def test_a_pull_request_call_carries_its_session_and_the_servers_vouch() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame, PullRequestVouch
+
+    vouch = PullRequestVouch(server_tracked=True, default_pr_url="https://example.com/a/b/pull/7")
+    call = HostWorkspaceCallFrame("req1", "~/project", "GetPullRequest", b"", "conv_1", vouch)
+    assert decode_host_frame(encode_host_frame(call)) == call
+    # A call without them encodes as before, so an older host reads it unchanged.
+    plain = json.loads(encode_host_frame(HostWorkspaceCallFrame("req1", "~/p", "ReadFile")))
+    assert "session_id" not in plain and "vouch" not in plain
+
+
+def test_a_workspace_call_from_an_older_server_has_no_session_or_vouch() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    decoded = decode_host_frame(
+        json.dumps(
+            {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
+        )
+    )
+    assert isinstance(decoded, HostWorkspaceCallFrame)
+    assert decoded.session_id is None and decoded.vouch is None
+
+
+def test_a_review_read_carries_the_servers_ask_for_the_accounts_rights() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    asked = HostWorkspaceCallFrame(
+        "r", "~/p", "ListReviewThreads", b"", "conv_1", None, account_rights=True
+    )
+    assert decode_host_frame(encode_host_frame(asked)) == asked
+    # Unasked, it encodes as before, and an older server's frame reads as unasked.
+    unasked = HostWorkspaceCallFrame("r", "~/p", "ListReviewThreads", b"", "conv_1")
+    assert "account_rights" not in json.loads(encode_host_frame(unasked))
+    older = {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
+    decoded = decode_host_frame(json.dumps(older))
+    assert isinstance(decoded, HostWorkspaceCallFrame)
+    assert decoded.account_rights is False
+
+
+@pytest.mark.parametrize("account_rights", ["true", 1, ["yes"]])
+def test_a_workspace_call_whose_account_rights_are_mistyped_is_refused(
+    account_rights: object,
+) -> None:
+    frame = {
+        "kind": "host.workspace_call",
+        "request_id": "r",
+        "workspace": "~/p",
+        "method": "ListReviewThreads",
+        "session_id": "conv_1",
+        "account_rights": account_rights,
+    }
+    with pytest.raises(ValueError, match="account_rights"):
+        decode_host_frame(json.dumps(frame))
+
+
+@pytest.mark.parametrize(
+    "vouch",
+    [
+        "server_tracked",
+        ["server_tracked"],
+        {"server_tracked": "1"},
+        {"server_tracked": "true"},
+        {"server_tracked": 1},
+        {"server_tracked": True, "default_pr_url": 7},
+    ],
+)
+def test_a_workspace_call_whose_vouch_is_mistyped_is_refused(vouch: object) -> None:
+    """Only a boolean tracks a PR the host never recorded; the REST query strings don't."""
+    frame = {
+        "kind": "host.workspace_call",
+        "request_id": "r",
+        "workspace": "~/p",
+        "method": "GetPullRequest",
+        "session_id": "conv_1",
+        "vouch": vouch,
+    }
+    with pytest.raises(ValueError, match="vouch"):
+        decode_host_frame(json.dumps(frame))
+
+
+def test_a_workspace_calls_vouch_ignores_keys_it_does_not_know() -> None:
+    from omnigent.host.frames import PullRequestVouch
+
+    frame = {
+        "kind": "host.workspace_call",
+        "request_id": "r",
+        "workspace": "~/p",
+        "method": "GetPullRequest",
+        "session_id": "conv_1",
+        "vouch": {"server_tracked": True, "later": ["x"]},
+    }
+    decoded = decode_host_frame(json.dumps(frame))
+    assert decoded.vouch == PullRequestVouch(server_tracked=True)
+
+
 def test_recovery_request_round_trip_and_legacy_hello_default() -> None:
     frame = HostRecoverSessionsFrame(runners=["alive-runner"])
     assert decode_host_frame(encode_host_frame(frame)) == frame
@@ -3143,3 +3240,93 @@ def test_recovery_request_round_trip_and_legacy_hello_default() -> None:
     assert hello.recover_interrupted_sessions is False
     hello.recover_interrupted_sessions = True
     assert decode_host_frame(encode_host_frame(hello)).recover_interrupted_sessions is True
+
+
+@pytest.mark.parametrize(
+    ("free_bytes", "total_bytes"),
+    [
+        (0, 2**63),
+        (2**63, 2**63),
+        (0, 10**400),
+        (10**400, 10**400),
+        (True, 100),
+        (0, True),
+        (1.0, 100),
+        (0, 100.0),
+    ],
+)
+def test_disk_status_rejects_out_of_range_byte_counts(free_bytes, total_bytes) -> None:
+    # This regression grid guards malformed sizes that can break the owner's host API reads.
+    payload = {
+        "kind": "host.disk_status",
+        "volumes": [{"path": "/workspace", "free_bytes": free_bytes, "total_bytes": total_bytes}],
+    }
+    with pytest.raises(ValueError):
+        decode_host_frame(json.dumps(payload))
+
+
+def test_disk_status_accepts_maximum_int64_byte_counts() -> None:
+    # The valid upper boundary must remain accepted alongside the rejection grid.
+    valid = HostDiskStatusFrame(
+        volumes=[HostDiskVolume(path="/workspace", free_bytes=2**63 - 1, total_bytes=2**63 - 1)]
+    )
+    assert decode_host_frame(encode_host_frame(valid)) == valid
+
+
+def test_chrome_profile_setup_settings_frame_round_trips() -> None:
+    from omnigent.host.frames import (
+        CAP_CHROME_PROFILE_SETUP,
+        HOST_CAPABILITIES,
+        HostChromeProfileSetupSettingsFrame,
+    )
+
+    frame = HostChromeProfileSetupSettingsFrame(
+        profile_setup={
+            "setup_start_url": "https://sso.example.com/start",
+            "needs_setup_patterns": [r"https://sso\.example\.com/signin.*"],
+        }
+    )
+
+    assert CAP_CHROME_PROFILE_SETUP in HOST_CAPABILITIES
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    with pytest.raises(ValueError, match="profile_setup"):
+        decode_host_frame(json.dumps({"kind": "host.chrome_profile_setup_settings"}))
+
+
+@pytest.mark.parametrize(
+    "frame_factory",
+    [
+        lambda frames: frames.HostChromeProfileSetupFrame(
+            request_id="r1", setup_id="s1", session_id="conv_abc123"
+        ),
+        lambda frames: frames.HostChromeProfileSetupResultFrame(
+            request_id="r1", status="already_running", setup_id="s0"
+        ),
+        lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1", setup_id="s1"),
+        lambda frames: frames.HostChromeProfileSetupCancelResultFrame(
+            request_id="r1", status="not_found", error="no such setup"
+        ),
+        lambda frames: frames.HostChromeProfileSetupCompletedFrame(
+            setup_id="s1", success=False, reason="abandoned", message="Browser setup stopped."
+        ),
+        lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupStatusFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupStatusResultFrame(
+            request_id="r1",
+            status="ok",
+            state="setup_failed",
+            started_by_session="conv_1",
+            message="Browser setup was cancelled.",
+            setup_completed_at="2026-01-01T00:00:00+00:00",
+        ),
+        lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
+        lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),
+    ],
+)
+def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., object]) -> None:
+    from omnigent.host import frames
+
+    frame = frame_factory(frames)
+
+    assert frames.CAP_CHROME_PROFILE_SETUP_FLOW in frames.HOST_CAPABILITIES
+    assert frames.decode_host_frame(frames.encode_host_frame(frame)) == frame  # type: ignore[arg-type]

@@ -305,6 +305,35 @@ def test_classifies_native_429_and_rate_limit_errors(code: str, message: str) ->
     assert classify_native_turn_error(code, message) == "rate_limit_exceeded"
 
 
+def test_classifies_disabled_model_endpoint() -> None:
+    message = (
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0."
+    )
+    assert classify_native_turn_error("native_turn_error", message) == "model_endpoint_disabled"
+    assert turn_error_display_message("model_endpoint_disabled", message) == (
+        "The selected model endpoint is disabled because its configured rate limit is 0."
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Please run /login · API Error: 401 Endpoint example-model has a rate limit set to 0.",
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.1",
+        "API Error: 403 Permission denied",
+        (
+            "Quoted: Please run /login · API Error: 403 Endpoint example-model "
+            "has a rate limit set to 0."
+        ),
+        "API Error: 403 Endpoint example-model has a rate limit set to 0.1",
+        "API Error: 403 rate limit set to 0",
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 01",
+    ],
+)
+def test_does_not_classify_unrelated_disabled_endpoint_text(message: str) -> None:
+    assert classify_native_turn_error("native_turn_error", message) == "native_turn_error"
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -1054,6 +1083,7 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("connection_error", "connection"),
         ("context_length_exceeded", "context window"),
         ("rate_limit_exceeded", "You can retry this turn"),
+        ("model_endpoint_disabled", "configured rate limit is 0"),
         ("transient_upstream_error", "temporary error"),
         ("client_update_required", "too old for the selected model"),
         ("content_policy_refusal", "safeguards refused this message"),

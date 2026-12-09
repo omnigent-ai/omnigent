@@ -28,7 +28,7 @@ import mimetypes
 import secrets
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
@@ -827,9 +827,12 @@ def create_sessions_router(
     project_store: ProjectStore | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: PullRequestRefresher | None = None,
+    read_only_code_hosts: Sequence[str] = (),
     register_runner_ingest: Callable[..., None] | None = None,
     register_startup_dispatch: Callable[..., None] | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
+    register_session_create: Callable[..., None] | None = None,
+    register_session_archive: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -899,6 +902,11 @@ def create_sessions_router(
         background titles in focused router tests.
     :param pull_request_refresher: The app-owned refresher of stored session
         PRs; ``None`` builds one for this router, as focused router tests do.
+    :param read_only_code_hosts: Host patterns whose pull requests are served read-only.
+    :param register_session_create: Receives the JSON create, for server routes that
+        start a session for the person making their request.
+    :param register_session_archive: Receives the owner archive operation used by
+        internal session-plane callers.
     :returns: A configured :class:`APIRouter` exposing the
         ``/sessions`` endpoints.
     """
@@ -906,6 +914,7 @@ def create_sessions_router(
 
     from omnigent.server.routes.sessions.routes_agent import register_agent_routes
     from omnigent.server.routes.sessions.routes_browser import register_browser_routes
+    from omnigent.server.routes.sessions.routes_context import register_context_routes
     from omnigent.server.routes.sessions.routes_core import register_core_routes
     from omnigent.server.routes.sessions.routes_elicitations import register_elicitations_routes
     from omnigent.server.routes.sessions.routes_events import register_events_routes
@@ -935,6 +944,8 @@ def create_sessions_router(
         project_store=project_store,
         background_title_coordinator=background_title_coordinator,
         pull_request_refresher=pull_request_refresher,
+        register_session_create=register_session_create,
+        register_session_archive=register_session_archive,
     )
 
     register_hooks_routes(
@@ -968,6 +979,7 @@ def create_sessions_router(
         host_registry=host_registry,
         register_initial_file_upload=register_initial_file_upload,
         pull_request_refresher=pull_request_refresher,
+        read_only_code_hosts=read_only_code_hosts,
     )
 
     register_ui_routes(
@@ -1032,6 +1044,16 @@ def create_sessions_router(
         permission_store=permission_store,
         agent_cache=agent_cache,
         host_registry=host_registry,
+    )
+
+    register_context_routes(
+        router,
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        file_store=file_store,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+        agent_cache=agent_cache,
     )
 
     return router

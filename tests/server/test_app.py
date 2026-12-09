@@ -571,10 +571,12 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
                 "extensions": [
                     ".db",
                     ".docx",
+                    ".mov",
                     ".mp4",
                     ".pptx",
                     ".sqlite",
                     ".sqlite3",
+                    ".webm",
                     ".xlsx",
                     ".zip",
                 ],
@@ -599,10 +601,12 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
                 "extensions": [
                     ".db",
                     ".docx",
+                    ".mov",
                     ".mp4",
                     ".pptx",
                     ".sqlite",
                     ".sqlite3",
+                    ".webm",
                     ".xlsx",
                     ".zip",
                 ],
@@ -717,6 +721,28 @@ async def test_branding_logo_route_serves_only_validated_asset_pre_auth(
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
+def test_the_configs_read_only_code_hosts_reach_the_session_routes(
+    db_uri: str, runtime_init: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    received: list[object] = []
+    real_router = server_app.create_sessions_router
+
+    def recording_router(*args: Any, **kwargs: Any) -> Any:
+        received.append(kwargs.get("read_only_code_hosts"))
+        return real_router(*args, **kwargs)
+
+    monkeypatch.setattr(server_app, "create_sessions_router", recording_router)
+
+    _build_branding_app(
+        db_uri,
+        tmp_path,
+        "read-only-hosts",
+        server_config={"read_only_code_hosts": [" *.Code.Example.com "]},
+    )
+
+    assert received == [("*.code.example.com",)]
+
+
 @pytest.mark.asyncio
 async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     db_uri: str,
@@ -749,7 +775,7 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     original_load = server_config_module.load_server_config
     original_read_bytes = Path.read_bytes
     original_validation = server_config_module._validated_image
-    original_image_open = server_config_module.Image.open
+    original_image_open = Image.open
     resolved_logo = logo.resolve()
 
     def _counted_load() -> dict[str, object]:
@@ -778,7 +804,7 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     monkeypatch.setattr(server_config_module, "load_server_config", _counted_load)
     monkeypatch.setattr(Path, "read_bytes", _counted_read_bytes)
     monkeypatch.setattr(server_config_module, "_validated_image", _counted_validation)
-    monkeypatch.setattr(server_config_module.Image, "open", _counted_image_open)
+    monkeypatch.setattr(Image, "open", _counted_image_open)
 
     app = _build_branding_app(db_uri, tmp_path, "no-request-io")
     startup_counts = (config_loads, logo_reads, validations, pillow_opens)
@@ -1089,6 +1115,80 @@ def test_generic_credentials_route_does_not_shadow_detected(
     # to the generic broker handler.
     assert endpoint_for("/v1/hosts/h1/credentials/detected") == "detect_host_credentials"
     assert endpoint_for("/v1/hosts/h1/credentials/github") == "host_credential"
+
+
+_PROFILE_SETUP_JSON = '{"setup_start_url": "https://sso.example.com/start"}'
+_EXPLICIT_START_URL = "https://explicit.example.com/start"
+
+
+@pytest.mark.parametrize(
+    ("features", "env_value", "explicit", "expected"),
+    [
+        ("chrome_browser", _PROFILE_SETUP_JSON, False, "https://sso.example.com/start"),
+        ("chrome_browser", None, False, None),
+        ("chrome_browser", "{not json", False, None),
+        ("", _PROFILE_SETUP_JSON, False, None),
+        ("chrome_browser", _PROFILE_SETUP_JSON, True, _EXPLICIT_START_URL),
+        ("", _PROFILE_SETUP_JSON, True, None),
+    ],
+    ids=[
+        "env-fallback",
+        "unset",
+        "invalid",
+        "feature-off",
+        "explicit-wins",
+        "explicit-feature-off",
+    ],
+)
+def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is_on(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    env_value: str | None,
+    explicit: bool,
+    expected: str | None,
+) -> None:
+    """An explicit setting wins over the server's env var; feature off sends nothing."""
+    from omnigent.runner.chrome_browser_profile import (
+        ChromeBrowserProfileSetup,
+        parse_profile_setup,
+    )
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes import host_tunnel
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    parse_profile_setup.cache_clear()
+    if env_value is None:
+        monkeypatch.delenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", env_value)
+    sent: list[object] = []
+    build_router = host_tunnel.create_host_tunnel_router
+
+    def _capture(*args: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs.get("chrome_profile_setup"))
+        return build_router(*args, **kwargs)
+
+    monkeypatch.setattr(host_tunnel, "create_host_tunnel_router", _capture)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        host_store=HostStore(db_uri),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        chrome_browser_profile_setup=(
+            ChromeBrowserProfileSetup(setup_start_url=_EXPLICIT_START_URL) if explicit else None
+        ),
+    )
+
+    assert len(sent) == 1
+    assert getattr(sent[0], "setup_start_url", None) == expected
 
 
 @pytest.mark.asyncio

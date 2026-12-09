@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+import omnigent.git_providers.github as github_provider
 from omnigent.runner import create_runner_app, pr_resource
 from omnigent.runner import github_resource as github
 from omnigent.runner.git_providers import ReviewerRef
@@ -140,19 +141,23 @@ def test_review_candidate_failures_are_user_facing(
         github._review_candidates("/workspace", reference)
 
 
-def test_enterprise_reviewers_require_a_signed_in_host(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(github, "_list_accounts", lambda _root: (True, [{"host": "github.com"}]))
+def test_enterprise_reviewers_refuse_a_host_never_set_up_without_gh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", raising=False)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(github_provider, "_hosts_cache", None)
     calls: list[GhCall] = []
-    signed_out = (1, "", "You are not logged into any accounts on ghe.example.com")
-    monkeypatch.setattr(github, "_gh", _fake_gh(calls, [signed_out, signed_out]))
+    monkeypatch.setattr(github, "_gh", _fake_gh(calls, []))
     reference = PullRequestRef.from_url(ENTERPRISE_PR_URL)
     octocat = ReviewerRef(login="octocat", kind="user")
 
-    with pytest.raises(ValueError, match="Sign in to this GitHub host"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         github._review_candidates("/workspace", reference)
-    with pytest.raises(ValueError, match="Sign in to this GitHub host"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         github._edit_reviewers("/workspace", reference, add=[octocat], remove=[])
-    assert [argv for argv, _token in calls] == [["auth", "status", "-h", "ghe.example.com"]] * 2
+    assert calls == []
 
 
 def test_edit_reviewers_withdraws_then_requests_and_returns_review_states(

@@ -15,6 +15,7 @@
  * into a login redirect.
  */
 
+import { observeServerResponse } from "./serverRestart";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
 import { getCachedServerInfo } from "./capabilities";
@@ -354,6 +355,20 @@ function scheduledTaskHostId(url: string, init: RequestInit | undefined): string
 let currentIsAdmin = false;
 let identityResolved = false;
 let identityPromise: Promise<string | null> | null = null;
+
+/** Who the latest settled `/v1/me` probe says is signed in. */
+export type IdentityStatus =
+  | { kind: "unknown" }
+  | { kind: "signedIn"; userId: string | null }
+  | { kind: "signedOut" }
+  | { kind: "unreachable" };
+
+let identityStatus: IdentityStatus = { kind: "unknown" };
+
+/** The latest settled identity probe's answer, for state that belongs to one account. */
+export function getIdentityStatus(): IdentityStatus {
+  return identityStatus;
+}
 // A `/v1/me` that fails in transit says nothing about the viewer, so it is
 // retried rather than cached. Retries run only while `subscribeIdentity` has
 // listeners, so an unwatched probe never leaves a timer behind.
@@ -444,8 +459,11 @@ function isTransientIdentityStatus(status: number): boolean {
  */
 async function probeIdentity(): Promise<boolean> {
   try {
-    const res = await hostFetch("/v1/me", undefined, { hostless: true });
+    const res = await observeServerResponse(() =>
+      hostFetch("/v1/me", undefined, { hostless: true }),
+    );
     if (res.status === 401) {
+      identityStatus = { kind: "signedOut" };
       // OIDC / accounts mode: server requires authentication.
       // Redirect to the login URL provided in the response body —
       // unless we're already there (avoid an infinite reload loop
@@ -473,10 +491,18 @@ async function probeIdentity(): Promise<boolean> {
       };
       currentUserId = data.user_id;
       currentIsAdmin = data.is_admin ?? false;
+      identityStatus = { kind: "signedIn", userId: data.user_id };
       return true;
     }
-    return !isTransientIdentityStatus(res.status);
+    if (isTransientIdentityStatus(res.status)) {
+      identityStatus = { kind: "unreachable" };
+      return false;
+    }
+    // Another refusal, such as a server without this route: nobody is signed in.
+    identityStatus = { kind: "signedOut" };
+    return true;
   } catch {
+    identityStatus = { kind: "unreachable" };
     // Server unreachable, connection dropped, or the body was cut off.
     return false;
   }
@@ -579,7 +605,10 @@ export async function fetchSignedInUserId(): Promise<string | null | undefined> 
     }, SIGNED_IN_TIMEOUT_MS);
   });
   const answer = (async () => {
-    const res = await hostFetch("/v1/me", { signal: controller.signal }, { hostless: true });
+    const res = await observeServerResponse(
+      () => hostFetch("/v1/me", { signal: controller.signal }, { hostless: true }),
+      controller.signal,
+    );
     if (res.status === 401) return null;
     if (!res.ok) return undefined;
     const data = (await res.json()) as { user_id?: string | null };
@@ -661,13 +690,22 @@ async function _wrongReplicaResendKey(res: Response): Promise<string | null> {
 export interface AuthenticatedRequestInit extends RequestInit {
   /** Told how much of the body each request this call sends has uploaded. */
   onUploadProgress?: UploadProgressListener;
+  /** Leave routing refusals to a caller that owns its replay-safety policy. */
+  retryRouting?: boolean;
 }
 
 export async function authenticatedFetch(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
-  const { onUploadProgress, ...init } = options ?? {};
+  return observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
+}
+
+async function fetchWithIdentity(
+  input: RequestInfo | URL,
+  options?: AuthenticatedRequestInit,
+): Promise<Response> {
+  const { onUploadProgress, retryRouting = true, ...init } = options ?? {};
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
@@ -753,6 +791,7 @@ export async function authenticatedFetch(
   // neither that key nor the default replica reaches; follow the host the refusal
   // names. A managed launch stays keyed by the new host it launches.
   const resendKey =
+    retryRouting &&
     isDatabricksWorkspace() &&
     !callerKeyed &&
     recoverySessionId !== null &&
@@ -788,7 +827,7 @@ export async function authenticatedFetch(
   // the host registered under, so we can't know up front — try keyed, then fall
   // back). Only when WE stamped the key; a genuinely-offline runner returns
   // runner_unavailable and is not re-addressed here.
-  if (isDatabricksWorkspace() && stampedSliceKey && (await _isWrongReplica(res))) {
+  if (retryRouting && isDatabricksWorkspace() && stampedSliceKey && (await _isWrongReplica(res))) {
     // Fresh Headers for the retry — mutating the first request's `headers`
     // object in place would also clear the key on the already-sent request
     // (callers/tests hold it by reference).
@@ -808,6 +847,7 @@ export async function authenticatedFetch(
       markHostKeyless(derivedHostId);
     }
   } else if (
+    retryRouting &&
     derivedHostId === null &&
     !hostless &&
     !callerKeyed &&
@@ -851,6 +891,7 @@ export async function authenticatedFetch(
       }
     }
   } else if (
+    retryRouting &&
     isDatabricksWorkspace() &&
     derivedHostId &&
     unkeyed &&
@@ -908,10 +949,14 @@ const SIGN_IN_PROBE_PATH = "/v1/me";
  */
 export async function isSignInExpired(signal?: AbortSignal): Promise<boolean> {
   try {
-    const res = await hostFetch(
-      SIGN_IN_PROBE_PATH,
-      { redirect: "manual", cache: "no-store", signal },
-      { hostless: true },
+    const res = await observeServerResponse(
+      () =>
+        hostFetch(
+          SIGN_IN_PROBE_PATH,
+          { redirect: "manual", cache: "no-store", signal },
+          { hostless: true },
+        ),
+      signal,
     );
     return res.type === "opaqueredirect" || res.status === 401 || res.status === 403;
   } catch {

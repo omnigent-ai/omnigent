@@ -51,6 +51,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { toast } from "sonner";
 import { PINNED_CONVERSATION_IDS_STORAGE_KEY } from "./sidebarNav";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
 const ROW_HEIGHT = 30;
 
@@ -132,18 +133,7 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-it("joins at a nest's center and detaches into the session list or footer", async () => {
-  const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
-  const otherFamily = { id: "conv_other", representative_id: "conv_other", pinned: false };
-  const destination = conv("conv_d", { family });
-  vi.mocked(useConversations).mockReturnValue(
-    conversationPage([
-      conv("conv_c"),
-      destination,
-      conv("conv_other", { family: otherFamily }),
-      conv("conv_member", { family: otherFamily }),
-    ]),
-  );
+function stubNestDropZoneRects() {
   const rowRect = vi.mocked(Element.prototype.getBoundingClientRect).getMockImplementation()!;
   vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function (this: Element) {
     if (this.matches('[data-testid="sidebar-chats-drop-zone"]')) {
@@ -158,7 +148,22 @@ it("joins at a nest's center and detaches into the session list or footer", asyn
       return new DOMRect(110, 500, 100, 30);
     return rowRect.call(this);
   });
-  const view = renderSidebar({
+}
+
+it("joins at a nest's center and detaches into the session list", async () => {
+  const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
+  const otherFamily = { id: "conv_other", representative_id: "conv_other", pinned: false };
+  const destination = conv("conv_d", { family });
+  vi.mocked(useConversations).mockReturnValue(
+    conversationPage([
+      conv("conv_c"),
+      destination,
+      conv("conv_other", { family: otherFamily }),
+      conv("conv_member", { family: otherFamily }),
+    ]),
+  );
+  stubNestDropZoneRects();
+  renderSidebar({
     info: { ...FALLBACK_SERVER_INFO, sibling_sessions: true, session_nest_moves: true },
   });
   await dropOnto("conv_c", "conv_d", { expectTarget: false, offsetY: ROW_HEIGHT / 2 - 2 });
@@ -204,7 +209,11 @@ it("joins at a nest's center and detaches into the session list or footer", asyn
     fireEvent.mouseUp(document, drop);
   });
   expect(mocks.moveNest).toHaveBeenLastCalledWith({ id: "conv_member", destination: null });
-  view.unmount();
+}, 15_000);
+
+it("detaches a project nest into the footer", async () => {
+  const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
+  stubNestDropZoneRects();
   mocks.projects = [{ id: "project", name: "Demo" }];
   mocks.projectRows = [
     conv("conv_d", { family, project_id: "project" }),
@@ -215,6 +224,9 @@ it("joins at a nest's center and detaches into the session list or footer", asyn
     info: { ...FALLBACK_SERVER_INFO, sibling_sessions: true, session_nest_moves: true },
   });
   fireEvent.click(screen.getByRole("button", { name: "Demo" }));
+  await waitFor(() =>
+    expect(document.querySelector('li[data-sidebar-session-id="conv_d"]')).not.toBeNull(),
+  );
   const head = document.querySelector('li[data-sidebar-session-id="conv_d"]')!;
   const headStart = rowCenter("conv_d");
   fireEvent.mouseDown(head, { button: 0, ...headStart });
@@ -431,6 +443,75 @@ describe("dropping an unpinned session onto a pinned row", () => {
       resolvePin();
     });
     await waitFor(() => expect(pinButton("conv_d")).toHaveAttribute("aria-disabled", "false"));
+  });
+});
+
+describe("moving a pinned session from ⌘K", () => {
+  const QUICK_PICK = { quick_pick_palette: true };
+  beforeEach(() => {
+    mocks.pinned = [
+      conv("conv_a", { labels: { "omnigent.pinned": "1000" } }),
+      conv("conv_b", { labels: { "omnigent.pinned": "2000" } }),
+      conv("conv_e", { labels: { "omnigent.pinned": "3000" } }),
+    ];
+  });
+  afterEach(() => usePaletteCommandsStore.setState({ groups: {} }));
+
+  const pinOrderCommands = () =>
+    usePaletteCommandsStore.getState().groups["sidebar-pin-order"]?.commands ?? [];
+  const pinOrderLabels = () =>
+    pinOrderCommands()
+      .filter((command) => command.availability?.available !== false)
+      .map((command) => command.label);
+  const run = (label: string) =>
+    act(() =>
+      pinOrderCommands()
+        .find((command) => command.label === label)!
+        .run(),
+    );
+
+  it("moves the open pin up through the same order write as a drop", async () => {
+    renderSidebar({ route: "/c/conv_b", routePattern: "/c/:conversationId", features: QUICK_PICK });
+    await waitFor(() =>
+      expect(pinOrderLabels()).toEqual(["Move up in Pinned", "Move down in Pinned"]),
+    );
+    run("Move up in Pinned");
+    expect(mocks.reorderPins).toHaveBeenCalledExactlyOnceWith([{ id: "conv_b", pinnedAt: 999 }]);
+  });
+
+  it("moves the last pin to the top", async () => {
+    renderSidebar({ route: "/c/conv_e", routePattern: "/c/:conversationId", features: QUICK_PICK });
+    await waitFor(() =>
+      expect(pinOrderLabels()).toEqual(["Move to top of Pinned", "Move up in Pinned"]),
+    );
+    run("Move to top of Pinned");
+    expect(mocks.reorderPins).toHaveBeenCalledExactlyOnceWith([{ id: "conv_e", pinnedAt: 999 }]);
+  });
+
+  it("offers no moves for an unpinned session, without server-stored pins, or with the flag off", async () => {
+    const { unmount } = renderSidebar({
+      route: "/c/conv_c",
+      routePattern: "/c/:conversationId",
+      features: QUICK_PICK,
+    });
+    await screen.findByRole("link", { name: "conv_c" });
+    expect(pinOrderLabels()).toEqual([]);
+    unmount();
+
+    mocks.filterHonored = false;
+    const second = renderSidebar({
+      route: "/c/conv_b",
+      routePattern: "/c/:conversationId",
+      features: QUICK_PICK,
+    });
+    await screen.findByRole("link", { name: "conv_b" });
+    expect(pinOrderLabels()).toEqual([]);
+    second.unmount();
+
+    mocks.filterHonored = true;
+    renderSidebar({ route: "/c/conv_b", routePattern: "/c/:conversationId", features: {} });
+    await screen.findByRole("link", { name: "conv_b" });
+    expect(pinOrderLabels()).toEqual([]);
   });
 });
 

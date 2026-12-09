@@ -1,3 +1,4 @@
+import { renderWithQueryClient as render } from "@/test/renderWithQueryClient";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as UseSessionModule from "@/hooks/useSession";
 import type * as UseHostsModule from "@/hooks/useHosts";
@@ -10,7 +11,7 @@ import type * as UseAgentsModule from "@/hooks/useAgents";
 import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as UseSidebarDataModule from "@/hooks/useSidebarData";
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { createRef, type ComponentRef, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { handleSessionEvent, useChatStore } from "@/store/chatStore";
@@ -69,6 +70,9 @@ vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
     pages: [{ data: sessions.loaded }],
     pageParams: [undefined],
   }),
+  useLoadedConversationsSelector: (
+    select: Parameters<typeof UseSidebarDataModule.useLoadedConversationsSelector>[0],
+  ) => select({ rows: sessions.loaded as UseConversationsModule.Conversation[], isLoading: false }),
 }));
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof UseConversationsModule>()),
@@ -97,7 +101,7 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
 });
 
 // ComposerStatusLine's PR link reads GitHub info via a TanStack query; stub it
-// (default: no PR) so bare Composer renders don't need a QueryClientProvider.
+// (default: no PR) to keep the composer scenarios focused.
 // Run a workflow lists saved workflows from a TanStack query; none here.
 vi.mock("@/hooks/useSavedWorkflows", () => ({
   useSavedWorkflows: () => ({ workflows: [], refresh: () => {} }),
@@ -137,7 +141,7 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 }));
 // HostBadge now renders in the composer's status-line tray and reads the
 // session's host binding via TanStack Query. Stub the hooks so it self-hides
-// (no host bound) without needing a QueryClient provider around these renders.
+// (no host bound) in the isolated composer scenarios.
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
   ...(await importOriginal<typeof UseSessionModule>()),
   useSession: () => ({ session: { hostId: null }, isLoading: false, error: null }),
@@ -1366,12 +1370,10 @@ describe.each(["textarea", "codemirror"] as const)(
         fireEvent.click(screen.getByTitle("Attach readme.md"));
         act(() => ref.current?.appendReplyQuote("Quoted text"));
 
-        const before = composerTargetOf(screen.getByLabelText("Reply text before quote 1"))!;
-        expect(before.value).toBe("Read @readme.md ");
-        act(() =>
-          insertComposerText(before, "x", "Read @readme.md".length, "Read @readme.md".length),
-        );
-        expect(before.value).toBe("Read @readme.mdx ");
+        // The text before the card is the first line of the one editor.
+        expect(valueOf().split("\n")[0]).toBe("Read @readme.md ");
+        typeAt("x", "Read @readme.md".length);
+        expect(valueOf().split("\n")[0]).toBe("Read @readme.mdx ");
       },
     );
 
@@ -1561,16 +1563,41 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)).toEqual([shot, diagram]);
   });
 
-  it("drops a deleted chip's file from the send", async () => {
+  it("keeps a deleted chip's file in the tray and the send", async () => {
     const onSend = await renderCodeMirrorComposer();
     typeAt("Look ");
-    paste({ files: [new File(["a"], "shot.png", { type: "image/png" })] });
+    const shot = new File(["a"], "shot.png", { type: "image/png" });
+    paste({ files: [shot] });
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
     caretAt("Look @shot.png".length);
     fireEvent.keyDown(composerInput(), { key: "Backspace" });
     expect(tokens()).toEqual([]);
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
 
     fireEvent.submit(composerInput().closest("form")!);
-    expect(onSend).toHaveBeenCalledWith("Look", undefined);
+    expect(onSend).toHaveBeenCalledWith("Look", [shot]);
+  });
+
+  it("leaves a removed file's chip as plain text, which undo doesn't make a chip again", async () => {
+    const onSend = await renderCodeMirrorComposer();
+    typeAt("Look ");
+    paste({ files: [new File(["a"], "shot.png", { type: "image/png" })] });
+    typeAt("and ");
+    paste({ files: [new File(["b"], "plan.png", { type: "image/png" })] });
+    // plan.png's chip is only kept for undo when its file goes, so the X must forget it there too.
+    caretAt("Look @shot.png and @plan.png".length);
+    fireEvent.keyDown(composerInput(), { key: "Backspace" });
+    fireEvent.click(screen.getByRole("button", { name: "Remove plan.png" }));
+    act(() => void undo(editorView()));
+    expect(valueOf()).toBe("Look @shot.png and @plan.png ");
+    expect(tokens()).toEqual(["@shot.png"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
+    expect(valueOf()).toBe("Look @shot.png and @plan.png ");
+    expect(tokens()).toEqual([]);
+    expect(screen.queryByRole("img")).toBeNull();
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(onSend).toHaveBeenCalledWith("Look @shot.png and @plan.png", undefined);
   });
 
   it("brings a Backspace-deleted chip back on undo with the same File", async () => {
@@ -1620,7 +1647,7 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)!.map((file) => file.name)).toEqual(["shot.png"]);
   });
 
-  it("⌘Z removes a fresh chip with its file, and ⌘⇧Z brings both back for the send", async () => {
+  it("⌘Z removes a fresh chip but keeps its file, and ⌘⇧Z brings the chip back", async () => {
     const onSend = await renderCodeMirrorComposer();
     const shot = new File(["a"], "shot.png", { type: "image/png" });
     typeAt("Look ");
@@ -1630,6 +1657,7 @@ describe("Composer pasted chips", () => {
     act(() => void undo(editorView()));
     expect(valueOf()).toBe("Look ");
     expect(tokens()).toEqual([]);
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
 
     act(() => void redo(editorView()));
     expect(valueOf()).toBe("Look @shot.png ");
@@ -1639,12 +1667,13 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)![0]).toBe(shot);
   });
 
-  it("attaches a large text paste as a .txt chip", async () => {
+  it("attaches a large text paste as a .txt tile and chip", async () => {
     const onSend = await renderCodeMirrorComposer();
     const log = "line\n".repeat(49) + "line";
     paste({ text: log });
     expect(valueOf()).toBe("@pasted-text.txt ");
     expect(tokens()).toEqual(["@pasted-text.txt"]);
+    expect(screen.getByRole("button", { name: "Remove pasted-text.txt" })).toBeInTheDocument();
 
     fireEvent.submit(composerInput().closest("form")!);
     const [text] = sentFiles(onSend)!;
@@ -1815,11 +1844,8 @@ describe("Composer pasted chips", () => {
     paste({ files: [new File(["b"], "shot.png", { type: "image/png" })] });
     expect(tokens()).toEqual(["@shot (2).png"]);
 
-    caretAt("Look @shot.png @shot (2).png".length);
-    fireEvent.keyDown(composerInput(), { key: "Backspace" });
-    expect(tokens()).toEqual([]);
     fireEvent.submit(composerInput().closest("form")!);
-    expect(sentFiles(onSend)).toHaveLength(1);
+    expect(sentFiles(onSend)!.map((file) => file.name)).toEqual(["shot.png", "shot (2).png"]);
     expect(sentFiles(onSend)![0]).toBe(shot);
   });
 
@@ -1837,7 +1863,7 @@ describe("Composer pasted chips", () => {
     [
       "a chip, then a picked file with its name",
       [{ paste: "a.png" }, { pick: "a.png" }],
-      { text: "@a.png", names: ["a (2).png", "a.png"] },
+      { text: "@a.png", names: ["a.png", "a (2).png"] },
     ],
     [
       "a picked file, then a chip with its name",
@@ -1847,12 +1873,12 @@ describe("Composer pasted chips", () => {
     [
       "a deleted chip's name stays reserved for undo, so a picked file takes the next name",
       [{ paste: "a.png" }, { backspace: "@a.png" }, { pick: "a.png" }],
-      { text: "", names: ["a (2).png"] },
+      { text: "", names: ["a.png", "a (2).png"] },
     ],
     [
       "an undone chip's name is kept, so a picked file avoids it until redo",
       [{ paste: "a.png" }, "undo", { pick: "a.png" }, "redo"],
-      { text: "@a.png", names: ["a (2).png", "a.png"] },
+      { text: "@a.png", names: ["a.png", "a (2).png"] },
     ],
     [
       "a typed spelling is kept literal and a chip takes the next name",
@@ -1872,7 +1898,7 @@ describe("Composer pasted chips", () => {
     [
       "a deleted first chip leaves the second chip's name as it was",
       [{ paste: "a.png" }, { paste: "a.png" }, { backspace: "@a.png" }],
-      { text: " @a (2).png", names: ["a (2).png"] },
+      { text: " @a (2).png", names: ["a.png", "a (2).png"] },
     ],
   ];
 

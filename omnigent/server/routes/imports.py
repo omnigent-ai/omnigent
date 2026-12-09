@@ -18,10 +18,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from omnigent.db.utils import builtin_agent_id, generate_item_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import CompactionData, NewConversationItem, parse_item_data
+from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
@@ -366,6 +367,22 @@ def create_imports_router(
     """Create the local-session import router."""
     router = APIRouter()
 
+    def _find_existing_session(
+        source: ImportSource, external_session_id: str
+    ) -> Conversation | None:
+        """The session that already wraps *external_session_id*, preferring its import.
+
+        A forced import deletes the session it replaces only after the import lands, so
+        a failed delete leaves both carrying the id, and the store returns the older one.
+        The import's id is derived from the source session, so look it up first.
+        """
+        imported = conversation_store.get_conversation(
+            _import_conversation_id(source, external_session_id)
+        )
+        if imported is not None:
+            return imported
+        return conversation_store.find_conversation_by_external_session_id(external_session_id)
+
     async def _persist_import(
         *,
         source: ImportSource,
@@ -375,6 +392,7 @@ def create_imports_router(
         user_id: str | None,
         native_title: str | None = None,
         project_id: str | None = None,
+        project_explicit: bool = True,
         host_id: str | None = None,
         archived: bool = False,
         replace_conversation_id: str | None = None,
@@ -429,8 +447,11 @@ def create_imports_router(
                 create_kwargs["host_id"] = host_id
         if project_id is not None:
             create_kwargs["project_id"] = project_id
+        create_body = SessionCreateRequest(**create_kwargs)
+        if not project_explicit:
+            create_body.model_fields_set.discard("project_id")
         resolved_create = await resolve_project_session_create(
-            body=SessionCreateRequest(**create_kwargs),
+            body=create_body,
             user_id=user_id,
             project_store=project_store,
         )
@@ -512,10 +533,10 @@ def create_imports_router(
         user_id = require_user(request, auth_provider)
         items = [item.to_item() for item in body.items]
         existing = await asyncio.to_thread(
-            conversation_store.find_conversation_by_external_session_id,
-            body.external_session_id,
+            _find_existing_session, body.source, body.external_session_id
         )
         if existing is not None:
+            await require_session_scope(request, existing.id)
             await require_access(
                 user_id,
                 existing.id,
@@ -531,6 +552,15 @@ def create_imports_router(
                     code=ErrorCode.CONFLICT,
                 )
 
+        project_explicit = "project_id" in body.model_fields_set
+        if agent_scope_enabled(request):
+            body.project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                existing.id if existing is not None else None,
+                body.project_id,
+                project_explicit,
+            )
         session_id, _title = await _persist_import(
             source=body.source,
             external_session_id=body.external_session_id,
@@ -539,6 +569,7 @@ def create_imports_router(
             user_id=user_id,
             native_title=body.title,
             project_id=body.project_id,
+            project_explicit=project_explicit,
             host_id=body.host_id,
             archived=body.archived,
             replace_conversation_id=existing.id if existing is not None else None,
@@ -585,6 +616,7 @@ def create_imports_router(
         counts: dict[str, int],
         failures: list[ImportFailureRef],
         request_headers: Mapping[str, str],
+        project_id: str | None = None,
     ) -> AsyncIterator[ImportedSessionRef]:
         """Import the host's requested sessions, one at a time.
 
@@ -673,6 +705,8 @@ def create_imports_router(
                     workspace=workspace if isinstance(workspace, str) else None,
                     user_id=user_id,
                     native_title=native_title if isinstance(native_title, str) else None,
+                    project_id=project_id,
+                    project_explicit=False,
                     host_id=body.host_id,
                     archived=session.get("archived") is True,
                     request_headers=request_headers,
@@ -737,13 +771,22 @@ def create_imports_router(
         mid-stream this raises after the sessions read so far are already
         committed; a retry is idempotent (they come back as already-imported).
         """
+        project_id = None
+        if agent_scope_enabled(request):
+            project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                None,
+                None,
+                False,
+            )
         user_id, host_conn = _resolve_import_target(request, body)
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
         try:
             async for ref in _import_local_core(
-                body, user_id, host_conn, counts, failures, request.headers
+                body, user_id, host_conn, counts, failures, request.headers, project_id
             ):
                 sessions.append(ref)
         except OmnigentError as exc:
@@ -791,6 +834,15 @@ def create_imports_router(
         retry is idempotent). Request validation still fails ahead of the stream
         with the usual HTTP error.
         """
+        project_id = None
+        if agent_scope_enabled(request):
+            project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                None,
+                None,
+                False,
+            )
         user_id, host_conn = _resolve_import_target(request, body)
 
         async def _events() -> AsyncIterator[bytes]:
@@ -799,7 +851,7 @@ def create_imports_router(
             error: tuple[str, str] | None = None
             try:
                 async for ref in _import_local_core(
-                    body, user_id, host_conn, counts, failures, request.headers
+                    body, user_id, host_conn, counts, failures, request.headers, project_id
                 ):
                     yield _import_event_line(
                         {"event": "session", "session_id": ref.session_id, "title": ref.title}

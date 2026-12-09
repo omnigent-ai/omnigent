@@ -23,9 +23,12 @@ vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
 }));
 
 let loadedConversations: unknown = undefined;
-vi.mock("@/hooks/useSidebarData", () => ({
+vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => ({ data: loadedConversations, isLoading: false }),
   useOptionalLoadedConversations: () => loadedConversations,
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+    () => loadedConversations as { pages: { data: unknown[] }[] } | undefined,
+  ),
 }));
 
 vi.mock("@/hooks/useSkills", () => ({
@@ -75,7 +78,7 @@ vi.mock("@/hooks/useDictationInsert", async (importOriginal) => {
   return {
     ...actual,
     useDictationInsert: (...args: Parameters<typeof actual.useDictationInsert>) => {
-      dictationSetMessage = args[1];
+      dictationSetMessage = (text) => void args[1](text, { from: 0, to: 0, insert: text }, true);
       return actual.useDictationInsert(...args);
     },
   };

@@ -59,7 +59,7 @@ describe("useStoredPullRequestFallback", () => {
     };
     for (const url of [
       "https://ghe.example:8443/example-org/widgets/pull/43",
-      "https://ghe.example:8443/example-org/gadgets/pull/42",
+      "https://ghe.example:8443/example-org/spaces/pull/42",
       "https://ghe.example/example-org/widgets/pull/42",
       "https://other.example:8443/example-org/widgets/pull/42",
     ]) {

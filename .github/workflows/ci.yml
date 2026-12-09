@@ -71,6 +71,7 @@ jobs:
       dependency: ${{ steps.scope.outputs.dependency }}
       backend: ${{ steps.scope.outputs.backend }}
       database: ${{ steps.scope.outputs.database }}
+      beta_database: ${{ steps.scope.outputs.beta_database }}
       python_matrix: ${{ steps.scope.outputs.python_matrix }}
       omnidev: ${{ steps.scope.outputs.omnidev }}
       sidecar: ${{ steps.scope.outputs.sidecar }}
@@ -133,15 +134,17 @@ jobs:
           harness: pi
 
       - name: Install test system dependencies
+        timeout-minutes: 5
         # ripgrep: the Grep tool prefers it. bubblewrap: the linux_bwrap sandbox
         # needs it. tmux: the integration-mock shard spawns harness terminals.
         # apparmor sysctl: Ubuntu 24.04 blocks unprivileged user namespaces
         # that bwrap needs; scope is the ephemeral runner.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep bubblewrap tmux
+          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y ripgrep bubblewrap tmux
           if [ "${{ matrix.group }}" = "inner-rest" ]; then
-            sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
+            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends dbus-daemon gnome-keyring
           fi
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
@@ -299,6 +302,7 @@ jobs:
 
       - name: Upload Claude CLI test report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: claude-containment-${{ github.run_id }}
@@ -338,7 +342,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra all --group test
 
-      - name: Test Seatbelt process, CLI skill/hook, hardlink, and Keychain boundaries
+      - name: Test Seatbelt containment and standalone shell ownership
         env:
           OMNIGENT_CLAUDE_CLI_E2E: "1"
         run: |
@@ -352,7 +356,11 @@ jobs:
             tests/runner/test_claude_os_callback_isolation.py::test_real_callback_cannot_read_parent_keychain \
             tests/inner/test_claude_worker_containment.py::test_real_cli_bash_tool_round_trip_and_inline_skill_finish \
             tests/inner/test_claude_worker_containment.py::test_real_cli_hook_cannot_retrieve_login_keychain_canary \
-            --junitxml=artifacts/seatbelt-containment.xml
+            tests/runner/test_standalone_shell_dispatch.py \
+            tests/runner/test_shell_request_dispatch.py::test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts \
+            tests/inner/test_posix_shell_request.py::test_high_numbered_control_sockets_support_both_startup_directions \
+            'tests/runner/test_shell_request_dispatch.py::test_real_claude_sdk_requests_have_private_relays_and_parent_owned_credentials[darwin-seatbelt]' \
+            -k 'not linux-bwrap' --junitxml=artifacts/seatbelt-containment.xml
           python - <<'PYTHON'
           from pathlib import Path
           from xml.etree import ElementTree
@@ -360,25 +368,35 @@ jobs:
           root = ElementTree.parse(Path("artifacts/seatbelt-containment.xml")).getroot()
           cases = root.findall(".//testcase")
           skipped = root.findall(".//skipped")
-          if len(cases) != 8 or skipped:
+          if len(cases) != 40 or skipped:
               raise SystemExit(
-                  f"Expected 8 Seatbelt containment cases with no skips; "
+                  f"Expected 40 Seatbelt containment/shell cases with no skips; "
                   f"got {len(cases)} cases and {len(skipped)} skips"
               )
           PYTHON
 
+      - name: Measure macOS shell startup
+        run: |
+          uv run --no-sync python -m dev.benchmarks.omnigent.shell_request \
+            --backend none --iterations 5 --output artifacts/shell-latency-none.json
+          uv run --no-sync python -m dev.benchmarks.omnigent.shell_request \
+            --backend darwin_seatbelt --iterations 5 --output artifacts/shell-latency-seatbelt.json
+
       - name: Upload Seatbelt test report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: seatbelt-containment-${{ github.run_id }}
-          path: artifacts/seatbelt-containment.xml
+          path: |
+            artifacts/seatbelt-containment.xml
+            artifacts/shell-latency-*.json
           retention-days: 14
 
   stores-postgres:
     name: Pytest (stores-postgres)
     needs: scope
-    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
+    if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -404,11 +422,11 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         run: uv sync --locked --extra all --group test --extra databricks
-      - name: Run store + DB tests against PostgreSQL
+      - name: Run store, DB and beta store tests against PostgreSQL
         env:
           OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py tests/server/test_plane_processes.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \
@@ -428,7 +446,7 @@ jobs:
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.crdb_version == '25.2.10' && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -480,7 +498,7 @@ jobs:
   stores-mysql:
     name: Pytest (stores-mysql)
     needs: scope
-    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
+    if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -508,11 +526,11 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -q libmysqlclient-dev
       - name: Install dependencies
         run: uv sync --locked --extra all --group test --extra databricks && uv pip install mysqlclient
-      - name: Run store + DB tests against MySQL
+      - name: Run store, DB and beta store tests against MySQL
         env:
           OMNIGENT_TEST_DB_URI: mysql+mysqldb://root:omnigent@127.0.0.1:3306/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \

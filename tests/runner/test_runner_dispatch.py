@@ -1521,11 +1521,42 @@ def test_spec_resolve_error_detail_names_structured_cause(
     assert "internal-host" not in detail and "conv_x" not in detail
 
 
+@pytest.mark.parametrize(
+    "remedy",
+    [
+        "Databricks profile 'dev' is not authenticated. Run: databricks auth login -p dev",
+        "Host credential service could not supply workspace credentials.",
+    ],
+    ids=["command-remedy", "sentence-remedy"],
+)
+def test_spec_resolve_error_detail_relays_credential_remedy(
+    remedy: str, pinned_runner_log: Path
+) -> None:
+    """A credential failure's user-facing remedy reaches the client; the request path does not."""
+    from omnigent.inner.databricks_executor import DatabricksAuthError
+    from omnigent.runner._entry import AgentSpecFetchError
+    from omnigent.runner.app import _spec_resolve_error_detail
+
+    error = AgentSpecFetchError("spec_resolver: GET /v1/sessions/conv_x/agent/contents failed")
+    error.__cause__ = DatabricksAuthError(remedy)
+
+    detail = _spec_resolve_error_detail(error)
+
+    assert detail == (
+        "Could not load the agent spec (AgentSpecFetchError (cause DatabricksAuthError)). "
+        f"{remedy.rstrip('.')}. "
+        f"Request failed on the runner; see the runner log for details: {pinned_runner_log}"
+    )
+    assert "conv_x" not in detail
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
     [
         "outage",
+        "host-credential",
+        "credential-after-turn-start",
         "unsupported-policy",
         "codex-policy",
         "invalid-spec",
@@ -1544,22 +1575,45 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
 
     from unittest.mock import AsyncMock
 
+    from omnigent.inner.databricks_executor import DatabricksAuthError
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.inner.sandbox import (
         HarnessSandboxValidationError,
         UnsupportedHarnessSandboxError,
     )
+    from omnigent.runner._entry import (
+        _AgentSpecCache,
+        _resolve_agent_spec_from_server,
+        _RunnerDatabricksAuth,
+    )
+    from omnigent.runner.native.orchestration import ResolvedSpec
 
     session_id = f"conv_spec_resolver_failed_{failure}"
+    outage = failure in ("outage", "host-credential", "credential-after-turn-start")
     corrected = False
-    if failure == "codex-policy":
+    retried = failure in ("codex-policy", "credential-after-turn-start")
+    if retried:
         isolate_provider_resolution(monkeypatch, tmp_path / "config")
+
+    def _host_credential_service() -> str:
+        raise DatabricksAuthError("Host credential service could not supply workspace credentials")
 
     async def _failing_spec_resolver(
         agent_id: str, session_id: str | None = None
-    ) -> AgentSpec | None:
+    ) -> AgentSpec | ResolvedSpec | None:
         """Return an unsupported policy or raise a resolver outage."""
-        if failure == "codex-policy":
+        if failure == "host-credential":
+            async with httpx.AsyncClient(
+                base_url="http://server",
+                auth=_RunnerDatabricksAuth(_host_credential_service),
+                transport=httpx.MockTransport(lambda request: httpx.Response(503)),
+            ) as server_client:
+                return await _resolve_agent_spec_from_server(
+                    server_client, _AgentSpecCache(tmp_path / "spec-cache"), agent_id, session_id
+                )
+        if failure == "credential-after-turn-start" and not corrected:
+            _host_credential_service()
+        if retried:
             return AgentSpec(
                 spec_version=1,
                 name="restricted-agent",
@@ -1604,7 +1658,7 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                         "content": [],
                     },
                 )
-                assert response.status_code == (503 if failure == "outage" else 400)
+                assert response.status_code == (503 if outage else 400)
                 assert session_id not in app.state.active_turns
                 assert not app.state.session_message_buffers.get(session_id)
                 events = await _drain_turn_events(
@@ -1617,12 +1671,12 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                     event["status"] for event in events if event["type"] == "session.status"
                 ]
                 assert statuses == ["running", "failed"]
-                if failure != "outage":
+                if not outage:
                     failed = next(event for event in events if event.get("status") == "failed")
                     assert failed["error"] == response.json()["error"]
 
             get_client.assert_not_called()
-            if failure == "codex-policy":
+            if retried:
                 corrected = True
                 get_client.side_effect = None
                 get_client.return_value = _FakeHarnessClient(
@@ -1646,7 +1700,22 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                 assert not app.state.session_message_buffers.get(session_id)
 
     body = response.json()
-    if failure != "outage":
+    credential_message = "Host credential service could not supply workspace credentials"
+    runner_log_detail = (
+        f"Request failed on the runner; see the runner log for details: {pinned_runner_log}"
+    )
+    if failure == "host-credential":
+        assert body["error"] == "spec_resolver_failed"
+        assert body["detail"] == (
+            "Could not load the agent spec (AgentSpecFetchError (cause DatabricksAuthError)). "
+            f"{credential_message}. {runner_log_detail}"
+        )
+        return
+    if failure == "credential-after-turn-start":
+        assert body["error"] == "runner_credentials_unavailable"
+        assert body["detail"] == f"{credential_message}. {runner_log_detail}"
+        return
+    if not outage:
         assert body["error"]["code"] == "invalid_input"
         # Older servers read the flat detail instead of the structured error.
         assert body["detail"] == body["error"]["message"]
@@ -1684,6 +1753,96 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
     # If this fails, log-and-genericize logged nothing and the detail is the
     # only record of the failure — defeating the diagnostic path.
     assert "spec resolver unavailable for ag_missing" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_runner_post_refuses_message_when_history_load_lacks_credentials(
+    pinned_runner_log: Path,
+) -> None:
+    """Credentials failing between history pages refuse the message and cache no history."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.databricks_executor import DatabricksAuthError
+    from omnigent.runner import app as runner_app
+    from omnigent.runner._entry import _RunnerDatabricksAuth
+
+    remedy = "Host credential service could not supply workspace credentials"
+    session_id = "conv_history_without_credentials"
+    credentials_available = True
+    history_cursors: list[str | None] = []
+    first_item = {
+        "id": "item_1",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "first"}],
+    }
+    second_item = {
+        "id": "item_2",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "second"}],
+    }
+    history_pages = {
+        None: {"data": [first_item], "has_more": True},
+        "item_1": {"data": [second_item], "has_more": False},
+    }
+
+    def _host_credential_service() -> str:
+        if not credentials_available:
+            raise DatabricksAuthError(remedy)
+        return "workspace-token"
+
+    def _server_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal credentials_available
+        if request.url.path != f"/v1/sessions/{session_id}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        cursor = request.url.params.get("after")
+        history_cursors.append(cursor)
+        if len(history_cursors) == 1:
+            credentials_available = False
+        return httpx.Response(200, json=history_pages[cursor])
+
+    spec_resolver = AsyncMock(side_effect=RuntimeError("spec resolver unavailable"))
+    message = {"type": "message", "role": "user", "agent_id": "ag_x", "model": "x", "content": []}
+    runner_app._session_histories_ref.pop(session_id, None)
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://server",
+            auth=_RunnerDatabricksAuth(_host_credential_service),
+            transport=httpx.MockTransport(_server_handler),
+        ) as server_client:
+            app = create_runner_app(
+                process_manager=cast(HarnessProcessManager, _FakeProcessManager()),
+                spec_resolver=spec_resolver,
+                server_client=server_client,
+            )
+            async with _runner_test_client(app) as http:
+                refused = await http.post(
+                    f"/v1/sessions/{session_id}/events?stream=true", json=message
+                )
+                assert session_id not in app.state.active_turns
+                assert session_id not in runner_app._session_histories_ref
+                spec_resolver.assert_not_called()
+
+                credentials_available = True
+                retried = await http.post(
+                    f"/v1/sessions/{session_id}/events?stream=true", json=message
+                )
+                cached = runner_app._session_histories_ref.get(session_id, [])
+    finally:
+        runner_app._session_histories_ref.pop(session_id, None)
+
+    assert refused.status_code == 503
+    assert refused.json() == {
+        "error": "runner_credentials_unavailable",
+        "detail": (
+            f"{remedy}. Request failed on the runner; see the runner log for details: "
+            f"{pinned_runner_log}"
+        ),
+    }
+    assert history_cursors == [None, None, "item_1"]
+    assert retried.json()["error"] == "spec_resolver_failed"
+    assert [item["id"] for item in cached] == ["item_1", "item_2", None]
 
 
 @pytest.mark.asyncio
@@ -3371,15 +3530,27 @@ async def test_runner_os_env_helper_restarts_replaces_workspace_and_times_out(
         assert not process_alive(restarted)
 
         processes: list[Popen[str]] = []
+        shell_launchers: list[Popen[bytes]] = []
         start_helper = os_env_module._HelperProcessClient._start_locked
+        spawn_shell = os_env_module._HelperProcessClient._spawn_standalone_shell
 
         def record_start(helper: os_env_module._HelperProcessClient) -> None:
             start_helper(helper)
             assert helper._proc is not None
             processes.append(helper._proc)
 
+        def record_shell(
+            helper: os_env_module._HelperProcessClient, *args: object
+        ) -> Popen[bytes]:
+            process = spawn_shell(helper, *args)
+            shell_launchers.append(process)
+            return process
+
         monkeypatch.setattr(os_env_module._HelperProcessClient, "_start_locked", record_start)
-        # A timed-out command's descendants may outlive it, so its helper is retired.
+        monkeypatch.setattr(
+            os_env_module._HelperProcessClient, "_spawn_standalone_shell", record_shell
+        )
+        # A shell owns its launcher independently of the warm file helper.
         timed_out = await _execute_os_env_tool(
             "sys_os_shell",
             {"command": "sleep 30", "timeout": 1},
@@ -3388,8 +3559,8 @@ async def test_runner_os_env_helper_restarts_replaces_workspace_and_times_out(
             resource_registry=registry,
         )
         assert json.loads(timed_out)["timed_out"] is True
-        assert len(processes) == 1
-        assert processes[0].poll() is not None
+        assert not processes
+        assert len(shell_launchers) == 1 and shell_launchers[0].returncode is not None
         assert process_alive(moved)
         assert await _os_env_helper_pid(registry, agent(tmp_path / "b"), "conv_a") == moved
 
@@ -3404,7 +3575,7 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A held file helper forces fallback; shell cancellation closes only its own helper."""
+    """A held file helper forces fallback; shell cancellation closes its own launcher."""
     import errno
     from subprocess import Popen
     from unittest.mock import Mock
@@ -3425,14 +3596,24 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
     gate_fd: int | None = None
     fifo = tmp_path / "gate"
     processes: list[Popen[str]] = []
+    shell_launchers: list[Popen[bytes]] = []
     start_helper = os_env_module._HelperProcessClient._start_locked
+    spawn_shell = os_env_module._HelperProcessClient._spawn_standalone_shell
 
     def record_start(helper: os_env_module._HelperProcessClient) -> None:
         start_helper(helper)
         assert helper._proc is not None
         processes.append(helper._proc)
 
+    def record_shell(helper: os_env_module._HelperProcessClient, *args: object) -> Popen[bytes]:
+        process = spawn_shell(helper, *args)
+        shell_launchers.append(process)
+        return process
+
     monkeypatch.setattr(os_env_module._HelperProcessClient, "_start_locked", record_start)
+    monkeypatch.setattr(
+        os_env_module._HelperProcessClient, "_spawn_standalone_shell", record_shell
+    )
 
     def open_gate() -> bool:
         nonlocal gate_fd
@@ -3490,8 +3671,9 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
         gate_fd = None
         with pytest.raises(asyncio.CancelledError):
             await blocked
-        assert len(processes) == 3
+        assert len(processes) == 2
         assert processes[1].poll() is not None
+        assert len(shell_launchers) == 1 and shell_launchers[0].returncode is not None
         assert process_alive(session_helper)
         await held_lease.release(reusable=False)
         held_lease = None
@@ -3827,6 +4009,7 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
 
     primary = Mock(spec=OSEnvironment)
     primary.read = AsyncMock(return_value={"content": "primary"})
+    primary.shell = AsyncMock(return_value={"stdout": "primary", "exit_code": 0})
     disposable = [Mock(spec=OSEnvironment) for _ in range(2)]
     for index, environment in enumerate(disposable):
         environment.read = AsyncMock(return_value={"content": f"fork-{index}"})
@@ -3868,11 +4051,24 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
     primary.close.assert_not_called()
     if shared_copy_on_write:
         assert results == [{"content": "primary"}] * 2
+        for _ in range(2):
+            assert json.loads(
+                await _execute_os_env_tool(
+                    "sys_os_shell",
+                    {"command": "true"},
+                    agent_spec=spec,
+                    conversation_id=session_id,
+                    resource_registry=registry,
+                )
+            ) == {"stdout": "primary", "exit_code": 0}
         assert (
             registry.resolve_environment.call_args_list
-            == [call(session_id, DEFAULT_ENVIRONMENT_ID, spec)] * 2
+            == [call(session_id, DEFAULT_ENVIRONMENT_ID, spec)] * 4
         )
         assert primary.read.await_count == 2
+        assert primary.shell.await_count == 2
+        primary.close.assert_not_called()
+        registry.lease_tool_environment.assert_not_awaited()
         create_environment.assert_not_called()
         for environment in disposable:
             environment.read.assert_not_awaited()
@@ -3883,7 +4079,15 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
         primary.read.assert_not_awaited()
         assert (
             create_environment.call_args_list
-            == [call(spec.os_env, additional_read_roots=[skills_dir], model_access=None)] * 2
+            == [
+                call(
+                    spec.os_env,
+                    additional_read_roots=[skills_dir],
+                    model_access=None,
+                    disposable_shell=False,
+                )
+            ]
+            * 2
         )
         for environment in disposable:
             environment.read.assert_awaited_once()
@@ -4002,6 +4206,8 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
     from omnigent.inner.sandbox import SandboxPolicy
     from omnigent.runner.tool_dispatch import _execute_os_env_tool
 
+    # Unsupported kernels/launchers keep the established disposable shell path.
+    monkeypatch.setattr("omnigent.inner._bwrap_shell_request.request_launcher", lambda *_: None)
     shell_started = asyncio.Event()
     shell_blocked = asyncio.Event()
     shell_result = {
@@ -4096,6 +4302,7 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
                 spec.os_env,
                 additional_read_roots=[registry.codex_skills_dir(session_id)],
                 model_access=None,
+                disposable_shell=True,
             )
         assert json.loads(await execute("sys_os_read", {"path": "note.txt"})) == {
             "content": "file"
@@ -4105,6 +4312,24 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
             1 if start_in_scratch else 3 if outcome == "cancelled" else 2
         )
         environments[1 if start_in_scratch else 0].close.assert_not_called()
+        if not start_in_scratch and outcome == "success":
+            standalone = Mock(spec=OSEnvironment)
+            standalone.shell = AsyncMock(return_value={"stdout": "standalone", "exit_code": 0})
+            create.side_effect = None
+            create.return_value = standalone
+            result = await _execute_os_env_tool(
+                "sys_os_shell",
+                {"command": "example-command", "timeout": 7},
+                agent_spec=spec,
+            )
+            assert json.loads(result) == {"stdout": "standalone", "exit_code": 0}
+            assert create.call_args == call(
+                spec.os_env,
+                additional_read_roots=[],
+                model_access=None,
+                disposable_shell=True,
+            )
+            standalone.close.assert_called_once_with()
     finally:
         if task is not None:
             task.cancel()
@@ -9202,6 +9427,58 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
 
 
 @pytest.mark.asyncio
+async def test_session_list_reports_session_times() -> None:
+    """
+    Each global ``sessions`` row carries the session's ``created_at`` and its
+    ``last_activity_at`` (the server's ``updated_at``), in Unix seconds, so an
+    agent can keep only the sessions active within a window. A row the server
+    sends without times keeps its old shape.
+    """
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/sessions/conv_x/child_sessions":
+            return httpx.Response(200, json={"object": "list", "data": []})
+        if path == "/v1/sessions/conv_x":
+            return httpx.Response(200, json={"id": "conv_x", "parent_session_id": None})
+        if path == "/v1/sessions":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "s1",
+                            "title": "rollout",
+                            "status": "idle",
+                            "created_at": 1_700_000_000,
+                            "updated_at": 1_700_086_400,
+                        },
+                        {"id": "s2", "title": "no times", "status": "idle"},
+                    ],
+                },
+            )
+        raise AssertionError(f"unexpected path {path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_list",
+                json.dumps({}),
+                conversation_id="conv_x",
+                server_client=client,
+            )
+        )
+
+    first, second = out["sessions"]
+    assert first["created_at"] == 1_700_000_000
+    assert first["last_activity_at"] == 1_700_086_400
+    assert "created_at" not in second
+    assert "last_activity_at" not in second
+
+
+@pytest.mark.asyncio
 async def test_sys_agent_download_rejects_path_in_dest_filename(tmp_path: Path) -> None:
     """
     ``sys_agent_download`` rejects a ``dest_filename`` containing a path
@@ -9284,6 +9561,41 @@ async def test_sys_agent_download_rejects_symlink_escape_from_cwd(tmp_path: Path
     assert "error" in info
     # The outside target was never created — the guard blocked the write.
     assert not outside_target.exists()
+
+
+@pytest.mark.parametrize("version", ["invalid/version", "invalid\\version", "invalid\x00version"])
+def test_agent_bundle_filename_validates_generated_name(version: str) -> None:
+    """Header-derived filenames follow the same rules as explicit names."""
+    from omnigent.runner.tool_dispatch import _agent_bundle_filename
+
+    assert _agent_bundle_filename(None, "helper", version) is None
+    assert _agent_bundle_filename("bundle.tar.gz", "helper", version) == "bundle.tar.gz"
+
+
+def test_write_agent_bundle_replaces_regular_file(tmp_path: Path) -> None:
+    """Replacing a bundle also removes any old trailing bytes."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "bundle.tar.gz"
+    target.write_bytes(b"old bundle contents")
+    _write_agent_bundle(tmp_path, target.name, b"new")
+    assert target.read_bytes() == b"new"
+
+
+def test_write_agent_bundle_refuses_link(tmp_path: Path) -> None:
+    """A link is not a writable bundle destination."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "existing.tar.gz"
+    target.write_bytes(b"existing")
+    (tmp_path / "bundle.tar.gz").symlink_to(target)
+    with pytest.raises(OSError):
+        _write_agent_bundle(tmp_path, "bundle.tar.gz", b"new")
+    assert target.read_bytes() == b"existing"
 
 
 @pytest.mark.asyncio
@@ -9683,6 +9995,83 @@ async def test_sys_session_create_requires_exactly_one_mode(
 
     info = json.loads(output)
     assert "exactly one of 'agent_id'" in info["error"]
+
+
+@pytest.mark.parametrize("source_kind", ["yaml", "directory", "archive"])
+def test_local_agent_bundle_preserves_supported_sources(tmp_path: Path, source_kind: str) -> None:
+    """File, directory, and archive inputs retain their authored config bytes."""
+    import io
+    import tarfile
+
+    from omnigent.runner.tool_dispatch import (
+        _BUNDLE_WALK_BENEATH_SUPPORTED,
+        _bundle_local_agent_source,
+    )
+    from omnigent.server.bundles import validate_agent_bundle
+    from tests._helpers.session import bundle_files
+
+    if not _BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    config = b"name: helper\nprompt: do helpful things\nexecutor:\n  harness: claude-sdk\n"
+    source = tmp_path / "helper.yaml"
+    if source_kind == "directory":
+        source = tmp_path / "bundle"
+        source.mkdir()
+        (source / "helper.yaml").write_bytes(config)
+        (source / "notes.txt").write_text("reference notes")
+    elif source_kind == "archive":
+        source = tmp_path / "bundle.tar.gz"
+        source.write_bytes(bundle_files({"helper.yaml": config}))
+    else:
+        source.write_bytes(config)
+
+    payload = _bundle_local_agent_source(tmp_path, source)
+    assert validate_agent_bundle(payload).name == "helper"
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        member = archive.extractfile("helper.yaml")
+        assert member is not None
+        assert member.read() == config
+        if source_kind == "directory":
+            notes = archive.extractfile("notes.txt")
+            assert notes is not None
+            assert notes.read() == b"reference notes"
+    if source_kind == "archive":
+        assert payload == source.read_bytes()
+
+
+def test_local_agent_bundle_keeps_link_members(tmp_path: Path) -> None:
+    """Links remain links so the existing server bundle validator rejects them."""
+    import io
+    import tarfile
+
+    from omnigent.errors import OmnigentError
+    from omnigent.runner import tool_dispatch
+    from omnigent.server.bundles import validate_agent_bundle
+
+    if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    source = tmp_path / "bundle"
+    source.mkdir()
+    (source / "helper.yaml").write_text("name: helper\n")
+    (source / "notes.txt").write_text("reference notes")
+    (source / "linked.txt").symlink_to("notes.txt")
+
+    payload = tool_dispatch._bundle_local_agent_source(tmp_path, source)
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        assert archive.getmember("linked.txt").issym()
+    with pytest.raises(OmnigentError, match="link"):
+        validate_agent_bundle(payload)
+
+
+def test_local_agent_bundle_refuses_unsupported_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bundling fails closed when safe directory traversal is unavailable."""
+    from omnigent.runner import tool_dispatch
+
+    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    with pytest.raises(OSError, match="safe directory traversal is unavailable"):
+        tool_dispatch._bundle_local_agent_source(tmp_path, tmp_path / "helper.yaml")
 
 
 def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:

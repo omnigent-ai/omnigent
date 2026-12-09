@@ -99,6 +99,10 @@ persist site records it as undelivered; :data:`_TTL_S` bounds a ghost no
 later message follows: stale entries are evicted lazily on the next
 :func:`record` / :func:`snapshot_for` / :func:`resolve_oldest` for the
 same conversation.
+
+Forwarded shell commands can wait behind a native turn longer than the TTL.
+Their identities remain matchable under the queue cap, but their active pending
+lease still expires. Failure, rejection, or cancellation retires its shell input.
 """
 
 from __future__ import annotations
@@ -114,13 +118,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
 
-# A pending entry is evicted this many seconds after it was recorded
-# if it was never drained by a matching persisted message. Covers the
-# vendor-TUI-never-accepted-the-message ghost; long enough that a slow
-# transcript round-trip on a busy session still drains normally.
+# Active pending work expires after ten minutes. Forwarded shell correlation
+# survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
 
 # Hard cap on unheld queued entries per conversation, enforced by
@@ -228,6 +231,8 @@ class DrainedInput:
         so ``session.input.consumed`` carries the correct author on
         all clients (including collaborators who never saw the
         optimistic bubble).
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run; ``None`` for typed input.
     :param interrupted: Whether the person interrupted the turn while this
         entry was queued. Preserved when the entry is restored so it remains
         hidden and settles quietly as an uncertain entry.
@@ -240,6 +245,7 @@ class DrainedInput:
     pending_id: str
     content: list[dict[str, Any]]
     created_by: str | None = None
+    origin: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
     interrupted: bool = False
@@ -253,6 +259,8 @@ class DrainedInput:
     lifecycle_response_id: str | None = None
     uncertain: bool = False
     queued_behind_turn: bool = True
+    created_at: float | None = None
+    retired: bool = False
 
 
 @dataclass
@@ -296,8 +304,13 @@ class _Entry:
         e.g. ``"alice@example.com"``. ``None`` when unknown. Persisted
         through to the committed item so ``session.input.consumed``
         carries the correct author on all clients.
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run. Restored onto the committed item like ``created_by``.
     :param created_at: ``time.monotonic()`` timestamp at record time,
-        used only for TTL eviction.
+        used only for TTL eviction. A runner's hold report renews it.
+    :param delivery_held_at: ``time.monotonic()`` timestamp of the runner's
+        latest report that it still holds this input before handing it to the
+        agent, e.g. while Codex is starting. ``None`` when it never reported one.
     :param held: ``True`` while a persist in progress has drained this entry
         with ``hold=True``: it keeps its slot and order, other drains skip
         it, and cap eviction leaves it alone until :func:`restore` (the
@@ -318,6 +331,7 @@ class _Entry:
     pending_id: str
     content: list[dict[str, Any]]
     created_by: str | None = None
+    origin: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
     # Lambda (not ``_now`` directly) so a monkeypatched ``_now`` is
@@ -334,6 +348,8 @@ class _Entry:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     queued_behind_turn: bool = True
+    retired: bool = False
+    delivery_held_at: float | None = None
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -344,9 +360,35 @@ _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 _lock = threading.Lock()
 
 
+def _awaits_shell_mirror(entry: _Entry) -> bool:
+    """Expiry cannot recall a shell already queued behind a native turn."""
+    return (
+        not entry.interrupted
+        and bool(_shell_command_text(entry.content))
+        and entry.last_delivery_stage
+        in {
+            "forward_accepted",
+            "native_turn_started",
+            "native_turn_accepted",
+            "native_turn_completed",
+            "native_turn_failed",
+        }
+        and entry.cause_class not in {"rejected_before_handoff", "rejected_by_native"}
+    )
+
+
+def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[str, _Entry]]:
+    """Exclude correlation-only records from every active-pending reader."""
+    return (
+        (pending_id, entry)
+        for pending_id, entry in entries.items()
+        if not entry.retired and now - entry.created_at <= _TTL_S
+    )
+
+
 def _evict_stale_locked(conversation_id: str, now: float) -> None:
     """
-    Drop entries older than :data:`_TTL_S` for one conversation.
+    Drop expired entries, except forwarded shells still awaiting their mirror.
 
     Caller must hold :data:`_lock`. Pops the conversation key entirely
     once its last entry is evicted so :func:`snapshot_for` returns an
@@ -359,7 +401,11 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     entries = _pending.get(conversation_id)
     if entries is None:
         return
-    stale = [pid for pid, entry in entries.items() if now - entry.created_at > _TTL_S]
+    stale = [
+        pid
+        for pid, entry in entries.items()
+        if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
+    ]
     for pid in stale:
         entries.pop(pid, None)
     if not entries:
@@ -384,6 +430,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     agent_idle: bool = False,
+    origin: str | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -410,6 +457,9 @@ def record(
     :param agent_idle: The session's agent was known to be idle when the
         message was sent, so a ``/`` command is not held behind a turn unless
         an earlier queued entry starts one first; see :func:`_is_command_entry`.
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run, kept so the committed item carries it. A malformed
+        one is dropped, as on a stored message.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -439,6 +489,8 @@ def record(
             pending_id=pending_id,
             content=copy.deepcopy(content),
             created_by=created_by,
+            # The mirror copies this onto the stored message past its validator.
+            origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
             queued_behind_turn=queued_behind_turn,
@@ -471,7 +523,7 @@ def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
 
 def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
     """
-    Return the live pending id recorded for a web client's stable message id.
+    Return a recorded pending id, including retained shell correlation.
 
     Called by the native message route before it records a send. A stable id
     that is already queued is a client retry of a message the runner already
@@ -558,18 +610,7 @@ def mark_lifecycle(
     lifecycle_response_id: str | None = None,
 ) -> str | None:
     """Attach one identity-linked runner lifecycle edge to a queued input."""
-    identity = {
-        key: value
-        for key, value in {
-            "input_stable_id": stable_id,
-            "pending_id": pending_id,
-            "delivery_attempt_id": delivery_attempt_id,
-        }.items()
-        if value is not None
-    }
-    if input_attributes(identity) != identity or stage not in _DELIVERY_STAGES:
-        return None
-    if stable_id is None and (pending_id is None or delivery_attempt_id is None):
+    if stage not in _DELIVERY_STAGES:
         return None
     if cause_class is not None and cause_class not in _CAUSE_CLASSES:
         cause_class = None
@@ -582,27 +623,85 @@ def mark_lifecycle(
     ):
         lifecycle_response_id = None
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
-        for entry in _pending.get(conversation_id, {}).values():
-            if stable_id is not None and entry.stable_id != stable_id:
-                continue
-            if pending_id is not None and entry.pending_id != pending_id:
-                continue
-            if (
-                delivery_attempt_id is not None
-                and entry.delivery_attempt_id != delivery_attempt_id
-            ):
-                continue
-            entry.last_delivery_stage = stage
-            if cause_class is not None:
-                entry.cause_class = cause_class
-            if reason_code is not None:
-                entry.reason_code = reason_code
-            if native_turn_id is not None:
-                entry.native_turn_id = native_turn_id
-            if lifecycle_response_id is not None:
-                entry.lifecycle_response_id = lifecycle_response_id
-            return entry.pending_id
+        entry = _identified_entry_locked(
+            conversation_id, stable_id, pending_id, delivery_attempt_id
+        )
+        if entry is None:
+            return None
+        entry.last_delivery_stage = stage
+        if _shell_command_text(entry.content) and stage in {
+            "native_turn_failed",
+            "native_turn_cancelled",
+            "native_turn_incomplete",
+            "rejected_before_handoff",
+        }:
+            entry.retired = True
+        if cause_class is not None:
+            entry.cause_class = cause_class
+        if reason_code is not None:
+            entry.reason_code = reason_code
+        if native_turn_id is not None:
+            entry.native_turn_id = native_turn_id
+        if lifecycle_response_id is not None:
+            entry.lifecycle_response_id = lifecycle_response_id
+        return entry.pending_id
+
+
+def mark_delivery_held(
+    conversation_id: str,
+    stable_id: str | None = None,
+    *,
+    pending_id: str | None = None,
+    delivery_attempt_id: str | None = None,
+) -> str | None:
+    """Renew a queued input's lease while its runner holds it before handing it to the agent."""
+    with _lock:
+        entry = _identified_entry_locked(
+            conversation_id, stable_id, pending_id, delivery_attempt_id
+        )
+        if entry is None:
+            return None
+        entry.created_at = entry.delivery_held_at = _now()
+        return entry.pending_id
+
+
+def seconds_since_delivery_held(conversation_id: str, pending_id: str) -> float | None:
+    """How long ago the runner last reported holding this input, or ``None`` if it never did."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        held_at = entry.delivery_held_at if entry is not None else None
+    return None if held_at is None else _now() - held_at
+
+
+def _identified_entry_locked(
+    conversation_id: str,
+    stable_id: str | None,
+    pending_id: str | None,
+    delivery_attempt_id: str | None,
+) -> _Entry | None:
+    """Find the queued input an identity-linked runner event names. Caller holds :data:`_lock`."""
+    identity = {
+        key: value
+        for key, value in {
+            "input_stable_id": stable_id,
+            "pending_id": pending_id,
+            "delivery_attempt_id": delivery_attempt_id,
+        }.items()
+        if value is not None
+    }
+    if input_attributes(identity) != identity:
+        return None
+    if stable_id is None and (pending_id is None or delivery_attempt_id is None):
+        return None
+    _evict_stale_locked(conversation_id, _now())
+    for entry in _pending.get(conversation_id, {}).values():
+        if stable_id is not None and entry.stable_id != stable_id:
+            continue
+        if pending_id is not None and entry.pending_id != pending_id:
+            continue
+        if delivery_attempt_id is not None and entry.delivery_attempt_id != delivery_attempt_id:
+            continue
+        return entry
     return None
 
 
@@ -638,7 +737,9 @@ def classify_missing_native_record(entry: DrainedInput) -> DrainedInput:
     return replace(entry, cause_class="unknown", reason_code=reason_code)
 
 
-def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
+def resolve(
+    conversation_id: str, pending_id: str, *, delivery_attempt_id: str | None = None
+) -> DrainedInput | None:
     """
     Drop a pending entry by id and return it.
 
@@ -651,13 +752,19 @@ def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
         ``"conv_abc123"``.
     :param pending_id: The id returned by :func:`record`, e.g.
         ``"pending_a1b2c3"``.
+    :param delivery_attempt_id: When supplied, remove only this delivery attempt.
     :returns: The dropped entry, or ``None`` when no entry had that id.
     """
     with _lock:
         entries = _pending.get(conversation_id)
         if entries is None:
             return None
-        entry = entries.pop(pending_id, None)
+        entry = entries.get(pending_id)
+        if delivery_attempt_id is not None and (
+            entry is None or entry.delivery_attempt_id != delivery_attempt_id
+        ):
+            return None
+        entries.pop(pending_id, None)
         if not entries:
             _pending.pop(conversation_id, None)
         return _drained_input(entry) if entry is not None else None
@@ -695,13 +802,18 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         entry was pending, or only held or interrupted ones remain.
     """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
         entries = _pending.get(conversation_id)
         if entries is None:
             return None
         # Insertion order = FIFO; the first live, unheld key is the oldest entry.
         oldest_id = next(
-            (pid for pid, entry in entries.items() if not entry.held and not entry.interrupted),
+            (
+                pid
+                for pid, entry in _active_entries(entries, now)
+                if not entry.held and not entry.interrupted
+            ),
             None,
         )
         if oldest_id is None:
@@ -746,10 +858,11 @@ def pending_ids(conversation_id: str) -> list[str]:
         is queued.
     """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
         return [
             pending_id
-            for pending_id, entry in _pending.get(conversation_id, {}).items()
+            for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
             if not entry.held
         ]
 
@@ -801,6 +914,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         pending_id=drained.pending_id,
         content=copy.deepcopy(drained.content),
         created_by=drained.created_by,
+        origin=drained.origin,
         stable_id=drained.stable_id,
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
@@ -813,6 +927,12 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
         queued_behind_turn=drained.queued_behind_turn,
+        created_at=(
+            drained.created_at
+            if _shell_command_text(drained.content) and drained.created_at is not None
+            else _now()
+        ),
+        retired=drained.retired,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -850,6 +970,7 @@ def resolve_matching_text(
     hold: bool = False,
     shell_command: bool = False,
     claude_commands: bool = False,
+    report_ambiguity: bool = False,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -866,6 +987,8 @@ def resolve_matching_text(
     cancelled by interrupting yields to a later live one with the same text
     when no other live input intervenes. Otherwise, a delayed pre-Stop echo
     could incorrectly declare the intervening message lost.
+    Shells prefer non-retired matches, including ones held for persistence;
+    retired correlation is a fallback only when no such match exists.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :param text: User-message text mirrored from the native transcript.
@@ -875,6 +998,8 @@ def resolve_matching_text(
         (``!`` shell commands and bare exit words) are not known lost either
         when a later match jumps over them, and a ``/`` command is only when
         it was queued behind a turn; see :func:`_is_command_entry`.
+    :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
+        without changing normal queue consumption. This is checked under the queue lock.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -891,11 +1016,19 @@ def resolve_matching_text(
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
-        ordered = [(pid, entry) for pid, entry in entries.items() if not entry.held]
+        candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        if shell_command and any(
+            not entry.retired and _shell_command_text(entry.content) == exact_needle
+            for _pid, entry in candidates
+        ):
+            # Held matches still own their mirrors while persistence is in progress.
+            candidates = [(pid, entry) for pid, entry in candidates if not entry.retired]
+        ordered = [(pid, entry) for pid, entry in candidates if not entry.held]
         texts = [
             _shell_command_text(entry.content)
             if shell_command
@@ -926,6 +1059,19 @@ def resolve_matching_text(
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
+        if report_ambiguity:
+            matches = 0
+            for _pid, entry in candidates:
+                plain = _collapse_whitespace(_content_text(entry.content))
+                attachments = _attachment_count(entry.content)
+                if plain == exact_needle or (
+                    attachments
+                    and plain
+                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) == plain
+                ):
+                    matches += 1
+            if matches > 1:
+                match_method = f"ambiguous_{match_method}"
         # Bound one drain's work: report at most a cap's worth of skipped
         # entries (oldest first) and leave the rest queued for later drains, so
         # a queue that overflowed after a rolled-back append never yields an
@@ -974,8 +1120,12 @@ def has_pending(conversation_id: str) -> bool:
         person has not cancelled by interrupting (see :func:`mark_interrupted`).
     """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
-        return any(not entry.interrupted for entry in _pending.get(conversation_id, {}).values())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        return any(
+            not entry.interrupted
+            for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+        )
 
 
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
@@ -1008,7 +1158,8 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         session has no un-consumed messages.
     """
     with _lock:
-        _evict_stale_locked(conversation_id, _now())
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
         entries = _pending.get(conversation_id)
         if entries is None:
             return []
@@ -1017,8 +1168,9 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                 "pending_id": entry.pending_id,
                 "content": copy.deepcopy(entry.content),
                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
+                **({"origin": entry.origin} if entry.origin is not None else {}),
             }
-            for entry in entries.values()
+            for _pending_id, entry in _active_entries(entries, now)
             if not entry.interrupted
         ]
 
@@ -1029,6 +1181,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         pending_id=entry.pending_id,
         content=copy.deepcopy(entry.content),
         created_by=entry.created_by,
+        origin=entry.origin,
         stable_id=entry.stable_id,
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,
@@ -1041,6 +1194,8 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
         queued_behind_turn=entry.queued_behind_turn,
+        created_at=entry.created_at,
+        retired=entry.retired,
     )
 
 

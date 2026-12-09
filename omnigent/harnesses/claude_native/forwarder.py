@@ -24,6 +24,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.errors import ErrorCode
 from omnigent.harnesses.claude_native.bridge import (
+    AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
     BRIDGE_ID_LABEL_KEY,
     OBSERVER_HOOK_STDERR_FILE,
     ApiRetry,
@@ -60,6 +61,7 @@ from omnigent.harnesses.claude_native.bridge import (
     write_resume_cost_baseline,
 )
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
+from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
@@ -82,6 +84,7 @@ from omnigent.native.failure_telemetry import (
     native_failure_id,
     normalize_failure_context,
 )
+from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runtime.tool_output import cap_tool_output
@@ -966,6 +969,9 @@ class _ForwardDedupeState:
     recorded_token_usage: dict[str, int] | None = None
     observed_model: str | None = None
     posted_model: str | None = None
+    input_boundaries: ClaudeInputBoundaries = field(
+        default_factory=ClaudeInputBoundaries, compare=False, repr=False
+    )
     observed_title: str | None = None
     posted_title: str | None = None
     # Last DISPLAY cost (USD) POSTed as ``cumulative_cost_usd`` — the
@@ -1489,8 +1495,13 @@ async def forward_claude_transcript_to_session(
     ):
         loop_failures = 0
         loop_failure_logged_at = 0.0
+        forward_task = asyncio.current_task()
         while True:
             try:
+                # A transport cancel scope can consume CancelledError while
+                # leaving the caller's cancellation request pending.
+                if forward_task is not None and forward_task.cancelling():
+                    raise asyncio.CancelledError
                 if subagent_task is not None and subagent_task.done():
                     try:
                         subagent_state = subagent_task.result()
@@ -2334,10 +2345,12 @@ def _partition_subagent_batches(
 def _leaves_turn_open(item: ClaudeTranscriptItem, *, open_before: bool) -> bool:
     """Whether a child's turn is still open after this item.
 
-    Assistant text, a handback, and an interrupt end it; a tool result keeps
-    the state its call set.
+    Assistant text, a handback, and an interrupt end it; a tool result and a
+    hook-blocked message keep the state set before them.
     """
-    if item.item_type == "function_call_output":
+    if item.item_type == "function_call_output" or (
+        item.item_type == "error" and item.data.get("code") == AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE
+    ):
         return open_before
     if item.item_type == "function_call":
         return item.data.get("name") != _SUBAGENT_HANDBACK_TOOL
@@ -4359,10 +4372,23 @@ def _stop_failure_context(
 
 
 def _log_transcript_failure(session_id: str, item: ClaudeTranscriptItem) -> None:
-    """Observe explicit API errors without manufacturing a failed status edge."""
-    if item.failure_context is None:
-        return
+    """Observe transcript failures without manufacturing a failed status edge."""
     try:
+        if (
+            item.item_type == "error"
+            and item.data.get("code") == AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE
+        ):
+            _logger.info(
+                "Claude UserPromptSubmit hook blocked an agent delivery",
+                extra=debug_event(
+                    "claude_hook_blocked_agent_message",
+                    session_id=session_id,
+                    response_id=item.response_id,
+                    item_code=AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
+                ),
+            )
+        if item.failure_context is None:
+            return
         context = {
             **item.failure_context,
             "failure_id": native_failure_id("claude_transcript", session_id, item.source_id),
@@ -5112,6 +5138,19 @@ async def _forward_available_status_events(
                     }
                 )
                 _logger.debug("Claude hook failure telemetry failed: %s", type(exc).__name__)
+        boundary = None
+        if (
+            armed(session_id)
+            and record.event_name == "Stop"
+            and record.completion_anchor is not None
+            and record.transcript_path == read_transcript_path(bridge_dir)
+        ):
+            boundary = await asyncio.to_thread(
+                dedupe.input_boundaries.candidate,
+                str(record.transcript_path),
+                record.completion_anchor,
+            )
+            observe(session_id, "claude_boundary", boundary)
         try:
             await post_external_session_status(
                 client,
@@ -5186,6 +5225,16 @@ async def _forward_available_status_events(
                 extra={"session_id": session_id},
             )
             return durable
+        with contextlib.suppress(Exception):
+            _logger.info(
+                "Claude native hook status forwarded: session=%s status=%s "
+                "source=%s background_tasks=%s",
+                session_id,
+                status,
+                record.event_name,
+                record.background_task_summary,
+                extra={"session_id": session_id},
+            )
         retry_tracker.clear(retry_key)
         if status_response_id is not None:
             # The turn ended — record its id as a pending settle so a later
@@ -5769,6 +5818,7 @@ async def _forward_available_items(
                 client,
                 session_id=session_id,
                 item=item,
+                input_boundaries=dedupe.input_boundaries,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
@@ -6231,6 +6281,7 @@ async def _post_external_conversation_item(
     *,
     session_id: str,
     item: ClaudeTranscriptItem,
+    input_boundaries: ClaudeInputBoundaries | None = None,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -6245,6 +6296,19 @@ async def _post_external_conversation_item(
 
     _log_transcript_failure(session_id, item)
     item_data = item.data
+    receipt = None
+    if (
+        armed(session_id)
+        and input_boundaries is not None
+        and item.transcript_path is not None
+        and item.transcript_offset is not None
+        and item.item_type == "message"
+        and item.data.get("role") == "user"
+    ):
+        receipt = await asyncio.to_thread(
+            input_boundaries.receipt, item.transcript_path, item.transcript_offset
+        )
+        observe(session_id, "claude_receipt", {**receipt, "source_id": item.source_id})
     # The server caps output after body validation; cap the mirror before upload
     # so a large tool result can reach that handler. The native transcript stays full.
     if item.item_type == "function_call_output" and isinstance(
@@ -6287,6 +6351,16 @@ async def _post_external_conversation_item(
             },
         )
         resp.raise_for_status()
+
+    if (
+        receipt is not None
+        and input_boundaries is not None
+        and item.transcript_path is not None
+        and item.transcript_offset is not None
+    ):
+        await asyncio.to_thread(
+            input_boundaries.acknowledge, item.transcript_path, item.transcript_offset
+        )
 
 
 async def _post_external_output_text_delta(

@@ -22,6 +22,11 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
+    DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_SCHEDULED_TASK_RETRIES,
+)
 from omnigent.tools.base import Tool
 
 # Shorter waits belong to sys_timer_set. Rounding up to the minute can add up to
@@ -49,14 +54,39 @@ _WORKFLOW_DETAILS_DESC = (
     "workflow, e.g. 'Only the upload tests'."
 )
 
+# The retry count, the same in the create and update schemas.
+_MAX_RETRIES_PROPERTY: dict[str, Any] = {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": MAX_SCHEDULED_TASK_RETRIES,
+    "description": (
+        "Optional. How many times a run is started again, right away, when its startup "
+        "fails before the prompt reaches the agent (for example, its sandbox fails to "
+        "start). 0 never retries. Left out, a new automation gets "
+        f"{DEFAULT_SCHEDULED_TASK_RETRIES} where the server supports retries, unless it "
+        "is a trigger, and 0 elsewhere; an update keeps the saved number. Once the next "
+        "scheduled run is due it takes the place of a retry. A run whose prompt was "
+        "delivered is never retried."
+    ),
+}
+# The overlap mode, the same in the create and update schemas.
+_OVERLAP_MODE_PROPERTY: dict[str, Any] = {
+    "type": "string",
+    "enum": ["allow", "skip", "queue"],
+    "description": (
+        "Optional. What a scheduled run does while the previous run is still going (its "
+        "session busy or waiting on an approval): 'allow' (default) starts it anyway, "
+        "'skip' records it as skipped, 'queue' starts it once the previous run finishes, "
+        "keeping at most one queued (later runs are skipped meanwhile). Run now always "
+        "starts."
+    ),
+}
 _RRULE_DESC = (
     "RFC 5545 recurrence rule, e.g. 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' (daily at "
     "9am) or 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0' (weekday "
-    "mornings). Must fire at least twice. The minimum is 10 minutes on "
-    "connected hosts in either session mode, or "
-    "in managed sandboxes with session_mode 'continue' "
-    "(e.g. 'FREQ=MINUTELY;INTERVAL=10'). New sandbox sessions, or servers "
-    "without sub-hour support, require 1 hour."
+    "mornings). Must fire at least twice. The minimum is 10 minutes "
+    "(e.g. 'FREQ=MINUTELY;INTERVAL=10'). Older servers require 1 hour for "
+    "new sandbox sessions, or for every schedule without sub-hour support."
 )
 
 
@@ -171,6 +201,8 @@ class SysScheduledTaskCreateTool(Tool):
                                 "Omit for no automation-specific cap."
                             ),
                         },
+                        "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -227,7 +259,10 @@ class SysScheduledTaskCreateTool(Tool):
                             "description": (
                                 "Optional project to file every fired session into, by "
                                 "name: your existing project with this name, or a new one "
-                                "if you have none. Do not set project_id with it."
+                                "if you have none. Do not set project_id with it. With "
+                                "neither project field and no session_id, new sessions go "
+                                f"into the '{DEFAULT_AUTOMATION_PROJECT_NAME}' project, "
+                                "created if missing; pick another only if the user names one."
                             ),
                         },
                         "workflow_id": {"type": "string", "description": _WORKFLOW_ID_DESC},
@@ -236,10 +271,11 @@ class SysScheduledTaskCreateTool(Tool):
                             "description": _WORKFLOW_DETAILS_DESC,
                         },
                         "project_id": {
-                            "type": "string",
+                            "type": ["string", "null"],
                             "description": (
                                 "Optional existing project id to file every fired session "
-                                "into. Do not set project_name with it."
+                                "into. Do not set project_name with it. Send JSON null only "
+                                "when the user wants the runs in no project."
                             ),
                         },
                     },
@@ -382,6 +418,8 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "calls and may leave the task incomplete."
                             ),
                         },
+                        "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -618,8 +656,8 @@ class SysReminderSetTool(Tool):
             "say what to check or do. The Automations page doesn't list "
             "reminders; sys_scheduled_task_list does. Cancel one with "
             "sys_scheduled_task_delete and the returned "
-            "scheduled_task_id. Works in top-level sessions you own on a "
-            "connected host, not in sub-agent sessions, side chats or managed sandboxes, "
+            "scheduled_task_id. Works in top-level sessions you own, on a connected "
+            "host or in a managed sandbox, not in sub-agent sessions or side chats, "
             "and wakes the session in whatever permission mode it is in then. For "
             "a shorter wait inside an active turn, use sys_timer_set (when enabled)."
         )

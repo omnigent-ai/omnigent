@@ -109,6 +109,31 @@ export interface HtmlPreviewFrameProps {
   onLoad: () => void;
 }
 
+/** Props of a host-provided space frame (see `OmnigentHostConfig.spaceFrame`). */
+export interface SpaceFrameHostProps {
+  /** The space's document: a CSP meta tag, the SDK bootstrap script, then the space's HTML. */
+  htmlContent: string;
+  /** The same policy as the meta tag, for hosts that also send it as a response header. */
+  contentSecurityPolicy: string;
+  /** Accessible title of the frame. */
+  title: string;
+  /**
+   * The ID this mount's SDK names in every message it posts, as in its first greeting. A host
+   * that checks which frame a message came from can use it as its frame's ID.
+   */
+  frameId: string;
+  /**
+   * Call with each message the space document posts to its parent window. Pass only messages
+   * whose source is that document's window; the SDK greets its host this way.
+   */
+  onMessage: (data: unknown) => void;
+  /**
+   * Call with the space document's window once it has loaded, and again after each later load;
+   * the SDK's connect message and port are posted to that window.
+   */
+  onLoad: (frameWindow: Window) => void;
+}
+
 export interface OmnigentHostConfig {
   /**
    * Install before the app mounts and keep the component identity stable for that
@@ -116,10 +141,25 @@ export interface OmnigentHostConfig {
    */
   htmlPreviewFrame?: ComponentType<HtmlPreviewFrameProps>;
   /**
+   * Runs a space's published HTML, for hosts that serve spaces from an isolated origin.
+   * Without it the web app runs the HTML in a sandboxed `srcdoc` iframe with an opaque origin.
+   * Install before the app mounts and keep the component identity stable for that mount.
+   */
+  spaceFrame?: ComponentType<SpaceFrameHostProps>;
+  /**
    * Stable server/workspace identity for browser storage and goal ownership.
    * Embedded hosts must change this when switching backends.
    */
   serverIdentity?: string;
+  /**
+   * Whether the sidebar keeps a copy of the viewer's session list in browser
+   * storage, shown after a reload while the list can't be loaded. Saved and
+   * read only when `serverIdentity` (or the standalone origin) and the viewer
+   * are known. The viewer comes from `GET /v1/me`, so the copy covers a failing
+   * session list, not a server that can't answer that request either.
+   * Only an explicit `false` disables it, which also removes any saved copy.
+   */
+  persistSessionList?: boolean;
   /**
    * Maps an web API path (always starting with `/v1`, `/health`, or
    * `/api/...`) to a `Response`. The host implementation is responsible for
@@ -208,12 +248,21 @@ export function getOmnigentHtmlPreviewFrame(): OmnigentHostConfig["htmlPreviewFr
   return hostConfig.htmlPreviewFrame;
 }
 
+export function getOmnigentSpaceFrame(): OmnigentHostConfig["spaceFrame"] {
+  return hostConfig.spaceFrame;
+}
+
 export function getOmnigentServerIdentity(): string | null {
   if (hostConfig.serverIdentity?.trim()) return hostConfig.serverIdentity.trim();
   // Standalone has one same-origin server. Embedded hosts can proxy many
   // backends behind one origin and must provide an explicit stable identity.
   if (hostConfig.fetcher) return null;
   return typeof window === "undefined" ? "server" : window.location.origin;
+}
+
+/** Whether the session list may be saved in browser storage (see `persistSessionList`). */
+export function getOmnigentPersistSessionList(): boolean {
+  return hostConfig.persistSessionList !== false;
 }
 
 export function setOmnigentHostConfig(config: OmnigentHostConfig): void {
