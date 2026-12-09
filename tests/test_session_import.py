@@ -1115,6 +1115,61 @@ def test_load_claude_session_full_history_trims_to_the_last_compaction_above_the
     assert _claude_message_texts(imported) == ["follow-up after compaction", "later reply"]
 
 
+def test_load_claude_session_full_history_with_two_compactions_resumes_from_the_second(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each summary becomes a compaction item; resume and the item cap use the last one."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    transcript = tmp_path / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    turns = [
+        ("user-0", False, "original"),
+        ("compact-1", True, "first summary"),
+        ("user-between", False, "between compactions"),
+        ("compact-2", True, "second summary"),
+        ("user-final", False, "after second"),
+    ]
+    transcript.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": uuid_value,
+                    "cwd": "/repo",
+                    "isCompactSummary": is_summary,
+                    "message": {"role": "user", "content": text},
+                }
+            )
+            + "\n"
+            for uuid_value, is_summary, text in turns
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "compaction",
+        "message",
+        "compaction",
+        "message",
+    ]
+    assert [
+        item.data.model_dump()["summary"] for item in imported.items if item.type == "compaction"
+    ] == ["first summary", "second summary"]
+    assert _claude_message_texts(imported) == ["original", "between compactions", "after second"]
+    assert _claude_cold_resume_texts(imported, cwd=tmp_path) == ["second summary", "after second"]
+
+    monkeypatch.setattr(local_import, "MAX_IMPORT_ITEMS", 4)
+    capped = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in capped.items] == ["compaction", "message"]
+    assert capped.items[0].data.model_dump()["summary"] == "second summary"
+
+
 def test_load_claude_session_titles_from_user_message_not_compaction_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
