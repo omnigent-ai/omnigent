@@ -11533,9 +11533,8 @@ async def _relay_runner_stream_once(
                             )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         # Persist every terminal turn's usage (failed/stopped turns also made
-                        # model calls) for policy callables and the subtree roll-up below.
-                        # Its store reads and writes run in a worker so a slow database
-                        # doesn't stall the server; a cancelled relay still waits for them.
+                        # model calls) for policy callables and the subtree roll-up below, in a
+                        # worker so a slow database doesn't stall the server.
                         await to_thread_joined(
                             _accumulate_session_usage,
                             event.get("response", {}),

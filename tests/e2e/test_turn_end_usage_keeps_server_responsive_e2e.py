@@ -193,14 +193,16 @@ def test_turns_ending_while_the_usage_store_is_slow_keep_other_requests_fast(
             staged.write_text(str(_STORE_DELAY_S))
             os.replace(staged, delay_file)
             started = ResponsivenessProbe.mark()
-            results = [
-                poll_session_until_terminal(
-                    client, session_id=sid, response_id=turns[sid], timeout=_TURN_TIMEOUT_S
-                )
-                for sid in sessions
-            ]
-            ended = ResponsivenessProbe.mark()
-            delay_file.unlink()
+            try:
+                results = [
+                    poll_session_until_terminal(
+                        client, session_id=sid, response_id=turns[sid], timeout=_TURN_TIMEOUT_S
+                    )
+                    for sid in sessions
+                ]
+                ended = ResponsivenessProbe.mark()
+            finally:
+                delay_file.unlink()
             window = health.window(started, ended, label="GET /health while turns end")
 
         # Positive evidence: every turn completed with its reply and had its usage recorded.
