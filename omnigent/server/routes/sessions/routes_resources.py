@@ -2452,9 +2452,8 @@ def register_resources_routes(
                 )
                 return resource
 
-            # Joined as one unit, like the synchronous calls it replaces: a stored
-            # file always gets its resource event, and the next upload's quota
-            # check runs after both are written, even if this request is cancelled.
+            # Joined as one unit so cancellation can't separate a stored file from
+            # its resource event or release the quota lock before both are written.
             return await await_joined(_store_and_announce(file_store, artifact_store))
 
     async def _upload_initial_file(
