@@ -475,23 +475,27 @@ async def test_a_slow_store_check_doesnt_hold_up_the_event_loop(
     assert await asyncio.wait_for(check, 30) is not None
 
 
+@pytest.mark.parametrize("held_step", ["capture", "publish"])
 async def test_a_capture_whose_store_failed_its_check_meanwhile_publishes_nothing_from_it(
-    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_step: str
 ) -> None:
-    """A read finds the store changed while a capture writes into it; the next read recaptures."""
+    """A read finds the store changed while a capture writes into it; the next read recaptures.
+
+    The read lands while the capture runs, or while it publishes the snapshot it captured.
+    """
     root = _repository(tmp_path / "repo")
     manager, repository, old = await _published_store(root)
     (root / "later.txt").write_text("later\n")
     _git(root, "add", "later.txt")  # the index changed, so a read captures again
     capturing, release = asyncio.Event(), asyncio.Event()
-    real_capture = snapshot_capture.capture
+    real_step = getattr(snapshot_capture, held_step)
 
     async def held(*args: Any, **kwargs: Any) -> Any:
         capturing.set()
         await release.wait()
-        return await real_capture(*args, **kwargs)
+        return await real_step(*args, **kwargs)
 
-    monkeypatch.setattr(snapshot_capture, "capture", held)
+    monkeypatch.setattr(snapshot_capture, held_step, held)
     manager.latest(repository, root)
     await asyncio.wait_for(capturing.wait(), 30)
     # The store's files change while that capture runs, so a read's check fails and drops it.

@@ -706,7 +706,7 @@ class WorkingCopySnapshots:
             state = self._checkouts.get(checkout.top_level)
             if state is None or state.store is None or state.store_record is None:
                 return None
-            # Identity and files in one locked check: a store made again at the same path
+            # Identity and files checked together: a store made again at the same path
             # passes the old record's file check without the snapshot's objects.
             record = state.store_record
             usable = await asyncio.to_thread(self._stores.serves, checkout.top_level, record)
@@ -819,17 +819,22 @@ class WorkingCopySnapshots:
                     progress=progress,
                     on_head=on_head,
                 )
-                if snapshot is not None and state.store_record is not store:
-                    # A read found this store changed while it ran: none of it is offered, and
-                    # the next read captures again into a store made again.
-                    state.stale = True
-                elif snapshot is not None:
-                    state.kept = await publish(
-                        repository, snapshot, state.snapshot, deadline, state.kept
-                    )
-                    state.snapshot = snapshot
-                    state.store = repository
-                    state.stale = False
+                if snapshot is not None:
+                    kept = state.kept
+                    if state.store_record is store:
+                        kept = await publish(
+                            repository, snapshot, state.snapshot, deadline, state.kept
+                        )
+                    # Checked again after publish's await, with nothing awaited before the
+                    # assignments: a read that found this store changed while it captured or
+                    # published leaves none of it offered, and the next read captures again.
+                    if state.store_record is not store:
+                        state.stale = True
+                    else:
+                        state.kept = kept
+                        state.snapshot = snapshot
+                        state.store = repository
+                        state.stale = False
                 # Finished, with or without a first commit to capture: no failure in a row,
                 # and no wait left from one; a stop at the rerun cap sets its own below.
                 state.failures = 0
