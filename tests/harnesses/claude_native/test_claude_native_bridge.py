@@ -19172,7 +19172,7 @@ def test_shell_timeout_reads_only_a_shell_command_timeout(
 
 @pytest.mark.asyncio
 async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A call that asks for a longer timeout outlives the default budget."""
+    """A call that asks for a longer timeout outlives the default budget, but not its own."""
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_MAX_TIMEOUT_S", 1.0)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_MARGIN_S", 0.0)
@@ -19193,8 +19193,12 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
     covered = await asyncio.to_thread(
         claude_native_bridge._run_relay_tool, executor, loop, "slow__wait", {}
     )
+    outlived = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.08}
+    )
 
     assert default["isError"]
     assert "timed out after 0.05s" in json.loads(default["content"][0]["text"])["error"]
+    assert "timed out after 0.08s" in json.loads(outlived["content"][0]["text"])["error"]
     assert not extended.get("isError")
     assert not covered.get("isError")
