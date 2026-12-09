@@ -441,13 +441,27 @@ async def test_live_mcp_status_maps_each_runner_answer(
             {"status": "connected"},
         ],
     }
+    # The runner's own connections to the agent's servers, reported whatever the harness says.
+    agent_servers = [{"name": "kb", "status": "failed", "error": "ConnectError: refused"}, "bad"]
+    agent_result = [
+        {"name": "kb", "status": "failed", "error": "ConnectError: refused", "scope": None}
+    ]
     answers[:] = [
-        httpx.Response(200, json=live),
+        httpx.Response(200, json={**live, "agent_servers": agent_servers}),
         None,
-        httpx.Response(200, json={"running": False, "servers": []}),
-        httpx.Response(404, json={"error": "unsupported"}),
-        httpx.Response(504, json={"error": "harness_timeout"}),
-        httpx.Response(502, json={"error": "harness_unreachable", "detail": "harness exited"}),
+        httpx.Response(
+            200, json={"running": False, "servers": [], "agent_servers": agent_servers}
+        ),
+        httpx.Response(404, json={"error": "unsupported", "agent_servers": agent_servers}),
+        httpx.Response(504, json={"error": "harness_timeout", "agent_servers": agent_servers}),
+        httpx.Response(
+            502,
+            json={
+                "error": "harness_unreachable",
+                "detail": "harness exited",
+                "agent_servers": agent_servers,
+            },
+        ),
         httpx.ReadTimeout("slow"),
         httpx.ConnectError("refused"),
         ConnectionError("host tunnel closed"),
@@ -467,8 +481,10 @@ async def test_live_mcp_status_maps_each_runner_answer(
             {"name": "plugin:tools:search", "status": "needs-auth", "error": None, "scope": None},
             {"name": "docs", "status": "failed", "error": "connection refused", "scope": "user"},
         ],
+        "agent_servers": agent_result,
         "reconnect_error": None,
     }
+    assert [result["agent_servers"] for result in results[1:6]] == [[], *[agent_result] * 4]
     assert [(result["live"], result["reason"], result["detail"]) for result in results[1:]] == [
         (False, "not_running", None),
         (False, "not_running", None),

@@ -6080,12 +6080,72 @@ describe("Composer MCP status command", () => {
     );
   });
 
+  it("shows the runner's connection to an SDK harness's agent servers", () => {
+    setComposerState({ boundAgentId: "agent_kb", sessionHarness: "openai-agents" });
+    const agent = {
+      id: "agent_kb",
+      name: "Knowledge agent",
+      mcp_servers: [
+        { name: "kb", transport: "http" as const },
+        { name: "docs", transport: "http" as const },
+      ],
+    };
+    sessionAgentQueryMock.mockReturnValue({ data: agent, isError: false });
+    liveMcpQueryMock.mockReturnValue({
+      data: {
+        live: false,
+        reason: "unsupported",
+        servers: [],
+        agent_servers: [
+          { name: "kb", status: "failed", error: "ConnectError: All connection attempts failed" },
+        ],
+      },
+      isError: false,
+    });
+    const { rerender } = render(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [agent] })} />
+      </MemoryRouter>,
+    );
+    fireEvent.change(textarea(), { target: { value: "/mcp" } });
+
+    expect(liveMcpQueryMock).toHaveBeenLastCalledWith("conv_mcp", true);
+    expect(screen.getByTestId("mcp-live-status-kb")).toHaveTextContent(
+      "In this session: Failed: ConnectError: All connection attempts failed",
+    );
+    expect(screen.queryByTestId("mcp-reconnect-kb")).toBeNull();
+    // A server the runner has not tried yet has no state to show.
+    expect(screen.getByTestId("mcp-server-row-docs")).toBeInTheDocument();
+    expect(screen.queryByTestId("mcp-live-status-docs")).toBeNull();
+
+    liveMcpQueryMock.mockReturnValue({ ...liveMcpQueryMock(), isError: true });
+    rerender(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [agent] })} />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByTestId("mcp-live-status-kb")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Couldn’t read this session’s live MCP connections.",
+    );
+  });
+
   it("does not ask a native harness for live MCP connections", () => {
     composerSessionSnapshot.hostId = "host_native";
     setComposerState({ boundAgentId: "agent_native", sessionHarness: "claude-native" });
     render(
       <MemoryRouter>
-        <Composer {...composerProps({ agents: [] })} />
+        <Composer
+          {...composerProps({
+            agents: [
+              {
+                id: "agent_native",
+                name: "Native agent",
+                mcp_servers: [{ name: "kb", transport: "http" }],
+              },
+            ],
+          })}
+        />
       </MemoryRouter>,
     );
     fireEvent.change(textarea(), { target: { value: "/mcp" } });

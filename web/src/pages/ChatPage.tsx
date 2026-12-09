@@ -2906,14 +2906,23 @@ function ComposerImpl(
           : hostMcpQuery.isError
             ? "Couldn’t load MCP servers from this session’s host."
             : sdkAgentStatus;
-  // claude-sdk's CLI reports the connections it holds; other harnesses can't be asked.
+  const selectedAgent = agents?.find((agent) => agent.id === boundAgentId);
+  // The runner, not the harness, connects an SDK harness's agent servers.
+  const agentHasRunnerMcp =
+    nativeMcpHarness === undefined &&
+    (selectedAgent?.mcp_servers ?? []).some((server) => server.transport !== "registry");
   const liveMcpQuery = useSessionLiveMcpServers(
     composerSessionId,
-    mcpPanelRequested && sessionHarness === "claude-sdk",
+    mcpPanelRequested && (sessionHarness === "claude-sdk" || agentHasRunnerMcp),
   );
+  // Only claude-sdk's CLI reports the connections it holds in `servers`.
   // A failed refetch keeps the last data; showing it would present old state as live.
   const liveMcp =
-    !liveMcpQuery.isError && liveMcpQuery.data?.live ? liveMcpQuery.data.servers : undefined;
+    sessionHarness === "claude-sdk" && !liveMcpQuery.isError && liveMcpQuery.data?.live
+      ? liveMcpQuery.data.servers
+      : undefined;
+  const agentLiveMcp =
+    agentHasRunnerMcp && !liveMcpQuery.isError ? liveMcpQuery.data?.agent_servers : undefined;
   const liveMcpReconnect = useReconnectLiveMcpServer(composerSessionId);
   const mcpSettingsHarness = nativeMcpHarness
     ? sessionHarness
@@ -4082,7 +4091,6 @@ function ComposerImpl(
   };
 
   const skillLabels = useMemo(() => skillDisplayNames(skills, skillPrefix), [skills, skillPrefix]);
-  const selectedAgent = agents?.find((agent) => agent.id === boundAgentId);
   const registryEnabled =
     composerServerInfo !== "loading" && !!composerServerInfo.enabled_connections?.includes("mcp");
   const hasRegistryServers =
@@ -4108,7 +4116,9 @@ function ComposerImpl(
         : undefined,
       sessionHarness === "claude-sdk"
         ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError)
-        : undefined,
+        : agentHasRunnerMcp
+          ? liveMcpStatusNote(undefined, liveMcpQuery.isError)
+          : undefined,
     ]
       .filter(Boolean)
       .join(" ") || undefined;
@@ -4157,6 +4167,7 @@ function ComposerImpl(
       }
     }
     const catalogLoaded = !registryCatalog.loading && !registryCatalog.error;
+    const agentLiveByName = new Map((agentLiveMcp ?? []).map((server) => [server.name, server]));
     for (const server of selectedAgent?.mcp_servers ?? []) {
       // A shared name is not a shared endpoint, so an agent server claims none of
       // the host's account state: its Sign in could point at the wrong service.
@@ -4169,6 +4180,9 @@ function ComposerImpl(
         description:
           server.description ?? (hostKeys[0] ? rows.get(hostKeys[0])?.description : undefined),
       };
+      // The runner retries these on each message, so there is no Reconnect to offer.
+      const agentLive = agentLiveByName.get(server.name);
+      if (agentLive) row.live = { status: agentLive.status, error: agentLive.error };
       // Only a read from this open: a stale row would offer a needless popup.
       if (hasRegistryServers && server.transport === "registry" && catalogLoaded) {
         const service = registryCatalog.services.find((s) => s.id === server.name);
@@ -4201,6 +4215,7 @@ function ComposerImpl(
     registryCatalog.services,
     selectedAgent?.mcp_servers,
     liveMcp,
+    agentLiveMcp,
   ]);
 
   const slashCompletionCommands = mcpPanelRequested

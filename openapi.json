@@ -12291,6 +12291,14 @@
       "SessionLiveMCPServers": {
         "description": "The MCP connections a session's running harness reports.",
         "properties": {
+          "agent_servers": {
+            "description": "The agent's own MCP servers as the session's runner connected them, whatever `live` says; a server not yet tried is absent.",
+            "items": {
+              "$ref": "#/components/schemas/LiveMCPServerStatus"
+            },
+            "title": "Agent Servers",
+            "type": "array"
+          },
           "detail": {
             "anyOf": [
               {

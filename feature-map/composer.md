@@ -288,6 +288,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   inventory every few seconds until the row is connected. In a claude-sdk
   session, the next turn after the row turns connected reaches that server
   without starting a new session. Custom agent servers carry no account state.
+  On an SDK harness whose runner connects the agent's own servers (such as
+  openai-agents), each one the runner has tried shows its state in that
+  session (connected, connecting, or failed with its error) and offers no
+  **Reconnect**, since the runner retries it on the next message.
   A claude-sdk session whose agent is running also shows each host server's
   live connection in that session (connected, failed with its error, needs
   sign-in, connecting, disabled, or not loaded when the CLI omits it),
@@ -1134,7 +1138,11 @@ composer with its prompt`).
   finish the sign-in, click Reconnect and expect **Connected**. Covered by
   `test_claude_sdk_host_mcp_servers.py::test_claude_sdk_mcp_panel_shows_live_state_and_reconnects`,
   with the row and merge cases in `SlashCommandMenu.test.tsx` and
-  `ChatPage.composer.test.tsx`.
+  `ChatPage.composer.test.tsx`. For an openai-agents agent whose HTTP server is
+  unreachable, send a message, open `/mcp` and expect its row to read
+  **Failed** with the connect error and no **Reconnect**; covered by
+  `tests/runner/test_live_mcp_routes.py::test_runner_reports_the_agent_server_it_could_not_connect`
+  and `ChatPage.composer.test.tsx`.
   Under an enterprise `managed-mcp.json` carrying the `omnigent` relay entry,
   `tests/e2e_ui/chat/test_claude_sdk_host_mcp_servers.py::test_claude_sdk_session_under_managed_mcp_config_keeps_omnigent_tools`
   starts a claude-sdk session, expects only the managed row in `/mcp`, flips it

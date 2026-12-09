@@ -83,16 +83,32 @@ describe("useSessionLiveMcpServers", () => {
     authenticatedFetch
       .mockResolvedValueOnce(json({ live: true, servers: [{ name: "docs", status: "pending" }] }))
       .mockResolvedValueOnce(
-        json({ live: true, servers: [{ name: "docs", status: "connected" }] }),
+        json({
+          live: false,
+          reason: "unsupported",
+          servers: [],
+          agent_servers: [{ name: "kb", status: "pending" }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        json({
+          live: false,
+          reason: "unsupported",
+          servers: [],
+          agent_servers: [{ name: "kb", status: "failed", error: "refused" }],
+        }),
       );
     rerender({ enabled: true });
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(authenticatedFetch).toHaveBeenCalledTimes(1);
     await act(() => vi.advanceTimersByTimeAsync(2_000));
     expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+    // An agent server the runner is still connecting keeps the re-reads going, harness or not.
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(3);
     // Settled: no further reads.
     await act(() => vi.advanceTimersByTimeAsync(10_000));
-    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+    expect(authenticatedFetch).toHaveBeenCalledTimes(3);
   });
 });
 
