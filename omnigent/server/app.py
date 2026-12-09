@@ -198,6 +198,7 @@ from omnigent.server.routes.space_permissions import stores_space_grants
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
 from omnigent.server.routes.user_settings import create_user_settings_router
+from omnigent.server.routes.voice import create_voice_router
 from omnigent.server.routes.workflow_permissions import stores_workflow_grants
 from omnigent.server.runner_session_init import (
     TRANSIENT_REJECTION_STATUSES,
@@ -2971,6 +2972,9 @@ def create_app(
             set_harness_process_manager(None)
             await harness_pm.shutdown()
             await get_terminal_registry().shutdown()
+            voice_live_manager = getattr(app.state, "voice_live_manager", None)
+            if voice_live_manager is not None:
+                await voice_live_manager.shutdown()
             # Shut down all AP-side MCP connections opened by the proxy
             # endpoint. Best-effort — individual close failures are logged
             # inside shutdown_all().
@@ -5071,9 +5075,32 @@ def create_app(
     # (designs/server-dictation.md). Availability is probed lazily, so
     # registering unconditionally is free for servers without the extra.
     app.include_router(
-        create_dictation_router(auth_provider=auth_provider),
+        create_dictation_router(
+            auth_provider=auth_provider,
+            user_settings_store=user_settings_store,
+            server_config=resolved_server_config,
+        ),
         prefix="/v1",
         tags=["dictation"],
+    )
+    from omnigent.server.voice_live import build_app_voice_live_manager
+
+    voice_live_manager = build_app_voice_live_manager(
+        app=app,
+        server_config=resolved_server_config,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
+    app.state.voice_live_manager = voice_live_manager
+    app.include_router(
+        create_voice_router(
+            auth_provider=auth_provider,
+            server_config=resolved_server_config,
+            user_settings_store=user_settings_store,
+            live_manager=voice_live_manager,
+        ),
+        prefix="/v1",
+        tags=["voice"],
     )
     app.include_router(
         create_terminal_attach_router(

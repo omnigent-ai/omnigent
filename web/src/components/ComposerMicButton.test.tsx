@@ -40,17 +40,34 @@ interface SessionStub {
   stop: () => Promise<string>;
   cancel: () => void;
 }
-let sessionStartMock: Mock<(events: DictationSessionEvents) => Promise<SessionStub>>;
+let sessionStartMock: Mock<
+  (events: DictationSessionEvents, signal?: AbortSignal, options?: unknown) => Promise<SessionStub>
+>;
 let sessionStopMock: Mock<() => Promise<string>>;
 let sessionCancelMock: Mock<() => void>;
 let sessionEvents: DictationSessionEvents | null;
+let lastStartSignal: AbortSignal | undefined;
+
+import type * as VoicePreferencesModule from "@/lib/voicePreferences";
+
+vi.mock("@/lib/voicePreferences", async (importOriginal) => {
+  const voice = await importOriginal<typeof VoicePreferencesModule>();
+  return {
+    ...voice,
+    useVoiceInputReady: () => true,
+    useVoicePreferences: () => voice.DEFAULT_VOICE_PREFERENCES,
+  };
+});
 
 vi.mock("@/lib/dictation", () => {
   class DictationBusyError extends Error {}
+  class DictationProviderError extends Error {}
   return {
     DictationBusyError,
+    DictationProviderError,
     DictationSession: {
-      start: (events: DictationSessionEvents) => sessionStartMock(events),
+      start: (events: DictationSessionEvents, signal?: AbortSignal, options?: unknown) =>
+        sessionStartMock(events, signal, options),
     },
   };
 });
@@ -62,10 +79,12 @@ vi.mock("@/components/ui/toast", () => ({ showToast: (msg: unknown) => showToast
 
 function installDictationSession() {
   sessionEvents = null;
+  lastStartSignal = undefined;
   sessionStopMock = vi.fn(async () => "");
   sessionCancelMock = vi.fn();
-  sessionStartMock = vi.fn(async (events: DictationSessionEvents) => {
+  sessionStartMock = vi.fn(async (events: DictationSessionEvents, signal?: AbortSignal) => {
     sessionEvents = events;
+    lastStartSignal = signal;
     return { stop: sessionStopMock, cancel: sessionCancelMock };
   });
 }
@@ -1140,5 +1159,66 @@ describe("ComposerMicButton (server dictation)", () => {
     });
     expect(onInterim).not.toHaveBeenCalled();
     expect(onTranscript).not.toHaveBeenCalled();
+  });
+
+  it("recovers cleanly when session.stop() rejects and allows starting a subsequent take", async () => {
+    const onTranscript = vi.fn();
+    sessionStopMock = vi.fn(async () => {
+      throw new Error("Dictation finalization timed out");
+    });
+    renderServerMode({ onTranscript });
+
+    await clickMic();
+    act(() => sessionEvents?.onPartial("spoken before timeout"));
+    await clickMic();
+
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(onTranscript).toHaveBeenCalledWith("spoken before timeout");
+    expect(showToastMock).toHaveBeenCalledWith("Voice input failed. Please try again.");
+
+    // Button is NOT bricked: clicking again starts a fresh take.
+    sessionStopMock = vi.fn(async () => "recovered");
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(2);
+    expect(button).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("aborts an in-flight server handshake when unmounted or disabled mid-connect", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    sessionStartMock = vi.fn((_events: DictationSessionEvents, signal?: AbortSignal) => {
+      capturedSignal = signal;
+      return new Promise<SessionStub>(() => {});
+    });
+
+    const { unmount } = renderServerMode();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    });
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    unmount();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(showToastMock).not.toHaveBeenCalled();
+
+    // Also verify abort when disabled mid-connect.
+    let disabledSignal: AbortSignal | undefined;
+    sessionStartMock = vi.fn((_events: DictationSessionEvents, signal?: AbortSignal) => {
+      disabledSignal = signal;
+      return new Promise<SessionStub>(() => {});
+    });
+    const view = renderServerMode();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    });
+    expect(disabledSignal?.aborted).toBe(false);
+    view.rerender(
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} disabled />
+      </CapabilitiesContext.Provider>,
+    );
+    expect(disabledSignal?.aborted).toBe(true);
+    expect(lastStartSignal).toBeUndefined();
   });
 });

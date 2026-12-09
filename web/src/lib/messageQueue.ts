@@ -5,6 +5,8 @@ import type { QueuedMessage } from "@/store/chatStore";
 export interface ComposerSendOptions {
   /** Queue behind the running turn even with Always steer on (Mod+Enter's override). */
   queue?: boolean;
+  /** Client-minted idempotency/correlation key for voice-dispatched turns. */
+  stableId?: string;
 }
 
 // Preserve FIFO even with always-steer enabled or a transient idle status.

@@ -1,4 +1,14 @@
 import { peekNewSessionHandoff } from "@/lib/newSessionHandoff";
+import type * as VoicePreferencesModule from "@/lib/voicePreferences";
+
+vi.mock("@/lib/voicePreferences", async (importOriginal) => {
+  const voice = await importOriginal<typeof VoicePreferencesModule>();
+  return {
+    ...voice,
+    useVoiceInputReady: () => true,
+    useVoicePreferences: () => voice.DEFAULT_VOICE_PREFERENCES,
+  };
+});
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 
 vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
@@ -53,6 +63,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { ReactNode } from "react";
 
 import { authenticatedFetch } from "@/lib/identity";
+import type * as IdentityModule from "@/lib/identity";
 import { authorizeRegistryService, registryRequest } from "@/lib/mcpRegistry";
 import { readLastMcpServices, writeLastMcpServices } from "@/lib/mcpPreferences";
 
@@ -158,7 +169,8 @@ vi.mock("@/lib/sessionUpdatesSocket", () => ({
   },
 }));
 
-vi.mock("@/lib/identity", () => ({
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: vi.fn(),
   getCurrentUserId: vi.fn(() => null),
   resolveIdentity: vi.fn(async () => null),

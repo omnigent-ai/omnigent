@@ -16,6 +16,22 @@ import {
   SHELL_REVIEW_COMMENT_REFUSAL,
 } from "@/components/composer/composerHighlight";
 import { SHIFT_KEY } from "@/components/KeyboardShortcut";
+import type * as VoicePreferencesModule from "@/lib/voicePreferences";
+import type { VoiceCapabilities } from "@/lib/capabilities";
+
+const voiceCapsOverride = vi.hoisted(() => ({
+  current: null as VoiceCapabilities | null,
+}));
+
+vi.mock("@/lib/voicePreferences", async (importOriginal) => {
+  const voice = await importOriginal<typeof VoicePreferencesModule>();
+  return {
+    ...voice,
+    useLiveVoiceCapabilities: () => voiceCapsOverride.current,
+    useVoiceInputReady: () => true,
+    useVoicePreferences: () => voice.DEFAULT_VOICE_PREFERENCES,
+  };
+});
 import type { SkillSummary, SkillsStatus } from "@/lib/types";
 
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
@@ -241,6 +257,8 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 // (no host bound) in the isolated composer scenarios.
 const { composerSessionSnapshot } = vi.hoisted(() => ({
   composerSessionSnapshot: {
+    id: undefined as string | undefined,
+    title: undefined as string | undefined,
     hostId: null as string | null,
     workspace: null as string | null,
     labels: {} as Record<string, string>,
@@ -12092,5 +12110,77 @@ describe("Composer reply quotes in the CodeMirror editor", () => {
     act(() => mic.current!.onVoiceDiscard!());
     expect(editor().value).toBe(value);
     expect(editor().selectionStart).toBe(2);
+  });
+});
+
+describe("Composer voice conversation gating and lifecycle", () => {
+  afterEach(() => {
+    voiceCapsOverride.current = null;
+    composerSessionSnapshot.id = undefined;
+    composerSessionSnapshot.title = undefined;
+    cleanup();
+  });
+
+  it("hides the voice conversation toggle when voiceCaps.enabled is false", () => {
+    composerSessionSnapshot.id = "conv_voice_gate";
+    composerSessionSnapshot.title = "Voice Gate";
+    voiceCapsOverride.current = {
+      enabled: false,
+      allow_cloud: false,
+      custom_cloud_allowed: false,
+      default_profile: "local",
+      default_dictation_engine: "sherpa",
+      profiles: [],
+      transcription_providers: [],
+      synthesis_providers: [],
+      conversation_providers: [],
+    };
+    const { container } = render(
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        <TooltipProvider>
+          <Composer {...composerProps()} />
+        </TooltipProvider>
+      </CapabilitiesProvider>,
+    );
+    expect(
+      container.querySelector('[data-testid="composer-voice-conversation-toggle"]'),
+    ).toBeNull();
+  });
+
+  it("wires cancelRef on ComposerMicButton and resets voiceConversationOpen when entering read-only", () => {
+    composerSessionSnapshot.id = "conv_voice_btw";
+    composerSessionSnapshot.title = "Voice Dock";
+    const baseProps = composerProps();
+    const view = render(
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        <TooltipProvider>
+          <Composer {...baseProps} />
+        </TooltipProvider>
+      </CapabilitiesProvider>,
+    );
+    expect(mic.current?.cancelRef).toBeDefined();
+    const toggle = screen.getByTestId("composer-voice-conversation-toggle");
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("voice-conversation-panel")).toBeInTheDocument();
+
+    // Locking the composer (e.g., read-only / BTW) resets voiceConversationOpen to false
+    // so it does not unexpectedly pop back open when unlocked.
+    view.rerender(
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        <TooltipProvider>
+          <Composer {...baseProps} readOnlyReason="Session is read-only" />
+        </TooltipProvider>
+      </CapabilitiesProvider>,
+    );
+    expect(screen.queryByTestId("voice-conversation-panel")).toBeNull();
+
+    view.rerender(
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        <TooltipProvider>
+          <Composer {...baseProps} readOnlyReason={null} />
+        </TooltipProvider>
+      </CapabilitiesProvider>,
+    );
+    expect(screen.queryByTestId("voice-conversation-panel")).toBeNull();
   });
 });

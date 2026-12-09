@@ -5841,7 +5841,17 @@ class QueuedEvent(_SSEEventBase):
     response: ResponseObject
 
 
-class InProgressEvent(_SSEEventBase):
+class _InputLifecycleEvent(_SSEEventBase):
+    """Base lifecycle event carrying the originating user input's stable ID.
+
+    :param input_stable_id: Optional client- or voice-supplied stable identifier
+        linking the response lifecycle event back to the submitted user message.
+    """
+
+    input_stable_id: str | None = None
+
+
+class InProgressEvent(_InputLifecycleEvent):
     """
     Event emitted once the task transitions to in-progress.
 
@@ -5857,7 +5867,7 @@ class InProgressEvent(_SSEEventBase):
     response: ResponseObject
 
 
-class CompletedEvent(_SSEEventBase):
+class CompletedEvent(_InputLifecycleEvent):
     """
     Terminal event for a successfully completed turn.
 
@@ -5873,7 +5883,7 @@ class CompletedEvent(_SSEEventBase):
     response: ResponseObject
 
 
-class FailedEvent(_SSEEventBase):
+class FailedEvent(_InputLifecycleEvent):
     """
     Terminal event for a turn that ended with an error.
 
@@ -5895,7 +5905,7 @@ class FailedEvent(_SSEEventBase):
     response: ResponseObject | FailedResponseObject
 
 
-class CancelledEvent(_SSEEventBase):
+class CancelledEvent(_InputLifecycleEvent):
     """
     Terminal event for a turn cancelled before completion.
 
@@ -5908,7 +5918,7 @@ class CancelledEvent(_SSEEventBase):
     response: ResponseObject
 
 
-class IncompleteEvent(_SSEEventBase):
+class IncompleteEvent(_InputLifecycleEvent):
     """
     Terminal event for a turn that ended without completing
     (e.g. hit the iteration cap or token budget).

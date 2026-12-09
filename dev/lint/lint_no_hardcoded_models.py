@@ -18,7 +18,11 @@ MODEL_ID_RE = re.compile(
     \b(?:
         databricks-(?:claude|gpt|gemini|llama|mistral|mixtral|deepseek|qwen|kimi|dbrx|grok|meta)-[a-z0-9][a-z0-9._:/-]*
       | system\.ai\.[a-z0-9][a-z0-9._:/-]*
-      | (?:openai/)?(?:gpt-\d[a-z0-9._:/-]*|gpt-oss-[a-z0-9][a-z0-9._:/-]*)
+      | (?:openai/)?(?:
+            gpt-\d[a-z0-9._:/-]*
+          | gpt-oss-[a-z0-9][a-z0-9._:/-]*
+          | gpt-(?:live|realtime)(?:-[a-z0-9][a-z0-9._:/-]*)?
+        )
       | o[134](?:-[a-z0-9][a-z0-9._:/-]*)?
       | claude-(?:opus|sonnet|haiku|fable|\d)[a-z0-9._:/-]*
       | gemini-(?:
@@ -31,6 +35,8 @@ MODEL_ID_RE = re.compile(
       | llama-\d[a-z0-9][a-z0-9._:/-]*
       | mistral-[a-z0-9][a-z0-9._:/-]*
       | deepseek-[a-z0-9][a-z0-9._:/-]*
+      | scribe_v\d[a-z0-9._-]*
+      | eleven_(?:flash|turbo|multilingual|monolingual|v\d)[a-z0-9._-]*
     )\b(?![a-z0-9._:/-])
     """,
     re.VERBOSE,

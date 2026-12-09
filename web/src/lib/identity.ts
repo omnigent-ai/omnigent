@@ -692,6 +692,8 @@ export interface AuthenticatedRequestInit extends RequestInit {
   onUploadProgress?: UploadProgressListener;
   /** Leave routing refusals to a caller that owns its replay-safety policy. */
   retryRouting?: boolean;
+  /** Pin this request to a specific routing slice key, or `null` to force keyless routing. */
+  pinnedRoutingKey?: string | null;
 }
 
 export async function authenticatedFetch(
@@ -705,14 +707,14 @@ async function fetchWithIdentity(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
-  const { onUploadProgress, retryRouting = true, ...init } = options ?? {};
+  const { onUploadProgress, retryRouting = true, pinnedRoutingKey, ...init } = options ?? {};
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
   }
-  // Route host-scoped requests with that host's key; other requests may use
-  // the modal host for cache affinity. An explicit caller header wins.
-  // OSS ingress deployments opt in to this routing.
+  // A pinned key overrides the caller's header. Passing null skips automatic
+  // key selection so follow-up requests can stay on the keyless replica.
+  // With neither a pin nor a header, opted-in deployments derive a routing key.
   const url = typeof input === "string" ? input : input.toString();
   // A retried attempt re-sends the whole body, so its progress restarts from zero.
   const retryAttempt = (requestInit: RequestInit, routing: { unkeyed?: boolean } = {}) => {
@@ -734,11 +736,12 @@ async function fetchWithIdentity(
   // (demoted). Lets the retry logic below demote/un-demote the right host.
   let derivedHostId: string | null = null;
   // Sent without a key because its host's tunnels connected without one.
-  let unkeyed = false;
+  let unkeyed = pinnedRoutingKey === null;
   // Names no host (lists, probes, discovery writes). It is keyed by the modal
   // host, and a wrong_replica reply to it is returned as-is.
   let hostless = false;
-  const callerKeyed = headers.has(SLICE_KEY_HEADER);
+  if (pinnedRoutingKey) headers.set(SLICE_KEY_HEADER, pinnedRoutingKey);
+  const callerKeyed = headers.has(SLICE_KEY_HEADER) || unkeyed;
   if (!callerKeyed && isHostRoutingEnabled()) {
     const scope = hostScopeForUrl(url);
     if (isManagedLaunchRequest(url, init?.body)) {

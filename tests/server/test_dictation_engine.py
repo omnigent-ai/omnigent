@@ -84,13 +84,14 @@ def test_get_engine_is_a_singleton_and_failure_caches_nothing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """One engine per process; a failed load leaves the slot empty for retry."""
-    monkeypatch.setattr(dictation, "_engine", None)
+    monkeypatch.setattr(dictation._ENGINE_REGISTRY[dictation.ENGINE_SHERPA], "instance", None)
+    monkeypatch.setattr(dictation._ENGINE_REGISTRY[dictation.ENGINE_FAKE], "instance", None)
     # Unavailable (empty model dir) → raises and caches nothing.
     monkeypatch.setattr(dictation.importlib.util, "find_spec", lambda name: object())
     monkeypatch.setenv(dictation.MODEL_DIR_ENV, str(tmp_path))
     with pytest.raises(RuntimeError):
         dictation.get_engine()
-    assert dictation._engine is None
+    assert dictation._ENGINE_REGISTRY[dictation.ENGINE_SHERPA].instance is None
     # Becomes available (fake engine) → loads once, then reuses.
     monkeypatch.setenv(dictation.ENGINE_ENV, dictation.ENGINE_FAKE)
     first = dictation.get_engine()
@@ -100,7 +101,6 @@ def test_get_engine_is_a_singleton_and_failure_caches_nothing(
 
 def test_get_engine_rejects_unknown_name(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unregistered engine name is unavailable and raises on load."""
-    monkeypatch.setattr(dictation, "_engine", None)
     monkeypatch.setenv(dictation.ENGINE_ENV, "does-not-exist")
     assert dictation.engine_availability() == (False, dictation.REASON_UNKNOWN_ENGINE)
     with pytest.raises(RuntimeError):
@@ -113,7 +113,6 @@ def test_register_engine_is_selectable(monkeypatch: pytest.MonkeyPatch) -> None:
     Mirrors what adding Whisper looks like: one register_engine call, then
     OMNIGENT_DICTATION_ENGINE picks it up.
     """
-    monkeypatch.setattr(dictation, "_engine", None)
     monkeypatch.setitem(
         dictation._ENGINE_REGISTRY,
         "probe-engine",

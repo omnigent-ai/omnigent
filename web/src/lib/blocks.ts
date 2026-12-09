@@ -205,6 +205,7 @@ export interface ToolExecution {
 
 /** The response has started. */
 export interface ResponseStartBlock {
+  inputStableId?: string;
   type: "response_start";
   ctx: BlockContext;
   /** Agent model name, e.g. "coder". */

@@ -1445,7 +1445,9 @@ function parseResponse(data: Record<string, unknown>): Response {
     data.response && typeof data.response === "object" && !Array.isArray(data.response)
       ? (data.response as Record<string, unknown>)
       : data;
-  return responseFromJson(respData);
+  const response = responseFromJson(respData);
+  if (typeof data.input_stable_id === "string") response.inputStableId = data.input_stable_id;
+  return response;
 }
 
 function responseFromJson(d: Record<string, unknown>): Response {
