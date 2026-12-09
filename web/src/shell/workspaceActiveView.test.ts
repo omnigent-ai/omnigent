@@ -99,6 +99,8 @@ describe("resolveWorkspaceActiveView", () => {
     ["the side-chat mode with no side chat selected", { rightRailTab: "sidechat" }, {}, "files"],
     ["a space", { rightRailTab: "space", selectedSpaceKey: "space:1" }, {}, "space"],
     ["the space mode with no space selected", { rightRailTab: "space" }, {}, "files"],
+    ["Google Docs", { rightRailTab: "google-docs" }, { showGoogleDocs: true }, "google-docs"],
+    ["Google Docs where the server doesn't offer it", { rightRailTab: "google-docs" }, {}, "files"],
   ] as const)("shows %s as the %s page", (_name, selection, availability, scope) => {
     expect(resolve(selection, availability).scope).toBe(scope);
   });
