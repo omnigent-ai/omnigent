@@ -37,5 +37,5 @@ interaction:
 
 # No `tools:` block — the PipesHub MCP server under tools/mcp/pipeshub.yaml
 # is auto-discovered and its tools exposed to the agent. Agent instructions
-# live in AGENTS.md (auto-discovered; takes precedence over any `prompt:`
-# key here, so don't add one — it would be silently ignored).
+# live in AGENTS.md, which is used only when this file sets no
+# `instructions:` or `prompt:`; adding either replaces AGENTS.md.

@@ -420,7 +420,7 @@ agents can declare their own passthrough variables.
 
 </details>
 
-#### 🐙 Polly and 🟠🔵 Debby
+#### Example agents
 
 Several example agents ship with the repo, and they make good first sessions:
 

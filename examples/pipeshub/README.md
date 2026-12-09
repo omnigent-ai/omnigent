@@ -69,8 +69,10 @@ instead of overwriting it.
 `tools/mcp/pipeshub.yaml` holds only the templates `${PIPESHUB_MCP_URL}` and
 `Bearer ${PIPESHUB_MCP_TOKEN}`. Omnigent fills them in from your environment
 when it loads the agent (`omnigent run` does this in your shell, before the
-agent is uploaded to the server), and never writes the values back to disk.
-So this directory, or your copy of it, is safe to commit as-is. If either
+agent is uploaded to the server), and never writes the values back to your
+files. So this directory, or your copy of it, is safe to commit as-is. The
+uploaded agent does carry the resolved token to the Omnigent server, so on a
+shared server use a PipesHub token made for this agent alone. If either
 variable is unset, Omnigent stops with `Unresolved environment variable
 '${PIPESHUB_MCP_URL}'` (or the same for the token) instead of sending the
 literal text to PipesHub.

@@ -24,10 +24,10 @@ What breaks if this fails:
 - an endpoint or secret gets hardcoded into the committed files,
 - the example stops shipping as package data, so a ``pip`` / ``uv tool``
   install can no longer copy it out,
-- ``AGENTS.md`` stops being picked up as instructions (a stray top-level
-  ``prompt:`` in config.yaml would be silently ignored per the parser's
-  ``instructions`` > ``prompt`` precedence — this asserts the file
-  actually won that precedence, not just that it exists on disk).
+- ``AGENTS.md`` stops being picked up as instructions (an ``instructions:``
+  or ``prompt:`` key in config.yaml would replace it — this asserts the
+  file's text is what the agent actually gets, not just that it exists on
+  disk).
 """
 
 from __future__ import annotations
@@ -147,10 +147,9 @@ def test_pipeshub_ships_as_package_data() -> None:
 
 def test_pipeshub_instructions_come_from_agents_md(pipeshub_spec: AgentSpec) -> None:
     """
-    ``AGENTS.md`` is auto-discovered as instructions (config.yaml has no
-    ``prompt:`` key, so there is nothing for ``instructions:`` to lose
-    precedence to — this asserts the file's content actually landed,
-    not just that a file with that name exists on disk).
+    ``AGENTS.md`` is auto-discovered as instructions, since config.yaml sets
+    neither ``instructions:`` nor ``prompt:`` — this asserts the file's
+    content actually landed, not just that the file exists on disk.
     """
     assert pipeshub_spec.instructions is not None
     assert "PipesHub research agent" in pipeshub_spec.instructions
