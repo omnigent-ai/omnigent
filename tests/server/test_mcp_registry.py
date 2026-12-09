@@ -824,13 +824,14 @@ def test_example_catalogs_are_valid(name: str) -> None:
 
 
 def test_pipeshub_example_signs_each_user_in_with_refresh() -> None:
-    """The PipesHub example uses per-user OAuth, asks for a refresh token, and
-    scopes its tokens to the MCP endpoint it calls."""
+    """The PipesHub example uses per-user OAuth, asks for a refresh token and
+    the scopes its tools need, and scopes its tokens to the MCP endpoint."""
     catalog = McpRegistryConfig.model_validate(
         yaml.safe_load((_EXAMPLES / "pipeshub.yaml").read_text())
     )
     (service,) = catalog.services
     assert service.auth == "oauth" and service.oauth is not None
-    assert "offline_access" in service.oauth.scopes
+    # PipesHub's search needs semantic:write and reading a record connector:read.
+    assert {"offline_access", "semantic:write", "connector:read"} <= set(service.oauth.scopes)
     assert service.oauth.resource == service.url
     assert service.oauth.client_secret_env
