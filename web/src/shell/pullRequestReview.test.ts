@@ -409,6 +409,40 @@ describe("sessionCodeHostLinks", () => {
 
   it.each([
     {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com/team/sub/app/",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: "https://gitlab.com/team/sub/app/-/tree/feat/x",
+    },
+    {
+      provider: "azure_devops",
+      pullRequestUrl: "https://dev.azure.com/acme/web/_git/app/pullrequest/7",
+      source: "https://dev.azure.com/acme/web/_git/app",
+      repoUrl: "https://dev.azure.com/acme/web/_git/app",
+      branchUrl: "https://dev.azure.com/acme/web/_git/app?version=GBfeat%2Fx",
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://code.example.com/team/sub/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+  ])("links a $provider PR's branch in its source $source", (input) => {
+    expect(
+      sessionCodeHostLinks({
+        provider: input.provider,
+        pullRequestUrl: input.pullRequestUrl,
+        pullRequest: { state: "OPEN", head_ref: "feat/x", head_repository_url: input.source },
+        checkoutRepository: null,
+        branch: "feat/x",
+      }),
+    ).toEqual({ repoUrl: input.repoUrl, branchUrl: input.branchUrl });
+  });
+
+  it.each([
+    {
       provider: "github",
       checkoutRepository: { name_with_owner: "acme/app", host: "ghe.example.com" },
       repoUrl: "https://ghe.example.com/acme/app",

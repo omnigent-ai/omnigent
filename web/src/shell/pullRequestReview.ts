@@ -215,6 +215,34 @@ export function repositoryBranchUrl(
   return page ? `${repoUrl}${page(branch)}` : null;
 }
 
+/** `url` on the PR's own `host` as a repository's web URL: GitHub's a bare `owner/repo`. */
+function sourceRepositoryUrl(provider: string | null, url: string, host: string): string | null {
+  if (provider === "github") {
+    const source = sourceRepository(url, host);
+    return typeof source === "object" ? `https://${host}/${source.owner}/${source.repo}` : null;
+  }
+  // GitLab subgroups and Azure DevOps (`org/project/_git/repo`) take more segments.
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.port ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    parsed.hostname.toLowerCase() !== host
+  ) {
+    return null;
+  }
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return path.split("/").length > 2 ? `${parsed.origin}${path}` : null;
+}
+
 function hostnameOf(url: string): string | null {
   try {
     return new URL(url).hostname.toLowerCase();
@@ -252,15 +280,13 @@ export function sessionCodeHostLinks({
       : null);
   const host = pullRequestUrl ? hostnameOf(pullRequestUrl) : null;
   const openHead = pullRequest?.state.toUpperCase() === "OPEN" && pullRequest.head_ref === branch;
-  // A source repository the host doesn't name isn't known: its main PR read leaves it out.
-  const source =
-    openHead && host && pullRequest.head_repository_url !== undefined
-      ? sourceRepository(pullRequest.head_repository_url, host)
+  // `head_repository_url` is undefined when the host didn't report it (its main PR read doesn't)
+  // and null when the fork is gone; either way the branch's repository isn't known.
+  const sourceUrl =
+    openHead && host && typeof pullRequest.head_repository_url === "string"
+      ? sourceRepositoryUrl(provider, pullRequest.head_repository_url, host)
       : null;
-  const branchUrl =
-    source && typeof source === "object" && branch
-      ? repositoryBranchUrl(provider, `https://${host}/${source.owner}/${source.repo}`, branch)
-      : null;
+  const branchUrl = sourceUrl && branch ? repositoryBranchUrl(provider, sourceUrl, branch) : null;
   return { repoUrl, branchUrl };
 }
 

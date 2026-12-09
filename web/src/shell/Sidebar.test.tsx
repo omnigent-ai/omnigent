@@ -6055,32 +6055,37 @@ describe("Sidebar view options", () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("onboarding-flow"));
   });
 
-  it("keeps the PR and branch plain when the host sends script URLs", async () => {
-    usePullRequestInfoMock.mockReturnValue({
-      data: {
-        object: "session.github.info",
-        available: true,
-        branch: "onboarding-flow",
-        provider: "github",
-        repo: { name_with_owner: "omnigent-ai/omnigent" },
-        pr: {
-          number: 419,
-          state: "OPEN",
-          url: "javascript:alert(1)",
-          head_ref: "onboarding-flow",
-          head_repository_url: "javascript:alert(2)",
+  it.each(["javascript:alert(1)", "/settings"])(
+    "keeps the PR and branch plain for %s",
+    async (url) => {
+      usePullRequestInfoMock.mockReturnValue({
+        data: {
+          object: "session.github.info",
+          available: true,
+          branch: "onboarding-flow",
+          provider: "github",
+          repo: { name_with_owner: "omnigent-ai/omnigent" },
+          pr: {
+            number: 419,
+            state: "OPEN",
+            url,
+            head_ref: "onboarding-flow",
+            head_repository_url: url,
+          },
         },
-      },
-    });
-    mockConversations([conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent" })]);
-    renderGroupingSidebar();
+      });
+      mockConversations([conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent" })]);
+      renderGroupingSidebar();
 
-    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), { pointerType: "mouse" });
-    const branchRow = await screen.findByTestId("session-tooltip-branch");
-    expect(branchRow).toHaveTextContent("onboarding-flow");
-    expect(within(branchRow).queryByRole("link")).toBeNull();
-    expect(within(screen.getByTestId("session-tooltip-pr")).queryByRole("link")).toBeNull();
-  });
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
+        pointerType: "mouse",
+      });
+      const branchRow = await screen.findByTestId("session-tooltip-branch");
+      expect(branchRow).toHaveTextContent("onboarding-flow");
+      expect(within(branchRow).queryByRole("link")).toBeNull();
+      expect(within(screen.getByTestId("session-tooltip-pr")).queryByRole("link")).toBeNull();
+    },
+  );
 
   it.each([
     { row: "conv_gh", url: "https://github.com/omnigent-ai/omnigent/pull/419", inSidebar: true },

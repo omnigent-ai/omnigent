@@ -311,7 +311,6 @@ import {
 } from "@/hooks/useUnseenConversations";
 import { collectUnreadInboxItems } from "@/lib/inbox";
 import { cn } from "@/lib/utils";
-import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { parseSessionPullRequestUrl } from "@/lib/sessionPullRequestUrl";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { COPY_BRANCH_NAME_LABEL, copyBranchName } from "@/pullRequestPage/PullRequestBranchRow";
@@ -6548,6 +6547,15 @@ function SessionTooltipDetailsBlock({ children }: { children: ReactNode }) {
   return <div className="mt-2.5 flex flex-col gap-1 border-t border-border pt-2.5">{children}</div>;
 }
 
+// Only an absolute http(s) URL; a relative one would resolve to a page of this app.
+function isWebUrl(href: string): boolean {
+  try {
+    return ["http:", "https:"].includes(new URL(href).protocol);
+  } catch {
+    return false;
+  }
+}
+
 // A detail's value as a link to its page on the code host, or plain text without one. The URL
 // comes from the session's host, possibly another user's, so only a web page becomes a link.
 function SessionTooltipLink({
@@ -6559,7 +6567,7 @@ function SessionTooltipLink({
   onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
   children: ReactNode;
 }) {
-  if (!href || !parseHttpUrl(href)) return children;
+  if (!href || !isWebUrl(href)) return children;
   return (
     <a
       href={href}
