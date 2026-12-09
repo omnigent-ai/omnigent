@@ -3955,6 +3955,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
+        stored_limit = MAX_PENDING_INPUTS
+        if any(item.response_id == PENDING_INPUT_RESPONSE_ID for item in items):
+            delivery_enabled = self.saved_message_delivery_enabled
+            if delivery_enabled is not None and delivery_enabled():
+                stored_limit = MAX_STORED_PENDING_INPUTS
+
         def write(session: Session) -> list[ConversationItem]:
             # Built fresh on every attempt: a CockroachDB 40001 replay must
             # re-run the dedup probe against a fresh snapshot and rebuild the
@@ -4115,12 +4121,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if item.response_id == PENDING_INPUT_RESPONSE_ID:
                     new_pending[cast(str, values["id"])] = item.status
             if new_pending:
-                delivery_enabled = self.saved_message_delivery_enabled
-                stored_limit = (
-                    MAX_STORED_PENDING_INPUTS
-                    if delivery_enabled is not None and delivery_enabled()
-                    else MAX_PENDING_INPUTS
-                )
                 startup = session.get(
                     SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
                 )

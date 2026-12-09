@@ -33,6 +33,7 @@ from omnigent.entities import (
 )
 from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
     IMPORT_SOURCE_LABEL_KEY,
@@ -9826,6 +9827,10 @@ def test_same_stable_id_twice_in_one_batch_inserts_once(
     assert len(conversation_store.list_items(conv.id).data) == 1
 
     # Differing duplicate statuses can make admission disagree with the inserted row.
+    features = resolve_feature_flags({"OMNIGENT_FEATURES": "saved_message_delivery"})
+    conversation_store.saved_message_delivery_enabled = lambda: features.enabled(
+        Feature.SAVED_MESSAGE_DELIVERY
+    )
     waiting = item.model_copy(
         update={"response_id": PENDING_INPUT_RESPONSE_ID, "status": "in_progress"}
     )

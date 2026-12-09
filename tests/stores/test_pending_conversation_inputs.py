@@ -12,6 +12,7 @@ from sqlalchemy import event, select, text
 from omnigent.db.db_models import SqlConversationItem, workspace_scope
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.errors import OmnigentError
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
@@ -177,6 +178,8 @@ def test_sdk_activation_keeps_stable_id_and_becomes_history(db_uri):
 
 def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
     store = SqlAlchemyConversationStore(db_uri)
+    features = resolve_feature_flags({"OMNIGENT_FEATURES": "saved_message_delivery"})
+    store.saved_message_delivery_enabled = lambda: features.enabled(Feature.SAVED_MESSAGE_DELIVERY)
     session = store.create_conversation()
     saved = store.append(session.id, [_input() for _ in range(MAX_PENDING_INPUTS)])
     with pytest.raises(OmnigentError, match="Too many messages"):
