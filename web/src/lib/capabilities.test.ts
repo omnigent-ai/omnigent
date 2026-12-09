@@ -377,6 +377,23 @@ describe("resolveServerInfo after a failed read", () => {
     expect(fetchMock).toHaveBeenCalledTimes(26);
   });
 
+  it("keeps growing the waits when every throttled answer asks for 1 s", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const readAt: number[] = [];
+    fetchMock.mockImplementation(async () => {
+      readAt.push(Date.now());
+      return mockErrorResponse(429, { "Retry-After": "1" });
+    });
+    const { resolveServerInfo } = await import("./capabilities");
+
+    await resolveServerInfo();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+
+    const gaps = readAt.slice(1).map((at, index) => at - readAt[index]);
+    // The hint (1 s plus its jitter), then the backoff once it is longer, up to 30 s.
+    expect(gaps.slice(0, 7)).toEqual([1_125, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+  });
+
   it("does not retry an answer a retry can't change", async () => {
     fetchMock.mockResolvedValue(mockErrorResponse(404));
     const { FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
