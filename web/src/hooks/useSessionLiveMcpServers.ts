@@ -246,10 +246,14 @@ export function liveMcpRowFields(server: LiveMcpServer): {
 export function liveMcpStatusNote(
   result: SessionLiveMcpServers | undefined,
   failed: boolean,
+  canToggle = true,
 ): string | undefined {
   if (failed) return "Couldn’t read this session’s live MCP connections.";
+  // A read-only viewer gets no Enable or Disable, so there is nothing to explain.
   if (result?.live && result.can_toggle)
-    return "Enable and Disable run Claude Code’s /mcp in this session and are saved for this project folder.";
+    return canToggle
+      ? "Enable and Disable run Claude Code’s /mcp in this session and are saved for this project folder."
+      : undefined;
   if (result === undefined || result.live) return undefined;
   if (result.reason === "not_running")
     return "Live connection status appears once this session’s agent is running; send a message to start it.";

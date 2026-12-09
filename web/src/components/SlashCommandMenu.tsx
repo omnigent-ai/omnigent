@@ -505,8 +505,13 @@ function McpServerRows({
           server.liveName !== undefined &&
           live !== undefined &&
           MCP_TOGGLEABLE.has(live.status);
+        // A change that applied late leaves the row as asked, so its failure is stale.
         const rowToggleError =
-          toggleError && toggleError.name === server.liveName ? toggleError : null;
+          toggleError &&
+          toggleError.name === server.liveName &&
+          (live?.status === "enabled") !== toggleError.enabled
+            ? toggleError
+            : null;
         return (
           <div
             key={server.key ?? server.name}

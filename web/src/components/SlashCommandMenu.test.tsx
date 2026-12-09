@@ -723,6 +723,11 @@ describe("/mcp panel connection state", () => {
     expect(within(screen.getByTestId("mcp-server-row-docs")).queryByRole("alert")).toBeNull();
     expect(screen.queryByTestId("mcp-toggle-error")).toBeNull();
 
+    // An enable that failed but applied late leaves no stale error on the enabled row.
+    rerender(panel({ mcpToggleError: { name: "docs", enabled: true, message: "Timed out." } }));
+    expect(within(screen.getByTestId("mcp-server-row-docs")).queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("mcp-toggle-error")).toBeNull();
+
     // A refusal that leaves the session without live rows still shows for the panel.
     rerender(
       panel({

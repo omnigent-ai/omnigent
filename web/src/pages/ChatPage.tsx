@@ -4111,7 +4111,9 @@ function ComposerImpl(
       hasRegistryServers && registryCatalog.error
         ? "Couldn’t check MCP service connections."
         : undefined,
-      liveMcpHarness ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError) : undefined,
+      liveMcpHarness
+        ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError, !isReadOnly)
+        : undefined,
     ]
       .filter(Boolean)
       .join(" ") || undefined;

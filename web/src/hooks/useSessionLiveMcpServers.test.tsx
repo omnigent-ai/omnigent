@@ -347,4 +347,9 @@ describe("liveMcpStatusNote", () => {
   ])("explains %j (failed read: %s)", (result, failed, note) => {
     expect(liveMcpStatusNote(result, failed)).toBe(note);
   });
+
+  it("does not describe Enable and Disable to a viewer who cannot use them", () => {
+    const result = { live: true, partial: true, can_toggle: true, servers: [] };
+    expect(liveMcpStatusNote(result, false, false)).toBeUndefined();
+  });
 });
