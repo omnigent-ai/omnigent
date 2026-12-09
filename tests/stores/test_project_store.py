@@ -14,12 +14,15 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
+import omnigent.factory.ticket_store as ticket_store_module
+import omnigent.stores.project_store.sqlalchemy_store as project_store_module
 from omnigent.db.db_models import (
     SqlProject,
     SqlProjectShare,
     SqlProjectTicketCounter,
 )
 from omnigent.db.query_context import current_query_name
+from omnigent.db.utils import create_small_pool_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
@@ -391,6 +394,46 @@ def test_ticket_number_readiness_backs_off_between_creates_and_caches_success(
     assert calls == 2
 
 
+def test_ticket_number_readiness_finishes_before_create_transaction(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=0.1)
+    monkeypatch.setattr(
+        project_store_module, "get_or_create_engine", lambda *_args, **_kwargs: engine
+    )
+    monkeypatch.setattr(
+        ticket_store_module, "get_or_create_engine", lambda *_args, **_kwargs: engine
+    )
+    try:
+        projects = SqlAlchemyProjectStore(db_uri)
+        project_id = _uid("number-readiness-single-connection")
+        projects.create(project_id, "Single connection", "owner@example.test")
+        tickets = SqlAlchemyProjectTicketStore(
+            db_uri,
+            ticket_numbers_ready=projects.ticket_numbers_ready,
+        )
+        actor = EventActor(user_id="owner@example.test")
+
+        first = tickets.create_ticket(
+            project_id,
+            title="First",
+            description="",
+            stage_id="open",
+            actor=actor,
+        )
+        second = tickets.create_ticket(
+            project_id,
+            title="Second",
+            description="",
+            stage_id="open",
+            actor=actor,
+        )
+
+        assert (first.number, second.number) == (1, 2)
+    finally:
+        engine.dispose()
+
+
 def test_ticket_number_schema_probe_has_a_stable_query_name(store: SqlAlchemyProjectStore) -> None:
     query_names: list[str | None] = []
 
@@ -490,20 +533,29 @@ def test_ticket_number_readiness_rejects_nonunique_number_index(
             number_index.create(connection, checkfirst=True)
 
 
-def test_ticket_number_readiness_rejects_an_invisible_mysql_index(
+def test_ticket_number_readiness_rejects_an_invisible_index(
     store: SqlAlchemyProjectStore,
 ) -> None:
-    if store._engine.dialect.name != "mysql":
-        pytest.skip("MySQL index-visibility contract")
+    dialect = store._engine.dialect.name
+    if dialect not in ("cockroachdb", "mysql"):
+        pytest.skip("server index-visibility contract")
     assert _ticket_number_schema_ready(store._engine)
     index = "uq_project_tickets_number"
-    with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-        connection.exec_driver_sql(f"ALTER TABLE project_tickets ALTER INDEX {index} INVISIBLE")
+
+    def set_visible(visible: bool) -> None:
+        state = "VISIBLE" if visible else "INVISIBLE"
+        statement = f"ALTER TABLE project_tickets ALTER INDEX {index} {state}"
+        if dialect == "cockroachdb":
+            state = "VISIBLE" if visible else "NOT VISIBLE"
+            statement = f"ALTER INDEX project_tickets@{index} {state}"
+        with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql(statement)
+
+    set_visible(False)
     try:
         assert not _ticket_number_schema_ready(store._engine)
     finally:
-        with store._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-            connection.exec_driver_sql(f"ALTER TABLE project_tickets ALTER INDEX {index} VISIBLE")
+        set_visible(True)
     assert _ticket_number_schema_ready(store._engine)
 
 

@@ -187,6 +187,24 @@ def _mysql_number_index_ready(bind: SchemaBind) -> bool:
     return visible == "YES"
 
 
+def _cockroach_number_index_ready(bind: SchemaBind) -> bool:
+    def read(connection: Connection) -> bool | None:
+        return connection.scalar(
+            text(
+                "SELECT visible FROM [SHOW INDEXES FROM project_tickets] "
+                "WHERE index_name = :name LIMIT 1"
+            ),
+            {"name": _TICKET_NUMBER_INDEX},
+        )
+
+    if isinstance(bind, Engine):
+        with bind.connect() as connection:
+            visible = read(connection)
+    else:
+        visible = read(bind)
+    return visible is True
+
+
 def _ticket_number_schema_ready(bind: SchemaBind, *, raise_on_sql_error: bool = False) -> bool:
     """Return whether every additive ticket-number object is usable."""
     with query_name_scope("omnigent.project_store.inspect_ticket_number_schema"):
@@ -245,6 +263,8 @@ def _ticket_number_schema_ready_named(
         ) != (_TICKET_NUMBER_INDEX_COLUMNS, True, False, False):
             return False
         if bind.dialect.name == "mysql" and not _mysql_number_index_ready(bind):
+            return False
+        if bind.dialect.name == "cockroachdb" and not _cockroach_number_index_ready(bind):
             return False
         if bind.dialect.name == "postgresql" and not _postgres_number_index_ready(bind):
             return False

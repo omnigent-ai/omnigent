@@ -847,6 +847,7 @@ class SqlAlchemyProjectTicketStore:
         checked_labels = _labels(labels)
         packed_related = _pack_related(related_ids)
         _check_actor(actor, self._session_ids)
+        numbers_ready = self._ticket_numbers_ready()
 
         # Rows are built per attempt: a retried transaction must add fresh objects.
         def write(session: Session) -> Ticket:
@@ -856,7 +857,6 @@ class SqlAlchemyProjectTicketStore:
             stage, recorded = (
                 choose_stage(project) if choose_stage is not None else (stage_id or "", {})
             )
-            numbers_ready = self._ticket_numbers_ready()
             number = (
                 next(
                     iter(
@@ -932,8 +932,13 @@ class SqlAlchemyProjectTicketStore:
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
+        numbers_ready = self._ticket_numbers_ready()
         with self._session("select_ticket") as session:
-            row = _ticket_row(session, key, include_number=self._ticket_numbers_ready())
+            row = _ticket_row(
+                session,
+                key,
+                include_number=numbers_ready,
+            )
             return _ticket(row) if row is not None else None
 
     def get_ticket_by_number(self, project_id: str, number: int) -> Ticket | None:
@@ -1362,6 +1367,7 @@ class SqlAlchemyProjectTicketStore:
         ]
         rows: list[SqlProjectTicket] = []
         names: dict[str, str | EnvelopeDecodeError] = {}
+        numbers_ready = self._ticket_numbers_ready()
         with self._session("list_filtered_tickets") as session:
             keys = session.execute(union_all(*ranges) if len(ranges) > 1 else ranges[0])
             newest = sorted({(created_at, ticket_id) for created_at, ticket_id in keys})
@@ -1370,7 +1376,7 @@ class SqlAlchemyProjectTicketStore:
             # A row may change after its key was read, where statements don't share one
             # snapshot; only rows still in the listing are returned.
             by_id = _hinted(
-                _ticket_select(include_number=self._ticket_numbers_ready()).where(
+                _ticket_select(include_number=numbers_ready).where(
                     *_project_scope(project_id),
                     SqlProjectTicket.id.in_(chosen),
                     _matches(lane),
@@ -1531,12 +1537,13 @@ class SqlAlchemyProjectTicketStore:
             changes["labels"] = _labels(labels)
         if related_ids is not None:
             changes["related_ids"] = _pack_related(related_ids)
+        numbers_ready = self._ticket_numbers_ready()
 
         def write(session: Session) -> Ticket | None:
             row = _ticket_row(
                 session,
                 key,
-                include_number=self._ticket_numbers_ready(),
+                include_number=numbers_ready,
                 with_for_update=True,
             )
             if row is None:
@@ -1594,6 +1601,7 @@ class SqlAlchemyProjectTicketStore:
         _check_actor(actor, self._session_ids)
         if latest_kind is not None:
             _check_kinds([latest_kind])
+        numbers_ready = self._ticket_numbers_ready()
 
         def write(session: Session) -> tuple[Ticket, list[TicketEvent]] | None:
             project = _lock_project(session, key[1]) if lock_project else None
@@ -1602,7 +1610,7 @@ class SqlAlchemyProjectTicketStore:
             row = _ticket_row(
                 session,
                 key,
-                include_number=self._ticket_numbers_ready(),
+                include_number=numbers_ready,
                 with_for_update=True,
             )
             if row is None:
