@@ -274,6 +274,7 @@ import {
   liveMcpStatusNote,
   useReconnectLiveMcpServer,
   useSessionLiveMcpServers,
+  useSetLiveMcpServerEnabled,
 } from "@/hooks/useSessionLiveMcpServers";
 import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry";
 import {
@@ -2906,15 +2907,19 @@ function ComposerImpl(
           : hostMcpQuery.isError
             ? "Couldn’t load MCP servers from this session’s host."
             : sdkAgentStatus;
-  // claude-sdk's CLI reports the connections it holds; other harnesses can't be asked.
+  // claude-sdk's CLI reports the connections it holds, and claude-native the servers it
+  // disabled; other harnesses can't be asked.
+  const liveMcpHarness = sessionHarness === "claude-sdk" || sessionHarness === "claude-native";
   const liveMcpQuery = useSessionLiveMcpServers(
     composerSessionId,
-    mcpPanelRequested && sessionHarness === "claude-sdk",
+    mcpPanelRequested && liveMcpHarness,
   );
   // A failed refetch keeps the last data; showing it would present old state as live.
-  const liveMcp =
-    !liveMcpQuery.isError && liveMcpQuery.data?.live ? liveMcpQuery.data.servers : undefined;
+  const liveMcpAnswer = !liveMcpQuery.isError && liveMcpQuery.data?.live ? liveMcpQuery.data : null;
+  const liveMcp = liveMcpAnswer?.servers;
+  const liveMcpPartial = liveMcpAnswer?.partial === true;
   const liveMcpReconnect = useReconnectLiveMcpServer(composerSessionId);
+  const liveMcpToggle = useSetLiveMcpServerEnabled(composerSessionId);
   const mcpSettingsHarness = nativeMcpHarness
     ? sessionHarness
     : hostMcpHarness && INVENTORY_HARNESS_IDS[hostMcpHarness];
@@ -4106,18 +4111,24 @@ function ComposerImpl(
       hasRegistryServers && registryCatalog.error
         ? "Couldn’t check MCP service connections."
         : undefined,
-      sessionHarness === "claude-sdk"
-        ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError)
+      liveMcpHarness
+        ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError, !isReadOnly)
         : undefined,
     ]
       .filter(Boolean)
       .join(" ") || undefined;
   const mcpServers = useMemo(() => {
     const liveByName = new Map((liveMcp ?? []).map((server) => [server.name, server]));
-    const takeLive = (liveName: string) => {
+    const takeLive = (liveName: string, hostEnabled?: boolean | null) => {
       const live = liveByName.get(liveName);
-      // An answer that omits a server means the session did not load it.
-      if (live === undefined) return liveMcp ? { live: { status: "not-loaded" } } : {};
+      if (live === undefined) {
+        if (!liveMcp) return {};
+        // A partial answer omits servers it hasn't seen; those are on unless Settings kept them off.
+        if (liveMcpPartial && hostEnabled !== false)
+          return { live: { status: "enabled" }, liveName };
+        // A full answer that omits a server means the session did not load it.
+        return { live: { status: "not-loaded" } };
+      }
       liveByName.delete(liveName);
       return liveMcpRowFields(live);
     };
@@ -4144,7 +4155,7 @@ function ComposerImpl(
           signIn: HOST_SIGN_IN_URL_RE.test(server.sign_in_url ?? "")
             ? { kind: "url", url: server.sign_in_url! }
             : undefined,
-          ...takeLive(liveMcpNameForHostServer(server)),
+          ...takeLive(liveMcpNameForHostServer(server), server.enabled),
         },
       ]),
     );
@@ -4201,6 +4212,7 @@ function ComposerImpl(
     registryCatalog.services,
     selectedAgent?.mcp_servers,
     liveMcp,
+    liveMcpPartial,
   ]);
 
   const slashCompletionCommands = mcpPanelRequested
@@ -4243,10 +4255,17 @@ function ComposerImpl(
   // Clear on both edges: a popup that rejects after the panel closes would
   // otherwise greet the next open with a stale message.
   const { clearError: clearLiveMcpReconnectError } = liveMcpReconnect;
+  const { clearError: clearLiveMcpToggleError } = liveMcpToggle;
   useEffect(() => {
     clearRegistrySignInError();
     clearLiveMcpReconnectError();
-  }, [showMcpServers, clearRegistrySignInError, clearLiveMcpReconnectError]);
+    clearLiveMcpToggleError();
+  }, [
+    showMcpServers,
+    clearRegistrySignInError,
+    clearLiveMcpReconnectError,
+    clearLiveMcpToggleError,
+  ]);
 
   // Mobile reserves the overlay height in the transcript's trailing padding.
   const composerFormRef = useRef<HTMLFormElement>(null);
@@ -5301,6 +5320,11 @@ function ComposerImpl(
                   onMcpReconnect={isReadOnly ? undefined : liveMcpReconnect.reconnect}
                   mcpReconnectingName={liveMcpReconnect.reconnectingName}
                   mcpReconnectError={liveMcpReconnect.error}
+                  onMcpSetEnabled={
+                    isReadOnly || !liveMcpAnswer?.can_toggle ? undefined : liveMcpToggle.setEnabled
+                  }
+                  mcpToggling={liveMcpToggle.pending}
+                  mcpToggleError={liveMcpToggle.error}
                 />
               )}
               {/* Context usage — the ring's tray, in the slash menu's slot when that is closed. */}

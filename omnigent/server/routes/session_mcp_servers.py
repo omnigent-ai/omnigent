@@ -43,6 +43,7 @@ from omnigent.server.schemas import (
     ReconnectLiveMCPServerRequest,
     SessionAgentChangedEvent,
     SessionLiveMCPServers,
+    SetLiveMCPServerEnabledRequest,
     UpsertMCPServerRequest,
 )
 from omnigent.spec import AgentSpec, extract_safe
@@ -61,7 +62,7 @@ _logger = logging.getLogger(__name__)
 _LIVE_MCP_STATUS_TIMEOUT_S = 20.0
 _LIVE_MCP_RECONNECT_TIMEOUT_S = 70.0
 _HARNESS_NOT_RUNNING_MESSAGE = (
-    "This session's agent isn't running yet. Send a message to start it, then reconnect."
+    "This session's agent isn't running yet. Send a message to start it, then try again."
 )
 _HARNESS_BUSY_MESSAGE = "The session's agent did not answer in time. Try again in a moment."
 
@@ -255,40 +256,38 @@ def create_session_mcp_servers_router(
         """
         await _authorize(request, session_id, LEVEL_EDIT)
         add_audit_attrs(server_name=body.name)
-        try:
-            response = await _live_mcp_runner_request(
-                runner_router,
-                session_id,
-                "POST",
-                "live-mcp-servers/reconnect",
-                json={"name": body.name},
-                timeout=_LIVE_MCP_RECONNECT_TIMEOUT_S,
-            )
-        except httpx.TimeoutException as exc:
-            raise OmnigentError(_HARNESS_BUSY_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
-        except (httpx.HTTPError, ConnectionError) as exc:
-            raise OmnigentError(
-                "Could not reach the session's host.", code=ErrorCode.RUNNER_UNAVAILABLE
-            ) from exc
-        if response is None or response.status_code == status.HTTP_409_CONFLICT:
-            raise OmnigentError(_HARNESS_NOT_RUNNING_MESSAGE, code=ErrorCode.CONFLICT)
-        if response.status_code == status.HTTP_404_NOT_FOUND:
-            if _runner_error_code(response) == "mcp_server_unknown":
-                raise OmnigentError(
-                    f"This session's agent has no MCP server named {body.name!r}.",
-                    code=ErrorCode.NOT_FOUND,
-                )
-            raise OmnigentError(
-                "This session's agent can't reconnect MCP servers.", code=ErrorCode.NOT_FOUND
-            )
-        if response.status_code == status.HTTP_504_GATEWAY_TIMEOUT:
-            raise OmnigentError(_HARNESS_BUSY_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE)
-        if response.is_error:
-            raise OmnigentError(
-                _runner_error_detail(response) or "The session's agent could not reconnect.",
-                code=ErrorCode.RUNNER_UNAVAILABLE,
-            )
-        return _live_mcp_servers_from_runner(response)
+        return await _live_mcp_action(
+            runner_router,
+            session_id,
+            "live-mcp-servers/reconnect",
+            {"name": body.name},
+            server_name=body.name,
+            unsupported="This session's agent can't reconnect MCP servers.",
+            failed="The session's agent could not reconnect.",
+        )
+
+    @router.post("/sessions/{session_id}/live-mcp-servers/enabled")
+    async def set_live_mcp_server_enabled(
+        request: Request,
+        session_id: str,
+        body: SetLiveMCPServerEnabledRequest,
+    ) -> SessionLiveMCPServers:
+        """Enable or disable one MCP server in the session's running harness.
+
+        claude-native runs Claude Code's own ``/mcp enable|disable``, which saves
+        the choice for the session's project folder.
+        """
+        await _authorize(request, session_id, LEVEL_EDIT)
+        add_audit_attrs(server_name=body.name)
+        return await _live_mcp_action(
+            runner_router,
+            session_id,
+            "live-mcp-servers/enabled",
+            {"name": body.name, "enabled": body.enabled},
+            server_name=body.name,
+            unsupported="This session's agent can't enable or disable MCP servers.",
+            failed=f"The session's agent could not {'enable' if body.enabled else 'disable'} it.",
+        )
 
     @router.post("/sessions/{session_id}/agent/mcp-servers")
     async def create_mcp_server(
@@ -673,6 +672,59 @@ def _runner_error_detail(response: httpx.Response) -> str | None:
     return detail if isinstance(detail, str) and detail.strip() else None
 
 
+async def _live_mcp_action(
+    runner_router: RunnerRouter | None,
+    session_id: str,
+    path: str,
+    payload: dict[str, Any],
+    *,
+    server_name: str,
+    unsupported: str,
+    failed: str,
+) -> SessionLiveMCPServers:
+    """Send one live-MCP control to the session's runner and translate its answer.
+
+    :raises OmnigentError: The harness is not running or busy, has no such
+        server, cannot do this, or did not answer.
+    """
+    try:
+        response = await _live_mcp_runner_request(
+            runner_router,
+            session_id,
+            "POST",
+            path,
+            json=payload,
+            timeout=_LIVE_MCP_RECONNECT_TIMEOUT_S,
+        )
+    except httpx.TimeoutException as exc:
+        raise OmnigentError(_HARNESS_BUSY_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
+    except (httpx.HTTPError, ConnectionError) as exc:
+        raise OmnigentError(
+            "Could not reach the session's host.", code=ErrorCode.RUNNER_UNAVAILABLE
+        ) from exc
+    if response is not None and _runner_error_code(response) == "harness_busy":
+        raise OmnigentError(
+            _runner_error_detail(response) or "The session's agent is busy. Try again soon.",
+            code=ErrorCode.CONFLICT,
+        )
+    if response is None or response.status_code == status.HTTP_409_CONFLICT:
+        raise OmnigentError(_HARNESS_NOT_RUNNING_MESSAGE, code=ErrorCode.CONFLICT)
+    if response.status_code == status.HTTP_404_NOT_FOUND:
+        if _runner_error_code(response) == "mcp_server_unknown":
+            raise OmnigentError(
+                f"This session's agent has no MCP server named {server_name!r}.",
+                code=ErrorCode.NOT_FOUND,
+            )
+        raise OmnigentError(unsupported, code=ErrorCode.NOT_FOUND)
+    if response.status_code == status.HTTP_504_GATEWAY_TIMEOUT:
+        raise OmnigentError(_HARNESS_BUSY_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE)
+    if response.is_error:
+        raise OmnigentError(
+            _runner_error_detail(response) or failed, code=ErrorCode.RUNNER_UNAVAILABLE
+        )
+    return _live_mcp_servers_from_runner(response)
+
+
 def _live_mcp_servers_from_runner(response: httpx.Response) -> SessionLiveMCPServers:
     """Translate the runner's ``{running, servers, status_unavailable?, reconnect_error?}``."""
     payload = _runner_error_payload(response)
@@ -697,7 +749,13 @@ def _live_mcp_servers_from_runner(response: httpx.Response) -> SessionLiveMCPSer
             servers.append(LiveMCPServerStatus.model_validate(entry))
         except ValueError:
             _logger.debug("skipping malformed live MCP entry %r", entry)
-    return SessionLiveMCPServers(live=True, servers=servers, reconnect_error=reconnect_error)
+    return SessionLiveMCPServers(
+        live=True,
+        servers=servers,
+        partial=payload.get("partial") is True,
+        can_toggle=payload.get("can_toggle") is True,
+        reconnect_error=reconnect_error,
+    )
 
 
 def _publish_agent_changed(session_id: str, agent: Agent) -> None:

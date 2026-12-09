@@ -467,6 +467,8 @@ async def test_live_mcp_status_maps_each_runner_answer(
             {"name": "plugin:tools:search", "status": "needs-auth", "error": None, "scope": None},
             {"name": "docs", "status": "failed", "error": "connection refused", "scope": "user"},
         ],
+        "partial": False,
+        "can_toggle": False,
         "reconnect_error": None,
     }
     assert [(result["live"], result["reason"], result["detail"]) for result in results[1:]] == [
@@ -575,6 +577,81 @@ async def test_live_mcp_reconnect_maps_each_runner_answer(
 
     for body in ({}, {"name": ""}, {"name": "  "}, {"name": "docs", "extra": 1}):
         invalid = await client.post(url, json=body)
+        assert invalid.status_code in (400, 422), invalid.text
+    assert answers == []
+
+
+async def test_live_mcp_enabled_forwards_the_choice_and_maps_refusals(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Toggling answers the harness's partial snapshot; a busy harness keeps its reason."""
+    answers: list[Any] = []
+    requests: list[tuple[str, str, Any]] = []
+
+    async def runner_request(
+        _router: object, _session_id: str, method: str, path: str, **kwargs: Any
+    ):
+        requests.append((method, path, kwargs.get("json")))
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(mcp_routes, "_live_mcp_runner_request", runner_request)
+    session = await create_test_session(client, name="live-mcp-enabled-agent")
+    url = f"/v1/sessions/{session['id']}/live-mcp-servers/enabled"
+
+    answers.append(
+        httpx.Response(
+            200,
+            json={
+                "running": True,
+                "partial": True,
+                "can_toggle": True,
+                "servers": [{"name": "docs", "status": "disabled"}],
+            },
+        )
+    )
+    disabled = await client.post(url, json={"name": "docs", "enabled": False})
+    assert disabled.status_code == 200, disabled.text
+    body = disabled.json()
+    assert (body["live"], body["partial"], body["can_toggle"]) == (True, True, True)
+    assert body["servers"] == [
+        {"name": "docs", "status": "disabled", "error": None, "scope": None}
+    ]
+    assert requests == [("POST", "live-mcp-servers/enabled", {"name": "docs", "enabled": False})]
+
+    cases: list[tuple[Any, int, str]] = [
+        (
+            httpx.Response(409, json={"error": "harness_busy", "detail": "Claude Code is busy."}),
+            409,
+            "Claude Code is busy.",
+        ),
+        (httpx.Response(409, json={"error": "harness_not_running"}), 409, "isn't running"),
+        (
+            httpx.Response(404, json={"error": "mcp_server_unknown"}),
+            404,
+            "no MCP server named 'docs'",
+        ),
+        # Other harnesses, and runners that predate the route.
+        (httpx.Response(404, json={"error": "unsupported"}), 404, "can't enable or disable"),
+        (httpx.Response(404, json={"detail": "Not Found"}), 404, "can't enable or disable"),
+        (
+            httpx.Response(502, json={"error": "mcp_enable_refused", "detail": "rejected"}),
+            503,
+            "rejected",
+        ),
+        (httpx.Response(504, json={"error": "mcp_enable_timeout"}), 503, "did not answer"),
+    ]
+    for answer, status_code, message in cases:
+        answers.append(answer)
+        response = await client.post(url, json={"name": "docs", "enabled": True})
+        assert response.status_code == status_code, (answer, response.text)
+        assert message in response.text, (answer, response.text)
+
+    for invalid_body in ({"name": "docs"}, {"name": " ", "enabled": True}, {"enabled": True}):
+        invalid = await client.post(url, json=invalid_body)
         assert invalid.status_code in (400, 422), invalid.text
     assert answers == []
 

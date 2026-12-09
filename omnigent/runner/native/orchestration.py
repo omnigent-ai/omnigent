@@ -10669,6 +10669,18 @@ async def _auto_create_claude_terminal(
         if cancelled is not None:
             raise cancelled from seed_error
         raise
+    try:
+        from omnigent.harnesses.claude_native.mcp_controls import record_mcp_launch_context
+
+        record_mcp_launch_context(bridge_dir, cwd=launch_cwd, env=launch_env)
+    except OSError:
+        # Only the /mcp panel's enable/disable state depends on it.
+        _logger.warning(
+            "Could not record Claude's MCP launch context: session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
     _logger.info(
         "Claude terminal tmux launch requested: session=%s command=%s args_count=%d "
         "env_keys=%s cwd=%s scrollback=%d",

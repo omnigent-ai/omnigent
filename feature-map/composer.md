@@ -295,7 +295,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   account needs no sign-in offers **Reconnect**, which shows reconnecting,
   then the refreshed state or the reconnect error. Before the first turn the
   panel says live status appears once the agent is running. Read-only viewers
-  see the state without Reconnect. **Go to Settings** keeps the session's host
+  see the state without Reconnect. A claude-native session with a live Claude
+  Code pane shows each server as enabled or disabled in this session (not
+  loaded when Omnigent's Settings turned it off); **Disable**/**Enable** and
+  **Reconnect** type Claude Code's own `/mcp disable|enable|reconnect <name>`
+  into the pane and show the result. Enable and Disable are saved for the
+  session's project folder, as in Claude Code. They refuse, typing nothing,
+  while a turn runs or a prompt waits, and never start a stopped pane.
+  **Go to Settings** keeps the session's host
   selected even when it is a sandbox host the host picker otherwise hides.
   While the host has an enterprise `managed-mcp.json`, Claude rows are only the
   servers that file pins (no user or plugin rows), and Claude sessions reach

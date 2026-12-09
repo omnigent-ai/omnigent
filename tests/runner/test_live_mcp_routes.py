@@ -124,3 +124,310 @@ async def test_live_mcp_routes_report_harness_transport_failures(
         response = await _call(manager, method, path, **kwargs)
         assert response.status_code == status_code
         assert response.json()["error"] == code
+
+
+class _Pane:
+    def __init__(self, alive: bool) -> None:
+        self.alive = alive
+
+    async def is_alive(self) -> bool:
+        return self.alive
+
+
+class _TerminalRegistry:
+    def __init__(self, pane: _Pane | None) -> None:
+        self.pane = pane
+        self.lookups: list[tuple[str, str, str]] = []
+
+    def get(self, session_id: str, name: str, role: str) -> _Pane | None:
+        self.lookups.append((session_id, name, role))
+        return self.pane
+
+
+class _ClaudeCode:
+    """Stands in for the pane's Claude Code: records typed commands and saved choices."""
+
+    def __init__(self, replies: dict[str, str | BaseException | None]) -> None:
+        self.replies = replies
+        self.disabled: set[str] | None = set()
+        # Commands whose choice is saved without a recorded reply, as mid-turn.
+        self.applied_silently: set[str] = set()
+        self.typed: list[str] = []
+
+    def run(self, bridge_dir: Any, action: str, name: str, **_kwargs: Any) -> Any:
+        from omnigent.harnesses.claude_native.mcp_controls import (
+            McpCommandReply,
+            McpCommandUnconfirmed,
+        )
+
+        self.typed.append(f"/mcp {action} {name}")
+        reply = self.replies.get(f"{action} {name}")
+        if isinstance(reply, BaseException):
+            raise reply
+        if action != "reconnect" and self.disabled is not None and reply is not None:
+            if "disabled" in reply:
+                self.disabled.add(name)
+            elif "enabled" in reply:
+                self.disabled.discard(name)
+        if reply is None:
+            if f"{action} {name}" in self.applied_silently and self.disabled is not None:
+                (self.disabled.add if action == "disable" else self.disabled.discard)(name)
+            raise McpCommandUnconfirmed("no reply")
+        return McpCommandReply(reply)
+
+    def read_disabled(self, _bridge_dir: Any) -> frozenset[str] | None:
+        return None if self.disabled is None else frozenset(self.disabled)
+
+
+def _claude_native_controls(
+    monkeypatch: pytest.MonkeyPatch,
+    claude: _ClaudeCode,
+    *,
+    pane: _Pane | None,
+    pane_status: dict[str, str] | None = None,
+    harness: str = "claude-native",
+) -> tuple[Any, _TerminalRegistry]:
+    from types import SimpleNamespace
+
+    from omnigent.runner import claude_native_mcp_controls as controls_module
+
+    async def bridge_id(**_kwargs: Any) -> str:
+        return "bridge-a"
+
+    monkeypatch.setattr(controls_module, "_claude_native_bridge_id_for_session", bridge_id)
+    monkeypatch.setattr(
+        controls_module, "_readvertise_live_claude_tmux_target", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(controls_module, "run_mcp_command", claude.run)
+    monkeypatch.setattr(controls_module, "read_disabled_mcp_servers", claude.read_disabled)
+    registry = _TerminalRegistry(pane)
+    controls = controls_module.ClaudeNativeMcpControls(
+        session_harness_name=lambda _session: harness,
+        native_pane_status=pane_status if pane_status is not None else {},
+        resource_registry=SimpleNamespace(terminal_registry=registry),  # type: ignore[arg-type]
+        server_client=None,  # type: ignore[arg-type]
+    )
+    return controls, registry
+
+
+async def _call_native(controls: Any, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    app = FastAPI()
+    # A claude-native session never reaches the harness process manager.
+    register_live_mcp_routes(app, process_manager=_ProcessManager(), claude_native=controls)  # type: ignore[arg-type]
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        return await client.request(method, path, **kwargs)
+
+
+ENABLED = f"{STATUS}/enabled"
+
+
+async def test_claude_native_disable_and_enable_run_claude_codes_own_mcp_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude = _ClaudeCode(
+        {
+            "disable docs": 'MCP server "docs" disabled',
+            "enable docs": 'MCP server "docs" enabled',
+        }
+    )
+    controls, _registry = _claude_native_controls(monkeypatch, claude, pane=_Pane(alive=True))
+
+    status = await _call_native(controls, "GET", STATUS)
+    assert status.json() == {"running": True, "partial": True, "can_toggle": True, "servers": []}
+
+    disabled = await _call_native(
+        controls, "POST", ENABLED, json={"name": "docs", "enabled": False}
+    )
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["servers"] == [{"name": "docs", "status": "disabled"}]
+    assert (await _call_native(controls, "GET", STATUS)).json()["servers"] == [
+        {"name": "docs", "status": "disabled"}
+    ]
+
+    # The host inventory omits project servers, so a re-enabled one stays listed.
+    enabled = await _call_native(controls, "POST", ENABLED, json={"name": "docs", "enabled": True})
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["servers"] == [{"name": "docs", "status": "enabled"}]
+    assert (await _call_native(controls, "GET", STATUS)).json()["servers"] == [
+        {"name": "docs", "status": "enabled"}
+    ]
+    assert claude.typed == ["/mcp disable docs", "/mcp enable docs"]
+
+
+async def test_claude_native_controls_never_start_or_interrupt_claude(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude = _ClaudeCode({"disable docs": 'MCP server "docs" disabled'})
+    for pane in (None, _Pane(alive=False)):
+        controls, _registry = _claude_native_controls(monkeypatch, claude, pane=pane)
+        status = await _call_native(controls, "GET", STATUS)
+        assert status.json() == {"running": False, "servers": []}
+        for path, body in (
+            (ENABLED, {"name": "docs", "enabled": False}),
+            (RECONNECT, {"name": "docs"}),
+        ):
+            response = await _call_native(controls, "POST", path, json=body)
+            assert (response.status_code, response.json()) == (
+                409,
+                {"error": "harness_not_running"},
+            )
+
+    for busy in ("running", "waiting"):
+        controls, _registry = _claude_native_controls(
+            monkeypatch, claude, pane=_Pane(alive=True), pane_status={SESSION: busy}
+        )
+        response = await _call_native(
+            controls, "POST", ENABLED, json={"name": "docs", "enabled": False}
+        )
+        assert response.status_code == 409
+        assert response.json()["error"] == "harness_busy"
+        assert "idle" in response.json()["detail"]
+    assert claude.typed == []
+
+
+async def test_claude_native_reconnect_reports_claude_codes_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude = _ClaudeCode(
+        {
+            "reconnect docs": "Successfully reconnected to docs",
+            "reconnect search": "search requires authentication. Use /mcp to authenticate.",
+            "reconnect gone": 'MCP server "gone" not found',
+            "reconnect slow": None,
+        }
+    )
+    claude.disabled = {"other"}
+    controls, _registry = _claude_native_controls(monkeypatch, claude, pane=_Pane(alive=True))
+
+    reconnected = await _call_native(controls, "POST", RECONNECT, json={"name": "docs"})
+    assert reconnected.status_code == 200
+    assert "reconnect_error" not in reconnected.json()
+    assert reconnected.json()["servers"] == [
+        {"name": "docs", "status": "enabled"},
+        {"name": "other", "status": "disabled"},
+    ]
+
+    refused = await _call_native(controls, "POST", RECONNECT, json={"name": "search"})
+    assert refused.status_code == 200
+    assert refused.json()["reconnect_error"] == (
+        "search requires authentication. Use /mcp to authenticate."
+    )
+    unknown = await _call_native(controls, "POST", RECONNECT, json={"name": "gone"})
+    assert (unknown.status_code, unknown.json()) == (404, {"error": "mcp_server_unknown"})
+    unconfirmed = await _call_native(controls, "POST", RECONNECT, json={"name": "slow"})
+    assert (unconfirmed.status_code, unconfirmed.json()["error"]) == (504, "mcp_reconnect_timeout")
+
+
+async def test_claude_native_toggle_outcome_is_the_saved_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-turn toggle leaves no transcript reply, so the saved config decides."""
+    claude = _ClaudeCode(
+        {"disable gone": 'MCP server "gone" not found', "disable stuck": "mcp toggle rejected"}
+    )
+    controls, _registry = _claude_native_controls(monkeypatch, claude, pane=_Pane(alive=True))
+
+    claude.disabled = {"quiet"}
+    applied_without_reply = await _call_native(
+        controls, "POST", ENABLED, json={"name": "quiet", "enabled": False}
+    )
+    assert applied_without_reply.status_code == 200
+    assert applied_without_reply.json()["servers"] == [{"name": "quiet", "status": "disabled"}]
+
+    unknown = await _call_native(
+        controls, "POST", ENABLED, json={"name": "gone", "enabled": False}
+    )
+    assert (unknown.status_code, unknown.json()) == (404, {"error": "mcp_server_unknown"})
+    rejected = await _call_native(
+        controls, "POST", ENABLED, json={"name": "stuck", "enabled": False}
+    )
+    assert rejected.status_code == 502
+    assert rejected.json() == {"error": "mcp_disable_refused", "detail": "mcp toggle rejected"}
+    unconfirmed = await _call_native(
+        controls, "POST", ENABLED, json={"name": "silent", "enabled": False}
+    )
+    assert (unconfirmed.status_code, unconfirmed.json()["error"]) == (504, "mcp_disable_timeout")
+
+    # A silent enable is confirmed only for a server seen disabled, never an unknown name.
+    claude.applied_silently = {"enable quiet", "enable ghost"}
+    reenabled = await _call_native(
+        controls, "POST", ENABLED, json={"name": "quiet", "enabled": True}
+    )
+    assert reenabled.status_code == 200, reenabled.text
+    assert reenabled.json()["servers"] == [{"name": "quiet", "status": "enabled"}]
+    ghost = await _call_native(controls, "POST", ENABLED, json={"name": "ghost", "enabled": True})
+    assert (ghost.status_code, ghost.json()["error"]) == (504, "mcp_enable_timeout")
+    assert (await _call_native(controls, "GET", STATUS)).json()["servers"] == [
+        {"name": "quiet", "status": "enabled"}
+    ]
+
+    # An unreadable config still answers, as status the panel cannot show.
+    claude.disabled = None
+    status = await _call_native(controls, "GET", STATUS)
+    assert status.json() == {"running": True, "servers": [], "status_unavailable": True}
+    claude.replies["disable quiet"] = 'MCP server "quiet" disabled'
+    unconfirmed = await _call_native(
+        controls, "POST", ENABLED, json={"name": "quiet", "enabled": False}
+    )
+    assert unconfirmed.status_code == 503
+    assert unconfirmed.json()["error"] == "mcp_disable_unconfirmed"
+    assert "Reopen /mcp" in unconfirmed.json()["detail"]
+
+
+async def test_claude_native_controls_name_what_blocks_the_pane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.claude_native.bridge import ClaudeUserPromptPending
+
+    claude = _ClaudeCode(
+        {
+            "disable docs": ClaudeUserPromptPending("Answer the pending Claude question."),
+            "reconnect docs": RuntimeError("tmux send-keys failed"),
+        }
+    )
+    controls, _registry = _claude_native_controls(monkeypatch, claude, pane=_Pane(alive=True))
+
+    blocked = await _call_native(
+        controls, "POST", ENABLED, json={"name": "docs", "enabled": False}
+    )
+    assert blocked.status_code == 503
+    assert blocked.json() == {
+        "error": "mcp_disable_failed",
+        "detail": "Claude is waiting for an answer to a question or prompt. "
+        "Answer it, then try again.",
+        "waiting_on_person": True,
+    }
+    failed = await _call_native(controls, "POST", RECONNECT, json={"name": "docs"})
+    assert failed.status_code == 503
+    assert failed.json()["error"] == "mcp_reconnect_failed"
+    assert "waiting_on_person" not in failed.json()
+
+
+async def test_enabled_route_is_claude_native_only_and_validates_its_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude = _ClaudeCode({})
+    controls, _registry = _claude_native_controls(
+        monkeypatch, claude, pane=_Pane(alive=True), harness="claude-sdk"
+    )
+    harness = _HarnessClient()
+    app = FastAPI()
+    register_live_mcp_routes(app, process_manager=_ProcessManager(harness), claude_native=controls)  # type: ignore[arg-type]
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        other = await client.post(ENABLED, json={"name": "docs", "enabled": False})
+        assert (other.status_code, other.json()["error"]) == (404, "unsupported")
+        # Other harnesses still reach their own process.
+        assert (await client.get(STATUS)).json() == {"running": True, "servers": []}
+    assert harness.calls == [("GET", f"/v1/sessions/{SESSION}/mcp-status", None)]
+
+    controls, _registry = _claude_native_controls(monkeypatch, claude, pane=_Pane(alive=True))
+    for body in (
+        {"name": "docs"},
+        {"name": " ", "enabled": True},
+        {"name": "docs", "enabled": "no"},
+    ):
+        response = await _call_native(controls, "POST", ENABLED, json=body)
+        assert (response.status_code, response.json()["error"]) == (400, "invalid_request")
+    assert claude.typed == []

@@ -181,7 +181,8 @@ class LiveMCPServerStatus(BaseModel):
     :param name: Server name as the harness reports it, e.g. ``"docs"`` or
         ``"plugin:tools:docs"``.
     :param status: ``"connected"``, ``"failed"``, ``"needs-auth"``,
-        ``"pending"``, or ``"disabled"``; other harness values pass through.
+        ``"pending"``, ``"disabled"``, or ``"enabled"`` (on, connection unknown);
+        other harness values pass through.
     :param error: The harness's reason for a failed connection, or ``None``.
     :param scope: Where the harness loaded the server from, e.g. ``"user"``.
     """
@@ -203,6 +204,11 @@ class SessionLiveMCPServers(BaseModel):
         not answer). ``None`` when ``live`` is true.
     :param detail: Readable explanation for ``"unavailable"``, or ``None``.
     :param servers: The harness's servers; empty unless ``live``.
+    :param partial: ``True`` when ``servers`` lists only some servers, e.g.
+        claude-native's disabled ones and those it has already seen enabled; an
+        omitted server is then enabled with no known connection state, not unloaded.
+    :param can_toggle: ``True`` when the harness can enable and disable servers
+        in place.
     :param reconnect_error: On a reconnect response, the harness's reason the
         reconnect failed, or ``None`` when it succeeded.
     """
@@ -211,6 +217,8 @@ class SessionLiveMCPServers(BaseModel):
     reason: Literal["not_running", "unsupported", "unavailable"] | None = None
     detail: str | None = None
     servers: list[LiveMCPServerStatus] = Field(default_factory=list)
+    partial: bool = False
+    can_toggle: bool = False
     reconnect_error: str | None = None
 
 
@@ -221,6 +229,15 @@ class ReconnectLiveMCPServerRequest(BaseModel):
 
     # A blank name can never match a server, so reject it before asking the runner.
     name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+
+
+class SetLiveMCPServerEnabledRequest(BaseModel):
+    """Body for enabling or disabling one MCP server in a session's running harness."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    enabled: bool
 
 
 class MCPServerPatch(BaseModel):

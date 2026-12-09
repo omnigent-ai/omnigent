@@ -662,10 +662,95 @@ describe("/mcp panel connection state", () => {
     );
   });
 
-  it("offers no Reconnect to a read-only viewer", () => {
-    renderPanel({ mcpServers: [{ name: "wiki", live: { status: "failed" }, liveName: "wiki" }] });
+  it("enables and disables servers the harness can switch, and reconnects enabled ones", () => {
+    const onMcpSetEnabled = vi.fn();
+    const onMcpReconnect = vi.fn();
+    const rows: McpServerRow[] = [
+      { name: "docs", live: { status: "enabled" }, liveName: "docs" },
+      { name: "search", live: { status: "disabled" }, liveName: "plugin:tools:search" },
+      // Turned off in Omnigent's Settings, so the session never loaded it.
+      { name: "mail", live: { status: "not-loaded" } },
+    ];
+    const panel = (extra: Partial<Parameters<typeof SlashCommandMenu>[0]> = {}) => (
+      <MemoryRouter>
+        <SlashCommandMenu
+          {...menuProps}
+          showMcpServers
+          mcpServers={rows}
+          onMcpReconnect={onMcpReconnect}
+          onMcpSetEnabled={onMcpSetEnabled}
+          {...extra}
+        />
+      </MemoryRouter>
+    );
+    const { rerender } = render(panel());
+    expect(screen.getByTestId("mcp-live-status-docs")).toHaveTextContent(
+      "In this session: Enabled",
+    );
+    expect(screen.getByTestId("mcp-live-status-search")).toHaveTextContent(
+      "In this session: Disabled",
+    );
+    expect(screen.getByTestId("mcp-toggle-docs")).toHaveTextContent("Disable");
+    expect(screen.getByTestId("mcp-toggle-search")).toHaveTextContent("Enable");
+    expect(screen.queryByTestId("mcp-toggle-mail")).toBeNull();
+    // A disabled server has nothing to reconnect.
+    expect(
+      screen.getAllByRole("button", { name: "Reconnect" }).map((b) => b.dataset.testid),
+    ).toEqual(["mcp-reconnect-docs"]);
+
+    fireEvent.click(screen.getByTestId("mcp-toggle-docs"));
+    expect(onMcpSetEnabled).toHaveBeenCalledWith("docs", false);
+    fireEvent.click(screen.getByTestId("mcp-toggle-search"));
+    expect(onMcpSetEnabled).toHaveBeenCalledWith("plugin:tools:search", true);
+
+    rerender(panel({ mcpToggling: { name: "docs", enabled: false } }));
+    expect(screen.getByRole("button", { name: "Disabling…" })).toBeDisabled();
+    expect(screen.getByTestId("mcp-toggle-search")).toBeDisabled();
+    expect(screen.getByTestId("mcp-reconnect-docs")).toBeDisabled();
+
+    rerender(
+      panel({
+        mcpToggleError: {
+          name: "plugin:tools:search",
+          enabled: true,
+          message: "Wait until it is idle.",
+        },
+      }),
+    );
+    expect(
+      within(screen.getByTestId("mcp-server-row-search")).getByRole("alert"),
+    ).toHaveTextContent("Enable failed: Wait until it is idle.");
+    expect(within(screen.getByTestId("mcp-server-row-docs")).queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("mcp-toggle-error")).toBeNull();
+
+    // An enable that failed but applied late leaves no stale error on the enabled row.
+    rerender(panel({ mcpToggleError: { name: "docs", enabled: true, message: "Timed out." } }));
+    expect(within(screen.getByTestId("mcp-server-row-docs")).queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("mcp-toggle-error")).toBeNull();
+
+    // A refusal that leaves the session without live rows still shows for the panel.
+    rerender(
+      panel({
+        mcpServers: [],
+        mcpToggleError: { name: "docs", enabled: false, message: "The agent is not running." },
+      }),
+    );
+    expect(screen.getByTestId("mcp-toggle-error")).toHaveTextContent(
+      "Disabling docs failed: The agent is not running.",
+    );
+    expect(screen.queryByText("No MCP servers enabled for this session.")).toBeNull();
+  });
+
+  it("offers no Reconnect or Disable to a read-only viewer", () => {
+    renderPanel({
+      mcpServers: [
+        { name: "wiki", live: { status: "failed" }, liveName: "wiki" },
+        { name: "docs", live: { status: "enabled" }, liveName: "docs" },
+      ],
+    });
     expect(screen.getByTestId("mcp-live-status-wiki")).toHaveTextContent("Failed");
     expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Disable" })).toBeNull();
   });
 });
 

@@ -363,13 +363,13 @@ async def test_bundle_replacement_requires_owner(
 
 
 @pytest.mark.parametrize("level", _LEVELS)
-async def test_live_mcp_reads_need_read_and_reconnects_need_edit(
+async def test_live_mcp_reads_need_read_and_controls_need_edit(
     client: httpx.AsyncClient,
     db_uri: str,
     level: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Readers may see live MCP status; reconnecting a running harness needs edit access."""
+    """Readers may see live MCP status; reconnecting or toggling a server needs edit access."""
     from omnigent.server.routes import session_mcp_servers
 
     forwarded: list[str] = []
@@ -386,6 +386,10 @@ async def test_live_mcp_reads_need_read_and_reconnects_need_edit(
     assert status.status_code == 200, status.text
     reconnect = await client.post(f"{url}/reconnect", headers=headers, json={"name": "service"})
     assert reconnect.status_code == (403 if level == LEVEL_READ else 200), reconnect.text
-    assert forwarded == (["GET"] if level == LEVEL_READ else ["GET", "POST"])
+    toggle = await client.post(
+        f"{url}/enabled", headers=headers, json={"name": "service", "enabled": False}
+    )
+    assert toggle.status_code == (403 if level == LEVEL_READ else 200), toggle.text
+    assert forwarded == (["GET"] if level == LEVEL_READ else ["GET", "POST", "POST"])
     outsider = await client.get(url, headers={"X-Forwarded-Email": "outsider@example.com"})
     assert outsider.status_code in (403, 404), outsider.text
