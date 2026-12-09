@@ -915,17 +915,21 @@ Omitting it enables automations.
 
 The routes that pause and delete a task are behind the gate too, so the shared
 fire path, which both schedulers use, also checks the gate as each run starts. In
-the built-in executor it runs as the owner, inside `fire_identity` and the owner's
-account scope, before any session is created. A callable that reads the caller
-from a request must therefore also work in that scope.
+the built-in executor it runs as the owner, inside `fire_identity` when one is
+given and the owner's account and host scope, before any session is created. The
+legacy scheduler runs it in the owner's account and host scope only; any request
+there is a copy of the owner's call that set up the run, or none after a restart.
+A callable that reads the caller from a request must therefore also work in those
+scopes.
 
-While the gate is off for the owner, each run of an automation or reminder is
-recorded as `skipped` (`automations_disabled`), whether it is a scheduled
-occurrence, a queued one, a retry or a Run now request. The task keeps its state,
-and its later occurrences run once the gate is on for its owner again. A skipped
-occurrence is not repeated, so a one-time task completed by its claim stays
-completed. Agent timers, proactive tasks and Factory managers have their own gates
-and are not checked. A custom `on_fire` must check the gate itself.
+While the gate is off for the owner, a run of an automation or reminder that gets
+as far as the check is recorded as `skipped` (`automations_disabled`), whether it
+is a scheduled occurrence, a queued one, a retry or a Run now request. The task
+keeps its state, and its later occurrences run once the gate is on for its owner
+again. A skipped occurrence is not repeated, so a one-time task completed by its
+claim stays completed. Agent timers, proactive tasks and Factory managers have
+their own gates and are not checked. A custom `on_fire` must check the gate
+itself.
 
 ## Sub-hour schedule rollout
 

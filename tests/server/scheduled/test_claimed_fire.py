@@ -1375,6 +1375,25 @@ async def test_a_run_starts_only_while_automations_are_on_for_its_owner(
     assert store.get(claimed.task.id).state == "active"
 
 
+def test_a_factory_manager_is_not_checked_against_the_automations_gate(store) -> None:
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_trigger import factory_target
+
+    prompt = manager_configuration(uuid.uuid4().hex, uuid.uuid4().hex, "C0EXAMPLE")["prompt"]
+    task = _claim(store, prompt=prompt).task
+    assert factory_target(task.prompt) is not None
+    consulted: list[bool] = []
+
+    def automations_gate() -> bool:
+        consulted.append(True)
+        return False
+
+    deps = _deps(store, app_state=SimpleNamespace(automations=automations_gate))
+    # Factory managers have their own gate.
+    assert fire_mod._automations_off_for_owner(deps, task) is False
+    assert consulted == []
+
+
 async def test_owner_identity_failure_of_a_one_time_task_promises_no_retry(store) -> None:
     claimed = _claim(store, one_time=True)
     executor = ClaimedRunExecutor(
