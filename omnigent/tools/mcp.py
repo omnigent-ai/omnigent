@@ -67,11 +67,10 @@ _UNINHERITED_PARENT_ENV_VARS = frozenset({"DATABRICKS_CONFIG_PROFILE"})
 
 def _inherited_stdio_env() -> dict[str, str]:
     """
-    Return the runner env that a stdio MCP server with its own ``env`` starts from.
+    Copy the runner env for a stdio MCP server that declares its own ``env``.
 
-    Drops the runner-auth secrets and :data:`_UNINHERITED_PARENT_ENV_VARS`, so
-    such a server sees no more of the runner's identity than one that declares
-    no ``env`` and gets the MCP SDK's default allowlist.
+    Drops the runner-auth secrets and :data:`_UNINHERITED_PARENT_ENV_VARS`;
+    every other parent variable is kept.
 
     :returns: A copy of ``os.environ`` without those variables, e.g. with
         ``PATH`` and ``HOME`` but no ``DATABRICKS_CONFIG_PROFILE``.
@@ -1362,11 +1361,8 @@ class McpServerConnection:
             command=self.config.command,
             args=list(self.config.args),
             cwd=self.cwd,
-            # ``env=None`` inherits the SDK's ``get_default_environment``
-            # allowlist (no runner-auth secret). The ``config.env`` branch
-            # overlays author-declared vars (e.g. ``GITHUB_TOKEN``) on the
-            # parent env minus the runner's identity: an MCP server command
-            # is spec-author code.
+            # ``env=None`` gets the MCP SDK's default allowlist. A declared ``env`` is
+            # overlaid on the parent env minus the runner's identity (spec-author code).
             env=(_inherited_stdio_env() | self.config.env) if self.config.env else None,
         )
         read_stream, write_stream = await stack.enter_async_context(stdio_client(params))

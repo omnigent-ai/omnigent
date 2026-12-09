@@ -8943,6 +8943,10 @@ async def test_disabled_mcp_settings_launch_hook(
             }
         )
     )
+    if hermetic:
+        user_settings = tmp_path / "claude" / "claude-config" / "settings.json"
+        user_settings.parent.mkdir(parents=True)
+        user_settings.write_text(json.dumps({"env": {"USER_SETTINGS_MARKER": "user-settings"}}))
     if saved:
         set_disabled(ServerKey("claude", "fixture"), True)
     if strict:
@@ -8974,6 +8978,8 @@ async def test_disabled_mcp_settings_launch_hook(
     expected_env = {**os.environ, **options.env}
     assert actual_env.keys() == expected_env.keys()
     assert all(actual_env[key] == value for key, value in expected_env.items())
+    if hermetic:
+        assert actual_env["USER_SETTINGS_MARKER"] == "user-settings"
     assert actual == {
         "executor": "claude-sdk",
         "active_harnesses": active,

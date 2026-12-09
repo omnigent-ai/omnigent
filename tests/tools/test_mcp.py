@@ -2581,68 +2581,32 @@ def test_open_stdio_transport_spawns_unwrapped() -> None:
     assert params.args == ["--flag", "value"]
 
 
-def test_open_stdio_transport_overlays_env_on_parent() -> None:
+@pytest.mark.parametrize(
+    ("declared", "expected_profile"),
+    [
+        ({"GITHUB_TOKEN": "ghp_xyz"}, None),
+        (
+            {"GITHUB_TOKEN": "ghp_xyz", "DATABRICKS_CONFIG_PROFILE": "server-profile"},
+            "server-profile",
+        ),
+    ],
+    ids=["ambient-profile-dropped", "declared-profile-wins"],
+)
+def test_open_stdio_transport_overlays_env_on_parent(
+    declared: dict[str, str], expected_profile: str | None
+) -> None:
     """
     ``config.env`` is overlaid on ``os.environ`` so the spawned
     subprocess inherits ``PATH``, ``HOME``, etc., plus the
-    MCP-specific overrides.
+    MCP-specific overrides, but not the runner's
+    ``DATABRICKS_CONFIG_PROFILE`` unless the server declares one.
 
     What breaks if this fails: an MCP subprocess that needs
     ``GITHUB_TOKEN=ghp_xyz`` but also needs ``PATH`` to resolve
     its own binaries would lose PATH (getting only the caller's
     env overlay) and fail at spawn with "fake-mcp: command not
-    found".
-    """
-
-    config = _make_stdio_config(
-        command="fake-mcp",
-        env={"GITHUB_TOKEN": "ghp_xyz"},
-    )
-    captured: dict[str, Any] = {}
-
-    def _capture_stdio_client(params: Any) -> Any:
-        captured["params"] = params
-        mock_ctx = AsyncMock()
-        mock_ctx.__aenter__ = AsyncMock(return_value=(MagicMock(), MagicMock()))
-        mock_ctx.__aexit__ = AsyncMock(return_value=False)
-        return mock_ctx
-
-    conn = McpServerConnection(config=config)
-
-    with patch("omnigent.tools.mcp.stdio_client", side_effect=_capture_stdio_client):
-        with patch(
-            "omnigent.tools.mcp.ClientSession",
-            return_value=_mock_session(),
-        ):
-            asyncio.run(conn.connect())
-
-    env = captured["params"].env
-    # Config overlay reached the subprocess
-    assert env["GITHUB_TOKEN"] == "ghp_xyz"
-    # Parent env merged — PATH is always in os.environ on any
-    # realistic test runner, so its presence confirms the dict
-    # union didn't wipe the inherited environment.
-    assert "PATH" in env
-
-
-@pytest.mark.parametrize(
-    ("declared", "expected"),
-    [
-        ({"GITHUB_TOKEN": "ghp_xyz"}, None),
-        ({"DATABRICKS_CONFIG_PROFILE": "server-profile"}, "server-profile"),
-    ],
-)
-def test_open_stdio_transport_drops_ambient_databricks_profile(
-    declared: dict[str, str], expected: str | None
-) -> None:
-    """
-    A server with its own ``env`` doesn't inherit the runner's
-    ``DATABRICKS_CONFIG_PROFILE``; a profile it declares still wins.
-
-    What breaks if this fails: the Databricks SDK merges the runner's
-    profile into every client the server builds, so a server that
-    passes its own host and token fails to authenticate whenever the
-    runner's profile belongs to another workspace.
+    found". An inherited runner profile makes the Databricks SDK
+    fail auth for a server that passes its own host and token.
     """
 
     config = _make_stdio_config(command="fake-mcp", env=declared)
@@ -2665,8 +2629,13 @@ def test_open_stdio_transport_drops_ambient_databricks_profile(
         asyncio.run(conn.connect())
 
     env = captured["params"].env
-    assert env.get("DATABRICKS_CONFIG_PROFILE") == expected
+    # Config overlay reached the subprocess
+    assert env["GITHUB_TOKEN"] == "ghp_xyz"
+    # Parent env merged — PATH is always in os.environ on any
+    # realistic test runner, so its presence confirms the dict
+    # union didn't wipe the inherited environment.
     assert "PATH" in env
+    assert env.get("DATABRICKS_CONFIG_PROFILE") == expected_profile
 
 
 def test_open_stdio_transport_empty_env_inherits_fully() -> None:
