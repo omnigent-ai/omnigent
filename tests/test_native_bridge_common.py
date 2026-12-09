@@ -517,17 +517,21 @@ def test_sweep_qualified_and_legacy_ownership_grid(tmp_path: Path) -> None:
     assert {p.name for p in root.iterdir() if p.is_dir() and p.name != ".locks"} == expected
 
 
-@pytest.mark.parametrize("harness", ["claude", "codex", "antigravity", "opencode"])
 @pytest.mark.parametrize(
-    ("record_owner", "rotated", "removed"),
+    ("harness", "record_owner", "rotated", "removed"),
     [
-        ("own", True, True),
-        ("other", True, False),
-        ("other", False, False),
-        (None, True, False),
-        (None, False, True),
-        ("unreadable", False, False),
-    ],
+        (harness, *case)
+        for harness in ("claude", "codex", "antigravity", "opencode")
+        for case in (
+            ("own", True, True),
+            ("other", True, False),
+            ("other", False, False),
+            (None, True, False),
+            (None, False, True),
+            ("unreadable", False, False),
+        )
+    ]
+    + [pytest.param("antigravity", "own-external", True, True, id="antigravity-both-ids")],
 )
 async def test_session_cleanup_ownership_grid(
     tmp_path: Path,
@@ -553,6 +557,9 @@ async def test_session_cleanup_ownership_grid(
             if harness == "claude"
             else {"session_id": record_owner}
         )
+        if record_owner == "own-external":
+            # Antigravity's native conversation ID is not its owning session ID.
+            payload = {"session_id": "own", "conversation_id": "native-conversation"}
         (directory / record).write_text(
             "broken" if record_owner == "unreadable" else json.dumps(payload)
         )

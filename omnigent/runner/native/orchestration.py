@@ -11096,16 +11096,20 @@ async def _delete_native_bridge_dirs(
         (CODEX_NATIVE_BRIDGE_ID_LABEL_KEY, codex_bridge_dir, "state.json", ("session_id",)),
         (OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY, opencode_bridge_dir, "state.json", ("session_id",)),
     )
-    targets = {
-        directory
+    ownership: dict[Path, tuple[str, tuple[str, ...], tuple[Path, ...]]] = {
+        directory: (record, session_keys, (bridge_dir(session_id),))
         for label_key, bridge_dir, record, session_keys in labelled
         for directory in {bridge_dir(labels.get(label_key) or session_id), bridge_dir(session_id)}
+    }
+    targets = {
+        directory
+        for directory, (record, session_keys, own_dirs) in ownership.items()
         if bridge_serves_session(
             directory,
             session_id,
             record=record,
             session_keys=session_keys,
-            own_dirs=(bridge_dir(session_id),),
+            own_dirs=own_dirs,
         )
     }
     other_targets = {
@@ -11118,28 +11122,26 @@ async def _delete_native_bridge_dirs(
         qwen_bridge_dir(session_id),
     }
     targets.update(other_targets)
+    ownership.update(
+        (target, ("state.json", ("active_session_id", "conversation_id", "session_id"), (target,)))
+        for target in other_targets
+    )
     # Cache candidates and deletion retain main's behavior, independently of bridge ownership.
-    cache_targets = {
-        attachment_cache_dir(directory)
-        for label_key, bridge_dir, _, _ in labelled
-        for directory in {bridge_dir(labels.get(label_key) or session_id), bridge_dir(session_id)}
-    }
-    cache_targets.update(attachment_cache_dir(target) for target in other_targets)
+    cache_targets = {attachment_cache_dir(target) for target in ownership}
     for target in targets | cache_targets:
         try:
             if target in cache_targets:
                 shutil.rmtree(target, ignore_errors=False)
                 continue
+            record, session_keys, own_dirs = ownership[target]
             with bridge_dir_preparation_lock(target):
                 # Recheck ownership while excluding bridge preparation and Claude handoff.
                 if not bridge_serves_session(
                     target,
                     session_id,
-                    record="bridge.json"
-                    if target.parent == claude_bridge_dir(session_id).parent
-                    else "state.json",
-                    session_keys=("active_session_id", "conversation_id", "session_id"),
-                    own_dirs=(target,),
+                    record=record,
+                    session_keys=session_keys,
+                    own_dirs=own_dirs,
                 ):
                     continue
                 shutil.rmtree(target, ignore_errors=False)
