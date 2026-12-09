@@ -350,10 +350,9 @@ async def _drive(rig: ManagedReplicas) -> None:
                     ).to_be_visible()
                     await page.screenshot(path=str(evidence / "fork-same-sandbox.png"))
                     await page.get_by_role("option", name="Same sandbox online").click()
+                    previous_url = page.url
                     await page.get_by_test_id("fork-session-submit").click()
-                    await expect(page).not_to_have_url(
-                        re.compile(f"/c/{sibling_id}$"), timeout=30000
-                    )
+                    await expect(page).not_to_have_url(previous_url, timeout=30000)
                     fork_id = page.url.rsplit("/c/", 1)[-1]
                     fork = await _poll(
                         client,

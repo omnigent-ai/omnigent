@@ -1,9 +1,5 @@
 // Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
-import {
-  addNestedSessionDraft,
-  updateNestedSessionDraft,
-  removeNestedSessionDraft,
-} from "@/lib/nestedSessionDrafts";
+import { addNestedSessionDraft, updateNestedSessionDraft } from "@/lib/nestedSessionDrafts";
 import type { Session } from "@/lib/types";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 

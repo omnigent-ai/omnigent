@@ -1,4 +1,4 @@
-"""A worker an agent started names that session on its sidebar card, through archive and delete.
+"""An unnested worker names its creator on its sidebar card, through archive and delete.
 
 A manager session runs the openai-agents harness on a real host. The mock LLM scripts its
 reply, but the runner executes ``sys_session_create(placement="same_host")`` for real, so
@@ -90,6 +90,9 @@ def test_sidebar_card_names_the_creating_session(
         reply = page.get_by_text(_MANAGER_REPLY, exact=True)
         expect(reply).to_be_visible(timeout=_TURN_TIMEOUT_MS)
         worker = _created_session(hosted.client, "Docs worker", manager)
+        hosted.client.patch(
+            f"/v1/sessions/{worker}", json={"nest_source_id": None}
+        ).raise_for_status()
         page.goto(f"{hosted.stack.base_url}/c/{worker}")
 
         # Each state is checked on its own, so one mismatch cannot hide the next.

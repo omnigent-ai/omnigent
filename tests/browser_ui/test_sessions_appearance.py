@@ -196,7 +196,7 @@ def test_custom_order_keeps_the_list_and_commits_on_drop(
 
 @pytest.mark.parametrize("in_project", [False, True], ids=["sessions", "project"])
 @pytest.mark.parametrize("show_harness", [False, True], ids=["titles-only", "harness-icons"])
-def test_family_chevron_keeps_top_level_rows_in_one_column(
+def test_nested_members_leave_top_level_rows_in_one_column(
     page: Page,
     appearance_url: str,
     appearance_features: dict[str, bool],
@@ -204,7 +204,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     in_project: bool,
     show_harness: bool,
 ) -> None:
-    """Top-level rows share one column; the in-row chevron aligns a parent with its members."""
+    """Top-level rows share one column without nested members or collapse controls."""
     project = "Example project"
     if show_harness:
         appearance_features["sidebar_grouping_ui"] = True
@@ -253,7 +253,9 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     plain_before, lead, member, plain_after = (
         page.locator(f"li[data-sidebar-session-id='{row['id']}']") for row in rows
     )
-    expect(member.get_by_role("link")).to_be_visible()
+    expect(member).to_have_count(0)
+    expect(page.get_by_role("button", name="Collapse session family")).to_have_count(0)
+    expect(page.get_by_role("button", name="Expand session family")).to_have_count(0)
 
     def left(locator: Locator) -> float:
         box = locator.bounding_box()
@@ -267,29 +269,10 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
 
     row_column = left(plain_before.get_by_role("link"))
     column = content_left(plain_before, "Plain before")
-    family_column = content_left(member, "Member")
     assert left(lead.get_by_role("link")) == row_column
-    assert content_left(lead, "Lead") == family_column
+    assert left(plain_after.get_by_role("link")) == row_column
+    assert content_left(lead, "Lead") == column
     assert content_left(plain_after, "Plain after") == column
-    assert left(member.get_by_role("link")) >= row_column + 16
-    assert family_column >= column + 16
-
-    chevron = lead.get_by_role("button", name="Collapse session family")
-    chevron_box = chevron.bounding_box()
-    assert chevron_box
-    assert chevron_box["x"] >= row_column
-    assert chevron_box["x"] + chevron_box["width"] <= family_column
-    chevron.click()
-    expect(member).to_have_count(0)
-    expand = lead.get_by_role("button", name="Expand session family")
-    expect(expand).to_be_visible()
-    assert content_left(lead, "Lead") == family_column
-    assert content_left(plain_after, "Plain after") == column
-
-    expand.click()
-    expect(member.get_by_role("link")).to_be_visible()
-    assert content_left(lead, "Lead") == family_column
-    assert content_left(member, "Member") == family_column
 
 
 @pytest.fixture

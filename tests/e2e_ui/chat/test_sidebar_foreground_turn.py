@@ -1,4 +1,4 @@
-"""A nested Claude session receives a follow-up while its background shell runs."""
+"""A family representative receives a follow-up while its background shell runs."""
 
 from __future__ import annotations
 
@@ -81,8 +81,8 @@ def test_foreground_turn_with_background_shell(
             f"{marker}: Use Bash with these arguments, then reply Done: {json.dumps(arguments)}"
         )
     try:
-        patch_session(base_url, seeded_session[1], project_id=project["id"])
-        patch_session(base_url, session_id, nest_source_id=seeded_session[1])
+        patch_session(base_url, session_id, project_id=project["id"])
+        patch_session(base_url, seeded_session[1], nest_source_id=session_id)
         expanded = json.dumps([session_id])
         page.add_init_script(
             f"localStorage.setItem('omnigent:expanded-project-sections', '{expanded}')"
