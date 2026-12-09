@@ -7534,7 +7534,8 @@ class _NativeTerminalCheck:
     the store and loads its spec, and a posted message asks at several points.
     The answer depends only on the wrapper label, harness override, agent and
     sub-agent name, so a re-read row with the same values reuses it and a
-    changed one is resolved again.
+    changed one is resolved again. Only a resolved harness is reused: when the
+    lookup finds none (no agent, or a failed read), the next check asks again.
     """
 
     def __init__(self) -> None:
@@ -7549,12 +7550,15 @@ class _NativeTerminalCheck:
         :returns: ``True`` when the session's harness is a native terminal harness.
         """
         wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+        if native_coding_agent_for_wrapper_label(wrapper) is not None:
+            return True
         key = (wrapper, conv.harness_override, conv.agent_id, conv.sub_agent_name)
         if key != self._key:
-            self._native = native_coding_agent_for_wrapper_label(
-                wrapper
-            ) is not None or await asyncio.to_thread(_is_native_terminal_session, conv)
-            self._key = key
+            harness = await asyncio.to_thread(_resolve_harness, conv)
+            native = native_coding_agent_for_harness(harness) is not None
+            if harness is None:
+                return native
+            self._key, self._native = key, native
         return self._native
 
 
