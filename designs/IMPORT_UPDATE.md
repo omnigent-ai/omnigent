@@ -36,80 +36,120 @@ A plain re-import is refused with 409, so a caller can't append without destroyi
 **Non-goals:**
 - Merging histories that diverged.
 - Updating a session that someone continued in Omnigent.
-- Picking up a source transcript that was rewritten rather than appended to.
+- Picking up a source transcript that was rewritten rather than appended to. It is detected and
+  refused (section 4.1).
 
 ## 4. Design
 
 ### 4.1 Record where an import ends
+
+Positions count items in the loader's **untrimmed** list: what it returns with no trimming to the
+last compaction (`--full-history` for Claude; Codex is never trimmed). A trimmed import and a full
+one of the same transcript therefore have the same end.
 
 `_persist_import` already labels an import with `omnigent.import.source` and
 `omnigent.import.external_session_id`. It also writes:
 
 | Label | Value |
 |---|---|
-| `omnigent.import.source_end` | Position in the loader's full item list just past the last imported item. |
+| `omnigent.import.source_end` | Position just past the last source item covered by the import. |
+| `omnigent.import.source_digest` | SHA-256 over the canonical JSON of untrimmed items `[0, source_end)`. |
 | `omnigent.import.last_item_id` | Stored id of the last item the import appended. |
 
-For an import trimmed to its last compaction, the loader also reports where the kept items start.
-`source_end` then counts from the start of the full list, so a trimmed import and a full one line
-up the same way.
+Only the CLI has the untrimmed list, so the loader reports both values alongside the items it
+keeps, and `POST /v1/imports` gains optional `source_end` and `source_digest` fields, which the
+server stores as labels. A request without them gets no labels,
+like an import made before this change (section 6).
+
+The digest makes "append-only" checkable. A loader that switches to another branch, finds history
+inherited from a parent session, or reads a rewritten transcript changes the prefix, so the digest
+no longer matches. A loader change that alters item shapes has the same effect. Those imports are
+reported as rewritten and need `--force`. If that proves common, the digest can cover source record
+ids instead of item JSON.
 
 ### 4.2 Append endpoint
 
-`POST /v1/imports/append`, body `{source, external_session_id, after, items}`.
+`POST /v1/imports/append`, body `{source, external_session_id, after: {source_end, source_digest},
+source_end, source_digest, items}`. `after` is the state the caller read; the top-level pair
+describes the source after these items.
 
-It runs under the same per-source lock as `POST /v1/imports` (`_serialize_source_import`). The
-server:
+The server finds the import with `_find_existing_session` and requires owner access, as `--force`
+does. The rest is one conversation store operation in one database transaction:
 
-1. finds the import with `_find_existing_session`, and requires owner access, as `--force` does;
-2. answers 409 `stale` unless `after` equals `omnigent.import.source_end`, so the caller reloads
-   and retries;
-3. answers 409 `diverged` unless the conversation's latest item is still
+1. take the conversation's row lock (`_lock_conversation`: `SELECT … FOR UPDATE`, or the write lock
+   on SQLite). `append()` takes the same lock for every Omnigent write, so the check below can't
+   race another server replica or a turn added in Omnigent;
+2. answer 409 `stale` unless `after` equals both stored labels, so the caller reloads and retries;
+3. answer 409 `diverged` unless the conversation's latest item is still
    `omnigent.import.last_item_id`, which means it has turns added in Omnigent;
-4. appends the items. A compaction first in the batch is anchored to the stored last item, where
+4. insert the items. A compaction first in the batch is anchored to the stored last item, where
    `_anchor_compactions` would otherwise anchor it to itself;
-5. updates both labels in the same transaction, and returns `{session_id, item_count, source_end}`.
+5. write the three labels, commit, and return `{session_id, item_count, source_end}`.
+
+Any failure rolls back the items and the labels together. `_serialize_source_import` still avoids
+duplicate work within one process, but correctness doesn't depend on it.
 
 ### 4.3 State read
 
-`GET /v1/imports/state?source=&external_session_id=` returns `{session_id, source_end, diverged}`
-for the caller's own import, or 404. This is a separate read so that `POST /v1/imports` keeps its
-current 409 contract.
+`GET /v1/imports/state?source=&external_session_id=` always answers 200 on a server that has
+it:
+- `{session_id: null}` when the caller has no import of that session;
+- `{session_id, source_end, source_digest, diverged}` otherwise, with `source_end` and
+  `source_digest` null for an import that has no labels.
+
+A 404 therefore only means an older server. This is a separate read so that `POST /v1/imports`
+keeps its current 409 contract.
 
 ### 4.4 CLI
 
 `omnigent import --harness <h> --session <id> --update`:
 
-1. loads the transcript as a normal import does, honoring `--full-history`;
-2. reads the state, then posts `items[source_end:]` to the append endpoint;
-3. reports one of:
+1. loads the untrimmed item list, whatever `--full-history` says, since it sends only new items;
+2. reads the state. With `session_id: null`, it imports the session normally;
+3. compares the digest of its own `items[0:source_end]` with the stored one, and stops if they
+   differ;
+4. posts `items[source_end:]` to the append endpoint. If that suffix is too large to send, it is
+   sent in parts (section 5) or, without that, trimmed to its last compaction with the usual note;
+5. reports one of:
    - "Updated: N new item(s)";
    - "Already up to date";
    - "Changed in Omnigent since the import; not updated";
-   - "This server can't update imports" (a 404 on the new routes).
+   - "Rewritten since the import; use --force to import it again";
+   - "This server can't update imports" (a 404 on the state read).
 
 Further rules:
 - `--update` can't be combined with `--force`.
 - With `--last`, each session is updated independently, and the batch summary gains an "Updated"
   count.
-- A session that was never imported is imported normally.
+- A session that was never imported is imported normally, with the new labels.
+- After a 409 `stale`, the CLI reloads and retries once.
 
 ## 5. Large sessions (optional, same primitive)
 
 A deployment can cap request bodies below the server's own limits. Today the CLI then resends the
 session from its last compaction and prints a note. With the append endpoint, it could instead:
 
-1. create the import from a first part;
-2. append the rest in parts, halving the part size after a 413.
+1. create the import from a first part, and append the rest in parts;
+2. keep every part, the first one included, within `MAX_IMPORT_ITEMS` items and the server's
+   session-size cap;
+3. after a 413, halve that part and retry it;
+4. move on only after the server confirms a part, taking `source_end` from its response, so a retry
+   resumes where the server is rather than where the CLI thought it was.
 
-A crash partway leaves a shorter import, and a later `--update` completes it. This is worth doing
-only where such caps are common, so it can ship separately.
+If a single item is still too large on its own:
+- before anything is committed, the CLI falls back to today's behavior: the import from the last
+  compaction, with its note;
+- after a part is committed, it stops and reports the session as partly imported. Every part
+  commits with its labels, so a later `--update` resumes from the last committed part.
+
+This is worth doing only where such caps are common, so it can ship separately.
 
 ## 6. Compatibility
 
 - **Additive:** new labels, a new route, a new read and a new option.
-- **Older servers:** the CLI detects them by a 404 on the new routes.
-- **Imports made before this change** have no `source_end` label. Two options:
+- **Older servers:** the CLI detects them by a 404 on the state read.
+- **Older CLIs** don't send `source_end` and `source_digest`, so their imports get no labels.
+- **Imports without labels** (made before this change, or by an older CLI). Two options:
   - **(a)** Report them as not updatable, and point to `--force`. This is the proposal.
   - **(b)** Align by content. Find the stored latest item in the loader's list. If it matches
     exactly one source item and nothing after it was added in Omnigent, append from there and write
@@ -119,8 +159,8 @@ only where such caps are common, so it can ship separately.
 
 ## 7. Open questions
 
-1. Labels or a column for `source_end` and `last_item_id`? Labels need no migration. A column is
-   easier to query and harder to edit by accident.
+1. Labels or columns for `source_end`, `source_digest` and `last_item_id`? Labels need no
+   migration. Columns are easier to query and harder to edit by accident.
 2. Should `diverged` count every item added after the import, or only user and agent turns?
    For example, should a title change or a compaction made in Omnigent count?
 3. A separate `/imports/append` route, or a `mode` field on `POST /v1/imports`?
@@ -128,18 +168,24 @@ only where such caps are common, so it can ship separately.
 
 ## 8. Tests
 
-- **Server:**
+- **Server** (`tests/server/routes/test_imports.py` and the conversation store tests):
   - append after the recorded end;
   - the `stale` and `diverged` conflicts;
+  - two appends racing with the same `after`: one wins, the other gets `stale`;
+  - an Omnigent turn racing an append: the append gets `diverged`;
+  - a failed insert leaves the items and the labels unchanged;
   - the owner check;
+  - the state read for no import, an import without labels, and a labeled import;
   - a compaction first in an appended batch;
-  - both labels written atomically;
   - `--force` and plain 409 unchanged.
-- **CLI:**
+- **CLI** (`tests/cli/test_import.py`):
   - up to date;
   - N new items;
+  - a trimmed import, then an update: the slice uses untrimmed positions;
+  - a rewritten prefix, such as a switched branch or newly found inherited history;
   - diverged;
-  - an older server;
+  - a session never imported, and an older server;
   - `--update` with `--force` is a usage error;
   - a batch with mixed outcomes;
-  - part uploads after a 413, if section 5 is taken.
+  - if section 5 is taken: part uploads after a 413, an oversized first part, a single item too
+    large before and after a committed part, and resuming from the server's `source_end`.
