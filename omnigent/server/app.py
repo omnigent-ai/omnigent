@@ -4965,6 +4965,9 @@ def create_app(
             project_store=project_store,
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
+            pull_request_summary_reads=lambda: app.state.feature_flags.enabled(
+                Feature.PULL_REQUEST_SUMMARY_READS
+            ),
             register_startup_dispatch=lambda handler: (
                 setattr(factory_inputs, "dispatch", handler)
                 if factory_inputs is not None

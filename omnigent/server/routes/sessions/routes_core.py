@@ -121,7 +121,7 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.bundles import agent_needs_own_copy, copy_agent_bundle, validate_agent_bundle
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import DeploymentGate, Feature, deployment_gate_enabled
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import check_session_access, project_session_levels
@@ -847,11 +847,14 @@ def register_core_routes(
     project_store: ProjectStore | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
+    pull_request_summary_reads: DeploymentGate = False,
     register_session_create: Callable[[PersonSessionCreate], None] | None = None,
     register_session_archive: Callable[[PersonSessionArchive], None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
+    :param pull_request_summary_reads: Whether session lists read each session's
+        compact PR summary instead of its whole PR document, read on each listing.
     :param register_session_create: Receives the JSON create, for server routes that
         start a session for the person making their request.
     :param register_session_archive: Receives the owner archive operation used by
@@ -3635,7 +3638,12 @@ def register_core_routes(
         if pull_request_store is None or not conv_ids:
             return {}
         try:
-            return pull_request_store.summaries(conv_ids)
+            return pull_request_store.summaries(
+                conv_ids,
+                compact=deployment_gate_enabled(
+                    pull_request_summary_reads, "pull_request_summary_reads"
+                ),
+            )
         except Exception:  # The list must load even if PR storage fails.
             rollback_shared_reads()
             _logger.warning("Could not load session pull requests", exc_info=True)

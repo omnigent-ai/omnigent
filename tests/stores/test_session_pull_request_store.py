@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import secrets
+from dataclasses import replace
 
 import pytest
 import sqlalchemy as sa
 
 from omnigent.db import compression
+from omnigent.db.utils import get_or_create_engine
 from omnigent.stores import session_pull_request_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_pull_request_store import (
@@ -501,3 +503,133 @@ def test_every_write_clears_the_pull_request_summary(
     # A session that wasn't written keeps its value.
     assert rows[bytes.fromhex(OTHER)] is not None
     engine.dispose()
+
+
+def _stored_summary(db_uri: str, session: str = SESSION) -> bytes | None:
+    with sa.create_engine(db_uri).connect() as conn:
+        return conn.execute(
+            sa.text(
+                "SELECT pull_request_summary FROM omnigent_conversation_metadata WHERE id = :id"
+            ),
+            {"id": bytes.fromhex(session)},
+        ).scalar_one()
+
+
+def _set_column(db_uri: str, column: str, value: bytes | None, session: str = SESSION) -> None:
+    with sa.create_engine(db_uri).begin() as conn:
+        conn.execute(
+            sa.text(f"UPDATE omnigent_conversation_metadata SET {column} = :value WHERE id = :id"),
+            {"value": value, "id": bytes.fromhex(session)},
+        )
+
+
+def test_every_write_keeps_the_summary_equal_to_the_document(
+    store: SessionPullRequestStore, db_uri: str
+) -> None:
+    """Reports, fetches, attaches, unlinks and ended run turns all rewrite the summary."""
+    writes = [
+        lambda: store.apply_report(SESSION, [_report(A, title="First")]),
+        lambda: store.apply_report(SESSION, [_report(B, last_seen_at=400.0)], complete=True),
+        lambda: store.apply_report(
+            SESSION, [], fetched=_fetch(B, "MERGED", title="Merged"), requested_at=1_000.0
+        ),
+        lambda: store.attach(SESSION, _report(A, last_seen_at=900.0)),
+        lambda: store.end_run_turn(SESSION, "a" * 32, run_finished=True),
+        lambda: store.remove(SESSION, A),
+        lambda: store.remove(SESSION, B),
+    ]
+    summaries: list[bytes | None] = []
+    for write in writes:
+        write()
+        summaries.append(_stored_summary(db_uri))
+        assert summaries[-1] is not None
+        assert store.summaries([SESSION], compact=True) == store.summaries([SESSION])
+    # An ended run turn rewrites the document but leaves its summary as it was.
+    assert summaries[4] == summaries[3]
+    final = store.summaries([SESSION], compact=True)[SESSION]
+    assert (final.primary, final.synced) == (None, True)
+
+
+def test_compact_summaries_read_the_document_without_a_summary(
+    store: SessionPullRequestStore, db_uri: str
+) -> None:
+    """Rows written before the summary existed, and rows never written, still summarize."""
+    store.apply_report(SESSION, [_report(A, title="First")], fetched=_fetch(A), requested_at=1.0)
+    _set_column(db_uri, "pull_request_summary", None)
+
+    compact = store.summaries([SESSION, OTHER, MISSING], compact=True)
+
+    assert compact == store.summaries([SESSION, OTHER, MISSING])
+    assert compact[SESSION].primary is not None
+    assert (compact[SESSION].primary.url, compact[SESSION].primary.state) == (A, "OPEN")
+    assert (compact[OTHER].primary, compact[OTHER].synced) == (None, False)
+    assert MISSING not in compact
+
+
+def test_compact_summaries_never_load_a_summarized_document(
+    store: SessionPullRequestStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.apply_report(SESSION, [_report(A, title="x" * 200)], complete=True)
+    store.apply_report(OTHER, [_report(B)])
+    _set_column(db_uri, "pull_request_summary", None, session=OTHER)
+    document = _stored_document(db_uri)
+    decoded: list[bytes] = []
+    original_decode = compression.decode
+
+    def recording_decode(value: object, **kwargs: object) -> str | None:
+        if value is not None:
+            decoded.append(bytes(value))  # type: ignore[arg-type]
+        return original_decode(value, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(compression, "decode", recording_decode)
+    statements: list[str] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        statements.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        summaries = store.summaries([SESSION, OTHER], compact=True)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+    assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) == 1
+    # Only the summary and the unsummarized session's document come back.
+    assert document not in decoded
+    assert sorted(decoded) == sorted([_stored_summary(db_uri), _stored_document(db_uri, OTHER)])
+    assert summaries[SESSION].primary is not None
+    assert (summaries[SESSION].primary.url, summaries[SESSION].synced) == (A, True)
+    assert summaries[OTHER].primary is not None and summaries[OTHER].primary.url == B
+
+
+def test_an_oversized_summary_drops_the_title_then_defers_to_the_document(
+    store: SessionPullRequestStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.apply_report(SESSION, [_report(A, title=secrets.token_hex(64))])
+    # Too small for the titled summary, which is the only one stored so far.
+    limit = len(_stored_summary(db_uri) or b"") - 1
+    monkeypatch.setattr(session_pull_request_store, "PULL_REQUEST_SUMMARY_MAX_STORED_BYTES", limit)
+
+    store.apply_report(SESSION, [_report(A, title=secrets.token_hex(64))])
+    compact = store.summaries([SESSION], compact=True)[SESSION]
+    assert compact.primary is not None and compact.primary.title is None
+    primary = store.summaries([SESSION])[SESSION].primary
+    assert primary is not None and primary.title is not None
+    assert compact.primary == replace(primary, title=None)
+
+    monkeypatch.setattr(session_pull_request_store, "PULL_REQUEST_SUMMARY_MAX_STORED_BYTES", 1)
+    store.apply_report(SESSION, [_report(A, title=secrets.token_hex(64))])
+    assert _stored_summary(db_uri) is None
+    assert store.summaries([SESSION], compact=True) == store.summaries([SESSION])
+
+
+def test_an_unreadable_summary_reads_as_not_synced(
+    store: SessionPullRequestStore, db_uri: str
+) -> None:
+    store.apply_report(SESSION, [_report(A)], complete=True)
+    _set_column(db_uri, "pull_request_summary", compression.encode('{"primary": 5}'))
+
+    summary = store.summaries([SESSION], compact=True)[SESSION]
+
+    assert (summary.primary, summary.synced) == (None, False)

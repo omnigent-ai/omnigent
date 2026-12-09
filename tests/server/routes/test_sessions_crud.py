@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from sqlalchemy import update
 
 from omnigent.db.db_models import SqlConversation
@@ -710,31 +711,44 @@ async def test_get_session_reads_owner_grant_after_agent_row_failure(
     assert len(rollbacks) == 1, "the failed agent-row read must roll the shared scope back"
 
 
+@pytest.mark.parametrize("compact", [False, True], ids=["documents", "summaries"])
 async def test_list_sessions_recovers_between_batches_after_pull_request_read_failure(
+    auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    compact: bool,
 ) -> None:
     """A failed PR-summary read in one list batch leaves the next batch's reads working.
 
     PR summaries are each batch's last read, so two one-row batches put the
     second batch's grant read after the failure; on PostgreSQL it succeeds only
-    because the failure was rolled back.
+    because the failure was rolled back. The summary-reads flag is read on each list.
     """
+    from omnigent.server.feature_flags import Feature, FeatureFlags
     from omnigent.server.routes.sessions import routes_core
     from omnigent.stores.session_pull_request_store import SessionPullRequestStore
 
     first_id = await _create_owned_session(auth_client)
     second_id = await _create_owned_session(auth_client)
     monkeypatch.setattr(routes_core, "_SESSION_LIST_BATCH_SIZE", 1)
+    monkeypatch.setattr(
+        auth_app.state,
+        "feature_flags",
+        FeatureFlags(
+            enabled_features=frozenset({Feature.PULL_REQUEST_SUMMARY_READS} if compact else ())
+        ),
+    )
     original_summaries = SessionPullRequestStore.summaries
-    calls: list[list[str]] = []
+    calls: list[tuple[list[str], bool]] = []
 
-    def summaries_failing_once(self: SessionPullRequestStore, conversation_ids: list[str]):
-        calls.append(list(conversation_ids))
+    def summaries_failing_once(
+        self: SessionPullRequestStore, conversation_ids: list[str], *, compact: bool = False
+    ):
+        calls.append((list(conversation_ids), compact))
         if len(calls) == 1:
             _failing_statement(db_uri)
-        return original_summaries(self, conversation_ids)
+        return original_summaries(self, conversation_ids, compact=compact)
 
     monkeypatch.setattr(SessionPullRequestStore, "summaries", summaries_failing_once)
     rollbacks = _count_rollbacks(monkeypatch, routes_core)
@@ -744,6 +758,7 @@ async def test_list_sessions_recovers_between_batches_after_pull_request_read_fa
     assert resp.status_code == 200, resp.text
     assert {row["id"] for row in resp.json()["data"]} == {first_id, second_id}
     assert len(calls) == 2, "expected one PR-summary read per one-row batch"
+    assert {read_compact for _, read_compact in calls} == {compact}
     assert len(rollbacks) == 1, "the failed PR-summary read must roll the shared scope back"
 
 

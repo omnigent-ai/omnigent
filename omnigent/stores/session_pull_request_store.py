@@ -26,11 +26,12 @@ from dataclasses import asdict, dataclass, replace
 from typing import Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import Select, select, update
+from sqlalchemy import Select, case, select, update
 from sqlalchemy.orm import Session
 
 from omnigent.db import compression
 from omnigent.db.db_models import (
+    PULL_REQUEST_SUMMARY_MAX_STORED_BYTES,
     SqlConversationLabel,
     SqlConversationMetadata,
     current_workspace_id,
@@ -202,7 +203,22 @@ class _Document:
     ended_run_id: str | None = None
 
 
+@dataclass(frozen=True)
+class _Summary:
+    """The stored form of :class:`SessionSummary`, kept beside the document."""
+
+    synced: bool = False
+    primary: StoredPullRequest | None = None
+
+
 _DOCUMENT = TypeAdapter(_Document)
+_SUMMARY = TypeAdapter(_Summary)
+
+
+def _known_relationship(entry: object) -> None:
+    """Read a relationship from a newer server as ``worked_on``."""
+    if isinstance(entry, dict) and entry.get("relationship") not in _RELATIONSHIP_RANK:
+        entry["relationship"] = "worked_on"
 
 
 def _decode(text: str | None) -> _Document:
@@ -215,8 +231,7 @@ def _decode(text: str | None) -> _Document:
     try:
         raw = json.loads(text)
         for entry in raw.get("prs", []):
-            if isinstance(entry, dict) and entry.get("relationship") not in _RELATIONSHIP_RANK:
-                entry["relationship"] = "worked_on"
+            _known_relationship(entry)
         return _DOCUMENT.validate_python(raw)
     except (ValueError, AttributeError, TypeError, ValidationError) as exc:
         raise UnreadablePullRequestsError("Unreadable session pull request document") from exc
@@ -224,6 +239,43 @@ def _decode(text: str | None) -> _Document:
 
 def _encode(document: _Document) -> str:
     return _DOCUMENT.dump_json(document).decode()
+
+
+def _summary(document: _Document) -> SessionSummary:
+    return SessionSummary(
+        primary=document.prs[0] if document.prs else None, synced=document.synced_at is not None
+    )
+
+
+def _encode_summary(document: _Document) -> str | None:
+    """The stored summary of ``document``, or ``None`` when it is too large to store.
+
+    A summary without its title is stored before giving up; ``None`` makes readers
+    use the document.
+    """
+    summary = _summary(document)
+    candidates = [summary.primary]
+    if summary.primary is not None and summary.primary.title is not None:
+        candidates.append(replace(summary.primary, title=None))
+    for primary in candidates:
+        text = _SUMMARY.dump_json(_Summary(synced=summary.synced, primary=primary)).decode()
+        if len(compression.encode(text) or b"") <= PULL_REQUEST_SUMMARY_MAX_STORED_BYTES:
+            return text
+    return None
+
+
+def _decode_summary(text: str) -> SessionSummary:
+    """Parse a stored summary.
+
+    :raises UnreadablePullRequestsError: The summary cannot be read.
+    """
+    try:
+        raw = json.loads(text)
+        _known_relationship(raw.get("primary"))
+        stored = _SUMMARY.validate_python(raw)
+    except (ValueError, AttributeError, TypeError, ValidationError) as exc:
+        raise UnreadablePullRequestsError("Unreadable session pull request summary") from exc
+    return SessionSummary(primary=stored.primary, synced=stored.synced)
 
 
 def _fits(document: _Document, limit: int) -> bool:
@@ -500,8 +552,10 @@ class SessionPullRequestStore:
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.id == conversation_id,
                     )
-                    # Clear the summary so it never describes an older document.
-                    .values(pull_requests=_encode(updated), pull_request_summary=None)
+                    .values(
+                        pull_requests=_encode(updated),
+                        pull_request_summary=_encode_summary(updated),
+                    )
                 )
             return updated
 
@@ -561,28 +615,56 @@ class SessionPullRequestStore:
                 result[row.id] = SessionPullRequests(entries=[], synced=False)
         return result
 
-    def summaries(self, conversation_ids: Sequence[str]) -> dict[str, SessionSummary]:
+    def summaries(
+        self, conversation_ids: Sequence[str], *, compact: bool = False
+    ) -> dict[str, SessionSummary]:
         """Return each session's first linked PR and whether it is synced, in one query.
 
         :param conversation_ids: Sessions to summarize; ones without a metadata row are absent.
+        :param compact: Read the stored summaries, and the document only for sessions
+            without one. Otherwise every session's document is read.
         """
         if not conversation_ids:
             return {}
-        stmt = self._rows(list(dict.fromkeys(conversation_ids)))
-        with self._session("list_session_pull_request_summaries") as session:
+        ids = list(dict.fromkeys(conversation_ids))
+        if not compact:
+            with self._session("list_session_pull_request_summaries") as session:
+                rows = session.execute(self._rows(ids)).all()
+            return {row.id: self._summary_from_document(row.pull_requests) for row in rows}
+        summary_column = SqlConversationMetadata.pull_request_summary
+        stmt = select(
+            SqlConversationMetadata.id,
+            summary_column,
+            # The database skips the document wherever a summary is stored.
+            case(
+                (summary_column.is_(None), SqlConversationMetadata.pull_requests),
+                else_=None,
+            ).label("pull_requests"),
+        ).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id.in_(ids),
+        )
+        with self._session("list_compact_session_pull_request_summaries") as session:
             rows = session.execute(stmt).all()
         summaries: dict[str, SessionSummary] = {}
         for row in rows:
+            if row.pull_request_summary is None:
+                summaries[row.id] = self._summary_from_document(row.pull_requests)
+                continue
             try:
-                document = _decode(row.pull_requests)
+                summaries[row.id] = _decode_summary(row.pull_request_summary)
             except UnreadablePullRequestsError:
-                _logger.warning("Unreadable session pull request document", exc_info=True)
-                document = _Document()
-            summaries[row.id] = SessionSummary(
-                primary=document.prs[0] if document.prs else None,
-                synced=document.synced_at is not None,
-            )
+                _logger.warning("Unreadable session pull request summary", exc_info=True)
+                summaries[row.id] = SessionSummary(primary=None, synced=False)
         return summaries
+
+    @staticmethod
+    def _summary_from_document(text: str | None) -> SessionSummary:
+        try:
+            return _summary(_decode(text))
+        except UnreadablePullRequestsError:
+            _logger.warning("Unreadable session pull request document", exc_info=True)
+            return _summary(_Document())
 
     def apply_report(
         self,
