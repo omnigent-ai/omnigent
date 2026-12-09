@@ -110,9 +110,9 @@ def test_app_extractor_extracts_normal_archive(tmp_path: Path) -> None:
     assert (destination / "assets" / "index-abc123.js").is_file()
 
 
-@pytest.mark.parametrize("missing_index", [1, 2], ids=["middle", "last"])
-def test_app_extractor_reports_a_missing_part_as_a_fallback_error(
-    tmp_path: Path, missing_index: int
+@pytest.mark.parametrize("damage", ["drop-middle", "drop-last", "shorten-last"])
+def test_app_extractor_reports_a_damaged_part_as_a_fallback_error(
+    tmp_path: Path, damage: str
 ) -> None:
     """app.py falls back on these errors; anything else would crash startup."""
     extractor, module = _load_archive_extractor()
@@ -122,7 +122,10 @@ def test_app_extractor_reports_a_missing_part_as_a_fallback_error(
         part = tmp_path / f"web-ui.tar.gz.part-{index:03d}"
         part.write_bytes(data[index * part_bytes : (index + 1) * part_bytes])
     parts = module.find_web_ui_archive_parts(tmp_path)
-    del parts[missing_index]
+    if damage == "shorten-last":
+        parts[-1].write_bytes(parts[-1].read_bytes()[: part_bytes // 2])
+    else:
+        del parts[1 if damage == "drop-middle" else 2]
     destination = tmp_path / "extracted"
     destination.mkdir()
 

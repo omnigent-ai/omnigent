@@ -22,10 +22,9 @@ logger = logging.getLogger("omnigent-app")
 
 # ── Web UI location ────────────────────────────────────────
 #
-# The deploy ships the SPA outside the wheel as numbered archive parts beside
-# this entry point. Extract them before importing omnigent.server.app, which
-# binds the static-file directory at module import time. A loose directory is
-# supported for compatibility with deployments made by the earlier packaging scheme.
+# The deploy ships the SPA as numbered archive parts beside this entry point.
+# Extract them before importing omnigent.server.app, which binds the static-file
+# directory at import time. A legacy loose web-ui/ directory is still served.
 
 
 def _prepare_web_ui() -> None:
