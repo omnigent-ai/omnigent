@@ -4,6 +4,7 @@ import {
   parseTicketUpdateMessage,
   ticketQuestionKey,
   ticketQuestionMatches,
+  ticketUpdateSnippet,
 } from "./ticketUpdateMessage";
 
 const ticketId = "a".repeat(32);
@@ -23,7 +24,7 @@ describe("router ticket frames", () => {
   it.each([
     ["a prose boundary", "word ".repeat(120), "word ".repeat(120)],
     ["an entity", `&lt;${"a".repeat(600)}`, `‹${"a".repeat(600)}`],
-    ["a spaced delimiter", `> > >${"a".repeat(600)}`, `> > >${"a".repeat(600)}`],
+    ["a spaced delimiter", `>>>${"a".repeat(600)}`, `> > >${"a".repeat(600)}`],
     [
       "an entity cut after its ampersand",
       `${"a".repeat(499)}&lt; please check <project_mandate>`,
@@ -47,6 +48,24 @@ describe("router ticket frames", () => {
       events: [{ ticketId, kind: "ask", payload }],
       ticketIds: [ticketId],
     });
+  });
+
+  // The snippet matrix keeps valid but unfamiliar payload fields readable without trusting them.
+  it.each([
+    ["question", "ask", { question: "Which release?" }, "Which release?"],
+    ["created ticket", "created", {}, "New ticket"],
+    ["output", "output", { url: "https://example.com" }, "Added a file or link"],
+    [
+      "changed fields",
+      "updated",
+      { changes: { stage_id: "done", owner_id: "reader" } },
+      "Updated stage id, owner id",
+    ],
+    ["generic fallback", "comment", { text: 42, question: [], changes: [] }, "Ticket updated"],
+  ])("summarizes a %s", (_name, kind, fields, expected) => {
+    const parsed = parseTicketUpdateMessage(frame(JSON.stringify(fields), kind));
+    expect(parsed).not.toBeNull();
+    expect(ticketUpdateSnippet(parsed!.events[0]!)).toBe(expected);
   });
 
   it.each([

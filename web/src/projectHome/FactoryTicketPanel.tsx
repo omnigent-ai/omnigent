@@ -53,7 +53,6 @@ import {
   canManageShares,
   type TicketOwnerChange,
   factoryKeys,
-  getTicket,
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
@@ -89,13 +88,14 @@ import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryT
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import {
   clearSentFactoryDrafts,
-  dropDraftsOnRefusal,
   dropFactoryDrafts,
   factoryDraftSender,
   useFactoryDraft,
   useFactoryDraftValue,
   type FactoryDraftSender,
 } from "./factoryTicketDrafts";
+
+import { factoryTicketQuery } from "./factoryTicketQuery";
 
 import { FactoryTicketOwner } from "./FactoryTicketOwner";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
@@ -256,22 +256,7 @@ export function FactoryTicketPanel({
     });
   }, [projectId, ticketId, client, setEditing, setTitle, setDescription]);
   const ticketQuery = useQuery({
-    queryKey: factoryKeys.ticket(projectId, ticketId),
-    queryFn: async () => {
-      // Whoever reads the ticket is whose unsent comment a refusal drops, even after a switch.
-      const reader = factoryDraftSender();
-      const ownerConflict = client.getQueryData(ownerReloadKey);
-      try {
-        const ticket = await getTicket(projectId, ticketId);
-        // An older in-flight read cannot clear a later conflict.
-        if (ownerConflict && client.getQueryData(ownerReloadKey) === ownerConflict)
-          client.setQueryData(ownerReloadKey, null);
-        return ticket;
-      } catch (error) {
-        dropDraftsOnRefusal(error, reader, projectId, ticketId);
-        throw error;
-      }
-    },
+    ...factoryTicketQuery(client, projectId, ticketId),
     enabled: !unavailable,
   });
   const updateDescriptionMedia = (update: (current: string) => string) =>

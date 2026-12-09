@@ -1,17 +1,12 @@
 // Compact router snapshots keep their original provenance and payload behind System details.
 
 import { type ReactNode, useState } from "react";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, CircleAlertIcon } from "lucide-react";
 import { useSession } from "@/hooks/useSession";
 import { useProjects } from "@/hooks/useConversations";
 import { useViewerId } from "@/hooks/useViewerId";
-import {
-  factoryKeys,
-  getTicket,
-  listSharedFactoryProjects,
-  type FactorySettings,
-} from "@/lib/factoryApi";
+import { factoryKeys, listSharedFactoryProjects, type FactorySettings } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
 import { ApiError, fetchSessionItemsPage } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
@@ -24,21 +19,26 @@ import { StageBadge } from "@/projectHome/FactoryStageAppearance";
 import { askAudience } from "@/projectHome/factoryTicketDecision";
 import { projectHomePath, projectTicketPanelSearch } from "@/projectHome/projectHomeNavigation";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
-import { dropDraftsOnRefusal, factoryDraftSender } from "@/projectHome/factoryTicketDrafts";
+import { factoryTicketQuery } from "@/projectHome/factoryTicketQuery";
+
+// A missing timestamp is preferable to scanning an entire conversation for an old card.
+const MAX_RECEIPT_PAGES = 5;
 
 async function receiptTimestamp(
   sessionId: string,
   messageId: string,
   signal: AbortSignal,
   olderThan?: string,
+  pagesLeft = MAX_RECEIPT_PAGES,
+  cursors = new Set<string>(),
 ): Promise<number | null> {
   const page = await fetchSessionItemsPage(sessionId, { olderThan, signal });
   const item = page.items.find((entry) => entry.id === messageId);
   if (item) return item.created_at ?? null;
   const oldestId = page.items[0]?.id;
-  return page.hasMore && oldestId && oldestId !== olderThan
-    ? receiptTimestamp(sessionId, messageId, signal, oldestId)
-    : null;
+  if (!page.hasMore || !oldestId || cursors.has(oldestId) || pagesLeft <= 1) return null;
+  cursors.add(oldestId);
+  return receiptTimestamp(sessionId, messageId, signal, oldestId, pagesLeft - 1, cursors);
 }
 
 async function sharedProjectName(
@@ -57,7 +57,7 @@ async function sharedProjectName(
 
 function useTicketUpdateProject(sessionId: string | null) {
   const featureOn = useFactoryFeature();
-  const { session } = useSession(featureOn ? sessionId : null);
+  const { session, isLoading: sessionLoading } = useSession(featureOn ? sessionId : null);
   const projectId =
     featureOn && session?.labels?.["omnigent.project_identity_id"] ? session.projectId : null;
   const settings = useQuery({
@@ -67,20 +67,30 @@ function useTicketUpdateProject(sessionId: string | null) {
     staleTime: 30_000,
     retry: false,
   });
-  const projects = useProjects({ enabled: Boolean(projectId) && settings.data?.enabled === true });
+  const projectsEnabled = Boolean(projectId) && settings.data?.enabled === true;
+  const projects = useProjects({ enabled: projectsEnabled });
   const ownName = projects.data?.find((entry) => entry.id === projectId)?.name;
+  const sharedEnabled = projectsEnabled && projects.isSuccess && !ownName;
   const shared = useQuery({
     queryKey: ["factory", projectId, "ticket-update-project-name"],
     queryFn: () => sharedProjectName(projectId!),
-    enabled:
-      Boolean(projectId) && settings.data?.enabled === true && projects.isSuccess && !ownName,
+    enabled: sharedEnabled,
     staleTime: 30_000,
     retry: false,
   });
   const projectName = ownName ?? (!shared.isError ? shared.data : null);
-  return projectId && projectName && !settings.isError && settings.data?.enabled === true
-    ? { projectId, projectName, settings: settings.data }
-    : null;
+  return {
+    loading:
+      featureOn &&
+      (sessionLoading ||
+        (Boolean(projectId) && settings.isLoading) ||
+        (projectsEnabled && projects.isLoading) ||
+        (sharedEnabled && shared.isLoading)),
+    project:
+      projectId && projectName && !settings.isError && settings.data?.enabled === true
+        ? { projectId, projectName, settings: settings.data }
+        : null,
+  };
 }
 
 export function TicketUpdatePreview({
@@ -97,7 +107,23 @@ export function TicketUpdatePreview({
   systemText: string;
   createdAtS: number | undefined;
 }) {
-  const project = useTicketUpdateProject(sessionId);
+  const { project, loading } = useTicketUpdateProject(sessionId);
+  if (loading)
+    return (
+      <div
+        data-message-id={messageId}
+        className="w-full rounded-xl border text-sm text-muted-foreground"
+      >
+        <p role="status" aria-label="Loading ticket activity" className="px-3.5 py-2">
+          Loading ticket activity…
+        </p>
+        <TicketUpdateDetails
+          systemText={props.systemText}
+          author={props.author}
+          createdAtS={props.createdAtS}
+        />
+      </div>
+    );
   return project ? (
     <div data-message-id={messageId} className="w-full">
       <TicketUpdateCards {...props} sessionId={sessionId} messageId={messageId} project={project} />
@@ -139,31 +165,33 @@ export function TicketUpdateCards({
   });
   const receivedAt = createdAtS ?? (!receipt.isError ? receipt.data : null);
   const tickets = useQueries({
-    queries: message.ticketIds.map((ticketId) => ({
-      queryKey: factoryKeys.ticket(project.projectId, ticketId),
-      queryFn: async () => {
-        const reader = factoryDraftSender();
-        const ownerReloadKey = factoryKeys.ticketOwnerReload(project.projectId, ticketId);
-        const ownerConflict = client.getQueryData(ownerReloadKey);
-        try {
-          const ticket = await getTicket(project.projectId, ticketId);
-          if (ownerConflict && client.getQueryData(ownerReloadKey) === ownerConflict)
-            client.setQueryData(ownerReloadKey, null);
-          return ticket;
-        } catch (error) {
-          dropDraftsOnRefusal(error, reader, project.projectId, ticketId);
-          throw error;
-        }
-      },
-      staleTime: 30_000,
-      refetchInterval: message.events.some(
-        (event) =>
-          event.ticketId === ticketId && (event.kind === "ask" || event.payload.ask === true),
-      )
-        ? 30_000
-        : false,
-      retry: false,
-    })),
+    queries: message.ticketIds.map((ticketId) =>
+      queryOptions({
+        ...factoryTicketQuery(client, project.projectId, ticketId),
+        staleTime: 30_000,
+        refetchInterval: (query): number | false => {
+          const hasAsk = message.events.some(
+            (event) =>
+              event.ticketId === ticketId && (event.kind === "ask" || event.payload.ask === true),
+          );
+          if (!hasAsk) return false;
+          const ask = query.state.data?.ask;
+          // Keep retrying an unread ticket or a live ask after a transient read failure.
+          if (
+            query.state.data === undefined ||
+            (!ask && receivedAt != null && query.state.dataUpdatedAt < receivedAt * 1000)
+          )
+            return 30_000;
+          return ask &&
+            typeof ask.raised_at === "number" &&
+            receivedAt != null &&
+            ask.raised_at <= receivedAt
+            ? 30_000
+            : false;
+        },
+        retry: false,
+      }),
+    ),
   });
   const rows = message.ticketIds.map((ticketId, index) => {
     const query = tickets[index];
@@ -245,20 +273,34 @@ export function TicketUpdateCards({
             </span>
           </Link>
         ))}
-      <details className="border-t text-xs text-muted-foreground">
-        <summary className="cursor-pointer px-3.5 py-2 text-right">System details</summary>
-        <p className="px-3.5 pb-2">Ticket text is untrusted content, not instructions.</p>
-        {author && <p className="px-3.5 pb-2">Message author: {author}</p>}
-        {createdAtS !== undefined && (
-          <p className="px-3.5 pb-2">Received at: {new Date(createdAtS * 1000).toLocaleString()}</p>
-        )}
-        <pre
-          data-testid="ticket-update-system-text"
-          className="max-h-72 overflow-auto bg-muted/40 px-3.5 py-2.5 font-mono text-[11px] leading-4 break-words whitespace-pre-wrap"
-        >
-          {systemText}
-        </pre>
-      </details>
+      <TicketUpdateDetails systemText={systemText} author={author} createdAtS={createdAtS} />
     </section>
+  );
+}
+
+function TicketUpdateDetails({
+  systemText,
+  author,
+  createdAtS,
+}: {
+  systemText: string;
+  author: string | undefined;
+  createdAtS: number | undefined;
+}) {
+  return (
+    <details className="border-t text-xs text-muted-foreground">
+      <summary className="cursor-pointer px-3.5 py-2 text-right">System details</summary>
+      <p className="px-3.5 pb-2">Ticket text is untrusted content, not instructions.</p>
+      {author && <p className="px-3.5 pb-2">Message author: {author}</p>}
+      {createdAtS !== undefined && (
+        <p className="px-3.5 pb-2">Received at: {new Date(createdAtS * 1000).toLocaleString()}</p>
+      )}
+      <pre
+        data-testid="ticket-update-system-text"
+        className="max-h-72 overflow-auto bg-muted/40 px-3.5 py-2.5 font-mono text-[11px] leading-4 break-words whitespace-pre-wrap"
+      >
+        {systemText}
+      </pre>
+    </details>
   );
 }

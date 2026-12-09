@@ -16,6 +16,7 @@ import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
 import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePreferences";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
+import { useProjects } from "@/hooks/useConversations";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { handleSessionEvent, useChatStore, type ChatState } from "@/store/chatStore";
@@ -44,18 +45,57 @@ const initialStoreState = useChatStore.getState();
 const continuation = "Please continue from where you left off.";
 
 // A transcript journey guards compact counts, live ask ownership and lossless raw fallback.
-async function ticketUpdateJourney() {
+async function ticketUpdateJourney(
+  mode: "default" | "loading" | "history" | "polling" = "default",
+) {
   const projectId = "a".repeat(32);
   const ticketIds = ["b", "c", "d"].map((letter) => letter.repeat(32));
   const viewer = "reader@example.com";
   let ticketReadStatus = 200;
+  let historyPages = 0;
+  let finishProjects: (() => void) | undefined;
+  const projectsReady = new Promise<void>((resolve) => {
+    finishProjects = resolve;
+  });
+  let finishSettings: (() => void) | undefined;
+  const settingsReady = new Promise<void>((resolve) => {
+    finishSettings = resolve;
+  });
+  const settings = {
+    enabled: true,
+    stages: {
+      stages: [{ id: "building", name: "Making progress", color: "purple", icon: "wrench" }],
+    },
+  };
   fetchMock.mockImplementation(async (input) => {
+    if (String(input).endsWith(`/projects/${projectId}/factory`)) {
+      await settingsReady;
+      return jsonResponse(settings);
+    }
+    if (String(input).endsWith("/v1/sessions/projects")) {
+      await projectsReady;
+      return jsonResponse([{ id: projectId, name: "Example project" }]);
+    }
     if (String(input).endsWith("/v1/me")) return jsonResponse({ user_id: viewer });
     if (String(input).includes("/v1/factory/shared-projects"))
       return jsonResponse({
         data: [{ id: projectId, name: "Example project" }],
         next_cursor: null,
       });
+    if (String(input).includes("/v1/sessions/conv_retry/items?") && mode === "history") {
+      historyPages += 1;
+      return jsonResponse({
+        data: [
+          {
+            id: historyPages < 6 ? `older-${historyPages}` : "live-updates",
+            type: "message",
+            role: "user",
+            created_at: 110,
+          },
+        ],
+        has_more: historyPages < 6,
+      });
+    }
     if (String(input).includes("/v1/sessions/conv_retry/items?"))
       return jsonResponse({
         data: [{ id: "live-updates", type: "message", role: "user", created_at: 110 }],
@@ -77,12 +117,7 @@ async function ticketUpdateJourney() {
     labels: { "omnigent.project_identity_id": "role" },
   });
   client.setQueryData(["projects"], [{ id: projectId, name: "Example project" }]);
-  client.setQueryData(factoryKeys.settings(projectId), {
-    enabled: true,
-    stages: {
-      stages: [{ id: "building", name: "Making progress", color: "purple", icon: "wrench" }],
-    },
-  });
+  if (mode !== "loading") client.setQueryData(factoryKeys.settings(projectId), settings);
   ticketIds.forEach((ticketId, index) => {
     client.setQueryData(factoryKeys.ticket(projectId, ticketId), {
       id: ticketId,
@@ -164,9 +199,143 @@ async function ticketUpdateJourney() {
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const view = render(renderMessages());
+  if (mode === "loading") {
+    // Disabled observers can inherit a sibling's fetch; ordinary chats must keep their fallback.
+    client.removeQueries({ queryKey: ["projects"], exact: true });
+    client.setQueryData(["session", "conv_retry"], { projectId, labels: {} });
+    function OtherProjectConsumer() {
+      useProjects();
+      return null;
+    }
+    const ordinaryMessages = (featureOn: boolean) => (
+      <>
+        {renderMessages(raw, 110, featureOn)}
+        <QueryClientProvider client={client}>
+          <OtherProjectConsumer />
+        </QueryClientProvider>
+      </>
+    );
+    const ordinary = render(ordinaryMessages(false));
+    await waitFor(() => expect(client.getQueryState(["projects"])?.fetchStatus).toBe("fetching"));
+    for (const featureOn of [false, true]) {
+      ordinary.rerender(ordinaryMessages(featureOn));
+      expect(screen.queryByRole("status", { name: "Loading ticket activity" })).toBeNull();
+      expect(screen.getByText(/<<<TICKET_EVENT/)).toBeVisible();
+      expect(screen.getByText("An ordinary question.")).toBeVisible();
+    }
+    await act(async () => finishProjects?.());
+    ordinary.unmount();
+    client.setQueryData(["session", "conv_retry"], {
+      projectId,
+      labels: { "omnigent.project_identity_id": "role" },
+    });
+  }
+  const missingTime = { ...userBubble("live-updates", raw), createdAtS: undefined };
+  const view = render(
+    renderMessages(raw, 110, true, undefined, mode === "history" ? missingTime : undefined),
+  );
+  if (mode === "loading") {
+    // A delayed read must not expose the raw protocol while deciding whether to render cards.
+    expect(screen.getByText(/<<<TICKET_EVENT/)).not.toBeVisible();
+    expect(screen.getByRole("status", { name: "Loading ticket activity" })).toBeInTheDocument();
+    await act(async () => {
+      finishSettings?.();
+    });
+  }
   expect(await screen.findByText("4 background updates · 3 tickets")).toBeInTheDocument();
+  if (mode === "history") {
+    // Old messages must not scan an unbounded transcript just to decide whether an ask is current.
+    await waitFor(() =>
+      expect(
+        client.getQueryState(["session", "conv_retry", "ticket-update-time", "live-updates"])
+          ?.status,
+      ).toBe("success"),
+    );
+    expect(historyPages).toBe(5);
+    expect(screen.queryByText(/Needs your answer/)).toBeNull();
+    view.unmount();
+    client.clear();
+    return;
+  }
   expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1);
+  if (mode === "polling") {
+    // Historical asks stop periodic traffic but must still respond to shared-cache invalidation.
+    const reads = () =>
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith(`/tickets/${ticketIds[0]}`))
+        .length;
+    // A transient failure must not disable polling for an ask that is still current.
+    ticketReadStatus = 500;
+    vi.useFakeTimers();
+    try {
+      await act(() =>
+        client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketIds[0]!) }),
+      );
+      const before = reads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      expect(reads()).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+    ticketReadStatus = 200;
+    // A new ask must refresh a no-ask cache entry saved before the message arrived.
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        client.setQueryData(
+          factoryKeys.ticket(projectId, ticketIds[0]!),
+          {
+            id: ticketIds[0],
+            title: "Prepare release",
+            stage_id: "building",
+            ask: null,
+          },
+          { updatedAt: 109_000 },
+        );
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      const before = reads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      expect(reads()).toBe(before + 1);
+      // The server confirmed there is no ask, so further periodic reads stop.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      expect(reads()).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), {
+          id: ticketIds[0],
+          title: "Prepare release",
+          stage_id: "building",
+          ask: { question: "Approve x >>> 1?", responders: [viewer], raised_at: 120 },
+        });
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      const before = reads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      expect(reads()).toBe(before);
+    } finally {
+      vi.useRealTimers();
+    }
+    const before = reads();
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketIds[0]!) }),
+    );
+    expect(reads()).toBe(before + 1);
+    view.unmount();
+    client.clear();
+    return;
+  }
   expect(screen.getByRole("link", { name: /Prepare release/ })).toHaveAttribute(
     "href",
     `/projects/Example%20project?projectId=${projectId}&ticket=${ticketIds[0]}`,
@@ -253,6 +422,8 @@ async function ticketUpdateJourney() {
   expect(screen.getByTestId("ticket-update-system-text").textContent).toBe(raw);
   view.rerender(renderMessages(raw, 110, false));
   expect(screen.queryByText("4 background updates · 3 tickets")).toBeNull();
+  expect(screen.queryByRole("status", { name: "Loading ticket activity" })).toBeNull();
+  expect(screen.getAllByTestId("user-message-body")[0].textContent).toContain("TICKET_EVENT");
   view.rerender(renderMessages(raw, 110, true, viewer));
   expect(screen.getByText(`From ${viewer}`)).toBeInTheDocument();
   const malformed = raw.replace("TICKET_EVENT>>>", "TICKET_EVENT>>");
@@ -1919,4 +2090,9 @@ describe("withUncommittedUserBubbles with failed uploads", () => {
   });
 });
 
-it("shows Factory activity as untrusted cards without inventing current asks", ticketUpdateJourney);
+it("shows Factory activity as untrusted cards without inventing current asks", () =>
+  ticketUpdateJourney());
+it.each(["loading", "history", "polling"] as const)(
+  "keeps ticket activity bounded during %s",
+  (mode) => ticketUpdateJourney(mode),
+);

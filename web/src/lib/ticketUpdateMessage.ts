@@ -1,4 +1,4 @@
-// Recognizes the router's framed event snapshots; incomplete or older formats stay raw.
+// Malformed framing or JSON stays raw; unsupported fields in valid objects use generic snippets.
 
 export interface TicketUpdateEvent {
   ticketId: string;
