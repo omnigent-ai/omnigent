@@ -429,6 +429,7 @@ TRIGGER_POLL_SECONDS = 2 * 60
 class FireIdentityRevoked(Exception):
     """Raised by a ``fire_identity`` when the owner can no longer be acted for.
 
+    Retrying can't fix it, so the startup fails and an active task is paused.
     Other errors are treated as temporary: a startup fails with
     ``owner_identity_unavailable``, and recovery checks the run again later.
     """

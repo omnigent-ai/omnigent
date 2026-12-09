@@ -1233,14 +1233,15 @@ def _failing_identity(error: Exception) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("error", "error_code"),
+    ("error", "error_code", "state"),
     [
-        (FireIdentityRevoked("delegation revoked"), "reauthorization_required"),
-        (ConnectionError("token service unavailable"), "owner_identity_unavailable"),
+        # Retrying can't fix a revoked identity, so the task stops firing.
+        (FireIdentityRevoked("delegation revoked"), "reauthorization_required", "paused"),
+        (ConnectionError("token service unavailable"), "owner_identity_unavailable", "active"),
     ],
 )
 async def test_owner_identity_failure_fails_before_creating_a_session(
-    store, error, error_code
+    store, error, error_code, state
 ) -> None:
     claimed = _claim(store)
     conversations = _ConversationStore()
@@ -1255,7 +1256,87 @@ async def test_owner_identity_failure_fails_before_creating_a_session(
     assert (run.status, run.error_code) == ("failed", error_code)
     assert str(error) not in (run.error or "")
     assert conversations.created == []
-    assert store.get(claimed.task.id).state == "active"
+    assert store.get(claimed.task.id).state == state
+
+
+async def test_revoked_identity_pauses_the_task_when_the_owner_check_fails(
+    store, monkeypatch
+) -> None:
+    claimed = _claim(store)
+    # A managed owner lookup needs the workspace request the revoked identity would bind.
+    monkeypatch.setattr(
+        fire_mod, "_owner_is_deleted", AsyncMock(side_effect=LookupError("no workspace request"))
+    )
+    executor = ClaimedRunExecutor(
+        _deps(store),
+        fire_identity=_failing_identity(FireIdentityRevoked("owner removed")),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "reauthorization_required")
+    assert "paused" in run.error
+    task = store.get(claimed.task.id)
+    assert (task.state, task.next_run_at) == ("paused", None)
+
+
+@pytest.mark.parametrize("change", ["completed", "reauthorized"])
+async def test_revoked_identity_keeps_the_state_of_a_task_changed_since_its_claim(
+    store, change
+) -> None:
+    claimed = _claim(store, one_time=change == "completed", delegation_ref="delegation-2")
+    fired = claimed.task
+    if change == "reauthorized":
+        # The run was claimed with the delegation the owner has since replaced.
+        fired = replace(claimed.task, delegation_ref="delegation-1")
+    executor = ClaimedRunExecutor(
+        _deps(store),
+        fire_identity=_failing_identity(FireIdentityRevoked("delegation revoked")),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(fired, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "reauthorization_required")
+    assert "paused" not in run.error
+    assert store.get(claimed.task.id).state == ("completed" if change == "completed" else "active")
+
+
+async def test_run_now_queued_before_a_revoked_identity_pause_fails_without_a_session(
+    store,
+) -> None:
+    claimed = _claim(store)
+    trigger_key = manual_trigger_key()
+    requested = store.request_manual_run(
+        claimed.task,
+        now=int(claimed.clock.now()),
+        trigger_key=trigger_key,
+        host_id=occurrence_host_id(claimed.task, trigger_key),
+    )
+    conversations = _ConversationStore()
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations),
+        fire_identity=_failing_identity(FireIdentityRevoked("owner removed")),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # Run now still starts a paused task. The request fails at the owner step too,
+    # and the task stays paused.
+    task, run = store.claim_pending_run(
+        requested, now=int(claimed.clock.now()), lease_seconds=_LEASE_SECONDS
+    )
+    await executor.fire(
+        task, StartupLease(store, run, now=claimed.clock.now, lease_seconds=_LEASE_SECONDS)
+    )
+
+    assert [(run.status, run.error_code) for run in _runs(store, claimed.task)] == [
+        ("failed", "reauthorization_required"),
+        ("failed", "reauthorization_required"),
+    ]
+    assert conversations.created == []
+    assert store.get(claimed.task.id).state == "paused"
 
 
 async def test_owner_identity_failure_of_a_one_time_task_promises_no_retry(store) -> None:

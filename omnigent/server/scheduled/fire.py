@@ -1287,6 +1287,38 @@ async def _disable_for_deleted_owner(
     )
 
 
+async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Pause an active task whose owner can no longer be acted for; return whether it paused.
+
+    Unlike disabling a deleted owner's task, pausing keeps the task, its run history
+    and its grants. A task completed, paused or given another owner identity since
+    the claim is left as it is.
+    """
+    claimed_identity = (task.user_id, task.account_generation, task.delegation_ref)
+
+    def unchanged(current: ScheduledTask) -> None:
+        current_identity = (current.user_id, current.account_generation, current.delegation_ref)
+        if current.state != "active" or current_identity != claimed_identity:
+            raise OmnigentError(
+                "The automation changed after this run was claimed", code=ErrorCode.CONFLICT
+            )
+
+    try:
+        paused = await asyncio.to_thread(
+            deps.scheduled_task_store.update, task.id, state="paused", guard=unchanged
+        )
+    except Exception as exc:
+        if not (isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT):
+            # The next run fails the same way and tries to pause the task again.
+            _logger.warning("scheduled fire: could not pause task %s", task.id, exc_info=True)
+        return False
+    if paused is not None:
+        _logger.warning(
+            "scheduled fire: task %s owner can no longer be acted for; paused task", task.id
+        )
+    return paused is not None
+
+
 async def _source_session_problem(deps: FireDeps, task: ScheduledTask) -> tuple[str, str] | None:
     """Why a run can't start from the task's source session, with an error code, or ``None``."""
     assert task.source_session_id is not None  # guarded by the caller
@@ -3981,10 +4013,18 @@ class ClaimedRunExecutor:
         if deleted:
             await _disable_for_deleted_owner(self._deps, task, recorder)
             return
+        # Every later run would fail the same way. The check above can't always see
+        # a removed owner, such as one whose lookup needs the identity that just failed.
+        paused = await _pause_for_revoked_identity(self._deps, task)
         await recorder.finish(
             "failed",
-            error="Could not act as the automation's owner. "
-            "The owner must re-authorize the automation.",
+            error=(
+                "Could not act as the automation's owner, so the automation is paused. "
+                "The owner must re-authorize it."
+                if paused
+                else "Could not act as the automation's owner. "
+                "The owner must re-authorize the automation."
+            ),
             error_code="reauthorization_required",
         )
 

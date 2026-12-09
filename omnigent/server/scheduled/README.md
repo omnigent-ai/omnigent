@@ -449,7 +449,7 @@ fires. If `fire_identity` is set, it enters that first:
 
 | When entering the identity… | Result |
 | --- | --- |
-| Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, and no session is created. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
+| Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, no session is created, and an active task is paused with its run history, so a removed owner's task stops failing at every occurrence. A task completed, paused or re-authorized since the claim keeps its state. Run now still starts a paused task, and each request fails the same way. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
 | Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. A one-time (`COUNT=1`) task has no next occurrence, so its error says to set it again. |
 
 Recovery enters the same identity before inspecting a session. A temporary error
