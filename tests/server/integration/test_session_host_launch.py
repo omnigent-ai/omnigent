@@ -2000,6 +2000,108 @@ async def test_stopped_host_session_message_relaunches_runner(
     )
 
 
+@pytest.mark.parametrize(
+    ("compact_status", "expected_status", "expected_body"),
+    [
+        (200, 202, '{"queued":false}'),
+        # The woken runner could not compact: not ready, so reconnect and retry.
+        (204, 503, "Reconnect the session"),
+        # The retry misses at the transport layer: also not ready.
+        (None, 503, "Reconnect the session"),
+        (503, 500, "Compaction failed: runner returned 503"),
+    ],
+)
+@pytest.mark.parametrize("harness", ["claude-sdk", "claude-native"])
+async def test_compact_wakes_asleep_runner_then_forwards(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    compact_status: int | None,
+    expected_status: int,
+    expected_body: str,
+) -> None:
+    """``/compact`` on a session whose runner is asleep relaunches it, then forwards.
+
+    Only the runner can compact a claude-sdk or native session, so the server
+    must wake it on the still-online host (like a message), forward the
+    control once to the new runner and report that runner's answer.
+    """
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes import sessions as sessions_module
+
+    comm = await _connect_host(app)
+    session = await _inline_launch_session(client, comm, harness=harness)
+    session_id = session["id"]
+    # The launched runner never registers its tunnel: the session is asleep.
+    set_runner_client(None)
+    runner_posts: list[tuple[str, dict[str, Any]]] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        if request.method != "POST":
+            return httpx.Response(200, json={})
+        body = json.loads(request.content or b"{}")
+        runner_posts.append((request.url.path, body))
+        if body.get("type") != "compact":
+            return httpx.Response(200, json={})
+        if compact_status is None:
+            raise httpx.ConnectError("tunnel dropped", request=request)
+        return httpx.Response(compact_status, json={})
+
+    real_forward = sessions_module._forward_session_change_to_runner
+    compact_forwards: list[object] = []
+
+    async def counting_forward(
+        sid: str, router: object, event: dict[str, Any], **kwargs: Any
+    ) -> object:
+        result = await real_forward(sid, router, event, **kwargs)
+        if event.get("type") == "compact":
+            compact_forwards.append(result)
+        return result
+
+    monkeypatch.setattr(sessions_module, "_forward_session_change_to_runner", counting_forward)
+    store = SqlAlchemyConversationStore(db_uri)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(accept), base_url="http://runner"
+    ) as runner:
+
+        async def resolve(sid: str, router: object, **kwargs: Any) -> httpx.AsyncClient | None:
+            conv = kwargs.get("conversation") or store.get_conversation(sid)
+            return runner if app.state.tunnel_registry.get(conv.runner_id) else None
+
+        monkeypatch.setattr(sessions_module, "_get_runner_client", resolve)
+        monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+        compact = asyncio.create_task(
+            client.post(f"/v1/sessions/{session_id}/events", json={"type": "compact", "data": {}})
+        )
+        launch = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+        try:
+            await asyncio.wait({compact, launch}, return_when=asyncio.FIRST_COMPLETED)
+            assert launch.done(), f"compact returned without waking: {(await compact).text}"
+            new_runner_id = token_bound_runner_id((await launch).binding_token)
+            app.state.tunnel_registry.register(new_runner_id, _NoopRunnerWS(), _runner_hello())
+            response = await asyncio.wait_for(compact, timeout=budget(10.0))
+        finally:
+            for task in (compact, launch):
+                task.cancel()
+            await asyncio.gather(compact, launch, return_exceptions=True)
+
+    assert response.status_code == expected_status, response.text
+    assert expected_body in response.text
+    if expected_status == 503:
+        assert response.json()["error"]["code"] == "runner_unavailable"
+    # One miss while asleep, then exactly one retry on the woken runner.
+    assert len(compact_forwards) == 2
+    assert compact_forwards[0] is None
+    assert (compact_forwards[1] is None) == (compact_status is None)
+    assert store.get_conversation(session_id).runner_id == new_runner_id
+    events_path = f"/v1/sessions/{session_id}/events"
+    assert [body for path, body in runner_posts if path == events_path] == [{"type": "compact"}]
+    # The woken runner gets the session before the compact control.
+    assert [path for path, _body in runner_posts][-2:] == ["/v1/sessions", events_path]
+
+
 @pytest.mark.parametrize("wrapper", ["claude-code-native-ui", "codex-native-ui"])
 @pytest.mark.parametrize("liveness_source", ["missing", "local", "sibling"])
 async def test_message_relaunch_classifies_replacement_runner_liveness(

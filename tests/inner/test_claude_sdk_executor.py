@@ -8659,6 +8659,42 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compact_content", ["/compact", [{"type": "text", "text": "/compact"}]])
+async def test_compact_without_running_client_asks_for_a_message_first(compact_content) -> None:
+    """/compact after the runner restarted is refused instead of replaying history as a turn."""
+    from omnigent.inner.claude_sdk_executor import _NEW_CLIENT_COMPACT_MESSAGE, ClaudeSDKExecutor
+
+    fake_sdk = _make_recovery_fake_sdk()
+    executor = ClaudeSDKExecutor()
+    messages: list[dict[str, object]] = [
+        {"role": "user", "content": "question 0", "session_id": "restarted"},
+        {"role": "assistant", "content": "answer 0"},
+        {"role": "user", "content": compact_content, "session_id": "restarted"},
+    ]
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        (error,) = events
+        assert isinstance(error, ExecutorError)
+        assert error.message == _NEW_CLIENT_COMPACT_MESSAGE
+        # A code lets the error card show the message without the generic prefix.
+        assert error.code == "claude_sdk_nothing_to_compact"
+        assert error.preserve_session
+        assert fake_sdk.created_clients == []
+
+        # The next message starts a client with the history, so /compact then reaches it.
+        messages.append({"role": "user", "content": "question 1", "session_id": "restarted"})
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        assert not [event for event in events if isinstance(event, ExecutorError)]
+        (client,) = fake_sdk.created_clients
+        assert "answer 0" in client.prompts[-1]
+        messages.append({"role": "assistant", "content": "answer 1"})
+        messages.append({"role": "user", "content": compact_content, "session_id": "restarted"})
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        assert not [event for event in events if isinstance(event, ExecutorError)]
+        assert client.prompts[-1] == "/compact"
+
+
 def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:
     """Only the in-process ``omnigent`` MCP server's tools come back for dispatch.
 

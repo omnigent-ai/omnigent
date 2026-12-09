@@ -695,6 +695,17 @@ def _has_replayable_history(messages: list[Message]) -> bool:
     return sum(msg.get("role") == "user" for msg in messages) > 1
 
 
+def _is_compact_command(content: object) -> bool:
+    """Whether user message content is exactly the ``/compact`` command."""
+    return content == "/compact" or (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("type") in {"text", "input_text"}
+        and content[0].get("text") == "/compact"
+    )
+
+
 def _resolve_replay_context_window(
     declared_window: int | None, model: str | None, model_override: str | None
 ) -> int:
@@ -1292,6 +1303,11 @@ _OMNIGENT_MCP_SERVER_NAME = "omnigent"
 _MCP_BUSY_COMPACT_MESSAGE = (
     "Claude Code is still busy with an MCP request that timed out, so it can't compact now. "
     "Send a message to restart it, then run /compact again."
+)
+
+_NEW_CLIENT_COMPACT_MESSAGE = (
+    "Claude Code isn't running for this session yet, so there is nothing to compact. "
+    "Send a message to resume the conversation, then run /compact again."
 )
 
 
@@ -4424,6 +4440,20 @@ class ClaudeSDKExecutor(Executor):
             return
         await self._evict_terminated_client(session_key)
         resume_session = session_key in self._clients
+        latest_user = next((msg for msg in reversed(messages) if msg.get("role") == "user"), None)
+        if (
+            not resume_session
+            and latest_user is not None
+            and _is_compact_command(latest_user.get("content"))
+        ):
+            # A new CLI holds no conversation, and replaying history would run an ordinary turn.
+            yield ExecutorError(
+                message=_NEW_CLIENT_COMPACT_MESSAGE,
+                preserve_session=True,
+                code="claude_sdk_nothing_to_compact",
+                title="Nothing to compact yet",
+            )
+            return
         prompt = (
             self._build_prompt(
                 messages,
@@ -5683,14 +5713,7 @@ class ClaudeSDKExecutor(Executor):
         trailing: list[Message] = []
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                content = msg.get("content")
-                if content == "/compact" or (
-                    isinstance(content, list)
-                    and len(content) == 1
-                    and isinstance(content[0], dict)
-                    and content[0].get("type") in {"text", "input_text"}
-                    and content[0].get("text") == "/compact"
-                ):
+                if _is_compact_command(msg.get("content")):
                     # The runner dispatches earlier input before a compact control.
                     # Compaction may emit no assistant text; keep it out of later prompts.
                     if not trailing:
