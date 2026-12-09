@@ -121,6 +121,7 @@ function startRadar({
   listSessions = () => Promise.resolve({ items: [] }),
   pendingInput = false,
   noInitialActions = false,
+  reconcilesProgress = false,
   actionIds = [],
 }: {
   html?: string;
@@ -136,6 +137,7 @@ function startRadar({
   /** Whether the host reports the sessions waiting for the viewer's answer. */
   pendingInput?: boolean;
   noInitialActions?: boolean;
+  reconcilesProgress?: boolean;
   actionIds?: string[];
 } = {}) {
   // The SDK's pending-input listeners and the answer UIs the page asked Omnigent to show.
@@ -205,6 +207,7 @@ function startRadar({
       },
     },
     agent: {
+      reconcilesProgress,
       request: (action: string, params: unknown) => {
         requests.push({ action, params });
         return Promise.resolve({ actionId: actionIds[requests.length - 1] ?? "a1", delivery });
@@ -585,6 +588,22 @@ describe("where was I template", () => {
     emitActions([{ id: "a1", action: "scan", params: {}, status: "pending" }]);
     await waitFor(() => expect(byId("scan-empty").textContent).toBe("Create my space session"));
     expect((byId("scan-empty") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("uses the reconciled SDK scan snapshot without a second refresh", async () => {
+    const { emit, emitActions, ready, setStarting, actionRefreshes } = startRadar({
+      noInitialActions: true,
+      reconcilesProgress: true,
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", []);
+    setStarting(true);
+    emitActions([{ id: "a1", action: "scan", params: {}, status: "pending" }]);
+    await waitFor(() => expect(byId("scan-empty").textContent).toBe("Starting session…"));
+    emitActions([{ id: "a1", action: "scan", params: {}, status: "queued" }]);
+    setStarting(false);
+    await waitFor(() => expect(byId("scan-empty").textContent).toBe("Scanning…"));
+    expect(actionRefreshes()).toBe(0);
   });
 
   it("follows the scan still running when a later one was merged into it", async () => {

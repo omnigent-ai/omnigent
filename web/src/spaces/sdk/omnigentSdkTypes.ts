@@ -302,6 +302,8 @@ export interface OmnigentActionReceipt {
  * - `finished_unreported`: its sessions stopped without the agent reporting how it went.
  * - `interrupted`: a session failed, went offline or never started it; `reason` says which.
  * - `not_found`. Handle unknown statuses as finished.
+ * A recently sent or merged receipt makes an older `pending` read appear `queued` until a later
+ * non-pending read or the bounded correction expires.
  */
 export interface OmnigentActionProgress {
   id: string;
@@ -324,7 +326,7 @@ export interface OmnigentActionProgress {
  * action's status from `items` (or `action`).
  */
 export interface OmnigentActionWatchSnapshot {
-  /** `loading` before the first read, then `live`; `reconnecting` or `stale` after failed reads. */
+  /** `loading` before the first read or a post-creation refresh, then `live`; `reconnecting` or `stale` after failed reads. */
   status: OmnigentWatchStatus;
   /** One entry per watched action (or the viewer's recent actions when none were given). */
   items: OmnigentActionProgress[];
@@ -341,6 +343,8 @@ export interface OmnigentActionWatch extends OmnigentDisposable {
 }
 
 export interface OmnigentAgent {
+  /** True when the SDK reconciles sent receipts and refreshes watches after session creation. */
+  readonly reconcilesProgress?: boolean;
   /**
    * Asks the viewer's space session (one per viewer and space, shown beside it) to carry out
    * one of the space's declared actions. Needs a click inside the app and edit access to the
@@ -385,7 +389,8 @@ export interface OmnigentAgent {
    * that session has the requests made before it. Meanwhile requests are refused with
    * `UNAVAILABLE`, and the SDK holds clicks on controls marked `data-omnigent-requires="action"`
    * and marks the page root `data-omnigent-session-starting`. Show those controls as waiting,
-   * for example "Starting session…".
+   * for example "Starting session…". Once creation ends, active action watches refresh before
+   * this becomes false; a failed refresh also releases it.
    */
   starting: () => boolean;
   /** Calls `listener` with `starting()` each time it changes. Returns an unsubscribe. */

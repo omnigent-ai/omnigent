@@ -1446,6 +1446,303 @@ describe("omnigent SDK runtime", () => {
       expect(progressRequests()).toHaveLength(2);
     });
 
+    it.each(["sent", "merged"] as const)(
+      "reconciles pending progress after a %s receipt across APIs",
+      async (delivery) => {
+        expect(client.agent.reconcilesProgress).toBe(true);
+        const pending = { ...RUNNING_ITEM, status: "pending" };
+        const viewer: { status: string; items: { id: string; status: string }[] }[] = [];
+        const single: { action: { id: string; status: string } | null }[] = [];
+        const viewerWatch = client.agent.watch((snapshot) => viewer.push(snapshot));
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const singleWatch = client.agent.watch("a1", (snapshot) => single.push(snapshot));
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const request = client.agent.request("run_card", {});
+        const staleRead = requestIdOf(hostPort, "agent.v1.progress");
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: true,
+          result: { actionId: "a1", delivery },
+        });
+        const receipt = await request;
+        expect(viewer[viewer.length - 1].items[0].status).toBe("queued");
+        expect(single[single.length - 1].action?.status).toBe("queued");
+        respond(hostPort, { id: staleRead, ok: true, result: { items: [pending] } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(viewer[viewer.length - 1].items[0].status).toBe("queued");
+        const progress = client.agent.progress(["a1"]);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        expect((await progress).items[0].status).toBe("queued");
+        const receiptUpdates: { action: { status: string } | null }[] = [];
+        const receiptWatch = receipt.watch((snapshot) => receiptUpdates.push(snapshot));
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiptUpdates[receiptUpdates.length - 1].action?.status).toBe("queued");
+        receiptWatch.refresh();
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [RUNNING_ITEM] },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const afterConfirmation = client.agent.progress(["a1"]);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: true,
+          result: { items: [pending] },
+        });
+        expect((await afterConfirmation).items[0].status).toBe("pending");
+        viewerWatch.dispose();
+        singleWatch.dispose();
+        receiptWatch.dispose();
+      },
+    );
+
+    it("keeps pending progress for a starting receipt", async () => {
+      const updates: { items: { status: string }[] }[] = [];
+      const watch = client.agent.watch((snapshot) => updates.push(snapshot));
+      const request = client.agent.request("run_card", {});
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.request"),
+        ok: true,
+        result: { actionId: "a1", delivery: "starting" },
+      });
+      await request;
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [{ ...RUNNING_ITEM, status: "pending" }] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(updates[updates.length - 1].items[0].status).toBe("pending");
+      watch.dispose();
+    });
+
+    it.each([
+      "queued",
+      "running",
+      "needs_input",
+      "done",
+      "failed",
+      "cancelled",
+      "finished_unreported",
+      "interrupted",
+    ])("forgets the correction when progress reports %s", async (status) => {
+      const request = client.agent.request("run_card", {});
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.request"),
+        ok: true,
+        result: { actionId: "a1", delivery: "sent" },
+      });
+      await request;
+      const confirmed = client.agent.progress(["a1"]);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [{ ...RUNNING_ITEM, status }] },
+      });
+      expect((await confirmed).items[0].status).toBe(status);
+      const later = client.agent.progress(["a1"]);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [{ ...RUNNING_ITEM, status: "pending" }] },
+      });
+      expect((await later).items[0].status).toBe("pending");
+    });
+
+    it("expires the sent-receipt correction", async () => {
+      const request = client.agent.request("run_card", {});
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.request"),
+        ok: true,
+        result: { actionId: "a1", delivery: "sent" },
+      });
+      await request;
+      vi.setSystemTime(Date.now() + 60_001);
+      const progress = client.agent.progress(["a1"]);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [{ ...RUNNING_ITEM, status: "pending" }] },
+      });
+      expect((await progress).items[0].status).toBe("pending");
+    });
+
+    it("bounds remembered sent receipts", async () => {
+      await Array.from({ length: 101 }, (_, index) => index).reduce(async (previous, index) => {
+        await previous;
+        const request = client.agent.request("run_card", {});
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: true,
+          result: { actionId: `a${index}`, delivery: "sent" },
+        });
+        await request;
+      }, Promise.resolve());
+      const progress = client.agent.progress(["a0", "a100"]);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: {
+          items: [
+            { ...RUNNING_ITEM, id: "a0", status: "pending" },
+            { ...RUNNING_ITEM, id: "a100", status: "pending" },
+          ],
+        },
+      });
+      expect((await progress).items.map((item) => item.status)).toEqual(["pending", "queued"]);
+    });
+
+    it("refreshes all action watches before clearing session starting", async () => {
+      const actionSnapshots: { status: string; items: { status: string }[] }[] = [];
+      const watch = client.agent.watch((snapshot) => actionSnapshots.push(snapshot));
+      const pending = { ...RUNNING_ITEM, status: "pending" };
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [pending] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const single = client.agent.watch("a1", () => undefined);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [pending] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      await vi.advanceTimersByTimeAsync(0);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      await expect(client.agent.request("run_card", {})).rejects.toMatchObject({
+        code: "UNAVAILABLE",
+      });
+      expect(requestsWithMethod(hostPort, "agent.v1.request")).toHaveLength(0);
+      expect(actionSnapshots.map((snapshot) => snapshot.status)).toEqual([
+        "loading",
+        "live",
+        "loading",
+      ]);
+      expect(actionSnapshots[actionSnapshots.length - 1].items[0].status).toBe("pending");
+      const requests = progressRequestsOn(hostPort).slice(-2) as { id: string }[];
+      expect(requests).toHaveLength(2);
+      respond(hostPort, { id: requests[0].id, ok: true, result: { items: [pending] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      expect(actionSnapshots[actionSnapshots.length - 1].items[0].status).toBe("pending");
+      respond(hostPort, { id: requests[1].id, ok: true, result: { items: [pending] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(false);
+      expect(actionSnapshots.filter((snapshot) => snapshot.status === "live")).toHaveLength(2);
+      watch.dispose();
+      single.dispose();
+    });
+
+    it("waits for a watch added while session-start refresh is in flight", async () => {
+      const first = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      const firstRead = requestIdOf(hostPort, "agent.v1.progress");
+      const added = client.agent.watch("a1", () => undefined);
+      const addedRead = requestIdOf(hostPort, "agent.v1.progress");
+      respond(hostPort, { id: firstRead, ok: true, result: { items: [] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      respond(hostPort, { id: addedRead, ok: true, result: { items: [RUNNING_ITEM] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(false);
+      first.dispose();
+      added.dispose();
+    });
+
+    it("releases the starting guard when a refreshed watch errors or is disposed", async () => {
+      const watch = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: false,
+        error: { code: "UNAVAILABLE", message: "down" },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(false);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      watch.dispose();
+      expect(client.agent.starting()).toBe(false);
+    });
+
+    it("releases session starting when a refreshed watch times out", async () => {
+      const watch = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      await vi.advanceTimersByTimeAsync(SPACE_LIMITS.defaultDeadlineMs);
+      expect(client.agent.starting()).toBe(false);
+      watch.dispose();
+    });
+
+    it("bounds the starting guard even when a new watch arrives near the deadline", async () => {
+      const first = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(14_000);
+      const added = client.agent.watch("a1", () => undefined);
+      expect(client.agent.starting()).toBe(true);
+      await vi.advanceTimersByTimeAsync(SPACE_LIMITS.defaultDeadlineMs - 14_000);
+      expect(client.agent.starting()).toBe(false);
+      first.dispose();
+      added.dispose();
+    });
+
+    it("does not clear a newer session start when an older refresh finishes", async () => {
+      const watch = client.agent.watch(() => undefined);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      const old = requestIdOf(hostPort, "agent.v1.progress");
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      await vi.advanceTimersByTimeAsync(0);
+      respond(hostPort, { id: old, ok: true, result: { items: [] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(true);
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.progress"),
+        ok: true,
+        result: { items: [] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.agent.starting()).toBe(false);
+      watch.dispose();
+    });
+
     it("keeps one poll running when its listener refreshes the watch", async () => {
       const progressRequests = () =>
         (hostPort.peer?.posted ?? []).filter(
@@ -1532,10 +1829,11 @@ describe("omnigent SDK runtime", () => {
           result: { actionId: "a1", delivery: "sent" },
         });
         await request;
-
+        // The receipt refreshes the watch again to reconcile a preceding snapshot.
+        expect(progressRequests()).toHaveLength(3);
         await answer([RUNNING_ITEM]);
         await vi.advanceTimersByTimeAsync(3_000);
-        expect(progressRequests()).toHaveLength(3);
+        expect(progressRequests()).toHaveLength(4);
         watch.dispose();
       });
 
@@ -1568,10 +1866,10 @@ describe("omnigent SDK runtime", () => {
           result: { actionId: "a1", delivery: "sent" },
         });
         await request;
-        // The action is not visible yet: the requested cadence still holds.
+        // The receipt refreshes once; an empty answer still keeps the requested cadence.
         await answer([]);
         await vi.advanceTimersByTimeAsync(3_000);
-        expect(progressRequests()).toHaveLength(3);
+        expect(progressRequests()).toHaveLength(4);
 
         // Answers at 3 s to 57 s each schedule the next poll 3 s later, all inside the 60 s window.
         const withinWindow = Array.from({ length: 19 }, () => 0);
@@ -1602,10 +1900,10 @@ describe("omnigent SDK runtime", () => {
           result: { actionId: "a1", delivery: "sent" },
         });
         await request;
-        // The watch's first answer shows nothing yet; it still polls at the requested cadence.
+        // The receipt refreshes the first read; an empty answer keeps the requested cadence.
         await answer([]);
         await vi.advanceTimersByTimeAsync(3_000);
-        expect(progressRequests()).toHaveLength(2);
+        expect(progressRequests()).toHaveLength(3);
         watch.dispose();
       });
 

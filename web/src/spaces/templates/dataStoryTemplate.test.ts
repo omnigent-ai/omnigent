@@ -120,6 +120,7 @@ function startStory({
   failRequests = false,
   delivery = "sent",
   noInitialActions = false,
+  reconcilesProgress = false,
 }: {
   html?: string;
   preview?: boolean;
@@ -131,6 +132,7 @@ function startStory({
   failRequests?: boolean;
   delivery?: "sent" | "starting";
   noInitialActions?: boolean;
+  reconcilesProgress?: boolean;
 } = {}) {
   const { listeners, writes, pages, failing, collection } = recordingCollections();
   let actionListener: Listener | null = null;
@@ -163,6 +165,7 @@ function startStory({
       newAutomation: () => Promise.resolve({ opened: true }),
     },
     agent: {
+      reconcilesProgress,
       request: (action: string, params: unknown) => {
         requests.push({ action, params });
         if (failRequests) return Promise.reject(new Error("The space session is unreachable"));
@@ -860,6 +863,23 @@ describe("data story template", () => {
     await waitFor(() => expect(byId("refresh").textContent).toBe("Create my space session"));
     emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+  });
+
+  it("uses the reconciled SDK snapshot without a second refresh", async () => {
+    const { load, emitActions, setStarting, actionRefreshes, ready } = startStory({
+      noInitialActions: true,
+      reconcilesProgress: true,
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    setStarting(true);
+    emitActions([{ id: "a1", action: "refresh_data", status: "pending" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Starting session…"));
+    // A reconciling SDK refreshes before its starting signal clears.
+    emitActions([{ id: "a1", action: "refresh_data", status: "queued" }]);
+    setStarting(false);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    expect(actionRefreshes()).toBe(0);
   });
 
   it("releases the initial action check when the watch reports an error", async () => {

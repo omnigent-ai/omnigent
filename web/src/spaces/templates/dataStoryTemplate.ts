@@ -524,8 +524,8 @@ ${SPACE_KIT_HELPERS}
   function runState(name) {
     var action = shownRun(name);
     var entry = pending[name];
-    // A pending snapshot may precede delivery; wait for confirmation or the start-session receipt.
-    if (entry && (Date.now() - entry.at > PENDING_MS || (action && entry.actionId === action.id && (entry.starting || action.status !== 'pending')))) { delete pending[name]; entry = null; }
+    // Older v1 SDKs do not reconcile a sent receipt with an earlier pending snapshot.
+    if (entry && (Date.now() - entry.at > PENDING_MS || (action && entry.actionId === action.id && (client.agent.reconcilesProgress || entry.starting || action.status !== 'pending')))) { delete pending[name]; entry = null; }
     var open = Boolean(entry && !entry.starting) || (isOpen(action) && action.status !== 'pending');
     var undelivered = Boolean(entry && entry.starting) || (!entry && Boolean(action) && action.status === 'pending');
     var working = open && Boolean(action && action.status === 'running');
@@ -1100,8 +1100,7 @@ ${SPACE_KIT_HELPERS}
       canWrite = client.hasCapability('data.write') && client.can('write');
       canAct = Boolean(client.agent) && client.can('action') && !preview;
       if (client.agent && typeof client.agent.onStarting === 'function') client.agent.onStarting(function (starting) {
-        // The last snapshot can predate delivery of the new session's first message.
-        if (!starting && actionWatch) { actionsKnown = false; actionWatch.refresh(); }
+        if (!starting && actionWatch && !client.agent.reconcilesProgress) { actionsKnown = false; actionWatch.refresh(); }
         schedule();
       });
       if (!preview && !client.can('action')) notice('You can read this story. Finding, building and refreshing stories run in the owner’s space session.');

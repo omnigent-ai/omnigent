@@ -912,8 +912,8 @@ ${SPACE_KIT_HELPERS}
       if (!pending && record && (record.state === 'done' || record.state === 'failed')) return recordedStep(record);
       return { run: 'sending', text: 'Checking…', spin: true };
     }
-    // A pending snapshot may precede delivery; wait for confirmation or the start-session receipt.
-    if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id && (pending.starting || action.status !== 'pending')))) { delete pendingSteps[step.id]; pending = null; }
+    // Older v1 SDKs do not reconcile a sent receipt with an earlier pending snapshot.
+    if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id && (client.agent.reconcilesProgress || pending.starting || action.status !== 'pending')))) { delete pendingSteps[step.id]; pending = null; }
     if (pending && !pending.error && pending.starting && sessionStarting()) return { run: 'sending', text: STARTING_TEXT, spin: true };
     if (pending) return pending.error ? { run: 'failed', text: pending.error, retry: true } : { run: 'sending', text: pending.text, spin: !pending.starting, retry: pending.starting };
     if (isOpen(action)) {
@@ -1560,7 +1560,7 @@ ${SPACE_KIT_HELPERS}
     var box = $('run');
     box.replaceChildren();
     var action = shownScan();
-    if (pendingScan && (Date.now() - pendingScan.at > PENDING_MS || (action && pendingScan.actionId === action.id && (pendingScan.starting || action.status !== 'pending')))) pendingScan = null;
+    if (pendingScan && (Date.now() - pendingScan.at > PENDING_MS || (action && pendingScan.actionId === action.id && (client.agent.reconcilesProgress || pendingScan.starting || action.status !== 'pending')))) pendingScan = null;
     var open = Boolean(pendingScan && !pendingScan.starting) || (isOpen(action) && action.status !== 'pending');
     var undelivered = Boolean(pendingScan && pendingScan.starting) || (!pendingScan && action && action.status === 'pending');
     var working = open && Boolean(action && action.status === 'running');
@@ -1890,8 +1890,7 @@ ${SPACE_KIT_HELPERS}
       canWrite = client.hasCapability('data.write') && client.can('write');
       canAct = Boolean(client.agent) && client.can('action') && !preview;
       if (client.agent && typeof client.agent.onStarting === 'function') client.agent.onStarting(function (starting) {
-        // The last snapshot can predate delivery of the new session's first message.
-        if (!starting && actionWatch) { actionsKnown = false; actionWatch.refresh(); }
+        if (!starting && actionWatch && !client.agent.reconcilesProgress) { actionsKnown = false; actionWatch.refresh(); }
         schedule();
       });
       $('automate').hidden = !canAct;
