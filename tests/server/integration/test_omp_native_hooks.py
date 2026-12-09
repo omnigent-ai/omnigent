@@ -113,7 +113,9 @@ async def test_omp_child_inherits_dynamically_attached_root_deny(
     evaluated = await client.post(f"/v1/sessions/{child}/policies/evaluate", json={"event": event})
     assert evaluated.status_code == 200, evaluated.text
     assert evaluated.json()["result"] == "POLICY_ACTION_DENY"
-    assert evaluated.json()["reason"] == "Root policy applies to OMP children"
+    assert evaluated.json()["reason"] == (
+        "Denied by policy 'deny_native': Root policy applies to OMP children"
+    )
     # Resource discovery belongs on the parent; child conversational content does not.
     assert all(item.type == "resource_event" for item in store.list_items(parent).data)
 
