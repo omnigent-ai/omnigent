@@ -320,7 +320,11 @@ class WebSocketMessageLimitsMiddleware:
                     "websocket_limit_close", endpoint=endpoint, close_code=closed_code
                 ),
             )
-            await send({"type": "websocket.close", "code": closed_code, "reason": reason})
+            try:
+                await send({"type": "websocket.close", "code": closed_code, "reason": reason})
+            except OSError:
+                # The transport is already gone; the endpoint still gets its disconnect.
+                _logger.debug("WebSocket closed before the limiter's close frame", exc_info=True)
             return {"type": "websocket.disconnect", "code": closed_code}
 
         await self._app(scope, limited_receive, limited_send)
