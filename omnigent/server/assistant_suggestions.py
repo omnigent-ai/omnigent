@@ -73,10 +73,14 @@ _TITLE_CHARS = 160
 _IDLE_SCAN = 50
 
 BRIEF_TEXT = (
-    "Morning brief. If something clears the bar for an unasked message, tell the person in "
-    "one short message, with at most 3 suggestions, including agent messages you held back "
-    "and nudges that waited for this brief. If nothing does, say nothing."
+    "Morning brief. Tell the person in one short message what needs them today, with at "
+    'most 3 suggestions, e.g. "3 things need you: …; nothing new from your projects '
+    'overnight." Lead with the Needs-you items and reminders below. Add agent messages you '
+    "held back and nudges that waited for this brief only if they clear the bar for an "
+    "unasked message. If nothing below needs them and nothing clears that bar, say nothing."
 )
+# The Needs-you items a brief names; it counts the rest.
+BRIEF_NEEDS_YOU_SHOWN = 5
 
 
 def _zone(name: object) -> ZoneInfo:
@@ -165,12 +169,39 @@ def _days_brief(timezone: object, at: int) -> int | None:
     return int(datetime(date.year, date.month, date.day, BRIEF_HOUR, tzinfo=zone).timestamp())
 
 
-def brief_text(untold: Sequence[AssistantMail], rules: Sequence[str] = ()) -> str:
-    """The brief row's text: agent messages Otto didn't pass on, and the person's rules.
+def brief_text(
+    untold: Sequence[AssistantMail],
+    rules: Sequence[str] = (),
+    *,
+    needs_you: Sequence[NeedsYouItem] = (),
+    reminders: Sequence[AssistantMail] = (),
+    now: int = 0,
+    timezone: object = None,
+) -> str:
+    """The brief row's text: what needs the person, what Otto didn't pass on, and their rules.
 
     Otto can't read a row twice, so the brief carries what it held back.
+
+    :param needs_you: The person's open Needs-you items, most urgent first.
+    :param reminders: Their reminders still to ring today, soonest first.
+    :param now: When the brief is written, to say how long each item has waited.
+    :param timezone: The person's zone, which reminder times are shown in.
     """
     lines = [BRIEF_TEXT]
+    if needs_you:
+        lines += ["", f"Needs-you items open now ({len(needs_you)}):"]
+        for item in needs_you[:BRIEF_NEEDS_YOU_SHOWN]:
+            where = f" ({item.where[:_TITLE_CHARS]})" if item.where else ""
+            waited = _hours(now - item.waiting_since)
+            lines.append(f"- {item.kind}, waiting {waited}h: {item.title[:_TITLE_CHARS]}{where}")
+        if len(needs_you) > BRIEF_NEEDS_YOU_SHOWN:
+            lines.append(f"- and {len(needs_you) - BRIEF_NEEDS_YOU_SHOWN} more")
+    if reminders:
+        lines += ["", "Reminders due later today:"]
+        for reminder in reminders[:TELL_REFS_MAX]:
+            first_line = (reminder.text.strip().splitlines() or [""])[0][:_FIRST_LINE_CHARS]
+            due = datetime.fromtimestamp(reminder.deliver_at, _zone(timezone))
+            lines.append(f"- {due:%H:%M}: {first_line}")
     if untold:
         lines += ["", "Messages since the last brief that you didn't tell them about:"]
         for mail in untold[:TELL_REFS_MAX]:
@@ -407,10 +438,11 @@ class AssistantSuggestions:
         settings = self._profiles.get_settings(owner)
         notifications = notifications_settings(settings)
         timezone = notifications["quiet_hours"].get("timezone")
+        needs_you = self._read_needs_you(owner, now)
         # A rule, a dismissal or a snooze of the trigger keeps a nudge from being written.
         nudges = {
             nudge_dedupe_key(nudge.key): nudge
-            for nudge in self._nudges(owner, now)
+            for nudge in self._nudges(owner, now, needs_you)
             if not suppressed(
                 settings,
                 kind=nudge.kind,
@@ -423,7 +455,7 @@ class AssistantSuggestions:
         brief_key = brief_dedupe_key(timezone, brief_at)
         written = self._store.existing_dedupe_keys(owner, [brief_key, *nudges])
         if brief_key not in written and now >= brief_at - BRIEF_WRITE_AHEAD_SECONDS:
-            self._write_brief(owner, settings, timezone, brief_at)
+            self._write_brief(owner, settings, timezone, brief_at, now, needs_you or ())
         for key, nudge in nudges.items():
             if key in written:
                 continue
@@ -445,12 +477,19 @@ class AssistantSuggestions:
             )
 
     def _write_brief(
-        self, owner: str, settings: Mapping[str, Any], timezone: object, brief_at: int
+        self,
+        owner: str,
+        settings: Mapping[str, Any],
+        timezone: object,
+        brief_at: int,
+        now: int,
+        needs_you: Sequence[NeedsYouItem],
     ) -> None:
         """Write the brief at *brief_at*, unless it would have nothing to cover.
 
-        It covers agent messages from before its time that Otto held back, and nudges
-        waiting for it. Without either it isn't written, so it doesn't wake Otto.
+        It covers the person's open Needs-you items, their reminders still due that day,
+        agent messages from before its time that Otto held back, and nudges waiting for it.
+        With none of those it isn't written, so it doesn't wake Otto.
         """
         since = previous_brief_time(timezone, brief_at)
         untold = [
@@ -461,24 +500,47 @@ class AssistantSuggestions:
         riding = brief_at in self._store.scheduled_ring_times(
             owner, since=brief_at, until=brief_at + 1
         )
-        if not untold and not riding:
+        _, day_end = _local_day_bounds(timezone, brief_at)
+        reminders = [
+            reminder
+            for reminder in self._store.reminders(owner, due=False)
+            if reminder.deliver_at < day_end
+        ]
+        if not untold and not riding and not needs_you and not reminders:
             return
         self._store.append_scheduled(
             owner,
             kind="brief",
-            text=brief_text(untold, [rule["text"] for rule in rules_of(settings)]),
+            text=brief_text(
+                untold,
+                [rule["text"] for rule in rules_of(settings)],
+                needs_you=needs_you,
+                reminders=reminders,
+                now=now,
+                timezone=timezone,
+            ),
             deliver_at=brief_at,
             dedupe_key=brief_dedupe_key(timezone, brief_at),
         )
 
-    def _nudges(self, owner: str, now: int) -> list[Nudge]:
+    def _read_needs_you(self, owner: str, now: int) -> Sequence[NeedsYouItem] | None:
+        """The person's open Needs-you items, or ``None`` when there's no read or it failed."""
+        if self._needs_you is None:
+            return None
+        try:
+            return self._needs_you(owner, now)
+        except Exception:
+            # A broken read shouldn't silence the other nudges or the brief.
+            _logger.warning("The needs_you read for %s failed", owner, exc_info=True)
+            return None
+
+    def _nudges(
+        self, owner: str, now: int, needs_you: Sequence[NeedsYouItem] | None
+    ) -> list[Nudge]:
         nudges: list[Nudge] = []
         sources: list[tuple[str, Callable[[], list[Nudge]]]] = []
-        if self._needs_you is not None:
-            read_needs_you = self._needs_you
-            sources.append(
-                ("needs_you", lambda: needs_you_nudges(read_needs_you(owner, now), now))
-            )
+        if needs_you is not None:
+            sources.append(("needs_you", lambda: needs_you_nudges(needs_you, now)))
         if self._automations is not None:
             read_automations = self._automations
             sources.append(("automations", lambda: automation_nudges(read_automations(owner))))

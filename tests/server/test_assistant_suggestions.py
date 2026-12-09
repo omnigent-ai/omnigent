@@ -344,6 +344,47 @@ def test_a_picked_zone_moves_the_brief_and_quiet_hours(
     assert brief.deliver_at == _at(2, 8, zone="America/New_York")
 
 
+def test_open_needs_you_items_alone_get_a_weekday_brief_once(
+    store: AssistantMailStore, suggestions: AssistantSuggestions, sources: _Sources, clock: _Clock
+) -> None:
+    sources.needs_you = [_item(DECISION, 5), _item(APPROVAL, 4, item_id="i2")]
+    clock.now = _at(2, 7, 52)
+    suggestions.suggest_for(_OWNER)
+    clock.now = _at(2, 7, 57)
+    suggestions.suggest_for(_OWNER)
+
+    (brief,) = _rows(store, "brief")
+    assert brief.deliver_at == _at(2, 8)
+    assert brief.text.startswith(BRIEF_TEXT)
+    assert "Needs-you items open now (2):" in brief.text
+    assert "- decision, waiting 2h: Choose a branch base" in brief.text
+    # Neither has waited long enough to nudge on its own.
+    assert _rows(store, "nudge") == []
+
+
+def test_the_brief_lists_reminders_due_later_that_day(
+    store: AssistantMailStore, suggestions: AssistantSuggestions, clock: _Clock
+) -> None:
+    store.add_reminder(_OWNER, text="Call the vendor", deliver_at=_at(2, 15, 30))
+    store.add_reminder(_OWNER, text="Renew the domain", deliver_at=_at(3, 9))
+    clock.now = _at(2, 7, 57)
+    suggestions.suggest_for(_OWNER)
+
+    (brief,) = _rows(store, "brief")
+    assert "Reminders due later today:\n- 15:30: Call the vendor" in brief.text
+    assert "Renew the domain" not in brief.text
+
+
+def test_a_reminder_on_another_day_alone_gets_no_brief(
+    store: AssistantMailStore, suggestions: AssistantSuggestions, clock: _Clock
+) -> None:
+    store.add_reminder(_OWNER, text="Renew the domain", deliver_at=_at(3, 9))
+    clock.now = _at(2, 7, 57)
+    suggestions.suggest_for(_OWNER)
+
+    assert _rows(store, "brief") == []
+
+
 def test_no_brief_when_there_is_nothing_for_it_to_cover(
     store: AssistantMailStore, suggestions: AssistantSuggestions, clock: _Clock
 ) -> None:
