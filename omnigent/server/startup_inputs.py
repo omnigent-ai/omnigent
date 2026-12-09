@@ -29,7 +29,12 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
-from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    factory_may_be_enabled,
+    resolve_feature_flags,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -258,26 +263,40 @@ class StartupInputContext:
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = self.factory_level_cap is not None and enabled(self.app, self.user_id)
-        sent_attempt = f"{self.input_id}:{time.time()}:{uuid4().hex}"
-        try:
-            labels = await to_thread_joined(store.get_labels, session_id, (SENT_AT_LABEL,))
+        features = getattr(self.app.state, "feature_flags", None)
+        receipt_recovery_enabled = features is not None and features.enabled(
+            Feature.SAVED_MESSAGE_DELIVERY
+        )
+        sent_attempt = None
+        if receipt_recovery_enabled:
+            sent_attempt = f"{self.input_id}:{time.time()}:{uuid4().hex}"
+            try:
+                labels = await to_thread_joined(store.get_labels, session_id, (SENT_AT_LABEL,))
+                won = await to_thread_joined(
+                    store.transition_pending_input,
+                    session_id,
+                    self.input_id,
+                    expected="in_progress",
+                    status="incomplete",
+                    delivery_claim=DeliveryClaim(
+                        session_id, SENT_AT_LABEL, labels.get(SENT_AT_LABEL), sent_attempt
+                    ),
+                )
+            except Exception:
+                _logger.exception(
+                    "Unable to claim saved message for session %s; input stays queued", session_id
+                )
+                won = False
+            if not won:
+                self.deferred = True
+        else:
             won = await to_thread_joined(
                 store.transition_pending_input,
                 session_id,
                 self.input_id,
                 expected="in_progress",
                 status="incomplete",
-                delivery_claim=DeliveryClaim(
-                    session_id, SENT_AT_LABEL, labels.get(SENT_AT_LABEL), sent_attempt
-                ),
             )
-        except Exception:
-            _logger.exception(
-                "Unable to claim saved message for session %s; input stays queued", session_id
-            )
-            won = False
-        if not won:
-            self.deferred = True
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
             # Only the claim's winner reserves, and before the prompt is sent: a claimant
@@ -467,9 +486,16 @@ async def deliver_turn_result(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        hosts: HostRegistry,
+        *,
+        features: FeatureFlags | None = None,
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        self.features = features
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -1423,6 +1449,40 @@ class ManagedStartupInputs:
 
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
+        if self.features is not None and self.features.enabled(Feature.SAVED_MESSAGE_DELIVERY):
+            await self._expire_with_saved_deadline(session_id, item_id, pending_id)
+            return
+        await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+        while (
+            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+        ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
+            await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
+        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        if conv is None:
+            return
+        cancelled = conv.labels.get(STARTUP_LABEL) == "cancelled"
+        # The echo replaces the row, so only an input still awaiting it changes here.
+        if not await asyncio.to_thread(
+            self.conversations.transition_pending_input,
+            session_id,
+            item_id,
+            expected="incomplete",
+            status=None if cancelled else "failed",
+        ):
+            return
+        pending_inputs.resolve(session_id, pending_id)
+        if not cancelled:
+            await self._report_failure(
+                session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
+            )
+        if conv.host_id is not None:
+            wake_startup_worker(conv.host_id)
+        if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
+            drain[1].set()
+
+    async def _expire_with_saved_deadline(
+        self, session_id: str, item_id: str, pending_id: str
+    ) -> None:
         while True:
             conv = await asyncio.to_thread(
                 self.conversations.get_conversation, session_id, label_keys=(SENT_AT_LABEL,)
@@ -1493,11 +1553,25 @@ class ManagedStartupInputs:
 
     async def retry(self, session_id: str) -> bool:
         changed = False
-        labels = await to_thread_joined(
-            self.conversations.get_labels, session_id, (SENT_AT_LABEL,)
+        receipt_recovery_enabled = self.features is not None and self.features.enabled(
+            Feature.SAVED_MESSAGE_DELIVERY
+        )
+        labels = (
+            await to_thread_joined(self.conversations.get_labels, session_id, (SENT_AT_LABEL,))
+            if receipt_recovery_enabled
+            else {}
         )
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if item.status == "failed":
+                if not receipt_recovery_enabled:
+                    changed |= await asyncio.to_thread(
+                        self.conversations.transition_pending_input,
+                        session_id,
+                        item.id,
+                        expected="failed",
+                        status="in_progress",
+                    )
+                    continue
                 if changed:
                     labels = await to_thread_joined(
                         self.conversations.get_labels, session_id, (SENT_AT_LABEL,)

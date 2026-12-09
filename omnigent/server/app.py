@@ -3018,7 +3018,7 @@ def create_app(
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
+        ManagedStartupInputs(conversation_store, host_registry, features=resolved_feature_flags)
         if sandbox_config is not None and sandbox_config.managed_launch_supported
         else None
     )
@@ -3028,7 +3028,9 @@ def create_app(
     factory_inputs = (
         startup_inputs
         if startup_inputs is not None or project_store is None
-        else ManagedStartupInputs(conversation_store, host_registry)
+        else ManagedStartupInputs(
+            conversation_store, host_registry, features=resolved_feature_flags
+        )
     )
 
     app.state.session_inputs = factory_inputs

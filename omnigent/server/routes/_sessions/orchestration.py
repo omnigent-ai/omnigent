@@ -170,6 +170,7 @@ from omnigent.server.bundles import (
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.factory_turn_cap import enabled as _forwarded_caps_enabled
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
@@ -3546,6 +3547,7 @@ async def _persist_external_conversation_item(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    features: FeatureFlags | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3572,6 +3574,7 @@ async def _persist_external_conversation_item(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            features=features,
         )
     )
     try:
@@ -3611,6 +3614,7 @@ async def _persist_external_conversation_item_serialized(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    features: FeatureFlags | None = None,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3628,6 +3632,7 @@ async def _persist_external_conversation_item_serialized(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            features=features,
         )
 
 
@@ -3641,6 +3646,7 @@ async def _persist_external_conversation_item_unlocked(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    features: FeatureFlags | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3666,6 +3672,9 @@ async def _persist_external_conversation_item_unlocked(
         no label is stamped in that case.
     :returns: Store-assigned conversation item id.
     """
+    receipt_recovery_enabled = features is not None and features.enabled(
+        Feature.SAVED_MESSAGE_DELIVERY
+    )
     item = _new_external_conversation_item(session_id, body)
     source_id = body.data.get("source_id")
     is_peer_wake_marker = (
@@ -3751,7 +3760,10 @@ async def _persist_external_conversation_item_unlocked(
             held_older = [*matched.skipped, *matched.uncertain]
         late_match = (
             await late_native_receipt(conversation_store, session_id, text)
-            if drained is None and not agent_message_candidate and STARTUP_LABEL in conv.labels
+            if receipt_recovery_enabled
+            and drained is None
+            and not agent_message_candidate
+            and STARTUP_LABEL in conv.labels
             else None
         )
         late_receipt = late_match[0] if late_match is not None else None
@@ -3937,7 +3949,7 @@ async def _persist_external_conversation_item_unlocked(
         on_direct_input is not None
         and drains_pending_inputs
         and drained is None
-        and item.replaces_pending_id is None
+        and (not receipt_recovery_enabled or item.replaces_pending_id is None)
         and body.data.get("agent_message_candidate") is not True
     ):
         try:

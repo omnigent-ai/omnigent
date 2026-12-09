@@ -405,8 +405,11 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
     import asyncio
     from types import SimpleNamespace
 
+    from fastapi import FastAPI
+
     from omnigent.entities.conversation import ErrorData
     from omnigent.server import startup_inputs
+    from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
     from tests._helpers.polling import poll_until_async
@@ -458,7 +461,11 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
             )
         ],
     )
-    service = ManagedStartupInputs(store, HostRegistry())
+    app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    service = ManagedStartupInputs(store, HostRegistry(), features=app.state.feature_flags)
     submissions: list[str] = []
 
     async def dispatch(context, session_id, event):
@@ -481,7 +488,7 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
     next_event = asyncio.create_task(anext(stream))
     try:
         await poll_until_async(lambda: session_stream.has_subscribers(conv.id), timeout_s=2)
-        await service._deliver_scoped(Mock(), conv.id, queued)
+        await service._deliver_scoped(app, conv.id, queued)
         await poll_until_async(lambda: bool(registered_delays), timeout_s=2)
         assert registered_delays == [600.0]
         if cancelled:

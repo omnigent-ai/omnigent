@@ -27,7 +27,7 @@ from omnigent.host.frames import HostHelloFrame
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_core
@@ -128,6 +128,15 @@ def auth_app(
 @pytest_asyncio.fixture
 async def startup_env(teardown_env: _Env, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Env]:
     tasks: set[asyncio.Task[Any]] = set()
+    features = resolve_feature_flags(
+        {
+            "OMNIGENT_FEATURES": ",".join(
+                [*teardown_env.app.state.feature_flags.enabled_names(), "saved_message_delivery"]
+            )
+        }
+    )
+    monkeypatch.setattr(teardown_env.app.state, "feature_flags", features)
+    monkeypatch.setattr(teardown_env.app.state.startup_inputs, "features", features)
 
     async def wait_for_provisioning(**_: Any) -> None:
         task = asyncio.current_task()
@@ -244,7 +253,9 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         assert not [event for event in forwarded if event.get("type") == "message"]
 
         entry = _bind(env, session_id)
-        restarted = ManagedStartupInputs(env.conv_store, original.hosts)
+        restarted = ManagedStartupInputs(
+            env.conv_store, original.hosts, features=env.app.state.feature_flags
+        )
         restarted.dispatch = original.dispatch
         await asyncio.gather(
             original._deliver(env.app, session_id, entry),
@@ -1013,6 +1024,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
         "stale_rollback_before_stamp",
         "empty_marker",
         "stale_retry",
+        "feature_off",
     ],
 )
 async def test_saved_input_receipt_deadline_survives_restarts(
@@ -1044,7 +1056,10 @@ async def test_saved_input_receipt_deadline_survives_restarts(
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(labels={"omnigent.wrapper": "codex-native"})
     app = FastAPI()
-    service = ManagedStartupInputs(store, HostRegistry())
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery" if restart_at != "feature_off" else ""}
+    )
+    service = ManagedStartupInputs(store, HostRegistry(), features=app.state.feature_flags)
     services = [service]
     content = [
         {"type": "input_text", "text": "first saved message"},
@@ -1075,7 +1090,9 @@ async def test_saved_input_receipt_deadline_survives_restarts(
     async def restart() -> ManagedStartupInputs:
         await services[-1].shutdown()
         pending_inputs.reset_for_tests()
-        recovered = ManagedStartupInputs(SqlAlchemyConversationStore(db_uri), HostRegistry())
+        recovered = ManagedStartupInputs(
+            SqlAlchemyConversationStore(db_uri), HostRegistry(), features=app.state.feature_flags
+        )
         services.append(recovered)
         await restore_pending_inputs(recovered.conversations, conv.id)
         return recovered
@@ -1108,6 +1125,7 @@ async def test_saved_input_receipt_deadline_survives_restarts(
             ),
             store,
             created_by=created_by,
+            features=app.state.feature_flags,
         )
 
     async def check_late_lookup(text: str, expected_id: str | None) -> None:
@@ -1146,8 +1164,61 @@ async def test_saved_input_receipt_deadline_survives_restarts(
         if restart_at == "before_handoff":
             service = await restart()
             assert [row.id for row in store.list_pending_inputs(conv.id)] == [first.id, second.id]
+        if restart_at == "feature_off":
+            store.set_labels(
+                conv.id, {startup_inputs.SENT_AT_LABEL: f"{first.id}:1000.0:{'a' * 32}"}
+            )
         context = StartupInputContext(app, Headers(), first.created_by, first.id)
-        assert await context.claim(store, conv.id)
+        with recorded_statements(engines=(store._conv_engine,)) as claim_statements:
+            assert await context.claim(store, conv.id)
+        if restart_at == "feature_off":
+            from sqlalchemy import event
+
+            assert not app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+            assert not any("conversation_labels" in sql.lower() for sql in claim_statements)
+            with recorded_statements(engines=(store._conv_engine,)) as rollback_statements:
+                await context._unclaim(store, conv.id)
+                assert await context.claim(store, conv.id)
+            assert not any("conversation_labels" in sql.lower() for sql in rollback_statements)
+            now += 700
+            with recorded_statements(engines=(store._conv_engine,)) as watch_statements:
+                service._watch_receipt(conv.id, first.id)
+                await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+            assert watch_statements == []
+            assert sleeps[0][0] == 600.0
+            label_accesses = []
+
+            def observe_sent_label(_conn, _cursor, statement, _params, execution, _many):
+                if any(
+                    startup_inputs.SENT_AT_LABEL in params.values()
+                    for params in execution.compiled_parameters
+                ):
+                    label_accesses.append(statement)
+
+            event.listen(store._conv_engine, "before_cursor_execute", observe_sent_label)
+            try:
+                sleeps[0][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                assert store.get_item(conv.id, first.id).status == "failed"
+                await receipt(
+                    "first saved message",
+                    "native:flag-off",
+                    created_by="terminal@example.test",
+                    origin="terminal",
+                )
+                assert store.get_item(conv.id, first.id).status == "failed"
+                with recorded_statements(engines=(store._conv_engine,)) as retry_statements:
+                    assert await service.retry(conv.id)
+                assert not any("conversation_labels" in sql.lower() for sql in retry_statements)
+            finally:
+                event.remove(store._conv_engine, "before_cursor_execute", observe_sent_label)
+            assert label_accesses == []
+            assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == {
+                startup_inputs.SENT_AT_LABEL: f"{first.id}:1000.0:{'a' * 32}"
+            }
+            [typed] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert typed.created_by == "terminal@example.test" and typed.data.origin == "terminal"
+            return
         service._watch_receipt(conv.id, first.id)
         await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
         if restart_at == "stale_retry":
@@ -1198,7 +1269,7 @@ async def test_saved_input_receipt_deadline_survives_restarts(
                 service._watch_receipt(conv.id, first.id)
                 await asyncio.sleep(0.1)
                 inserts = [sql for sql in statements if "INSERT INTO conversation_labels" in sql]
-                assert len(inserts) <= 1, f"unpaced marker insertion attempts: {len(inserts)}"
+                assert not inserts, f"unpaced marker insertion attempts: {len(inserts)}"
                 await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
                 assert sleeps[-1][0] == 600.0
             now += 600
@@ -1246,7 +1317,11 @@ async def test_saved_input_receipt_deadline_survives_restarts(
             )
             await service.shutdown()
             now += 700
-            recovered = ManagedStartupInputs(SqlAlchemyConversationStore(db_uri), HostRegistry())
+            recovered = ManagedStartupInputs(
+                SqlAlchemyConversationStore(db_uri),
+                HostRegistry(),
+                features=app.state.feature_flags,
+            )
             services.append(recovered)
             entered, release = threading.Event(), threading.Event()
 
@@ -1288,7 +1363,11 @@ async def test_saved_input_receipt_deadline_survives_restarts(
             from sqlalchemy import event
 
             now += 700
-            recovered = ManagedStartupInputs(SqlAlchemyConversationStore(db_uri), HostRegistry())
+            recovered = ManagedStartupInputs(
+                SqlAlchemyConversationStore(db_uri),
+                HostRegistry(),
+                features=app.state.feature_flags,
+            )
             services.append(recovered)
             host_id = uuid4().hex
             store.set_host_id(conv.id, host_id, "/tmp/workspace")
@@ -1957,7 +2036,9 @@ async def test_pending_input_retains_request_options_on_service_restart(startup_
     event = {**_INPUT, "model_override": "chosen-model", "tools": []}
     session_id = await _create(env, initial_input=event)
     item = _bind(env, session_id)
-    startup = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    startup = ManagedStartupInputs(
+        env.conv_store, env.app.state.host_registry, features=env.app.state.feature_flags
+    )
     dispatched = []
 
     async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
