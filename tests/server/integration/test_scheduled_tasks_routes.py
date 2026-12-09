@@ -530,7 +530,7 @@ async def test_failed_create_joins_queued_agent_cleanup(auth_client, auth_app, m
     assert store.get(released_ids[0]) is None
 
 
-@pytest.mark.parametrize("save_fails", [False, True])
+@pytest.mark.parametrize("save_fails", [False, True, "add fails"])
 async def test_cancelled_create_settles_before_releasing_its_id(
     auth_client, auth_app, monkeypatch, save_fails
 ):
@@ -538,8 +538,16 @@ async def test_cancelled_create_settles_before_releasing_its_id(
     original = store.create
     entered, release = threading.Event(), threading.Event()
     saved_ids, released_ids = [], []
+    add_fails = save_fails == "add fails"
 
     def blocked_create(**fields):
+        if add_fails:
+            # Park after the commit, so the cancellation lands on finalization.
+            saved = original(**fields)
+            saved_ids.append(saved.id)
+            entered.set()
+            assert release.wait(5), "the create never resumed after its commit"
+            return saved
         entered.set()
         assert release.wait(5)
         if save_fails:
@@ -548,6 +556,11 @@ async def test_cancelled_create_settles_before_releasing_its_id(
         saved_ids.append(saved.id)
         return saved
 
+    def failing_add(task: Any) -> None:
+        raise RuntimeError("scheduler unavailable")
+
+    if add_fails:
+        monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "add", failing_add)
     monkeypatch.setattr(store, "create", blocked_create)
     monkeypatch.setattr(store, "release_scheduled_task_id", released_ids.append)
     pending = asyncio.create_task(
@@ -566,15 +579,20 @@ async def test_cancelled_create_settles_before_releasing_its_id(
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await pending
-    if save_fails:
+    if save_fails is True:
         assert saved_ids == []
         assert len(released_ids) == 1
         assert store.get(released_ids[0]) is None
         return
     assert len(saved_ids) == 1
     assert store.get(saved_ids[0]) is not None
-    assert auth_app.state.scheduled_task_scheduler.next_run_at(saved_ids[0]) is not None
     assert released_ids == []
+    if add_fails:
+        # The registration failed, so the settled task is unarmed; its row and
+        # ID survive, and the caller's cancellation outranked the failure.
+        assert auth_app.state.scheduled_task_scheduler.next_run_at(saved_ids[0]) is None
+        return
+    assert auth_app.state.scheduled_task_scheduler.next_run_at(saved_ids[0]) is not None
 
 
 async def test_create_after_its_save_keeps_a_newer_edited_schedule_armed(

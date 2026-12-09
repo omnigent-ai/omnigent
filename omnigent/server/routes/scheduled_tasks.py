@@ -1916,26 +1916,30 @@ def create_scheduled_tasks_router(
                             code=ErrorCode.INVALID_INPUT,
                         ) from exc
                     raise
-            if source_copy is not None:
-                from omnigent.server.routes._sessions.helpers import (
-                    _announce_session_added,
-                )
-
-                # Surface the copy in the owner's open sidebars, keyed as they subscribe.
-                _announce_session_added(require_user(request, auth_provider), source_copy.id)
-            log_task_created(
-                task,
-                owner=owner,
-                source=request.headers.get("x-omnigent-automation-source"),
-                template=request.headers.get("x-omnigent-automation-template"),
-            )
             scheduler = _scheduler(request)
-            if scheduler is not None and not getattr(
-                request.app.state, "scheduled_task_dispatch_enabled", False
-            ):
-                scheduler.add(task)
-            if cancellation is not None:
-                raise cancellation
+            try:
+                if source_copy is not None:
+                    from omnigent.server.routes._sessions.helpers import (
+                        _announce_session_added,
+                    )
+
+                    # Surface the copy in the owner's open sidebars, keyed as they subscribe.
+                    _announce_session_added(require_user(request, auth_provider), source_copy.id)
+                log_task_created(
+                    task,
+                    owner=owner,
+                    source=request.headers.get("x-omnigent-automation-source"),
+                    template=request.headers.get("x-omnigent-automation-template"),
+                )
+                if scheduler is not None and not getattr(
+                    request.app.state, "scheduled_task_dispatch_enabled", False
+                ):
+                    scheduler.add(task)
+            finally:
+                # A deferred cancellation outranks a finalization failure: the
+                # caller is cancelled, and the committed row keeps its ID.
+                if cancellation is not None:
+                    raise cancellation
             # A freshly created task has no runs (last_run_status is None); its
             # next_run_at comes from the legacy timer or the persisted schedule.
             return _to_response(
