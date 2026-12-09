@@ -685,16 +685,9 @@ describe("data story template", () => {
     emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "pending" }]);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
     emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "finished_unreported" }]);
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 30);
-    });
-    expect(byId("refresh").textContent).toBe("Refreshing…");
-    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "queued" }]);
-    await waitFor(() =>
-      expect(byId("run").textContent).toContain("Waiting for your space session"),
-    );
-    emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "done" }]);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(false);
+    expect(byId("run").textContent).toContain("stopped before it reported");
   });
 
   it.each(["done", "failed", "cancelled", "interrupted"])(

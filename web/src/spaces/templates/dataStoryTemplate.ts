@@ -296,7 +296,6 @@ const KIT_SCRIPT = `
   'use strict';
 ${SPACE_KIT_HELPERS}
   var OPEN = ['pending', 'queued', 'running', 'needs_input'];
-  var CONFIRMED = ['queued', 'running', 'needs_input', 'done', 'failed', 'cancelled', 'interrupted'];
   var PENDING_MS = 10 * 60 * 1000;
   var FIND_TEXT = {
     pending: 'Create your space session, and it looks.',
@@ -524,7 +523,7 @@ ${SPACE_KIT_HELPERS}
     var action = shownRun(name);
     var entry = pending[name];
     // A pending snapshot may precede delivery; wait for confirmation or the start-session receipt.
-    if (entry && (Date.now() - entry.at > PENDING_MS || (action && entry.actionId === action.id && (entry.starting || CONFIRMED.indexOf(action.status) !== -1)))) { delete pending[name]; entry = null; }
+    if (entry && (Date.now() - entry.at > PENDING_MS || (action && entry.actionId === action.id && (entry.starting || action.status !== 'pending')))) { delete pending[name]; entry = null; }
     var open = Boolean(entry && !entry.starting) || (isOpen(action) && action.status !== 'pending');
     var undelivered = Boolean(entry && entry.starting) || (!entry && Boolean(action) && action.status === 'pending');
     var working = open && Boolean(action && action.status === 'running');

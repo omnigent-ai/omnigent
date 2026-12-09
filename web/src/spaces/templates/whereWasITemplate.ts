@@ -451,7 +451,6 @@ const KIT_SCRIPT = `
   'use strict';
 ${SPACE_KIT_HELPERS}
   var OPEN = ['pending', 'queued', 'running', 'needs_input'];
-  var CONFIRMED = ['queued', 'running', 'needs_input', 'done', 'failed', 'cancelled', 'interrupted'];
   var PENDING_MS = 10 * 60 * 1000;
   // A next step whose run record says running, with no action tracked, untouched this long.
   var STALE_RUN_MS = 60 * 60 * 1000;
@@ -846,9 +845,6 @@ ${SPACE_KIT_HELPERS}
     actionItems = items;
     actionItems.forEach(function (item) {
       if (item.action !== 'do_next_step' || !item.params || typeof item.params.next_step !== 'string') return;
-      var sending = pendingSteps[item.params.next_step];
-      // An unreported finish may precede delivery confirmation; keep the local send visible.
-      if (item.status === 'finished_unreported' && sending && !sending.error && !sending.starting && (!sending.actionId || sending.actionId === item.id)) return;
       if (isOpen(item)) { openStepActions[item.id] = true; return; }
       if (!openStepActions[item.id]) return;
       delete openStepActions[item.id];
@@ -917,7 +913,7 @@ ${SPACE_KIT_HELPERS}
       return { run: 'sending', text: 'Checking…', spin: true };
     }
     // A pending snapshot may precede delivery; wait for confirmation or the start-session receipt.
-    if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id && (pending.starting || CONFIRMED.indexOf(action.status) !== -1)))) { delete pendingSteps[step.id]; pending = null; }
+    if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id && (pending.starting || action.status !== 'pending')))) { delete pendingSteps[step.id]; pending = null; }
     if (pending && !pending.error && pending.starting && sessionStarting()) return { run: 'sending', text: STARTING_TEXT, spin: true };
     if (pending) return pending.error ? { run: 'failed', text: pending.error, retry: true } : { run: 'sending', text: pending.text, spin: !pending.starting, retry: pending.starting };
     if (isOpen(action)) {
@@ -1564,7 +1560,7 @@ ${SPACE_KIT_HELPERS}
     var box = $('run');
     box.replaceChildren();
     var action = shownScan();
-    if (pendingScan && (Date.now() - pendingScan.at > PENDING_MS || (action && pendingScan.actionId === action.id && (pendingScan.starting || CONFIRMED.indexOf(action.status) !== -1)))) pendingScan = null;
+    if (pendingScan && (Date.now() - pendingScan.at > PENDING_MS || (action && pendingScan.actionId === action.id && (pendingScan.starting || action.status !== 'pending')))) pendingScan = null;
     var open = Boolean(pendingScan && !pendingScan.starting) || (isOpen(action) && action.status !== 'pending');
     var undelivered = Boolean(pendingScan && pendingScan.starting) || (!pendingScan && action && action.status === 'pending');
     var working = open && Boolean(action && action.status === 'running');
