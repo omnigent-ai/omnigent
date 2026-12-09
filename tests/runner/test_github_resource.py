@@ -1743,12 +1743,16 @@ class _ScriptedAuthGh:
         return sum(1 for call in self.calls if call[:2] == ["auth", "status"])
 
 
+def _hosts_json(*accounts: dict[str, object], host: str = "github.com") -> str:
+    return json.dumps({"hosts": {host: list(accounts)}} if accounts else {"hosts": {}})
+
+
 def _listing(*logins: str, host: str = "github.com") -> tuple[int, str, str]:
     entries = [
         {"login": login, "active": i == 0, "state": "success", "host": host}
         for i, login in enumerate(logins)
     ]
-    return 0, json.dumps({"hosts": {host: entries}} if entries else {"hosts": {}}), ""
+    return 0, _hosts_json(*entries, host=host), ""
 
 
 # A rate-limited or timed-out gh: a failed exit with no answer on stdout.
@@ -1837,10 +1841,6 @@ def test_a_listed_account_keeps_only_its_login_host_and_state(
     ]
 
 
-def _hosts_json(*accounts: dict[str, object], host: str = "github.com") -> str:
-    return json.dumps({"hosts": {host: list(accounts)}} if accounts else {"hosts": {}})
-
-
 _OCTO = {"login": "octo", "active": True, "state": "success", "host": "github.com"}
 # Whatever gh, GitHub or a wrapper prints on stderr, none of it is read.
 _ANY_STDERR = {
@@ -1860,6 +1860,10 @@ _ANY_STDERR = {
         (0, _hosts_json({**_OCTO, "state": "error"}), (False, ["octo"])),
         (1, _hosts_json(_OCTO), (True, ["octo"])),
         (0, "", None),
+        (0, "{", None),
+        (0, "[]", None),
+        (0, "{}", None),
+        (0, '{"hosts": []}', None),
         (1, "", None),
         (75, "", None),
         (None, "", None),
@@ -1870,6 +1874,10 @@ _ANY_STDERR = {
         "rc0-failing-token",
         "rc1-with-json",
         "rc0-no-json",
+        "rc0-invalid-json",
+        "rc0-json-list",
+        "rc0-no-hosts",
+        "rc0-hosts-not-an-object",
         "rc1-no-json",
         "wrapper-rate-limit",
         "timed-out",
