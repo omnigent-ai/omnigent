@@ -662,6 +662,29 @@ function inlineReviewThread(): ReviewThread {
   };
 }
 
+it("shows no empty link for a review comment whose time can't be read", () => {
+  stubFetch();
+  const thread = inlineReviewThread();
+  const comment = { ...thread.comments.data[0]!, url: `${PR_URL}#discussion_r1` };
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PullRequestReviewThread
+        thread={{ ...thread, comments: { ...thread.comments, data: [comment] } }}
+        context={{
+          conversationId: "conv_1",
+          prUrl: PR_URL,
+          account: "octocat",
+          canReply: true,
+          loadComments: vi.fn(),
+          loadingComments: null,
+        }}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("Why?")).toBeVisible();
+  expect(document.querySelector(`a[href="${PR_URL}#discussion_r1"]`)).toBeNull();
+});
+
 it("renders suggestions as replacement diffs while keeping ordinary Markdown and code", async () => {
   const thread = inlineReviewThread();
   const fileDiff = parsePatchFiles(
