@@ -466,7 +466,14 @@ class _RunnerDatabricksAuth(ThreadedAuth):
             ``_MINT_RATE_LIMIT_CALLBACK_WAIT_S`` after its first 429.
         """
         loop = asyncio.get_running_loop()
-        give_up_at: float | None = None
+        # A callback arriving during a run of 429s shares its deadline, even while a
+        # replacement mint holds the factory's lock.
+        since = getattr(self._factory, "rate_limited_since", None)
+        give_up_at = (
+            loop.time() - (time.monotonic() - since) + _MINT_RATE_LIMIT_CALLBACK_WAIT_S
+            if isinstance(since, float)
+            else None
+        )
         while True:
             flow = super().async_auth_flow(request)
             try:
@@ -573,8 +580,9 @@ async def _first_request_by(
 ) -> httpx.Request:
     """Advance *flow* to its first request, giving up at the loop-time *deadline*.
 
-    A mint still running then finishes in the background, caching its token for
-    later callbacks; *flow* closes when it is collected.
+    The step starts even past *deadline*, so a mint that is due still goes out.
+    A step still running at *deadline* finishes in the background, caching any
+    token for later callbacks; *flow* closes when it is collected.
 
     :param flow: A fresh :meth:`ThreadedAuth.async_auth_flow` generator.
     :param deadline: ``loop.time()`` value at which to stop waiting.
@@ -1216,8 +1224,7 @@ class _ManagedMintTokenFactory:
             return self._cached_token
         if self._rate_limited_until is not None and time.monotonic() < self._rate_limited_until:
             return self._still_valid_cached_token(now)
-        rate_limited_since = self._rate_limited_since
-        self._rate_limited_until = self._rate_limited_since = None
+        rate_limited = False
         try:
             token, expires_at = _mint_managed_owner_token(
                 self._mint_url,
@@ -1228,7 +1235,8 @@ class _ManagedMintTokenFactory:
         except httpx.HTTPStatusError as exc:
             response = exc.response
             if response.status_code == 429:
-                self._hold_after_rate_limit(response, rate_limited_since)
+                rate_limited = True
+                self._hold_after_rate_limit(response)
                 return self._still_valid_cached_token(now)
             if (
                 response.status_code in (400, 404)
@@ -1269,6 +1277,9 @@ class _ManagedMintTokenFactory:
             # it is still valid; otherwise report "no token" and let the
             # tunnel's / HTTP client's on-401 retry drive the next mint.
             return self._still_valid_cached_token(now)
+        finally:
+            if not rate_limited:
+                self._rate_limited_until = self._rate_limited_since = None
         self._cached_token = token
         self._cached_expires_at = expires_at
         self._rate_limit_backoff_s = _MINT_RATE_LIMIT_INITIAL_BACKOFF_S
@@ -1303,11 +1314,21 @@ class _ManagedMintTokenFactory:
             limited = (max(0.0, self._rate_limited_until - now), now - self._rate_limited_since)
             return token, self.declined, limited
 
-    def _hold_after_rate_limit(self, response: httpx.Response, since: float | None) -> None:
+    @property
+    def rate_limited_since(self) -> float | None:
+        """Monotonic time of the current run of 429s' first one, while callbacks lack a token.
+
+        Read without the lock, so a callback sees the run while a replacement mint
+        holds the lock. ``None`` while a still-valid cached token keeps serving.
+        """
+        if self._still_valid_cached_token(time.time()) is not None:
+            return None
+        return self._rate_limited_since
+
+    def _hold_after_rate_limit(self, response: httpx.Response) -> None:
         """Hold the next mint until ``Retry-After``, else a jittered backoff that grows per 429.
 
         :param response: The mint's 429 response.
-        :param since: When this run of 429s began, or ``None`` for its first.
         """
         from omnigent.util.http_retry import bounded_retry_after_seconds, jittered_retry_delay
 
@@ -1319,7 +1340,8 @@ class _ManagedMintTokenFactory:
                 response, fallback=_MINT_RATE_LIMIT_MAX_BACKOFF_S, max_delay=math.inf
             )
         now = time.monotonic()
-        self._rate_limited_since = now if since is None else since
+        if self._rate_limited_since is None:
+            self._rate_limited_since = now
         self._rate_limited_until = now + delay
         self._rate_limit_backoff_s = min(
             self._rate_limit_backoff_s * 2, _MINT_RATE_LIMIT_MAX_BACKOFF_S
