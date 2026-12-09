@@ -81,12 +81,12 @@ interview:
 
 Two calls start every setup. Make no others before your first question.
 
-1. If your tools load on demand (on Claude, through `ToolSearch`), load this
-   skill's tool by its exact name in one search:
-   `select:mcp__omnigent__sys_project_setup_propose`. Add
-   `mcp__omnigent__sys_project_team_read` to that same search only when copying
-   a team. Never search by keyword. If the tool is already listed, as on Codex,
-   skip this.
+1. If your tools load on demand, load this skill's tool by its exact name in
+   one search, for example `select:mcp__omnigent__sys_project_setup_propose` on
+   Claude's `ToolSearch`. If your search doesn't take that form, search once for
+   `sys_project_setup_propose`. When copying a team, load
+   `sys_project_team_read` the same way, in that same search. Don't browse by
+   keyword. If the tool is already listed, as on Codex, skip this.
 2. Call `sys_project_setup_propose` with only a `reason`, such as "Setting up
    with you". The Team panel then shows the setup under way, so no button offers
    to start another. Its result's `project` is the project as it stands: the team

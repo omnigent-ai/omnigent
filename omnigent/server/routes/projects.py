@@ -1682,6 +1682,52 @@ def create_projects_router(
             await _refuse_wider_audience(request, target, source)
         return await _team_pack(source, user_id)
 
+    async def _lead_audience(
+        request: Request, project: Project
+    ) -> tuple[set[str], set[str]] | None:
+        """Who can read the calling Lead's work here, besides the owner.
+
+        :returns: The project's members, and everyone the Lead session (or its root) is
+            shared with, by effective access; ``None`` when it has more grants than are
+            checked, so callers fail closed.
+        """
+        shares = await asyncio.to_thread(
+            project_store.list_shares, project.id, user_id=project.user_id
+        )
+        members = {share.user_id for share in shares}
+        session_readers: set[str] = set()
+        calling = normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+        if permission_store is not None and conversation_store is not None and calling:
+            session = await asyncio.to_thread(conversation_store.get_conversation, calling)
+            sessions = {calling}
+            if session is not None and session.root_conversation_id:
+                sessions.add(session.root_conversation_id)
+            for session_id in sessions:
+                # Effective access, so people reaching the Lead through a group count too.
+                grants, more = await asyncio.to_thread(
+                    permission_store.list_for_session, session_id, limit=_AUDIENCE_GRANT_LIMIT
+                )
+                if more is not None:
+                    return None
+                session_readers.update(grant.user_id for grant in grants)
+
+        def others(users: set[str]) -> set[str]:
+            return {user for user in users if not same_user_id(user, project.user_id)}
+
+        return others(members), others(session_readers)
+
+    async def _lead_shared_beyond_members(request: Request, project: Project) -> bool:
+        """Whether the Lead session reaches anyone outside the project, or everyone."""
+        audience = await _lead_audience(request, project)
+        if audience is None:
+            return True
+        members, session_readers = audience
+        known = {member.casefold() for member in members}
+        return any(
+            reader == RESERVED_USER_PUBLIC or reader.casefold() not in known
+            for reader in session_readers
+        )
+
     async def _refuse_wider_audience(request: Request, target: Project, source: Project) -> None:
         """Refuse when anyone who can read the Lead's work here can't see the source.
 
@@ -1699,25 +1745,11 @@ def create_projects_router(
             found = await asyncio.to_thread(project_store.get, source.id, user_id=user_id)
             return found is not None
 
-        shares = await asyncio.to_thread(
-            project_store.list_shares, target.id, user_id=target.user_id
-        )
-        readers = {share.user_id for share in shares}
-        calling = normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
-        if permission_store is not None and conversation_store is not None and calling:
-            session = await asyncio.to_thread(conversation_store.get_conversation, calling)
-            sessions = {calling}
-            if session is not None and session.root_conversation_id:
-                sessions.add(session.root_conversation_id)
-            for session_id in sessions:
-                # Effective access, so people reaching the Lead through a group count too.
-                grants, more = await asyncio.to_thread(
-                    permission_store.list_for_session, session_id, limit=_AUDIENCE_GRANT_LIMIT
-                )
-                if more is not None:
-                    raise refused
-                readers.update(grant.user_id for grant in grants)
-        readers = {reader for reader in readers if not same_user_id(reader, target.user_id)}
+        audience = await _lead_audience(request, target)
+        if audience is None:
+            raise refused
+        members, session_readers = audience
+        readers = members | session_readers
         if RESERVED_USER_PUBLIC in readers:
             raise refused
         for reader in readers:
@@ -1901,29 +1933,39 @@ def create_projects_router(
         result = _setup_body(proposal, current)
         if not body.roles and all(value is None for value in parts.values()):
             # Opening the setup: hand the Lead what it needs to plan, in the same call.
-            result["project"] = await _setup_snapshot(project, user_id)
+            result["project"] = await _setup_snapshot(request, project, user_id)
         return result
 
-    async def _setup_snapshot(project: Project, user_id: str | None) -> dict[str, Any]:
+    async def _setup_snapshot(
+        request: Request, project: Project, user_id: str | None
+    ) -> dict[str, Any]:
         """A small view of the project for the Lead opening a setup.
 
         Its team by name and one-line summary, its stages and which hold tickets, and its
-        description: what the Lead could read already, without the personas' full text.
+        description, without the personas' full text. The description is left out while
+        the Lead session is shared beyond the project's members: it's new to the Lead.
         """
         identities = await asyncio.to_thread(
             project_store.list_identities, project.id, user_id=project.user_id
         )
-        description = project.description or ""
-        if len(description) > SETUP_SNAPSHOT_DESCRIPTION_MAX_CHARS:
-            description = description[: SETUP_SNAPSHOT_DESCRIPTION_MAX_CHARS - 1].rstrip() + "…"
         snapshot: dict[str, Any] = {
             "name": project.name,
-            "description": description or None,
             "team": [
                 {"name": identity.name, "summary": role_summary_line(identity.instructions)}
                 for identity in identities
             ],
         }
+        if await _lead_shared_beyond_members(request, project):
+            snapshot["description_withheld"] = (
+                "This Lead session is shared beyond the project's members, so the "
+                "description isn't included; ask the owner about it."
+            )
+        else:
+            description = project.description or ""
+            if len(description) > SETUP_SNAPSHOT_DESCRIPTION_MAX_CHARS:
+                cut = SETUP_SNAPSHOT_DESCRIPTION_MAX_CHARS - 1
+                description = description[:cut].rstrip() + "…"
+            snapshot["description"] = description or None
         if ticket_store is not None:
             board = await asyncio.to_thread(
                 ticket_store.stages, project.id, user_id=user_id, include_usage=True

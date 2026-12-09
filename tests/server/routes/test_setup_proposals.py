@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProjectSetupProposal, SqlProjectSetupRole
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SLACK_RESPONDER_LABEL_KEY,
@@ -890,3 +890,51 @@ async def test_opening_again_keeps_the_lead_setup_under_way(
     assert [role["name"] for role in body["roles"]] == ["QA"] and body["mandate"] == "## Goal"
     assert "project" in body
     assert [item["id"] for item in await _pending(client, project)] == [proposal["id"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reader", "withheld"),
+    [(BOB, False), ("carol@example.com", True), (RESERVED_USER_PUBLIC, True)],
+)
+async def test_the_snapshot_keeps_the_description_from_readers_outside_the_project(
+    multi_user_client: httpx.AsyncClient, db_uri: str, reader: str, withheld: bool
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    patched = await client.patch(
+        project["path"], json={"description": "Internal plans."}, headers=OWNER
+    )
+    assert patched.status_code == 200, patched.text
+    # Bob is a member; Carol isn't; the public grant reaches anyone.
+    lead = project["lead"][ORCHESTRATION_SOURCE_HEADER]
+    SqlAlchemyPermissionStore(db_uri).grant(reader, lead, LEVEL_READ)
+    snapshot = (await _propose(client, project, project["lead"])).json()["project"]
+    assert ("Internal plans." in str(snapshot)) is not withheld
+    assert ("description_withheld" in snapshot) is withheld
+    assert snapshot["team"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["older than a day", "another session's"])
+async def test_opening_again_replaces_a_stale_or_another_sessions_setup(
+    multi_user_client: httpx.AsyncClient, db_uri: str, change: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposal = (await _propose(client, project, project["lead"], roles=[_role("QA")])).json()
+    engine = sa.create_engine(db_uri)
+    try:
+        with engine.begin() as connection:
+            row = SqlProjectSetupProposal.__table__
+            values = (
+                {"created_at": proposal["created_at"] - 25 * 60 * 60}
+                if change == "older than a day"
+                else {"created_by_session_id": "a" * 32}
+            )
+            connection.execute(sa.update(row).where(row.c.id == proposal["id"]).values(**values))
+    finally:
+        engine.dispose()
+    reopened = (await _propose(client, project, project["lead"])).json()
+    # A fresh interview starts clean instead of inheriting the old setup.
+    assert reopened["id"] != proposal["id"] and reopened["roles"] == []

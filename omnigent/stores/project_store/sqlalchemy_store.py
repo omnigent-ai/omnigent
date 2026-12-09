@@ -424,6 +424,10 @@ def _normalize_setup_role(role: SetupRole) -> SetupRole:
     )
 
 
+# How long a Lead's setup survives it opening a setup again; older ones start over.
+SETUP_CARRY_OVER_SECONDS = 24 * 60 * 60
+
+
 def _setup_proposal_entity(
     row: SqlProjectSetupProposal, roles: Sequence[SqlProjectSetupRole]
 ) -> SetupProposal:
@@ -1309,9 +1313,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                 opening
                 and not stages
                 and pending is not None
-                and pending.created_by_session_id is not None
+                and pending.created_by_session_id == session_id
+                and now_epoch() - pending.created_at < SETUP_CARRY_OVER_SECONDS
             ):
-                # Opening again keeps the Lead's setup under way, with whatever still waits.
+                # The same Lead opening again soon after keeps its setup, with what still
+                # waits; an older or another session's setup is replaced as usual.
                 return _setup_proposal_entity(
                     pending, self._setup_role_rows(session, project_id, pending.id)
                 )
