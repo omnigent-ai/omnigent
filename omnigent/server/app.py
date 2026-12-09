@@ -187,6 +187,7 @@ from omnigent.server.routes.sessions import (
     CLIENT_SESSION_EVENT_TYPES,
     SessionLiveness,
     announce_hosts_changed,
+    announce_projects_changed,
     create_sessions_router,
     set_relay_host_offline_probe,
     set_server_host_registry,
@@ -2692,6 +2693,8 @@ def create_app(
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
+            if factory_inputs is not None:
+                factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(enabled=factory_background_open)
             if app.state.factory is not None
@@ -3076,6 +3079,7 @@ def create_app(
         return account_authority_scope(owner_id, generation)
 
     app.state.permission_store = permission_store
+    app.state.factory_owner_scope = factory_owner_scope
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
     app.state.mcp_gateway_backend = mcp_gateway_backend
@@ -3233,6 +3237,7 @@ def create_app(
             ),
             factory_tables_ready=project_store.factory_tables_ready,
             sql_grants_ready=project_store.sql_grants_ready,
+            ticket_numbers_ready=project_store.ticket_numbers_ready,
             owner_handoffs_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_OWNER_HANDOFFS),
                 "factory_owner_handoffs",
@@ -5288,6 +5293,7 @@ def create_app(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            announce_projects_changed=announce_projects_changed,
         ),
     )
     # Each beta route answers 404 while Factory is off for the caller or the project.

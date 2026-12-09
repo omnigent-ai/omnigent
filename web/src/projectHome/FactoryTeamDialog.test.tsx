@@ -4,9 +4,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
+import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
   APPROVAL_SKIPPING_MODES,
@@ -148,11 +150,13 @@ function serve({
   override,
   projectConfig = {},
   betaAvailable = false,
+  leadSessionControls = true,
   roleKpis = {},
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
   betaAvailable?: boolean;
+  leadSessionControls?: boolean;
   /** Each role's own KPI values, by identity id; a role left out has none. */
   roleKpis?: Record<string, FactoryKpiValue[]>;
   optedIn?: boolean;
@@ -164,6 +168,7 @@ function serve({
     method: string,
     path: string,
     body: unknown,
+    headers: Headers,
   ) => Reply | undefined | Promise<Reply | undefined>;
 }): Recorded[] {
   const recorded: Recorded[] = [];
@@ -192,8 +197,9 @@ function serve({
     path: string,
     body: unknown,
     search: URLSearchParams,
+    headers: Headers,
   ): Promise<Reply> {
-    const fromOverride = await override?.(method, path, body);
+    const fromOverride = await override?.(method, path, body, headers);
     if (fromOverride) return fromOverride;
     if (betaAvailable && path === `${PROJECT}/kpis/values`) {
       const identityId = search.get("identity_id");
@@ -274,6 +280,7 @@ function serve({
         200,
         {
           ...list(storedIdentities),
+          ...(leadSessionControls && { lead_session_controls: true }),
           router_identity_id: routerId,
           reviewer_identity_id: reviewerId,
           ...(reviewerIds !== undefined && { reviewer_identity_ids: reviewerIds }),
@@ -319,6 +326,7 @@ function serve({
         url.pathname,
         raw === undefined ? undefined : JSON.parse(raw),
         url.searchParams,
+        new Headers(init?.headers),
       );
       return new Response(JSON.stringify(reply), {
         status,
@@ -350,34 +358,36 @@ function renderHome(
           features: { factory },
         }}
       >
-        <MemoryRouter initialEntries={["/projects/Payments"]}>
-          <Routes>
-            <Route
-              path="/projects/:projectName"
-              element={
-                <>
-                  <ProjectHomePage />
-                  {showSettings &&
-                    (onSettingsSubmit ? (
-                      <form
-                        aria-label="Project settings"
-                        onSubmit={(event) => {
-                          event.preventDefault();
-                          onSettingsSubmit();
-                        }}
-                      >
+        <TooltipProvider>
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <Routes>
+              <Route
+                path="/projects/:projectName"
+                element={
+                  <>
+                    <ProjectHomePage />
+                    {showSettings &&
+                      (onSettingsSubmit ? (
+                        <form
+                          aria-label="Project settings"
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            onSettingsSubmit();
+                          }}
+                        >
+                          <FactoryOptInField projectId={PROJECT_ID} />
+                        </form>
+                      ) : (
                         <FactoryOptInField projectId={PROJECT_ID} />
-                      </form>
-                    ) : (
-                      <FactoryOptInField projectId={PROJECT_ID} />
-                    ))}
-                </>
-              }
-            />
-            <Route path="/c/:sessionId" element={<p>Session page</p>} />
-          </Routes>
-          <LocationProbe />
-        </MemoryRouter>
+                      ))}
+                  </>
+                }
+              />
+              <Route path="/c/:sessionId" element={<p>Session page</p>} />
+            </Routes>
+            <LocationProbe />
+          </MemoryRouter>
+        </TooltipProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
@@ -417,9 +427,15 @@ function renderOptIn(factory: boolean) {
   );
 }
 
-/** Opens the Team on the Lead; most tests read its settings, so this unfolds them too. */
+/**
+ * Opens the Team on the Lead through the rail's Team panel, opening the panel unless it's
+ * already open; most tests read its settings, so this unfolds them too.
+ */
 async function openTeam({ unfold = true }: { unfold?: boolean } = {}) {
-  fireEvent.click(await screen.findByRole("button", { name: "Team" }));
+  if (!screen.queryByRole("tabpanel", { name: "Team" }))
+    fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+  const panel = await screen.findByRole("tabpanel", { name: "Team" });
+  fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
   const dialog = await screen.findByTestId("factory-team-dialog");
   await within(dialog).findByRole("navigation", { name: "Team" });
   if (unfold) unfoldSettings(dialog);
@@ -935,7 +951,7 @@ describe("the Factory Team", () => {
     await waitFor(() =>
       expect(recorded.some((call) => call.path === `${PROJECT}/factory`)).toBe(true),
     );
-    expect(screen.queryByRole("button", { name: "Team" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Team" })).not.toBeInTheDocument();
     expect(recorded.filter((call) => /\/identities/.test(call.path))).toEqual([]);
   });
 
@@ -1024,7 +1040,12 @@ describe("the Factory Team", () => {
           : undefined,
     });
     renderHome();
-    fireEvent.click(await screen.findByRole("button", { name: "Team" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    await within(panel).findByText("Couldn’t load this project’s team.");
+    expect(within(panel).queryByRole("list", { name: "Team members" })).toBeNull();
+    // Edit team opens the dialog before the roster loads, so the dialog's own load fails too.
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
     const dialog = await screen.findByTestId("factory-team-dialog");
     await within(dialog).findByText("Couldn’t load this project’s team.");
     expect(within(dialog).queryByRole("navigation", { name: "Team" })).toBeNull();
@@ -1032,6 +1053,10 @@ describe("the Factory Team", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
     await within(dialog).findByRole("navigation", { name: "Team" });
     expect(within(dialog).queryByRole("alert")).toBeNull();
+    // The roster the dialog loaded also fills the panel behind it.
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await within(panel).findByRole("list", { name: "Team members" });
+    expect(within(panel).queryByRole("alert")).toBeNull();
   });
 
   it("keeps a newly created role available when refreshing the team fails", async () => {
@@ -1439,25 +1464,154 @@ describe("the Factory Team", () => {
     ]);
   });
 
-  it("links others to a role's live session and starts nothing", async () => {
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])("keeps older-server Lead actions at owner=%s live=%s", async (owned, live) => {
     const recorded = serve({
-      owned: false,
+      owned,
       level: MANAGER,
-      identities: [LEAD, { ...DESIGNER, active_session_id: LIVE_SESSION }],
+      leadSessionControls: false,
+      identities: [{ ...LEAD, active_session_id: live ? LIVE_SESSION : null }],
     });
     renderHome();
     const dialog = await openTeam();
-    expect(within(dialog).queryByRole("button", { name: /session/ })).toBeNull();
-    expect(
-      within(dialog).getByText("Only the project owner starts Lead’s sessions."),
-    ).toBeVisible();
-    pick(dialog, "Designer");
-    expect(within(dialog).getByRole("link", { name: "Open session" })).toHaveAttribute(
-      "href",
-      `/c/${LIVE_SESSION}`,
-    );
+    expect(within(dialog).queryByRole("button", { name: "Stop session" })).toBeNull();
+    if (owned) {
+      expect(
+        within(dialog).getByRole("button", { name: live ? "Open session" : "Start session" }),
+      ).toBeVisible();
+    } else if (live) {
+      fireEvent.click(within(dialog).getByRole("link", { name: "Open session" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
+      );
+    } else {
+      expect(within(dialog).queryByRole("button", { name: "Start session" })).toBeNull();
+      expect(
+        within(dialog).getByText("Only the project owner starts Lead’s sessions."),
+      ).toBeVisible();
+    }
     expect(writes(recorded)).toEqual([]);
   });
+
+  it.each([MANAGER, EDITOR, VIEWER])(
+    "keeps non-Lead starts owner-only at level %s",
+    async (level) => {
+      const recorded = serve({
+        owned: false,
+        level,
+        identities: [LEAD, { ...DESIGNER, active_session_id: LIVE_SESSION }],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      if (level === MANAGER) {
+        expect(within(dialog).getByRole("button", { name: "Start session" })).toBeVisible();
+      } else {
+        expect(within(dialog).queryByRole("button", { name: /session/ })).toBeNull();
+        expect(
+          within(dialog).getByText(
+            "Only the project owner or a Manager starts the Lead’s sessions.",
+          ),
+        ).toBeVisible();
+      }
+      pick(dialog, "Designer");
+      expect(within(dialog).getByRole("link", { name: "Open session" })).toHaveAttribute(
+        "href",
+        `/c/${LIVE_SESSION}`,
+      );
+      expect(writes(recorded)).toEqual([]);
+    },
+  );
+
+  it.each(["owner-host", null])(
+    "lets a Manager start and stop the Lead and shows who did each (%s)",
+    async (sliceKey) => {
+      // A shared-project journey guards the controls, bodyless requests and provenance together.
+      let running = false;
+      let stopped = false;
+      let stopRequests = 0;
+      const recorded = serve({
+        owned: false,
+        level: MANAGER,
+        override: (method, path, _body, headers) => {
+          if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session`) {
+            running = true;
+            return [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: true }];
+          }
+          if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session/stop`) {
+            if (stopRequests++ === 0) {
+              return [
+                400,
+                {
+                  error: {
+                    code: "wrong_replica",
+                    message: "Use the Lead's replica",
+                    slice_key: sliceKey,
+                  },
+                },
+              ];
+            }
+            expect(headers.get(SLICE_KEY_HEADER)).toBe(sliceKey ?? "");
+            running = false;
+            stopped = true;
+            return [200, { session_id: LIVE_SESSION, stopped: true }];
+          }
+          if (method === "GET" && path === `${PROJECT}/identities`) {
+            return [
+              200,
+              {
+                object: "list",
+                next_cursor: null,
+                data: [
+                  {
+                    ...LEAD,
+                    active_session_id: running ? LIVE_SESSION : null,
+                    ...(running
+                      ? { session_started_by: "riley.stone@example.com" }
+                      : stopped
+                        ? { session_stopped_by: "riley.stone@example.com" }
+                        : {}),
+                  },
+                ],
+                router_identity_id: "orchestrator",
+                lead_session_controls: true,
+              },
+            ];
+          }
+          return undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
+      );
+      cleanup();
+      renderHome();
+      const runningDialog = await openTeam();
+      expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
+      fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
+      expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
+      expect(within(runningDialog).getByRole("button", { name: "Start session" })).toBeVisible();
+      expect(writes(recorded)).toEqual([
+        { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
+        {
+          method: "POST",
+          path: `${PROJECT}/identities/orchestrator/session/stop`,
+          body: undefined,
+        },
+        {
+          method: "POST",
+          path: `${PROJECT}/identities/orchestrator/session/stop`,
+          body: undefined,
+        },
+      ]);
+    },
+  );
 
   it("lets a Manager edit the Lead, and retire and delete roles", async () => {
     const recorded = serve({ owned: false, level: MANAGER });
@@ -1693,6 +1847,13 @@ describe("Factory routing and opt-in", () => {
       expect(within(boardStatus).queryByRole("combobox")).not.toBeInTheDocument();
       expect(within(setupStatus).getByText("No reviewer set")).toBeInTheDocument();
 
+      // The Team panel the board's status points to shows the same reviewer status.
+      fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+      const teamStatus = await within(
+        await screen.findByRole("tabpanel", { name: "Team" }),
+      ).findByRole("region", { name: "Agent review" });
+      expect(within(teamStatus).getByText("No reviewer set")).toBeInTheDocument();
+      expect(within(teamStatus).queryByRole("combobox")).not.toBeInTheDocument();
       const initialDialog = await openTeam();
       pick(initialDialog, "Routing");
       expect(within(initialDialog).getByText("No reviewer set")).toBeInTheDocument();
@@ -1706,6 +1867,7 @@ describe("Factory routing and opt-in", () => {
       );
       expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
       expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+      expect(within(teamStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
       expect(writes(recorded).at(-1)).toEqual({
         method: "PUT",
         path: `${PROJECT}/factory/reviewer`,
@@ -1730,7 +1892,9 @@ describe("Factory routing and opt-in", () => {
 
     const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
     expect(await within(setupStatus).findByText("Project owner only")).toBeInTheDocument();
-    await screen.findByRole("button", { name: "Team" });
+    fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    await within(panel).findByRole("list", { name: "Team members" });
     expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
     expect(
       within(setupStatus).queryByText("Automatic review handoffs need a configured role."),
@@ -2210,7 +2374,7 @@ describe("Factory routing and opt-in", () => {
     await waitFor(() => expect(toggle).not.toBeDisabled());
     expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.click(toggle);
-    await screen.findByRole("button", { name: "Team" });
+    await screen.findByRole("tab", { name: "Team" });
     expect(writes(recorded)[0]).toEqual({
       method: "PUT",
       path: `${PROJECT}/factory`,
@@ -2283,16 +2447,16 @@ describe("Factory routing and opt-in", () => {
     renderHome(true, true);
     const toggle = await screen.findByRole("switch", { name: "Factory" });
     await waitFor(() => expect(toggle).not.toBeDisabled());
-    await screen.findByRole("button", { name: "Team" });
+    await screen.findByRole("tab", { name: "Team" });
     fireEvent.click(toggle);
     await screen.findByTestId("sessions-board");
-    expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Team" })).toBeNull();
   });
 
   it("hides opt-in for shared Managers", async () => {
     serve({ owned: false, level: MANAGER });
     renderHome(true, true);
-    await screen.findByRole("button", { name: "Team" });
+    await screen.findByRole("tab", { name: "Team" });
     expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
   });
 
@@ -2318,7 +2482,7 @@ describe("Factory routing and opt-in", () => {
     renderHome(false, true);
     await screen.findByTestId("sessions-board");
     expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Team" })).toBeNull();
     expect(recorded.filter((call) => FACTORY_ROUTE.test(call.path))).toEqual([]);
   });
 });

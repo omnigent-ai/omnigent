@@ -216,21 +216,21 @@ function SessionCard({
       data-testid="factory-role-card"
       data-chat-session={card.sessionId}
       className={cn(
-        "flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
+        "flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 group-data-[columns=1]/ticket:items-center hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
         respond && "bg-brand-accent/10 hover:bg-brand-accent/15",
       )}
     >
       {card.role ? (
-        <FactoryAvatar name={card.role.name} colorKey={card.role.id} className="mt-0.5" />
+        <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
       ) : (
-        <BotIcon aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+        <BotIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
       )}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
         <span className="font-medium wrap-anywhere">{name}</span>
         <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
           {card.involvement}
         </span>
-        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs group-data-[columns=1]/ticket:ml-auto">
+        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs group-data-[columns=1]/ticket:ml-auto group-data-[columns=1]/ticket:pt-0">
           <span
             data-testid="factory-role-status"
             className="flex items-center gap-1.5 text-muted-foreground"
@@ -258,15 +258,18 @@ function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdent
   return (
     <div
       data-testid="factory-role-card"
-      className="flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2"
+      className="flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 group-data-[columns=1]/ticket:items-center"
     >
-      <FactoryAvatar name={card.role.name} colorKey={card.role.id} className="mt-0.5" />
+      <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
         <span className="font-medium wrap-anywhere">{card.role.name}</span>
         <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
           {card.involvement}
         </span>
-        <span data-testid="factory-role-status" className="pt-0.5 text-xs text-muted-foreground">
+        <span
+          data-testid="factory-role-status"
+          className="pt-0.5 text-xs text-muted-foreground group-data-[columns=1]/ticket:pt-0"
+        >
           No session
         </span>
       </span>

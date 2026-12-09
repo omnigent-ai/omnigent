@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
@@ -46,6 +46,10 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.file_lifecycle import FILES_DELETING
+from omnigent.factory.helper_limit import (
+    MAX_CONCURRENT_HELPERS_SETTING,
+    validate_max_concurrent_helpers,
+)
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     IDENTITY_MAX_COUNT,
@@ -112,6 +116,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         "mandate": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         RETIRED_SETTING: LEVEL_MANAGE,
+        MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
 )
 #: The settings a write may name. Keys a newer server stored are kept, but only that
@@ -129,6 +134,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         EXTRA_REVIEWERS_SETTING,
         RETIRED_SETTING,
         REVIEW_STAGE_SETTING,
+        MAX_CONCURRENT_HELPERS_SETTING,
     }
 )
 #: Largest mandate, in UTF-8 bytes.
@@ -276,6 +282,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
+    if key == MAX_CONCURRENT_HELPERS_SETTING:
+        return validate_max_concurrent_helpers(value)
     return value
 
 
@@ -428,6 +436,45 @@ class SqlAlchemyFactorySettingsStore:
                     )
                 )
             )
+
+    def update_session_defaults(
+        self,
+        project_id: str,
+        *,
+        actor_user_id: str | None,
+        expected: Mapping[str, str | None],
+        changes: Mapping[str, str | None],
+        authorize: Callable[[Project, Session], None],
+    ) -> tuple[Project, bool]:
+        """Compare and set only model and effort under the project's write lock."""
+        if set(changes) - {"model", "effort"}:
+            raise _invalid("Only model and effort can change on this route")
+
+        def write(session: Session) -> tuple[Project, bool]:
+            require_active_account(session, actor_user_id)
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if row is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            project = project_entity(row)
+            authorize(project, session)
+            current = {key: project.config.get(key) for key in ("model", "effort")}
+            if current != dict(expected):
+                return project, False
+            config = dict(project.config)
+            for key, value in changes.items():
+                if value is None:
+                    config.pop(key, None)
+                else:
+                    config[key] = value
+            encoded = encode_config(config)
+            if row.config != encoded:
+                row.config = encoded
+                row.updated_at = now_epoch()
+            return project_entity(row), True
+
+        return run_write_transaction(self._session, "update_session_defaults", write)
 
     def update(
         self,

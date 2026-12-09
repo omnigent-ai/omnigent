@@ -1,3 +1,4 @@
+// Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -875,7 +876,7 @@ describe("Sidebar session list", () => {
 
           const link = screen.getByRole("link", { name: id });
           if (pinned) fireEvent.focus(link);
-          else fireEvent.pointerMove(link, { pointerType: "mouse" });
+          else fireEvent.pointerEnter(link, { pointerType: "mouse" });
           const content = await screen.findByTestId(
             pinned ? "pinned-project-flyout" : "session-tooltip-content",
           );
@@ -2075,7 +2076,7 @@ describe("Sidebar session list", () => {
     const row = screen.getByRole("link", { name: title });
     expect(row).not.toHaveAttribute("title");
 
-    fireEvent.pointerMove(row, { pointerType: "mouse" });
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
     await waitFor(() => {
       const tooltip = screen.getByTestId("session-tooltip-content");
       expect(tooltip).toHaveTextContent(title);
@@ -2126,7 +2127,7 @@ describe("Sidebar session list", () => {
     const row = screen.getByText("Worktree session").closest("a")!;
     expect(within(row).queryByText(branch)).toBeNull();
 
-    fireEvent.pointerMove(row, { pointerType: "mouse" });
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
     await waitFor(() => {
       expect(screen.getAllByTestId("session-tooltip-branch")[0]).toHaveTextContent(branch);
     });
@@ -2179,7 +2180,7 @@ describe("Sidebar session list", () => {
     mockConversations([conv("conv_location", "Codex", { host_id: hostId })]);
     renderSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_location" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_location" }), {
       pointerType: "mouse",
     });
 
@@ -2498,7 +2499,7 @@ describe("Sidebar failed session indicator", () => {
         state,
       );
       if (pinned) fireEvent.focus(row);
-      else fireEvent.pointerMove(row, { pointerType: "mouse" });
+      else fireEvent.pointerEnter(row, { pointerType: "mouse" });
       return screen.findByTestId(pinned ? "pinned-project-flyout" : "session-tooltip-content");
     }
 
@@ -2985,7 +2986,7 @@ describe("Sidebar sections", () => {
     ]);
     renderSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: /conv_parent/ }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: /conv_parent/ }), {
       pointerType: "mouse",
     });
     expect(await screen.findByTestId("session-tooltip-family")).toHaveTextContent(
@@ -2994,7 +2995,7 @@ describe("Sidebar sections", () => {
     cleanup();
 
     renderSidebar();
-    fireEvent.pointerMove(screen.getByRole("link", { name: /conv_nested_a/ }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: /conv_nested_a/ }), {
       pointerType: "mouse",
     });
     expect(await screen.findByTestId("session-tooltip-family")).toHaveTextContent(
@@ -3148,59 +3149,74 @@ describe("Sidebar tabs", () => {
     expect(within(archivedPinned).getByText("conv_shared")).toBeInTheDocument();
   });
 
-  it("keeps shared projects reachable through paging failures and recovery on Others", async () => {
-    projectsMock.push("Alpha");
-    mockConversations([
-      conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
-      conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
-    ]);
-    const first = { id: "a".repeat(32), name: "Shared planning" };
-    const second = { id: "b".repeat(32), name: "Shared delivery" };
-    let failedPage: string | null | undefined = null;
-    const originalFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
-      if (url.pathname !== "/v1/factory/shared-projects") return originalFetch(input, init);
-      const cursor = url.searchParams.get("after");
-      if (cursor === failedPage) return Response.json({ detail: "Unavailable" }, { status: 503 });
-      return Response.json({
-        object: "list",
-        data: cursor === null ? [first] : [second],
-        next_cursor: cursor === null ? "next-projects" : null,
+  it.each([503, 403])(
+    "keeps cached shared projects only for retryable paging failures on Others (HTTP %i)",
+    async (failureStatus) => {
+      projectsMock.push("Alpha");
+      mockConversations([
+        conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
+        conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+      ]);
+      const first = { id: "a".repeat(32), name: "Shared planning" };
+      const second = { id: "b".repeat(32), name: "Shared delivery" };
+      let failedPage: string | null | undefined = null;
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+        if (url.pathname !== "/v1/factory/shared-projects") return originalFetch(input, init);
+        const cursor = url.searchParams.get("after");
+        if (cursor === failedPage)
+          return Response.json({ detail: "Unavailable" }, { status: failureStatus });
+        return Response.json({
+          object: "list",
+          data: cursor === null ? [first] : [second],
+          next_cursor: cursor === null ? "next-projects" : null,
+        });
       });
-    });
-    onTestFinished(() => {
-      vi.stubGlobal("fetch", originalFetch);
-    });
-    renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, factory_available: true });
-    expect(screen.getByText("Projects")).toBeInTheDocument();
+      onTestFinished(() => {
+        vi.stubGlobal("fetch", originalFetch);
+      });
+      renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, factory_available: true });
+      expect(screen.getByText("Projects")).toBeInTheDocument();
 
-    showSharedTab();
-    expect(screen.getByText("Projects")).toBeInTheDocument();
-    expect(screen.queryByText("Alpha")).toBeNull();
-    expect(screen.getByText("conv_shared")).toBeInTheDocument();
-    const initialRetry = await screen.findByRole("button", { name: "Retry shared projects" });
-    failedPage = undefined;
-    fireEvent.click(initialRetry);
-    const firstLink = await screen.findByTitle(`Shared project: ${first.name}`);
-    expect(firstLink).toHaveAttribute("href", `/projects/Shared%20planning?projectId=${first.id}`);
-    failedPage = "next-projects";
-    fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
-    const retry = await screen.findByRole("button", { name: "Retry shared projects" });
-    failedPage = undefined;
-    fireEvent.click(retry);
-    await screen.findByTitle(`Shared project: ${first.name}`);
-    fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
-    expect(await screen.findByTitle(`Shared project: ${second.name}`)).toHaveAttribute(
-      "href",
-      `/projects/Shared%20delivery?projectId=${second.id}`,
-    );
-    expect(screen.getByTitle(`Shared project: ${first.name}`)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Show more projects" })).toBeNull();
-    selectSessionFilter("mine");
-    expect(screen.getByRole("button", { name: "Alpha" })).toBeInTheDocument();
-    expect(screen.queryByTitle(`Shared project: ${second.name}`)).toBeNull();
-  });
+      showSharedTab();
+      expect(screen.getByText("Projects")).toBeInTheDocument();
+      expect(screen.queryByText("Alpha")).toBeNull();
+      expect(screen.getByText("conv_shared")).toBeInTheDocument();
+      const initialRetry = await screen.findByRole("button", { name: "Retry shared projects" });
+      failedPage = undefined;
+      fireEvent.click(initialRetry);
+      const firstLink = await screen.findByTitle(`Shared project: ${first.name}`);
+      expect(firstLink).toHaveAttribute(
+        "href",
+        `/projects/Shared%20planning?projectId=${first.id}`,
+      );
+      failedPage = "next-projects";
+      fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+      const retry = await screen.findByRole("button", { name: "Retry shared projects" });
+      if (failureStatus === 503) {
+        expect(screen.getByTitle(`Shared project: ${first.name}`)).toHaveAttribute(
+          "href",
+          `/projects/Shared%20planning?projectId=${first.id}`,
+        );
+      } else {
+        expect(screen.queryByTitle(`Shared project: ${first.name}`)).toBeNull();
+      }
+      failedPage = undefined;
+      fireEvent.click(retry);
+      await screen.findByTitle(`Shared project: ${first.name}`);
+      fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+      expect(await screen.findByTitle(`Shared project: ${second.name}`)).toHaveAttribute(
+        "href",
+        `/projects/Shared%20delivery?projectId=${second.id}`,
+      );
+      expect(screen.getByTitle(`Shared project: ${first.name}`)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Show more projects" })).toBeNull();
+      selectSessionFilter("mine");
+      expect(screen.getByRole("button", { name: "Alpha" })).toBeInTheDocument();
+      expect(screen.queryByTitle(`Shared project: ${second.name}`)).toBeNull();
+    },
+  );
 
   it("keeps a shared session in the flat list on a project-name collision", () => {
     // Filing is owner-only (UNLIKE pins), so `projectGroups` membership is
@@ -5969,7 +5985,7 @@ describe("Sidebar view options", () => {
     // Closed tooltips don't fetch: rows only ask for GitHub info once opened.
     expect(usePullRequestInfoMock).not.toHaveBeenCalled();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_gh" }), { pointerType: "mouse" });
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), { pointerType: "mouse" });
     await waitFor(() => {
       const tooltip = screen.getByTestId("session-tooltip-content");
       expect(within(tooltip).getByRole("img", { name: "Claude Code harness" })).toBeTruthy();
@@ -6035,7 +6051,7 @@ describe("Sidebar view options", () => {
       ]);
       renderGroupingSidebar();
 
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_gh" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
         pointerType: "mouse",
       });
       const row = await screen.findByTestId("session-tooltip-pr");
@@ -6059,7 +6075,7 @@ describe("Sidebar view options", () => {
       mockConversations([conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent" })]);
       renderGroupingSidebar();
 
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_gh" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
         pointerType: "mouse",
       });
       expect(await screen.findByTestId("session-tooltip-pr")).toHaveTextContent(/^PR#419 · Open$/);
@@ -6129,7 +6145,7 @@ describe("Sidebar view options", () => {
       ]);
       renderGroupingSidebar();
 
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_gh" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
         pointerType: "mouse",
       });
       expect(await screen.findByTestId("session-tooltip-pr")).toHaveTextContent(
@@ -6162,7 +6178,7 @@ describe("Sidebar view options", () => {
     mockConversations([conv("conv_assoc", "Codex", { workspace: "/Users/me/omnigent" })]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_assoc" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_assoc" }), {
       pointerType: "mouse",
     });
     await waitFor(() => {
@@ -6189,7 +6205,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_offline" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_offline" }), {
       pointerType: "mouse",
     });
     await waitFor(() => {
@@ -6216,7 +6232,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_stale" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_stale" }), {
       pointerType: "mouse",
     });
     await waitFor(() =>
@@ -6230,7 +6246,7 @@ describe("Sidebar view options", () => {
     mockConversations([conv("conv_bare", "Codex", { owner: null })]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_bare" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_bare" }), {
       pointerType: "mouse",
     });
     await screen.findByTestId("session-tooltip-content");
@@ -6246,7 +6262,7 @@ describe("Sidebar view options", () => {
       ]);
       renderGroupingSidebar();
 
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_mine" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_mine" }), {
         pointerType: "mouse",
       });
       await waitFor(() => {
@@ -6286,7 +6302,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_worker" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_worker" }), {
       pointerType: "mouse",
     });
     const tooltip = await screen.findByTestId("session-tooltip-content");
@@ -6311,7 +6327,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_worker" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_worker" }), {
       pointerType: "mouse",
     });
     expect(await screen.findByText("Another session")).toBeInTheDocument();
@@ -6337,14 +6353,14 @@ describe("Sidebar view options", () => {
     renderGroupingSidebar();
     const row = screen.getByRole("link", { name: "conv_worker" });
 
-    fireEvent.pointerMove(row, { pointerType: "mouse" });
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
     expect(await screen.findByText("Release manager")).toBeInTheDocument();
     fireEvent.keyDown(document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("session-tooltip-content")).toBeNull());
 
     // Access was revoked after the first opening; the cached title must not reappear.
     fireEvent.pointerLeave(row, { pointerType: "mouse" });
-    fireEvent.pointerMove(row, { pointerType: "mouse" });
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
     const creator = await screen.findByTestId("session-tooltip-creator");
     expect(creator).toHaveTextContent("Created by…");
     await act(async () => rejectRecheck(new sessionsApi.ApiError("Forbidden", 403, null)));
@@ -6376,7 +6392,7 @@ describe("Sidebar view options", () => {
 
       const link = screen.getByRole("link", { name: "conv_worker" });
       if (pinned) fireEvent.focus(link);
-      else fireEvent.pointerMove(link, { pointerType: "mouse" });
+      else fireEvent.pointerEnter(link, { pointerType: "mouse" });
       const card = await screen.findByTestId(
         pinned ? "pinned-project-flyout" : "session-tooltip-content",
       );
@@ -6449,7 +6465,7 @@ describe("sidebar_grouping_ui release flag", () => {
       fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 
       // The tooltip is the plain one: no harness, no GitHub lookup.
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_mine" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_mine" }), {
         pointerType: "mouse",
       });
       const tooltip = await screen.findByTestId("session-tooltip-content");

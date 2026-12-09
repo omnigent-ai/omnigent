@@ -376,7 +376,7 @@ ClearSessionIntoFreshSession = Callable[
 # for a person's request: ``(request, user_id, body, *, identity_source=None,
 # level_cap=None, role_session=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
-PersonSessionArchive = Callable[[Request, str, str], Awaitable[None]]
+PersonSessionArchive = Callable[..., Awaitable[bool]]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -2623,6 +2623,7 @@ def register_core_routes(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
 
         if parsed_metadata.mcp_registry_services:
@@ -4388,16 +4389,41 @@ def register_core_routes(
         return await _update_session(request, session_id, body, include_usage)
 
     async def _set_session_archived(
-        request: Request, session_id: str, archived: bool, *, delete_worktree: bool = False
-    ) -> None:
-        """Persist archive state and schedule the normal runner teardown."""
-        await asyncio.to_thread(
-            conversation_store.update_conversation, session_id, archived=archived
-        )
+        request: Request,
+        session_id: str,
+        archived: bool,
+        *,
+        delete_worktree: bool = False,
+        expected_runner: Conversation | None = None,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> bool:
+        """Persist archive state and schedule teardown only after a successful write."""
+        if expected_runner is not None:
+            archive_options: dict[str, Any] = (
+                {"expected_identity": expected_identity, "stopped_by": stopped_by}
+                if expected_identity is not None
+                else {}
+            )
+            updated = await asyncio.to_thread(
+                conversation_store.archive_conversation_if_runner,
+                session_id,
+                expected_runner=expected_runner,
+                **archive_options,
+            )
+            if updated is None:
+                return False
+        else:
+            updated = await asyncio.to_thread(
+                conversation_store.update_conversation, session_id, archived=archived
+            )
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
+            from omnigent.server.startup_inputs import forget_factory_idle
+
+            forget_factory_idle(normalize_uuid(session_id) or session_id)
             _prune_session_read_state(session_id)
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
@@ -4422,16 +4448,35 @@ def register_core_routes(
             # Undo arriving on another replica.
             _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
 
-    async def archive_session_for_person(request: Request, user_id: str, session_id: str) -> None:
+        return True
+
+    async def archive_session_for_person(
+        request: Request,
+        user_id: str,
+        session_id: str,
+        *,
+        expected_runner: Conversation | None = None,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
             user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
         )
         await _require_archive_teardown_replica(request, session_id, conversation_store)
-        await _set_session_archived(request, session_id, True)
+        if not await _set_session_archived(
+            request,
+            session_id,
+            True,
+            expected_runner=expected_runner,
+            expected_identity=expected_identity,
+            stopped_by=stopped_by,
+        ):
+            return False
         await asyncio.to_thread(
             conversation_store.delete_label, session_id, pinned_label_key(user_id)
         )
+        return True
 
     if register_session_archive is not None:
         register_session_archive(archive_session_for_person)
@@ -6074,6 +6119,12 @@ def register_core_routes(
         # freshly chosen mode. Only on an explicit pick: an untouched picker
         # sends no launch args and the label carries over as before.
         dropped_label_keys_set: set[str] = set()
+        from omnigent.stores.conversation_store import (
+            FACTORY_STARTED_BY_LABEL_KEY,
+            FACTORY_STOPPED_BY_LABEL_KEY,
+        )
+
+        dropped_label_keys_set |= {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY}
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
