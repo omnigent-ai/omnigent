@@ -2053,32 +2053,76 @@ describe("Factory files", () => {
       canEdit: false,
       canDelete: true,
     },
-  ])(
-    "keeps file comment author controls gated: %j",
-    async ({ viewerId, createdBy, level, canEdit, canDelete }) => {
-      vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
-      serve((path) =>
-        path.endsWith("/comments")
-          ? json(page([{ ...comment, created_by: createdBy }]))
-          : undefined,
-      );
-      show(
-        <ProjectFileViewer
-          projectId="project"
-          fileId="file"
-          level={level}
-          onClose={() => {}}
-          onDeleted={() => {}}
-        />,
-      );
-      await screen.findByText("Review this");
-      if (canEdit) expect(screen.getByRole("button", { name: "Edit comment" })).toBeEnabled();
-      else expect(screen.queryByRole("button", { name: "Edit comment" })).toBeNull();
-      if (canDelete) expect(screen.getByRole("button", { name: "Delete comment" })).toBeEnabled();
-      else expect(screen.queryByRole("button", { name: "Delete comment" })).toBeNull();
-      if (level === LEVEL_READ) expect(screen.queryByLabelText("File comment")).toBeNull();
-    },
-  );
+    // Resolved cards must retain author editing and restore drafts through the real PATCH path.
+    ...[false, true].map((restoreDraft) => ({
+      viewerId: "owner@example.test",
+      createdBy: "owner@example.test",
+      level: LEVEL_EDIT,
+      canEdit: true,
+      canDelete: true,
+      resolved: true,
+      restoreDraft,
+    })),
+  ])("keeps file comment author controls gated: %j", async (row) => {
+    const { viewerId, createdBy, level, canEdit, canDelete } = row;
+    const resolved = "resolved" in row && row.resolved;
+    const restoreDraft = "restoreDraft" in row && row.restoreDraft;
+    vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
+    let saved = { ...comment, created_by: createdBy };
+    serve((path, init) => {
+      if (path.endsWith("/comments/comment") && init?.method === "PATCH") {
+        saved = { ...saved, ...JSON.parse(init.body as string) };
+        return json(saved);
+      }
+      return path.endsWith("/comments") ? json(page([saved])) : undefined;
+    });
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={level}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    await screen.findByText("Review this");
+    if (canEdit) expect(screen.getByRole("button", { name: "Edit comment" })).toBeEnabled();
+    else expect(screen.queryByRole("button", { name: "Edit comment" })).toBeNull();
+    if (canDelete) expect(screen.getByRole("button", { name: "Delete comment" })).toBeEnabled();
+    else expect(screen.queryByRole("button", { name: "Delete comment" })).toBeNull();
+    if (level === LEVEL_READ) expect(screen.queryByLabelText("File comment")).toBeNull();
+    if (!resolved) return;
+    if (restoreDraft) {
+      fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+      fireEvent.change(screen.getByLabelText("Edit file comment"), {
+        target: { value: "Restored resolved edit" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+      // Another viewer resolves the comment while this author's edit is stored.
+      saved = { ...saved, status: "addressed" };
+      await client.invalidateQueries({
+        queryKey: [...factoryKeys.file("project", "file"), "comments"],
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
+      await waitFor(() => expect(saved.status).toBe("addressed"));
+    }
+    fireEvent.click(screen.getByRole("button", { name: /^Resolved/ }));
+    if (restoreDraft) {
+      expect(screen.getByLabelText("Edit file comment")).toHaveValue("Restored resolved edit");
+    } else {
+      fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+      fireEvent.change(screen.getByLabelText("Edit file comment"), {
+        target: { value: "Edited resolved comment" },
+      });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
+    const expectedBody = restoreDraft ? "Restored resolved edit" : "Edited resolved comment";
+    await waitFor(() => expect(saved.body).toBe(expectedBody));
+    await waitFor(() => expect(screen.queryByLabelText("Edit file comment")).toBeNull());
+    expect(screen.getByText(expectedBody)).toBeInTheDocument();
+  });
 
   it("moves metadata without re-downloading unchanged content or refetching comments", async () => {
     serve((path, init) =>

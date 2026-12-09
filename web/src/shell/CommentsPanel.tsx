@@ -534,6 +534,11 @@ export function CommentsPanel({
                       ? () => onDeleteComment(c.id)
                       : undefined
                   }
+                  onEdit={
+                    projectOptions && canModify(c)
+                      ? (newBody) => onEditComment(c.id, newBody)
+                      : undefined
+                  }
                   onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
                   unanchored={projectOptions?.unanchoredIds.has(c.id)}
                   onStatus={
@@ -662,8 +667,8 @@ function CommentCard({
       setEditing(false);
       return;
     }
-    if (!editBody.trim() || editSaving) return;
-    const result = onEdit?.(editBody.trim());
+    if (!onEdit || !editBody.trim() || editSaving) return;
+    const result = onEdit(editBody.trim());
     if (result instanceof Promise) {
       setEditSaving(true);
       const generation = editGeneration.current;
@@ -726,7 +731,7 @@ function CommentCard({
               type="button"
               size="xs"
               aria-label={projectComment ? "Save comment" : undefined}
-              disabled={!editBody.trim() || editSaving}
+              disabled={!editBody.trim() || editSaving || (projectComment && !onEdit)}
               onClick={saveEdit}
             >
               Save
