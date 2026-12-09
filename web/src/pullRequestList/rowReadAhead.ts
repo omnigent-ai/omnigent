@@ -49,15 +49,15 @@ export function createRowReadAhead({
   let focused: string | null = null;
   let pending: { url: string; cancel: () => void } | null = null;
   let current: { url: string; end: () => void } | null = null;
-  // A rest that lasted on a row whose own read hadn't answered yet.
-  let waiting: { url: string; trigger: RowReadAheadTrigger } | null = null;
+  // A rest that lasted on a row whose own read hadn't answered yet, with its place in the window.
+  let waiting: { url: string; trigger: RowReadAheadTrigger; interest: number } | null = null;
 
   const held = (url: string) => pointer === url || focused === url;
 
-  const begin = (url: string, trigger: RowReadAheadTrigger) => {
+  const begin = (url: string, trigger: RowReadAheadTrigger, interest: number) => {
     waiting = null;
     const end = start(url, trigger);
-    if (end === "not_ready") waiting = { url, trigger };
+    if (end === "not_ready") waiting = { url, trigger, interest };
     else if (end) current = { url, end };
   };
 
@@ -78,7 +78,7 @@ export function createRowReadAhead({
         pending = null;
         if (!held(url)) return;
         endCurrent();
-        begin(url, trigger);
+        begin(url, trigger, noteWindowInterest());
       }, delayMs),
     };
   };
@@ -110,7 +110,10 @@ export function createRowReadAhead({
       if (before !== null && before !== url) letGo(before);
     },
     rowsChanged: () => {
-      if (waiting && held(waiting.url)) begin(waiting.url, waiting.trigger);
+      // A rest in any list since this one began is newer interest, so this one stays waiting.
+      if (waiting && held(waiting.url) && waiting.interest === windowInterest) {
+        begin(waiting.url, waiting.trigger, waiting.interest);
+      }
     },
     dropped: (url) => {
       if (current?.url === url) current = null;
@@ -148,6 +151,12 @@ export function takeRowReadAhead(now: number): boolean {
 
 // The window's one row reading ahead, whichever list started it: its release.
 let windowRow: (() => void) | null = null;
+// Counts the rests that lasted in this window, whichever list they were in; the latest wins.
+let windowInterest = 0;
+const noteWindowInterest = () => {
+  windowInterest += 1;
+  return windowInterest;
+};
 
 /**
  * Make a row the window's one row reading ahead: the row before it, in any list, lets go of
@@ -169,6 +178,7 @@ export function claimWindowRow(release: () => void): () => void {
 export function resetRowReadAheadForTests(): void {
   windowStarts.length = 0;
   windowRow = null;
+  windowInterest = 0;
 }
 
 /** What one rest did: read the row's Changes ahead, or why it didn't. */

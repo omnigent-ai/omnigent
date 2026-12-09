@@ -265,6 +265,32 @@ describe("usePullRequestRowReadAhead", () => {
     );
   });
 
+  it("keeps a newer rest in another list when an older one's row finishes reading its PR", async () => {
+    let answerFiles: () => void = () => {};
+    const filesHeld = new Promise<void>((resolve) => {
+      answerFiles = resolve;
+    });
+    stubHost((kind, prUrl) => (kind === "files" && prUrl === OTHER ? filesHeld : undefined));
+    const loading = entry(OPEN, { status: "loading", pr: undefined });
+    const lists2 = (first: PullRequestListEntry) => (
+      <QueryClientProvider client={client}>
+        <ListRows name="a" entries={[first]} />
+        <ListRows name="b" entries={[entry(OTHER)]} />
+      </QueryClientProvider>
+    );
+    const view = render(lists2(loading));
+    // The keyboard rests on a row still reading its PR, then the pointer on another list's row.
+    act(() => lists.a!.focus(OPEN));
+    await settle(300);
+    act(() => lists.b!.pointerEnter(OTHER));
+    await vi.waitFor(() => expect(askedFor).toEqual([`files:${OTHER}`]));
+    // The first row's PR answers while the keyboard still rests on it.
+    view.rerender(lists2(entry(OPEN)));
+    answerFiles();
+    await settle();
+    expect(askedFor).toEqual([`files:${OTHER}`, `patch:${OTHER}`]);
+  });
+
   it("counts the window's allowance across lists, and says when it's used", async () => {
     const asked = stubHost();
     for (let index = 0; index < ROW_READ_AHEAD_PER_MINUTE - 1; index += 1) {

@@ -140,6 +140,20 @@ describe("a row's read-ahead", () => {
     expect(events).toEqual(["wait:a"]);
   });
 
+  it("keeps waiting once another list's row rested since, even when its own read answers", () => {
+    let answered = false;
+    const first = readAhead({ ready: () => answered });
+    const second = readAhead();
+    first.controller.focus("a");
+    rest();
+    second.controller.pointerEnter("b");
+    rest();
+    answered = true;
+    first.controller.rowsChanged();
+    expect(first.events).toEqual(["wait:a"]);
+    expect(second.events).toEqual(["start:b:pointer"]);
+  });
+
   it("starts a dropped row again on its next rest, without ending it twice", () => {
     const { controller, events } = readAhead();
     controller.focus("a");
