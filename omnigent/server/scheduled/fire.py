@@ -102,6 +102,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
 )
 from omnigent.server.bundles import agent_for_user
+from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
     is_repo_workspace,
@@ -2082,6 +2083,9 @@ def _online_owner_hosts(deps: FireDeps, task: ScheduledTask) -> list[str]:
 
 async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> str | None:
     """Wait briefly for an eligible host and return its reusable selection."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    if flags is None or not flags.enabled(Feature.SERVING_CAPACITY):
+        return None
     registry, store = deps.host_registry, deps.host_store
     grace_s = deps.host_reconnect_grace_s
     if registry is None or store is None or grace_s <= 0:
