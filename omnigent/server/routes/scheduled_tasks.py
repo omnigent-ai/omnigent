@@ -1893,7 +1893,25 @@ def create_scheduled_tasks_router(
             if scheduler is not None and not getattr(
                 request.app.state, "scheduled_task_dispatch_enabled", False
             ):
-                scheduler.add(task)
+                # The save settled on a worker, so a concurrent edit of the new
+                # row can already have re-armed this scheduler while the create
+                # was parked. Arm the persisted row, not the pre-save snapshot:
+                # add replaces any existing job, so a stale snapshot would
+                # overwrite that newer schedule.
+                reading = asyncio.create_task(asyncio.to_thread(store.get, task.id))
+                try:
+                    persisted = await asyncio.shield(reading)
+                except asyncio.CancelledError as cancelled:
+                    # The row is committed, so settle the read and arm what it
+                    # returns anyway; the caller's cancellation stays deferred.
+                    try:
+                        await await_cleanup_task(reading)
+                    except Exception as exc:
+                        raise cancelled from exc
+                    persisted = reading.result()
+                    cancellation = cancelled
+                if persisted is not None:
+                    scheduler.add(persisted)
         finally:
             if cancellation is not None:
                 raise cancellation

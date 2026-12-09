@@ -577,6 +577,67 @@ async def test_cancelled_create_settles_before_releasing_its_id(
     assert released_ids == []
 
 
+async def test_create_after_its_save_keeps_a_newer_edited_schedule_armed(
+    auth_client, auth_app, monkeypatch
+):
+    """A completing create arms the persisted row, not its pre-save snapshot.
+
+    The save settles on a worker, so a schedule edit can commit and re-arm the
+    legacy scheduler while the create is parked. Registering the create's
+    snapshot afterwards would replace that newer schedule, because ``add``
+    drops any existing job for the task first. The default ``auth_app`` selects
+    the legacy scheduler (no dispatch hooks).
+    """
+    store = auth_app.state.scheduled_task_store
+    original_get, original_create = store.get, store.create
+    entered, release, blocked_once = threading.Event(), threading.Event(), threading.Event()
+    saved_ids: list[str] = []
+
+    def recording_create(**fields):
+        saved = original_create(**fields)
+        saved_ids.append(saved.id)
+        return saved
+
+    def blocked_first_get(scheduled_task_id, **kwargs):
+        if not blocked_once.is_set():
+            # Park the create after its commit, on its post-save read.
+            blocked_once.set()
+            entered.set()
+            assert release.wait(10), "the create's post-save read never resumed"
+        return original_get(scheduled_task_id, **kwargs)
+
+    monkeypatch.setattr(store, "create", recording_create)
+    monkeypatch.setattr(store, "get", blocked_first_get)
+    pending = asyncio.create_task(
+        auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task_id = saved_ids[0]
+        # The create has committed; a schedule edit completes while it stays
+        # parked, committing a newer rule and re-arming the scheduler.
+        edited = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"rrule": "FREQ=DAILY;BYHOUR=23;BYMINUTE=45"},
+            headers=_headers(),
+        )
+        assert edited.status_code == 200, edited.text
+        scheduler = auth_app.state.scheduled_task_scheduler
+        armed_by_edit = scheduler.next_run_at(task_id)
+        assert armed_by_edit is not None
+    finally:
+        release.set()
+    created = await pending
+    assert created.status_code == 200, created.text
+    assert created.json()["id"] == task_id
+    # The edited schedule stays armed, instead of the snapshot the create took
+    # before its save (weekdays at 09:00, never 23:45).
+    assert scheduler.next_run_at(task_id) == armed_by_edit
+    armed_at = datetime.fromisoformat(scheduler.next_run_at(task_id))
+    assert (armed_at.hour, armed_at.minute) == (23, 45)
+    assert created.json()["next_run_at"] == armed_by_edit
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_status"),
     [
