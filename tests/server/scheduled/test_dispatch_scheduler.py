@@ -1101,7 +1101,7 @@ async def test_expired_cleanup_failure_is_retried_without_another_fire(
 async def test_recovery_retries_discovery_and_resumes_deleted_task_purge(
     store, monkeypatch, caplog
 ):
-    monkeypatch.setattr(store, "_cleanup_batch_size", 1)
+    monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 1)
     deleted = [_task(store, f"deleted-{index}") for index in range(2)]
     for task in deleted:
         for index in range(2):
