@@ -6631,6 +6631,7 @@ async def test_result_message_auth_failure_remediation_follows_the_transport(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 @pytest.mark.parametrize(
     ("runner_env", "expected_disable"),
     [
@@ -6662,8 +6663,14 @@ async def test_generic_gateway_cli_env_follows_runner_gateway_opt_in(
         base_url_override="https://gateway.example.com/anthropic",
         gateway_auth_command="printf token",
     )
-    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
-        [event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    try:
+        with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+            [
+                event
+                async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+            ]
+    finally:
+        await executor.close()
 
     assert cli_env
     cli_beta_disable = cli_env.get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
