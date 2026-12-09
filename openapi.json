@@ -28564,7 +28564,7 @@
     },
     "/v1/projects/{project_id}/mandate/proposals": {
       "post": {
-        "description": "Queue a mandate addition for the owner; agents may propose but never apply one.\n\n**Parameters**\n\n- `body` \u2014 The proposed text.\n\n**Returns:** `{\"proposal\": ..., \"project\": ...}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if not found / not owned, 400 for blank or oversized text, 409 when the pending list is full.",
+        "description": "Queue a mandate addition for the owner; agents may propose but never apply one.\n\n**Parameters**\n\n- `body` \u2014 The proposed text.\n\n**Returns:** `{\"proposal\": ..., \"project\": ..., \"review_path\": ...}`; the path opens the pending proposals for review.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if not found / not owned, 400 for blank or oversized text, 409 when the pending list is full.",
         "operationId": "propose_mandate_addition_v1_projects__project_id__mandate_proposals_post",
         "parameters": [
           {

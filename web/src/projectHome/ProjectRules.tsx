@@ -12,7 +12,7 @@ import {
   Settings2Icon,
   UsersIcon,
 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -20,6 +20,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useViewerId } from "@/hooks/useViewerId";
 import { isCancelledStage, type TicketStage } from "@/lib/projectTicketsApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import {
   ProjectBoardReadersSection,
@@ -36,6 +37,7 @@ import {
   useProjectMandate,
 } from "./ProjectMandateDialog";
 import { ProjectTicketStagesDialog } from "./ProjectTicketStagesDialog";
+import { MANDATE_REVIEW_PARAM } from "./projectHomeNavigation";
 import { type SectionNavItem, SectionNavLayout, useSelectedSection } from "./SectionNav";
 import { SummarySectionHeader } from "./SummarySectionHeader";
 import { TicketLoadError } from "./TicketControls";
@@ -115,7 +117,21 @@ function RulesSection({
 function MandateRules({ projectName, projectId }: { projectName: string; projectId: string }) {
   const project = useProjectMandate(projectId);
   const viewerId = useViewerId();
-  const [open, setOpen] = useState(false);
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  // A review link (the owner's Inbox card, the Lead's message) opens the proposals at once.
+  const reviewLink = searchParams.get(MANDATE_REVIEW_PARAM) === "1";
+  const [open, setOpen] = useState(reviewLink);
+  useEffect(() => {
+    if (reviewLink) setOpen(true);
+  }, [reviewLink]);
+  const close = () => {
+    setOpen(false);
+    if (!reviewLink) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(MANDATE_REVIEW_PARAM);
+    replaceSearchParams(next);
+  };
   const canEdit = canEditMandate(project.data, viewerId);
   const mandate = (project.data?.mandate ?? "").trim();
   const pending = project.data?.mandate_proposals?.length ?? 0;
@@ -186,7 +202,7 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
           ? "You can change the mandate."
           : "Only the owner or a product approver can change it; agents can only propose changes."}
       </p>
-      {open && <ProjectMandateDialog projectName={projectName} onClose={() => setOpen(false)} />}
+      {open && <ProjectMandateDialog projectName={projectName} onClose={close} />}
     </RulesSection>
   );
 }

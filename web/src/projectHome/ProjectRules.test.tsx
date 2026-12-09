@@ -180,6 +180,12 @@ describe("ProjectRules", () => {
     expect(screen.queryByTestId("project-rules-mandate-review")).toBeNull();
   });
 
+  it("opens the proposals at once from a review link", () => {
+    mocks.project = { ...mocks.project!, shared: false };
+    renderRules("mandate&review=1");
+    expect(screen.getByRole("dialog")).toHaveTextContent("Mandate dialog");
+  });
+
   it("lets the owner, or a member who is a product approver, edit the mandate", () => {
     mocks.project = { ...mocks.project!, shared: false };
     renderRules();

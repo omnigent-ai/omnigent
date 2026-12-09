@@ -674,9 +674,10 @@ class SysProjectMandateProposeTool(_TicketTool):
         "asks for durable project-wide feedback to be remembered, such as 'always', 'every "
         "change' or 'from now on', or to clean up conflicting rules. The owner sees it as a "
         "diff; it changes nothing until the owner accepts it in the project's Mandate dialog, "
-        "so tell the user it is waiting for them. Never claim it is in effect. A replacement "
-        "goes stale, and can't be accepted, if its text changes first. Agents cannot edit "
-        "the mandate directly. Scoped to this session's project."
+        "so tell the user it is waiting for them, linking the result's review_link. Never "
+        "claim it is in effect. A replacement goes stale, and can't be accepted, if its text "
+        "changes first. Agents cannot edit the mandate directly. Scoped to this session's "
+        "project."
     )
     arguments = ProposeMandateAddition
 

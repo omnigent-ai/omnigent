@@ -1,5 +1,6 @@
 import { ProjectRules } from "@/projectHome/ProjectRules";
 import { usePendingMandateProposals } from "@/projectHome/ProjectMandateDialog";
+import { MandateProposalBanner } from "@/projectHome/MandateProposalBanner";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -396,6 +397,20 @@ function ProjectHomeMain({
     projectId && !offerShown ? (
       <ProjectTransferBanner projectId={projectId} onReview={() => showTab("rules", "people")} />
     ) : null;
+  // A waiting mandate change shows above every view but Rules → Mandate, which lists it.
+  const proposalsShown =
+    view === "rules" && (searchParams.get(PROJECT_SECTION_PARAM) ?? "mandate") === "mandate";
+  const pageBanners =
+    projectId && tickets ? (
+      <>
+        {transferBanner}
+        {!proposalsShown && (
+          <MandateProposalBanner projectId={projectId} projectName={projectName} />
+        )}
+      </>
+    ) : (
+      transferBanner
+    );
   // Phones keep these tools in the top bar.
   // Phones hold the project's actions in a labelled row of their own, above the tabs.
   const isPhone = useIsPhoneViewport();
@@ -499,7 +514,7 @@ function ProjectHomeMain({
                   showHome
                   end={controls}
                 />
-                {transferBanner}
+                {pageBanners}
               </>
             )}
             beside={sidePanel}
@@ -531,7 +546,7 @@ function ProjectHomeMain({
             onChange={showTab}
             showHome={hasHome}
           />
-          {transferBanner}
+          {pageBanners}
           <div className="flex min-h-0 flex-1">
             <div
               hidden={hideBoard}
@@ -626,9 +641,7 @@ function ProjectHomeMain({
         {tickets && !ticketFillsPage && (
           <OutdatedHostBanner sessionId={leadSessionId} name="the Lead" className="mx-4 mb-2" />
         )}
-        {tickets && !ticketFillsPage && transferBanner && (
-          <div className="mx-4">{transferBanner}</div>
-        )}
+        {tickets && !ticketFillsPage && pageBanners && <div className="mx-4">{pageBanners}</div>}
         <div className="flex min-h-0 flex-1">
           {tickets ? (
             <div

@@ -418,6 +418,45 @@ async def test_agent_proposals_wait_for_the_owner_before_reaching_any_session(
     assert dismissed["mandate"] == accepted["mandate"]
 
 
+async def test_a_proposal_cards_the_owner_until_it_is_accepted_or_dismissed(
+    project_app: FastAPI,
+    project_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner's card names the Lead and links to the proposal; resolving it clears the card."""
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    monkeypatch.setattr(project_app.state, "inbox_item_store", inbox, raising=False)
+    monkeypatch.setattr(
+        project_app.state, "inbox_items_enabled_for", lambda _user: True, raising=False
+    )
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    agent = {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    base = f"/v1/projects/{created['id']}/mandate/proposals"
+    review = f"/projects/{created['id']}?tab=rules&section=mandate&review=1"
+
+    def open_cards() -> list[tuple[str, str]]:
+        items, _ = inbox.list_for_user(RESERVED_USER_LOCAL, statuses=frozenset({"unread", "read"}))
+        return [(item.title, item.body_md) for item in items]
+
+    proposed = await project_client.post(base, json={"text": "## Tests\nAdd one."}, headers=agent)
+    assert proposed.json()["review_path"] == review
+    [(title, body)] = open_cards()
+    assert title == "Your Lead proposed a change to P's mandate"
+    assert f"[Review the proposal]({review})" in body and "> Tests · Add one." in body
+    other = (await project_client.post(base, json={"text": "Skip tests."}, headers=agent)).json()
+    assert len(open_cards()) == 2
+
+    await project_client.post(f"{base}/{proposed.json()['proposal']['id']}/accept")
+    [(_, left)] = open_cards()
+    assert "> Skip tests." in left
+    await project_client.delete(f"{base}/{other['proposal']['id']}")
+    assert open_cards() == []
+
+
 async def test_replacement_proposals_show_their_target_apply_on_accept_and_go_stale(
     project_client: httpx.AsyncClient,
 ) -> None:

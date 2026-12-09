@@ -81,14 +81,23 @@ export function useProjectMandate(projectId: string | null, enabled = true) {
   });
 }
 
-/** How many mandate proposals wait on the viewer: zero unless they can accept them. */
-export function usePendingMandateProposals(projectId: string | null): number {
+/** The mandate proposals waiting on the viewer, with their project; none unless they can accept them. */
+export function useMandateProposalsForViewer(projectId: string | null): {
+  project: Project | undefined;
+  proposals: MandateProposal[];
+} {
   const info = useServerInfo();
   const enabled = info !== "loading" && info.project_mandate === true;
   const project = useProjectMandate(projectId, enabled).data;
   const viewerId = useViewerId();
-  if (!enabled || project === undefined || !canEditMandate(project, viewerId)) return 0;
-  return project.mandate_proposals?.length ?? 0;
+  if (!enabled || project === undefined || !canEditMandate(project, viewerId))
+    return { project, proposals: [] };
+  return { project, proposals: project.mandate_proposals ?? [] };
+}
+
+/** How many mandate proposals wait on the viewer: zero unless they can accept them. */
+export function usePendingMandateProposals(projectId: string | null): number {
+  return useMandateProposalsForViewer(projectId).proposals.length;
 }
 
 /**

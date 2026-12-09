@@ -34,6 +34,8 @@ export const TICKET_ASK_PARAM = "ask";
 export const PROJECT_TAB_PARAM = "tab";
 /** The selected section within Rules or Summary. */
 export const PROJECT_SECTION_PARAM = "section";
+/** Set to `1` on a Rules → Mandate link to open the pending proposals for review. */
+export const MANDATE_REVIEW_PARAM = "review";
 export const PROJECT_SUMMARY_TAB = "summary";
 export const PROJECT_FILES_TAB = "files";
 export const PROJECT_RULES_TAB = "rules";

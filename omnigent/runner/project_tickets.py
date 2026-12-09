@@ -223,8 +223,10 @@ async def execute_ticket_tool(
                 {
                     "status": "pending_owner_approval",
                     "proposal": created["proposal"],
+                    "review_link": created.get("review_path"),
                     "note": "Not in effect until the project owner accepts it in the "
-                    "project's Mandate dialog.",
+                    "project's Mandate dialog. Tell them it is waiting, linking "
+                    "review_link as [Review the proposal](review_link).",
                 },
                 ensure_ascii=False,
             )
