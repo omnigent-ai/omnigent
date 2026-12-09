@@ -2435,33 +2435,40 @@ async def test_live_connect_hydration_timeout_and_attach_time_observer() -> None
     # 2. Observer is already running immediately after attach (before any dispatch).
     assert session.turn_observer is not None and not session.turn_observer.done()
 
-    # 3. Non-receipt response.completed (operator typed in chat UI) injects SILENT context only.
+    # 3. Non-receipt response.completed (pre-existing turn or async crewmate reply) announces
+    #    via floor-aware WHEN_IDLE tool-free response.create (never interrupts active speech).
     session_stream.publish(
         "sess_hydrate",
         {"type": "response.completed", "response": {"id": "resp_chat_ui_1"}},
     )
-    for _ in range(40):
-        if len(ws.sent) >= 2:
+    for _ in range(60):
+        if len(ws.sent) >= 3:
             break
         await asyncio.sleep(0.01)
-    assert len(ws.sent) == 2
+    assert len(ws.sent) == 3
     assert ws.sent[1]["type"] == "conversation.item.create"
     assert ws.sent[1]["item"]["role"] == "system"
     assert "Refactored voice sanitizer cleanly." in ws.sent[1]["item"]["content"][0]["text"]
-    assert not any(frame["type"] == "response.create" for frame in ws.sent)
+    assert ws.sent[2]["type"] == "response.create"
+    assert ws.sent[2]["response"]["tool_choice"] == "none"
+    assert ws.sent[2]["response"]["metadata"] == {"omnigent_origin": "notification"}
+    # Clear floor response_active so subsequent checks observe clean state.
+    await manager.handle_sideband_event(
+        session, {"type": "response.done", "response": {"id": "resp_notify_chat_ui"}}
+    )
 
     # 4. Material session.status transitions inject coalesced silent context (never spoken).
     session_stream.publish("sess_hydrate", {"type": "session.status", "status": "running"})
     session_stream.publish("sess_hydrate", {"type": "session.status", "status": "running"})
     for _ in range(40):
-        if len(ws.sent) >= 3:
+        if len(ws.sent) >= 4:
             break
         await asyncio.sleep(0.01)
     await asyncio.sleep(0.03)
-    assert len(ws.sent) == 3
-    assert ws.sent[2]["item"]["role"] == "system"
-    assert "status: running" in ws.sent[2]["item"]["content"][0]["text"]
-    assert not any(frame["type"] == "response.create" for frame in ws.sent)
+    assert len(ws.sent) == 4
+    assert ws.sent[3]["item"]["role"] == "system"
+    assert "status: running" in ws.sent[3]["item"]["content"][0]["text"]
+    assert sum(1 for frame in ws.sent if frame["type"] == "response.create") == 1
 
     # 5. confirm_receipt system notice also uses role="system" (not role="user").
     manager._dispatch_turn = lambda *args: asyncio.sleep(0, result={"queued": True})  # type: ignore[assignment]
