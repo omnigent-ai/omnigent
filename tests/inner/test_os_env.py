@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
@@ -400,6 +401,138 @@ def test_cancelling_a_queued_helper_shell_never_runs_it(tmp_path: Path) -> None:
     finally:
         os_env.close()
         _kill_recorded(running_pid)
+
+
+def _start_request_write(
+    cancellation: os_env_module._HelperShellCancellation,
+    helper: subprocess.Popen[str],
+    request: str,
+) -> tuple[threading.Thread, list[BaseException]]:
+    errors: list[BaseException] = []
+
+    def write() -> None:
+        try:
+            cancellation.send(helper, request, threading.Lock())
+        except (OSError, ValueError) as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    deadline = time.monotonic() + 5
+    while not cancellation._sending:
+        assert time.monotonic() < deadline, "request write did not start"
+        time.sleep(0.01)
+    # Far larger than a pipe buffer, so the write is now blocked on the helper.
+    time.sleep(0.1)
+    return writer, errors
+
+
+def _cancel_on_thread(cancellation: os_env_module._HelperShellCancellation) -> float:
+    started = time.monotonic()
+    canceller = threading.Thread(target=cancellation.cancel, daemon=True)
+    canceller.start()
+    canceller.join(timeout=2)
+    assert not canceller.is_alive(), "cancel() blocked behind the request write"
+    return time.monotonic() - started
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pipes and signals")
+def test_cancelling_during_a_stalled_request_write_kills_the_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os_env_module, "_HELPER_CANCEL_ESCALATION_S", 0.2)
+    helper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    cancellation = os_env_module._HelperShellCancellation()
+    request = json.dumps({"op": "shell", "command": "x" * 4_000_000}) + "\n"
+    try:
+        writer, errors = _start_request_write(cancellation, helper, request)
+
+        assert _cancel_on_thread(cancellation) < 0.5
+        assert helper.wait(timeout=5) == -signal.SIGKILL
+        writer.join(timeout=5)
+        assert not writer.is_alive()
+        assert errors, "the stalled write should fail once its helper is killed"
+    finally:
+        cancellation.answered()
+        helper.kill()
+        helper.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pipes")
+def test_cancelling_during_a_request_write_sends_the_frame_after_the_request(
+    tmp_path: Path,
+) -> None:
+    received = tmp_path / "received"
+    drain_later = (
+        f"import sys, time; time.sleep(0.5); open({str(received)!r}, 'w').write(sys.stdin.read())"
+    )
+    helper = subprocess.Popen(
+        [sys.executable, "-c", drain_later],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        text=True,
+    )
+    cancellation = os_env_module._HelperShellCancellation()
+    request = json.dumps({"op": "shell", "command": "x" * 1_000_000}) + "\n"
+    try:
+        writer, errors = _start_request_write(cancellation, helper, request)
+        assert cancellation._sending
+
+        assert _cancel_on_thread(cancellation) < 0.5
+        writer.join(timeout=10)
+        assert not writer.is_alive() and not errors
+        cancellation.answered()
+        assert helper.stdin is not None
+        helper.stdin.close()
+        assert helper.wait(timeout=10) == 0
+        assert received.read_text() == request + '{"op": "cancel_shell"}\n'
+    finally:
+        cancellation.answered()
+        helper.kill()
+        helper.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
+def test_an_unanswered_shell_cancellation_replaces_the_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The helper's own SIGTERM grace outlasts this, so only the parent's escalation answers.
+    monkeypatch.setattr(os_env_module, "_HELPER_CANCEL_ESCALATION_S", 0.2)
+    shell_pid = tmp_path / "shell.pid"
+    os_env = create_os_environment(
+        OSEnvSpec(cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+
+    async def scenario() -> None:
+        call = asyncio.create_task(
+            os_env.shell(
+                f"trap '' TERM; echo $$ > {shlex.quote(str(shell_pid))}; sleep 120", timeout=300
+            )
+        )
+        [pid] = await _wait_for_pids(shell_pid)
+        helper = os_env._helper._proc
+        assert helper is not None
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        # Killed by the parent, rather than answering after its own SIGTERM grace.
+        assert helper.poll() == -signal.SIGKILL
+        assert not process_alive(pid)
+        assert (await os_env.shell("echo recovered", timeout=10))["stdout"] == "recovered\n"
+        assert os_env._helper._proc is not helper
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        os_env.close()
+        _kill_recorded(shell_pid)
 
 
 # ---------------------------------------------------------------------------

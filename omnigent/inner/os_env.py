@@ -469,12 +469,18 @@ def _wait_shell_metadata_pipe(
 
 
 class _HelperShellCancellation:
-    """Forward an owner's cancellation to the helper running one shell request."""
+    """Forward an owner's cancellation to the helper running one shell request.
+
+    Pipe writes never happen under ``_lock`` or on :meth:`cancel`'s caller,
+    which may be the event loop.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cancelled = False
+        self._sending = False
         self._helper: subprocess.Popen[str] | None = None
+        self._stdin_lock: threading.Lock | None = None
         self._escalation: threading.Timer | None = None
 
     @property
@@ -482,16 +488,31 @@ class _HelperShellCancellation:
         with self._lock:
             return self._cancelled
 
-    def send(self, helper: subprocess.Popen[str], encoded_request: str) -> bool:
-        """Write the request unless it was already cancelled; ``False`` means skipped."""
+    def send(
+        self, helper: subprocess.Popen[str], encoded_request: str, stdin_lock: threading.Lock
+    ) -> bool:
+        """Write the request unless it was already cancelled; ``False`` means skipped.
+
+        :param stdin_lock: Serializes every write to ``helper``'s stdin.
+        """
         assert helper.stdin is not None
         with self._lock:
             if self._cancelled:
                 return False
-            helper.stdin.write(encoded_request)
-            helper.stdin.flush()
-            self._helper = helper
-            return True
+            # Published before writing so a cancellation can kill a stalled helper.
+            self._helper, self._stdin_lock, self._sending = helper, stdin_lock, True
+        try:
+            with stdin_lock:
+                helper.stdin.write(encoded_request)
+                helper.stdin.flush()
+        finally:
+            with self._lock:
+                self._sending = False
+                forward = self._cancelled and self._helper is helper
+        if forward:
+            # A cancellation that arrived mid-write follows its request.
+            self._forward_cancel(helper, stdin_lock)
+        return True
 
     def answered(self) -> None:
         """Stop forwarding once the helper's response has been read."""
@@ -506,20 +527,36 @@ class _HelperShellCancellation:
             if self._cancelled:
                 return
             self._cancelled = True
-            helper = self._helper
-            if helper is None or helper.stdin is None:
+            helper, stdin_lock = self._helper, self._stdin_lock
+            if helper is None or stdin_lock is None:
                 return
-            try:
-                helper.stdin.write(json.dumps({"op": _HELPER_CANCEL_SHELL_OP}) + "\n")
-                helper.stdin.flush()
-            except (OSError, ValueError):
-                pass
             # A helper that cannot answer is killed with its tree; its reader then sees EOF.
             self._escalation = threading.Timer(
                 _HELPER_CANCEL_ESCALATION_S, self._kill_unanswered, args=(helper,)
             )
             self._escalation.daemon = True
             self._escalation.start()
+            if self._sending:
+                return
+        threading.Thread(
+            target=self._forward_cancel,
+            args=(helper, stdin_lock),
+            name="os-env-shell-cancel",
+            daemon=True,
+        ).start()
+
+    def _forward_cancel(self, helper: subprocess.Popen[str], stdin_lock: threading.Lock) -> None:
+        assert helper.stdin is not None
+        try:
+            with stdin_lock:
+                with self._lock:
+                    # Once answered, the helper's next request would take this frame.
+                    if self._helper is not helper:
+                        return
+                helper.stdin.write(json.dumps({"op": _HELPER_CANCEL_SHELL_OP}) + "\n")
+                helper.stdin.flush()
+        except (OSError, ValueError):
+            pass
 
     def _kill_unanswered(self, helper: subprocess.Popen[str]) -> None:
         with self._lock:
@@ -588,6 +625,8 @@ class _HelperProcessClient:
         self._tcp_egress_broker: TcpEgressBroker | None = None
         self._lock = threading.Lock()
         self._shell_request_lock = threading.Lock()
+        # Serializes helper stdin writes with cancellation frames sent from other threads.
+        self._stdin_lock = threading.Lock()
         self._active_shell_request: (
             BwrapShellRequest | StandaloneShellRequest | _HelperShellCancellation | None
         ) = None
@@ -824,6 +863,7 @@ class _HelperProcessClient:
         deadline = time.monotonic() + min(timeout, _SHELL_METADATA_TIMEOUT_S)
         input_fd, output_fd = self._proc.stdin.fileno(), self._proc.stdout.fileno()
         with contextlib.ExitStack() as restore:
+            restore.enter_context(self._stdin_lock)
             for descriptor in (input_fd, output_fd):
                 blocking = os.get_blocking(descriptor)
                 os.set_blocking(descriptor, False)
@@ -893,14 +933,16 @@ class _HelperProcessClient:
         encoded_request = json.dumps(payload) + "\n"
         try:
             if cancellation is None:
-                self._proc.stdin.write(encoded_request)
-                self._proc.stdin.flush()
-            elif not cancellation.send(self._proc, encoded_request):
-                return {"error": "Shell command was cancelled", "cancelled": True}
-            try:
+                with self._stdin_lock:
+                    self._proc.stdin.write(encoded_request)
+                    self._proc.stdin.flush()
                 line = self._proc.stdout.readline()
-            finally:
-                if cancellation is not None:
+            else:
+                try:
+                    if not cancellation.send(self._proc, encoded_request, self._stdin_lock):
+                        return {"error": "Shell command was cancelled", "cancelled": True}
+                    line = self._proc.stdout.readline()
+                finally:
                     cancellation.answered()
             if not line:
                 raise RuntimeError(self._helper_exit_detail_locked())

@@ -353,6 +353,22 @@ def _signal_identities(identities: dict[int, float], *, force: bool) -> None:
             continue
 
 
+def _any_identity_alive(identities: dict[int, float]) -> bool:
+    """Whether any snapshotted identity names a process that has not exited."""
+    for pid, create_time in identities.items():
+        try:
+            proc = psutil.Process(pid)
+            if _process_start_stamp(proc) != create_time:
+                continue
+            if proc.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                return True
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            return True
+    return False
+
+
 def _identity_in_group(identities: dict[int, float], pgid: int) -> bool:
     """Whether the group still contains at least one identity we observed."""
     if _getpgid_fn is None:
@@ -496,8 +512,9 @@ def stop_tree(process: _ProcessLike | None, *, grace: float) -> None:
     """
     Stop ``process`` and its descendants: ``SIGTERM`` first, ``SIGKILL`` after ``grace``.
 
-    The leader is polled without being reaped, so a thread waiting on the same
-    ``Popen`` still observes its exit status.
+    The grace ends early only once every tracked process has exited. The leader
+    is polled without being reaped, so a thread waiting on the same ``Popen``
+    still observes its exit status.
 
     :param process: A ``Popen``/``asyncio`` process handle, or ``None``.
     :param grace: Seconds the tree gets to exit after ``SIGTERM``, e.g. ``2.0``.
@@ -506,8 +523,12 @@ def stop_tree(process: _ProcessLike | None, *, grace: float) -> None:
         return
     terminate_tree(process)
     pid = process.pid
+    tracked = _remember_identities(process, {})
     deadline = time.monotonic() + grace
-    while pid is not None and process_alive(pid) and time.monotonic() < deadline:
+    while time.monotonic() < deadline and (
+        _any_identity_alive(tracked)
+        or (pid is not None and pid not in tracked and process_alive(pid))
+    ):
         time.sleep(0.02)
     # Also reaches remembered descendants that ignored SIGTERM after the leader exited.
     kill_tree(process)

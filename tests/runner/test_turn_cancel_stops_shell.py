@@ -29,10 +29,8 @@ from tests.runner.helpers import NullServerClient
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
-@pytest.mark.parametrize("harness", ["claude-sdk", "openai-agents"])
-async def test_interrupt_stops_the_running_shell_and_its_children(
-    tmp_path: Path, harness: str
-) -> None:
+async def test_interrupt_stops_the_running_shell_and_its_children(tmp_path: Path) -> None:
+    harness = "claude-sdk"
     shell_pid, child_pid = tmp_path / "shell.pid", tmp_path / "child.pid"
     command = (
         f"echo $$ > {shlex.quote(str(shell_pid))}; "

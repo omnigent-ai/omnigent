@@ -556,6 +556,46 @@ def test_stop_tree_escalates_for_a_tree_that_ignores_sigterm(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_stop_tree_gives_children_the_grace_after_their_leader_exits(tmp_path: Path) -> None:
+    child_pid_path = tmp_path / "child.pid"
+    cleaned_path = tmp_path / "cleaned"
+    child_script = tmp_path / "child.sh"
+    child_script.write_text(
+        f"trap 'sleep 0.5; touch \"{cleaned_path}\"; exit 0' TERM\nwhile :; do sleep 0.05; done\n"
+    )
+    # The leader exits on SIGTERM at once; its child needs a moment to clean up.
+    script = f"sh '{child_script}' & echo $! > '{child_pid_path}'; wait"
+    spawned: list[subprocess.Popen[str]] = []
+    outcome: list[subprocess.CompletedProcess[str]] = []
+    runner = threading.Thread(
+        target=lambda: outcome.append(
+            _proc.run_isolated(
+                ["sh", "-c", script], capture_output=True, text=True, on_spawn=spawned.append
+            )
+        )
+    )
+    runner.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not (child_pid_path.exists() and child_pid_path.read_text().strip()):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        child_pid = int(child_pid_path.read_text())
+
+        _proc.stop_tree(spawned[0], grace=5.0)
+        runner.join(timeout=10)
+
+        assert not runner.is_alive()
+        assert outcome[0].returncode == -signal.SIGTERM
+        assert cleaned_path.exists()
+        assert not _proc.process_alive(child_pid)
+    finally:
+        if spawned:
+            _proc.kill_tree(spawned[0])
+        runner.join(timeout=10)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
 @pytest.mark.parametrize("drain_fails", [False, True], ids=["drained", "drain-error"])
 def test_run_isolated_kills_the_tree_on_non_timeout_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drain_fails: bool
