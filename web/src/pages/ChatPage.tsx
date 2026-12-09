@@ -2004,6 +2004,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             key={sessionUiKey}
             ref={composerRef}
             disabled={disabled}
+            agentsFailed={agentsError !== null}
             status={status}
             isWorking={isWorking}
             onSend={dockTarget ? sendFromDock : handleSend}
@@ -2179,6 +2180,8 @@ interface ComposerProps {
   /** Local stream OR cross-client `session.status: running`. */
   isWorking: boolean;
   disabled: boolean;
+  /** The agent list failed to load, so `disabled` won't clear without a reload. */
+  agentsFailed?: boolean;
   onSend: (
     text: string,
     files?: File[],
@@ -2599,6 +2602,7 @@ function ComposerImpl(
     showPollyCodexGoalControl = false,
     isNativeWrapper = false,
     unreachable = false,
+    agentsFailed = false,
     sendReconnectsArca = false,
     sandboxStarting = false,
     onShowReconnectHelp,
@@ -3231,11 +3235,12 @@ function ComposerImpl(
   const waitingForAgent = disabled && sendDisabledReason === null && !inputDisabled;
   const sendBlockedOffline = composerLocked && !inputDisabled && !waitingForAgent;
   const offlineSendReason = "The session is offline. Reconnect it to send.";
-  const sendBlockedReason = waitingForAgent
-    ? "Waiting for the session's agent. Try sending again in a moment."
-    : sendBlockedOffline
-      ? offlineSendReason
-      : null;
+  let sendBlockedReason: string | null = null;
+  if (waitingForAgent && agentsFailed)
+    sendBlockedReason = "Agents failed to load. Reload the page to send.";
+  else if (waitingForAgent)
+    sendBlockedReason = "Waiting for the session's agent. Try sending again in a moment.";
+  else if (sendBlockedOffline) sendBlockedReason = offlineSendReason;
   // A disabled textarea can't take focus, so the focus above is lost while the
   // session starts. Focus it once it enables, unless the user focused something else.
   const inputDisabledRef = useRef(inputDisabled);
@@ -4780,8 +4785,8 @@ function ComposerImpl(
         return;
       }
       if (!mentionListingPending) submit();
-      // While unreachable the queue waits for the host, so nothing is steered.
-      if (!unreachable) steerAllQueuedMessages(conversationId);
+      // While unreachable or blocked from sending, the queue waits, so nothing is steered.
+      if (!unreachable && sendBlockedReason === null) steerAllQueuedMessages(conversationId);
       return;
     }
     // "@"-mention menu navigation (shared useMentionBrowser) — mutually

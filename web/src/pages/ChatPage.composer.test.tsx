@@ -1247,6 +1247,59 @@ describe("Composer send shortcut", () => {
     },
   );
 
+  it("leaves the queue alone with Mod+Enter while the session's agent resolves", () => {
+    writeAlwaysSteer(false);
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const sendQueued = vi.fn().mockResolvedValue(undefined);
+    const queuedMessages = [
+      {
+        queueId: "q_1",
+        text: "queued for its own agent",
+        conversationId: "conv_shortcut",
+        agentId: "agent_queued",
+      },
+    ];
+    const originalState = useChatStore.getState();
+    setComposerState({
+      boundAgentId: null,
+      queuedMessages,
+      sessionStatus: "running",
+      send: sendQueued,
+      status: "streaming",
+    });
+    const onSend = vi.fn();
+
+    try {
+      renderWithTooltips(
+        <Composer
+          {...composerProps({ disabled: true, isWorking: true, onSend, status: "streaming" })}
+        />,
+      );
+      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true });
+      fireEvent.change(textarea(), { target: { value: "draft" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true });
+
+      expect(onSend).not.toHaveBeenCalled();
+      expect(sendQueued).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(queuedMessages);
+      expect(textarea()).toHaveValue("draft");
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Waiting for the session's agent. Try sending again in a moment.",
+      );
+    } finally {
+      act(() =>
+        useChatStore.setState({
+          boundAgentId: originalState.boundAgentId,
+          queuedMessages: [],
+          send: originalState.send,
+          sessionStatus: originalState.sessionStatus,
+          status: originalState.status,
+        }),
+      );
+    }
+  });
+
   it.each([
     [false, "metaKey"],
     [false, "ctrlKey"],
@@ -2893,6 +2946,33 @@ describe("Composer slash-command submit routing", () => {
       );
       fireEvent.keyDown(textarea(), { key: "Enter" });
       expect(clearContext).toHaveBeenCalledOnce();
+    } finally {
+      useChatStore.setState({ clearContext: realClearContext });
+    }
+  });
+
+  it("keeps /clear in the composer while the session's agent resolves", () => {
+    const realClearContext = useChatStore.getState().clearContext;
+    const clearContext = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ sessionHarness: "claude-native", clearContext });
+    const error = vi.spyOn(toast, "error");
+    try {
+      const onShowReconnectHelp = vi.fn();
+      const info = { ...FALLBACK_SERVER_INFO, session_event_types: ["clear"] };
+      render(
+        <CapabilitiesProvider info={info}>
+          <Composer {...composerProps({ onShowReconnectHelp, disabled: true })} />
+        </CapabilitiesProvider>,
+      );
+      fireEvent.change(textarea(), { target: { value: "/clear" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      expect(clearContext).not.toHaveBeenCalled();
+      expect(onShowReconnectHelp).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Waiting for the session's agent. Try sending again in a moment.",
+      );
+      expect(textarea().value.trim()).toBe("/clear");
     } finally {
       useChatStore.setState({ clearContext: realClearContext });
     }
@@ -7195,6 +7275,21 @@ describe("Composer placeholder", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
+  it("asks for a reload, not a moment's wait, when the agent list failed to load", () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const onSend = vi.fn();
+    render(<Composer {...composerProps({ onSend, disabled: true, agentsFailed: true })} />);
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("draft");
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      "Agents failed to load. Reload the page to send.",
+    );
+  });
+
   it("keeps an offline draft through every submit path, then sends it once reachable", () => {
     const onSend = vi.fn();
     const onSendSlashCommand = vi.fn();
@@ -7800,7 +7895,7 @@ describe("Composer reply quotes", () => {
     expect(props.onStop).not.toHaveBeenCalled();
   });
 
-  it("drops Esc from the Interrupt tooltip while the composer is disabled", async () => {
+  it("drops Esc from the Interrupt tooltip while the side chat locks the composer", async () => {
     useChatStore.setState({ btwSidechat: { question: "q", answer: "a", truncated: false } });
     onTestFinished(() => useChatStore.setState({ btwSidechat: null }));
     renderWithTooltips(<Composer {...composerProps({ status: "streaming", isWorking: true })} />);
