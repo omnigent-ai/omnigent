@@ -16,7 +16,12 @@
  */
 
 import { hostFetch } from "./host";
-import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
+import { observeServerResponse } from "./serverRestart";
+import {
+  effectiveQuickPickEnabled,
+  followedUiFeatureOverride,
+  readUiFeatureOverrides,
+} from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -66,6 +71,7 @@ export type FeatureKey =
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
+  | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
   | "chat_composer_codemirror"
@@ -73,6 +79,7 @@ export type FeatureKey =
   | "workflows"
   | "session_overview"
   | "project_kanban"
+  | "vega_lite_charts"
   | "project_repository_creation"
   | "workspace_direct_access"
   | "workspace_api_server_access"
@@ -80,10 +87,15 @@ export type FeatureKey =
   | "floating_composer"
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
+  | "chrome_browser"
   | "floating_panes"
-  | "gadgets"
+  | "spaces"
   | "pull_requests_v2"
-  | "shared_session_updates_socket";
+  | "pull_request_open_in_omnigent"
+  | "shared_session_updates_socket"
+  | "factory"
+  | "terminal_theme_colors"
+  | "terminal_file_upload";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -98,6 +110,9 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
+  factory_available?: boolean;
+  ticket_activity_push?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -138,6 +153,8 @@ export interface ServerInfo {
   managed_sandboxes_enabled: boolean;
   /** The create request durably accepts managed sessions' first input. */
   durable_initial_input?: boolean;
+  /** The events API can page backwards with newest_first, including shared projects. */
+  factory_ticket_events_newest_first?: boolean;
   /**
    * Short name of the backing sandbox provider (e.g. ``"modal"``,
    * ``"lakebox"``) used to label the new-session sandbox option per
@@ -287,6 +304,8 @@ export interface ServerInfo {
    * the client offers Mute project only when this is set. Fails to ``false``.
    */
   project_mute?: boolean;
+  /** Project create accepts Factory intent and validates its runtime target. */
+  factory_project_runtime_validation?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -368,6 +387,18 @@ export interface ServerInfo {
   /** True when `POST /v1/sessions/{id}/rewind` exists; absent on older servers (off). */
   session_rewind?: boolean;
   /**
+   * True when the server saves session timers (`POST /v1/sessions/{id}/timers`),
+   * which the composer's `/loop` arms; absent on older servers (off).
+   */
+  session_timers?: boolean;
+  /**
+   * True when a `/loop` timer replaces the running loop in the session and
+   * `DELETE /v1/sessions/{id}/timers?origin=loop` stops it; absent on older servers (off).
+   */
+  session_loops?: boolean;
+  /** New loop creation is enabled; cancellation only needs `session_loops`. */
+  session_loop_creation?: boolean;
+  /**
    * True when the server stores session PRs (``/v1/sessions/{id}/pull-requests``
    * and ``Conversation.pull_request``); absent on older servers (off).
    */
@@ -391,23 +422,30 @@ export interface ServerInfo {
    */
   workflow_sharing?: boolean;
   /**
-   * The server keeps gadget grants (``/v1/gadgets/{id}/permissions``), so gadgets
+   * The server keeps space grants (``/v1/spaces/{id}/permissions``), so spaces
    * can be shared; absent on older servers and on stores without grants (off).
    */
-  gadget_sharing?: boolean;
-  /** The server makes copies of gadgets (``/v1/gadgets/{id}/copy``); absent on older servers (off). */
-  gadget_copy?: boolean;
-  /** Gadgets can be shared as templates (``/v1/gadgets/templates``); absent on older servers (off). */
-  gadget_templates?: boolean;
-  /** Share modes and template links (`/v1/gadgets/templates/<id>`); absent on older servers. */
-  gadget_template_links?: boolean;
+  space_sharing?: boolean;
+  /** The server makes copies of spaces (``/v1/spaces/{id}/copy``); absent on older servers (off). */
+  space_copy?: boolean;
+  /** The viewer's own templates and those shared with them, under New space (``/v1/spaces/templates``); absent on older servers (off). */
+  space_templates?: boolean;
+  /** Template links (`/v1/spaces/templates/<id>`); off while space sharing is off. Absent on older servers. */
+  space_template_links?: boolean;
+  /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
+  space_template_sample_data?: boolean;
   /**
-   * The server lists the gadgets shared with the caller; when false, Shared with you holds the
+   * The server lists the spaces shared with the caller; when false, Shared with you holds the
    * ones they opened. Absent on older servers, which list them.
    */
-  gadget_shared_listing?: boolean;
-  /** Gadgets can be shared with the caller at all (Shared with you); absent on older servers. */
-  gadget_shared_list?: boolean;
+  space_shared_listing?: boolean;
+  /**
+   * The server keeps an unsent build as a draft (`draft` on a space). Absent on older servers,
+   * where leaving New session removes the space it made.
+   */
+  space_drafts?: boolean;
+  /** Spaces can be shared with the caller at all (Shared with you); absent on older servers. */
+  space_shared_list?: boolean;
   /**
    * True when the server stores each user's session title instructions
    * (``/v1/settings/session-title-instructions``); absent on older servers (off).
@@ -445,10 +483,26 @@ export interface ServerInfo {
    */
   scheduled_task_run_pull_requests?: boolean;
   /**
+   * True when the Chrome browser tab's profile setup and reset routes are served;
+   * absent on older servers (off).
+   */
+  chrome_browser_profile_setup?: boolean;
+  /**
    * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
    * absent on older servers (off).
    */
   scheduled_task_clone?: boolean;
+  /**
+   * True when scheduled tasks accept `max_retries` above 0, which needs the database
+   * scheduler and the `automation_retries` release feature; absent on older servers (off).
+   */
+  scheduled_task_retries?: boolean;
+  /**
+   * The `overlap_mode` values scheduled tasks accept. More than `allow` needs the database
+   * scheduler and the `automation_overlap_mode` release feature; absent or empty on older
+   * servers, which reject the field.
+   */
+  scheduled_task_overlap_modes?: string[];
   /**
    * The deployment offers the proactive agent (Omni Advisor) to this caller;
    * whether it is on for them is at ``GET /v1/proactive-agent/settings``.
@@ -600,6 +654,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_search_scope: false,
   session_mute: false,
   project_mute: false,
+  factory_project_runtime_validation: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -653,7 +708,7 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   if (info.features && Object.hasOwn(info.features, feature)) {
     const overrides = readUiFeatureOverrides();
     if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
-      const override = overrides[feature];
+      const override = overrides[feature] ?? followedUiFeatureOverride(info, feature, overrides);
       if (override !== undefined) return override;
     }
   }
@@ -746,12 +801,15 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
       // Route through the host transport (`hostFetch`) so the embed hits the
       // proxied omnigent API; standalone `hostFetch` falls back to plain
       // `fetch("/v1/info")`, preserving the original behavior.
-      const res = await hostFetch("/v1/info", undefined, { hostless: true });
+      const res = await observeServerResponse(() =>
+        hostFetch("/v1/info", undefined, { hostless: true }),
+      );
       if (res.ok) {
         const data = (await res.json()) as Partial<ServerInfo>;
         const smartRoutingEnabled = data.smart_routing_enabled === true;
         const harnessInstallEnabled = data.harness_install_enabled === true;
         cachedServerInfo = {
+          factory_available: data.factory_available === true,
           sibling_sessions: data.sibling_sessions === true,
           session_nest_moves: data.session_nest_moves === true,
           sibling_session_destinations: parseSiblingSessionDestinations(
@@ -765,6 +823,8 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           databricks_features: data.databricks_features === true,
           managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
           durable_initial_input: data.durable_initial_input === true,
+          factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
+          ticket_activity_push: data.ticket_activity_push === true,
           sandbox_provider:
             typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
           sandbox_providers: Array.isArray(data.sandbox_providers)
@@ -804,6 +864,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_search_scope: data.session_search_scope === true,
           session_mute: data.session_mute === true,
           project_mute: data.project_mute === true,
+          factory_project_runtime_validation: data.factory_project_runtime_validation === true,
           scheduled_task_session_modes: data.scheduled_task_session_modes === true,
           session_create_permission_modes: data.session_create_permission_modes === true,
           session_create_workflow_id: data.session_create_workflow_id === true,
@@ -838,16 +899,21 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
             : [],
           session_claude_sdk_clear: data.session_claude_sdk_clear === true,
           session_rewind: data.session_rewind === true,
+          session_timers: data.session_timers === true,
+          session_loops: data.session_loops === true,
+          session_loop_creation: data.session_loop_creation === true,
           session_pull_requests: data.session_pull_requests === true,
           session_journal: data.session_journal === true,
           workflows: data.workflows === true,
           workflow_sharing: data.workflow_sharing === true,
-          gadget_sharing: data.gadget_sharing === true,
-          gadget_copy: data.gadget_copy === true,
-          gadget_templates: data.gadget_templates === true,
-          gadget_template_links: data.gadget_template_links === true,
-          gadget_shared_listing: data.gadget_shared_listing !== false,
-          gadget_shared_list: data.gadget_shared_list === true,
+          space_sharing: data.space_sharing === true,
+          space_copy: data.space_copy === true,
+          space_templates: data.space_templates === true,
+          space_template_links: data.space_template_links === true,
+          space_template_sample_data: data.space_template_sample_data === true,
+          space_shared_listing: data.space_shared_listing !== false,
+          space_drafts: data.space_drafts === true,
+          space_shared_list: data.space_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,
           admin_view: data.admin_view === true,
           comment_anchor_metadata: data.comment_anchor_metadata === true,
@@ -859,7 +925,14 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           inbox_mark_all_read: data.inbox_mark_all_read === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+          chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
           scheduled_task_clone: data.scheduled_task_clone === true,
+          scheduled_task_retries: data.scheduled_task_retries === true,
+          scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
+            ? data.scheduled_task_overlap_modes.filter(
+                (mode): mode is string => typeof mode === "string",
+              )
+            : [],
           proactive_agent_available: data.proactive_agent_available === true,
           scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
           scheduled_task_approval_skipping_modes:

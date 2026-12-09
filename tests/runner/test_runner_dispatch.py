@@ -1521,11 +1521,42 @@ def test_spec_resolve_error_detail_names_structured_cause(
     assert "internal-host" not in detail and "conv_x" not in detail
 
 
+@pytest.mark.parametrize(
+    "remedy",
+    [
+        "Databricks profile 'dev' is not authenticated. Run: databricks auth login -p dev",
+        "Host credential service could not supply workspace credentials.",
+    ],
+    ids=["command-remedy", "sentence-remedy"],
+)
+def test_spec_resolve_error_detail_relays_credential_remedy(
+    remedy: str, pinned_runner_log: Path
+) -> None:
+    """A credential failure's user-facing remedy reaches the client; the request path does not."""
+    from omnigent.inner.databricks_executor import DatabricksAuthError
+    from omnigent.runner._entry import AgentSpecFetchError
+    from omnigent.runner.app import _spec_resolve_error_detail
+
+    error = AgentSpecFetchError("spec_resolver: GET /v1/sessions/conv_x/agent/contents failed")
+    error.__cause__ = DatabricksAuthError(remedy)
+
+    detail = _spec_resolve_error_detail(error)
+
+    assert detail == (
+        "Could not load the agent spec (AgentSpecFetchError (cause DatabricksAuthError)). "
+        f"{remedy.rstrip('.')}. "
+        f"Request failed on the runner; see the runner log for details: {pinned_runner_log}"
+    )
+    assert "conv_x" not in detail
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
     [
         "outage",
+        "host-credential",
+        "credential-after-turn-start",
         "unsupported-policy",
         "codex-policy",
         "invalid-spec",
@@ -1544,22 +1575,45 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
 
     from unittest.mock import AsyncMock
 
+    from omnigent.inner.databricks_executor import DatabricksAuthError
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.inner.sandbox import (
         HarnessSandboxValidationError,
         UnsupportedHarnessSandboxError,
     )
+    from omnigent.runner._entry import (
+        _AgentSpecCache,
+        _resolve_agent_spec_from_server,
+        _RunnerDatabricksAuth,
+    )
+    from omnigent.runner.native.orchestration import ResolvedSpec
 
     session_id = f"conv_spec_resolver_failed_{failure}"
+    outage = failure in ("outage", "host-credential", "credential-after-turn-start")
     corrected = False
-    if failure == "codex-policy":
+    retried = failure in ("codex-policy", "credential-after-turn-start")
+    if retried:
         isolate_provider_resolution(monkeypatch, tmp_path / "config")
+
+    def _host_credential_service() -> str:
+        raise DatabricksAuthError("Host credential service could not supply workspace credentials")
 
     async def _failing_spec_resolver(
         agent_id: str, session_id: str | None = None
-    ) -> AgentSpec | None:
+    ) -> AgentSpec | ResolvedSpec | None:
         """Return an unsupported policy or raise a resolver outage."""
-        if failure == "codex-policy":
+        if failure == "host-credential":
+            async with httpx.AsyncClient(
+                base_url="http://server",
+                auth=_RunnerDatabricksAuth(_host_credential_service),
+                transport=httpx.MockTransport(lambda request: httpx.Response(503)),
+            ) as server_client:
+                return await _resolve_agent_spec_from_server(
+                    server_client, _AgentSpecCache(tmp_path / "spec-cache"), agent_id, session_id
+                )
+        if failure == "credential-after-turn-start" and not corrected:
+            _host_credential_service()
+        if retried:
             return AgentSpec(
                 spec_version=1,
                 name="restricted-agent",
@@ -1604,7 +1658,7 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                         "content": [],
                     },
                 )
-                assert response.status_code == (503 if failure == "outage" else 400)
+                assert response.status_code == (503 if outage else 400)
                 assert session_id not in app.state.active_turns
                 assert not app.state.session_message_buffers.get(session_id)
                 events = await _drain_turn_events(
@@ -1617,12 +1671,12 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                     event["status"] for event in events if event["type"] == "session.status"
                 ]
                 assert statuses == ["running", "failed"]
-                if failure != "outage":
+                if not outage:
                     failed = next(event for event in events if event.get("status") == "failed")
                     assert failed["error"] == response.json()["error"]
 
             get_client.assert_not_called()
-            if failure == "codex-policy":
+            if retried:
                 corrected = True
                 get_client.side_effect = None
                 get_client.return_value = _FakeHarnessClient(
@@ -1646,7 +1700,22 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                 assert not app.state.session_message_buffers.get(session_id)
 
     body = response.json()
-    if failure != "outage":
+    credential_message = "Host credential service could not supply workspace credentials"
+    runner_log_detail = (
+        f"Request failed on the runner; see the runner log for details: {pinned_runner_log}"
+    )
+    if failure == "host-credential":
+        assert body["error"] == "spec_resolver_failed"
+        assert body["detail"] == (
+            "Could not load the agent spec (AgentSpecFetchError (cause DatabricksAuthError)). "
+            f"{credential_message}. {runner_log_detail}"
+        )
+        return
+    if failure == "credential-after-turn-start":
+        assert body["error"] == "runner_credentials_unavailable"
+        assert body["detail"] == f"{credential_message}. {runner_log_detail}"
+        return
+    if not outage:
         assert body["error"]["code"] == "invalid_input"
         # Older servers read the flat detail instead of the structured error.
         assert body["detail"] == body["error"]["message"]
@@ -1684,6 +1753,96 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
     # If this fails, log-and-genericize logged nothing and the detail is the
     # only record of the failure — defeating the diagnostic path.
     assert "spec resolver unavailable for ag_missing" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_runner_post_refuses_message_when_history_load_lacks_credentials(
+    pinned_runner_log: Path,
+) -> None:
+    """Credentials failing between history pages refuse the message and cache no history."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.databricks_executor import DatabricksAuthError
+    from omnigent.runner import app as runner_app
+    from omnigent.runner._entry import _RunnerDatabricksAuth
+
+    remedy = "Host credential service could not supply workspace credentials"
+    session_id = "conv_history_without_credentials"
+    credentials_available = True
+    history_cursors: list[str | None] = []
+    first_item = {
+        "id": "item_1",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "first"}],
+    }
+    second_item = {
+        "id": "item_2",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "second"}],
+    }
+    history_pages = {
+        None: {"data": [first_item], "has_more": True},
+        "item_1": {"data": [second_item], "has_more": False},
+    }
+
+    def _host_credential_service() -> str:
+        if not credentials_available:
+            raise DatabricksAuthError(remedy)
+        return "workspace-token"
+
+    def _server_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal credentials_available
+        if request.url.path != f"/v1/sessions/{session_id}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        cursor = request.url.params.get("after")
+        history_cursors.append(cursor)
+        if len(history_cursors) == 1:
+            credentials_available = False
+        return httpx.Response(200, json=history_pages[cursor])
+
+    spec_resolver = AsyncMock(side_effect=RuntimeError("spec resolver unavailable"))
+    message = {"type": "message", "role": "user", "agent_id": "ag_x", "model": "x", "content": []}
+    runner_app._session_histories_ref.pop(session_id, None)
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://server",
+            auth=_RunnerDatabricksAuth(_host_credential_service),
+            transport=httpx.MockTransport(_server_handler),
+        ) as server_client:
+            app = create_runner_app(
+                process_manager=cast(HarnessProcessManager, _FakeProcessManager()),
+                spec_resolver=spec_resolver,
+                server_client=server_client,
+            )
+            async with _runner_test_client(app) as http:
+                refused = await http.post(
+                    f"/v1/sessions/{session_id}/events?stream=true", json=message
+                )
+                assert session_id not in app.state.active_turns
+                assert session_id not in runner_app._session_histories_ref
+                spec_resolver.assert_not_called()
+
+                credentials_available = True
+                retried = await http.post(
+                    f"/v1/sessions/{session_id}/events?stream=true", json=message
+                )
+                cached = runner_app._session_histories_ref.get(session_id, [])
+    finally:
+        runner_app._session_histories_ref.pop(session_id, None)
+
+    assert refused.status_code == 503
+    assert refused.json() == {
+        "error": "runner_credentials_unavailable",
+        "detail": (
+            f"{remedy}. Request failed on the runner; see the runner log for details: "
+            f"{pinned_runner_log}"
+        ),
+    }
+    assert history_cursors == [None, None, "item_1"]
+    assert retried.json()["error"] == "spec_resolver_failed"
+    assert [item["id"] for item in cached] == ["item_1", "item_2", None]
 
 
 @pytest.mark.asyncio
@@ -9404,6 +9563,41 @@ async def test_sys_agent_download_rejects_symlink_escape_from_cwd(tmp_path: Path
     assert not outside_target.exists()
 
 
+@pytest.mark.parametrize("version", ["invalid/version", "invalid\\version", "invalid\x00version"])
+def test_agent_bundle_filename_validates_generated_name(version: str) -> None:
+    """Header-derived filenames follow the same rules as explicit names."""
+    from omnigent.runner.tool_dispatch import _agent_bundle_filename
+
+    assert _agent_bundle_filename(None, "helper", version) is None
+    assert _agent_bundle_filename("bundle.tar.gz", "helper", version) == "bundle.tar.gz"
+
+
+def test_write_agent_bundle_replaces_regular_file(tmp_path: Path) -> None:
+    """Replacing a bundle also removes any old trailing bytes."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "bundle.tar.gz"
+    target.write_bytes(b"old bundle contents")
+    _write_agent_bundle(tmp_path, target.name, b"new")
+    assert target.read_bytes() == b"new"
+
+
+def test_write_agent_bundle_refuses_link(tmp_path: Path) -> None:
+    """A link is not a writable bundle destination."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "existing.tar.gz"
+    target.write_bytes(b"existing")
+    (tmp_path / "bundle.tar.gz").symlink_to(target)
+    with pytest.raises(OSError):
+        _write_agent_bundle(tmp_path, "bundle.tar.gz", b"new")
+    assert target.read_bytes() == b"existing"
+
+
 @pytest.mark.asyncio
 async def test_sys_agent_download_writes_bundle_to_workspace(tmp_path: Path) -> None:
     """
@@ -9801,6 +9995,83 @@ async def test_sys_session_create_requires_exactly_one_mode(
 
     info = json.loads(output)
     assert "exactly one of 'agent_id'" in info["error"]
+
+
+@pytest.mark.parametrize("source_kind", ["yaml", "directory", "archive"])
+def test_local_agent_bundle_preserves_supported_sources(tmp_path: Path, source_kind: str) -> None:
+    """File, directory, and archive inputs retain their authored config bytes."""
+    import io
+    import tarfile
+
+    from omnigent.runner.tool_dispatch import (
+        _BUNDLE_WALK_BENEATH_SUPPORTED,
+        _bundle_local_agent_source,
+    )
+    from omnigent.server.bundles import validate_agent_bundle
+    from tests._helpers.session import bundle_files
+
+    if not _BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    config = b"name: helper\nprompt: do helpful things\nexecutor:\n  harness: claude-sdk\n"
+    source = tmp_path / "helper.yaml"
+    if source_kind == "directory":
+        source = tmp_path / "bundle"
+        source.mkdir()
+        (source / "helper.yaml").write_bytes(config)
+        (source / "notes.txt").write_text("reference notes")
+    elif source_kind == "archive":
+        source = tmp_path / "bundle.tar.gz"
+        source.write_bytes(bundle_files({"helper.yaml": config}))
+    else:
+        source.write_bytes(config)
+
+    payload = _bundle_local_agent_source(tmp_path, source)
+    assert validate_agent_bundle(payload).name == "helper"
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        member = archive.extractfile("helper.yaml")
+        assert member is not None
+        assert member.read() == config
+        if source_kind == "directory":
+            notes = archive.extractfile("notes.txt")
+            assert notes is not None
+            assert notes.read() == b"reference notes"
+    if source_kind == "archive":
+        assert payload == source.read_bytes()
+
+
+def test_local_agent_bundle_keeps_link_members(tmp_path: Path) -> None:
+    """Links remain links so the existing server bundle validator rejects them."""
+    import io
+    import tarfile
+
+    from omnigent.errors import OmnigentError
+    from omnigent.runner import tool_dispatch
+    from omnigent.server.bundles import validate_agent_bundle
+
+    if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    source = tmp_path / "bundle"
+    source.mkdir()
+    (source / "helper.yaml").write_text("name: helper\n")
+    (source / "notes.txt").write_text("reference notes")
+    (source / "linked.txt").symlink_to("notes.txt")
+
+    payload = tool_dispatch._bundle_local_agent_source(tmp_path, source)
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        assert archive.getmember("linked.txt").issym()
+    with pytest.raises(OmnigentError, match="link"):
+        validate_agent_bundle(payload)
+
+
+def test_local_agent_bundle_refuses_unsupported_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bundling fails closed when safe directory traversal is unavailable."""
+    from omnigent.runner import tool_dispatch
+
+    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    with pytest.raises(OSError, match="safe directory traversal is unavailable"):
+        tool_dispatch._bundle_local_agent_source(tmp_path, tmp_path / "helper.yaml")
 
 
 def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:

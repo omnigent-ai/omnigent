@@ -1487,7 +1487,14 @@ describe("useWorkspaceFileSearch through the workspace API", () => {
     expect(searchFilesViaWorkspaceApi).toHaveBeenCalledWith(
       "conv_live",
       "main",
-      { path: "src", include: "*.ts", exclude: "", limit: 500, includeGitIgnored: true },
+      {
+        path: "src",
+        include: "*.ts",
+        exclude: "",
+        limit: 500,
+        includeGitIgnored: true,
+        indexedOnly: false,
+      },
       expect.any(AbortSignal),
     );
     expect(fetchMock).not.toHaveBeenCalled();
@@ -1571,6 +1578,32 @@ describe("useWorkspaceFileSearch through the workspace API", () => {
 
     const asked = vi.mocked(searchFilesViaWorkspaceApi).mock.calls.map(([, , options]) => options);
     expect(asked.map((options) => options.includeGitIgnored)).toEqual([false, true]);
+  });
+
+  it("asks the API for Git's index alone when told to, and keeps that search apart", async () => {
+    onlineMock.mockReturnValue(true);
+    vi.mocked(searchFilesViaWorkspaceApi).mockResolvedValue({
+      data: [],
+      hasMore: false,
+      truncated: true,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = renderHook(
+      ({ indexedOnly }: { indexedOnly: boolean }) =>
+        useWorkspaceFileSearch("conv_live", "main", "", "", { indexedOnly }, ""),
+      {
+        initialProps: { indexedOnly: true },
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => expect(searchFilesViaWorkspaceApi).toHaveBeenCalledTimes(1));
+    rerender({ indexedOnly: false });
+    await waitFor(() => expect(searchFilesViaWorkspaceApi).toHaveBeenCalledTimes(2));
+
+    const asked = vi.mocked(searchFilesViaWorkspaceApi).mock.calls.map(([, , options]) => options);
+    expect(asked.map((options) => options.indexedOnly)).toEqual([true, false]);
   });
 
   it("falls back to REST when the workspace API declines a folder search", async () => {

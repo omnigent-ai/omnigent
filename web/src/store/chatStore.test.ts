@@ -1,3 +1,4 @@
+import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 
@@ -8,6 +9,7 @@ import { useSetConversationMuted } from "@/hooks/useConversations";
 import type { TerminalInfo } from "@/hooks/useTerminals";
 import { terminalsQueryKey } from "@/hooks/useTerminals";
 import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
+import * as sessionTimersApi from "@/lib/sessionTimersApi";
 import type {
   AnyBlock,
   ElicitationBlock,
@@ -82,7 +84,6 @@ import {
   handleSessionEvent,
   hydrateLocalConversation,
   initChatStore,
-  isListeningForInitialPrompt,
   isTempConvId,
   onPendingInitialPrompt,
   pumpStreamEvents,
@@ -145,6 +146,25 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     subscribeIdentity: vi.fn(actual.subscribeIdentity),
   };
 });
+
+/** Stub whether the session a viewer was moved on from had a loop to stop. */
+function stubLoopStop(hadLoop: boolean | Error, loopSupport: boolean | null = true) {
+  const serverInfo = vi.spyOn(capabilities, "getCachedServerInfo").mockReturnValue({
+    ...capabilities.FALLBACK_SERVER_INFO,
+    session_loops: loopSupport ?? undefined,
+    session_loop_creation: false,
+  });
+  const stop = vi.spyOn(sessionTimersApi, "stopSupersededSessionLoop");
+  if (hadLoop instanceof Error) stop.mockRejectedValue(hadLoop);
+  else stop.mockResolvedValue(hadLoop);
+  const info = vi.spyOn(toast, "info").mockReturnValue("loop-stopped");
+  onTestFinished(() => {
+    stop.mockRestore();
+    info.mockRestore();
+    serverInfo.mockRestore();
+  });
+  return { stop, info };
+}
 
 describe("chatStore — handleSessionEvent (session.* events)", () => {
   // These cases call `handleSessionEvent` directly, without the stream that
@@ -250,6 +270,72 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       });
       expect(useChatStore.getState().redirectToConversationId).toBeNull();
     });
+
+    it.each(["clear", "rewind"] as const)(
+      "stops the source session's loop after /%s and says so",
+      async (reason) => {
+        const { stop, info } = stubLoopStop(true);
+        useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+        handleSessionEvent({
+          type: "session_superseded",
+          conversationId: "conv_old",
+          targetConversationId: "conv_new",
+          reason,
+        });
+        await vi.waitFor(() => expect(info).toHaveBeenCalledTimes(1));
+        expect(stop).toHaveBeenCalledExactlyOnceWith("conv_old");
+        expect(info.mock.calls[0]?.[0]).toBe(
+          "The loop stopped when this chat moved to a new session. Run /loop again to restart it.",
+        );
+      },
+    );
+
+    it.each([
+      ["the session had no loop", false],
+      ["cleanup failed", new Error("Not Found")],
+    ])("says nothing about a loop when %s", async (_, answer) => {
+      const { stop, info } = stubLoopStop(answer);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+      await tick();
+      expect(info).not.toHaveBeenCalled();
+      // The redirect never waits on it.
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it.each([false, null])("redirects without loop cleanup when support is %s", async (support) => {
+      const { stop, info } = stubLoopStop(true, support);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it("leaves a loop alone in a session the viewer is not being moved on from", async () => {
+      const { stop } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_current", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_other",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 
   describe("clearContext", () => {
@@ -330,6 +416,46 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
 
       expect(useChatStore.getState().redirectToConversationId).toBeNull();
     });
+
+    it.each([
+      ["once, from the reply, when the live redirect was missed", false, 1],
+      ["once more, to no effect, when the live redirect lands after the reply", true, 2],
+    ])("reports the session's stopped loop %s", async (_, lateRedirect, asked) => {
+      const { stop, info } = stubLoopStop(true);
+      // A second ask finds the loop already stopped.
+      stop.mockResolvedValueOnce(true).mockResolvedValue(false);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      answerClear({ queued: false, session_id: "conv_new" })();
+
+      await useChatStore.getState().clearContext();
+      if (lateRedirect) {
+        handleSessionEvent({
+          type: "session_superseded",
+          conversationId: "conv_old",
+          targetConversationId: "conv_new",
+          reason: "clear",
+        });
+      }
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(asked));
+      await tick();
+
+      expect(stop).toHaveBeenCalledWith("conv_old");
+      expect(info).toHaveBeenCalledTimes(1);
+    });
+
+    it("says nothing about a loop for a clear the viewer switched away from", async () => {
+      const { stop } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      const acknowledge = answerClear({ queued: false, session_id: "conv_new" });
+
+      const clearing = useChatStore.getState().clearContext();
+      useChatStore.setState({ conversationId: "conv_other" });
+      acknowledge();
+      await clearing;
+      await tick();
+
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 
   describe("rewindToPrompt", () => {
@@ -380,6 +506,26 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         });
       },
     );
+
+    it.each([
+      ["from its reply", null, 1],
+      ["only once when the live redirect already did", "conv_new", 0],
+    ])("reports the session's stopped loop %s", async (_, pending, asked) => {
+      onTestFinished(() => {
+        clearSessionDrafts();
+        useChatStore.setState({ rewindPrefill: null });
+      });
+      const { stop, info } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: pending });
+      answerRewind(Response.json({ session_id: "conv_new", prompt: "Add parser tests" }));
+
+      await useChatStore.getState().rewindToPrompt("msg_second");
+      await tick();
+
+      expect(stop).toHaveBeenCalledTimes(asked);
+      expect(info).toHaveBeenCalledTimes(asked);
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
 
     it("stays put when the user switched away before the rewind was acknowledged", async () => {
       onTestFinished(() => {
@@ -2679,6 +2825,25 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(promoted.stableKey).toBe("pend_1");
     });
 
+    it("keeps a consumed message's origin, so a /loop tick's bubble can be labelled", () => {
+      useChatStore.setState({ blocks: [], pendingUserMessages: [] });
+
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "msg_tick",
+        itemType: "message",
+        data: {
+          role: "user",
+          origin: "loop",
+          user_authored: true,
+          content: [{ type: "input_text", text: "check CI" }],
+        },
+      });
+
+      const [tickBlock] = useChatStore.getState().blocks as UserMessageBlock[];
+      expect(tickBlock).toMatchObject({ type: "user_message", origin: "loop" });
+    });
+
     it("promotes using server file_ids, replacing 'pending:' placeholders", () => {
       // When the user attaches an image, the optimistic pending block carries
       // a "pending:<filename>" file_id as a placeholder. Once the server
@@ -3019,7 +3184,11 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         itemId: "msg_newer",
         itemType: "message",
         clearedPendingId: "pending_new",
-        data: { role: "user", content: [{ type: "input_text", text: "newer" }] },
+        data: {
+          role: "user",
+          origin: "loop",
+          content: [{ type: "input_text", text: "newer" }],
+        },
       });
 
       const state = useChatStore.getState();
@@ -3030,6 +3199,8 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       const promoted = state.blocks[0] as UserMessageBlock;
       expect(promoted.ctx.itemId).toBe("msg_newer");
       expect(promoted.content).toEqual([{ type: "input_text", text: "newer" }]);
+      // A /loop run's label survives the promotion.
+      expect(promoted.origin).toBe("loop");
     });
 
     it("drops the matched entry by id even when the consumed text was reformatted", () => {
@@ -3107,6 +3278,58 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(state.blocks).toHaveLength(1);
       expect((state.blocks[0] as UserMessageBlock).ctx.itemId).toBe("msg_hi");
     });
+
+    it.each([
+      ["names no pending entry", null],
+      ["names an entry this client never held", "pending_tick"],
+    ])("a /loop run that %s leaves the user's own pending message alone", (_, cleared) => {
+      // A tick queued behind a busy turn is consumed before the message the user sent
+      // after it. It was never an optimistic bubble here, so the FIFO head is not its.
+      const mine = {
+        tempId: "pend_mine",
+        content: [
+          { type: "input_image" as const, file_id: "file_1", filename: "shot.png" },
+          { type: "input_text" as const, text: "look at this" },
+        ],
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [mine] });
+
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "msg_tick",
+        itemType: "message",
+        clearedPendingId: cleared,
+        data: { role: "user", origin: "loop", content: [{ type: "input_text", text: "check CI" }] },
+      });
+
+      const state = useChatStore.getState();
+      expect(state.pendingUserMessages).toEqual([mine]);
+      const [tickBlock] = state.blocks as UserMessageBlock[];
+      expect(tickBlock).toMatchObject({ type: "user_message", origin: "loop" });
+      expect(tickBlock?.content).toEqual([{ type: "input_text", text: "check CI" }]);
+    });
+
+    it("a replayed /loop run leaves the user's own pending message alone", () => {
+      // The run is already committed, e.g. its mirrored item beat this event through the
+      // stream. Acknowledging it again must not drop the message the user has pending.
+      const tickEvent: SessionInputConsumedEvent = {
+        type: "session_input_consumed",
+        itemId: "msg_tick",
+        itemType: "message",
+        clearedPendingId: null,
+        data: { role: "user", origin: "loop", content: [{ type: "input_text", text: "check CI" }] },
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [] });
+      handleSessionEvent(tickEvent);
+      const mine = { tempId: "pend_mine", content: [{ type: "input_text" as const, text: "hi" }] };
+      useChatStore.setState({ pendingUserMessages: [mine] });
+
+      handleSessionEvent(tickEvent);
+
+      const state = useChatStore.getState();
+      expect(state.pendingUserMessages).toEqual([mine]);
+      expect(state.blocks).toHaveLength(1);
+    });
   });
 
   describe("slash_command (claude-native skill / surfaced command)", () => {
@@ -3155,6 +3378,142 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       handleSessionEvent(event);
 
       expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    });
+
+    const command = (clearedPendingId: string | null, name = "review"): StreamEvent => ({
+      type: "slash_command",
+      kind: "skill",
+      name,
+      arguments: "the parser",
+      output: null,
+      agentName: "claude-native-ui",
+      clearedPendingId,
+      itemId: "item_slash_named",
+      responseId: "resp_slash_named",
+    });
+    const mine: PendingUserMessage = {
+      tempId: "pend_mine",
+      pendingId: "pending_mine",
+      posted: true,
+      content: [{ type: "input_text", text: "also check the logs" }],
+    };
+    const queuedRun: PendingUserMessage = {
+      tempId: "pending_loop",
+      replayed: true,
+      content: [{ type: "input_text", text: "/review the parser" }],
+    };
+
+    it.each<[string, PendingUserMessage[], string | null]>([
+      // The run has no bubble here, so the message the user sent meanwhile is not its.
+      ["a /loop run recorded as a command", [mine], "pending_loop"],
+      ["a /loop run this tab replayed as pending", [mine, queuedRun], "pending_loop"],
+      ["a command typed in the terminal", [mine], null],
+    ])("%s leaves the user's own pending message alone", (_, pending, cleared) => {
+      useChatStore.setState({ blocks: [], pendingUserMessages: pending });
+
+      handleSessionEvent(command(cleared));
+
+      expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
+    });
+
+    it("settles the bubble the receipt names, not the oldest one", () => {
+      const typedCommand: PendingUserMessage = {
+        tempId: "pend_command",
+        pendingId: "pending_command",
+        posted: true,
+        content: [{ type: "input_text", text: "/review the parser" }],
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [mine, typedCommand] });
+
+      handleSessionEvent(command("pending_command"));
+
+      expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
+    });
+
+    it.each(["review", "tools:review"])(
+      "uses only a unique posted local command after correlation expires (%s)",
+      (name) => {
+        const typed = {
+          ...mine,
+          content: [{ type: "input_text" as const, text: "/review the parser" }],
+        };
+        const draft = {
+          ...typed,
+          tempId: "draft",
+          initialDraft: { text: "/review the parser", files: [] },
+        };
+        const inflight = { ...typed, tempId: "inflight", posted: false };
+        useChatStore.setState({ pendingUserMessages: [mine, queuedRun, draft, inflight, typed] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([
+          mine,
+          queuedRun,
+          draft,
+          inflight,
+        ]);
+        // A duplicate receipt cannot settle the next identical submission.
+        useChatStore.setState({ pendingUserMessages: [typed] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
+      },
+    );
+
+    it.each(["review", "tools:review"])(
+      "leaves ambiguous duplicates and another author's command alone (%s)",
+      (name) => {
+        const typed = {
+          ...mine,
+          author: "owner@example.com",
+          content: [{ type: "input_text" as const, text: "/review the parser" }],
+        };
+        const later = {
+          ...typed,
+          tempId: "later",
+          pendingId: "pending_later",
+          content: [{ type: "input_text" as const, text: `/${name} the parser` }],
+        };
+        useChatStore.setState({ pendingUserMessages: [typed, later] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed, later]);
+        useChatStore.setState({ settledCommandIds: [], pendingUserMessages: [typed] });
+        handleSessionEvent({
+          ...command(null),
+          name,
+          createdBy: "editor@example.com",
+        } as StreamEvent);
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
+      },
+    );
+
+    it("settles a command whose receipt beat its POST acknowledgement", async () => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+        pendingUserMessages: [mine],
+      });
+      let resolvePost: (() => void) | null = null;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).endsWith("/v1/sessions/conv_existing/events") &&
+          init?.method === "POST"
+        ) {
+          return new Promise<Response>((resolve) => {
+            resolvePost = () =>
+              resolve(mockResponse({ queued: true, pending_id: "pending_command" }));
+          });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      const sending = useChatStore.getState().send("/review the parser", "agent_xyz");
+      await vi.waitFor(() => expect(resolvePost).not.toBeNull());
+
+      // The bubble has no server id yet, so the receipt can't name it: nothing moves.
+      handleSessionEvent(command("pending_command"));
+      expect(useChatStore.getState().pendingUserMessages).toHaveLength(2);
+
+      resolvePost!();
+      await sending;
+      expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
     });
   });
 
@@ -4488,6 +4847,25 @@ describe("chatStore — submitApproval", () => {
     expect(useChatStore.getState().blocks[0]).toMatchObject({
       status: "pending",
       nativeDelivery: { state: "unconfirmed", attempt: "retry-1", action: "decline" },
+    });
+  });
+
+  it("keeps a verdict the server didn't take, with why, so its card can retry it", async () => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_retry")] });
+
+    fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")));
+    await useChatStore.getState().submitApproval("elic_retry", "accept");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      response: null,
+      sendFailure: { reason: "offline", action: "accept" },
+    });
+
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 403 }));
+    await useChatStore.getState().submitApproval("elic_retry", "decline");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "forbidden", action: "decline" },
     });
   });
 
@@ -10586,6 +10964,78 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       setSessionHost(id, null);
     });
 
+    it.each([
+      { replayedLoop: false, humanCommitted: false, replayedHuman: true },
+      { replayedLoop: true, humanCommitted: false, replayedHuman: true },
+      { replayedLoop: true, humanCommitted: true, replayedHuman: false },
+      { replayedLoop: true, humanCommitted: true, replayedHuman: true },
+    ])(
+      "reconciles a /loop gap (replayed loop: $replayedLoop, human committed: $humanCommitted, replayed human: $replayedHuman)",
+      async ({ replayedLoop, humanCommitted, replayedHuman }) => {
+        workspaceMode();
+        const id = "conv_rekey_loop";
+        const before = userMessage("loop_pre", "before the gap");
+        seedSession(id, [before]);
+        const extras = new Map<string, Record<string, unknown>>([[id, { host_id: null }]]);
+        routeKeyedStreamOpens({ snapshotExtras: extras });
+        const controller = new AbortController();
+        const queued = replayedLoop
+          ? [
+              {
+                tempId: "pending_loop",
+                replayed: true,
+                origin: "loop",
+                content: [{ type: "input_text" as const, text: "check\r\nCI" }],
+              },
+            ]
+          : [];
+        const waiting = replayedHuman
+          ? {
+              tempId: "pending_waiting",
+              replayed: true,
+              content: [{ type: "input_text" as const, text: "check\r\nCI" }],
+            }
+          : postedBubble("pending_waiting", "check\r\nCI");
+        const mine = postedBubble("pend_mine", "still on its way");
+        useChatStore.setState({
+          conversationId: id,
+          abortController: controller,
+          blocks: itemsToBlocks([before]),
+          pendingUserMessages: [...queued, waiting, mine],
+        });
+
+        const loop = startStreamPump(id, controller, setState, getState);
+        await drainAsync();
+
+        // The run was delivered while this stream sat on the wrong replica.
+        const run = { ...userMessage("loop_gap", "[attachment]\ncheck\nCI"), origin: "loop" };
+        const committed = humanCommitted
+          ? [userMessage("human_gap", "[attachment]\ncheck\nCI")]
+          : [];
+        seedSessionItems(id, [before, run, ...committed]);
+        extras.set(id, {
+          host_id: "host_b",
+          pending_inputs: humanCommitted
+            ? []
+            : [{ pending_id: "pending_waiting", content: waiting.content }],
+        });
+        setSessionHost(id, "host_b");
+        await drainAsync(50);
+
+        // Each delivered input settles once; a later local send stays pending.
+        const state = useChatStore.getState();
+        expect(state.pendingUserMessages).toEqual(humanCommitted ? [mine] : [waiting, mine]);
+        expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([
+          before.id,
+          run.id,
+          ...committed.map((item) => item.id),
+        ]);
+
+        await teardown(controller, loop);
+        setSessionHost(id, null);
+      },
+    );
+
     it("forces gap reconciliation when the host is learned while the first open is still pending", async () => {
       workspaceMode();
       const id = "conv_rekey_pending_open";
@@ -10923,12 +11373,9 @@ describe("pending initial prompt transport", () => {
   it("tells a page's listener about prompts stashed for its conversation, until it unsubscribes", () => {
     const heard: string[] = [];
     const stop = onPendingInitialPrompt("conv_listened", () => heard.push("conv_listened"));
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(true);
-    expect(isListeningForInitialPrompt("conv_other")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "first", skill: null });
     setPendingInitialPrompt("conv_other", { text: "elsewhere", skill: null });
     stop();
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "second", skill: null });
     expect(heard).toEqual(["conv_listened"]);
     expect(consumePendingInitialPrompt("conv_listened")?.text).toBe("first");

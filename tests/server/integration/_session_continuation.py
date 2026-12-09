@@ -177,13 +177,14 @@ async def create_placed_session(
     host: bool = True,
     user: str | None = None,
     turns: int = 2,
+    executor: dict[str, Any] | None = None,
 ) -> str:
     """Create a session of *turns* turns with run settings and placement.
 
     :param user: Creating user on an app with permissions, e.g. ``"alice@example.com"``.
     :returns: The session id.
     """
-    agent = await create_test_agent(client, user=user, skills=[_REVIEW_SKILL])
+    agent = await create_test_agent(client, user=user, skills=[_REVIEW_SKILL], executor=executor)
     resp = await client.post(
         "/v1/sessions",
         headers={"X-Forwarded-Email": user} if user else None,

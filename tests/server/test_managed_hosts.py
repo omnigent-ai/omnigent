@@ -75,6 +75,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import Host, HostStore
@@ -415,8 +416,8 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     """
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
-    and env-passthrough names, with the daytona token TTL (no platform
-    lifetime cap; 7-day policy bound).
+    and env-passthrough names, sizing, auto-delete and named secrets,
+    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
     """
     cfg = parse_sandbox_config(
         {
@@ -428,7 +429,9 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
                 "cpu": 4,
                 "memory": 8,
                 "disk": 20,
+                "auto_stop_minutes": 60,
                 "auto_delete_interval": 60,
+                "secrets": {"MY_API_KEY": "my-secret-name"},
             },
         }
     )
@@ -444,6 +447,8 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.env == ["OPENAI_API_KEY", "GIT_TOKEN"]
     assert (fake.cpu, fake.memory, fake.disk) == (4, 8, 20)
     assert fake.auto_delete_interval == 60
+    assert fake.auto_stop_minutes == 60
+    assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
 
 
 def test_parse_daytona_without_section_defaults(
@@ -451,8 +456,8 @@ def test_parse_daytona_without_section_defaults(
 ) -> None:
     """
     `provider: daytona` + `server_url` is a complete config: image,
-    env and sizing are optional and reach the launcher as None (its own
-    env-var fallbacks / official-image and size defaults apply).
+    env, sizing and secrets are optional and reach the launcher as None
+    (its own env-var fallbacks / official-image and size defaults apply).
     """
     cfg = parse_sandbox_config({"provider": "daytona", "server_url": "https://s.example.com"})
     assert cfg is not None
@@ -463,6 +468,29 @@ def test_parse_daytona_without_section_defaults(
     assert fake.image is None
     assert fake.env is None
     assert (fake.cpu, fake.memory, fake.disk, fake.auto_delete_interval) == (None,) * 4
+    assert fake.auto_stop_minutes is None
+    assert fake.daytona_secrets is None
+
+
+@pytest.mark.parametrize(("minutes", "ok"), [(19, False), (20, True), (0, True)])
+def test_daytona_auto_stop_must_outlast_the_keepalive(
+    monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
+) -> None:
+    """
+    A positive idle auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    """
+    monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
+    raw = {
+        "provider": "daytona",
+        "server_url": "https://s.example.com",
+        "daytona": {"auto_stop_minutes": minutes},
+    }
+    if ok:
+        assert parse_sandbox_config(raw) is not None
+    else:
+        with pytest.raises(ValueError, match="twice the keepalive interval"):
+            parse_sandbox_config(raw)
 
 
 def test_parse_valid_blaxel_config_builds_parameterized_factory(
@@ -1907,6 +1935,10 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
                 "daytona": {"auto_delete_interval": -1},
             },
             "sandbox.daytona.auto_delete_interval",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"secrets": ["X"]}},
+            "sandbox.daytona.secrets",
         ),
         # A typo would otherwise be ignored and silently keep the default size.
         (
@@ -3508,6 +3540,57 @@ async def test_cancelled_launch_releases_provider_recovery_hint(
     await terminate_managed_host(host, host_store, _injected_config(fake))
     assert fake.terminated == (["old-sandbox"] if relaunch else []) + ["sb-fake-1"]
     assert host_store.list_hosts(_OWNER) == []
+
+
+@pytest.mark.parametrize("in_flight_at_open", [True, False])
+async def test_launch_watch_keeps_a_launch_that_succeeded_while_it_was_open(
+    in_flight_at_open: bool,
+) -> None:
+    """A successful launch leaves the tracker; a watch opened before it settled still has it."""
+    tracker = ManagedLaunchTracker()
+    if in_flight_at_open:
+        tracker.begin("conv-watch")
+    with tracker.watch("conv-watch") as watch:
+        if not in_flight_at_open:
+            assert watch.joinable() is None
+            tracker.begin("conv-watch")
+        launch = tracker.get("conv-watch")
+        assert launch is not None and watch.joinable() is launch
+
+        tracker.finish("conv-watch")
+
+        assert tracker.get("conv-watch") is None
+        assert watch.joinable() is launch and launch.error is None
+
+
+async def test_launch_watch_offers_no_failed_launch_and_stops_following_once_closed() -> None:
+    """A caller retries a failed launch, and a closed watch is no longer told of new ones."""
+    tracker = ManagedLaunchTracker()
+    with tracker.watch("conv-watch") as watch:
+        tracker.begin("conv-watch")
+        tracker.fail("conv-watch", "resume failed")
+        assert watch.joinable() is None
+        failed = watch.seen
+
+    tracker.begin("conv-watch")
+
+    assert watch.seen is failed
+
+
+async def test_launch_watch_keeps_following_after_an_overlapping_watch_closes() -> None:
+    """Two callers decide at once; the one still deciding hears of a launch after the other left.
+
+    Their watches hold equal fields, so closing one must not close the other.
+    """
+    tracker = ManagedLaunchTracker()
+    with tracker.watch("conv-watch") as still_deciding:
+        with tracker.watch("conv-watch"):
+            pass
+        tracker.begin("conv-watch")
+        launch = tracker.get("conv-watch")
+        tracker.finish("conv-watch")
+
+        assert launch is not None and still_deciding.joinable() is launch
 
 
 async def test_launch_non_click_exception_terminates_and_deletes_host(db_uri: str) -> None:
@@ -6689,7 +6772,13 @@ async def test_recreated_sandbox_records_and_publishes_workspace_reset_notice(
                 terminal_launch_args=None,
             )
 
-        def append(self, session_id: str, items: list[object]) -> list[object]:
+        def append(
+            self,
+            session_id: str,
+            items: list[object],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[object]:
             assert session_id == "conv_1"
             appended.extend(items)
             return items
@@ -7508,3 +7597,69 @@ async def test_recovery_bookkeeping_errors_preserve_launch_outcome(db_uri, monke
     else:
         assert await request == expected
     assert updates[0] is False and updates[-1] is True
+
+
+async def test_wait_for_host_online_wakes_on_local_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host registering on this replica, even mid DB check, ends the wait early."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 30.0)
+    loop = asyncio.get_running_loop()
+    registry = HostRegistry()
+    online = threading.Event()
+
+    def _register() -> None:
+        registry.register(
+            "host_sandbox",
+            SimpleNamespace(),  # type: ignore[arg-type]
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox"),
+            owner=_OWNER,
+        )
+
+    def _is_online(_host_id: str) -> bool:
+        # The host registers between this check and the wait that follows it.
+        if online.is_set():
+            return True
+        online.set()
+        loop.call_soon_threadsafe(_register)
+        return False
+
+    set_server_host_registry(registry)
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_sandbox"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
+    finally:
+        set_server_host_registry(None)
+
+
+async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no local registration, the wait still ends once the DB reports the host online."""
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 0.01)
+    checks: list[str] = []
+
+    def _is_online(host_id: str) -> bool:
+        checks.append(host_id)
+        return len(checks) >= 3
+
+    set_server_host_registry(HostRegistry())
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_remote"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
+    finally:
+        set_server_host_registry(None)
+    assert checks == ["host_remote"] * 3

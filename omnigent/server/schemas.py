@@ -1804,6 +1804,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     # main's ordering. Concrete public models narrow the wire type below.
     agent_id: Any
     project_id: str | None = None
+    # A role in a Factory project to start this session as; ignored where Factory is off.
+    project_identity_id: str | None = None
     initial_items: list[SessionEventInput] = Field(default_factory=list)
     initial_input: SessionStartupInput | None = None
     workflow_id: str | None = None
@@ -3303,6 +3305,108 @@ class SessionRewindResponse(BaseModel):
     attachments_incomplete: bool = False
 
 
+class ContextBreakdownAttachment(BaseModel):
+    """
+    One attachment still in a session's live conversation history.
+
+    :param file_id: Uploaded file id, e.g. ``"file_abc123"``; ``None`` for
+        bytes sent inline in the message.
+    :param filename: Display name, e.g. ``"report.pdf"``; ``None`` when unknown.
+    :param content_type: Stored MIME type, e.g. ``"image/png"``.
+    :param bytes: Stored or inline-decoded size in bytes; ``None`` when
+        unknown (the file is gone or the block is a remote URL).
+    :param delivery: ``"inline"`` (sent to the model), ``"workspace"``
+        (saved to disk, as a native harness does with each attachment it can
+        decode; only its path reaches the model) or ``"missing"`` (not
+        delivered: the file record is gone, or a native harness could not
+        write the block to disk).
+    :param estimated_tokens: Estimated prompt tokens for an inline
+        attachment; ``None`` when its type has no reliable estimate (e.g. a
+        PDF) or it is not inline.
+    """
+
+    file_id: str | None = None
+    filename: str | None = None
+    content_type: str | None = None
+    bytes: int | None = None
+    delivery: Literal["inline", "workspace", "missing"]
+    estimated_tokens: int | None = None
+
+
+class ContextBreakdownMeasured(BaseModel):
+    """
+    The provider-reported usage a breakdown is relative to.
+
+    :param total_tokens: Tokens the last turn's request used, e.g. ``48200``.
+    :param context_window: The model's window in tokens, e.g. ``200000``;
+        ``None`` when it is not known.
+    """
+
+    total_tokens: int
+    context_window: int | None = None
+
+
+class ContextBreakdownCategory(BaseModel):
+    """
+    One row of a context breakdown.
+
+    :param kind: What the row covers: ``"system_prompt"`` (instructions
+        Omnigent composes), ``"skills"`` (the skill listing inside them),
+        ``"tools"`` (tool schemas), ``"attachments"`` (inline attachments),
+        ``"history"`` (earlier messages and tool calls/results),
+        ``"message"`` (the current message, itemized only by a runner),
+        ``"other"`` (the measured total minus the itemized rows) or
+        ``"free"`` (the window minus the measured total).
+    :param tokens: The row's size in tokens; ``None`` when it has no figure.
+    :param source: ``"measured"`` (from the provider's report),
+        ``"estimated"`` (from content size, or derived from an estimate) or
+        ``"unknown"`` (no figure).
+    :param origin: Who produced the row: the ``"server"`` from stored
+        content, or the ``"runner"`` from the request it sent.
+    :param count: Items the row covers, e.g. ``2`` attachments; ``None``
+        when a count does not apply.
+    :param detail: A short explanation to show under the row, e.g.
+        ``"12 messages and tool calls"``.
+    """
+
+    kind: Literal[
+        "system_prompt", "skills", "tools", "attachments", "history", "message", "other", "free"
+    ]
+    tokens: int | None = None
+    source: Literal["measured", "estimated", "unknown"]
+    origin: Literal["runner", "server"] = "server"
+    count: int | None = None
+    detail: str | None = None
+
+
+class SessionContextBreakdown(BaseModel):
+    """
+    Response for ``GET /v1/sessions/{session_id}/context-breakdown``.
+
+    One resolved view: the server picks each row's figure and computes the
+    remainder, so clients only render ``categories`` in order. Content a
+    harness adds itself (its own system prompt, tool schemas, project
+    instructions) is only visible as part of the ``"other"`` row.
+
+    :param session_id: The session, e.g. ``"conv_abc123"``.
+    :param measured: The provider-reported usage read with this breakdown;
+        ``None`` when the harness has reported none, in which case there is
+        no ``"other"`` or ``"free"`` row.
+    :param categories: The rows, in display order.
+    :param estimates_exceed_measured: The itemized estimates add up to more
+        than the measured total, so they run high and ``"other"`` is ``0``.
+    :param attachments: Attachments in the live history, oldest first.
+    :param bytes_per_token: Ratio behind the text estimates, e.g. ``4``.
+    """
+
+    session_id: str
+    measured: ContextBreakdownMeasured | None = None
+    categories: list[ContextBreakdownCategory] = Field(default_factory=list)
+    estimates_exceed_measured: bool = False
+    attachments: list[ContextBreakdownAttachment] = Field(default_factory=list)
+    bytes_per_token: int
+
+
 class ReadStatePutRequest(BaseModel):
     """
     Request body for ``PUT /v1/sessions/{session_id}/read-state``.
@@ -3872,6 +3976,10 @@ class SessionListItem(BaseModel):
         passing through ``session_stream`` and decrements when a
         verdict is dispatched. ``0`` when the session has no
         outstanding elicitations.
+    :param pending_elicitations_revision: Changes on every park and resolve
+        of this session's prompts, so a client sees a re-asked prompt even when
+        the count reads the same. Clients fall back to the count and
+        ``updated_at`` when a server omits it.
     :param background_work_running: ``True`` while work outlives the
         session's ended turn, such as a background shell or a Codex goal that
         keeps running between turns. The sidebar shows such a session as
@@ -3954,6 +4062,10 @@ class SessionListItem(BaseModel):
     external_session_id: str | None = None
     shared_with_others: bool | None = None
     pending_elicitations_count: int = 0
+    # Changes on every park and resolve of this session's prompts, even when the
+    # count reads the same (a re-ask within one stream tick). Clients key their
+    # prompt snapshot on it. Absent from older servers.
+    pending_elicitations_revision: int = 0
     background_work_running: bool = False
     blocked_on: str | None = None
     workspace: str | None = None
@@ -4078,6 +4190,8 @@ class SessionMessageItem(_SessionItemCommon):
         transcripts; omitted when ``False``.
     :param user_authored: ``True`` for confirmed or conservatively
         preserved user input; omitted when ``False``.
+    :param origin: What sent a user message no human typed, e.g. ``"loop"``
+        for a recurring prompt; omitted when unset.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
     :param interrupted: ``True`` for a partial assistant response from an
@@ -4096,6 +4210,7 @@ class SessionMessageItem(_SessionItemCommon):
     model: str | None = None
     is_meta: bool = False
     user_authored: bool = False
+    origin: str | None = None
     subagent_return_id: str | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
@@ -5389,11 +5504,16 @@ class HeartbeatEvent(_SSEEventBase):
         ``None`` before any user-visible event has fired (first
         heartbeat of the turn, before deltas land), or when the
         producer chose not to populate it.
+    :param input_held: ``True`` when the turn held its input before
+        handing it to the agent since the previous heartbeat (e.g. while
+        Codex is still starting), so the server keeps waiting for the
+        input's transcript receipt. ``None`` otherwise.
     """
 
     type: Literal["response.heartbeat"]
     server_time: str | None = None
     last_event_seq: int | None = None
+    input_held: bool | None = None
 
 
 class SessionHeartbeatEvent(_SSEEventBase):
@@ -6482,6 +6602,13 @@ class ProjectObject(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class SharedProjectObject(ProjectObject):
+    """A shared project with the caller's permission level."""
+
+    shared: Literal[True] = True
+    permission_level: int
+
+
 class ProjectList(BaseModel):
     """Response for ``GET /v1/projects``.
 
@@ -6491,6 +6618,8 @@ class ProjectList(BaseModel):
 
     object: Literal["list"] = "list"
     data: list[ProjectObject]
+    shared_projects: list[SharedProjectObject] | None = None
+    shared_next_cursor: str | None = None
 
 
 class SessionProjectSummary(BaseModel):
@@ -6523,12 +6652,16 @@ class CreateProjectRequest(BaseModel):
         at most 100 characters; unique among the caller's projects.
     :param config: Optional default session settings (opaque JSON object).
         Omitted / empty stores no defaults.
+    :param factory_enabled: Whether the caller intends to turn on Factory after
+        creation. This lets the server validate connected-host runtime defaults
+        before the project row is written; Factory opt-in remains a separate route.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str
     config: dict[str, Any] = Field(default_factory=dict)
+    factory_enabled: Annotated[bool, Strict()] = False
 
     @field_validator("name")
     @classmethod

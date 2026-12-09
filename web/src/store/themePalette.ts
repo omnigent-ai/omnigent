@@ -1,8 +1,14 @@
 import { create } from "zustand";
 
 import {
+  applyCustomTheme,
+  readCustomTheme,
+  STORAGE_KEY as CUSTOM_THEME_STORAGE_KEY,
+} from "@/lib/customTheme";
+import {
   applyThemePalette,
   readThemePalette,
+  STORAGE_KEY,
   type ThemeSelection,
   writeThemePalette,
 } from "@/lib/themePalette";
@@ -34,4 +40,14 @@ export function reloadThemePalette(): void {
   const selection = readThemePalette();
   applyThemePalette(selection);
   useThemePaletteStore.setState({ selection });
+}
+
+/** Follows a palette chosen in another window of this origin, such as the floating panel. */
+export function followThemePaletteChanges(): () => void {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === STORAGE_KEY) reloadThemePalette();
+    if (event.key === CUSTOM_THEME_STORAGE_KEY) applyCustomTheme(readCustomTheme());
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
 }

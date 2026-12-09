@@ -85,6 +85,12 @@ vi.mock("./fileCommands/FileActionHost", () => ({
   },
 }));
 
+// The chat PR link host has its own suite; these tests check that it mounts only with Pull
+// Requests v2, so a link asked for from a chat PR link's menu runs.
+vi.mock("./pullRequestLinks/PullRequestLinkHost", () => ({
+  PullRequestLinkHost: () => <div data-testid="pull-request-link-host" />,
+}));
+
 // Go to File has its own suites; these tests check where it mounts and what it's handed.
 const goToFile = vi.hoisted(() => ({ props: null as GoToFileHostProps | null }));
 vi.mock("./goToFile/GoToFileHost", () => ({
@@ -473,13 +479,19 @@ describe("workspace_sidebar_v2", () => {
     expect(await screen.findAllByTestId("file-action-host")).toHaveLength(1);
   });
 
-  it("keeps the classic sidebar, which has gadget tabs, when the server has gadgets too", async () => {
+  it("shows the tabs sidebar, which has space tabs, when the server has spaces too", async () => {
     setViewport(DESKTOP);
     const info = withFlag(true);
-    renderShell({ ...info, features: { ...info.features, gadgets: true } });
+    renderShell({ ...info, features: { ...info.features, spaces: true } });
 
-    expect(await screen.findByRole("tab", { name: /^Files$/ })).toBeInTheDocument();
-    expect(screen.queryByTestId("tabs-host")).toBeNull();
+    expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /^Files$/ })).toBeNull();
+    // A space opened from the sidebar fills the window and leaves the sidebar as it is.
+    expect(tabs.host).toMatchObject({
+      sidebarOpen: expect.any(Boolean),
+      onMaximizeKeepingSidebar: expect.any(Function),
+      onOpenSidebar: expect.any(Function),
+    });
   });
 
   it("keeps the shell when the file action host throws", async () => {
@@ -511,6 +523,17 @@ describe("workspace_sidebar_v2", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open linked PR" }));
     fireEvent.click(screen.getByRole("button", { name: "Open cited file" }));
     expectTabsUntouched();
+  });
+
+  it.each([
+    ["mounts with Pull Requests v2", true],
+    ["stays out without Pull Requests v2", false],
+  ] as const)("runs chat PR link requests once for the window: %s", async (_, pullRequestsV2) => {
+    setViewport(DESKTOP);
+    const info = withFlag(true);
+    renderShell({ ...info, features: { ...info.features, pull_requests_v2: pullRequestsV2 } });
+    expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
+    expect(screen.queryAllByTestId("pull-request-link-host")).toHaveLength(pullRequestsV2 ? 1 : 0);
   });
 
   it("mounts Go to File for the session with the flag on", async () => {

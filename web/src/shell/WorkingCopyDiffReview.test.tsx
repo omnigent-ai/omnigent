@@ -600,11 +600,11 @@ describe("the working-copy review under the branch point", () => {
       label: "vs origin/main",
       choices: [
         { label: "Automatic", checked: true },
-        { label: "Uncommitted Changes", checked: false },
-        { label: "All Branch Changes", checked: false },
-        { label: "Last Commit", checked: false },
+        { label: "Uncommitted changes", checked: false },
+        { label: "All branch changes", checked: false },
+        { label: "Last commit", checked: false },
       ],
-      actions: [{ label: "Refresh Changes" }],
+      actions: [{ label: "Refresh changes" }],
     });
     const reads = fetchComparisonFileText.mock.calls.length;
     expect(reads).toBe(3);

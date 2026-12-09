@@ -106,15 +106,37 @@ async def test_startup_instructions_join_stable_text_notes_and_memory_in_order(
     assert memory_guidance == [(client, "sess", spec, "/work/omnigent")]
 
 
+@pytest.mark.asyncio
+async def test_startup_instructions_end_with_the_session_instructions(
+    memory_guidance: list[tuple[object, ...]], latest_instructions: dict[str, str]
+) -> None:
+    from omnigent.runner.native.orchestration import _native_startup_instructions
+
+    spec = _spec("Be a concise assistant.")
+    without = await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE")
+    assert without == (
+        f"Be a concise assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+        "\n\nROUTING NOTE\n\nMEMORY GUIDANCE"
+    )
+
+    latest_instructions["other-session"] = "Not this session's."
+    assert await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE") == without
+    latest_instructions["sess"] = "Project guidance."
+    assert await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE") == (
+        f"{without}\n\nProject guidance."
+    )
+
+
 @pytest.mark.parametrize(
-    ("external_id", "write_failure"),
+    ("external_id", "write_failure", "session_instructions"),
     [
-        (None, None),
-        ("existing-cascade", None),
-        (None, "permission"),
-        (None, "containment"),
+        (None, None, None),
+        ("existing-cascade", None, None),
+        (None, "permission", None),
+        (None, "containment", None),
+        (None, None, "Project guidance."),
     ],
-    ids=["fresh", "resume", "rule-permission", "rule-containment"],
+    ids=["fresh", "resume", "rule-permission", "rule-containment", "session-instructions"],
 )
 async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     tmp_path: Path,
@@ -122,6 +144,8 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     memory_guidance: list[tuple[object, ...]],
     external_id: str | None,
     write_failure: str | None,
+    session_instructions: str | None,
+    latest_instructions: dict[str, str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The real launch composer delivers authored text, image help and memory."""
@@ -200,6 +224,8 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
             raise LaunchObserved
 
     spec = _spec("Keep the session's authored instructions.")
+    if session_instructions:
+        latest_instructions["sess"] = session_instructions
     async with httpx.AsyncClient(
         base_url="http://server.invalid", transport=httpx.MockTransport(handler)
     ) as client:
@@ -222,7 +248,9 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
         assert captured == [
             "---\ntrigger: always_on\n---\n\n"
             f"Keep the session's authored instructions.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
-            "\n\nMEMORY GUIDANCE\n"
+            "\n\nMEMORY GUIDANCE"
+            + (f"\n\n{session_instructions}" if session_instructions else "")
+            + "\n"
         ]
     assert memory_guidance == [(client, "sess", spec, workspace)]
     assert relays[0]["session_labels"] == labels

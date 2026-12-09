@@ -123,6 +123,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
+- `project-factory-slack-links`: Connections → **Manage channel links** shows
+  **Slack channels · Beta** only to the project owner when Factory and beta storage
+  are available. The owner can page through linked channels and link or unlink
+  one immediately. Conflicts and other failures retain the
+  current list and form draft; unavailable or older servers make no Slack-link
+  request.
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
   in both composers (Ctrl on every platform). The relevant menu briefly opens
   with the selected choice highlighted, preserving draft and input focus. In an
@@ -177,14 +183,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   `slash_command` so it runs on an in-process harness. A built-in the session
   doesn't offer (e.g. `/compact` or `/model` where gated off) is not handled
   locally: a skill of the same name runs, otherwise the text is sent. `/side`
-  is the exception: outside Codex native it always opens a side chat. A native
-  terminal side chat shows no menu and sends slash text to the vendor TUI.
+  is the exception: outside Codex native it always opens a side chat. Where it is
+  offered, a bare `/side` opens an empty side-chat tab at once on every harness,
+  and its first question creates the side chat; `/side <question>` creates it
+  before the tab opens. A native terminal side chat shows no menu and sends slash text to the vendor TUI.
   Claude Code and Codex native sessions offer `/clear` only when `/v1/info`
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
   harness as text. A claude-sdk `/clear` continues in a new, empty session on
-  the same machine and the view follows it. States: loading, error/retry,
-  unavailable while disconnected, and an incomplete catalog.
+  the same machine and the view follows it. With forwarded turn caps on, a
+  native `/clear` is refused while a forwarded Slack request is still queued
+  in the session, and a `/clear` whose new session couldn't be created leaves
+  the old session able to take capped requests and `/clear` again. States:
+  loading, error/retry, unavailable while disconnected, and an incomplete
+  catalog.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they
@@ -254,6 +266,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   attachment that could not be restored (a warning asks the user to attach it
   again, including missing files and failed server lookups; failed downloads
   name the affected files).
+- `slash-loop`: opt-in `/loop <interval> <prompt>` runs now and repeats; `/loop stop` cancels the session's shared job. Any editor can replace or stop it. Creation disabled: native input passes through, and a valid `/loop stop` still works. See [commands and tradeoffs](../docs/AUTOMATIONS.md).
 - `session-mcp-status`: selecting `/mcp` in a started session replaces the slash
   suggestions with the MCP servers enabled for that session and links to harness
   Settings with the session’s host preselected. Host-native entries are limited
@@ -324,6 +337,37 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   arriving (the highlighted row stays put), a file and a session with the same
   name (the later one gets a suffix such as `@README.md (file)`), Attach to
   agent from the file viewer (adds a token at the end).
+- `context-breakdown`: the context ring in the in-session workspace bar shows
+  the measured share of the window in a hover card whose "N% context used"
+  headline is a link; it, or a click on the ring (Enter from the keyboard),
+  opens the Context usage tray docked above the composer in the slash menu's
+  slot (opening one closes the other). The tray shows "N% full" against the
+  token total, a stacked bar with one theme-coloured segment per row that has a
+  figure (free space is the empty track), and a legend row per category with
+  its swatch and value; rows without a figure show their state ("Not measured")
+  instead. Escape from the tray, ring, or composer and the "—" control close
+  it and return focus to the ring; a click outside closes it. The landing page's
+  ring is a plain tooltip. The
+  server resolves every row against the last turn's reported usage it reads in
+  the same request, and the tray only renders them: the total and Free
+  space are measured; the system prompt, attachments and conversation history
+  are size-based estimates; Other is the measured
+  total minus those estimates (tool schemas, harness-added content, and other
+  unmeasured rows) and says so when the estimates exceed the total. The system
+  prompt follows how the harness receives instructions: no figure and "Not
+  delivered by this harness" where it has no channel for them. Tool definitions
+  list the agent's MCP servers and tool counts when its configuration is available.
+  The per-file attachment
+  list is folded behind a "Show N attachments" toggle. Each attachment shows its
+  size and whether it was sent inline (with an estimate, or "Size only" for
+  PDFs and other binary files), saved to the workspace, or not delivered (file
+  removed, or a native harness could not write it to disk); a native harness
+  receives each attachment it can decode as a file path. History notes how
+  many earlier items a compaction summary replaced, and has no figure for a
+  native harness that keeps its own history (all but Claude Code). An open
+  breakdown refreshes when a turn starts, when it ends, and when the measured
+  total or the context window changes. A server without the breakdown route
+  still shows the measured header.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
   to the session composer. Hover previews the comment, click reveals it in
   Changes, and X deletes the saved comment. Failed deletion retains the chip.
@@ -369,6 +413,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
+- `offline-draft`: while a session is unreachable (host offline or runner
+  stranded, and not a host that reconnects on send), the message box stays
+  editable and keeps its draft; only Send is disabled, and Enter, Mod+Enter and
+  slash-menu commands refuse to send until the session reconnects.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
   Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
@@ -438,12 +486,33 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`web/src/components/composer/useComposerAddPaletteCommands.test.tsx`).
 - `mobile-labels`: on narrow screens labels collapse to icons without
   overlapping the stop button.
-- `gadget-quotes`: selecting text inside a gadget offers **Reply**, **Ask in
-  side chat** and **Add comment**; the first two quote the selection, with where it
-  is in the gadget, in the session's composer or a side chat, and the third saves a
-  comment on it in the gadget's Comments. New session opened from a full screen
-  gadget keeps the gadget full screen; its **Create session** menu holds the
+- `space-quotes`: selecting text inside a space, with the mouse, the keyboard or
+  touch, offers **Reply**, **Ask in side chat** and **Add comment**; the first two
+  quote the selection, with where it
+  is in the space, in the session's composer or a side chat, and the third saves a
+  comment on it in the space's Comments. Scrolling the space does not dismiss them;
+  Escape and a collapsing selection do. New session opened from a full screen
+  space keeps the space full screen; its **Create session** menu holds the
   host, permission and harness pickers in one row and starts the session there.
+  While a space fills the screen beside a session, **Reply** keeps it there:
+  the session's own composer opens in a popover next to the selection (a sheet
+  along the bottom on a phone) with the quote added, and each later Reply moves
+  it to the new selection and adds a quote card. It is the session page's
+  composer shown through a portal, so draft, sending, queueing and recovery are
+  the session's. Its host, permission and harness controls show in the Open
+  session menu (in the sheet itself on a phone); `/model`, `/permissions` and
+  Ctrl+Shift+M open that menu with the picker. A tall draft's quotes and
+  attachments scroll within the room the popover has, so Send stays in view.
+  Escape, a click elsewhere or going back into the space closes it, a `Draft ·
+  N quotes` badge on the Open session button (in the space's header on a
+  phone) reopens it, its exit button leaves full screen with the same draft,
+  and sending closes it. A parked attachment failure shows "Couldn't send a
+  message · Leave full screen to retry" in it, and a "Couldn't send" badge while
+  it is closed. Reply on a space's own page opens the space full screen beside
+  its space session with that composer open, once the space is linked there;
+  beside New session (no space session yet), Reply keeps full screen and adds
+  the quote to the message the **Create session** menu shows, after any text
+  the viewer already has there.
 
 ## How to get to it (user POV)
 
@@ -515,10 +584,23 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (or the last queued message). While writing a draft, Up stops at the top.
 - With a native session's host offline, send a message; it waits in the queue
   as "Waiting for host" until the host reconnects.
+- With an unreachable session, type a message: the box accepts it, Send
+  stays disabled, Enter shows "The session is offline. Reconnect it to send."
+  and the draft remains; once reconnected, Send delivers it.
 - Type `/n`, press Tab to complete `/new`, then Enter to open the new-session
   page in the same project. Selecting **/new** in Commands also opens it.
 - In a claude-sdk session, type `/cl` and click **/clear**, or type the whole
   `/clear` and press Enter; either opens a new, empty chat on the same machine.
+- In a Claude Code native, claude-sdk, Codex native or codex session on a
+  server with saved timers (`OMNIGENT_FEATURES=automations_v2,session_timers,session_loops`),
+  type `/lo` and click **/loop**, complete `/loop 2m Say tick`, and press
+  Enter: "Loop armed: every 2m" shows under the composer and `Say tick` is sent
+  as a user bubble with a "Loop" label beside it; two minutes later the same
+  labelled bubble appears again and the agent replies to it. Type `/loop stop`
+  and press Enter to end it.
+- Share the session with another editor. In that editor's composer, run
+  `/loop 5m Check CI` to replace the shared job. Run `/loop stop` from
+  either editor's composer to stop it.
 - In a claude-sdk or Claude Code native session with a few prompts sent,
   type `/rew` and click **/rewind**, or type `/rewind` and press Enter, then
   pick a prompt (search, or **Load older prompts** in a long session). The new
@@ -611,6 +693,9 @@ and opens the composer with its prompt`).
 - Open a project's actions menu in the sidebar → **Project settings**, pick
   Claude Code, Codex, or Pi as the agent, then set **Model** and **Effort**.
   Click **New session in project** and check the pill shows both.
+- As the project owner with Factory and beta storage enabled, open **Connections
+  → Manage channel links** to page through, link and unlink Slack channels. Confirm
+  changes save immediately and a channel-claim conflict preserves every field.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session
   URL appears, while provisioning is still in progress. Reopen that URL after
@@ -658,6 +743,11 @@ and opens the composer with its prompt`).
 - With `quick_pick_palette` on, open a session, press Cmd/Ctrl+K and type
   "attach", "side chat", "goal" or "plan mode", then press Enter to run the
   Add menu's action. A row that can't run stays listed with the reason.
+
+**Context breakdown** (open a session with at least one finished turn): hover
+the context ring at the right end of the workspace bar above the composer for
+the measured summary, then click its headline or the ring to open the Context
+usage tray above the composer.
 
 **Fork dialog** (Fork in the session header menu, or Fork from here on a
 message, with a native target): the same model, effort, and permission mode
@@ -709,6 +799,9 @@ inert while the session is unreachable or structurally read-only, such as a Clau
 Code sub-agent. A cell whose managed sandbox is still launching lists no models until
 its host is bound, unlike the full-screen composer, which previews the sandbox's
 catalog.
+- In a space filling the screen beside a session, select text and choose
+  **Reply**: the session's composer opens next to the selection. On a phone it is
+  a sheet along the bottom.
 
 ## Driving it with the repro environment
 
@@ -742,6 +835,24 @@ Other connection providers alone do not enable the managed MCP picker.
   the URL, and no session created until Send. Component coverage:
   `web/src/pages/InboxPage.test.tsx` (`takes an agent action and opens the
 composer with its prompt`).
+
+- **`context-breakdown`:** in a session with a finished turn and an attached
+  image or text file, click the context ring (or the hover card's headline).
+  Check that the tray docks above the composer like the "/" menu, that its
+  summary matches the hover card, that the bar's segments match the legend's
+  swatches, that estimates carry "~", and that the attachment rows name the
+  files with their sizes. Typing "/" swaps the tray for the slash menu; Escape
+  and "—" close it back to the ring. Cross-check the rows with
+  `measured` and `categories` from `GET /v1/sessions/<id>/context-breakdown`;
+  on a harness without an instruction channel (e.g. Cursor's terminal agent)
+  the System prompt row reads "Not delivered by this harness". Component coverage:
+  `web/src/components/composer/ComposerContextBreakdown.test.tsx`,
+  `web/src/components/composer/ComposerContextTray.test.tsx` and
+  `web/src/components/composer/ComposerContextRing.test.tsx`; slot sharing with
+  the slash menu: `web/src/pages/ChatPage.composer.test.tsx`; server
+  rows: `tests/server/test_context_breakdown.py`; instruction delivery:
+  `tests/runtime/test_prompt.py`; read access and measured total:
+  `tests/server/integration/test_sessions_permissions.py::test_context_breakdown_requires_read_access`.
 
 - **`blocked-start`:** on a fresh new-session page with no working directory,
   enter a prompt or attach a file. Hover disabled Start, click it, then move
@@ -837,6 +948,10 @@ composer with its prompt`).
   `tests/e2e_ui/sessions/test_project_settings_model_default.py::test_project_settings_model_and_effort_defaults_round_trip`;
   ladder and precedence cases in `web/src/shell/ProjectSettingsDialog.test.tsx`
   and `web/src/shell/NewChatDialog.projectPrefill.test.tsx`.
+- **`project-factory-slack-links`:**
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main link/unlink
+  flow and the project Factory opt-in boundary. The server authorization and
+  uniqueness contract is covered by `tests/server/test_factory_beta_slack_link.py`.
 - **`effort-picker`, SDK in-session composer:**
   `tests/e2e_ui/chat/test_sdk_effort_dial.py::test_claude_sdk_session_offers_the_effort_dial`
   covers selection, persistence and reload. The stale-catalog cases in
@@ -1247,18 +1362,30 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   server agent keeps the dialog open with the server's reason.
 - **`mobile-labels`, new-session composer:**
   `tests/e2e_ui/mobile/test_composer_model_label_stop_overlap.py::test_new_session_composer_collapses_labels_to_icons_on_mobile`
-- **`gadget-quotes`:** no browser test drives it.
-  `web/src/lib/gadgetComposerQuotes.test.tsx` covers quotes reaching the session's
+- **`space-quotes`:** `tests/e2e_ui/spaces/test_space_selection_actions.py` drives
+  keyboard selection to the actions, and touch only as a tap-focused, programmatic
+  selection; native long-press and selection-handle behavior is not verified. No
+  browser test drives the quote reaching the composer.
+  `web/src/lib/spaceComposerQuotes.test.tsx` covers quotes reaching the session's
   composer once it can take them, `web/src/pages/ChatPage.composer.test.tsx` the
   composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`
   the Reply / Ask in side chat buttons, and `web/src/shell/NewChatDialog.flow.test.tsx`
-  ("starts the session from a full screen gadget's Create session menu as Start does")
-  the Create session menu.
+  ("starts the session from a full screen space's Create session menu as Start does")
+  the Create session menu. `web/src/lib/spaceComposerDock.test.ts` covers the
+  composer popover's placement and reopening, `web/src/spaces/host/SpaceComposerPopover.test.tsx`
+  its closing, exit, parked-upload notice, phone sheet and draft badge,
+  `web/src/pages/ChatPage.composer.test.tsx` the composer keeping its draft across
+  the move, Escape closing the popover and its controls staying in the Open
+  session menu, and `web/src/spaces/host/spaceSession.test.ts` and
+  `SpaceFrame.test.tsx` the Reply paths.
 
 ## Gotchas
 
 - Test touch sizing with a real touch device or browser touch emulation; resizing
   a mouse browser alone does not enable it.
+- The context breakdown needs a finished turn: before one, the ring is hidden.
+  Its estimates come from stored content, so they can exceed the measured total
+  (Other then reads ~0) and do not track the harness's own trimming.
 
 - The launch action banner appears only on deployments whose launch code
   reports it; Omnigent's own sandbox providers never do. Its text comes from the

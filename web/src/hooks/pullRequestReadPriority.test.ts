@@ -6,6 +6,7 @@ import type { CodeHostReadPriority } from "@/lib/nativeBridge";
 import {
   claimSpeculativeRead,
   infoReadMeta,
+  keepReadThroughHandOff,
   observedReadPriority,
   promoteRead,
   readAtObservedPriority,
@@ -132,6 +133,27 @@ describe("a PR read's priority", () => {
     expect(client.getQueryData(KEY)).toBe("interactive");
     // Once is enough: the read in flight is already one the user asked for.
     expect(promoteRead(client, KEY)).toBe(false);
+    stopRow();
+    stopPanel();
+  });
+
+  it("leaves a lower read running while it's handed off, and promotes it again once let go", async () => {
+    const client = newClient();
+    const { reads, observe } = prQuery(client);
+    const stopRow = observe("background");
+    await settle();
+    const letGo = keepReadThroughHandOff(KEY);
+    const stopPanel = observe("interactive");
+    await settle();
+    expect(reads.map(({ priority }) => priority)).toEqual(["background"]);
+    expect(reads[0]?.signal.aborted).toBe(false);
+    expect(promoteRead(client, KEY)).toBe(false);
+    letGo();
+    // Letting go twice counts once.
+    letGo();
+    expect(promoteRead(client, KEY)).toBe(true);
+    await settle();
+    expect(reads.map(({ priority }) => priority)).toEqual(["background", "interactive"]);
     stopRow();
     stopPanel();
   });

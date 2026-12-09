@@ -25,11 +25,11 @@ User-id-bearing columns rewritten (the full set as of this schema):
 - ``policies.created_by``
 - ``hosts.user_id`` (unique-constraint part)
 
-Gadgets are not moved: their ownership, shelves and authorship live in the gadget store
-under the old username's registration, outside these tables. A user who holds gadget data
-(owned gadgets or a shelf) is refused before anything of
+Spaces are not moved: their ownership, shelves and authorship live in the space store
+under the old username's registration, outside these tables. A user who holds space data
+(owned spaces or a shelf) is refused before anything of
 theirs changes, so the remap never strands it; the operator deletes or hands off those
-gadgets first. Comments and actions the user wrote on other people's gadgets keep their
+spaces first. Comments and actions the user wrote on other people's spaces keep their
 text but are no longer theirs to edit after a remap.
 
 Ordering within a mapping is load-bearing: the new ``users`` row is
@@ -41,6 +41,7 @@ grants we still need).
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -59,7 +60,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.query_context import query_name_scope
 from omnigent.server.auth import _RESERVED_USERS
-from omnigent.stores.gadget_store import GadgetStore, NotFound
+from omnigent.stores.space_store import NotFound, SpaceStore
 
 
 def _lock_host_collisions_and_check_tombstones(
@@ -106,7 +107,7 @@ class RemapReport:
     :param refused: ``old -> new`` pairs skipped because ``new`` already
         existed as a distinct user and ``force`` was not set, e.g.
         ``["alice -> bob@example.com"]``.
-    :param refused_gadgets: ``old -> new`` pairs skipped because ``old`` holds gadget
+    :param refused_spaces: ``old -> new`` pairs skipped because ``old`` holds space
         data the remap cannot move, e.g. ``["alice -> alice@example.com"]``.
     :param committed: ``True`` if the transaction was committed,
         ``False`` for a dry run (changes rolled back).
@@ -116,7 +117,7 @@ class RemapReport:
     per_table: dict[str, int] = field(default_factory=dict)
     skipped_missing: list[str] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)
-    refused_gadgets: list[str] = field(default_factory=list)
+    refused_spaces: list[str] = field(default_factory=list)
     committed: bool = False
 
     def _bump(self, table: str, n: int = 1) -> None:
@@ -162,47 +163,47 @@ def build_domain_mapping(engine: Engine, domain: str) -> dict[str, str]:
     return mapping
 
 
-def _holds_gadget_data(user: SqlUser, gadget_store: GadgetStore | None) -> bool:
-    """Whether *user* has gadget data a remap would strand.
+def _holds_space_data(user: SqlUser, space_store: SpaceStore | None, *, prune: bool) -> bool:
+    """Whether *user* has space data a remap would strand.
 
-    Their own gadgets and shelf are in *gadget_store*, owned under their username's
-    registration. The shelf counts only while it pins or shows a gadget that still exists:
-    unpinning, hiding and deleting a gadget leave its documents and IDs behind, and those
-    strand nothing. Each check reads at most
-    a few pages; more empty session documents than that count as holding data.
+    Their own spaces and shelf are in *space_store*, owned under their username's
+    registration. The shelf counts only while it pins, shows or keeps hidden a space that still
+    exists: unpinning, hiding and deleting a space leave its documents and IDs behind, and those
+    strand nothing. Each check reads at most a few pages; more session documents than that count
+    as holding data.
     """
-    if gadget_store is None:
+    if space_store is None:
         return False
     from omnigent.db.account_authority import account_registration
-    from omnigent.gadgets.access import workspace_registration
-    from omnigent.gadgets.documents import ImmutableDocumentStore
-    from omnigent.gadgets.service import _STATE_STORE_LIMITS, GADGET_FOLDERS_MARKER, SHELF_ROOT
-    from omnigent.stores.gadget_store import NotFound as GadgetNotFound
+    from omnigent.spaces.access import workspace_registration
+    from omnigent.spaces.documents import ImmutableDocumentStore
+    from omnigent.spaces.service import _STATE_STORE_LIMITS, SHELF_ROOT, SPACE_FOLDERS_MARKER
+    from omnigent.stores.space_store import NotFound as SpaceNotFound
 
     registration = workspace_registration(account_registration(user.created_at))
-    if gadget_store.owns_any(user.id, owner_registration=registration):
+    if space_store.owns_any(user.id, owner_registration=registration):
         return True
-    files = gadget_store.user_files(user.id, owner_registration=registration)
-    # What they keep for other people's gadgets (drafts, viewer records, gadget sessions)
+    files = space_store.user_files(user.id, owner_registration=registration)
+    # What they keep for other people's spaces (drafts, viewer records, space sessions)
     # lives here too; a marker written before the first such folder says so in one read.
-    # Their folders for their own gadgets are counted with those gadgets above.
+    # Their folders for their own spaces are counted with those spaces above.
     try:
-        files.read_json(GADGET_FOLDERS_MARKER)
+        files.read_json(SPACE_FOLDERS_MARKER)
         return True
-    except GadgetNotFound:
+    except SpaceNotFound:
         pass
     shelf = ImmutableDocumentStore(
-        gadget_store.user_files(user.id, owner_registration=registration),
+        space_store.user_files(user.id, owner_registration=registration),
         SHELF_ROOT,
         limits=_STATE_STORE_LIMITS,
     )
     try:
 
         def any_live(ids: list) -> bool:
-            # Pins and session lists keep the IDs of gadgets deleted since; only a gadget
+            # Pins and session lists keep the IDs of spaces deleted since; only a space
             # still there would be stranded.
             wanted = [i for i in ids if isinstance(i, str)]
-            return bool(wanted) and bool(gadget_store.get_many(wanted))
+            return bool(wanted) and bool(space_store.get_many(wanted))
 
         pins = shelf.get("pins", "all")
         items = pins.value.get("items") if pins is not None else None
@@ -210,30 +211,49 @@ def _holds_gadget_data(user: SqlUser, gadget_store: GadgetStore | None) -> bool:
             [item.get("id") for item in items if isinstance(item, dict)]
         ):
             return True
-        # Emptying a session's list removes its document, so a live one with gadgets is
-        # data; empty ones left by older builds are passed over, a bounded number of pages.
+        # A session's document keeps the spaces hidden from it, so a live shown or hidden space
+        # is data. A document naming no space still there is dead history: a run that prunes
+        # removes it, and both kinds of run scan the same bounded pages, so a dry run predicts
+        # the real one. Documents beyond the pages read count as holding data.
         cursor = None
-        for _ in range(_SHELF_PAGES_CHECKED):
+        pruned = 0
+        for _ in range(_SHELF_PAGES):
             page = shelf.list("sessions", limit=_SHELF_SESSIONS_PER_PAGE, cursor=cursor)
-            shown = [
-                gadget_id
-                for document in page.items
-                if isinstance(document.value.get("gadgets"), list)
-                for gadget_id in document.value["gadgets"]
-            ]
-            if any_live(shown):
-                return True
+            for document in page.items:
+                listed = [
+                    space_id
+                    for key in ("spaces", "hidden")
+                    if isinstance(document.value.get(key), list)
+                    for space_id in document.value[key]
+                    if isinstance(space_id, str)
+                ]
+                if any_live(listed):
+                    return True
+                if prune and pruned < _SHELF_PRUNE_DOCUMENTS:
+                    digest = hashlib.sha256(
+                        f"{document.id}\n{document.version}".encode()
+                    ).hexdigest()
+                    shelf.delete(
+                        "sessions",
+                        document.id,
+                        document.version,
+                        "sessions-prune-" + digest[:32],
+                        user.id,
+                    )
+                    pruned += 1
             cursor = page.next_cursor
             if cursor is None:
                 return False
     except NotFound:
         return False
-    return True  # More empty documents than one check reads: treated as in use.
+    return True
 
 
-# A shelf's session documents one check reads: pages, and documents per page.
-_SHELF_PAGES_CHECKED = 4
+# A shelf's session documents a check reads: pages, and documents per page. A run removes at most
+# _SHELF_PRUNE_DOCUMENTS dead ones; the rest are read past and refuse the remap until a later run.
+_SHELF_PAGES = 10
 _SHELF_SESSIONS_PER_PAGE = 50
+_SHELF_PRUNE_DOCUMENTS = 500
 
 
 def remap_identities(
@@ -242,7 +262,7 @@ def remap_identities(
     *,
     dry_run: bool = True,
     force: bool = False,
-    gadget_store: GadgetStore | None = None,
+    space_store: SpaceStore | None = None,
 ) -> RemapReport:
     """Rewrite user-identity strings across the database in one transaction.
 
@@ -267,7 +287,7 @@ def remap_identities(
     :param dry_run: When ``True`` (default), all changes are rolled back
         and the report reflects what *would* happen. ``False`` commits.
     :param force: Allow merging onto an existing distinct ``new`` user.
-    :param gadget_store: The server's gadget store, to refuse users who own gadgets or
+    :param space_store: The server's space store, to refuse users who own spaces or
         have a shelf (see the module docstring). ``None`` skips that check.
     :returns: A :class:`RemapReport` describing the outcome.
     """
@@ -288,8 +308,8 @@ def remap_identities(
                 report.skipped_missing.append(old_id)
                 continue
 
-            if _holds_gadget_data(old_user, gadget_store):
-                report.refused_gadgets.append(f"{old_id} -> {new_id}")
+            if _holds_space_data(old_user, space_store, prune=not dry_run):
+                report.refused_spaces.append(f"{old_id} -> {new_id}")
                 continue
 
             new_user = session.get(SqlUser, (current_workspace_id(), new_id))

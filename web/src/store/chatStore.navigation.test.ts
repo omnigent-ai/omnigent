@@ -1185,6 +1185,11 @@ describe("chatStore — switchTo", () => {
     seedSession("conv_native", []);
     seedPendingInputs("conv_native", [
       { pending_id: "pending_srv1", content: [{ type: "input_text", text: "queued msg" }] },
+      {
+        pending_id: "pending_loop",
+        content: [{ type: "input_text", text: "check CI" }],
+        origin: "loop",
+      },
     ]);
 
     await useChatStore.getState().switchTo("conv_native");
@@ -1198,6 +1203,12 @@ describe("chatStore — switchTo", () => {
         tempId: "pending_srv1",
         content: [{ type: "input_text", text: "queued msg" }],
         replayed: true,
+      },
+      {
+        tempId: "pending_loop",
+        content: [{ type: "input_text", text: "check CI" }],
+        replayed: true,
+        origin: "loop",
       },
     ]);
   });
