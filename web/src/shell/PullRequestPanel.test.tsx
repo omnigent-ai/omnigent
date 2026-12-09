@@ -3482,19 +3482,23 @@ describe("session PR selection", () => {
       await user.click(screen.getByRole("menuitemcheckbox", { name: "Repository" }));
       // The menu stays open for the next toggle.
       await user.click(screen.getByRole("menuitemcheckbox", { name: "Status" }));
+      await user.click(screen.getByRole("menuitemcheckbox", { name: "Number" }));
       await user.keyboard("{Escape}");
       expect(longRow()).toHaveTextContent(
-        /^Fix the thing github\.enterprise\.example\.com\/acme\/an-extremely-long-repository-name #12345$/,
+        /^Fix the thing github\.enterprise\.example\.com\/acme\/an-extremely-long-repository-name$/,
       );
       expect(screen.queryByLabelText("Pull request status: Merged")).toBeNull();
 
       unmount();
       renderPanel();
-      expect(longRow()).toHaveTextContent(/^Fix the thing github\.enterprise\.example\.com\//);
+      expect(longRow()).toHaveTextContent(
+        /^Fix the thing github\.enterprise\.example\.com\/acme\/an-extremely-long-repository-name$/,
+      );
       expect(screen.queryByLabelText("Pull request status: Merged")).toBeNull();
       await user.click(screen.getByRole("button", { name: "Show fields" }));
       expect(screen.getByRole("menuitemcheckbox", { name: "Repository" })).toBeChecked();
       expect(screen.getByRole("menuitemcheckbox", { name: "Status" })).not.toBeChecked();
+      expect(screen.getByRole("menuitemcheckbox", { name: "Number" })).not.toBeChecked();
     });
 
     it.each([
