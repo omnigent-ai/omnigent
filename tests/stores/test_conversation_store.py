@@ -6266,6 +6266,69 @@ def test_fork_item_chunks_respect_byte_budget(
     assert [item.data for item in copied] == [item.data for item in source_items]
 
 
+def test_fork_chunk_failure_rolls_back_partial_copy(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk INSERT failing mid-copy leaves no destination or partial items.
+
+    The copy executes one multi-row INSERT per chunk, so earlier chunks may
+    already be on the wire when a later one fails; the whole copy rides the
+    single fork transaction, so nothing may survive the failure.
+    """
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem
+
+    columns = len(SqlConversationItem.__table__.columns)
+    # Force small chunks: 5 items copy as 2+2+1, so the second statement
+    # fails after the first has already executed.
+    monkeypatch.setattr(store_mod, "_SQLITE_MAX_BOUND_PARAMETERS", 2 * columns)
+    source = conversation_store.create_conversation()
+    source_items = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"response-{index}",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": f"item {index}"}]
+                ),
+            )
+            for index in range(5)
+        ],
+    )
+
+    def count_rows() -> tuple[int, int]:
+        with conversation_store._conv_session_immediate("count_fork_rows") as session:
+            return (
+                session.execute(text("SELECT COUNT(*) FROM conversations")).scalar_one(),
+                session.execute(text("SELECT COUNT(*) FROM conversation_items")).scalar_one(),
+            )
+
+    before = count_rows()
+
+    item_inserts = 0
+
+    def fail_second_chunk(conn, cursor, statement, parameters, hook_ctx, executemany):
+        nonlocal item_inserts
+        if hook_ctx.isinsert and hook_ctx.compiled.statement.table.name == "conversation_items":
+            item_inserts += 1
+            if item_inserts == 2:
+                raise RuntimeError("second chunk fails")
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
+    try:
+        with pytest.raises(RuntimeError, match="second chunk fails"):
+            conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
+
+    assert item_inserts == 2
+    # Neither the destination conversation nor any partial items survive.
+    assert count_rows() == before
+    assert conversation_store.list_items(source.id, limit=1000).data == source_items
+
+
 @pytest.mark.parametrize("up_to_response_id", [None, "resp_001", "resp_002"])
 def test_fork_conversation_preserves_item_timestamps(
     conversation_store: SqlAlchemyConversationStore,
