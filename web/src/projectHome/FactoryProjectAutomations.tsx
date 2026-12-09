@@ -1,6 +1,6 @@
 // A Factory project's automations beside its board: the recurring work filed under the project
 // that the caller owns or that's shared with them. Each row is the Automations page's row: the
-// card opens the automation, and an owner's ⋯ menu runs, pauses, edits or deletes it.
+// card opens the automation, and an owner's ⋯ menu runs, pauses or edits it.
 
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { XIcon } from "lucide-react";
@@ -186,7 +186,7 @@ export function FactoryProjectAutomations({
 
 /**
  * One automation, drawn by the Automations page's row. Shared rows have no actions; an owner's
- * ⋯ menu runs, pauses, edits or deletes it, and Edit and Delete open its page to finish there.
+ * ⋯ menu runs, pauses or edits it, and Edit opens its page, where it can also be deleted.
  */
 function AutomationRow({ task }: { task: ScheduledTask }) {
   const info = useServerInfo();
