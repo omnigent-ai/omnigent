@@ -507,6 +507,40 @@ def test_gateway_databricks_source_rejects_ambient_credentials(
     factory.assert_not_called()
 
 
+def test_gateway_databricks_source_allows_matching_selected_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_databricks_auth_env(monkeypatch)
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "security-profile")
+    provider = DatabricksProfileTokenProvider(
+        "security-profile",
+        config_factory=lambda _profile: _FakeConfig("https://workspace.example.com", ["token"]),
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.credential_proxy.DatabricksProfileTokenProvider",
+        Mock(return_value=provider),
+    )
+    spec = CredentialProxySpec(
+        entries=[
+            CredentialProxyEntry(
+                host="gateway.example.com",
+                scheme="bearer",
+                source=CredentialSourceSpec(
+                    kind="databricks_profile",
+                    databricks_profile="security-profile",
+                    workspace_host="https://workspace.example.com",
+                ),
+                inject_env=[CODEX_GATEWAY_TOKEN_ENV],
+            )
+        ]
+    )
+
+    runtime = prepare_credential_proxy_runtime(
+        spec, parent_env={}, allow_managed_codex_gateway=True
+    )
+    assert runtime.rewrites[0].resolve_secret() == "token"
+
+
 def test_databricks_provider_coalesces_concurrent_refresh() -> None:
     fake = _FakeConfig("https://workspace.example.com", ["token-1", "token-2"])
     clock = {"now": 0.0}

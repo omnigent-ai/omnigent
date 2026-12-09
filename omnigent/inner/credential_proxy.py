@@ -313,7 +313,13 @@ def prepare_credential_proxy_runtime(
                     "workspace_host"
                 )
             ambient_overrides = sorted(
-                name for name in _DATABRICKS_AMBIENT_AUTH_ENV if os.environ.get(name)
+                name
+                for name in _DATABRICKS_AMBIENT_AUTH_ENV
+                if os.environ.get(name)
+                and not (
+                    name == "DATABRICKS_CONFIG_PROFILE"
+                    and os.environ[name] == source.databricks_profile
+                )
             )
             if ambient_overrides:
                 raise OmnigentError(
