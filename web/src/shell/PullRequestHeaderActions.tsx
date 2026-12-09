@@ -105,11 +105,15 @@ export function PullRequestHeaderActions({
           Refreshing…
         </span>
       )}
-      {/* Always in view, on the shared command; its glyph spins while a refresh runs. */}
+      {/* Shown whenever the refresh command is listed; its glyph spins while a refresh runs. */}
       {refresh && (
         <IconButton
           label={refresh.command.menuLabel}
-          disabled={!isCommandAvailable(refresh.command.availability)}
+          unavailableReason={
+            isCommandAvailable(refresh.command.availability)
+              ? null
+              : (unavailableReason(refresh.command.availability) ?? refresh.command.menuLabel)
+          }
           onClick={refresh.run}
         >
           <RefreshCwIcon className={cn("size-3.5", refreshing && "animate-spin")} aria-hidden />

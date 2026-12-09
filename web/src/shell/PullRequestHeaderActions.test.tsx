@@ -14,7 +14,11 @@ import {
   unavailableBecause,
 } from "@/store/paletteCommands";
 
-import { pullRequestCommands, REFRESHING_PULL_REQUEST_REASON } from "./pullRequestCommands/model";
+import {
+  pullRequestCommands,
+  REFRESH_BLOCKED_REASON,
+  REFRESHING_PULL_REQUEST_REASON,
+} from "./pullRequestCommands/model";
 import { PullRequestHeaderActions, PullRequestRefreshNotice } from "./PullRequestHeaderActions";
 
 const TARGET = { url: "https://github.com/acme/app/pull/7", number: 7, title: "Fix it" };
@@ -109,7 +113,9 @@ describe("Pull request actions", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Refreshing…");
     expect(screen.getByRole("status")).toHaveClass("sr-only");
     const refresh = screen.getByRole("button", { name: "Refresh pull request" });
-    expect(refresh).toBeDisabled();
+    // Marked unavailable but still focusable, so a refresh started from the keyboard keeps focus.
+    expect(refresh).toHaveAttribute("aria-disabled", "true");
+    expect(refresh).toBeEnabled();
     // Its own glyph spins, so the header's actions keep their width.
     expect(refresh.querySelectorAll("svg")).toHaveLength(1);
     expect(refresh.querySelector("svg")).toHaveClass("animate-spin");
@@ -117,6 +123,17 @@ describe("Pull request actions", () => {
     const trigger = screen.getByRole("button", { name: "Pull request actions" });
     expect(trigger.querySelector("svg")).not.toHaveClass("animate-spin");
     expect(trigger).toBeEnabled();
+  });
+
+  it("says why it can't refresh, keeping focus, and runs nothing while it can't", async () => {
+    const { runs } = renderActions({ refresh: unavailableBecause(REFRESH_BLOCKED_REASON) });
+    const refresh = screen.getByRole("button", { name: "Refresh pull request" });
+    expect(refresh).toHaveAttribute("aria-disabled", "true");
+    refresh.focus();
+    expect(refresh).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(REFRESH_BLOCKED_REASON);
+    fireEvent.click(refresh);
+    expect(runs.get("refresh")).not.toHaveBeenCalled();
   });
 
   it("offers no refresh button where the pull request can't be refreshed", () => {
