@@ -354,20 +354,6 @@ async def _start_identity_session(
             raise OmnigentError(
                 "Start this role once before enabling automatic recovery", code=ErrorCode.FORBIDDEN
             )
-    else:
-        authorized = await asyncio.to_thread(
-            factory.settings.set_role_auto_start,
-            project.id,
-            snapshot.id,
-            actor_user_id=caller.user_id,
-            actor_level=caller.level,
-            source_session_id=caller.source_session_id,
-            allowed=True,
-        )
-        if authorized is None:
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        project = authorized
-        factory.wake_role_sessions(project.id, reset=True, identity_id=snapshot.id)
 
     def join_live(identity: ProjectIdentity) -> RoleSessionReply | None:
         factory.check_identity_start(
@@ -436,6 +422,25 @@ async def _start_identity_session(
         if snapshot.active_session_id
         else None
     )
+    if not automatic:
+        try:
+            authorized = await asyncio.to_thread(
+                factory.settings.set_role_auto_start,
+                project.id,
+                snapshot.id,
+                actor_user_id=caller.user_id,
+                actor_level=caller.level,
+                source_session_id=caller.source_session_id,
+                allowed=True,
+            )
+        except OmnigentError as exc:
+            if joined is None or exc.code != ErrorCode.INVALID_INPUT:
+                raise
+        else:
+            if authorized is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            project = authorized
+            factory.wake_role_sessions(project.id, reset=True, identity_id=snapshot.id)
     if joined is not None:
         ready = await ready_joined_role(joined)
         return {
@@ -631,6 +636,8 @@ async def _start_identity_session(
             title=identity.name,
             fields=fields,
             identity_source=caller.source_session_id,
+            automatic=automatic,
+            expected_session_id=expected if automatic else None,
             authority=RoleSessionAuthority.capture(),
             client_surface=client_surface,
             browser_agent_tools=browser_labels.get(BROWSER_AGENT_TOOLS_LABEL),
@@ -656,7 +663,7 @@ async def _start_identity_session(
                     ready = await pending
                     break
                 except OmnigentError as exc:
-                    if not remote or exc.code != ErrorCode.RUNNER_UNAVAILABLE:
+                    if automatic or not remote or exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                         raise
                     # Retry only this key; an HTTP reply can no longer prove private creation.
                     await asyncio.sleep(1)
@@ -666,7 +673,7 @@ async def _start_identity_session(
                     except OmnigentError as retry:
                         if retry.code != ErrorCode.RUNNER_UNAVAILABLE:
                             raise
-            if remote:
+            if remote and not automatic:
                 ready = ready.model_copy(update={"joined": True})
             await _adopt_role_session(
                 factory,

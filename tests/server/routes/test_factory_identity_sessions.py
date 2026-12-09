@@ -4465,11 +4465,25 @@ async def test_first_run_team_keeps_role_sessions_alive(
 
             class OldReceiver(httpx.AsyncBaseTransport):
                 async def handle_async_request(self, request):
-                    fields = json.loads(request.content)["fields"]
+                    wire = json.loads(request.content)
+                    fields = wire["fields"]
                     assert fields["host_id"] == host_id
                     assert fields["workspace"] == "/work/project"
                     ProjectSessionCreateRequest.model_validate({**fields, "project_id": pid})
-                    return await receiver.handle_async_request(request)
+                    wire.pop("automatic", None)
+                    wire.pop("expected_session_id", None)
+                    return await receiver.handle_async_request(
+                        httpx.Request(
+                            request.method,
+                            request.url,
+                            json=wire,
+                            headers={
+                                key: value
+                                for key, value in request.headers.items()
+                                if key != "content-length"
+                            },
+                        )
+                    )
 
             app.state.role_sessions = HttpRoleSessions(
                 token="role-test-token", transport=OldReceiver()
@@ -4527,6 +4541,11 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "crash-backoff",
         "crash-replicas",
         "revoke-during-adoption",
+        "deferred-http-gate",
+        "deferred-http-revoke",
+        "deferred-http-joiner",
+        "public-start-metadata",
+        "live-config-full",
         "crash-interleaving",
         "archive-labels",
         "host-scan",
@@ -4536,13 +4555,14 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "separate-plane",
         "sandbox-default",
         "archive-undo",
+        "archive-undo-replica",
         "local-owner",
     ],
 )
 async def test_factory_role_keepalive_gates(
     client_for: Any, db_uri: str, gate: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Real-store gate grid catches background SQL and revoked-owner starts hidden by UI tests.
+    # Real-store gates cover deferred HTTP races, private/shared cleanup and persisted Undo grace.
     client = client_for("factory", authenticated=gate != "local-owner")
     app = client._transport.app
     factory = app.state.factory
@@ -4914,6 +4934,191 @@ async def test_factory_role_keepalive_gates(
                 assert not store.get_conversation(stale.id).archived
                 assert store.get_conversation(stale.id).project_id == destination
             return
+        if gate == "live-config-full":
+            started = await _start(client, pid, _role)
+            assert started.status_code == 200, started.text
+            original = started.json()["session_id"]
+            config = factory.project(pid).config
+            config["factory"].pop("auto_start_roles")
+            config["padding"] = ""
+            encoded = encode_config(config)
+            assert encoded is not None
+            config["padding"] = "x" * (65_536 - len(encoded))
+            assert len(encode_config(config) or "") == 65_536
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(
+                    sa.update(SqlProject)
+                    .where(SqlProject.workspace_id == current_workspace_id(), SqlProject.id == pid)
+                    .values(config=encode_config(config))
+                )
+            saved = factory.project(pid).config
+            resumed = await _start(client, pid, _role)
+            assert resumed.status_code == 200, resumed.text
+            assert resumed.json()["session_id"] == original
+            assert resumed.json()["created"] is False
+            assert factory.project(pid).config == saved
+            assert not factory.conversation_store.get_conversation(original).archived
+            return
+        if gate == "public-start-metadata":
+            started = await _start(client, pid, _role)
+            assert started.status_code == 200, started.text
+            original = started.json()["session_id"]
+            response = await client.post(
+                f"/v1/projects/{pid}/identities/{_role}/session",
+                headers=HEADERS,
+                json={"automatic": True, "expected_session_id": uuid.uuid4().hex},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["session_id"] == original
+            assert not factory.conversation_store.get_conversation(original).archived
+            return
+        if gate.startswith("deferred-http-"):
+            from omnigent.db.db_models import SqlConversation
+            from omnigent.factory import identity_sessions
+            from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
+            from tests._helpers.polling import poll_until_async
+            from tests.server.routes.test_factory_identity_routes import _alice_host
+
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            store = factory.conversation_store
+            original = factory.identities.get_identity(pid, _role).active_session_id
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(
+                    sa.update(SqlConversation)
+                    .where(SqlConversation.id == original)
+                    .values(created_at=int(time.time()) - 601)
+                )
+            store.set_labels(original, {CLOSED_LABEL_KEY: "true"})
+            before = {item.id for item in store.list_conversations(include_archived=True).data}
+            release = asyncio.Event()
+            requests = []
+            stopped_runners = []
+            from omnigent.server.routes import sessions
+
+            monkeypatch.setattr(sessions, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.01)
+            registry = app.state.host_registry
+            monkeypatch.setattr(registry, "send_text", type(registry).send_text.__get__(registry))
+            internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+
+            class RecordingPlane(httpx.ASGITransport):
+                async def handle_async_request(self, request):
+                    requests.append(request)
+                    response = await super().handle_async_request(request)
+                    if gate == "deferred-http-gate" and len(requests) == 1:
+                        return httpx.Response(503, json={"code": "retry"}, request=request)
+                    return response
+
+            app.state.role_sessions = HttpRoleSessions(
+                token="role-test-token", transport=RecordingPlane(app=internal)
+            )
+            monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.03)
+            joiner = None
+            async with _alice_host(
+                app, db_uri, release_worktrees=release, stopped_runners=stopped_runners
+            ) as (host_id, worktrees):
+                factory._project_store.update(
+                    pid, user_id=ALICE, config={**factory.project(pid).config, "host_id": host_id}
+                )
+                factory.identities.update_identity(
+                    pid,
+                    _role,
+                    actor_user_id=ALICE,
+                    agent_id=NATIVE_AGENT_ID,
+                    session_overrides={
+                        "host_id": host_id,
+                        "workspace": "/work/repo",
+                        "use_worktree": True,
+                    },
+                )
+                factory.wake_role_sessions(pid)
+
+                async def recover():
+                    for _ in range(3):
+                        await keeper.run_pass()
+                        if worktrees:
+                            break
+
+                recovery = asyncio.create_task(recover())
+                try:
+                    await asyncio.wait_for(recovery, 5)
+                    assert worktrees, (keeper._retry, len(requests), factory.project(pid).config)
+                    assert factory._role_finishers
+                    if gate == "deferred-http-gate":
+                        app.state.factory_background_gate = lambda: False
+                    else:
+                        factory.settings.set_role_auto_start(
+                            pid,
+                            _role,
+                            actor_user_id=ALICE,
+                            allowed=False,
+                            expected_session_id=original,
+                        )
+                    if gate == "deferred-http-joiner":
+                        monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 5)
+                        joiner = asyncio.create_task(_start(client, pid, _role))
+                        await poll_until_async(
+                            lambda: any(
+                                entry.shared
+                                for entry in app.state.role_session_create._starts.values()
+                            ),
+                            timeout_s=5,
+                        )
+                        factory.settings.set_role_auto_start(
+                            pid,
+                            _role,
+                            actor_user_id=ALICE,
+                            allowed=False,
+                            expected_session_id=original,
+                        )
+                    finishers = list(factory._role_finishers.values())
+                    release.set()
+                    await asyncio.wait_for(asyncio.gather(*finishers), 5)
+                    if joiner is not None:
+                        joined = await joiner
+                        assert joined.status_code == 200, joined.text
+                        await asyncio.wait_for(
+                            asyncio.gather(*factory._role_finishers.values()), 5
+                        )
+                    await poll_until_async(
+                        lambda: (
+                            len(store.list_conversations(include_archived=True).data) > len(before)
+                        ),
+                        timeout_s=5,
+                    )
+                    [candidate] = [
+                        item
+                        for item in store.list_conversations(include_archived=True).data
+                        if item.id not in before
+                    ]
+                    if gate == "deferred-http-revoke":
+                        assert candidate.archived
+                        assert (
+                            factory.identities.get_identity(pid, _role).active_session_id
+                            == original
+                        )
+                        assert candidate.runner_id
+                        await poll_until_async(
+                            lambda: candidate.runner_id in stopped_runners, timeout_s=5
+                        )
+                    elif gate == "deferred-http-joiner":
+                        assert not candidate.archived
+                        assert (
+                            factory.identities.get_identity(pid, _role).active_session_id
+                            == candidate.id
+                        )
+                        assert candidate.runner_id not in stopped_runners
+                    else:
+                        assert len(requests) == 1, (
+                            "A detached automatic start must not retry creates"
+                        )
+                finally:
+                    release.set()
+                    await asyncio.gather(
+                        recovery, *([joiner] if joiner else []), return_exceptions=True
+                    )
+                    await asyncio.gather(*factory._role_finishers.values(), return_exceptions=True)
+            return
         if gate == "revoke-during-adoption":
             from omnigent.db.db_models import SqlConversation
             from omnigent.db.query_context import current_query_name
@@ -5097,7 +5302,7 @@ async def test_factory_role_keepalive_gates(
             session = factory.conversation_store.get_conversation(response.json()["session_id"])
             assert session.host_id == host_id and session.workspace == "/work/p"
             return
-        if gate == "archive-undo":
+        if gate in {"archive-undo", "archive-undo-replica"}:
             from omnigent.db.db_models import SqlConversation
             from omnigent.db.utils import get_or_create_engine
 
@@ -5147,6 +5352,20 @@ async def test_factory_role_keepalive_gates(
             factory.conversation_store.set_labels(
                 original, {ARCHIVED_AT_LABEL_KEY: str(int(wall_start + clock[0]))}
             )
+            if gate == "archive-undo-replica":
+                factory.settings.set_role_auto_start(
+                    pid,
+                    _role,
+                    actor_user_id=ALICE,
+                    allowed=True,
+                    expected_session_id=original,
+                )
+                keeper.detach()
+                keeper = type(keeper)(app, factory, keeper.owner_scope)
+                factory.role_keepalive = keeper
+                keeper.attach(lambda: None)
+                monkeypatch.setattr(keeper, "_wall_clock", lambda: wall_start + clock[0])
+                assert _role in factory.project(pid).config["factory"]["auto_start_roles"]
             factory.role_owner_available(
                 ALICE
             )  # Availability resets retry backoff, never Undo grace.
@@ -5156,8 +5375,12 @@ async def test_factory_role_keepalive_gates(
             assert factory.identities.get_identity(pid, _role).active_session_id == original
             clock[0] += 8
             factory.wake_role_sessions(pid)
-            await keeper.run_pass()
-            assert factory.identities.get_identity(pid, _role).active_session_id == original
+            for _ in range(3):
+                await keeper.run_pass()
+            if gate == "archive-undo-replica":
+                assert factory.identities.get_identity(pid, _role).active_session_id != original
+            else:
+                assert factory.identities.get_identity(pid, _role).active_session_id == original
             assert factory.conversation_store.get_conversation(original).archived
             resumed = await _start(client, pid, _role)
             assert resumed.status_code == 200, resumed.text

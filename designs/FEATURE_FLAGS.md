@@ -110,13 +110,27 @@ the whole pass does not have a fixed 5–6-query cost. Role lifecycle reads proj
 only their finite label set; a relaunch reads one selected session's complete
 launch configuration. With the background gate off, the pass makes no queries.
 
+Automatic HTTP starts send one create request and let the receiver settle it;
+detached completion never retries. A later keeper pass owns retry and backoff
+and checks the live gate again. The authenticated receiver also checks its live
+background gate before accepting an automatic start, then reuses the transactional
+grant check and archives an unadopted private candidate through the runner compare-
+and-set path if authorization was revoked. A shared candidate remains protected.
+Receiver adoption and the sender's compatibility recheck each use the existing
+grant/binding transaction and readiness reads, only for an actual start.
+The internal automatic-start and expected-binding fields cannot be supplied by
+the public Start route. Older receivers ignore them and retain their existing
+behavior; older senders omit them, so new receivers treat those starts as ordinary.
+
 Runner-exit authentication uses the live Factory background gate before its added
 host lookup and ancestry work, preserving embedded owner-scoped deployments.
 Ordinary runner host lookups retain the single indexed query. The opted-in lookup
 adds one bounded parent-pointer query and at most 17 external conversation reads
 shared across all children (three SELECTs each), with cached same-runner nodes and
 ancestors and a maximum inheritance depth of 16. Exhausting the budget rejects
-that report rather than trusting an incomplete binding. Factory-off
+that report rather than trusting an incomplete binding. The subsequent exit
+callback resolves ancestry separately, with up to 17 external reads per affected
+session; its allowance is not shared with the ingress lookup. Factory-off
 statement-count tests cover the unchanged lookup
 and inactive recovery hooks. The Team dialog polls every five seconds only while
 a role is starting, stopping once the start settles; explicit Start also refreshes

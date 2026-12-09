@@ -1180,6 +1180,7 @@ async def _alice_host(
     release_worktrees: asyncio.Event | None = None,
     removed_worktrees: list[Any] | None = None,
     cleanup_sessions: tuple[set[str], list[set[str]]] | None = None,
+    stopped_runners: list[str] | None = None,
 ) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
@@ -1224,6 +1225,8 @@ async def _alice_host(
                     removed_worktrees.append(frame)
                 pending, reply = conn.pending_remove_worktrees, {"status": "ok", "error": None}
             elif isinstance(frame, HostStopRunnerFrame):
+                if stopped_runners is not None:
+                    stopped_runners.append(frame.runner_id)
                 pending, reply = conn.pending_stops, {"status": "stopped", "error": None}
             elif isinstance(frame, HostLaunchRunnerFrame):
                 pending, reply = conn.pending_launches, {"status": "launched", "error": None}

@@ -311,7 +311,28 @@ class InProcessRoleSessions:
                         request.authority.user_id, request.authority.generation
                     )
                 )
-            return await self._join(request)
+            return await self._receive(request)
+
+    async def _receive(self, request: RoleSessionRequest) -> RoleSessionReply:
+        factory = self._app.state.factory
+        if request.automatic and (factory is None or not factory.background_enabled()):
+            raise OmnigentError(
+                "Automatic role starts are unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
+        started = await self._join(request)
+        if request.automatic:
+            from omnigent.factory.identity_sessions import _adopt_role_session
+
+            return await _adopt_role_session(
+                factory,
+                self,
+                request.project_id,
+                request.identity_id,
+                request.expected_session_id,
+                started,
+                automatic=True,
+            )
+        return started
 
     async def discard(self, session_id: str) -> None:
         """Archive a private candidate, retaining and counting it if archival fails."""
@@ -363,7 +384,9 @@ class InProcessRoleSessions:
             if owner != request.user_id:
                 return
         context = Request({"type": "http", "app": self._app, "headers": []})
-        await self._app.state.session_archive(context, request.user_id, session_id)
+        await self._app.state.session_archive(
+            context, request.user_id, session_id, expected_runner=session
+        )
 
     async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
         if request.workspace_id != current_workspace_id():

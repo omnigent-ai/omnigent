@@ -227,7 +227,7 @@ class HttpRoleSessions(_HttpPlaneClient):
         path = DELEGATED_ROLE_SESSION_PATH if delegated else ROLE_SESSION_PATH
         try:
             async with asyncio.timeout(self._timeout):
-                for attempt in range(2):
+                for attempt in range(1 if request.automatic else 2):
                     dispatched = False
                     try:
                         if delegated:
@@ -247,6 +247,11 @@ class HttpRoleSessions(_HttpPlaneClient):
                                     )
                                     if getattr(request, field) is None
                                 }
+                                | (
+                                    {"automatic", "expected_session_id"}
+                                    if not request.automatic
+                                    else set()
+                                )
                             ),
                             headers=headers,
                         )
