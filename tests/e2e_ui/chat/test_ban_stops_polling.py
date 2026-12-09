@@ -6,15 +6,16 @@ page open at that moment must stop polling, retrying and reconnecting, keep the
 user where they are (no sign-in), and show the server's message with a way to
 reload.
 
-The test opens a real session page, lets it settle, then bans: every API request
-gets the ban 403, and every later socket dial is refused. The page learns of the
-ban in one of the two ways the server tells it:
+The test opens a real session page, lets it settle, then bans, and every later
+socket dial is refused. The page learns of the ban in one of the two ways the
+server tells it:
 
-- a request is refused: the user sends a message, which gets the ban 403, and
-  the open socket then drops. Both 403 shapes are covered: today's ``detail``
-  text, and ``error.code == "user_blocked"`` with a message other than the
-  default text, so the code alone has to be recognized;
-- the open socket is closed with 4004.
+- a request is refused: every API request gets the ban 403, the user sends a
+  message, and the open socket then drops. Both 403 shapes are covered: today's
+  ``detail`` text, and ``error.code == "user_blocked"`` with a message other
+  than the default text, so the code alone has to be recognized;
+- the open socket is closed with 4004. API requests still pass through to the
+  server, so only the close can stop them.
 
 From a few seconds after that first refusal, no request or socket dial may go
 out for 25 s.
@@ -57,12 +58,14 @@ _QUIET_S = 25.0
 
 
 class _Ban:
-    """Pass traffic through until the ban, then refuse it and record each attempt."""
+    """Pass traffic through until the ban, then record each attempt and refuse it."""
 
-    def __init__(self, body: dict[str, Any]) -> None:
+    def __init__(self, body: dict[str, Any], refuse_requests: bool) -> None:
         self.body = body
+        self.refuse_requests = refuse_requests
         self.banned = False
-        self.refused: list[tuple[float, str]] = []
+        # Every API request sent after the ban, refused or not.
+        self.requests: list[tuple[float, str]] = []
         self.socket_dials: list[float] = []
         self.open_sockets: list[WebSocketRoute] = []
         self.socket_closes: list[tuple[float, int]] = []
@@ -71,7 +74,10 @@ class _Ban:
         if not self.banned:
             route.continue_()
             return
-        self.refused.append((time.monotonic(), urlparse(route.request.url).path))
+        self.requests.append((time.monotonic(), urlparse(route.request.url).path))
+        if not self.refuse_requests:
+            route.continue_()
+            return
         route.fulfill(
             status=403, headers={"content-type": "application/json"}, body=json.dumps(self.body)
         )
@@ -101,7 +107,7 @@ def test_ban_stops_polling_and_shows_the_block(
     """
     base_url, session_id = seeded_session
     signal, message, body = _BANS[ban]
-    state = _Ban(body)
+    state = _Ban(body, refuse_requests=signal == "request")
     page.route(_API, state.answer)
     page.route_web_socket(_UPDATES_SOCKET, state.dial)
     page.goto(f"{base_url}/c/{session_id}")
@@ -123,10 +129,10 @@ def test_ban_stops_polling_and_shows_the_block(
         composer.fill("Are you there?")
         composer.press("Enter")
         deadline = time.monotonic() + 10
-        while not state.refused and time.monotonic() < deadline:
+        while not state.requests and time.monotonic() < deadline:
             page.wait_for_timeout(100)
-        assert state.refused, "the message send never reached the ban"
-        first_refusal = state.refused[0][0]
+        assert state.requests, "the message send never reached the ban"
+        first_refusal = state.requests[0][0]
     while time.monotonic() < first_refusal + _SETTLE_S + _QUIET_S:
         # The open socket drops, and any later dial is refused.
         if signal == "socket":
@@ -138,7 +144,7 @@ def test_ban_stops_polling_and_shows_the_block(
 
     quiet_from = first_refusal + _SETTLE_S
     late_requests = [
-        (round(at - banned_at, 1), path) for at, path in state.refused if at >= quiet_from
+        (round(at - banned_at, 1), path) for at, path in state.requests if at >= quiet_from
     ]
     late_dials = [round(at - banned_at, 1) for at in state.socket_dials if at >= quiet_from]
     problems = []
