@@ -125,6 +125,7 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.agent_cache import resolve_agent_harness as _create_resolved_harness
 from omnigent.runtime.policies.approval import (
     build_elicitation_request_event,
     resolve_ask_timeout,
@@ -5257,7 +5258,10 @@ async def _mark_runner_sessions_offline_once(
             conv.id, "returned", conversation_store, turn_id=turn_id, status="failed"
         )
         await _persist_session_status_error_labels(
-            conv.id, error, conversation_store, owner_runner_id=conv.runner_id
+            conv.id,
+            error,
+            conversation_store,
+            owner_runner_id=conv.runner_id,
         )
     return retry
 
@@ -12948,39 +12952,6 @@ async def _routing_host_for_create(
         host_id=body.host_id,
         host_store=host_store,
     )
-
-
-def _create_resolved_harness(
-    agent: Agent,
-    harness_override: str | None,
-    agent_cache: AgentCache | None,
-) -> str | None:
-    """Resolve the harness a create will run on, before any row exists.
-
-    :param agent: The bound agent row.
-    :param harness_override: The request's raw ``harness_override``, if any.
-    :param agent_cache: Cache for loading the agent's parsed spec.
-    :returns: The canonical harness id, or ``None`` when it cannot be resolved.
-    """
-    from omnigent.harness_aliases import canonicalize_harness
-
-    native_agent = native_coding_agent_for_agent_name(agent.name)
-    if native_agent is not None:
-        return native_agent.harness
-    if harness_override:
-        return canonicalize_harness(harness_override) or harness_override
-    if agent_cache is None:
-        return None
-    try:
-        loaded = agent_cache.load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
-    except (KeyError, AttributeError, ValueError, ImportError, OSError):
-        # An unloadable spec just means "harness unknown"; the create's own
-        # validation reports it.
-        _logger.debug("create-time routing: agent %r failed to load", agent.name, exc_info=True)
-        return None
-    return canonicalize_harness(_spec_harness(loaded.spec)) or None
 
 
 def _fixed_native_routing_harness(

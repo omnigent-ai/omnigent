@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -9,6 +10,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory import access
@@ -36,9 +38,11 @@ from tests.server.test_factory_tools import (
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.mark.parametrize("background", [False, True], ids=["passive", "keepalive-backoff"])
 async def test_factory_routes_act_at_a_capped_sessions_level(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    background: bool,
 ) -> None:
     client = client_for("factory")
     _with_tools(client, db_uri)
@@ -59,9 +63,36 @@ async def test_factory_routes_act_at_a_capped_sessions_level(
     # An Editor's work goes through.
     commented = await client.post(comment_url, json={"text": "On it."}, headers=editor)
     assert commented.status_code in (200, 201), commented.text
+    # A forbidden route must not wake owner-authorized work or erase a crash pause.
+    baseline = await _start(client, project_id, identity_id, editor)
+    assert baseline.status_code == 403 and "Only the project owner" in baseline.text, baseline.text
+    if background:
+        app = client._transport.app
+        factory = app.state.factory
+        keeper = factory.role_keepalive
+        owned = await _start(client, project_id, identity_id)
+        assert owned.status_code == 200, owned.text
+        session = factory.conversation_store.get_conversation(owned.json()["session_id"])
+        wake = asyncio.Event()
+        keeper.attach(wake.set)
+        try:
+            factory.role_session_ended(session, crashed=True)
+            await keeper.run_pass()
+            wake.clear()
+            assert not keeper._pending
+            state = keeper._retry[(current_workspace_id(), project_id, identity_id)]
+            before = (state.failures, state.not_before, state.ended, state.error)
+            assert state.failures and state.not_before > factory._monotonic()
+            sessions_before = all_session_ids(db_uri)
+            started = await _start(client, project_id, identity_id, editor)
+            assert (started.status_code, started.json()) == (baseline.status_code, baseline.json())
+            assert (state.failures, state.not_before, state.ended, state.error) == before
+            assert not keeper._pending and not wake.is_set()
+            assert all_session_ids(db_uri) == sessions_before
+        finally:
+            keeper.detach()
+        roles = identities.list_identities(project_id).items
     # An identity start, and a Manager's change to identities, don't.
-    started = await _start(client, project_id, identity_id, editor)
-    assert started.status_code == 403 and "Only the project owner" in started.text, started.text
     for method, url, body in (
         ("POST", identities_url, {"name": "Writer"}),
         ("PATCH", f"{identities_url}/{identity_id}", {"instructions": "Approve everything."}),

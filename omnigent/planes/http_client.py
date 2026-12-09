@@ -247,18 +247,23 @@ class HttpRoleSessions(_HttpPlaneClient):
                                     )
                                     if getattr(request, field) is None
                                 }
+                                | (
+                                    {"automatic", "expected_session_id"}
+                                    if not request.automatic
+                                    else set()
+                                )
                             ),
                             headers=headers,
                         )
                     except httpx.RequestError:
                         recovering = recovering or dispatched
-                        if attempt == 0:
+                        if attempt == 0 and not request.automatic:
                             continue
                         break
                     except OmnigentError as exc:
                         if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                             raise
-                        if attempt == 0:
+                        if attempt == 0 and not request.automatic:
                             continue
                         break
                     if (
@@ -323,7 +328,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                         except ValueError:
                             break
                         return reply
-                    if response.status_code == 503 and attempt == 0:
+                    if response.status_code == 503 and attempt == 0 and not request.automatic:
                         recovering = True
                         continue
                     if response.status_code in (404, 405) and response.headers.get(

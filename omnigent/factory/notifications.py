@@ -310,6 +310,8 @@ class FactoryNotifications:
             self._runtime.on_ticket_events(lambda _change: self.wake()),
             self._runtime.on_turn_end(lambda _end: self.wake(), enabled=turn_end_enabled),
         ]
+        if self._runtime.role_keepalive is not None:
+            self._runtime.role_keepalive.attach(self.wake)
         self._task = asyncio.create_task(self._run(), name="factory-notifications")
 
     def wake(self) -> None:
@@ -319,6 +321,8 @@ class FactoryNotifications:
             loop.call_soon_threadsafe(self._wake.set)
 
     async def stop(self) -> None:
+        if self._runtime.role_keepalive is not None:
+            self._runtime.role_keepalive.detach()
         for stop in self._stops:
             stop()
         if self._task is not None:
@@ -336,6 +340,11 @@ class FactoryNotifications:
     async def _run(self) -> None:
         while True:
             interval = POLL_SECONDS
+            try:
+                if self._enabled() and self._runtime.role_keepalive is not None:
+                    await self._runtime.role_keepalive.run_pass()
+            except Exception:
+                _logger.exception("Could not reconcile Factory role sessions")
             try:
                 await self.run_pass()
                 if await asyncio.to_thread(self._batch_writes_enabled):

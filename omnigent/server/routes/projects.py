@@ -309,6 +309,9 @@ def create_projects_router(
         project = await asyncio.to_thread(project_store.update, project_id, **update_kwargs)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        factory = getattr(request.app.state, "factory", None)
+        if factory is not None:
+            factory.wake_role_sessions(project.id, reset=True)
         # A rename/config change is only ever seen by other connected clients
         # (another tab, the mobile app) if it is pushed; nothing else refreshes
         # their projects cache until a full reload.

@@ -64,6 +64,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
 )
+from omnigent.util.session_lifecycle import ARCHIVE_UNDO_GRACE_SECONDS
 
 # Pinned to the historical module path so log records keep landing on the
 # ``omnigent.server.routes.sessions`` logger after the split into this package.
@@ -563,7 +564,7 @@ _HARNESS_ELICITATION_REPARK_GRACE_S = 30.0
 # pill merges successive archives, so without that cap it could linger past this
 # grace and offer an Undo AFTER the teardown already ran — and the re-check
 # can't un-stop a runner. The cap keeps the pill's Undo window inside this grace.
-_ARCHIVE_STOP_UNDO_GRACE_S = 8.0
+_ARCHIVE_STOP_UNDO_GRACE_S = ARCHIVE_UNDO_GRACE_SECONDS
 
 
 _HOOK_ELICITATION_ID_RE = re.compile(r"^elicit_[a-z]+_[0-9a-f]{32}$")

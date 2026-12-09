@@ -84,7 +84,12 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
@@ -628,11 +633,20 @@ async def _require_archive_teardown_replica(
     host_store = getattr(request.app.state, "host_store", None)
     if host_registry is None or host_store is None:
         return
-    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    conv = await asyncio.to_thread(
+        conversation_store.get_conversation,
+        session_id,
+        label_keys=ROUTING_LABEL_KEYS,
+    )
     if conv is None or conv.runner_id is None:
         return
     # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
-    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store)
+    owner = await asyncio.to_thread(
+        routing_host_session,
+        conv,
+        conversation_store,
+        label_keys=ROUTING_LABEL_KEYS,
+    )
     if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
     host_id = owner.host_id
@@ -2387,6 +2401,11 @@ def register_core_routes(
                     if role_session is not None and conv is not None:
                         unreturned.runner_routing = dataclasses.replace(
                             conv, runner_id=runner_id, host_id=launch_host_id
+                        )
+                    if launch_failed and role_session is not None and role_session.automatic:
+                        raise OmnigentError(
+                            "The host could not launch the role session; retry after backoff",
+                            code=ErrorCode.RUNNER_UNAVAILABLE,
                         )
 
             # Default-public grant only once every launch step has been accepted, so a
@@ -4425,6 +4444,9 @@ def register_core_routes(
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
+            factory = getattr(request.app.state, "factory", None)
+            if factory is not None and updated is not None:
+                factory.role_session_ended(updated)
             from omnigent.server.startup_inputs import forget_factory_idle
 
             forget_factory_idle(normalize_uuid(session_id) or session_id)
@@ -4454,6 +4476,27 @@ def register_core_routes(
 
         return True
 
+    async def _pause_role_auto_start(
+        request: Request, session: Conversation, actor_user_id: str | None
+    ) -> None:
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None:
+            return
+        try:
+            await asyncio.to_thread(
+                factory.forget_auto_start_for_session,
+                session,
+                actor_user_id,
+                archive_authorized=True,
+            )
+        except OmnigentError:
+            raise
+        except Exception as exc:
+            raise OmnigentError(
+                "Could not pause automatic starts. Please retry archiving the session.",
+                code=ErrorCode.STORAGE_UNAVAILABLE,
+            ) from exc
+
     async def archive_session_for_person(
         request: Request,
         user_id: str,
@@ -4462,12 +4505,20 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        pause_auto_start: bool = False,
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_OWNER,
+            permission_store,
+            conversation_store,
+            label_keys=(),
         )
         await _require_archive_teardown_replica(request, session_id, conversation_store)
+        if pause_auto_start and expected_runner is not None:
+            await _pause_role_auto_start(request, expected_runner, stopped_by or user_id)
         if not await _set_session_archived(
             request,
             session_id,
@@ -5616,6 +5667,8 @@ def register_core_routes(
             if not filed:
                 raise _session_not_found()
         if body.archived is not None:
+            if body.archived and not request_from_agent(request):
+                await _pause_role_auto_start(request, updated, user_id)
             await _set_session_archived(
                 request, session_id, body.archived, delete_worktree=body.delete_worktree
             )

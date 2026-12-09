@@ -930,16 +930,38 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
     assert cleared.status_code == 200 and cleared.json()["owner_set"] == []
 
 
+@pytest.mark.parametrize("host_state", [None, "project-offline", "override-offline"])
 async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
-    board: Any, db_uri: str, tmp_path: Path
+    board: Any, db_uri: str, tmp_path: Path, host_state: str | None
 ) -> None:
     """Anyone but the owner and the owner's agents gets no owner-only overrides and no
     agent reference, whatever their level, from the routes and the tools alike, and no
     option shows them. ``owner_set`` still names them for everyone."""
-    client, _, project_id = board
+    client, app, project_id = board
     _with_tools(client, db_uri)
     agent_id = _server_agent(db_uri, tmp_path)
     overrides = {"permission_mode": "plan", "workspace": "/work/pm", "model": "m1"}
+    if host_state is not None:
+        hosts = HostStore(db_uri)
+        app.state.host_store = hosts
+        project_host, role_host = uuid.uuid4().hex, uuid.uuid4().hex
+        hosts.upsert_on_connect(project_host, "project-host", ALICE)
+        hosts.upsert_on_connect(role_host, "role-host", ALICE)
+        hosts.set_offline(project_host if host_state == "project-offline" else role_host)
+        projects = SqlAlchemyProjectStore(db_uri)
+        project = projects.get(project_id, user_id=ALICE)
+        assert project is not None
+        projects.update(
+            project_id,
+            user_id=ALICE,
+            config={
+                **project.config,
+                "host_type": "local",
+                "host_id": project_host,
+                "workspace": "/work/p",
+            },
+        )
+        overrides["host_id"] = role_host
     created = await client.post(
         _url(project_id),
         json={"name": "Helper", "agent_id": agent_id, "session_overrides": overrides},
@@ -948,7 +970,9 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
     assert created.status_code == 200, created.text
     owner_view = created.json()
     assert owner_view["agent_id"] == agent_id and owner_view["session_overrides"] == overrides
-    assert owner_view["owner_set"] == ["agent_id", "permission_mode", "workspace"]
+    assert owner_view["owner_set"] == sorted(
+        ["agent_id", "permission_mode", "workspace"] + (["host_id"] if host_state else [])
+    )
     hidden = {key: value for key, value in owner_view.items() if key != "agent_id"}
     hidden["session_overrides"] = {"model": "m1"}
     url = _url(project_id, f"/{owner_view['id']}")
@@ -960,16 +984,26 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
         assert single.status_code == 200, single.text
         listing = await client.get(_url(project_id), headers=headers)
         assert listing.status_code == 200, listing.text
+        listed = next(item for item in listing.json()["data"] if item["id"] == owner_view["id"])
+        if turn_user == ALICE:
+            start = listed.pop("session_start")
+            assert start.get("error") == (
+                {
+                    "code": "factory_role_agent_required",
+                    "message": "Connect a host to start the Helper",
+                }
+                if host_state == "override-offline"
+                else None
+            )
+            assert start["state"] == "waiting"
+        else:
+            assert "session_start" not in listed
         _as(db_uri, session, turn_user)
         failed, page = await _call(client, session, "identity_list")
         assert not failed, page
         return [
             single.json(),
-            *(
-                item
-                for item in (*listing.json()["data"], *page["data"])
-                if item["id"] == owner_view["id"]
-            ),
+            *(item for item in (listed, *page["data"]) if item["id"] == owner_view["id"]),
         ]
 
     for shown in await views(AS_ALICE, ALICE) + await views(_from_agent(db_uri, ALICE), ALICE):
@@ -1179,6 +1213,7 @@ async def _alice_host(
     release_worktrees: asyncio.Event | None = None,
     removed_worktrees: list[Any] | None = None,
     cleanup_sessions: tuple[set[str], list[set[str]]] | None = None,
+    stopped_runners: list[str] | None = None,
 ) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
@@ -1223,6 +1258,8 @@ async def _alice_host(
                     removed_worktrees.append(frame)
                 pending, reply = conn.pending_remove_worktrees, {"status": "ok", "error": None}
             elif isinstance(frame, HostStopRunnerFrame):
+                if stopped_runners is not None:
+                    stopped_runners.append(frame.runner_id)
                 pending, reply = conn.pending_stops, {"status": "stopped", "error": None}
             elif isinstance(frame, HostLaunchRunnerFrame):
                 pending, reply = conn.pending_launches, {"status": "launched", "error": None}

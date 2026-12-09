@@ -24,6 +24,7 @@ import logging
 import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine
+from copy import deepcopy
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
@@ -113,6 +114,7 @@ from omnigent.stores.host_store import HostStore
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -172,10 +174,13 @@ def create_host_tunnel_router(
     host_registry: HostRegistry,
     host_store: HostStore,
     *,
+    conversation_store: ConversationStore | None = None,
+    factory_gate: Callable[[], bool] | None = None,
     auth_provider: AuthProvider | None = None,
     on_host_connect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_disconnect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None = None,
+    on_host_readiness_change: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_runner_exited: RunnerExitedCallback | None = None,
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
@@ -198,6 +203,7 @@ def create_host_tunnel_router(
         header authenticates via
         :meth:`HostStore.resolve_launch_token` instead of
         *auth_provider* (sandboxes have no user credentials).
+    :param conversation_store: Optional read-only runner-host lookup for exit reports.
     :param auth_provider: Optional auth provider for user identity.
         When set, the authenticated user is recorded as the host
         owner.
@@ -215,8 +221,10 @@ def create_host_tunnel_router(
         :func:`log_runner_exited`) so rows carry the bound session.
     :param on_host_disconnect: Optional async callback fired when
         a host's tunnel closes. Receives the ``host_id``.
-    :param on_host_update: Optional async callback fired when a connected
-        host reports changed harness readiness. Receives ``host_id`` and owner.
+    :param on_host_update: Optional async callback for host telemetry or readiness reports.
+        Receives ``host_id`` and owner.
+    :param on_host_readiness_change: Optional callback when reported readiness changes.
+        Receives ``host_id`` and owner; ordinary telemetry does not trigger it.
     :param local_single_user: When ``True``, allow a host to re-own a
         ``host_id`` already registered under a different owner — needed
         only for the single-user loopback local server, where the owner
@@ -581,6 +589,9 @@ def create_host_tunnel_router(
                         on_runner_exited,
                         on_host_update,
                         on_session_recovery,
+                        on_host_readiness_change=on_host_readiness_change,
+                        conversation_store=conversation_store,
+                        factory_gate=factory_gate,
                     ),
                     name=f"host-receive:{host_id}",
                 )
@@ -903,6 +914,9 @@ async def _receive_loop(
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None,
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
+    on_host_readiness_change: Callable[[str, str | None], Awaitable[None]] | None = None,
+    conversation_store: ConversationStore | None = None,
+    factory_gate: Callable[[], bool] | None = None,
 ) -> None:
     """Receive host frames and route results to pending futures.
 
@@ -919,12 +933,39 @@ async def _receive_loop(
     :param on_runner_exited: Callback fired with ``(host_id, runner_id,
         error)`` when a ``host.runner_exited`` frame arrives; ``None``
         logs the session-less ``runner_exited`` event here instead.
-    :param on_host_update: Callback fired after readiness changes persist;
+    :param on_host_update: Callback fired after host updates, including telemetry;
         ``None`` skips it.
+    :param on_host_readiness_change: Callback for changed launch readiness;
+        telemetry and repeated readiness reports do not fire it.
+    :param conversation_store: Optional read-only runner-host lookup for exit reports.
     """
     # Per-request reassembly of chunked import sessions; buffers die with the
     # connection, so a tunnel drop can never leak a partial session.
     import_chunk_assemblers: dict[str, ImportLocalSessionChunkAssembler] = {}
+
+    def readiness_state() -> tuple[object, object, object]:
+        return deepcopy(
+            (
+                conn.hello.configured_harnesses,
+                conn.hello.harness_accounts,
+                conn.hello.gateway_inference,
+            )
+        )
+
+    reported_readiness = readiness_state()
+
+    async def report_readiness_change() -> None:
+        nonlocal reported_readiness
+        current = readiness_state()
+        if current == reported_readiness:
+            return
+        reported_readiness = current
+        if on_host_readiness_change is not None:
+            try:
+                await on_host_readiness_change(host_id, conn.owner)
+            except Exception:
+                _logger.exception("Host readiness callback failed for %s", host_id)
+
     while True:
         message = await ws.receive()
         if message["type"] == "websocket.disconnect":
@@ -1013,6 +1054,7 @@ async def _receive_loop(
                 dict(frame.gateway_inference) if frame.gateway_inference is not None else None
             )
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
+            await report_readiness_change()
             if on_host_update is not None:
                 try:
                     await on_host_update(host_id, conn.owner)
@@ -1041,6 +1083,29 @@ async def _receive_loop(
             continue
 
         if isinstance(frame, HostRunnerExitedFrame):
+            if factory_gate is not None and factory_gate() and conversation_store is not None:
+                try:
+                    host_ids = await asyncio.to_thread(
+                        conversation_store.get_runner_host_ids,
+                        frame.runner_id,
+                        include_inherited=True,
+                    )
+                except Exception:
+                    _logger.exception(
+                        "Dropping runner exit report because its host binding could not be "
+                        "verified for %s/%s",
+                        host_id,
+                        frame.runner_id,
+                    )
+                    continue
+                if host_ids and host_id not in host_ids:
+                    _logger.warning(
+                        "Dropping runner exit report from a host outside the runner's "
+                        "bindings: %s/%s",
+                        host_id,
+                        frame.runner_id,
+                    )
+                    continue
             # One-way report: a runner this host spawned died unexpectedly. Stash
             # the cause so the runner status endpoint can answer "offline, and
             # here is why" to the client still waiting for the runner to connect.
@@ -1198,6 +1263,7 @@ async def _receive_loop(
         if isinstance(frame, HostProbeAccountsResultFrame):
             if frame.status == "ok" and frame.harness_accounts is not None:
                 update_harness_accounts(conn, frame.harness_accounts)
+                await report_readiness_change()
                 if on_host_update is not None:
                     try:
                         await on_host_update(host_id, conn.owner)
@@ -1286,6 +1352,7 @@ async def _receive_loop(
                     conn.hello.configured_harnesses = dict(frame.configured_harnesses)
                     if frame.harness_accounts is not None:
                         update_harness_accounts(conn, frame.harness_accounts)
+                    await report_readiness_change()
                     if on_host_update is not None:
                         try:
                             await on_host_update(host_id, conn.owner)

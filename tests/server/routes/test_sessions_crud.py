@@ -148,29 +148,80 @@ async def test_failed_child_create_is_released_from_its_runner(
     assert runner.lookups[-1] == (child_id, "parent-runner", True)
 
 
+@pytest.mark.parametrize("failure_evidence", ["none", "old-empty", "old-nonempty"])
+@pytest.mark.parametrize("factory_on", [False, True], ids=["factory-off", "factory-on"])
 async def test_native_clear_replacement_keeps_creating_surface(
     client: httpx.AsyncClient,
     db_uri: str,
+    failure_evidence: str,
+    factory_on: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A runner-side ``/clear`` replacement keeps the desktop session's surface."""
     from omnigent.native._native_supersession import clear_replacement_create_body
+    from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.telemetry.request_headers import client_user_agent
 
+    monkeypatch.setattr(
+        client._transport.app.state,
+        "feature_flags",
+        resolve_feature_flags({"OMNIGENT_FEATURES": "factory" if factory_on else "-factory"}),
+    )
     store = SqlAlchemyConversationStore(db_uri)
     client.headers["X-Omnigent-Client"] = "desktop"
     agent = await create_test_agent(client, name="clear-surface")
+    evidence_keys = (
+        "omnigent.last_task_error_code",
+        "omnigent.last_task_error_runner_id",
+        "omnigent.last_task_error_host_id",
+        "omnigent.last_task_error_message",
+        "omnigent.last_task_error_at",
+        "omnigent.last_task_error_title",
+        "omnigent.last_task_error_cause",
+        "omnigent.last_task_error_remediation",
+        "omnigent.last_task_error_agent_name",
+        "omnigent.last_task_error_item_id",
+        "omnigent.runner_crash_seal",
+    )
+    value = "" if failure_evidence == "old-empty" else "copied failure evidence"
+    if failure_evidence != "none":
+        store.set_labels(agent["_session_id"], dict.fromkeys(evidence_keys, value))
     old = (await client.get(f"/v1/sessions/{agent['_session_id']}")).json()
     assert old["labels"][CLIENT_SURFACE_LABEL_KEY] == "desktop"
     del client.headers["X-Omnigent-Client"]
 
     # The hook copies the old labels and posts from the runner's environment.
     body = clear_replacement_create_body(old, agent_id=agent["id"], labels=dict(old["labels"]))
+    assert body["labels"] == old["labels"]
     runner_ua = {"User-Agent": client_user_agent().replace("omnigent-cli/", "omnigent-runner/")}
     response = await client.post("/v1/sessions", json=body, headers=runner_ua)
     assert response.status_code == 201, response.text
     replacement = store.get_conversation(response.json()["id"])
     assert replacement is not None
+    expected_evidence = {} if failure_evidence == "none" else dict.fromkeys(evidence_keys, value)
+    assert {
+        key: replacement.labels[key] for key in evidence_keys if key in replacement.labels
+    } == expected_evidence
     assert replacement.labels[CLIENT_SURFACE_LABEL_KEY] == "desktop"
+    if failure_evidence.startswith("old-"):
+        for key in evidence_keys:
+            patched = await client.patch(
+                f"/v1/sessions/{replacement.id}", json={"labels": {key: value}}
+            )
+            assert patched.status_code == 200, patched.text
+        assert store.get_conversation(replacement.id).labels == replacement.labels
+    for method, path in (
+        ("POST", "/v1/sessions"),
+        ("PATCH", f"/v1/sessions/{replacement.id}"),
+    ):
+        forged = await client.request(
+            method,
+            path,
+            json={**body, "labels": {"omnigent.runner_crash_seal": "forged"}}
+            if method == "POST"
+            else {"labels": {"omnigent.runner_crash_seal": "forged"}},
+        )
+        assert forged.status_code in (200, 201), forged.text
 
     # A non-Omnigent caller can't claim a surface through the body label; curl is main's web.
     response = await client.post("/v1/sessions", json=body, headers={"User-Agent": "curl/8"})

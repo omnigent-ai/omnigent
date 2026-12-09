@@ -282,6 +282,10 @@ def test_deletion_marker_requires_room_without_clobbering_other_metadata(
         )
         is not None
     )
+    with service._session("read_unchanged_project_config") as session:
+        assert session.get(SqlProject, (current_workspace_id(), project)).config == encode_config(
+            config
+        )
     assert (
         project_store.update(
             project, user_id=FILE_OWNER, config={"padding": config["padding"][:-32]}

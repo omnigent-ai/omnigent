@@ -14,6 +14,7 @@ from typing import Annotated, Any, Self
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from omnigent.errors import OmnigentError
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_store import (
@@ -25,12 +26,13 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
-from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
 )
+from omnigent.stores.host_store import host_is_live
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 #: Default page of ``GET /v1/projects/{project_id}/identities``.
@@ -202,6 +204,59 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                         actor = session.labels.get(key)
                         if actor:
                             item["session_stopped_by" if stopped else "session_started_by"] = actor
+        keeper = factory_for(request, caller.project.user_id).role_keepalive
+        unbound = [item for item in result["data"] if not item["active_session_id"]]
+        host_store = request.app.state.host_store
+        placement_error = None
+        if unbound and caller.is_owner:
+            from omnigent.server.routes._session_create_validation import (
+                validate_factory_project_runtime_config,
+            )
+
+            try:
+                await validate_factory_project_runtime_config(
+                    caller.project.config, user_id=caller.project.user_id, host_store=None
+                )
+            except OmnigentError as exc:
+                placement_error = {"code": exc.code, "message": exc.message}
+        saved_host = caller.project.config.get("host_id")
+        host_online: dict[str, bool] = {}
+        for item in result["data"]:
+            if caller.is_owner:
+                from omnigent.factory.identity_store import identity_key
+
+                start_state: dict[str, Any] = (
+                    keeper.status(caller.project.id, identity_key(item["id"]) or item["id"])
+                    if keeper and caller.is_owner
+                    else {"state": "waiting"}
+                )
+                if item["active_session_id"] and start_state["state"] != "starting":
+                    continue
+                item["session_start"] = start_state
+                effective_host = item.get("session_overrides", {}).get("host_id") or saved_host
+                sandbox = (
+                    effective_host == "__sandbox__"
+                    or caller.project.config.get("host_type") == "managed"
+                )
+                if placement_error is not None:
+                    start_state["error"] = placement_error
+                elif not sandbox:
+                    if effective_host and effective_host not in host_online:
+                        host = (
+                            await asyncio.to_thread(host_store.get_host, effective_host)
+                            if host_store
+                            else None
+                        )
+                        host_online[effective_host] = (
+                            host is not None
+                            and host.user_id == (caller.project.user_id or RESERVED_USER_LOCAL)
+                            and host_is_live(host)
+                        )
+                    if not effective_host or not host_online.get(effective_host, False):
+                        start_state["error"] = {
+                            "code": "factory_role_agent_required",
+                            "message": f"Connect a host to start the {item['name']}",
+                        }
         return result
 
     @router.post(identities_path)
@@ -209,9 +264,13 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
-        return await run(
+        result = await run(
             request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
         )
+        factory_for(request, caller.project.user_id).wake_role_sessions(
+            caller.project.id, reset=True
+        )
+        return result
 
     @router.get(identity_path)
     async def get_identity(
@@ -229,7 +288,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         Manager or more. Agent references and owner-only overrides need the owner in
         person, and edits to the Lead, router and Reviewer need a Manager in person.
         """
-        return await run(
+        result = await run(
             request,
             caller,
             identities.update_identity,
@@ -240,6 +299,11 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                 if value is not None or key == "agent_id"
             },
         )
+
+        factory_for(request, caller.project.user_id).wake_role_sessions(
+            caller.project.id, reset=True
+        )
+        return result
 
     @router.delete(identity_path)
     async def delete_identity(

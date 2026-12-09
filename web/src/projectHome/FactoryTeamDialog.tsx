@@ -2,7 +2,8 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, useRef, type FormEvent, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +18,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { Textarea } from "@/components/ui/textarea";
 import {
   LEAD_IDENTITY_ID,
@@ -157,7 +159,22 @@ export function FactoryTeamDialog({
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
+    refetchInterval: (query) =>
+      query.state.data?.data.some((identity) => identity.session_start?.state === "starting")
+        ? 5_000
+        : false,
   });
+  const { data: identityList, refetch: refetchIdentities } = identities;
+  useEffect(() => {
+    if (!identityList?.data.some((identity) => identity.session_start?.state === "waiting")) return;
+    return sessionUpdatesSocket.subscribe((frame) => {
+      if (
+        frame.type === "hosts_changed" ||
+        (frame.type === "changed" && frame.items.some((item) => item.project_id === projectId))
+      )
+        void refetchIdentities();
+    });
+  }, [identityList, refetchIdentities, projectId]);
   // The new-member form or an identity's id; Routing opens over it without closing it.
   const [selected, setSelected] = useState<string>(initialSelection);
   const [routingOpen, setRoutingOpen] = useState(false);
@@ -841,6 +858,14 @@ function IdentityPane({
   const agentSelectionSupported =
     identity.agent_id === null || typeof identity.agent_id === "string";
   const [saved, setSaved] = useState<string | null>(null);
+  const pendingAgentFocus = useRef(false);
+  const agentPicker = useRef<HTMLButtonElement | null>(null);
+  function focusPendingAgent(picker: HTMLButtonElement) {
+    if (!pendingAgentFocus.current || picker.disabled) return;
+    pendingAgentFocus.current = false;
+    picker.focus();
+    picker.click();
+  }
   const edit: IdentityEdit = {};
   if (access.owner && agentSelectionSupported && agentId !== identity.agent_id)
     edit.agent_id = agentId;
@@ -916,6 +941,14 @@ function IdentityPane({
         manager={access.canManage}
         leadSessionControls={leadSessionControls}
         hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
+        onChooseAgent={() => {
+          pendingAgentFocus.current = true;
+          flushSync(() => setSettingsOpen(true));
+          if (agentPicker.current?.isConnected) focusPendingAgent(agentPicker.current);
+        }}
+        onCancelChooseAgent={() => {
+          pendingAgentFocus.current = false;
+        }}
       />
       <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
         <InstructionsField
@@ -942,8 +975,20 @@ function IdentityPane({
           }}
           readOnly={!canEdit || busy}
         />
-        <AgentAndModel custom={customSettings} open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <AgentAndModel
+          custom={customSettings}
+          open={settingsOpen}
+          onOpenChange={(open) => {
+            pendingAgentFocus.current = false;
+            agentPicker.current = null;
+            setSettingsOpen(open);
+          }}
+        >
           <IdentitySessionSettings
+            onAgentReady={(picker) => {
+              agentPicker.current = picker;
+              focusPendingAgent(picker);
+            }}
             projectId={projectId}
             overrides={overrides}
             agentId={agentId}
@@ -1026,6 +1071,8 @@ function IdentitySessionAction({
   manager,
   leadSessionControls,
   hasUnsavedChanges,
+  onChooseAgent,
+  onCancelChooseAgent,
 }: {
   projectId: string;
   identity: ProjectIdentity;
@@ -1033,6 +1080,8 @@ function IdentitySessionAction({
   manager: boolean;
   leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
+  onChooseAgent: () => void;
+  onCancelChooseAgent: () => void;
 }) {
   const navigate = useNavigate();
   const [connectOpen, setConnectOpen] = useState(false);
@@ -1044,7 +1093,8 @@ function IdentitySessionAction({
       void navigate(`/c/${encodeURIComponent(started.session_id)}`);
     },
   });
-  const live = identity.active_session_id;
+  const starting = identity.session_start?.state === "starting";
+  const live = starting ? null : identity.active_session_id;
   const canStart = owner || (leadSessionControls && manager && identity.is_lead);
   const stop = useMutation({
     mutationFn: () => stopIdentitySession(projectId, identity.id),
@@ -1052,10 +1102,16 @@ function IdentitySessionAction({
       void refresh();
     },
   });
-  const needsHost =
-    start.error instanceof ApiError &&
-    start.error.code === "factory_role_agent_required" &&
-    start.error.message.startsWith("Connect a host");
+  const startNeedsAgent =
+    start.error instanceof ApiError && start.error.code === "factory_role_agent_required";
+  const needsAgent =
+    startNeedsAgent ||
+    (!live && identity.session_start?.error?.code === "factory_role_agent_required");
+  const agentMessage =
+    start.error instanceof ApiError && start.error.code === "factory_role_agent_required"
+      ? start.error.message
+      : identity.session_start?.error?.message;
+  const chooseAgent = agentMessage?.startsWith("Choose an agent") === true;
   if (identity.retired) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -1082,7 +1138,7 @@ function IdentitySessionAction({
     <div className="flex flex-col items-start gap-2">
       <Button
         size="sm"
-        loading={start.isPending}
+        loading={start.isPending || starting}
         disabled={hasUnsavedChanges || stop.isPending}
         onClick={() => start.mutate()}
       >
@@ -1102,6 +1158,11 @@ function IdentitySessionAction({
       {identity.session_started_by && live && (
         <p className="text-sm text-muted-foreground">
           Started by {personName(identity.session_started_by)}
+          {identity.is_lead && (
+            <span className="block">
+              The Lead was started once. Automatic restarts follow the owner's setting.
+            </span>
+          )}
         </p>
       )}
       {identity.session_stopped_by && !live && (
@@ -1114,12 +1175,34 @@ function IdentitySessionAction({
           Save changes before opening or starting this session.
         </p>
       )}
-      {needsHost && (
-        <Button variant="link" className="h-auto p-0" onClick={() => setConnectOpen(true)}>
-          {`Connect a host to start the ${identity.name}`}
+      {!live && identity.session_start?.state === "starting" && (
+        <p className="text-sm text-muted-foreground">Starting session…</p>
+      )}
+      {needsAgent && (
+        <Button
+          variant="link"
+          className="h-auto p-0"
+          onBlur={onCancelChooseAgent}
+          onClick={(event) => {
+            if (chooseAgent) {
+              event.currentTarget.focus();
+              onChooseAgent();
+            } else setConnectOpen(true);
+          }}
+        >
+          {chooseAgent
+            ? `Choose an agent for the ${identity.name}`
+            : `Connect a host to start the ${identity.name}`}
         </Button>
       )}
-      <InlineError error={needsHost ? null : start.error} />
+      <InlineError
+        error={
+          needsAgent && startNeedsAgent
+            ? null
+            : (start.error ??
+              (!live && !needsAgent && agentMessage ? new Error(agentMessage) : null))
+        }
+      />
       <InlineError error={stop.error} />
       <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
         <DialogContent className="sm:max-w-lg">

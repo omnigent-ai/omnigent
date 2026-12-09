@@ -9,6 +9,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
 import { SLICE_KEY_HEADER } from "@/lib/routingKey";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
   APPROVAL_SKIPPING_MODES,
@@ -466,6 +467,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  sessionUpdatesSocket.stop();
   vi.unstubAllGlobals();
 });
 
@@ -1400,13 +1402,48 @@ describe("the Factory Team", () => {
     expect(within(dialog).getByRole("textbox", { name: "Charter" })).toHaveValue("Keep this draft");
   });
 
-  it("starts a role's session through its start route, with no body, and opens it", async () => {
-    let waiting = true;
-    const recorded = serve({
-      owned: true,
-      override: (method, path) =>
-        waiting && method === "POST" && path === `${PROJECT}/identities/${DESIGNER_ID}/session`
-          ? [
+  it.each([null, LIVE_SESSION])(
+    "starts a role's session through its start route, with no body, and opens it (retained binding: %s)",
+    async (binding) => {
+      let waiting = true;
+      let unavailable = false;
+      const recorded = serve({
+        owned: true,
+        identities: [
+          LEAD,
+          {
+            ...DESIGNER,
+            active_session_id: binding,
+            ...(binding
+              ? {
+                  session_start: {
+                    state: "waiting" as const,
+                    error: {
+                      code: "factory_role_agent_required",
+                      message: "Connect a host to start the Designer",
+                    },
+                  },
+                }
+              : {}),
+          },
+        ],
+        override: (method, path) => {
+          if (
+            unavailable &&
+            method === "POST" &&
+            path === `${PROJECT}/identities/${DESIGNER_ID}/session`
+          ) {
+            return [
+              503,
+              { error: { code: "runner_unavailable", message: "Temporary server failure" } },
+            ];
+          }
+          if (
+            waiting &&
+            method === "POST" &&
+            path === `${PROJECT}/identities/${DESIGNER_ID}/session`
+          ) {
+            return [
               400,
               {
                 error: {
@@ -1414,33 +1451,140 @@ describe("the Factory Team", () => {
                   message: "Connect a host to start the Designer",
                 },
               },
-            ]
-          : undefined,
+            ];
+          }
+          return undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: binding ? "Open session" : "Start session" }),
+      );
+      expect(
+        await within(dialog).findByRole("button", { name: "Connect a host to start the Designer" }),
+      ).toBeInTheDocument();
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Connect a host to start the Designer" }),
+      );
+      const connect = await screen.findByRole("dialog", { name: "Connect a host" });
+      expect(within(connect).getByText(/omni host --server/)).toBeVisible();
+      fireEvent.click(within(connect).getByRole("button", { name: "Close" }));
+      waiting = false;
+      unavailable = true;
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: binding ? "Open session" : "Start session" }),
+      );
+      expect(await within(dialog).findByText("Temporary server failure")).toBeVisible();
+      unavailable = false;
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: binding ? "Open session" : "Start session" }),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
+      );
+      expect(writes(recorded)).toEqual([
+        { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+        { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+        { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+      ]);
+    },
+  );
+
+  it.each([
+    "Factory projects need a host and a working directory on it",
+    "Choose a working directory on the selected host",
+  ])("shows the owner's saved-placement guidance: %s", async (message) => {
+    serve({
+      owned: true,
+      identities: [
+        {
+          ...LEAD,
+          active_session_id: null,
+          session_start: { state: "waiting", error: { code: "invalid_input", message } },
+        },
+      ],
     });
     renderHome();
     const dialog = await openTeam();
-    pick(dialog, "Designer");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
-
-    fireEvent.click(
-      await within(dialog).findByRole("button", {
-        name: "Connect a host to start the Designer",
-      }),
-    );
-    const connect = await screen.findByRole("dialog", { name: "Connect a host" });
-    expect(within(connect).getByText(/omni host --server/)).toBeVisible();
-    fireEvent.click(within(connect).getByRole("button", { name: "Close" }));
-    waiting = false;
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
-
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
-    );
-    expect(writes(recorded)).toEqual([
-      { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
-      { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
-    ]);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(message);
   });
+
+  it("refreshes a waiting role on the session stream, then stops polling when running", async () => {
+    let reads = 0;
+    let starting = false;
+    let running = false;
+    const sockets: { onmessage?: (event: MessageEvent) => void }[] = [];
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        constructor() {
+          sockets.push(this);
+        }
+        onmessage?: (event: MessageEvent) => void;
+        close() {}
+      },
+    );
+    sessionUpdatesSocket.start();
+    const recorded = serve({
+      owned: true,
+      override: (method, path) => {
+        if (method !== "GET" || path !== `${PROJECT}/identities`) return undefined;
+        reads += 1;
+        return [
+          200,
+          {
+            object: "list",
+            next_cursor: null,
+            data: [
+              {
+                ...REVIEWER,
+                active_session_id: running
+                  ? LIVE_SESSION
+                  : starting
+                    ? "retained-predecessor"
+                    : null,
+                ...(!running && { session_start: { state: starting ? "starting" : "waiting" } }),
+              },
+            ],
+            router_identity_id: "orchestrator",
+            reviewer_identity_id: null,
+          },
+        ];
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Reviewer");
+    expect(within(dialog).getByRole("button", { name: "Start session" })).toBeVisible();
+    expect(within(dialog).queryByText("Starting session…")).toBeNull();
+    starting = true;
+    act(() =>
+      sockets.at(-1)?.onmessage?.({
+        data: JSON.stringify({
+          type: "changed",
+          items: [{ id: NEW_SESSION, project_id: PROJECT_ID }],
+        }),
+      } as MessageEvent),
+    );
+    expect(await within(dialog).findByText("Starting session…")).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "Open session" })).toBeNull();
+    running = true;
+    await waitFor(
+      () => expect(within(dialog).getByRole("button", { name: "Open session" })).toBeVisible(),
+      { timeout: 7_000 },
+    );
+    const settledReads = reads;
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 5_200);
+        }),
+    );
+    expect(reads).toBe(settledReads);
+    expect(writes(recorded)).toEqual([]);
+  }, 15_000);
 
   it("opens the Lead's live session instead of starting another", async () => {
     const recorded = serve({
@@ -1594,6 +1738,11 @@ describe("the Factory Team", () => {
       renderHome();
       const runningDialog = await openTeam();
       expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
+      expect(
+        within(runningDialog).getByText(
+          "The Lead was started once. Automatic restarts follow the owner's setting.",
+        ),
+      ).toBeVisible();
       fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
       expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
       expect(within(runningDialog).getByRole("button", { name: "Start session" })).toBeVisible();
@@ -2490,8 +2639,32 @@ describe("Factory routing and opt-in", () => {
 describe("the Team's layout", () => {
   const ENGINEER = ROLE_TEMPLATES.find((template) => template.name === "Engineer")!;
 
-  it("creates a member from a template, renames it in place, retires and restores it, and routes to it", async () => {
-    const recorded = serve({ owned: true });
+  it.each([false, true])("edits a member (cancel focus: %s)", async (cancelFocus) => {
+    let releaseConfig!: () => void;
+    const configReady = new Promise<void>((resolve) => {
+      releaseConfig = resolve;
+    });
+    const recorded = serve({
+      owned: true,
+      override: async (method, path) => {
+        if (method === "GET" && path === PROJECT) await configReady;
+        return undefined;
+      },
+      identities: [
+        {
+          ...LEAD,
+          session_start: {
+            state: "waiting",
+            error: {
+              code: "factory_role_agent_required",
+              message: "Choose an agent for the Lead",
+            },
+          },
+        },
+        REVIEWER,
+        DESIGNER,
+      ],
+    });
     renderHome();
     const dialog = await openTeam({ unfold: false });
     const nav = within(dialog).getByRole("navigation", { name: "Team" });
@@ -2511,6 +2684,20 @@ describe("the Team's layout", () => {
     expect(leadSettings).toHaveTextContent("Project defaults");
     expect(leadSettings).toHaveAttribute("aria-expanded", "false");
     expect(within(dialog).queryByRole("textbox", { name: "Model" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Choose an agent for the Lead" }));
+    expect(leadSettings).toHaveAttribute("aria-expanded", "true");
+    const agent = within(dialog).getByRole("combobox", { name: "Agent" });
+    const charter = within(dialog).getByRole("textbox", { name: "Charter" });
+    if (cancelFocus) charter.focus();
+    releaseConfig();
+    await waitFor(() => expect(agent).toBeEnabled());
+    if (cancelFocus) {
+      expect(charter).toHaveFocus();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Choose an agent for the Lead" }));
+    }
+    await waitFor(() => expect(agent).toHaveAttribute("aria-expanded", "true"));
+    fireEvent.click(await screen.findByRole("option", { name: "Project default" }));
+    if (cancelFocus) return;
 
     // A template fills in the name and instructions; editing the name leaves the template.
     fireEvent.click(within(nav).getByRole("button", { name: "New team member" }));

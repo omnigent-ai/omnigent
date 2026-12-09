@@ -663,11 +663,13 @@ export function getCurrentAuthorId(): string | null {
  * @param res The response to inspect.
  * @returns The JSON body's `error` when it carries `code === "wrong_replica"`.
  */
-async function _wrongReplicaError(res: Response): Promise<{ slice_key?: unknown } | null> {
+async function _wrongReplicaError(
+  res: Response,
+): Promise<{ slice_key?: unknown; slice_key_header?: unknown } | null> {
   if (res.status !== 400) return null;
   try {
     const body = (await res.clone().json()) as {
-      error?: { code?: string; slice_key?: unknown };
+      error?: { code?: string; slice_key?: unknown; slice_key_header?: unknown };
     };
     return body.error?.code === WRONG_REPLICA_CODE ? body.error : null;
   } catch {
@@ -684,6 +686,17 @@ async function _isWrongReplica(res: Response): Promise<boolean> {
 async function _wrongReplicaResendKey(res: Response): Promise<string | null> {
   const sliceKey = (await _wrongReplicaError(res))?.slice_key;
   return typeof sliceKey === "string" && sliceKey !== "" ? sliceKey : null;
+}
+
+/** A role start discovers placement server-side; ordinary project requests remain hostless. */
+function isFactoryRoleStart(url: string, init: RequestInit): boolean {
+  if (init.method?.toUpperCase() !== "POST" || init.body != null) return false;
+  try {
+    const path = stripBasePath(new URL(url, window.location.href).pathname);
+    return /^\/v1\/projects\/[^/]+\/identities\/[^/]+\/session$/.test(path);
+  } catch {
+    return false;
+  }
 }
 
 /** A request through `authenticatedFetch`, with an optional upload-progress listener. */
@@ -786,6 +799,35 @@ async function fetchWithIdentity(
     },
     { unkeyed, onUploadProgress },
   );
+
+  // Discovery may first name a host key, then a legacy tunnel's keyless replica.
+  if (retryRouting && !callerKeyed && isHostRoutingEnabled() && isFactoryRoleStart(url, init)) {
+    const attemptedKeys = new Set<string | null>([headers.get(SLICE_KEY_HEADER)]);
+    const retryRoleStart = async (): Promise<boolean> => {
+      const remedy = await _wrongReplicaError(res);
+      if (
+        remedy?.slice_key_header !== SLICE_KEY_HEADER ||
+        !(
+          remedy.slice_key === null ||
+          (typeof remedy.slice_key === "string" && remedy.slice_key !== "")
+        ) ||
+        attemptedKeys.has(remedy.slice_key)
+      ) {
+        return false;
+      }
+      init.signal?.throwIfAborted();
+      attemptedKeys.add(remedy.slice_key);
+      const roleHeaders = new Headers(headers);
+      if (remedy.slice_key === null) roleHeaders.delete(SLICE_KEY_HEADER);
+      else roleHeaders.set(SLICE_KEY_HEADER, remedy.slice_key);
+      res = await retryAttempt(
+        { ...init, headers: roleHeaders, cache: "no-store" },
+        { unkeyed: remedy.slice_key === null },
+      );
+      return true;
+    };
+    if (await retryRoleStart()) await retryRoleStart();
+  }
 
   // After a host switch this page can still key a session by its old host, which
   // neither that key nor the default replica reaches; follow the host the refusal

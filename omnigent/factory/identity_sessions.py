@@ -24,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from omnigent.db.account_authority import current_account_user, target_account_scope
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Agent, Conversation
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
 from omnigent.factory.identity_store import (
@@ -34,6 +34,7 @@ from omnigent.factory.identity_store import (
     identity_key,
 )
 from omnigent.factory.module import gate
+from omnigent.factory.project_settings import auto_start_roles, factory_settings
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
@@ -46,19 +47,30 @@ from omnigent.planes.api import (
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
 )
 from omnigent.telemetry.surface import resolve_session_surface
 from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_LABEL,
     browser_agent_tools_creation_labels,
 )
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import (
+    CLOSED_LABEL_KEY,
+    is_session_closed,
+)
 
 _logger = logging.getLogger(__name__)
 
 _ID_MAX_CHARS = 64
 _ROLE_START_WAIT = 40.0
+ROLE_LIFECYCLE_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    ARCHIVED_AT_LABEL_KEY,
+    CLOSED_LABEL_KEY,
+)
 
 
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
@@ -91,11 +103,17 @@ async def _ready_role_session(
         )
 
     try:
-        selected = await factory.wait_identity_session_ready(started.session_id)
+        selected = await factory.wait_identity_session_ready(
+            started.session_id, label_keys=ROLE_LIFECYCLE_LABEL_KEYS
+        )
     except OmnigentError as exc:
         if exc.code == ErrorCode.CONFLICT:
             selected = (
-                await asyncio.to_thread(factory._sessions.get_conversation, started.session_id)
+                await asyncio.to_thread(
+                    factory._sessions.get_conversation,
+                    started.session_id,
+                    label_keys=ROLE_LIFECYCLE_LABEL_KEYS,
+                )
                 if factory._sessions is not None
                 else None
             )
@@ -122,6 +140,8 @@ async def _adopt_role_session(
     identity_id: str,
     expected: str | None,
     started: RoleSessionReply,
+    *,
+    automatic: bool = False,
 ) -> RoleSessionReply:
     async def discard_candidate() -> None:
         if not started.joined:
@@ -142,6 +162,7 @@ async def _adopt_role_session(
             identity_id,
             started.session_id,
             expected=expected,
+            require_auto_start=automatic,
         )
         if not bound:
             current = await asyncio.to_thread(
@@ -154,9 +175,10 @@ async def _adopt_role_session(
                     identity_id,
                     started.session_id,
                     expected=None,
+                    require_auto_start=automatic,
                 )
     except OmnigentError as exc:
-        if exc.code in {ErrorCode.UNAUTHORIZED, ErrorCode.CONFLICT}:
+        if automatic or exc.code in {ErrorCode.UNAUTHORIZED, ErrorCode.CONFLICT}:
             await discard_candidate()
         raise
     if not bound:
@@ -169,11 +191,50 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
-def default_project_agent(request: Request, factory: FactoryRuntime) -> Agent | None:
-    """Choose the first registered native agent allowed by the server."""
+def unplaced_native_role_session(factory: FactoryRuntime, session: Conversation) -> bool:
+    """Recognize stranded built-in templates without changing intentional SDK sessions."""
+    if session.host_id is not None or session.runner_id is not None or not session.agent_id:
+        return False
+    agent = factory.agent_store.get(session.agent_id) if factory.agent_store else None
+    return bool(
+        agent
+        and agent.operator_authored
+        and agent.name in {native.agent_name for native in NATIVE_CODING_AGENTS}
+    )
+
+
+def role_host_id(project: Any, identity: ProjectIdentity) -> str | None:
+    """Use only the host saved in the role or project settings."""
+    saved = identity.session_overrides.get("host_id") or project.config.get("host_id")
+    if saved == "__sandbox__":
+        return None
+    return saved
+
+
+def default_project_agent(
+    request: Request, factory: FactoryRuntime, host_id: str | None
+) -> Agent | None:
+    """Choose the first registered native agent the selected host can run."""
+    registry = request.app.state.host_registry
+    host = registry.get(host_id) if host_id else None
+    stored = (
+        request.app.state.host_store.get_host(host_id)
+        if host_id and host is None and request.app.state.host_store
+        else None
+    )
+    readiness = (
+        (host.hello.configured_harnesses or {})
+        if host
+        else (stored.configured_harnesses or {})
+        if stored
+        else {}
+    )
     suppressed = getattr(request.app.state, "suppressed_agent_names", ())
     for native in NATIVE_CODING_AGENTS:
         if native.agent_name in suppressed:
+            continue
+        ready = readiness.get(native.harness)
+        if ready is not None and ready not in (True, "cli-unresponsive"):
             continue
         agent = factory.agent_store.get_by_name(native.agent_name) if factory.agent_store else None
         if agent is not None and agent.operator_authored:
@@ -186,6 +247,9 @@ async def start_identity_session(
     factory: FactoryRuntime,
     caller: FactoryCaller,
     identity_id: str,
+    *,
+    automatic: bool = False,
+    required_host_id: str | None = None,
 ) -> dict[str, Any]:
     manager_start = (
         not caller.is_owner
@@ -218,6 +282,8 @@ async def start_identity_session(
             identity_id,
             started_by=caller.user_id if manager_start else None,
             starter_authority=starter_authority,
+            automatic=automatic,
+            required_host_id=required_host_id,
         )
 
 
@@ -229,6 +295,8 @@ async def _start_identity_session(
     *,
     started_by: str | None = None,
     starter_authority: RoleSessionAuthority | None = None,
+    automatic: bool = False,
+    required_host_id: str | None = None,
 ) -> dict[str, Any]:
     """Resume the identity's live session, or start one.
 
@@ -277,10 +345,161 @@ async def _start_identity_session(
         )
         # Legacy public creates and continuations share pending-start cleanup.
         # Finish it outside the role lock because it may write the session store.
-        factory.live_identity_session(project, identity)
+        factory.live_identity_session(project, identity, label_keys=ROLE_LIFECYCLE_LABEL_KEYS)
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
+    if automatic:
+        if snapshot.id not in auto_start_roles(factory_settings(project.config)):
+            raise OmnigentError(
+                "Start this role once before enabling automatic recovery", code=ErrorCode.FORBIDDEN
+            )
+
+    def join_live(identity: ProjectIdentity) -> RoleSessionReply | None:
+        factory.check_identity_start(
+            project,
+            identity,
+            source_session_id=caller.source_session_id,
+            from_agent=caller.source_session_id is not None,
+        )
+        session = (
+            factory._sessions.get_conversation(
+                identity.active_session_id, label_keys=ROLE_LIFECYCLE_LABEL_KEYS
+            )
+            if factory._sessions is not None and identity.active_session_id
+            else None
+        )
+        if (
+            session is not None
+            and not session.archived
+            and not is_session_closed(session.labels, session.title)
+            and session.project_id == project.id
+            and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
+            and (
+                isinstance(request.app.state.role_sessions, HttpRoleSessions)
+                or not unplaced_native_role_session(factory, session)
+            )
+        ):
+            return RoleSessionReply(session_id=session.id, joined=True)
+        return None
+
+    async def ready_joined_role(started: RoleSessionReply) -> RoleSessionReply:
+        from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+
+        ready = await _ready_role_session(factory, project.id, snapshot.id, started)
+        if (
+            not isinstance(request.app.state.role_sessions, HttpRoleSessions)
+            and factory._sessions is not None
+        ):
+            session = await asyncio.to_thread(
+                factory._sessions.get_conversation,
+                ready.session_id,
+                label_keys=(*ROLE_LIFECYCLE_LABEL_KEYS, REQUESTED_HOST_ID_LABEL_KEY),
+            )
+            if session is not None and session.host_id is not None:
+                connected = (
+                    request.app.state.tunnel_registry.get(session.runner_id)
+                    if session.runner_id is not None
+                    else None
+                )
+                if connected is None:
+                    # Recovery needs the saved repository and MCP-selection labels.
+                    session = await asyncio.to_thread(
+                        factory._sessions.get_conversation, ready.session_id
+                    )
+                    if session is not None and session.host_id is not None:
+                        from omnigent.planes.inprocess import ensure_role_session_runner
+
+                        await ensure_role_session_runner(
+                            request, session, factory._sessions, snapshot.name
+                        )
+        return ready
+
+    joined = (
+        await asyncio.to_thread(
+            factory.identities.prepare_session_start, project.id, identity_id, join_live
+        )
+        if snapshot.active_session_id
+        else None
+    )
+    if not automatic and (started_by or caller.user_id) == project.user_id:
+        authorized = await asyncio.to_thread(
+            factory.settings.set_role_auto_start,
+            project.id,
+            snapshot.id,
+            actor_user_id=caller.user_id,
+            actor_level=caller.level,
+            source_session_id=caller.source_session_id,
+            allowed=True,
+            skip_if_full=True,
+        )
+        if authorized is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        project = authorized
+        if snapshot.id in auto_start_roles(factory_settings(project.config)):
+            factory.wake_role_sessions(project.id, reset=True, identity_id=snapshot.id)
+        else:
+            _logger.warning(
+                "Automatic recovery was not enabled for role %s in project %s: settings are full",
+                snapshot.id,
+                project.id,
+            )
+    if joined is not None:
+        await require_starter_access()
+        ready = await ready_joined_role(joined)
+        return {
+            "object": "project.identity.session",
+            "identity_id": api_identity_id(snapshot.id),
+            "session_id": ready.session_id,
+            "created": False,
+        }
+
+    saved_host = snapshot.session_overrides.get("host_id") or project.config.get("host_id")
+    host_id = role_host_id(project, snapshot)
+    if host_id is not None and request.app.state.host_store is not None:
+        # Ownership precedes every readiness read, without imposing replica placement here.
+        from omnigent.server.routes._host_launch import resolve_host_owner
+
+        await asyncio.to_thread(
+            resolve_host_owner,
+            user_id=caller.user_id,
+            host_id=host_id,
+            host_store=request.app.state.host_store,
+        )
+    if required_host_id is not None and (
+        host_id != required_host_id or request.app.state.host_registry.get(host_id) is None
+    ):
+        raise WrongReplicaError(
+            "The role host changed; retry on its owning replica", host_id=required_host_id
+        )
+
+    existing = (
+        await asyncio.to_thread(
+            factory._sessions.get_conversation,
+            snapshot.active_session_id,
+            label_keys=ROLE_LIFECYCLE_LABEL_KEYS,
+        )
+        if factory._sessions is not None and snapshot.active_session_id
+        else None
+    )
+    retained_template = None
+    if (
+        host_id is not None
+        and existing is not None
+        and not existing.archived
+        and existing.project_id == project.id
+        and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
+        and await asyncio.to_thread(unplaced_native_role_session, factory, existing)
+    ):
+        retained_template = existing
+
+    def replaces_template(session: Conversation) -> bool:
+        return (
+            retained_template is not None
+            and session.id == retained_template.id
+            and session.host_id is None
+            and session.runner_id is None
+        )
 
     def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
         start, agent = factory.identity_session_settings(
@@ -299,16 +518,11 @@ async def _start_identity_session(
                     f"Choose an agent for the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
                 )
-            saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
             sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
             hosts = request.app.state.host_store
-            if saved_host and not sandbox and hosts is not None:
-                from omnigent.server.routes._host_launch import resolve_host_owner
-
-                resolve_host_owner(user_id=caller.user_id, host_id=saved_host, host_store=hosts)
             online = (
-                hosts.is_online(saved_host)
-                if hosts is not None and saved_host and not sandbox
+                hosts.is_online(host_id)
+                if hosts is not None and host_id and not sandbox
                 else hosts.owner_may_have_online_host(project.user_id or RESERVED_USER_LOCAL)
                 if hosts is not None and not sandbox
                 else False
@@ -318,7 +532,7 @@ async def _start_identity_session(
                     f"Connect a host to start the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
                 )
-            agent = default_project_agent(request, factory)
+            agent = default_project_agent(request, factory, host_id)
             if agent is None:
                 raise OmnigentError(
                     f"Choose an agent for the {identity.name}",
@@ -333,7 +547,9 @@ async def _start_identity_session(
 
     def resolve_settings() -> tuple[IdentityStart, Agent | None] | None:
         existing = (
-            factory._sessions.get_conversation(snapshot.active_session_id)
+            factory._sessions.get_conversation(
+                snapshot.active_session_id, label_keys=ROLE_LIFECYCLE_LABEL_KEYS
+            )
             if factory._sessions is not None and snapshot.active_session_id is not None
             else None
         )
@@ -343,6 +559,7 @@ async def _start_identity_session(
             and not is_session_closed(existing.labels, existing.title)
             and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
+            and not replaces_template(existing)
         ):
             return None
         settings = settings_for(snapshot)
@@ -368,7 +585,9 @@ async def _start_identity_session(
             from_agent=caller.source_session_id is not None,
         )
         existing = (
-            factory._sessions.get_conversation(identity.active_session_id)
+            factory._sessions.get_conversation(
+                identity.active_session_id, label_keys=ROLE_LIFECYCLE_LABEL_KEYS
+            )
             if factory._sessions is not None and identity.active_session_id is not None
             else None
         )
@@ -378,6 +597,7 @@ async def _start_identity_session(
             and not is_session_closed(existing.labels, existing.title)
             and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
+            and not replaces_template(existing)
         ):
             return identity.active_session_id, RoleSessionReply(
                 session_id=existing.id, joined=True
@@ -427,6 +647,8 @@ async def _start_identity_session(
             title=identity.name,
             fields=fields,
             identity_source=caller.source_session_id,
+            automatic=automatic,
+            expected_session_id=expected if automatic else None,
             authority=RoleSessionAuthority.capture(),
             client_surface=client_surface,
             browser_agent_tools=browser_labels.get(BROWSER_AGENT_TOOLS_LABEL),
@@ -439,24 +661,34 @@ async def _start_identity_session(
     )
     if isinstance(create_request, RoleSessionReply):
         await require_starter_access()
-        started = await _ready_role_session(factory, project.id, snapshot.id, create_request)
-        if (
-            not isinstance(request.app.state.role_sessions, HttpRoleSessions)
-            and factory._sessions is not None
-        ):
-            session = await asyncio.to_thread(
-                factory._sessions.get_conversation, started.session_id
-            )
-            if session is not None and session.host_id is not None:
-                from omnigent.planes.inprocess import ensure_role_session_runner
-
-                await ensure_role_session_runner(
-                    request, session, factory._sessions, snapshot.name
-                )
+        started = await ready_joined_role(create_request)
     else:
         await require_starter_access()
         role_sessions = request.app.state.role_sessions
         pending = asyncio.create_task(role_sessions.create(create_request))
+
+        async def adopt_created_role(ready: RoleSessionReply) -> RoleSessionReply:
+            adopted = await _adopt_role_session(
+                factory,
+                role_sessions,
+                project.id,
+                snapshot.id,
+                expected,
+                ready,
+                automatic=automatic,
+            )
+            if retained_template is not None and adopted.session_id != retained_template.id:
+                archived = await request.app.state.session_archive(
+                    request,
+                    caller.user_id,
+                    retained_template.id,
+                    expected_runner=retained_template,
+                )
+                if not archived:
+                    raise OmnigentError(
+                        "The role's runner changed; retry", code=ErrorCode.CONFLICT
+                    )
+            return adopted
 
         async def finish_pending() -> None:
             remote = isinstance(role_sessions, HttpRoleSessions)
@@ -465,7 +697,7 @@ async def _start_identity_session(
                     ready = await pending
                     break
                 except OmnigentError as exc:
-                    if not remote or exc.code != ErrorCode.RUNNER_UNAVAILABLE:
+                    if automatic or not remote or exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                         raise
                     # Retry only this key; an HTTP reply can no longer prove private creation.
                     await asyncio.sleep(1)
@@ -475,11 +707,9 @@ async def _start_identity_session(
                     except OmnigentError as retry:
                         if retry.code != ErrorCode.RUNNER_UNAVAILABLE:
                             raise
-            if remote:
+            if remote and not automatic:
                 ready = ready.model_copy(update={"joined": True})
-            await _adopt_role_session(
-                factory, role_sessions, project.id, snapshot.id, expected, ready
-            )
+            await adopt_created_role(ready)
 
         try:
             async with asyncio.timeout(
@@ -510,9 +740,7 @@ async def _start_identity_session(
                 "The role session is still starting; retry the request",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
-        started = await _adopt_role_session(
-            factory, role_sessions, project.id, snapshot.id, expected, started
-        )
+        started = await adopt_created_role(started)
     return {
         "object": "project.identity.session",
         "identity_id": api_identity_id(snapshot.id),
@@ -583,22 +811,29 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
             if identity.active_session_id
             else None
         )
+        if not caller.is_owner:
+            level = await asyncio.to_thread(factory.project_level, caller.project, caller.user_id)
+            if level is None or level < LEVEL_MANAGE:
+                raise OmnigentError(
+                    "Only the project owner or a Manager can stop the Lead in person",
+                    code=ErrorCode.FORBIDDEN,
+                )
         stopped = False
+        if session is None:
+            await asyncio.to_thread(
+                factory.forget_auto_start,
+                caller.project,
+                identity.id,
+                actor_user_id=caller.user_id,
+                actor_level=caller.level,
+                expected_session_id=identity.active_session_id,
+            )
         if session is not None:
             if (
                 session.project_id != caller.project.id
                 or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
             ):
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
-            if not caller.is_owner:
-                level = await asyncio.to_thread(
-                    factory.project_level, caller.project, caller.user_id
-                )
-                if level is None or level < LEVEL_MANAGE:
-                    raise OmnigentError(
-                        "Only the project owner or a Manager can stop the Lead in person",
-                        code=ErrorCode.FORBIDDEN,
-                    )
             actor = RoleSessionAuthority.capture()
             with ExitStack() as stack:
                 if actor is not None and not caller.is_owner:
@@ -616,6 +851,7 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                     expected_runner=session,
                     expected_identity=(caller.project.id, identity.id),
                     stopped_by=caller.user_id if not caller.is_owner else None,
+                    pause_auto_start=True,
                 )
             if not stopped:
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)

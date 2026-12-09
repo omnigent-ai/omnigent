@@ -6482,30 +6482,121 @@ class SqlAlchemyConversationStore(ConversationStore):
             statuses.append((session_id, decoded))
         return statuses
 
-    def get_runner_host_ids(self, runner_id: str) -> list[str]:
-        """Resolve legacy runner-only clients through the existing runner index."""
-        # One statement keeps a consistent snapshot during concurrent runner rotation.
-        # Discovery has its own safety budget; mutation source lookups stay smaller.
-        with self._session("resolve_runner_host") as session:
-            rows = (
-                session.execute(
-                    select(SqlConversationMetadata.host_id)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.runner_id == runner_id,
+    def get_runner_host_ids(self, runner_id: str, *, include_inherited: bool = False) -> list[str]:
+        """Resolve direct and inherited hosts through a bounded runner-index scan."""
+        if not include_inherited:
+            with self._session("resolve_runner_host") as session:
+                direct_rows = (
+                    session.execute(
+                        select(SqlConversationMetadata.host_id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.runner_id == runner_id,
+                        )
+                        .order_by(SqlConversationMetadata.id)
+                        .limit(_RUNNER_HOST_LOOKUP_LIMIT + 1)
                     )
-                    .order_by(SqlConversationMetadata.id)
-                    .limit(_RUNNER_HOST_LOOKUP_LIMIT + 1)
+                    .scalars()
+                    .all()
                 )
-                .scalars()
-                .all()
-            )
-        host_ids = sorted({host_id for host_id in rows if host_id is not None})
+            direct_hosts = sorted({host_id for host_id in direct_rows if host_id is not None})
+            if len(direct_hosts) > 1:
+                return direct_hosts[:2]
+            if len(direct_rows) > _RUNNER_HOST_LOOKUP_LIMIT:
+                raise ValueError(
+                    "Runner host lookup exceeds the safety limit; launch a new runner"
+                )
+            return direct_hosts
+        from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
+
+        with self._session("resolve_runner_host") as session:
+            rows = session.execute(
+                select(
+                    SqlConversationMetadata.id,
+                    SqlConversationMetadata.host_id,
+                    SqlConversationMetadata.kind,
+                )
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.runner_id == runner_id,
+                )
+                .order_by(SqlConversationMetadata.id)
+                .limit(_RUNNER_HOST_LOOKUP_LIMIT + 1)
+            ).all()
+        host_ids = sorted({host_id for _, host_id, _ in rows if host_id is not None})
         if len(host_ids) > 1:
             return host_ids[:2]
         if len(rows) > _RUNNER_HOST_LOOKUP_LIMIT:
             raise ValueError("Runner host lookup exceeds the safety limit; launch a new runner")
-        return host_ids
+
+        remaining_reads = 17
+        inherited_cache: dict[str, Conversation | None] = {}
+        bindings = {conversation_id: (host_id, kind) for conversation_id, host_id, kind in rows}
+        if any(
+            host_id is None and kind == encode_conversation_kind("sub_agent")
+            for _, host_id, kind in rows
+        ):
+            with self._conv_session("resolve_runner_parent_links") as session:
+                parent_rows = session.execute(
+                    select(
+                        SqlConversation.id,
+                        SqlConversation.created_at,
+                        SqlConversation.updated_at,
+                        SqlConversation.parent_conversation_id,
+                        SqlConversation.root_conversation_id,
+                    ).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(bindings),
+                    )
+                ).all()
+            for conversation_id, created_at, updated_at, parent_id, root_id in parent_rows:
+                host_id, kind = bindings[conversation_id]
+                if host_id is not None or kind == encode_conversation_kind("sub_agent"):
+                    inherited_cache[conversation_id] = Conversation(
+                        id=conversation_id,
+                        created_at=created_at,
+                        updated_at=updated_at,
+                        root_conversation_id=root_id,
+                        parent_conversation_id=parent_id,
+                        kind="sub_agent" if parent_id is not None else "default",
+                        runner_id=runner_id,
+                        host_id=host_id,
+                    )
+
+        def read_stored_conversation(conversation_id: str) -> Conversation | None:
+            nonlocal remaining_reads
+            if conversation_id in inherited_cache:
+                return inherited_cache[conversation_id]
+            if remaining_reads == 0:
+                raise ValueError("Runner inherited-host lookup exceeds its shared read budget")
+            remaining_reads -= 1
+            # Metadata and ancestor pointers use storage IDs, even in public-ID adapters.
+            inherited_cache[conversation_id] = SqlAlchemyConversationStore.get_conversation(
+                self, conversation_id, label_keys=ROUTING_LABEL_KEYS
+            )
+            return inherited_cache[conversation_id]
+
+        effective_hosts = set(host_ids)
+        for conversation_id, host_id, kind in rows:
+            # Only children can inherit a host from a different runner. Side chats
+            # share a runner, so its direct bindings are already in this snapshot.
+            if host_id is not None or kind != encode_conversation_kind("sub_agent"):
+                continue
+            conv = read_stored_conversation(conversation_id)
+            if conv is None or conv.runner_id != runner_id:
+                continue
+            owner = routing_host_session(
+                conv,
+                self,
+                max_ancestor_reads=16,
+                label_keys=ROUTING_LABEL_KEYS,
+                read_conversation=read_stored_conversation,
+            )
+            if owner is not None and owner.host_id is not None:
+                effective_hosts.add(owner.host_id)
+                if len(effective_hosts) > 1:
+                    return sorted(effective_hosts)[:2]
+        return sorted(effective_hosts)
 
     def touch_profile_runner_liveness(self, runner_id: str, now: int) -> None:
         def write(session: Session) -> None:
@@ -6861,6 +6952,18 @@ class SqlAlchemyConversationStore(ConversationStore):
         after: str | None = None,
         label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
+        return self.page_conversations_by_runner_id(
+            runner_id, limit=limit, after=after, label_keys=label_keys
+        ).data
+
+    def page_conversations_by_runner_id(
+        self,
+        runner_id: str,
+        *,
+        limit: int | None,
+        after: str | None = None,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> PagedList[Conversation]:
         """
         Return the conversations bound to the given ``runner_id``.
 
@@ -6870,7 +6973,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
         :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
-        :returns: List of :class:`Conversation` entities.
+        :returns: Hydrated conversations with continuation from the scanned metadata.
         """
         query = select(SqlConversationMetadata).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -6883,7 +6986,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_conversations_by_runner_id") as session:
             meta_rows = session.execute(query).scalars().all()
         if not meta_rows:
-            return []
+            return PagedList()
         conv_ids = [m.id for m in meta_rows]
         meta_by_id = {m.id: m for m in meta_rows}
         with self._conv_session("list_conversations_by_runner_id") as ap_sess:
@@ -6907,10 +7010,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         if limit is not None:
             position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
             ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
-        return [
-            _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
-            for r in ap_rows
-        ]
+        return PagedList(
+            data=[
+                _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
+                for r in ap_rows
+            ],
+            first_id=conv_ids[0],
+            last_id=conv_ids[-1],
+            has_more=limit is not None and len(meta_rows) == limit,
+        )
 
     def set_host_id(
         self,

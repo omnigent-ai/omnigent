@@ -442,11 +442,19 @@ def identity_ids(session: Session, project_id: str) -> list[str]:
 
 def _forget_identity(session: Session, project: SqlProject, identity_id: str) -> None:
     """Drop the Factory settings that name a deleted identity."""
+    from omnigent.factory.project_settings import AUTO_START_ROLES_SETTING, auto_start_roles
+
     config = decode_config(project.config)
     settings = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(settings, dict):
         return
     normalized = normalize_extra_reviewers(session, project.id, settings)
+    if AUTO_START_ROLES_SETTING in settings:
+        present = set(identity_ids(session, project.id)) - {identity_id}
+        grants = sorted(auto_start_roles(settings) & present)
+        if settings[AUTO_START_ROLES_SETTING] != grants:
+            settings[AUTO_START_ROLES_SETTING] = grants
+            normalized = True
     retired = retired_identities(settings)
     named = retired.pop(identity_id, None) is not None
     if named and retired:
@@ -778,6 +786,24 @@ class SqlAlchemyProjectIdentityStore:
         )
         return {active: name for (_, active), name in zip(rows, names, strict=True)}
 
+    def next_project(self, after: tuple[int, str] | None = None) -> tuple[int, str] | None:
+        """Seek one identity-bearing project across workspaces using the primary key."""
+        stmt = select(SqlProjectIdentity.workspace_id, SqlProjectIdentity.project_id)
+        if after is not None:
+            stmt = stmt.where(
+                keyset_after(
+                    self._engine.dialect.name,
+                    (SqlProjectIdentity.workspace_id, SqlProjectIdentity.project_id),
+                    after,
+                )
+            )
+        stmt = stmt.order_by(
+            SqlProjectIdentity.workspace_id, SqlProjectIdentity.project_id, SqlProjectIdentity.id
+        ).limit(1)
+        with self._session("discover_role_project") as session:
+            row = session.execute(stmt).first()
+            return (row[0], row[1]) if row is not None else None
+
     def list_identities(
         self, project_id: str, *, after: str | None = None, limit: int = 50
     ) -> Page[ProjectIdentity]:
@@ -977,6 +1003,7 @@ class SqlAlchemyProjectIdentityStore:
         session_id: str | None,
         *,
         expected: object = _ANY_SESSION,
+        require_auto_start: bool = False,
     ) -> bool:
         """Record the session now working as the identity (``None`` clears it).
 
@@ -1000,6 +1027,21 @@ class SqlAlchemyProjectIdentityStore:
 
         def write(session: Session) -> bool:
             require_active_account(session, None)
+            if require_auto_start:
+                from omnigent.factory.file_lifecycle import FILES_DELETING
+                from omnigent.factory.project_settings import auto_start_roles
+
+                project = _locked_project(session, key[1])
+                settings = decode_config(project.config).get(FACTORY_CONFIG_KEY, {})
+                if (
+                    settings.get("enabled") is not True
+                    or settings.get(FILES_DELETING)
+                    or key[2] not in auto_start_roles(settings)
+                    or key[2] in retired_identities(settings)
+                ):
+                    raise OmnigentError(
+                        "Automatic role start is no longer authorized", code=ErrorCode.FORBIDDEN
+                    )
             row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
             if row is None:
                 return False

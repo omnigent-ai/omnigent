@@ -408,15 +408,27 @@ async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
     assert failed and "not found" in output.lower(), output
 
 
+@pytest.mark.parametrize("remote_host", [False, True])
 async def test_the_identity_start_tool_works_like_its_route(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    remote_host: bool,
 ) -> None:
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     agent = _agent_in(db_uri, project_id)
     session_id, _token = _session_of(agent)
+    if remote_host:
+        from omnigent.server.routes import _host_launch
+        from omnigent.stores.host_store import HostStore
+        from tests.server.routes.test_factory_identity_sessions import _online_host
+
+        app = client._transport.app
+        _online_host(app, monkeypatch)
+        HostStore(db_uri).upsert_on_connect(uuid.uuid4().hex, "aaa-remote", ALICE)
+        monkeypatch.setattr(_host_launch, "_host_sharded", True)
     # It takes the identity alone: no placement, tools, plan, code or sub-agent.
     for steering in ({"workspace": "/work/agent"}, {"model_override": "m1"}, {"git": {}}):
         failed, output = await _call(

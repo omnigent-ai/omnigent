@@ -138,6 +138,7 @@ export function IdentitySessionSettings({
   owner,
   canEdit,
   className,
+  onAgentReady,
 }: {
   projectId: string;
   overrides: SessionOverrides;
@@ -149,6 +150,7 @@ export function IdentitySessionSettings({
   owner: boolean;
   canEdit: boolean;
   className?: string;
+  onAgentReady?: (picker: HTMLButtonElement) => void;
 }) {
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
@@ -211,6 +213,7 @@ export function IdentitySessionSettings({
         )}
       {owner && (
         <OwnerSettings
+          onAgentReady={onAgentReady}
           projectId={projectId}
           overrides={overrides}
           agentId={agentId}
@@ -259,12 +262,14 @@ function SettingSelect({
   disabled,
   onChange,
   options,
+  onReady,
 }: {
   label: string;
   value: string;
   disabled: boolean;
   onChange: (value: string) => void;
   options: { value: string; label: string; icon?: ReactNode }[];
+  onReady?: (picker: HTMLButtonElement) => void;
 }) {
   return (
     <label className="flex flex-col gap-1">
@@ -274,7 +279,13 @@ function SettingSelect({
         disabled={disabled}
         onValueChange={(next) => onChange(next === INHERIT ? "" : next)}
       >
-        <SelectTrigger aria-label={label} className="w-full">
+        <SelectTrigger
+          aria-label={label}
+          className="w-full"
+          ref={(picker) => {
+            if (picker && !disabled) onReady?.(picker);
+          }}
+        >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -325,6 +336,7 @@ function OwnerSettings({
   onAgentChange,
   agentSelectionSupported,
   canEdit,
+  onAgentReady,
 }: {
   projectId: string;
   overrides: SessionOverrides;
@@ -333,6 +345,7 @@ function OwnerSettings({
   onAgentChange: (next: string | null) => void;
   agentSelectionSupported: boolean;
   canEdit: boolean;
+  onAgentReady?: (picker: HTMLButtonElement) => void;
 }) {
   const project = useProjectConfig(projectId);
   const projectConfig = project.data;
@@ -406,6 +419,7 @@ function OwnerSettings({
       <div className="grid gap-3 sm:grid-cols-2">
         <SettingSelect
           label="Agent"
+          onReady={onAgentReady}
           value={ownAgent}
           disabled={!canEdit || !resolved || !agentSelectionSupported}
           onChange={chooseAgent}

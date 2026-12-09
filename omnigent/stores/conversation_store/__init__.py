@@ -2377,8 +2377,12 @@ class ConversationStore(ABC):
         """Check the session's existing host affinity."""
         raise NotImplementedError
 
-    def get_runner_host_ids(self, runner_id: str) -> list[str]:
-        """Find up to two hosts in one bounded snapshot of the existing runner index."""
+    def get_runner_host_ids(self, runner_id: str, *, include_inherited: bool = False) -> list[str]:
+        """Find up to two hosts through the runner index.
+
+        The default reads direct bindings in one query. Gated callers may opt
+        into parent inheritance with a shared read budget.
+        """
         raise NotImplementedError
 
     def touch_profile_runner_liveness(self, runner_id: str, now: int) -> None:
@@ -2572,6 +2576,15 @@ class ConversationStore(ABC):
             ``runner_id`` matching the given value.
         """
         ...
+
+    @abstractmethod
+    def page_conversations_by_runner_id(
+        self,
+        runner_id: str,
+        *,
+        limit: int,
+        after: str | None = None,
+    ) -> PagedList[Conversation]: ...
 
     @abstractmethod
     def set_host_id(

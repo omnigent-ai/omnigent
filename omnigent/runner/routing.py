@@ -10,6 +10,7 @@ tunnel.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -114,11 +115,14 @@ def routing_host_session(
     *,
     max_ancestor_reads: int = 16,
     label_keys: tuple[str, ...] | None = None,
+    read_conversation: Callable[[str], Conversation | None] | None = None,
 ) -> Conversation | None:
     """Return the session owning the routing host and its workspace together.
 
     :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
         Pass :data:`ROUTING_LABEL_KEYS` when only the host and workspace are needed.
+    :param read_conversation: Optional reader using the same identifier format as
+        ``conv``. The caller supplies its label projection.
     """
     if conv.host_id is not None:
         return conv
@@ -148,7 +152,11 @@ def routing_host_session(
             break
         reads += 1
         visited.add(ancestor_id)
-        ancestor = _read_conversation(conversation_store, ancestor_id, label_keys)
+        ancestor = (
+            read_conversation(ancestor_id)
+            if read_conversation is not None
+            else _read_conversation(conversation_store, ancestor_id, label_keys)
+        )
         if ancestor is None:
             break
         if (
@@ -165,7 +173,11 @@ def routing_host_session(
     if root_id is not None and root_id not in visited:
         if reads >= max_ancestor_reads:
             return None
-        root = _read_conversation(conversation_store, root_id, label_keys)
+        root = (
+            read_conversation(root_id)
+            if read_conversation is not None
+            else _read_conversation(conversation_store, root_id, label_keys)
+        )
         if root is not None:
             return root if root.host_id is not None else None
     return None

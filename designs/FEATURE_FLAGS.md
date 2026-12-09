@@ -96,6 +96,54 @@ for Claude working-status acceptance and kill-switch verification.
 
 ## Rollout and rollback
 
+Factory role recovery uses the existing `factory` flag (default off). Its shared
+background gate stops recovery, retries and launches before database work when
+disabled. A normal notification tick runs every 30 seconds (5 seconds during
+digest batching), and explicit availability changes can wake it sooner. Each
+pass considers one project, up to 20 roles and at most two starts. With Factory
+on, each project-discovery step uses one indexed query; host-connect owner
+discovery can also read one project page before that step.
+Reconciling a project adds the project, Lead and team-page reads, plus up to three
+lifecycle SELECTs per bound role (60 for 20 roles) and agent reads for stranded
+native templates. Each start also runs the existing launch validation and writes;
+the whole pass does not have a fixed 5–6-query cost. Role lifecycle reads project
+only their finite label set; a relaunch reads one selected session's complete
+launch configuration. With the background gate off, the pass makes no queries.
+
+Automatic HTTP starts send one create request and let the receiver settle it;
+detached completion never retries. A later keeper pass owns retry and backoff
+and checks the live gate again. The authenticated receiver also checks its live
+background gate before accepting an automatic start, then reuses the transactional
+grant check and archives an unadopted private candidate through the runner compare-
+and-set path if authorization was revoked. A shared candidate remains protected.
+Receiver adoption and the sender's compatibility recheck each use the existing
+grant/binding transaction and readiness reads, only for an actual start.
+The internal automatic-start and expected-binding fields cannot be supplied by
+the public Start route. Older receivers ignore them and retain their existing
+behavior; older senders omit them, so new receivers treat those starts as ordinary.
+
+Runner-exit authentication uses the live Factory background gate before its added
+host lookup and ancestry work, preserving embedded owner-scoped deployments.
+Ordinary runner host lookups retain the single indexed query. The opted-in lookup
+adds one bounded parent-pointer query and at most 17 external conversation reads
+shared across all children (three SELECTs each), with cached same-runner nodes and
+ancestors and a maximum inheritance depth of 16. Exhausting the budget rejects
+that report rather than trusting an incomplete binding. The subsequent exit
+callback resolves ancestry separately, with up to 17 external reads per affected
+session; its allowance is not shared with the ingress lookup. Factory-off
+statement-count tests cover the unchanged lookup
+and inactive recovery hooks. The Team dialog polls every five seconds only while
+a role is starting, stopping once the start settles; explicit Start also refreshes
+its identity query on success.
+
+Crash recovery acts only on authenticated runner-exit events observed by this
+server for the session's bound runner and host. Stored error labels are for
+display, never recovery authorization. Other replicas do not replace that session
+without an in-process crash marker. If the receiving replica restarts before
+acting, recovery waits for a manual restart or the next host-connect start.
+Session create, PATCH and native continuation copies retain their ordinary label
+behavior; there is no crash seal or new flag.
+
 Nested agents are enabled by default. Set `OMNIGENT_FEATURES=-sibling_sessions`
 to disable them. Both `features.sibling_sessions` and the `sibling_sessions`
 capability in `/v1/info` report the same value. Embedded deployments can pass a

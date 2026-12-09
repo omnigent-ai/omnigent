@@ -372,6 +372,7 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._role_finishers_closed = False
+        self.role_keepalive: Any = None
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)
             if register_session_delete_hook
@@ -395,6 +396,11 @@ class FactoryRuntime:
         _record_kept_role_session()
         _logger.warning("Role-start finisher unavailable for %s", key[-1])
         return False
+
+    def role_start_pending(self, project_id: str, identity_id: str) -> bool:
+        scope = (current_workspace_id(), project_id, identity_id)
+        with self._lock:
+            return any(key[:3] == scope for key in self._role_finishers)
 
     async def _finish_role_start(
         self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
@@ -420,10 +426,85 @@ class FactoryRuntime:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    def wake_role_sessions(
+        self, project_id: str | None = None, *, reset: bool = False, identity_id: str | None = None
+    ) -> None:
+        """Notify the session-plane reconciler without doing any discovery reads."""
+        if self.role_keepalive is not None:
+            self.role_keepalive.wake(project_id, reset=reset, identity_id=identity_id)
+
+    def role_owner_available(self, owner_id: str | None) -> None:
+        """Wake only this owner's role sessions after host or agent availability changes."""
+        if self.role_keepalive is not None:
+            self.role_keepalive.owner_available(owner_id)
+
+    def forget_auto_start(
+        self,
+        project: Project,
+        identity_id: str,
+        *,
+        actor_user_id: str | None,
+        actor_level: int | None = None,
+        expected_session_id: str | None = None,
+        archive_authorized: bool = False,
+    ) -> None:
+        """Pause a role until its owner next authorizes automatic starts."""
+        try:
+            self.settings.set_role_auto_start(
+                project.id,
+                identity_id,
+                actor_user_id=actor_user_id,
+                actor_level=actor_level,
+                allowed=False,
+                expected_session_id=expected_session_id,
+                archive_authorized=archive_authorized,
+            )
+        except OmnigentError:
+            raise
+        except Exception as exc:
+            raise OmnigentError(
+                "Could not pause automatic starts. Please retry archiving the session.",
+                code=ErrorCode.STORAGE_UNAVAILABLE,
+            ) from exc
+
+    def forget_auto_start_for_session(
+        self,
+        session: Conversation,
+        actor_user_id: str | None,
+        *,
+        archive_authorized: bool = False,
+    ) -> None:
+        """Pause a person's archive target only while it is the role's current binding."""
+        if not self.may_be_enabled() or not session.project_id:
+            return
+        identity_id = session.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        if not identity_id:
+            return
+        project = self.project(session.project_id)
+        if project is None or not self.project_active(project):
+            return
+        self.forget_auto_start(
+            project,
+            identity_id,
+            actor_user_id=actor_user_id,
+            actor_level=None
+            if archive_authorized
+            else self._access_provider.level(project, actor_user_id),
+            expected_session_id=session.id,
+            archive_authorized=archive_authorized,
+        )
+
+    def role_session_ended(self, session: Any, *, crashed: bool = False) -> None:
+        """Report a committed deletion/archive or an authoritative process exit."""
+        if self.role_keepalive is not None:
+            self.role_keepalive.ended(session, crashed=crashed)
+
     def _sessions_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
         """Release role bindings held by deleted sessions."""
         if not self.may_be_enabled() or not self.tables_ready():
             return
+        for deleted in conversations:
+            self.role_session_ended(deleted)
         codec = self._session_ids()
         active_projects: dict[str, bool] = {}
         for deleted in conversations:
@@ -1043,7 +1124,16 @@ class FactoryRuntime:
         return self.live_identity_session(project, router, read_only=True)
 
     def live_identity_session(
-        self, project: Project, identity: ProjectIdentity, *, read_only: bool = False
+        self,
+        project: Project,
+        identity: ProjectIdentity,
+        *,
+        read_only: bool = False,
+        label_keys: tuple[str, ...] | None = (
+            PROJECT_IDENTITY_LABEL_KEY,
+            PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            CLOSED_LABEL_KEY,
+        ),
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
         deleted, archived or closed, and still in the project under its label.
@@ -1054,12 +1144,7 @@ class FactoryRuntime:
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = self._sessions.get_conversation(
-            identity.active_session_id,
-            label_keys=(
-                PROJECT_IDENTITY_LABEL_KEY,
-                PROJECT_IDENTITY_PENDING_LABEL_KEY,
-                CLOSED_LABEL_KEY,
-            ),
+            identity.active_session_id, label_keys=label_keys
         )
         if session is None:
             return None
@@ -1148,11 +1233,15 @@ class FactoryRuntime:
                 code=ErrorCode.CONFLICT,
             )
 
-    async def wait_identity_session_ready(self, session_id: str) -> Conversation:
+    async def wait_identity_session_ready(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation:
         """Wait for a cross-replica reservation to leave rollback-sensitive creation."""
         deadline = asyncio.get_running_loop().time() + 10
         while self._sessions is not None:
-            session = await asyncio.to_thread(self._sessions.get_conversation, session_id)
+            session = await asyncio.to_thread(
+                self._sessions.get_conversation, session_id, label_keys=label_keys
+            )
             if (
                 session is None
                 or session.archived
