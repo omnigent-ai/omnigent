@@ -978,6 +978,128 @@ def _fetch_search_snippets(
     return out
 
 
+# Per-query bound-parameter ceilings: Cloudflare D1 caps a single query at
+# 100 binds; SQLite's floor is 999 on pre-3.32 builds (MySQL allows 65535).
+_D1_MAX_BOUND_PARAMETERS = 100
+_SQLITE_MAX_BOUND_PARAMETERS = 999
+# Byte budget for dialects without a per-statement packet limit. MySQL reads
+# the connection's actual max_allowed_packet instead (see
+# _bulk_insert_budget_bytes).
+_BULK_ITEM_INSERT_MAX_BYTES = 32 * 1024 * 1024
+# Worst-case wire growth for one bound text or binary value: MySQL's text
+# protocol escapes backslashes, quotes and control characters, which at most
+# doubles the value's UTF-8 encoding.
+_BULK_VALUE_ESCAPE_HEADROOM = 2
+# Flat per-value estimate covering quoting, separators, the column names a
+# row repeats, and non-text values (ints, enum codes) bound per row.
+_BULK_VALUE_OVERHEAD_BYTES = 32
+
+
+def _bulk_insert_max_rows(dialect_name: str, column_count: int) -> int:
+    """
+    Rows per multi-row conversation-item INSERT statement on *dialect_name*.
+
+    Sized so one chunk's bind-parameter count stays under the dialect's
+    per-query ceiling.
+
+    :param dialect_name: The engine's dialect name, e.g. ``"mysql"``.
+    :param column_count: Number of physical columns each row binds.
+    :returns: Rows per statement, at least 1.
+    """
+    max_parameters = (
+        _D1_MAX_BOUND_PARAMETERS
+        if dialect_name == "cloudflare_d1"
+        else _SQLITE_MAX_BOUND_PARAMETERS
+    )
+    return max(1, max_parameters // column_count)
+
+
+def _bulk_insert_budget_bytes(session: Session, dialect_name: str) -> int:
+    """
+    Estimated maximum encoded bytes for one multi-row INSERT statement.
+
+    MySQL serializes a statement into one packet bounded by the connection's
+    ``max_allowed_packet``, which deployments configure individually, so read
+    it from the transaction's own connection (one query per fork, not per
+    chunk). The budget is half the packet: the per-row estimate
+    (:func:`_estimated_row_bytes`) already doubles bound values for
+    escaping, and the remaining margin covers the statement text itself and
+    any per-statement prefixes a deployment adds. Other dialects have no
+    comparable per-statement packet limit and keep the static byte budget.
+
+    :param session: Active SQLAlchemy session (one fork transaction).
+    :param dialect_name: The session's dialect name, e.g. ``"mysql"``.
+    :returns: A byte budget a single maximum-size row can always exceed alone.
+    """
+    if dialect_name != "mysql":
+        return _BULK_ITEM_INSERT_MAX_BYTES
+    max_packet = session.execute(text("SELECT @@max_allowed_packet")).scalar_one()
+    return max_packet // 2
+
+
+def _estimated_row_bytes(item_values: dict[str, Any]) -> int:
+    """
+    Conservative wire bytes one row adds to a multi-row INSERT statement.
+
+    Counts every bound value, not just the payload column, and measures
+    text in UTF-8 bytes with escape headroom, so a chunk kept under the
+    byte budget stays under the server's packet limit even for payloads
+    whose escaped wire form is much larger than their Python string length
+    (backslash-heavy or multi-byte text can roughly double).
+
+    :param item_values: One row's value dict keyed by table column.
+    :returns: The estimated encoded bytes for the row.
+    """
+    total = 0
+    for value in item_values.values():
+        if isinstance(value, (bytes, bytearray)):
+            total += _BULK_VALUE_ESCAPE_HEADROOM * len(value) + _BULK_VALUE_OVERHEAD_BYTES
+        elif isinstance(value, str):
+            encoded_bytes = len(value.encode("utf-8", "surrogatepass"))
+            total += _BULK_VALUE_ESCAPE_HEADROOM * encoded_bytes + _BULK_VALUE_OVERHEAD_BYTES
+        else:
+            total += _BULK_VALUE_OVERHEAD_BYTES
+    return total
+
+
+def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]) -> None:
+    """
+    Persist conversation-item rows via chunked multi-row INSERT statements.
+
+    Explicit multi-VALUES INSERTs keep the copy batched even when a SQL
+    comment prefix makes the driver skip its executemany rewriting. Chunks
+    are split by the dialect's bind and byte budgets (see
+    :func:`_bulk_insert_max_rows` and :func:`_bulk_insert_budget_bytes`),
+    with each row's contribution estimated conservatively
+    (:func:`_estimated_row_bytes`); a row larger than the byte budget goes
+    in a statement of its own. The whole copy rides the caller's single
+    fork transaction.
+
+    :param session: Active SQLAlchemy session (one fork transaction).
+    :param rows: Pre-built item value dicts keyed by mapped table column.
+        An unknown key fails statement compilation loudly instead of being
+        silently dropped.
+    """
+    if not rows:
+        return
+    column_count = len(SqlConversationItem.__table__.columns)
+    dialect_name = session.get_bind().dialect.name
+    max_rows = _bulk_insert_max_rows(dialect_name, column_count)
+    budget_bytes = _bulk_insert_budget_bytes(session, dialect_name)
+    chunk: list[dict[str, Any]] = []
+    chunk_bytes = 0
+    for row in rows:
+        row_bytes = _estimated_row_bytes(row)
+        if chunk and (len(chunk) >= max_rows or chunk_bytes + row_bytes > budget_bytes):
+            session.execute(insert(SqlConversationItem).values(chunk))
+            chunk = []
+            chunk_bytes = 0
+        chunk.append(row)
+        chunk_bytes += row_bytes
+    if chunk:
+        session.execute(insert(SqlConversationItem).values(chunk))
+
+
 def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
     """
     Convert a :class:`SqlConversationItem` ORM row to a
@@ -7730,7 +7852,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 prepared_item_rows.append(
                     {
                         "id": new_item_id,
-                        # Complete primary keys let MySQL batch ORM inserts without RETURNING.
+                        # Complete primary keys let the copies ride multi-row
+                        # INSERTs (see _bulk_insert_conversation_items).
                         "workspace_id": src_item.workspace_id,
                         "conversation_id": new_conv_id,
                         "response_id": src_item.response_id,
@@ -7902,8 +8025,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise LookupError(f"conversation not found: {source_conversation_id!r}")
             new_conv = SqlConversation(**new_conv_values)
             session.add(new_conv)
-            for item_values in prepared_item_rows:
-                session.add(SqlConversationItem(**item_values))
+            # Flush the parent conversation before the item copies so the
+            # parent-before-items write order holds regardless of autoflush.
+            session.flush()
+            # Explicit multi-row INSERTs avoid comment-sensitive MySQL
+            # executemany rewriting (see _bulk_insert_conversation_items).
+            _bulk_insert_conversation_items(session, prepared_item_rows)
             insert_fts_bulk(session, fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)

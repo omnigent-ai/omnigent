@@ -424,7 +424,7 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
             )
             assert shared.status_code == (403 if marked else 200), shared.text
         if scope == "deployment":
-            assert not creation
+            assert not _beta_reads(creation)
         env.tasks.update(task_id, host_id=env.placement.host_id)
         with recorded_statements(engines=[state.factory.beta._engine]) as statements:
             await _fire(env, task_id)

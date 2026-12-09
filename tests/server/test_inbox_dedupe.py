@@ -15,7 +15,9 @@ from omnigent.server.inbox_dedupe import (
     dedupe_key,
     find_duplicate,
     normalize_topic,
+    server_card_key,
 )
+from omnigent.stores.inbox_item_store import is_server_card_key
 
 
 @pytest.mark.parametrize(
@@ -98,6 +100,9 @@ def test_key_is_versioned_and_depends_on_every_input() -> None:
 
     assert key.startswith("v1:")
     assert dedupe_key(base) == key
+    # A server card's key wraps the same digest, and only it reads as a server card.
+    assert server_card_key(base) == f"server:{key}"
+    assert is_server_card_key(server_card_key(base)) and not is_server_card_key(key)
     for changed in (
         DedupeInputs("reminder", base.primary_link, base.topic),
         DedupeInputs(base.kind, None, base.topic),

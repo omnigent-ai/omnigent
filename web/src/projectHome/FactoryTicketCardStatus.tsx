@@ -20,7 +20,8 @@ import {
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience, waitingOnText } from "./factoryTicketDecision";
+import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
+import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { apiRoleId } from "./factoryTicketLabels";
 
 const REFRESH_MS = 30_000;
@@ -141,7 +142,10 @@ export function TicketCardStatusLine({
     lastUpdate === null ? null : Math.max(0, (status.observed_at - lastUpdate) * 1000) + elapsed;
   const running = known.some((agent) => agent.state === "running");
   let text: string | null = null;
-  if (status.wait) text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
+  // The card's hand mark already says the ticket waits on the viewer.
+  if (status.wait?.kind === "person" && askNeedsViewer(ask, viewerId)) text = null;
+  else if (status.wait)
+    text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
   else if (running) {
     if (stale) text = "Session activity unknown";
     else if (updateAge !== null && updateAge >= STALL_MS) {
@@ -205,13 +209,13 @@ export function TicketCardAgents({
               name: agent.name,
               avatar: (
                 <FactoryAvatar
-                  small
                   name={agent.name}
                   colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
                 />
               ),
             }))}
             more={Math.max(0, total - named.length)}
+            tooltipProps={CARD_TOOLTIP_GUARDS}
             tooltip={
               <TicketAgentNames
                 projectId={projectId}
