@@ -5775,12 +5775,13 @@ function renderGroupingSidebar(config?: SidebarConfig) {
 describe("session tooltip project detail", () => {
   const filedSession = (id = "conv_filed", partial: Partial<Conversation> = {}) =>
     conv(id, "Codex", {
-      labels: { omni_project: "Alpha" },
+      project_id: "p_Alpha",
+      labels: {},
       ...partial,
     });
 
   const openTooltip = async (id: string) => {
-    fireEvent.pointerMove(screen.getByRole("link", { name: id }), { pointerType: "mouse" });
+    fireEvent.pointerEnter(screen.getByRole("link", { name: id }), { pointerType: "mouse" });
     return screen.findByTestId("session-tooltip-content");
   };
 
@@ -5848,6 +5849,7 @@ describe("session tooltip project detail", () => {
     "shows the project for a filed session in the %s grouping",
     async (grouping) => {
       localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ grouping }));
+      projectsMock.push("Alpha");
       mockConversations([filedSession()]);
       renderGroupingSidebar();
 
