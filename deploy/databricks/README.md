@@ -135,7 +135,7 @@ uv run python deploy/databricks/deploy.py \
 ```
 
 The script builds wheels, archives the SPA as `dist/web-ui.tar.gz`, copies the
-wheels and the single UI archive into `src/`, regenerates `src/pyproject.toml`
+wheels and the UI archive's parts into `src/`, regenerates `src/pyproject.toml`
 and `src/uv.lock`, runs `databricks bundle deploy --target prod`, runs
 `databricks bundle run omnigent --target prod`, and polls `/health`
 with backoff until 200. Use repeatable `--extension-wheel` arguments to install
@@ -143,10 +143,11 @@ prebuilt Omnigent extension wheels alongside the server; `--skip-web-ui`
 remains API-only.
 
 Databricks Apps rejects any single source file over 10 MB. The SPA is
-therefore shipped as one `src/web-ui.tar.gz` archive instead of inside the
-main wheel; `src/app.py` extracts it at startup and points the server at the
-extracted directory via `OMNIGENT_WEB_UI_DIST`. The archive is checked against
-the same 10 MB limit before upload. If a Python wheel still exceeds it, reduce
+therefore shipped outside the main wheel, as one archive split into numbered
+`src/web-ui.tar.gz.part-NNN` files of at most 9 MiB each; `src/app.py` joins
+and extracts them at startup and points the server at the extracted directory
+via `OMNIGENT_WEB_UI_DIST`. Every source file is checked against the 10 MB
+limit before upload. If a Python wheel still exceeds it, reduce
 the Python payload or use `--skip-web-ui`; uv lockfiles cannot point at UC
 Volume wheel paths because `uv lock` validates path sources locally.
 
@@ -380,8 +381,7 @@ reconnects. Otherwise, or to remove it sooner, a workspace admin deletes it by i
 | `permission denied for schema public` | App SP missing schema grants | Run `grant_sp_perms.py` (one-time) |
 | `Field 'spec.role' cannot be empty` | Lakebase requires explicit role for extra databases | Use the project's default database; don't create extras |
 | Deploy refuses because a wheel is over 10 MB | Workspace files cap at 10 MB and uv needs local wheel path sources | Rebuild with `--skip-web-ui` or reduce wheel size |
-| Deploy refuses because the SPA archive is over 10 MB | The compressed UI archive crossed the Workspace file cap | Split the chunk in `web/`, or use `--skip-web-ui` |
-| App serves the API-only landing page | `src/web-ui.tar.gz` was not included, or deploy used `--skip-web-ui` | Redeploy without `--skip-web-ui` and without `--skip-build` |
+| App serves the API-only landing page | The `src/web-ui.tar.gz.part-*` files were not included, or deploy used `--skip-web-ui` | Redeploy without `--skip-web-ui` and without `--skip-build` |
 | App starts cleanly but the first agent request 403s on the artifact volume | App SP has `WRITE_VOLUME` on the leaf but no `USE_CATALOG` / `USE_SCHEMA` on the parents | `deploy.py` grants both automatically — for a fresh catalog, redeploy or grant manually via `databricks grants update` |
 
 ## Files in this directory

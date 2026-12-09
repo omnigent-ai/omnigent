@@ -4,8 +4,9 @@ Databricks Apps uploads the app source directory as Workspace files, and the
 Workspace import API rejects any single file over 10 MB. The built SPA is ~25 MB
 of assets, which takes the main wheel over that cap and fails the deploy before
 anything is uploaded. So ``build.sh`` moves the SPA out of the wheel's package
-data and the deploy ships it as one archive in ``src/web-ui.tar.gz``, which
-``src/app.py`` extracts and points the server at via ``OMNIGENT_WEB_UI_DIST``.
+data and the deploy ships that archive as numbered ``src/web-ui.tar.gz.part-NNN``
+files under the cap, which ``src/app.py`` joins, extracts, and points the server
+at via ``OMNIGENT_WEB_UI_DIST``.
 
 These tests pin each link in that chain, including the env var itself — the
 server reads it at import time, so it is checked in a subprocess.
@@ -42,16 +43,16 @@ def deploy_mod() -> ModuleType:
     return module
 
 
-def _make_spa(root: Path, *, asset_bytes: int = 32) -> Path:
+def _make_spa(root: Path, *, asset: bytes = b"x" * 32) -> Path:
     spa = root / "web-ui"
     (spa / "assets").mkdir(parents=True)
     (spa / "index.html").write_text("<!doctype html><title>omnigent</title>")
-    (spa / "assets" / "index-abc123.js").write_bytes(b"x" * asset_bytes)
+    (spa / "assets" / "index-abc123.js").write_bytes(asset)
     return spa
 
 
-def _make_spa_archive(root: Path, *, asset_bytes: int = 32) -> Path:
-    spa = _make_spa(root, asset_bytes=asset_bytes)
+def _make_spa_archive(root: Path, *, asset: bytes = b"x" * 32) -> Path:
+    spa = _make_spa(root, asset=asset)
     archive = root / "web-ui.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         for path in spa.rglob("*"):
@@ -92,7 +93,7 @@ def test_app_py_extracts_web_ui_before_importing_server() -> None:
     prepare_at = source.rindex("_prepare_web_ui()")
     import_at = source.index("from omnigent.server.app import create_app")
     assert prepare_at < import_at, "web UI setup is too late to take effect"
-    assert 'archive = here / "web-ui.tar.gz"' in source
+    assert "archive_parts = _find_web_ui_archive_parts(here)" in source
     assert "from web_ui_archive import extract_web_ui_archive" in source
     assert 'loose = here / "web-ui"' in source
 
@@ -103,10 +104,44 @@ def test_app_extractor_extracts_normal_archive(tmp_path: Path) -> None:
     destination = tmp_path / "extracted"
     destination.mkdir()
 
-    extractor(archive, destination)
+    extractor([archive], destination)
 
     assert (destination / "index.html").is_file()
     assert (destination / "assets" / "index-abc123.js").is_file()
+
+
+@pytest.mark.parametrize("missing_index", [1, 2], ids=["middle", "last"])
+def test_app_extractor_reports_a_missing_part_as_a_fallback_error(
+    tmp_path: Path, missing_index: int
+) -> None:
+    """app.py falls back on these errors; anything else would crash startup."""
+    extractor, module = _load_archive_extractor()
+    data = _make_spa_archive(tmp_path, asset=os.urandom(3 * 1024 * 1024)).read_bytes()
+    part_bytes = len(data) // 3 + 1
+    for index in range(3):
+        part = tmp_path / f"web-ui.tar.gz.part-{index:03d}"
+        part.write_bytes(data[index * part_bytes : (index + 1) * part_bytes])
+    parts = module.find_web_ui_archive_parts(tmp_path)
+    del parts[missing_index]
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+
+    with pytest.raises((OSError, ValueError, tarfile.TarError)):
+        extractor(parts, destination)
+
+
+def test_app_prefers_archive_parts_over_an_unsplit_archive(tmp_path: Path) -> None:
+    _, module = _load_archive_extractor()
+    assert module.find_web_ui_archive_parts(tmp_path) == []
+    (tmp_path / "web-ui.tar.gz").write_bytes(b"stale")
+    assert module.find_web_ui_archive_parts(tmp_path) == [tmp_path / "web-ui.tar.gz"]
+    for index in (1, 0):
+        (tmp_path / f"web-ui.tar.gz.part-{index:03d}").write_bytes(b"part")
+
+    assert module.find_web_ui_archive_parts(tmp_path) == [
+        tmp_path / "web-ui.tar.gz.part-000",
+        tmp_path / "web-ui.tar.gz.part-001",
+    ]
 
 
 def test_app_extractor_rejects_oversize_expansion_before_writing(tmp_path: Path) -> None:
@@ -121,7 +156,7 @@ def test_app_extractor_rejects_oversize_expansion_before_writing(tmp_path: Path)
     destination.mkdir()
 
     with pytest.raises(ValueError, match="10 MB limit"):
-        extractor(archive, destination)
+        extractor([archive], destination)
     assert not any(destination.iterdir())
 
 
@@ -139,7 +174,7 @@ def test_app_extractor_rejects_aggregate_expansion_before_writing(tmp_path: Path
     destination.mkdir()
 
     with pytest.raises(ValueError, match="web UI size limit"):
-        extractor(archive, destination)
+        extractor([archive], destination)
     assert not any(destination.iterdir())
 
 
@@ -153,7 +188,7 @@ def test_app_extractor_rejects_too_many_members_before_writing(tmp_path: Path) -
     destination.mkdir()
 
     with pytest.raises(ValueError, match="too many members"):
-        extractor(archive, destination)
+        extractor([archive], destination)
     assert not any(destination.iterdir())
 
 
@@ -168,7 +203,7 @@ def test_app_extractor_rejects_traversal(tmp_path: Path) -> None:
     destination.mkdir()
 
     with pytest.raises(tarfile.FilterError):
-        extractor(archive, destination)
+        extractor([archive], destination)
     assert not (tmp_path / "escaped.js").exists()
 
 
@@ -385,8 +420,8 @@ def test_stage_web_ui_copies_archive(
 
     staged = deploy_mod._stage_web_ui(skip_web_ui=False)
 
-    assert staged == src / "web-ui.tar.gz"
-    assert staged is not None and staged.read_bytes() == archive.read_bytes()
+    assert staged == [src / "web-ui.tar.gz.part-000"]
+    assert staged[0].read_bytes() == archive.read_bytes()
 
 
 def test_stage_web_ui_replaces_a_stale_loose_copy(
@@ -399,13 +434,17 @@ def test_stage_web_ui_replaces_a_stale_loose_copy(
     src = tmp_path / "src"
     (src / "web-ui" / "assets").mkdir(parents=True)
     (src / "web-ui" / "assets" / "index-STALE.js").write_text("old")
+    # Leftovers from an unsplit deploy and from a deploy with more parts.
+    (src / "web-ui.tar.gz").write_bytes(b"stale")
+    (src / "web-ui.tar.gz.part-003").write_bytes(b"stale")
     monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
     monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
     deploy_mod._stage_web_ui(skip_web_ui=False)
 
     assert not (src / "web-ui").exists()
-    assert (src / "web-ui.tar.gz").read_bytes() == archive.read_bytes()
+    assert sorted(path.name for path in src.iterdir()) == ["web-ui.tar.gz.part-000"]
+    assert (src / "web-ui.tar.gz.part-000").read_bytes() == archive.read_bytes()
 
 
 def test_stage_web_ui_skip_web_ui_clears_assets(
@@ -417,16 +456,16 @@ def test_stage_web_ui_skip_web_ui_clears_assets(
     _make_spa_archive(tmp_path / "dist")
     (src / "web-ui").mkdir()
     (src / "web-ui.tar.gz").write_bytes(b"stale")
+    (src / "web-ui.tar.gz.part-000").write_bytes(b"stale")
     monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
     monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
     # Even if --skip-build leaves an old archive in dist/, API-only staging
-    # must clear both forms from the app source and not copy it back.
+    # must clear every form from the app source and not copy it back.
     assert deploy_mod._dist_web_ui_archive() == tmp_path / "dist" / "web-ui.tar.gz"
-    deploy_mod._stage_web_ui(skip_web_ui=True)
+    assert deploy_mod._stage_web_ui(skip_web_ui=True) == []
 
-    assert not (src / "web-ui").exists()
-    assert not (src / "web-ui.tar.gz").exists()
+    assert not any(src.iterdir())
 
 
 def test_stage_web_ui_requires_a_build(
@@ -438,26 +477,38 @@ def test_stage_web_ui_requires_a_build(
     monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
     monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
-    assert deploy_mod._stage_web_ui(skip_web_ui=False) is None
+    assert deploy_mod._stage_web_ui(skip_web_ui=False) == []
 
 
-def test_oversize_archive_fails_before_upload(
+def test_oversize_archive_is_staged_in_parts_the_app_reassembles(
     deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The uploaded archive itself must stay under the Workspace file cap."""
+    """An SPA archive over the Workspace file cap still deploys intact."""
     dist = tmp_path / "dist"
     dist.mkdir()
-    archive = _make_spa_archive(dist, asset_bytes=deploy_mod._WORKSPACE_FILE_LIMIT_BYTES + 1)
-    # Repeated bytes compress too well; append incompressible bytes to make the
-    # uploaded archive exceed the cap, which is the relevant Workspace check.
-    with archive.open("ab") as handle:
-        handle.write(os.urandom(deploy_mod._WORKSPACE_FILE_LIMIT_BYTES))
+    # Random bytes do not compress, so the archive itself exceeds the cap.
+    asset = os.urandom(deploy_mod._WORKSPACE_FILE_LIMIT_BYTES)
+    archive = _make_spa_archive(dist, asset=asset)
+    assert archive.stat().st_size > deploy_mod._WORKSPACE_FILE_LIMIT_BYTES
     src = tmp_path / "src"
     src.mkdir()
     monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
     monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
-    deploy_mod._stage_web_ui(skip_web_ui=False)
-    with pytest.raises(SystemExit, match="exceed the Databricks Apps 10 MB"):
+    staged = deploy_mod._stage_web_ui(skip_web_ui=False)
+    deploy_mod._assert_app_files_under_limit()
+
+    assert len(staged) > 1
+    assert b"".join(part.read_bytes() for part in staged) == archive.read_bytes()
+    extractor, module = _load_archive_extractor()
+    assert module.find_web_ui_archive_parts(src) == staged
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    extractor(staged, destination)
+    assert (destination / "assets" / "index-abc123.js").read_bytes() == asset
+    assert (destination / "index.html").is_file()
+
+    # The cap still rejects any other oversize source file.
+    (src / "oversize.whl").write_bytes(b"w" * (deploy_mod._WORKSPACE_FILE_LIMIT_BYTES + 1))
+    with pytest.raises(SystemExit, match=r"10 MB per-file cap: oversize\.whl"):
         deploy_mod._assert_app_files_under_limit()
-    assert not (src / "web-ui").exists()

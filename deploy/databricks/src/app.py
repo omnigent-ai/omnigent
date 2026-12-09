@@ -15,16 +15,17 @@ import traceback
 from pathlib import Path as _Path
 
 from web_ui_archive import extract_web_ui_archive as _extract_web_ui_archive
+from web_ui_archive import find_web_ui_archive_parts as _find_web_ui_archive_parts
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)
 logger = logging.getLogger("omnigent-app")
 
 # ── Web UI location ────────────────────────────────────────
 #
-# The deploy ships the SPA outside the wheel as one archive beside this entry
-# point. Extract it before importing omnigent.server.app, which binds the
-# static-file directory at module import time. A loose directory is supported
-# for compatibility with deployments made by the earlier packaging scheme.
+# The deploy ships the SPA outside the wheel as numbered archive parts beside
+# this entry point. Extract them before importing omnigent.server.app, which
+# binds the static-file directory at module import time. A loose directory is
+# supported for compatibility with deployments made by the earlier packaging scheme.
 
 
 def _prepare_web_ui() -> None:
@@ -33,22 +34,26 @@ def _prepare_web_ui() -> None:
     import tempfile as _tempfile
 
     here = _Path(__file__).resolve().parent
-    archive = here / "web-ui.tar.gz"
+    archive_parts = _find_web_ui_archive_parts(here)
     loose = here / "web-ui"
-    if loose.is_dir() and not archive.is_file():
+    if loose.is_dir() and not archive_parts:
         os.environ.setdefault("OMNIGENT_WEB_UI_DIST", str(loose))
         logger.info("Web UI: serving legacy loose assets from %s", loose)
         return
-    if not archive.is_file():
-        logger.info("Web UI: no archive at %s; using packaged assets", archive)
+    if not archive_parts:
+        logger.info("Web UI: no archive in %s; using packaged assets", here)
         return
 
     extracted = _Path(_tempfile.mkdtemp(prefix="omnigent-web-ui-"))
     try:
-        _extract_web_ui_archive(archive, extracted)
+        _extract_web_ui_archive(archive_parts, extracted)
     except (OSError, ValueError, _tarfile.TarError) as exc:
         _shutil.rmtree(extracted, ignore_errors=True)
-        logger.warning("Web UI: failed to extract %s: %s; using packaged assets", archive, exc)
+        logger.warning(
+            "Web UI: failed to extract %s: %s; using packaged assets",
+            [part.name for part in archive_parts],
+            exc,
+        )
         return
 
     os.environ.setdefault("OMNIGENT_WEB_UI_DIST", str(extracted))
