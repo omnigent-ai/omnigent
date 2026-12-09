@@ -450,7 +450,8 @@ def test_files_menu_copies_the_path_and_a_link_to_the_file(
 def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
-    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen.
+    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen,
+    in a file tab that starts without the Files tree.
 
     Settings stay as shipped, so the strip takes its pinned pages as the link opens; the
     linked file keeps the selection.
@@ -484,28 +485,11 @@ def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     file_tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(_FILE)}"))
     expect(file_tab).to_have_attribute("aria-selected", "true")
     expect(viewer).to_contain_text("Say goodbye too")
-
-
-def test_a_file_opened_on_its_own_shows_without_the_files_tree(
-    page: Page, workspace_session: tuple[str, str], tmp_path: Path
-) -> None:
-    """A file link, as the agent's open-file request, opens a file tab without the tree."""
-    base_url, session_id = workspace_session
-    _set_flag(page, True)
-    page.set_viewport_size(_VIEWPORTS["desktop"])
-    page.goto(f"{base_url}/c/{session_id}?file={_FILE}&fullscreen=1")
-    sidebar = page.get_by_role("complementary", name="Workspace")
-    file_tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(_FILE)}"))
-    expect(file_tab).to_have_attribute("aria-selected", "true", timeout=60_000)
-    expect(sidebar.get_by_role("textbox", name=f"Contents of {_FILE}")).to_be_visible()
-    for scheme in ("light", "dark"):
-        page.emulate_media(color_scheme=scheme)
-        sidebar.screenshot(path=str(tmp_path / f"file-tab-{scheme}.png"))
-    header = sidebar.get_by_test_id("files-page-tree-header")
-    expect(header).to_have_count(0)
-
+    # A file opened on its own shows without the Files tree, until the toolbar docks it.
+    tree_header = sidebar.get_by_test_id("files-page-tree-header")
+    expect(tree_header).to_have_count(0)
     sidebar.get_by_role("button", name="Show Files tree", exact=True).click()
-    expect(header).to_be_visible(timeout=15_000)
+    expect(tree_header).to_be_visible(timeout=15_000)
 
 
 def test_tabs_sidebar_shell_tab_connects_then_shows_its_terminal(
