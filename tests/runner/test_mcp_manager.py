@@ -223,15 +223,41 @@ async def test_partial_failure_surfaces_healthy_servers(
     assert _connection_counts(connection_metrics) == {("http", "success"): 1, ("http", "error"): 1}
 
 
+_REJECTED_HEADER_VALUE = b"synthetic-key-0123456789\n"
+_REDIRECTED_REQUEST = httpx.Request(
+    "GET", "https://kb.example.com/mcp?sig=synthetic-key-0123456789"
+)
+
+
 @pytest.mark.asyncio
-async def test_failed_connect_does_not_report_a_rejected_header_value(
-    patch_connection: dict[str, Any],
+@pytest.mark.parametrize(
+    ("error", "reported"),
+    [
+        (
+            httpx.LocalProtocolError(f"Illegal header value {_REJECTED_HEADER_VALUE!r}"),
+            "LocalProtocolError: invalid HTTP request; check this server's URL and headers",
+        ),
+        (
+            httpx.HTTPStatusError(
+                f"Client error '401 Unauthorized' for url '{_REDIRECTED_REQUEST.url}'",
+                request=_REDIRECTED_REQUEST,
+                response=httpx.Response(401, request=_REDIRECTED_REQUEST),
+            ),
+            "HTTPStatusError: 401 Unauthorized",
+        ),
+        (
+            httpx.ConnectError(f"redirect to {_REDIRECTED_REQUEST.url}#key failed"),
+            "ConnectError: redirect to https://kb.example.com/mcp failed",
+        ),
+    ],
+    ids=["rejected-header", "redirected-status", "url-in-message"],
+)
+async def test_failed_connect_does_not_report_request_secrets(
+    patch_connection: dict[str, Any], error: Exception, reported: str
 ) -> None:
-    """The HTTP client quotes a header value it rejects, so that message is not reported."""
-    header_value = b"synthetic-key-0123456789\n"
+    """A connect error can quote a header value or a redirected URL's query; neither is shown."""
     patch_connection["__raise_for__"]["bad"] = ExceptionGroup(
-        "unhandled errors in a TaskGroup",
-        [httpx.LocalProtocolError(f"Illegal header value {header_value!r}")],
+        "unhandled errors in a TaskGroup", [error]
     )
     spec = _make_spec(_make_config("bad"))
     manager = RunnerMcpManager()
@@ -241,7 +267,6 @@ async def test_failed_connect_does_not_report_a_rejected_header_value(
     finally:
         await manager.shutdown()
 
-    reported = "LocalProtocolError: invalid HTTP request; check this server's URL and headers"
     assert result.failures == {"bad": reported}
     assert statuses == [{"name": "bad", "status": "failed", "error": reported}]
 

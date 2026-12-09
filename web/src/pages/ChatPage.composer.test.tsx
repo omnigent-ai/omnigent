@@ -6125,6 +6125,9 @@ describe("Composer MCP status command", () => {
       </MemoryRouter>,
     );
     expect(screen.queryByTestId("mcp-live-status-kb")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Couldn’t read this session’s live MCP connections.",
+    );
   });
 
   it("does not ask a native harness for live MCP connections", () => {

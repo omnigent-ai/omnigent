@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,6 +85,7 @@ def _build_accept_content(
 
 
 _POOL_SPEC_CAPACITY = 8
+_URL_QUERY_OR_FRAGMENT = re.compile(r"(https?://[^\s?#'\"<>]*)[?#][^\s'\"<>]*")
 
 
 def _describe_connect_error(exc: BaseException) -> str:
@@ -93,7 +95,12 @@ def _describe_connect_error(exc: BaseException) -> str:
     # Its message quotes the rejected request bytes, which can be a configured header value.
     if isinstance(exc, httpx.LocalProtocolError):
         return "LocalProtocolError: invalid HTTP request; check this server's URL and headers"
-    return redact_log_text(f"{type(exc).__name__}: {exc}")
+    # Its message names the final request URL, which a redirect can give a credential.
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return f"HTTPStatusError: {status} {httpx.codes.get_reason_phrase(status)}".rstrip()
+    message = _URL_QUERY_OR_FRAGMENT.sub(r"\1", f"{type(exc).__name__}: {exc}")
+    return redact_log_text(message)
 
 
 @dataclass
