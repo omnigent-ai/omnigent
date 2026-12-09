@@ -5652,7 +5652,7 @@ describe("Factory project tools", () => {
     const ticketWidth = Number(ticketEdge.getAttribute("aria-valuenow"));
     const ticketLeft = ROW_WIDTH_PX - TOOL_WIDTH_PX - ticketWidth;
     fireEvent.pointerDown(ticketEdge, { button: 0, pointerId: 1, clientX: ticketLeft });
-    fireEvent.pointerMove(document, { pointerId: 1, buttons: 1, clientX: ticketLeft - 20 });
+    fireEvent.pointerMove(ticketEdge, { pointerId: 1, buttons: 1, clientX: ticketLeft - 20 });
     expect(ticketEdge).toHaveAttribute("aria-valuenow", String(ticketWidth + 20));
     expect(ticketPanel).toHaveStyle({ width: `${ticketWidth + 20}px` });
     fireEvent.pointerUp(document, { pointerId: 1, clientX: ticketLeft - 20 });
