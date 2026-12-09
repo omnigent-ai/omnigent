@@ -3997,10 +3997,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             prepared_rows.append((item, values, search))
 
         stored_limit = MAX_PENDING_INPUTS
-        if any(item.response_id == PENDING_INPUT_RESPONSE_ID for item in items):
-            delivery_enabled = self.saved_message_delivery_enabled
-            if delivery_enabled is not None and delivery_enabled():
-                stored_limit = MAX_STORED_PENDING_INPUTS
+        delivery_enabled = self.saved_message_delivery_enabled
+        count_waiting = (
+            any(item.response_id == PENDING_INPUT_RESPONSE_ID for item in items)
+            and delivery_enabled is not None
+            and delivery_enabled()
+        )
 
         def write(session: Session) -> list[ConversationItem]:
             # Built fresh on every attempt: a CockroachDB 40001 replay must
@@ -4179,7 +4181,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "Undelivered messages are piling up. Resend them or start a new session.",
                         code=ErrorCode.CONFLICT,
                     )
-                if stored_limit > MAX_PENDING_INPUTS:
+                if count_waiting:
                     startup = session.get(
                         SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
                     )

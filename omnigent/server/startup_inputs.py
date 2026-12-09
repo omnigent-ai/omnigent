@@ -973,18 +973,18 @@ class ManagedStartupInputs:
         label_keys: tuple[str, ...] | None = None,
     ) -> None:
         session_id = key[1]
-        delivery_enabled = self.conversations.saved_message_delivery_enabled
-        read_pending = (
-            self.conversations.list_pending_inputs_by_status
-            if delivery_enabled is not None and delivery_enabled()
-            else self.conversations.list_pending_inputs
-        )
         task = asyncio.current_task()
         assert task is not None
         attempts = 0
         input_id: str | None = None
         try:
             while True:
+                delivery_enabled = self.conversations.saved_message_delivery_enabled
+                read_pending = (
+                    self.conversations.list_pending_inputs_by_status
+                    if delivery_enabled is not None and delivery_enabled()
+                    else self.conversations.list_pending_inputs
+                )
                 wake.clear()
                 delay: float | None = None
                 base_seconds = 0.25
@@ -1047,9 +1047,10 @@ class ManagedStartupInputs:
     ) -> bool:
         """Advance one session's startup here; return whether work is in flight."""
         delivery_enabled = self.conversations.saved_message_delivery_enabled
+        bounded_reads = delivery_enabled is not None and delivery_enabled()
         read_pending = (
             self.conversations.list_pending_inputs_by_status
-            if delivery_enabled is not None and delivery_enabled()
+            if bounded_reads
             else self.conversations.list_pending_inputs
         )
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
@@ -1109,6 +1110,13 @@ class ManagedStartupInputs:
                 )
             return True
         if state is not None and not items:
+            if bounded_reads and await asyncio.to_thread(
+                self.conversations.list_pending_inputs_by_status,
+                session_id,
+                statuses=("failed",),
+                limit=1,
+            ):
+                return False
             # A runner is bound and nothing is left to deliver.
             await self._finish(session_id)
         return False

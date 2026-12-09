@@ -50,6 +50,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.saved_inputs import seed_saved_inputs
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
@@ -217,14 +218,19 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
         env.app.state.feature_flags = resolve_feature_flags(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
-        env.conv_store.append(session_id, [saved("in_progress")])
-        assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS + 1
+        with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
+            env.conv_store.append(session_id, [saved("in_progress")])
+        assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS
         return
     if case == "retry":
         # Concurrent retries must not overfill admission or strand settlement after failures.
-        failures = env.conv_store.append(session_id, [saved("failed") for _ in range(101)])
-        env.conv_store.append(
-            session_id, [saved("in_progress") for _ in range(MAX_PENDING_INPUTS - 1)]
+        failures = seed_saved_inputs(
+            env.conv_store, session_id, [saved("failed") for _ in range(101)]
+        )
+        seed_saved_inputs(
+            env.conv_store,
+            session_id,
+            [saved("in_progress") for _ in range(MAX_PENDING_INPUTS - 1)],
         )
         await asyncio.gather(startup.retry(session_id), startup.retry(session_id))
         items = env.conv_store.list_pending_inputs(session_id)
@@ -236,7 +242,7 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
     if case == "ceiling":
         # A separate storage ceiling must refuse a send without losing failed user messages.
         failures = env.conv_store.append(
-            session_id, [saved("failed") for _ in range(2 * MAX_PENDING_INPUTS)]
+            session_id, [saved("failed") for _ in range(MAX_PENDING_INPUTS)]
         )
         response = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
         assert response.status_code == 409, response.text
@@ -250,8 +256,8 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
         budgets = []
         for extra in (0, 196):
             if extra:
-                failures += env.conv_store.append(
-                    session_id, [saved("failed") for _ in range(extra)]
+                failures += seed_saved_inputs(
+                    env.conv_store, session_id, [saved("failed") for _ in range(extra)]
                 )
             with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
                 response = await env.client.get(f"/v1/sessions/{session_id}")
@@ -269,10 +275,7 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
 
     leftovers = env.conv_store.append(
         session_id,
-        [
-            saved("incomplete" if cancelled and index % 2 else "failed")
-            for index in range(MAX_PENDING_INPUTS)
-        ],
+        [saved("incomplete" if cancelled and index % 2 else "failed") for index in range(3)],
     )
     snapshot = await env.client.get(f"/v1/sessions/{session_id}")
     assert snapshot.status_code == 200, snapshot.text
@@ -280,15 +283,16 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
     accepted = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
     assert accepted.status_code == 202, accepted.text
     env.conv_store.append(
-        session_id, [saved("in_progress") for _ in range(MAX_PENDING_INPUTS - 1)]
+        session_id,
+        [saved("in_progress") for _ in range(MAX_PENDING_INPUTS - len(leftovers) - 1)],
     )
     snapshot = await env.client.get(f"/v1/sessions/{session_id}")
     assert snapshot.status_code == 200, snapshot.text
-    assert len(snapshot.json()["pending_inputs"]) == MAX_PENDING_INPUTS
+    assert len(snapshot.json()["pending_inputs"]) == MAX_PENDING_INPUTS - len(leftovers)
     refused = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
     assert refused.status_code == 409, refused.text
     assert "Undelivered messages are piling up" in refused.text
-    assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS * 2
+    assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS
     if case == "settle":
         # Cancellation covers the bounded saved set under one conversation lock.
         with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:

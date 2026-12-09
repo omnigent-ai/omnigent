@@ -9842,7 +9842,7 @@ def test_same_stable_id_twice_in_one_batch_inserts_once(
         ],
     )
     twin = waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
-    with pytest.raises(OmnigentError, match="Too many messages waiting for startup"):
+    with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
         conversation_store.append(conv.id, [twin, twin.model_copy(update={"status": "failed"})])
     assert len(conversation_store.list_pending_inputs(conv.id)) == MAX_PENDING_INPUTS
     assert conversation_store.get_item(conv.id, twin.stable_id) is None

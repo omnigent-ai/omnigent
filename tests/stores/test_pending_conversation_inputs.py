@@ -23,6 +23,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.saved_inputs import seed_saved_inputs
 from tests._helpers.statements import recorded_statements
 
 _READER_STATES = {
@@ -34,7 +35,7 @@ _READER_STATES = {
 }
 
 
-async def _measure_disabled_reader(store, operation, statuses):
+async def _measure_disabled_reader(store, operation, statuses, *, delivery_enabled=False):
     from omnigent.runtime import pending_inputs
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
@@ -44,7 +45,7 @@ async def _measure_disabled_reader(store, operation, statuses):
             paused.set()
             return await super().wait()
 
-    store.saved_message_delivery_enabled = lambda: False
+    store.saved_message_delivery_enabled = lambda: delivery_enabled
     runner_id, host_id = uuid4().hex, uuid4().hex
     conversation = store.create_conversation(
         labels={STARTUP_LABEL: "ready"}, runner_id=runner_id, agent_id=uuid4().hex
@@ -194,8 +195,9 @@ async def _measure_disabled_reader(store, operation, statuses):
         "recovery",
     ],
 )
-def test_disabled_readers_preserve_queue_states(db_uri, operation, state):
+def test_disabled_readers_preserve_queue_states(db_uri, monkeypatch, operation, state):
     """Guard failed-only host sweeps and reader decisions that empty-queue budgets miss."""
+    monkeypatch.setattr("time.time", lambda: 1_800_000_000.0)
     store = SqlAlchemyConversationStore(db_uri)
     if store._conv_engine.dialect.name != "sqlite":
         pytest.skip("Statement reference counts were measured on SQLite")
@@ -274,6 +276,20 @@ def test_disabled_readers_preserve_queue_states(db_uri, operation, state):
     assert measured["watches"] == (
         [0] if operation in ("cancel", "drain", "recovery") and state == "incomplete" else []
     )
+
+
+@pytest.mark.parametrize("state", ["failed", "empty"])
+def test_enabled_recovery_preserves_retained_failures(db_uri, state):
+    """Only genuinely empty queues need label cleanup on repeated enabled host sweeps."""
+    store = SqlAlchemyConversationStore(db_uri)
+    measured = asyncio.run(
+        _measure_disabled_reader(store, "recovery", _READER_STATES[state], delivery_enabled=True)
+    )
+    assert measured["locks"] == int(state == "empty"), measured
+    assert len(measured["writes"]) == (2 if state == "empty" else 0)
+    assert measured["result"] == [False, False]
+    assert measured["remaining"] == ([(0, "failed")] if state == "failed" else [])
+    assert measured["label"] == ("ready" if state == "failed" else None)
 
 
 def _input(message="saved prompt", **kwargs):
@@ -437,7 +453,7 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
     store.saved_message_delivery_enabled = lambda: features.enabled(Feature.SAVED_MESSAGE_DELIVERY)
     session = store.create_conversation()
     saved = store.append(session.id, [_input() for _ in range(MAX_PENDING_INPUTS)])
-    with pytest.raises(OmnigentError, match="Too many messages"):
+    with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
         store.append(session.id, [_input()])
     assert not store.transition_pending_input(
         session.id, saved[0].id, expected="failed", status="completed"
@@ -596,10 +612,12 @@ def test_retry_plan_avoids_transcript_history(db_uri):
         conversation.id,
         [_input().model_copy(update={"response_id": "history"}) for _ in range(1000)],
     )
-    failed = store.append(
-        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(101)]
+    failed = seed_saved_inputs(
+        store,
+        conversation.id,
+        [_input().model_copy(update={"status": "failed"}) for _ in range(101)],
     )[0]
-    store.append(conversation.id, [_input() for _ in range(MAX_PENDING_INPUTS - 1)])
+    seed_saved_inputs(store, conversation.id, [_input() for _ in range(MAX_PENDING_INPUTS - 1)])
     statements = []
 
     def capture(connection, cursor, statement, parameters, context, executemany):
@@ -644,16 +662,18 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
     conversation = store.create_conversation(labels={STARTUP_LABEL: "pending"})
     store.append(
         conversation.id,
-        [_input().model_copy(update={"response_id": "history"}) for _ in range(1000)],
+        [_input().model_copy(update={"response_id": "history"}) for _ in range(10000)],
     )
-    failures = store.append(
+    failures = seed_saved_inputs(
+        store,
         conversation.id,
         [
             _input().model_copy(update={"status": "failed"})
             for _ in range(196 if path == "count" else 197)
         ],
     )
-    waiting = store.append(
+    waiting = seed_saved_inputs(
+        store,
         conversation.id,
         [
             _input().model_copy(update={"status": status})
@@ -689,7 +709,12 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
     event.listen(store._conv_engine, "before_cursor_execute", capture)
     try:
         if path == "count":
-            store.append(conversation.id, [_input()])
+            with store._conv_session_immediate("measure_waiting_count") as session:
+                from omnigent.stores.conversation_store.sqlalchemy_store import (
+                    _count_waiting_inputs,
+                )
+
+                assert _count_waiting_inputs(session, conversation.id, "pending") == 3
         elif path == "snapshot":
             items, _ = store.pending_input_snapshot(conversation.id, "pending")
             assert {item.id for item in items} == {item.id for item in waiting + failures[-5:]}
@@ -783,7 +808,8 @@ def test_disabling_delivery_does_not_strand_accepted_inputs(db_uri, row_count, c
     submitted = store.append(
         conversation.id, [_input().model_copy(update={"status": "incomplete"})]
     )[0]
-    store.append(
+    seed_saved_inputs(
+        store,
         conversation.id,
         [_input().model_copy(update={"status": "failed"}) for _ in range(row_count - 1)],
     )
@@ -818,7 +844,8 @@ def test_flag_off_lifecycle_keeps_the_original_statement_budget(
     store.saved_message_delivery_enabled = lambda: True
     conversation = store.create_conversation(labels={STARTUP_LABEL: "ready"})
     if failures:
-        store.append(
+        seed_saved_inputs(
+            store,
             conversation.id,
             [_input().model_copy(update={"status": "failed"}) for _ in range(failures)],
         )
@@ -865,12 +892,14 @@ def test_retained_failures_do_not_expand_locked_transaction_work(db_uri, operati
     store = SqlAlchemyConversationStore(db_uri)
     store.saved_message_delivery_enabled = lambda: True
     conversation = store.create_conversation(labels={STARTUP_LABEL: "pending"})
-    failures = store.append(
-        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(101)]
+    failures = seed_saved_inputs(
+        store,
+        conversation.id,
+        [_input().model_copy(update={"status": "failed"}) for _ in range(101)],
     )
-    store.append(conversation.id, [_input() for _ in range(98)])
-    submitted = store.append(
-        conversation.id, [_input().model_copy(update={"status": "incomplete"})]
+    seed_saved_inputs(store, conversation.id, [_input() for _ in range(98)])
+    submitted = seed_saved_inputs(
+        store, conversation.id, [_input().model_copy(update={"status": "incomplete"})]
     )[0]
     examined = {}
 
