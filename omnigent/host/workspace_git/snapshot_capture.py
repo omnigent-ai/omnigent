@@ -702,19 +702,23 @@ class WorkingCopySnapshots:
         A store changed, or removed to make room for another, serves nothing until the next
         capture makes it again. The check reads the store's files, so it runs in a thread.
         """
-        state = self._checkouts.get(checkout.top_level)
-        if state is None or state.store is None or state.store_record is None:
-            return None
-        # By identity first: a store made again at the same path passes the old record's check
-        # without the snapshot's objects, whoever started the capture making it.
-        record = state.store_record
-        if self._stores.current(checkout.top_level) is not record or not await asyncio.to_thread(
-            record.intact
-        ):
-            state.stale = True
-            state.drop_snapshot()
-            return None
-        return state.store
+        while True:
+            state = self._checkouts.get(checkout.top_level)
+            if state is None or state.store is None or state.store_record is None:
+                return None
+            # By identity first: a store made again at the same path passes the old record's
+            # check without the snapshot's objects, whoever started the capture making it.
+            record = state.store_record
+            usable = self._stores.current(checkout.top_level) is record and (
+                await asyncio.to_thread(record.intact)
+            )
+            if state.store_record is not record:
+                continue  # a capture replaced it during the check: check the new one instead
+            if not usable:
+                state.stale = True
+                state.drop_snapshot()
+                return None
+            return state.store
 
     def kept(self, checkout: GitRepository) -> list[str]:
         """The snapshot commits of ``checkout`` its store can still read, newest first."""

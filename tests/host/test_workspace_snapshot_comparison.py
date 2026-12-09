@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -311,6 +312,44 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
     recaptured = await _captured(first)
     assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0
     assert [file.path for file in recaptured.files] == ["new.txt"]
+
+
+async def test_a_store_check_that_ends_after_a_new_capture_keeps_the_new_snapshot(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow check of a store that was removed meanwhile, while a capture made it again."""
+    root = _repository(tmp_path / "repo")
+    (root / "new.txt").write_text("new\n")
+    assert (await _captured(root)).base.snapshot.commit
+    manager = snapshots.working_copy_snapshots()
+    assert manager is not None
+    repository = await GitRepository.discover(root, Deadline(10))
+    assert repository is not None
+    old = manager._checkouts[repository.top_level].store_record
+    checking, resume = threading.Event(), threading.Event()
+    real_intact = snapshot_store.SnapshotStore.intact
+
+    def intact(store: snapshot_store.SnapshotStore) -> bool:
+        if store is not old:
+            return real_intact(store)
+        checking.set()
+        resume.wait(30)
+        return False  # its files went with it
+
+    monkeypatch.setattr(snapshot_store.SnapshotStore, "intact", intact)
+    check = asyncio.ensure_future(manager.store_for(repository))
+    try:
+        assert await asyncio.to_thread(checking.wait, 30)
+        await manager._stores.forget(repository.top_level)
+        recaptured = await _captured(root)  # makes the store again and publishes
+        assert recaptured.base.snapshot.commit
+    finally:
+        resume.set()
+
+    assert await asyncio.wait_for(check, 30) is not None
+    published = manager.published(repository)
+    assert published is not None and published.commit == recaptured.base.snapshot.commit
+    assert await manager.store_for(repository) is not None
 
 
 async def test_a_clean_capture_reads_as_finished(snapshots_on: None, tmp_path: Path) -> None:
