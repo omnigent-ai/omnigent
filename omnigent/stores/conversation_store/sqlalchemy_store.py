@@ -8540,8 +8540,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 
         # The transactions run in a worker so the event loop keeps serving other
-        # requests. As when they ran inline, a caller's cancellation cannot stop
-        # them part way: the worker finishes and the hooks below still run.
+        # requests. A caller's cancellation cannot stop them part way: it is
+        # absorbed until the delete completes, the hooks below still run, and the
+        # caller gets the delete's result rather than CancelledError.
         delete_task = asyncio.create_task(asyncio.to_thread(delete_all))
         await await_cleanup_task(delete_task)
         deleted_conversations = delete_task.result()
