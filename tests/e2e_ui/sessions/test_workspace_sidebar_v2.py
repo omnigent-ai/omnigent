@@ -21,6 +21,7 @@ A tab's Switch app, from its menu or ⌘K, closes it and shows a New tab in its 
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import shutil
 import subprocess
@@ -450,7 +451,8 @@ def test_files_menu_copies_the_path_and_a_link_to_the_file(
 def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
-    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen.
+    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen,
+    in a file tab that starts without the Files tree.
 
     Settings stay as shipped, so the strip takes its pinned pages as the link opens; the
     linked file keeps the selection.
@@ -484,6 +486,11 @@ def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     file_tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(_FILE)}"))
     expect(file_tab).to_have_attribute("aria-selected", "true")
     expect(viewer).to_contain_text("Say goodbye too")
+    # A file opened on its own shows without the Files tree, until the toolbar docks it.
+    tree_header = sidebar.get_by_test_id("files-page-tree-header")
+    expect(tree_header).to_have_count(0)
+    sidebar.get_by_role("button", name="Show Files tree", exact=True).click()
+    expect(tree_header).to_be_visible(timeout=15_000)
 
 
 def test_tabs_sidebar_shell_tab_connects_then_shows_its_terminal(
@@ -806,8 +813,12 @@ def test_changes_compare_branches_and_tags_through_the_workspace_api(
 
     expect_first("feature_first.txt", "feature_last.txt")
     sidebar.get_by_role("button", name="Diff options").click()
-    page.get_by_role("menuitemradio", name="By size, largest first").click()
-    expect(page.get_by_role("menu", name="Diff options")).to_have_count(0)
+    panel = page.get_by_role("dialog", name="Diff options")
+    panel.get_by_role("radio", name="By size, largest first").click()
+    # The panel stays open to show the choice, and Escape closes it.
+    expect(panel.get_by_role("radio", name="By size, largest first")).to_be_checked()
+    page.keyboard.press("Escape")
+    expect(panel).to_have_count(0)
     expect_first("feature_last.txt", "feature_first.txt")
     page.reload()
     open_right_rail(page)
@@ -944,6 +955,35 @@ def test_files_lists_git_ignored_files_marked_as_ignored_only_once_switched_on(
 
     switch_ignored_files()
     expect(build).to_have_count(0, timeout=30_000)
+
+
+def test_files_hides_git_ignored_folders_where_other_folders_rules_are_slow_to_read(
+    page: Page, git_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """In a checkout with two million files, the ignore check outran its deadline and the tree
+    showed every ignored folder. A folder whose rules never finish reading stands in for it."""
+    base_url, session_id = git_session
+    repository = tmp_path / "repository"
+    (repository / ".gitignore").write_text("build/\n")
+    (repository / "build").mkdir()
+    (repository / "build" / "app.bin").write_text("x")
+    (repository / "docs").mkdir()
+    _commit(repository, "docs/guide.md", "Add the guide")
+    os.mkfifo(repository / "docs" / ".gitignore")
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    page.get_by_role("button", name="Full screen", exact=True).click()
+    # An ignore check reading every folder's rules would block on the FIFO and list `build`.
+    expect(sidebar.get_by_role("treeitem", name="docs", exact=True)).to_be_visible(timeout=30_000)
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        sidebar.screenshot(path=str(tmp_path / f"files-tree-{scheme}.png"))
+
+    expect(sidebar.get_by_role("treeitem", name=re.compile(r"^build\b"))).to_have_count(0)
 
 
 def _add_worktree(tmp_path: Path) -> None:

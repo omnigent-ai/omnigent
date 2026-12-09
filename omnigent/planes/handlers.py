@@ -15,9 +15,12 @@ from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
+    DELEGATED_ROLE_SESSION_PATH,
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
+    ROLE_DELEGATION_HEADER,
+    ROLE_SESSION_PATH,
     PlaneError,
     RoleSessionRequest,
     SessionEventsRequest,
@@ -74,18 +77,20 @@ def _create_internal_app(
         if not auth.authenticate(request.headers):
             return _error(401, "unauthorized", "Plane authentication failed")
         if not factory_may_be_enabled(owner_app.state.feature_flags):
-            if request.url.path.rstrip("/") == "/internal/v1/role-sessions":
+            if request.url.path.rstrip("/") in (ROLE_SESSION_PATH, DELEGATED_ROLE_SESSION_PATH):
                 return _error(503, "retry", "Role session creation is unavailable")
             if disabled_is_gone:
                 return _error(404, "gone", "Factory delivery is disabled")
             return _error(503, "retry", f"{operation} is unavailable")
         response = await call_next(request)
         response.headers[PLANE_API_HEADER] = PLANE_API_VERSION
+        if request.url.path.rstrip("/") == DELEGATED_ROLE_SESSION_PATH:
+            response.headers[ROLE_DELEGATION_HEADER] = "1"
         return response
 
     @app.exception_handler(Exception)
     async def unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        if _request.url.path.rstrip("/") == "/internal/v1/role-sessions":
+        if _request.url.path.rstrip("/") in (ROLE_SESSION_PATH, DELEGATED_ROLE_SESSION_PATH):
             _logger.error("Session-plane request failed")
             return _error(503, "retry", "Plane request is unavailable")
         _logger.error("%s failed", operation)
@@ -93,7 +98,7 @@ def _create_internal_app(
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_request: Request, _exc: RequestValidationError) -> JSONResponse:
-        if _request.url.path.rstrip("/") == "/internal/v1/role-sessions":
+        if _request.url.path.rstrip("/") in (ROLE_SESSION_PATH, DELEGATED_ROLE_SESSION_PATH):
             return _error(422, "invalid", "Invalid plane request")
         return _error(422, "invalid", f"Invalid {operation.lower()} request")
 
@@ -171,7 +176,12 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 return _error(404, "gone", "Session is not in this project")
             return WithdrawForwardsReply(dropped=dropped)
 
-    @app.post("/internal/v1/role-sessions")
+    @app.options(DELEGATED_ROLE_SESSION_PATH)
+    async def delegated_role_support() -> dict[str, bool]:
+        return {"starter_authority": True}
+
+    @app.post(ROLE_SESSION_PATH)
+    @app.post(DELEGATED_ROLE_SESSION_PATH)
     async def role_session(request: Request, body: RoleSessionRequest) -> Any:
         with (
             workspace_scope(body.workspace_id),

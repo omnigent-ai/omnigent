@@ -11,13 +11,14 @@ import {
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { MessageSquareIcon } from "lucide-react";
-import { Link } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
+import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
 import { personName } from "./factoryTicketLabels";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
@@ -206,6 +207,7 @@ export function TicketCard({
   dragging = false,
   desktopPresentation = false,
 }: TicketCardProps) {
+  const [searchParams] = useSearchParams();
   const statusContext = useCardStatus();
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
@@ -224,7 +226,7 @@ export function TicketCard({
     <Link
       {...linkProps}
       ref={linkRef}
-      to={projectTicketPanelSearch(ticket.id)}
+      to={projectTicketPanelSearch(ticket.id, searchParams)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-card"
       data-cancelled={cancelled ? "" : undefined}
@@ -244,18 +246,26 @@ export function TicketCard({
       )}
     >
       <span className="flex items-start gap-2">
-        <span
-          className={cn(
-            "line-clamp-2 min-w-0 flex-1 font-medium leading-snug break-words",
-            unread && "font-semibold",
-            cancelled && "line-through decoration-muted-foreground/60",
-          )}
-        >
-          {ticket.title}
+        <span className="min-w-0 flex-1">
+          <FactoryTicketNumberLabel number={ticket.number} className="mb-0.5" />
+          <span
+            className={cn(
+              "line-clamp-2 font-medium leading-snug break-words",
+              unread && "font-semibold",
+              cancelled && "line-through decoration-muted-foreground/60",
+            )}
+          >
+            {ticket.title}
+          </span>
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
         {unread && (
-          <span className="mt-1.5 size-2 shrink-0 rounded-full bg-primary">
+          <span
+            className={cn(
+              "size-2 shrink-0 rounded-full bg-primary",
+              ticket.number == null ? "mt-1.5" : "mt-6",
+            )}
+          >
             <span className="sr-only">Unread</span>
           </span>
         )}

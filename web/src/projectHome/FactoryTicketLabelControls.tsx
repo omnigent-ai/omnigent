@@ -4,7 +4,7 @@
 
 import { useId, useState, type FormEvent } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
-import { HandIcon, PencilIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
+import { HandIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -240,7 +240,7 @@ export function TicketLabelEditor({
           title="Edit labels"
           className="text-muted-foreground"
         >
-          <PencilIcon />
+          <TagIcon />
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="flex w-80 flex-col gap-3">

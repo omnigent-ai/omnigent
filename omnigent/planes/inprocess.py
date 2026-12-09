@@ -4,14 +4,20 @@ import asyncio
 import logging
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 from pydantic import ValidationError
 
-from omnigent.db.account_authority import account_authority_scope, current_account_user
+from omnigent.db.account_authority import (
+    account_authority_scope,
+    current_account_user,
+    target_account_scope,
+)
 from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_settings
 from omnigent.planes.api import (
@@ -209,6 +215,67 @@ class _RoleStart:
     shared: bool = False
 
 
+async def ensure_role_session_runner(
+    request: Request,
+    session: Conversation,
+    conversation_store: ConversationStore,
+    role_name: str,
+) -> None:
+    """Restore a local role runner through ordinary on-demand session recovery."""
+    from omnigent.server.routes._sessions.orchestration import _managed_host_connected_elsewhere
+    from omnigent.server.routes.sessions import (
+        _get_runner_client,
+        ensure_runner_connected,
+    )
+
+    runner_router = request.app.state.runner_router
+    runner_client = await _get_runner_client(session.id, runner_router, conversation=session)
+    if runner_client is not None:
+        return
+    if request.app.state.host_registry.get(session.host_id) is None:
+        host_store = request.app.state.host_store
+        host = (
+            await asyncio.to_thread(host_store.get_host, session.host_id)
+            if host_store is not None
+            else None
+        )
+        if host is not None and host.sandbox_provider is not None:
+            if await _managed_host_connected_elsewhere(session, host, request.app.state):
+                return
+        else:
+            if runner_router is not None and await asyncio.to_thread(
+                runner_router.host_is_on_another_replica, session.host_id
+            ):
+                return
+            raise OmnigentError(
+                f"Connect a host to start the {role_name}",
+                code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+            )
+    try:
+        runner_client, session = await ensure_runner_connected(
+            session_id=session.id,
+            conv=session,
+            app_state=request.app.state,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+            raise_host_refusal=True,
+            request=request,
+        )
+    except OmnigentError as exc:
+        if exc.code == ErrorCode.WRONG_REPLICA:
+            return
+        raise
+    if runner_client is None:
+        if runner_router is not None and await asyncio.to_thread(
+            runner_router.host_is_on_another_replica, session.host_id
+        ):
+            return
+        raise OmnigentError(
+            "The role session's runner is unavailable; retry the request",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+
+
 class InProcessRoleSessions:
     """Join starts within this process while the session store allocates its own id."""
 
@@ -231,10 +298,20 @@ class InProcessRoleSessions:
             self._starts.clear()
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
-        if request.authority is not None:
-            with account_authority_scope(request.authority.user_id, request.authority.generation):
-                return await self._join(request)
-        return await self._join(request)
+        with ExitStack() as stack:
+            if request.starter_authority is not None:
+                stack.enter_context(
+                    target_account_scope(
+                        request.starter_authority.user_id, request.starter_authority.generation
+                    )
+                )
+            if request.authority is not None:
+                stack.enter_context(
+                    account_authority_scope(
+                        request.authority.user_id, request.authority.generation
+                    )
+                )
+            return await self._join(request)
 
     async def discard(self, session_id: str) -> None:
         """Archive a private candidate, retaining and counting it if archival fails."""

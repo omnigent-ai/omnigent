@@ -475,6 +475,9 @@
 [data-file-tree-colored-icons] [data-icon-token="json"] {
   color: var(--trees-icon-orange);
 }
+[data-file-tree-colored-icons] [data-icon-token="jsonnet"] {
+  color: var(--trees-icon-green);
+}
 [data-file-tree-colored-icons] [data-icon-token="markdown"] {
   color: var(--trees-icon-green);
 }
@@ -491,6 +494,9 @@
   color: var(--trees-icon-red);
 }
 [data-file-tree-colored-icons] [data-icon-token="prettier"] {
+  color: var(--trees-icon-teal);
+}
+[data-file-tree-colored-icons] [data-icon-token="protobuf"] {
   color: var(--trees-icon-teal);
 }
 [data-file-tree-colored-icons] [data-icon-token="python"] {

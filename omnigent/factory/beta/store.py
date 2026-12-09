@@ -1085,13 +1085,39 @@ class SqlAlchemyBetaFactoryStore:
         With *require_enabled*, a closed gate raises instead of returning an empty page.
         """
         project, limit = _project(project_id), _limit(limit)
-        spec = _doc_kind(kind, project)
+        _doc_kind(kind, project)
         if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
             raise BetaStoreError("a key prefix holds only characters keys may hold")
         if not self._gate(project):
             if require_enabled:
                 raise BetaStoreError("Factory is off for this project")
             return Page([])
+        return self.list_docs_after_gate(
+            project,
+            kind,
+            prefix=prefix,
+            first_prefix=first_prefix,
+            last_prefix=last_prefix,
+            after=after,
+            limit=limit,
+        )
+
+    def list_docs_after_gate(
+        self,
+        project_id: str,
+        kind: str,
+        *,
+        prefix: str = "",
+        first_prefix: str = "",
+        last_prefix: str = "",
+        after: str | None = None,
+        limit: int = 50,
+    ) -> Page[Doc]:
+        """Read a bounded document page after a caller has checked access or deletion."""
+        project, limit = _project(project_id), _limit(limit)
+        spec = _doc_kind(kind, project)
+        if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
+            raise BetaStoreError("a key prefix holds only characters keys may hold")
         key = SqlBetaFactoryDoc.doc_key
         stmt = (
             select(*_DOC_COLUMNS)
@@ -1282,8 +1308,57 @@ class SqlAlchemyBetaFactoryStore:
         metadata: dict[str, Any],
         *,
         claim_kind: str,
+        expected_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Update an existing holder without changing its channel or recreating it."""
+        return self._update_claim_metadata(
+            project_id,
+            kind,
+            key,
+            metadata,
+            claim_kind=claim_kind,
+            expected_metadata=expected_metadata,
+            take_quota=True,
+        )
+
+    def cleanup_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any],
+    ) -> bool:
+        """Guard deletion, release or roll back metadata without consuming a write token.
+
+        Cleanup only changes an existing holder after checking its expected metadata.
+        Like deleting a holder, it remains available when the write quota is exhausted.
+        """
+        if not expected_metadata:
+            raise BetaStoreError("Claim cleanup requires expected metadata")
+        return self._update_claim_metadata(
+            project_id,
+            kind,
+            key,
+            metadata,
+            claim_kind=claim_kind,
+            expected_metadata=expected_metadata,
+            take_quota=False,
+        )
+
+    def _update_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any] | None,
+        take_quota: bool,
+    ) -> bool:
         project = _project(project_id)
         pair = _pair(kind, project, claim_kind)
         if pair.key_field in metadata or "v" in metadata:
@@ -1292,12 +1367,17 @@ class SqlAlchemyBetaFactoryStore:
         if not self._gate(project):
             return False
         workspace, now = current_workspace_id(), int(self._clock())
-        self._take_write(workspace, project, kind, pair.holder)
+        if take_quota:
+            self._take_write(workspace, project, kind, pair.holder)
         pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
 
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if current is None or current.get("v") != 1:
+                return False
+            if expected_metadata is not None and any(
+                current.get(key) != value for key, value in expected_metadata.items()
+            ):
                 return False
             changed = {**current, **metadata}
             _require_version(changed)
@@ -1392,14 +1472,21 @@ class SqlAlchemyBetaFactoryStore:
             raise
 
     def delete_with_claim(
-        self, project_id: str, kind: str, key: str, *, claim_kind: str
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Delete a project's *kind* document and, in the same transaction, the
         workspace-wide *claim_kind* claim its payload names, while that claim still
         names this document.
 
         A damaged document is deleted without its claim, which the retention sweep
-        then releases.
+        then releases. Expected metadata is compared under the document lock before
+        releasing its claim; a mismatch raises :class:`BetaRevisionConflictError`.
 
         :returns: The deleted document's payload (``{}`` when it was damaged), or
             ``None`` when there was none or the gate is closed.
@@ -1418,6 +1505,10 @@ class SqlAlchemyBetaFactoryStore:
             current = _locked_payload(session, pk)
             if current is None:
                 return None
+            if expected_metadata is not None and any(
+                current.get(name) != value for name, value in expected_metadata.items()
+            ):
+                raise BetaRevisionConflictError("The document changed before deletion")
             self._release(
                 session, workspace, (project, key), pair, current.get(pair.key_field), now
             )

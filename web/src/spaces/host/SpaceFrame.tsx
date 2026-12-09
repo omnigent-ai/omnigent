@@ -420,6 +420,8 @@ function elicitationKey(raw: Record<string, unknown>): string {
 
 // How long a read of the sessions waiting for input waits for their prompts' kinds to load.
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
+// How long the space gets to re-render the control that opened an answer sheet before focus returns.
+const PENDING_INPUT_FOCUS_RETURN_MS = 100;
 
 interface FrameMount {
   frameId: string;
@@ -707,6 +709,9 @@ export function SpaceFrame({
   const snapshotVersionKey = pendingApprovals.versionKey;
   // The server's counts, before answers in flight are subtracted: a confirmed answer.
   const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
+  const serverPendingInputKey = JSON.stringify(
+    spacePendingInputItems(serverPendingRows, retainedItems),
+  );
   const pendingLatest = {
     items: pendingInputItems,
     rows: pendingRows,
@@ -726,9 +731,6 @@ export function SpaceFrame({
     kindsWaitersRef.current = [];
     for (const resolve of waiters) resolve();
   });
-  useEffect(() => {
-    if (pendingInputActive) bridgeRef.current?.setPendingInput(pendingLatestRef.current.items);
-  }, [pendingInputActive, pendingInputKey]);
 
   // Whether a session waits, with answers in flight subtracted or (`confirmed`) by the server's
   // count: `unknown` when the session isn't among the loaded rows (for example, pushed out of the
@@ -763,6 +765,33 @@ export function SpaceFrame({
     (waitingSessionId: string) => sessionState(waitingSessionId) === "waiting",
     [sessionState],
   );
+  // Sessions observed waiting while subscribed. A session is reported as answered only once the
+  // server's count confirms it (not while an answer is still in flight), and `unknown` (evicted
+  // from the loaded rows) drops it without reporting an answer.
+  const observedWaitingRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (!pendingInputActive) return;
+    const latest = pendingLatestRef.current;
+    // Record which parent row mirrors each waiting child before it leaves, so answering it outside
+    // the space's popover still resolves as answered instead of unknown.
+    for (const [targetId, target] of pendingInputTargets(latest.serverRows, latest.bySession)) {
+      if (target.rowId !== targetId) mirroredUnderRef.current.set(targetId, target.rowId);
+    }
+    const items = latest.items;
+    const observed = observedWaitingRef.current;
+    for (const item of items) observed.add(item.sessionId);
+    const answered: string[] = [];
+    for (const waitingId of [...observed]) {
+      const state = sessionState(waitingId, { confirmed: true });
+      if (state === "answered") {
+        answered.push(waitingId);
+        observed.delete(waitingId);
+      } else if (state === "unknown") {
+        observed.delete(waitingId);
+      }
+    }
+    bridgeRef.current?.setPendingInput(items, answered);
+  }, [pendingInputActive, pendingInputKey, serverPendingInputKey, sessionState]);
 
   const readPendingInput = useCallback(
     async (signal: AbortSignal) => {
@@ -791,18 +820,29 @@ export function SpaceFrame({
 
   const [shownPendingInput, setShownPendingInput] = useState<ShownPendingInput | null>(null);
   const shownPendingInputRef = useRef<ShownPendingInput | null>(null);
-  const closePendingInput = useCallback(() => {
-    const shown = shownPendingInputRef.current;
-    if (!shown) return;
-    shownPendingInputRef.current = null;
-    setShownPendingInput(null);
-    // Answered only once the server's count says so: a failed answer still waits, and a session
-    // no longer loaded may still wait.
-    bridgeRef.current?.pendingInputClosed(
-      shown.token,
-      sessionState(shown.sessionId, { confirmed: true }) === "answered",
-    );
-  }, [sessionState]);
+  // `returnFocus` asks the space to focus the element that opened the answer UI again.
+  const closePendingInput = useCallback(
+    (returnFocus = false) => {
+      const shown = shownPendingInputRef.current;
+      if (!shown) return;
+      shownPendingInputRef.current = null;
+      setShownPendingInput(null);
+      // Answered only once the server's count says so: a failed answer still waits, and a session
+      // no longer loaded may still wait.
+      const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";
+      // Resolve showPendingInput right away so the space redraws before focus is restored.
+      bridgeRef.current?.pendingInputClosed(shown.token, answered);
+      if (!returnFocus) return;
+      // After the space's close redraw settles, restore focus only if focus stayed in the space frame.
+      window.setTimeout(() => {
+        const spaceFrame = frameHostRef.current?.querySelector("iframe");
+        if (spaceFrame != null && document.activeElement === spaceFrame) {
+          bridgeRef.current?.returnPendingInputFocus(shown.token);
+        }
+      }, PENDING_INPUT_FOCUS_RETURN_MS);
+    },
+    [sessionState],
+  );
 
   const showPendingInput = useCallback(
     async (request: SpacePendingInputShowRequest, signal: AbortSignal) => {
@@ -845,7 +885,9 @@ export function SpaceFrame({
     shownPendingInput !== null &&
     sessionState(shownPendingInput.sessionId, { confirmed: true }) === "waiting";
   useEffect(() => {
-    if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
+    if (shownPendingInput !== null && !shownSessionWaits) {
+      closePendingInput(false);
+    }
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
   // The open card follows the server's counts, so an answer in flight keeps its card until confirmed.
@@ -1307,7 +1349,7 @@ function ShownPendingInputPopover({
   failed: readonly string[];
   snapshotVersionKey: string;
   areaRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
+  onClose: (returnFocus: boolean) => void;
 }) {
   // A child session is titled by the row that mirrors its prompts.
   const row =
