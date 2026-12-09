@@ -781,6 +781,48 @@ describe("omnigent SDK runtime", () => {
       await expect(replaced).rejects.toMatchObject({ code: "CANCELLED" });
     });
 
+    it.each([
+      { label: "no page", page: undefined },
+      { label: "an empty page", page: {} },
+      { label: "an undefined cursor", page: { cursor: undefined } },
+      { label: "a null cursor", page: { cursor: null } },
+    ])("loads the first page when list gets $label", async ({ page }) => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      const cards = client.data.collection("cards");
+
+      // The call is cancelled and awaited, so it does not outlive the test.
+      const controller = new AbortController();
+      const listed = cards.list(page, { signal: controller.signal });
+      const sent = lastFrameMessage(hostPort) as {
+        method?: unknown;
+        params?: Record<string, unknown>;
+      };
+      expect(sent.method).toBe("data.v1.list");
+      expect(sent.params).toMatchObject({ collection: "cards" });
+      expect(Object.hasOwn(sent.params ?? {}, "cursor")).toBe(false);
+      controller.abort();
+      await expect(listed).rejects.toMatchObject({ code: "CANCELLED" });
+    });
+
+    it.each([
+      { label: "an empty string", cursor: "" },
+      { label: "a number", cursor: 7 },
+      { label: "a cursor longer than 4096 characters", cursor: "c".repeat(4097) },
+    ])("rejects $label as the cursor before sending", async ({ cursor }) => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      const cards = client.data.collection("cards");
+      const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+      // The invalid value does not typecheck; uploaded apps call the SDK untyped anyway.
+      await expect(callUntyped(cards.list, cards, [{ cursor }])).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        message: "cursor must be a non-empty string of at most 4096 characters",
+      });
+      expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+    });
+
     describe("with fake timers", () => {
       beforeEach(() => {
         vi.useFakeTimers();

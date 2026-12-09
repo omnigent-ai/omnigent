@@ -752,6 +752,8 @@ def _fetch_labels(
     :returns: Mapping from label key to value (string-typed).
         Empty dict when no rows match.
     """
+    if keys == ():
+        return {}
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
         statement = select(SqlConversationLabel.key, SqlConversationLabel.value).where(
             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -1697,7 +1699,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Fetch a conversation by its unique ID.
 
-        Issues three queries: the conversation row (which carries the agent
+        Issues up to three queries: the conversation row (which carries the agent
         binding + per-session override blob), the Omnigent-DB metadata row, and
         a label fetch on ``conversation_labels``. They run inside a
         :func:`shared_read_scope` so the whole read costs one pool checkout per
@@ -1708,6 +1710,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
+            An empty tuple skips the label query.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
@@ -3549,6 +3552,55 @@ class SqlAlchemyConversationStore(ConversationStore):
         return run_write_transaction(
             self._conv_session_immediate, "transition_pending_input", write
         )
+
+    def replace_automatic_expiry(
+        self, conversation_id: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            label = session.get(
+                SqlConversationLabel,
+                (current_workspace_id(), conversation_id, EXPIRED_AUTOMATIC_LABEL),
+            )
+            if (label.value if label is not None else None) != expected:
+                return False
+            if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
+                raise ValueError("Automatic update count exceeds label storage limit")
+            if value is None:
+                if label is not None:
+                    session.delete(label)
+            elif label is None:
+                session.add(
+                    SqlConversationLabel(
+                        workspace_id=current_workspace_id(),
+                        conversation_id=conversation_id,
+                        key=EXPIRED_AUTOMATIC_LABEL,
+                        value=value,
+                        updated_at=now_epoch(),
+                    )
+                )
+            else:
+                label.value = value
+                label.updated_at = now_epoch()
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "replace_automatic_expiry", write
+        )
+
+    def get_automatic_expiry(self, conversation_id: str) -> str | None:
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        with self._conv_session("get_automatic_expiry") as session:
+            return session.scalar(
+                select(SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == EXPIRED_AUTOMATIC_LABEL,
+                )
+            )
 
     def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
         """

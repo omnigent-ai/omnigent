@@ -822,6 +822,7 @@ def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
         {"board_readers": []},
         {"enabled": True},
         {"review_stage": "review"},
+        {"home_space_id": "overview_1"},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(
@@ -845,10 +846,12 @@ def test_known_settings_are_checked_before_they_are_stored(
             "mandate": "a" * PROJECT_MANDATE_MAX_BYTES,
             "board_readers": [other],
             "review_stage": "code_review",
+            "home_space_id": "overview_1",
         },
     )
     assert accepted is not None and factory_settings(accepted.config)["board_readers"] == [other]
     assert factory_settings(accepted.config)["review_stage"] == "code_review"
+    assert factory_settings(accepted.config)["home_space_id"] == "overview_1"
     for changes in (
         {"enabled": "yes"},
         {"mandate": 7},
@@ -864,6 +867,9 @@ def test_known_settings_are_checked_before_they_are_stored(
         {"stages": default_stages().document()},
         {"review_stage": "Code Review"},
         {"review_stage": ["review"]},
+        {"home_space_id": ""},
+        {"home_space_id": "Bad Space"},
+        {"home_space_id": ["overview_1"]},
         {MAX_CONCURRENT_HELPERS_SETTING: 0},
         {MAX_CONCURRENT_HELPERS_SETTING: MAX_CONCURRENT_HELPERS_CEILING + 1},
         {MAX_CONCURRENT_HELPERS_SETTING: True},

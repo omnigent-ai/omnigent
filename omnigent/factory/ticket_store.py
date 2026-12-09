@@ -2088,11 +2088,14 @@ class SqlAlchemyProjectTicketStore:
                 _require_state(expected_state)
 
         if worker_session_ids is not None or state == NOTIFICATION_AWAITING_WORKER:
-            return self._set_notification_handoff(
-                event,
-                state,
-                expected_states=expected_states,
-                worker_session_ids=worker_session_ids,
+            return (
+                self._set_notification_handoff(
+                    event,
+                    state,
+                    expected_states=expected_states,
+                    worker_session_ids=worker_session_ids,
+                )
+                is not None
             )
 
         def write(session: Session) -> bool:
@@ -2408,8 +2411,8 @@ class SqlAlchemyProjectTicketStore:
         self,
         event: TicketEvent | PendingNotification,
         recover_state: Callable[[TicketEvent], int],
-    ) -> bool:
-        """Resolve a pending handoff from its readable receipts under its event-row lock."""
+    ) -> int | None:
+        """Return the committed recovery state, or None if the handoff no longer needs recovery."""
         return self._set_notification_handoff(
             event,
             NOTIFICATION_HANDOFF_PENDING,
@@ -2426,11 +2429,11 @@ class SqlAlchemyProjectTicketStore:
         expected_states: tuple[int, ...] | None,
         worker_session_ids: Sequence[str] | None,
         recover_state: Callable[[TicketEvent], int] | None = None,
-    ) -> bool:
+    ) -> int | None:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification handoff requires its workspace scope")
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> int | None:
             row = get_envelope_row(
                 session,
                 SqlProjectTicketEvent,
@@ -2440,7 +2443,7 @@ class SqlAlchemyProjectTicketStore:
             if row is None or (
                 expected_states is not None and row.notification_state not in expected_states
             ):
-                return False
+                return None
             next_state = recover_state(_event(row, self._session_ids)) if recover_state else state
             _require_state(next_state)
             if worker_session_ids is not None:
@@ -2463,7 +2466,7 @@ class SqlAlchemyProjectTicketStore:
             else:
                 row.notification_state = next_state
             flush_envelope_rows(session)
-            return True
+            return row.notification_state
 
         return run_write_transaction(
             self._session_immediate, "update_ticket_notification_handoff", write

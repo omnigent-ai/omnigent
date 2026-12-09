@@ -119,6 +119,8 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
 )
+#: Setting naming the Space shown in the project's Home tab (owner-only).
+HOME_SPACE_SETTING = "home_space_id"
 #: The settings a write may name. Keys a newer server stored are kept, but only that
 #: server writes them; ``stages`` changes through
 #: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
@@ -128,6 +130,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "mandate",
         "board_readers",
         "landing",
+        HOME_SPACE_SETTING,
         WORK_RULES_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
@@ -147,6 +150,8 @@ PROJECT_MANDATE_MAX_STORED = 40_000
 MAX_BOARD_READERS = 20
 _PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
 _STAGE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+# Matches SpaceStore's SPACE_ID_PATTERN without importing session-plane stores.
+_SPACE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -282,6 +287,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
+    if key == HOME_SPACE_SETTING and not (isinstance(value, str) and _SPACE_ID.fullmatch(value)):
+        raise _invalid("home_space_id must be a space id")
     if key == MAX_CONCURRENT_HELPERS_SETTING:
         return validate_max_concurrent_helpers(value)
     return value

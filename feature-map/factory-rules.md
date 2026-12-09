@@ -60,6 +60,13 @@ An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 
+When both `factory` and `spaces` are enabled and the server reports `home_space_id`,
+the project owner can open **⋯ → Home space** to link or remove one of their non-template
+Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while Board stays
+the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
+`/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
+Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+
 ## Driving it with the repro environment
 
 Preconditions: A Factory-enabled server, beta availability and a project shared
@@ -78,5 +85,8 @@ URL feedback; `shareLink.test.ts` covers deployment and embedded routing.
 
 Configured landing profiles do not resolve a particular ticket's current sign-off
 policy. Missing fields are not empty policy. Board readers are owner-only and
-shares exclude the owner. Home, the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside this view.
+shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
+configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
+`spaces` are enabled) sits beside Board, Summary and Rules and clears `tab=home`
+when searching tickets; the global shell, the right rail, a new editor,
+product-approver management and ownership transfer remain outside Rules.

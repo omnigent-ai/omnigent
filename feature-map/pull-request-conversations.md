@@ -11,6 +11,8 @@ together in Comments.
   a list with navigation back from details. The list header's
   **Filter pull requests by status** menu narrows it to Open, Draft, Merged or
   Closed with per-status counts; the choice survives opening a PR and returning.
+  Its **Show fields** menu picks the Number, Repository and Status each row shows
+  after the always-visible title, remembered per device across launches.
 - `commit-history`: Comments interleave commit and force-push entries by time,
   with short commit links and exact timestamps on hover. Missing history is
   marked incomplete; the Comments badge counts only comments.
@@ -72,9 +74,13 @@ together in Comments.
   their own tabs), **Open on GitHub**, **Copy GitHub link** and **Copy pull
   request number**, plus **Copy title** once the session's PR list, its overview
   or the link's card has read the PR and **Copy branch name** for the session's
-  own PR. Link is greyed out with its reason when the session already links the
-  PR, is full, or its host can't check the link. While the link has keyboard
-  focus, ⌘K offers the same actions. A side chat's link goes to the side
+  own PR. Link is greyed out with its reason when the session is full or its host
+  can't check the link. Once the session links the PR, those who may change the
+  session's PRs (its owner on a shared session) get **Remove from this session**
+  in its place, last after a separator, host offline included; it's greyed out
+  while another removal or a link of the PR is under way. Others still see Link,
+  greyed out as already linked. While the
+  link has keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
   chat's own session. A GitHub Enterprise link gets the menu only where the
   session already has a PR on that host. While its reply is still streaming in,
   a PR link stays as it was written: a click opens GitHub, and it has no menu,
@@ -163,6 +169,11 @@ covers single-PR details through `rail` and `canvas`.
 covers single and multiple PRs through the desktop and mobile composers.
 `tests/e2e_ui/github/test_session_pr_selection.py::test_session_pr_selection_and_unlink`
 covers linking and unlinking across multiple, single and empty PR states.
+Row fields have component coverage in `web/src/shell/PullRequestPanel.test.tsx`
+(`row fields`). Manually, link PRs from a long non-github.com host such as
+`git.example.com`: each row shows its title first. Under **Show fields**, turn on
+Repository and turn off Status, relaunch the app and confirm the rows keep that
+choice, while hovering a row still shows its full identity and title.
 
 Run `tests/e2e_ui/github/test_github_tab.py::test_reply_to_inline_review_conversation`
 through the instance with recording enabled. Its four variants cover `rail`,

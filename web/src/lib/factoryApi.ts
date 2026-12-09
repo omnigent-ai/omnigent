@@ -75,6 +75,8 @@ export interface FactorySettings {
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
   board_readers?: string[];
+  /** Returned only to the project owner; null or omitted when no Home space is linked. */
+  home_space_id?: string | null;
   /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
@@ -1469,6 +1471,11 @@ export function listRelatedTickets(
 /** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
 export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
+}
+
+/** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
+export function setHomeSpace(projectId: string, spaceId: string | null): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", { home_space_id: spaceId });
 }
 
 /** Files and ticket attachments share the project's authorized content endpoint. */

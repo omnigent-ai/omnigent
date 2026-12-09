@@ -17,6 +17,11 @@ answer, how a pending review is finished or discarded, and the commit history.
   **Checking this repository** until the machine can reach GitHub. After the
   pull request has loaded, the page keeps showing it, with the notice **Can’t
   reach this session’s machine right now. Showing what was loaded before.**
+- `activity-add-comment`: Activity opens with an **Add a comment** button where
+  a new comment will show: under its toolbar newest first, after the timeline
+  oldest first. It runs ⌘K's **Add a comment**, which opens the box pinned below
+  Overview and puts the caret in it; the page has no other comment box. It's
+  disabled while that box can't open, such as during a close or reopen.
 - `comment-recovery`: A comment box, in Overview's Activity or on a line in
   Changes, whose review was started but whose comment wasn't added, says
   **Your review was started, but this comment wasn’t added.** Its **Add to review** button sends the comment again. If the review
@@ -83,8 +88,9 @@ answer, how a pending review is finished or discarded, and the commit history.
   keeps its filter button and **More view options** menu.
 
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
-  the session, opens it in a tab of the workspace sidebar or on GitHub, or copies
-  its link or number; ⌘K offers the same while the link has focus. See
+  the session, opens it in a tab of the workspace sidebar or on GitHub, copies
+  its link or number, or removes it from the session once linked there; ⌘K offers
+  the same while the link has focus. See
   `chat-link-menu` in [Pull request conversations](./pull-request-conversations.md).
 
 ## How to get to it (user POV)
