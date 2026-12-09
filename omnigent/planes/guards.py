@@ -14,6 +14,7 @@ CONVERSATION_READS = frozenset(
     {
         "list_pending_inputs_page",
         "list_pending_inputs",
+        "list_pending_inputs_by_status",
         "get_session_recovery",
         "get_session_interruption_time",
         "list_host_conversation_ids",

@@ -41,6 +41,7 @@ class DeliveryClaim:
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
+MAX_STORED_PENDING_INPUTS = 2 * MAX_PENDING_INPUTS
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
 SPAWN_TREE_READ_CAP = 2000
@@ -114,6 +115,11 @@ CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration
 # is the store layer; the SQLAlchemy store and the server route both import it,
 # and the web client mirrors the literal as ``PROJECT_LABEL_KEY``.
 PROJECT_LABEL_KEY = "omni_project"
+
+
+def pending_input_is_waiting(status: str, startup_state: str | None) -> bool:
+    """Whether a saved input appears in the session's waiting queue."""
+    return status != "failed" and not (startup_state == "cancelled" and status == "incomplete")
 
 
 class DailyCostState(TypedDict):
@@ -649,7 +655,7 @@ class ConversationStore(ABC):
         return [], None
 
     def list_pending_inputs(self, conversation_id: str) -> list[ConversationItem]:
-        """Return all startup inputs (at most ``MAX_PENDING_INPUTS``) in submission order."""
+        """Return startup inputs in submission order, including failed and cancelled leftovers."""
         items: list[ConversationItem] = []
         after: int | None = None
         while True:
@@ -657,6 +663,26 @@ class ConversationStore(ABC):
             items.extend(page)
             if after is None:
                 return items
+
+    def list_pending_inputs_by_status(
+        self,
+        conversation_id: str,
+        *,
+        statuses: tuple[str, ...] = ("completed", "in_progress", "incomplete"),
+        limit: int = MAX_PENDING_INPUTS,
+    ) -> list[ConversationItem]:
+        """Read a bounded prefix of selected startup statuses in submission order."""
+        raise NotImplementedError
+
+    def pending_input_snapshot(
+        self, conversation_id: str, startup_state: str | None
+    ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
+        """Read waiting inputs and recent failures with bounded transcript neighbors."""
+        raise NotImplementedError
+
+    def retry_pending_inputs(self, conversation_id: str) -> int:
+        """Re-admit the oldest failed inputs atomically, up to the waiting capacity."""
+        raise NotImplementedError
 
     def transition_pending_input(
         self,
@@ -670,10 +696,10 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
-        """Atomically settle the startup label against current pending rows.
+        """Atomically settle saved inputs and the startup label under the conversation lock.
 
         With *cancel*, delete unsent inputs and retain cancellation for submitted
-        inputs. Serialize with input claims, appends, and other settlement calls.
+        inputs. Settlement serializes with claims, appends, and other settlement calls.
         Return the submitted input IDs that remain after settlement.
         """
         raise NotImplementedError
@@ -736,6 +762,7 @@ class ConversationStore(ABC):
         self.conversation_storage_location = conversation_storage_location
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
+        self.saved_message_delivery_enabled: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

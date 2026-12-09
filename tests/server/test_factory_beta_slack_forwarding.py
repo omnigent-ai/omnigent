@@ -19,6 +19,7 @@ import sqlalchemy as sa
 from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
+from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import session_messaging
 from omnigent.factory.beta import slack_forwarding as forwarding
@@ -43,7 +44,11 @@ from omnigent.server.sharing_settings import (
     resolve_default_public_sessions_path,
     write_default_public_sessions_override,
 )
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
+    PENDING_INPUT_RESPONSE_ID,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY as ORIGIN_LABEL
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import _damage, seed_legacy_manager_grant
@@ -716,9 +721,11 @@ def _fake_runner(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str, Any]]) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("switch_at_unlink", ["on", "off"])
+@pytest.mark.parametrize(
+    "switch_at_unlink,failed_count", [("on", 0), ("off", 0), ("on", MAX_PENDING_INPUTS)]
+)
 async def test_removing_a_link_drops_only_its_queued_forwards(
-    manager: Any, monkeypatch: pytest.MonkeyPatch, switch_at_unlink: str
+    manager: Any, monkeypatch: pytest.MonkeyPatch, switch_at_unlink: str, failed_count: int
 ) -> None:
     """A forward still queued behind a busy Lead turn must not run once its Slack link is
     removed. A claimed forward, a forward from another manager that's still linked, and an
@@ -726,6 +733,7 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
     says what was dropped."""
     from starlette.datastructures import Headers
 
+    from omnigent.db.db_models import SqlConversationItem, current_workspace_id
     from omnigent.server.factory_turn_cap import entries, terminal_input
     from omnigent.server.schemas import SessionEventInput
     from omnigent.server.startup_inputs import session_inputs
@@ -734,6 +742,10 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
     from tests.server.helpers import register_test_runner
 
     env = manager
+    if failed_count:
+        env.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory,saved_message_delivery"}
+        )
     env.app.state.factory_forwarded_caps_enabled = lambda: True
     linked = await env.client.post(
         f"/v1/projects/{env.project}/slack/links", json={"channel_id": "C0STILLLINKED"}
@@ -766,6 +778,25 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
         return entries(written.get(FORWARDED_INPUT_CAP_LABEL))
 
     try:
+        # Failed inputs can fill a page before the waiting forward; unlink must still reach it.
+        failed = {
+            item.id: "failed"
+            for item in env.conversations.append(
+                env.router,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="seed_history",
+                        status="failed",
+                        created_by=ALICE,
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "Earlier input"}]
+                        ),
+                    )
+                    for _ in range(failed_count)
+                ],
+            )
+        }
         busy = await forward(env.headers, "First request")
         # The Lead's current turn is this forward: claimed, and waiting for its end.
         assert env.conversations.transition_pending_input(
@@ -795,7 +826,19 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
             headers=Headers(),
             first=False,
         )
+        if failed:
+            with env.conversations._conv_session_immediate("seed_retained_failures") as session:
+                session.execute(
+                    sa.update(SqlConversationItem)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == env.router,
+                        SqlConversationItem.id.in_(failed),
+                    )
+                    .values(response_id=PENDING_INPUT_RESPONSE_ID)
+                )
         assert queued() == {
+            **failed,
             busy: "incomplete",
             waiting: "in_progress",
             still_linked: "in_progress",
@@ -818,6 +861,7 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
         assert all("conversation_labels.key in (" in sql for sql in label_reads), label_reads
 
         assert queued() == {
+            **failed,
             busy: "incomplete",
             still_linked: "in_progress",
             imitation.id: "in_progress",
