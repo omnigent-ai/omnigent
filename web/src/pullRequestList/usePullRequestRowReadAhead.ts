@@ -1,5 +1,5 @@
 // Prefetch a rested list row's Changes into its page's cache through the shared read-ahead queue,
-// one row at a time and a few a minute, since the session's host shows no GitHub budget.
+// one row per list and a few a minute per window, since the session's host shows no GitHub budget.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
@@ -19,7 +19,6 @@ import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import type { PullRequestListEntry } from "@/shell/PullRequestListRows";
 
 import {
-  claimWindowRow,
   createRowReadAhead,
   formatRowReadAhead,
   type RowReadAhead,
@@ -34,12 +33,11 @@ const documentVisible = () => document.visibilityState === "visible";
 
 /**
  * Whether `entry`'s Changes may be read ahead: an open GitHub PR whose own read gave its head.
- * `"not_ready"` while that read hasn't answered, when it still may.
+ * A row still reading its PR reads nothing ahead; the next rest on it, once read, may.
  */
-export function rowReadsAhead(entry: PullRequestListEntry | undefined): boolean | "not_ready" {
+export function rowReadsAhead(entry: PullRequestListEntry | undefined): boolean {
   if (!entry || entry.offline) return false;
   if ((entry.association.provider ?? "github") !== "github") return false;
-  if (entry.status === "loading") return "not_ready";
   const pr = entry.pr;
   if (entry.status !== "ready" || !pr) return false;
   return pr.state?.toUpperCase() === "OPEN" && !!pr.head_sha && !!pr.base_sha;
@@ -71,7 +69,7 @@ export function usePullRequestRowReadAhead({
   latest.current = { enabled, context, entryFor, ownRow };
 
   const readAhead = useMemo(() => {
-    const controller: RowReadAhead = createRowReadAhead({
+    return createRowReadAhead({
       setTimer: (work, ms) => {
         const handle = setTimeout(work, ms);
         return () => clearTimeout(handle);
@@ -79,10 +77,7 @@ export function usePullRequestRowReadAhead({
       start: (url, trigger) => {
         const now = latest.current;
         const entry = now.entryFor(url);
-        if (!now.enabled || !now.ownRow(url)) return null;
-        const eligible = rowReadsAhead(entry);
-        // A row still reading its own PR starts once it answers, while the rest lasts.
-        if (eligible !== true) return eligible === "not_ready" ? "not_ready" : null;
+        if (!now.enabled || !now.ownRow(url) || !rowReadsAhead(entry)) return null;
         const readSession = pullRequestReadSessionOf({
           conversationId: now.context.conversationId,
           prUrl: url,
@@ -98,7 +93,7 @@ export function usePullRequestRowReadAhead({
           return (
             later.enabled &&
             later.ownRow(url) &&
-            rowReadsAhead(row) === true &&
+            rowReadsAhead(row) &&
             row!.pr!.head_sha === head &&
             row!.pr!.base_sha === base
           );
@@ -125,22 +120,13 @@ export function usePullRequestRowReadAhead({
         // The host's queue paces these with the stacks it reads ahead, and holds them all after a failure.
         const queue = stackWarmupQueueFor(holdKey);
         const owner = {};
-        // One row in the window at a time: a newer rest in any list lets go of this one.
-        // Letting go drops what hasn't been sent; a read already out finishes and stays cached.
-        const release = claimWindowRow(() => {
-          queue.release(owner);
-          // Taken by another list's row, this one starts again on its next rest.
-          controller.dropped(url);
-        });
         queue.submit(owner, wanted);
-        return release;
+        // Letting go drops what hasn't been sent; a read already out finishes and stays cached.
+        return () => queue.release(owner);
       },
     });
-    return controller;
   }, [queryClient]);
 
-  // Each change to the rows lets a rest that's waiting on its row's read try again.
-  useEffect(() => readAhead.rowsChanged());
   // Hiding the window, the host going away or leaving the list ends what a row reads ahead.
   useEffect(() => {
     if (!enabled) readAhead.endAll();

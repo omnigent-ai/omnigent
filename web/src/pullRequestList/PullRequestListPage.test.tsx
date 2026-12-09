@@ -536,9 +536,7 @@ const rowReadAhead = vi.hoisted(() => ({
     pointerEnter: (url: string) => void;
     pointerLeave: (url: string) => void;
     focus: (url: string | null) => void;
-    rowsChanged: () => void;
     endAll: () => void;
-    dropped: (url: string) => void;
   },
 }));
 vi.mock("@/pullRequestList/usePullRequestRowReadAhead", () => ({
@@ -1567,9 +1565,7 @@ describe("PullRequestListPage", () => {
       pointerEnter: vi.fn(),
       pointerLeave: vi.fn(),
       focus: vi.fn(),
-      rowsChanged: vi.fn(),
       endAll: vi.fn(),
-      dropped: vi.fn(),
     };
     beforeEach(() => {
       for (const method of Object.values(controller)) method.mockClear();

@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  claimWindowRow,
   createRowReadAhead,
   formatRowReadAhead,
   resetRowReadAheadForTests,
@@ -12,10 +11,7 @@ import {
 } from "./rowReadAhead";
 
 /** A read-ahead whose starts and ends the test reads back, as `start:url:trigger` and `end:url`. */
-function readAhead({
-  refuse = false,
-  ready = () => true,
-}: { refuse?: boolean; ready?: (url: string) => boolean } = {}) {
+function readAhead({ refuse = false }: { refuse?: boolean } = {}) {
   const events: string[] = [];
   const controller = createRowReadAhead({
     setTimer: (work, ms) => {
@@ -24,10 +20,6 @@ function readAhead({
     },
     start: (url, trigger) => {
       if (refuse) return null;
-      if (!ready(url)) {
-        events.push(`wait:${url}`);
-        return "not_ready";
-      }
       events.push(`start:${url}:${trigger}`);
       return () => events.push(`end:${url}`);
     },
@@ -98,13 +90,25 @@ describe("a row's read-ahead", () => {
     controller.focus("a");
     controller.pointerEnter("a");
     rest();
+    expect(events).toEqual(["start:a:keyboard"]);
     controller.pointerLeave("a");
-    expect(events).toEqual(["start:a:pointer"]);
+    expect(events).toEqual(["start:a:keyboard"]);
     controller.focus(null);
-    expect(events).toEqual(["start:a:pointer", "end:a"]);
+    expect(events).toEqual(["start:a:keyboard", "end:a"]);
   });
 
-  it("ends everything at once when asked, a rest still waiting included", () => {
+  it("keeps the keyboard's rest when the pointer sweeps across another row meanwhile", () => {
+    const { controller, events } = readAhead();
+    controller.focus("a");
+    vi.advanceTimersByTime(ROW_READ_AHEAD_DELAY_MS / 3);
+    controller.pointerEnter("b");
+    vi.advanceTimersByTime(ROW_READ_AHEAD_DELAY_MS / 3);
+    controller.pointerLeave("b");
+    rest();
+    expect(events).toEqual(["start:a:keyboard"]);
+  });
+
+  it("ends everything at once when asked, a rest still under the delay included", () => {
     const { controller, events } = readAhead();
     controller.focus("a");
     rest();
@@ -112,61 +116,10 @@ describe("a row's read-ahead", () => {
     controller.endAll();
     rest();
     expect(events).toEqual(["start:a:keyboard", "end:a"]);
-  });
-
-  it("waits on a row whose own read hasn't answered, and starts once it does while the rest lasts", () => {
-    let answered = false;
-    const { controller, events } = readAhead({ ready: () => answered });
-    controller.pointerEnter("a");
-    rest();
-    controller.rowsChanged();
-    expect(events).toEqual(["wait:a", "wait:a"]);
-    answered = true;
-    controller.rowsChanged();
-    expect(events).toEqual(["wait:a", "wait:a", "start:a:pointer"]);
-    // Once started, more changes start nothing again.
-    controller.rowsChanged();
-    expect(events).toEqual(["wait:a", "wait:a", "start:a:pointer"]);
-  });
-
-  it("stops waiting on a row the pointer left", () => {
-    let answered = false;
-    const { controller, events } = readAhead({ ready: () => answered });
-    controller.pointerEnter("a");
-    rest();
-    controller.pointerLeave("a");
-    answered = true;
-    controller.rowsChanged();
-    expect(events).toEqual(["wait:a"]);
-  });
-
-  it("keeps waiting once another list's row rested since, even when its own read answers", () => {
-    let answered = false;
-    const first = readAhead({ ready: () => answered });
-    const second = readAhead();
-    first.controller.focus("a");
-    rest();
-    second.controller.pointerEnter("b");
-    rest();
-    answered = true;
-    first.controller.rowsChanged();
-    expect(first.events).toEqual(["wait:a"]);
-    expect(second.events).toEqual(["start:b:pointer"]);
-  });
-
-  it("starts a dropped row again on its next rest, without ending it twice", () => {
-    const { controller, events } = readAhead();
+    // A source that rested before starts again on its next rest.
     controller.focus("a");
     rest();
-    controller.dropped("a");
-    controller.pointerEnter("a");
-    rest();
-    expect(events).toEqual(["start:a:keyboard", "start:a:pointer"]);
-    // Dropping another row forgets nothing.
-    controller.dropped("b");
-    controller.pointerLeave("a");
-    controller.focus(null);
-    expect(events).toEqual(["start:a:keyboard", "start:a:pointer", "end:a"]);
+    expect(events).toEqual(["start:a:keyboard", "end:a", "start:a:keyboard"]);
   });
 
   it("remembers nothing when a row doesn't start, so leaving it ends nothing", () => {
@@ -196,20 +149,6 @@ describe("the window's allowance", () => {
     }
     expect(takeRowReadAhead(2_000)).toBe(false);
     expect(takeRowReadAhead(61_001)).toBe(true);
-  });
-});
-
-describe("claimWindowRow", () => {
-  it("lets the row before go when another claims the window, and each lets go once", () => {
-    const released: string[] = [];
-    const first = claimWindowRow(() => released.push("a"));
-    claimWindowRow(() => released.push("b"));
-    expect(released).toEqual(["a"]);
-    // The first row ending later lets go of its own reads again, harmlessly, not the second's.
-    first();
-    expect(released).toEqual(["a", "a"]);
-    claimWindowRow(() => released.push("c"));
-    expect(released).toEqual(["a", "a", "b"]);
   });
 });
 

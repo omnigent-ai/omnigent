@@ -205,18 +205,22 @@ describe("usePullRequestRowReadAhead", () => {
     ]);
   });
 
-  it("waits through a rest on a row still reading its PR, and reads ahead once it answers", async () => {
+  it("reads nothing for a rest on a row still reading its PR, and reads on the next rest once it has", async () => {
     const asked = stubHost();
     const loading = entry(OPEN, { status: "loading", pr: undefined });
     const view = renderList({ entries: [loading] });
     act(() => readAhead!.pointerEnter(OPEN));
     await settle(300);
-    expect(asked).toEqual([]);
+    // Its PR answers while the pointer still rests there: that rest still reads nothing.
     view.rerender(
       <QueryClientProvider client={client}>
         <ListRows entries={[entry(OPEN)]} />
       </QueryClientProvider>,
     );
+    await settle();
+    expect(asked).toEqual([]);
+    act(() => readAhead!.pointerLeave(OPEN));
+    act(() => readAhead!.pointerEnter(OPEN));
     await settle();
     expect(asked.toSorted()).toEqual(["files", "patch"]);
     expect(lines).toEqual([
@@ -224,18 +228,16 @@ describe("usePullRequestRowReadAhead", () => {
     ]);
   });
 
-  it("reads nothing for a merged row, a sub-agent's row, or a sweep across rows", async () => {
+  it("reads nothing for a sub-agent's row", async () => {
     const asked = stubHost();
-    renderList({ entries: [entry(OPEN), entry(MERGED)], ownRow: (url) => url !== OPEN });
-    act(() => readAhead!.pointerEnter(MERGED));
-    await settle(300);
+    renderList({ entries: [entry(OPEN)], ownRow: () => false });
     act(() => readAhead!.pointerEnter(OPEN));
     await settle(300);
     expect(asked).toEqual([]);
     expect(lines).toEqual([]);
   });
 
-  it("reads one row ahead in the window, and lets a row another list took it from read again", async () => {
+  it("reads one row ahead per list: a rest in another list leaves the first row's reads queued", async () => {
     let answerFiles: () => void = () => {};
     const filesHeld = new Promise<void>((resolve) => {
       answerFiles = resolve;
@@ -255,40 +257,7 @@ describe("usePullRequestRowReadAhead", () => {
     answerFiles();
     await settle();
     expect(askedFor).toContain(`files:${OTHER}`);
-    expect(askedFor).not.toContain(`patch:${OPEN}`);
-    // Back on the first row: it reads the patch the other list's rest cancelled.
-    act(() => lists.a!.pointerEnter(OPEN));
-    await settle();
     expect(askedFor).toContain(`patch:${OPEN}`);
-    expect(lines.at(-1)).toBe(
-      "[omnigent] pull request row read ahead trigger=pointer outcome=started reads=1",
-    );
-  });
-
-  it("keeps a newer rest in another list when an older one's row finishes reading its PR", async () => {
-    let answerFiles: () => void = () => {};
-    const filesHeld = new Promise<void>((resolve) => {
-      answerFiles = resolve;
-    });
-    stubHost((kind, prUrl) => (kind === "files" && prUrl === OTHER ? filesHeld : undefined));
-    const loading = entry(OPEN, { status: "loading", pr: undefined });
-    const lists2 = (first: PullRequestListEntry) => (
-      <QueryClientProvider client={client}>
-        <ListRows name="a" entries={[first]} />
-        <ListRows name="b" entries={[entry(OTHER)]} />
-      </QueryClientProvider>
-    );
-    const view = render(lists2(loading));
-    // The keyboard rests on a row still reading its PR, then the pointer on another list's row.
-    act(() => lists.a!.focus(OPEN));
-    await settle(300);
-    act(() => lists.b!.pointerEnter(OTHER));
-    await vi.waitFor(() => expect(askedFor).toEqual([`files:${OTHER}`]));
-    // The first row's PR answers while the keyboard still rests on it.
-    view.rerender(lists2(entry(OPEN)));
-    answerFiles();
-    await settle();
-    expect(askedFor).toEqual([`files:${OTHER}`, `patch:${OTHER}`]);
   });
 
   it("counts the window's allowance across lists, and says when it's used", async () => {
@@ -397,7 +366,7 @@ describe("rowReadsAhead", () => {
     expect(rowReadsAhead(entry(OPEN))).toBe(true);
     expect(rowReadsAhead(entry(MERGED))).toBe(false);
     expect(rowReadsAhead(entry(OPEN, { offline: true }))).toBe(false);
-    expect(rowReadsAhead(entry(OPEN, { status: "loading", pr: undefined }))).toBe("not_ready");
+    expect(rowReadsAhead(entry(OPEN, { status: "loading", pr: undefined }))).toBe(false);
     expect(rowReadsAhead(entry(OPEN, { status: "error" }))).toBe(false);
     expect(rowReadsAhead(entry(OPEN, { pr: undefined }))).toBe(false);
     expect(
