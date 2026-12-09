@@ -4195,10 +4195,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if item.response_id == PENDING_INPUT_RESPONSE_ID:
                     new_pending[cast(str, values["id"])] = item.status
             if new_pending:
-                startup = session.get(
-                    SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
-                )
-                startup_state = startup.value if startup is not None else None
                 stored = session.scalar(
                     select(func.count()).select_from(
                         select(SqlConversationItem.id)
@@ -4216,15 +4212,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "Undelivered messages are piling up. Resend them or start a new session.",
                         code=ErrorCode.CONFLICT,
                     )
-                queued = _count_waiting_inputs(session, conversation_id, startup_state)
-                new_waiting = sum(
-                    pending_input_is_waiting(status, startup_state)
-                    for status in new_pending.values()
-                )
-                if queued + new_waiting > MAX_PENDING_INPUTS:
-                    raise OmnigentError(
-                        "Too many messages waiting for startup", code=ErrorCode.CONFLICT
+                if stored_limit > MAX_PENDING_INPUTS:
+                    startup = session.get(
+                        SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
                     )
+                    startup_state = startup.value if startup is not None else None
+                    queued = _count_waiting_inputs(session, conversation_id, startup_state)
+                    new_waiting = sum(
+                        pending_input_is_waiting(status, startup_state)
+                        for status in new_pending.values()
+                    )
+                    if queued + new_waiting > MAX_PENDING_INPUTS:
+                        raise OmnigentError(
+                            "Too many messages waiting for startup", code=ErrorCode.CONFLICT
+                        )
 
             conv_row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
             has_new_conversation_activity = any(

@@ -190,8 +190,22 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
 
     startup = env.app.state.startup_inputs
     if case == "flag_off":
-        failures = env.conv_store.append(
-            session_id, [saved("failed") for _ in range(MAX_PENDING_INPUTS)]
+        with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+            accepted = env.conv_store.append(session_id, [saved("in_progress")])[0]
+        appends = [
+            sql
+            for sql in statements
+            if sql.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+        ]
+        assert len(appends) == 7, statements
+        assert env.conv_store.transition_pending_input(
+            session_id, accepted.id, expected="in_progress", status="failed"
+        )
+        failures = env.conv_store.list_pending_inputs(session_id)
+        failures.extend(
+            env.conv_store.append(
+                session_id, [saved("failed") for _ in range(MAX_PENDING_INPUTS - 1)]
+            )
         )
         with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
             with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
