@@ -1537,6 +1537,7 @@ describe("the Factory Team", () => {
     });
     renderHome();
     const dialog = await openTeam();
+    pick(dialog, "Reviewer");
     expect(await within(dialog).findByText("Starting session…")).toBeVisible();
     expect(within(dialog).queryByRole("button", { name: "Open session" })).toBeNull();
     running = true;
