@@ -65,7 +65,11 @@ export function FactoryProjectHomeSpace({
     );
   }
 
-  if (space.isError || !space.data) {
+  // Keep the running space mounted through transient background poll errors; replace it only
+  // when the initial load failed or the space is gone / no longer readable.
+  const unavailable =
+    space.isError && (space.data === undefined || isSpaceUnavailable(space.error));
+  if (unavailable || !space.data) {
     const missing = isSpaceUnavailable(space.error);
     return (
       <div

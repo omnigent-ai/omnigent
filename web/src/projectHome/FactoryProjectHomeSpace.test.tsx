@@ -1,6 +1,7 @@
+import { useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -50,12 +51,20 @@ vi.mock("@/spaces/ui/SpaceView", () => ({
   }: {
     space: Space;
     renderToolbar: (commentsButton: React.ReactNode) => React.ReactNode;
-  }) => (
-    <div data-testid="mock-space-view" data-space-id={space.id}>
-      <div role="toolbar">{renderToolbar(<button type="button">Comments</button>)}</div>
-      <div>Space content for {space.name}</div>
-    </div>
-  ),
+  }) => {
+    const [draft, setDraft] = useState("");
+    return (
+      <div data-testid="mock-space-view" data-space-id={space.id}>
+        <div role="toolbar">{renderToolbar(<button type="button">Comments</button>)}</div>
+        <div>Space content for {space.name}</div>
+        <input
+          aria-label="Space draft"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </div>
+    );
+  },
 }));
 
 function makeSpace(id: string, name: string, overrides: Partial<Space> = {}): Space {
@@ -86,6 +95,7 @@ function serverInfo({ spaces = true }: { spaces?: boolean } = {}) {
 
 function stubServer({
   homeSpaceId,
+  omitHomeSpaceField = false,
   spaces = [
     makeSpace("overview_1", "Project Overview"),
     makeSpace("tpl_1", "Template Blueprint", { share_mode: "template" }),
@@ -94,11 +104,13 @@ function stubServer({
   missingSpaceIds = new Set<string>(),
 }: {
   homeSpaceId: string | null;
+  omitHomeSpaceField?: boolean;
   spaces?: Space[];
   missingSpaceIds?: Set<string>;
 }) {
   const state = {
     homeSpaceId,
+    spaceStatusOverride: null as number | null,
     requests: [] as { method: string; path: string; body: unknown }[],
   };
   const settings = () => ({
@@ -108,7 +120,12 @@ function stubServer({
     mandate: "",
     stages: { stages: [{ id: "open", name: "Open" }] },
     permission_level: LEVEL_MANAGE,
-    ...(ownership.owned ? { board_readers: [], home_space_id: state.homeSpaceId } : {}),
+    ...(ownership.owned
+      ? {
+          board_readers: [],
+          ...(omitHomeSpaceField ? {} : { home_space_id: state.homeSpaceId }),
+        }
+      : {}),
   });
 
   vi.stubGlobal(
@@ -142,6 +159,17 @@ function stubServer({
       if (url.pathname === `${PROJECT}/factory/identities` && method === "GET") {
         return Response.json({ identities: [] });
       }
+      if (url.pathname.endsWith("/spend") && method === "GET") {
+        return Response.json({
+          unit: "micro_usd",
+          first_day: 0,
+          last_day: 0,
+          by_day: [],
+          total_micros: 0,
+          approximate: false,
+          approximation_reasons: [],
+        });
+      }
       if (url.pathname === `${PROJECT}/tickets/card-status` && method === "POST") {
         return Response.json({ statuses: {} });
       }
@@ -151,6 +179,12 @@ function stubServer({
       const spaceMatch = /^\/v1\/spaces\/([^/]+)$/.exec(url.pathname);
       if (spaceMatch && method === "GET") {
         const id = spaceMatch[1];
+        if (state.spaceStatusOverride !== null) {
+          return Response.json(
+            { error: { code: "UNAVAILABLE", message: "Error" } },
+            { status: state.spaceStatusOverride },
+          );
+        }
         if (missingSpaceIds.has(id)) {
           return Response.json(
             { error: { code: "NOT_FOUND", message: "Not found" } },
@@ -286,11 +320,43 @@ describe("Factory Home Space", () => {
     expect(onUnlink).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the mounted space and draft on a transient refetch error, and recovers when deleted", async () => {
+    const server = stubServer({ homeSpaceId: "overview_1" });
+    renderWithProviders(
+      <FactoryProjectHomeSpace
+        spaceId="overview_1"
+        active
+        onChangeSpace={vi.fn()}
+        onUnlink={vi.fn()}
+      />,
+    );
+
+    const draft = await screen.findByLabelText("Space draft");
+    fireEvent.change(draft, { target: { value: "unsaved note" } });
+    expect(draft).toHaveValue("unsaved note");
+
+    // Transient server failure during refresh keeps the running SpaceView and its draft mounted.
+    server.spaceStatusOverride = 500;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh Home space" }));
+    await waitFor(() =>
+      expect(
+        server.requests.filter((r) => r.path === "/v1/spaces/overview_1").length,
+      ).toBeGreaterThan(1),
+    );
+    expect(screen.getByTestId("mock-space-view")).toBeInTheDocument();
+    expect(screen.getByLabelText("Space draft")).toHaveValue("unsaved note");
+
+    // Genuine unavailability (404) replaces the mounted SpaceView with the recovery notice.
+    server.spaceStatusOverride = 404;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh Home space" }));
+    expect(await screen.findByText(/This Home space is no longer available/i)).toBeInTheDocument();
+  });
+
   it("lets the owner pick a non-template space or remove the Home space in the dialog", async () => {
     const server = stubServer({ homeSpaceId: "overview_1" });
     const onClose = vi.fn();
     const onSaved = vi.fn();
-    renderWithProviders(
+    const { unmount } = renderWithProviders(
       <FactoryHomeSpaceDialog
         projectId={PROJECT_ID}
         projectName="Payments"
@@ -315,15 +381,99 @@ describe("Factory Home Space", () => {
       body: { home_space_id: "ops_2" },
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+
+    onClose.mockClear();
+    onSaved.mockClear();
+    renderWithProviders(
+      <FactoryHomeSpaceDialog
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        onClose={onClose}
+        onSaved={onSaved}
+      />,
+    );
+    const removeButton = await screen.findByRole("button", { name: "Remove Home space" });
+    fireEvent.click(removeButton);
+    await waitFor(() => {
+      expect(onSaved).toHaveBeenCalledWith(null);
+    });
+    expect(server.requests).toContainEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: null },
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("exposes Home space in the owner project menu only when spaces is enabled", async () => {
+  it("exposes Home space in the owner project menu only when spaces and server support are enabled", async () => {
     stubServer({ homeSpaceId: null });
-    renderWithProviders(<ProjectHomeTitle projectName="Payments" />);
-
-    const trigger = await screen.findByRole("button", { name: "Project actions for Payments" });
-    fireEvent.pointerDown(trigger, { button: 0 });
-
+    const supported = renderWithProviders(<ProjectHomeTitle projectName="Payments" />);
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
     expect(await screen.findByTestId("project-home-space")).toBeInTheDocument();
+    supported.unmount();
+
+    // Older server omitting `home_space_id` hides the menu item so the owner cannot trigger a 422.
+    stubServer({ homeSpaceId: null, omitHomeSpaceField: true });
+    const olderServer = renderWithProviders(<ProjectHomeTitle projectName="Payments" />);
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    await screen.findByTestId("project-edit-mandate");
+    expect(screen.queryByTestId("project-home-space")).not.toBeInTheDocument();
+    olderServer.unmount();
+
+    // Spaces feature off hides the menu item.
+    stubServer({ homeSpaceId: null });
+    const spacesOff = renderWithProviders(<ProjectHomeTitle projectName="Payments" />, {
+      spaces: false,
+    });
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    await screen.findByTestId("project-edit-mandate");
+    expect(screen.queryByTestId("project-home-space")).not.toBeInTheDocument();
+    spacesOff.unmount();
+
+    // Non-owner Manager does not see the owner-only menu item.
+    ownership.owned = false;
+    stubServer({ homeSpaceId: "overview_1" });
+    renderWithProviders(<ProjectHomeTitle projectName="Payments" />);
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    await screen.findByTestId("project-edit-mandate");
+    expect(screen.queryByTestId("project-home-space")).not.toBeInTheDocument();
+  });
+
+  it("clears tab=home when searching tickets and preserves unrelated URL parameters", async () => {
+    stubServer({ homeSpaceId: "overview_1" });
+    function LocationProbe() {
+      const location = useLocation();
+      return <div data-testid="location-search">{location.search}</div>;
+    }
+    renderWithProviders(
+      <>
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />
+        <LocationProbe />
+      </>,
+      { initialEntry: "/projects/Payments?tab=home&tool=team" },
+    );
+
+    expect(await screen.findByTestId("mock-space-view")).toBeInTheDocument();
+    const search = screen.getByRole("searchbox", { name: "Search tickets" });
+    fireEvent.change(search, { target: { value: "invoice" } });
+
+    await waitFor(() => {
+      const params = new URLSearchParams(screen.getByTestId("location-search").textContent ?? "");
+      expect(params.get("tab")).toBeNull();
+      expect(params.get("tool")).toBe("team");
+    });
   });
 });

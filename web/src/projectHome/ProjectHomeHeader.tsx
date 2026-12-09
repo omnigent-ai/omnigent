@@ -324,7 +324,12 @@ function ProjectHomeActionsMenu({
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
   const homeSpaceProjectId =
-    ownerActions && factory.betaAvailable === true && spacesEnabled ? factory.projectId : null;
+    ownerActions &&
+    factory.betaAvailable === true &&
+    factory.homeSpaceSupported === true &&
+    spacesEnabled
+      ? factory.projectId
+      : null;
   // Everyone who reads a Factory project reads its mandate; Managers and the owner change it.
   const mandateProjectId = factory.projectId;
   const canEditMandate =

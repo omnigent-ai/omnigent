@@ -38,6 +38,7 @@ export function FactoryHomeSpaceDialog({
     staleTime: 30_000,
   });
   const spaces = useSpaces();
+  const supported = settings.data !== undefined && "home_space_id" in settings.data;
   const currentId = settings.data?.home_space_id ?? null;
   const [chosenId, setChosenId] = useState<string | null | undefined>(undefined);
   const selectedId = chosenId === undefined ? currentId : chosenId;
@@ -55,7 +56,11 @@ export function FactoryHomeSpaceDialog({
   // Templates are blueprints for creating spaces, not runnable project Home pages.
   const candidates = (spaces.data ?? []).filter((space) => space.share_mode !== "template");
   const canSave =
-    !save.isPending && selectedId !== null && selectedId !== currentId && !settings.isPending;
+    supported &&
+    !save.isPending &&
+    selectedId !== null &&
+    selectedId !== currentId &&
+    !settings.isPending;
 
   return (
     <Dialog
@@ -77,6 +82,10 @@ export function FactoryHomeSpaceDialog({
             <div className="flex justify-center py-8">
               <Spinner className="size-5 text-muted-foreground" aria-label="Loading spaces" />
             </div>
+          ) : !supported ? (
+            <p role="alert" className="py-4 text-sm text-muted-foreground">
+              This server doesn’t support Home spaces yet.
+            </p>
           ) : spaces.isError ? (
             <div role="alert" className="flex flex-col items-start gap-2 py-4 text-sm">
               <p className="text-muted-foreground">Couldn’t load your spaces.</p>

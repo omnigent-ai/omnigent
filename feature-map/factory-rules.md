@@ -78,5 +78,8 @@ URL feedback; `shareLink.test.ts` covers deployment and embedded routing.
 
 Configured landing profiles do not resolve a particular ticket's current sign-off
 policy. Missing fields are not empty policy. Board readers are owner-only and
-shares exclude the owner. Home, the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside this view.
+shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
+configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
+`spaces` are enabled) sits beside Board, Summary and Rules and clears `tab=home`
+when searching tickets; the global shell, the right rail, a new editor,
+product-approver management and ownership transfer remain outside Rules.
