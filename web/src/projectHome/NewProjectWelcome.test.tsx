@@ -182,6 +182,24 @@ describe("a new project's welcome", () => {
     expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull();
   });
 
+  it("isn't released by an old error the Lead chat loads from its history", async () => {
+    state.team = [lead];
+    renderWelcome();
+    fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull(),
+    );
+    const old: AnyBlock = {
+      type: "error",
+      ctx: { ...ctx, createdAtS: 1_700_000_000 },
+      message: "An earlier turn failed",
+      source: "runner",
+      code: "",
+    };
+    act(() => conversationRegistry.acquire("lead-session").setState({ blocks: [greeting, old] }));
+    expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull();
+  });
+
   it("never offers setup again while one is under way", () => {
     state.team = [lead];
     // The Lead's live setup, even with nothing proposed yet.

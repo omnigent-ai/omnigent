@@ -325,6 +325,60 @@ describe("the Lead's proposed setup", () => {
     );
   });
 
+  it("decides again on the Lead's update when the part didn't change", async () => {
+    state.proposal = liveProposal();
+    const replaced =
+      "This setup was replaced by a newer proposal from the Lead; review that one instead";
+    vi.mocked(applySetupProposal)
+      .mockImplementationOnce(async () => {
+        // The Lead's next round lands first, with this role unchanged.
+        state.proposal = liveProposal({ id: "setup-2" });
+        throw new Error(replaced);
+      })
+      .mockImplementationOnce(async () => ({
+        id: "setup-2",
+        applied: 1,
+        failed: 0,
+        results: [{ item: "role", name: "Backend Engineer", status: "applied" }],
+        notified: true,
+      }));
+    renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    fireEvent.click(within(live).getByRole("button", { name: "Accept Backend Engineer" }));
+    await waitFor(() => expect(applySetupProposal).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(applySetupProposal).mock.calls[1]?.[1]).toBe("setup-2");
+    expect(within(live).queryByRole("alert")).toBeNull();
+  });
+
+  it("asks to check a part again when the Lead's update changed it", async () => {
+    state.proposal = liveProposal();
+    vi.mocked(applySetupProposal).mockImplementationOnce(async () => {
+      const [engineer, reviewer] = liveProposal().roles;
+      state.proposal = liveProposal({
+        id: "setup-2",
+        roles: [{ ...engineer, instructions: "You own the API and the jobs." }, reviewer],
+      });
+      throw new Error("This setup was replaced by a newer proposal from the Lead");
+    });
+    renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    fireEvent.click(within(live).getByRole("button", { name: "Accept Backend Engineer" }));
+    expect(await within(live).findByRole("alert")).toHaveTextContent(
+      "The Lead just updated Backend Engineer. Check it, then decide again.",
+    );
+    expect(applySetupProposal).toHaveBeenCalledOnce();
+  });
+
+  it("calls ending the Lead's live setup End setup in its review, too", async () => {
+    state.proposal = liveProposal();
+    renderBanner();
+    const live = await screen.findByTestId("live-setup");
+    fireEvent.click(within(live).getByRole("button", { name: "Review and edit" }));
+    const dialog = screen.getByTestId("setup-proposal-dialog");
+    expect(within(dialog).getByRole("button", { name: "End setup" })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Dismiss" })).toBeNull();
+  });
+
   it("previews a mandate by its headings", () => {
     expect(mandateHeadings("## Goal\nShip.\n\n### Approvals\nMerges.\nNot # a heading")).toBe(
       "Goal · Approvals",

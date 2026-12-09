@@ -57,12 +57,15 @@ function markProjectSetup(
   });
 }
 
-/** What the Lead chat shows of failed sends: errors, denials and failed inputs. */
+/** What the Lead chat shows live of failed sends: errors, denials and failed inputs. */
 function leadChatFailureMarks(sessionId: string): number {
   const state = conversationRegistry.peek(sessionId)?.getState();
   if (state === undefined) return 0;
+  // Errors loaded from history carry a server time; they're older than this request.
   const marks = state.blocks.filter(
-    (block) => block.type === "error" || block.type === "policy_denied",
+    (block) =>
+      (block.type === "error" || block.type === "policy_denied") &&
+      block.ctx.createdAtS === undefined,
   );
   return marks.length + state.failedInputs.length;
 }

@@ -168,7 +168,7 @@ export function SetupProposalBanner({
   );
 }
 
-type LiveItem = { kind: "role"; name: string } | { kind: "part"; part: SetupPart };
+export type LiveItem = { kind: "role"; name: string } | { kind: "part"; part: SetupPart };
 
 function liveItemLabel(item: LiveItem): string {
   return item.kind === "role" ? item.name : PART_LABELS[item.part];
@@ -188,6 +188,26 @@ function liveItemPick(item: LiveItem): ApplySetupInput {
 
 function liveItemRejection(item: LiveItem): RejectSetupInput {
   return item.kind === "role" ? { roles: [item.name] } : { [item.part]: true };
+}
+
+/** The server refused a decision because the Lead's newer update replaced the proposal. */
+function isReplacedError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("replaced by a newer proposal");
+}
+
+/** Whether *item* says the same in the Lead's newer *after* as in *before*, so it can still apply. */
+export function sameLiveItem(item: LiveItem, before: SetupProposal, after: SetupProposal): boolean {
+  if (item.kind === "role") {
+    const find = (proposal: SetupProposal) =>
+      proposal.roles.find((role) => role.name === item.name);
+    const [was, now] = [find(before), find(after)];
+    return was !== undefined && now !== undefined && JSON.stringify(was) === JSON.stringify(now);
+  }
+  return (
+    after[item.part] !== null &&
+    !after.stale.includes(item.part) &&
+    JSON.stringify(before[item.part]) === JSON.stringify(after[item.part])
+  );
 }
 
 /**
@@ -235,10 +255,26 @@ function LiveSetup({
     );
   };
   const decide = useMutation({
-    mutationFn: async ({ item, accept }: { item: LiveItem; accept: boolean }) =>
-      accept
-        ? (await applySetupProposal(projectId, proposal.id, liveItemPick(item))).results
-        : (await rejectSetupProposal(projectId, proposal.id, liveItemRejection(item)), []),
+    mutationFn: async ({ item, accept }: { item: LiveItem; accept: boolean }) => {
+      const send = async (target: SetupProposal) =>
+        accept
+          ? (await applySetupProposal(projectId, target.id, liveItemPick(item))).results
+          : (await rejectSetupProposal(projectId, target.id, liveItemRejection(item)), []);
+      try {
+        return await send(proposal);
+      } catch (error) {
+        if (!isReplacedError(error)) throw error;
+        // The Lead updated its setup meanwhile: decide again only if this part didn't change.
+        const latest = await getSetupProposal(projectId);
+        if (latest === null || !sameLiveItem(item, proposal, latest)) {
+          throw new Error(
+            `The Lead just updated ${liveItemLabel(item)}. Check it, then decide again.`,
+            { cause: error },
+          );
+        }
+        return send(latest);
+      }
+    },
     onSuccess: reportFailures,
     onError: (error) => setProblem(error.message),
     onSettled: refresh,
@@ -253,7 +289,12 @@ function LiveSetup({
         })
       ).results,
     onSuccess: reportFailures,
-    onError: (error) => setProblem(error.message),
+    onError: (error) =>
+      setProblem(
+        isReplacedError(error)
+          ? "The Lead just updated the setup. Check it, then accept again."
+          : error.message,
+      ),
     onSettled: refresh,
   });
   const end = useMutation({
@@ -644,7 +685,8 @@ export function SetupProposalDialog({
           ) : (
             <>
               <Button variant="ghost" disabled={busy} onClick={() => dismiss.mutate()}>
-                Dismiss
+                {/* Dismissing the Lead's live setup ends it, as End setup does. */}
+                {isLiveSetup(proposal) ? "End setup" : "Dismiss"}
               </Button>
               <Button
                 disabled={busy || nothingChosen || blankEdit || replacedBy !== null}
