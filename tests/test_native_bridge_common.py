@@ -11,15 +11,24 @@ from types import SimpleNamespace
 
 import pytest
 
-from omnigent.inner.native_attachments import attachment_cache_dir, materialize_attachment
-from omnigent.native import native_bridge_common
+from omnigent.inner.native_attachments import (
+    attachment_cache_dir,
+    materialize_attachment,
+)
+from omnigent.native import native_bridge_common, owner_claim
+from tests._helpers.native_bridge import write_dead_owner_marker
 
 
 def test_write_owner_pid_marker_records_current_pid(tmp_path: Path) -> None:
     """The marker names the process that prepared the dir (owner-pid invariant)."""
     native_bridge_common.write_owner_pid_marker(tmp_path)
     marker = tmp_path / native_bridge_common.OWNER_PID_FILENAME
-    assert marker.read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert marker.read_text(encoding="utf-8").splitlines()[0] == str(os.getpid())
+    claim = owner_claim.read_owner_claim(tmp_path)
+    assert claim is not None
+    assert claim.pid == os.getpid()
+    assert claim.pid_ns == owner_claim.current_pid_namespace()
+    assert claim.boot_id == owner_claim.current_boot_id()
 
 
 def test_write_owner_pid_marker_swallows_missing_dir(tmp_path: Path) -> None:
@@ -33,13 +42,9 @@ def test_prune_removes_dead_keeps_live_and_unmarked(tmp_path: Path) -> None:
     root = tmp_path / "bridge-root"
     root.mkdir()
 
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(
-        str(dead.pid), encoding="utf-8"
-    )
+    write_dead_owner_marker(dead_dir / "owner.pid")
 
     live_dir = root / "liveowner"
     live_dir.mkdir()
@@ -69,16 +74,23 @@ def test_prune_removes_dead_keeps_live_and_unmarked(tmp_path: Path) -> None:
     assert attachment_cache_dir(unmarked_dir).exists()
 
 
-def test_prune_ignores_non_dir_entries_and_bad_markers(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "raw", [pytest.param("not-an-int", id="invalid"), pytest.param("9" * 10000, id="oversized")]
+)
+def test_prune_ignores_non_dir_entries_and_bad_markers(tmp_path: Path, raw: str) -> None:
     """A stray file and an unparseable marker are left untouched (conservative)."""
     root = tmp_path / "bridge-root"
     root.mkdir()
     (root / "stray-file").write_text("not a dir", encoding="utf-8")
     bad = root / "badmarker"
     bad.mkdir()
-    (bad / native_bridge_common.OWNER_PID_FILENAME).write_text("not-an-int", encoding="utf-8")
+    (bad / native_bridge_common.OWNER_PID_FILENAME).write_text(raw, encoding="utf-8")
 
-    assert native_bridge_common.prune_orphaned_dirs(root) == 0
+    eligible = root / "eligible"
+    eligible.mkdir()
+    write_dead_owner_marker(eligible / "owner.pid")
+    assert native_bridge_common.prune_orphaned_dirs(root) == 1
+    assert not eligible.exists()
     assert (root / "stray-file").exists()
     assert bad.exists()
 
@@ -98,9 +110,7 @@ def test_prune_retains_entry_when_eligibility_check_fails(
     eligible_dir = root / "eligible"
     for bridge_dir in (failing_dir, eligible_dir):
         bridge_dir.mkdir(parents=True)
-        (bridge_dir / native_bridge_common.OWNER_PID_FILENAME).write_text(
-            "999999", encoding="utf-8"
-        )
+        write_dead_owner_marker(bridge_dir / "owner.pid")
     monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: False)
 
     def _should_prune(bridge_dir: Path) -> bool:
@@ -122,7 +132,7 @@ def test_prune_retains_entry_reclaimed_during_eligibility_check(
     bridge_dir = root / "reclaimed"
     bridge_dir.mkdir(parents=True)
     marker = bridge_dir / native_bridge_common.OWNER_PID_FILENAME
-    marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(marker)
     monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: False)
 
     def _reclaim(_bridge_dir: Path) -> bool:
@@ -462,3 +472,43 @@ def test_relay_in_another_workspace_accepts_the_runner_bridge_dir(
     )
 
     assert Path(relay_root) == Path(runner_root) == launch_dir.resolve() / "state" / dirname
+
+
+def test_sweep_qualified_and_legacy_ownership_grid(tmp_path: Path) -> None:
+    # Real process claims expose namespace and reboot ambiguities that PID-only checks miss.
+    root = tmp_path / "sweep"
+    root.mkdir()
+    oversized = root / "oversized"
+    oversized.mkdir()
+    # Invalid ownership must not abort the sweep before an independent dead owner.
+    (oversized / "owner.pid").write_text("9" * 10000)
+    dead = root / "dead"
+    dead.mkdir()
+    raw = write_dead_owner_marker(dead / "owner.pid")
+    native_bridge_common.write_owner_pid_marker(root)
+    for name, marker in {
+        "live": (root / "owner.pid").read_text(),
+        "foreign_namespace": "\n".join(
+            "pid_ns=pid:[foreign]" if line.startswith("pid_ns=") else line
+            for line in raw.splitlines()
+        )
+        + "\n",
+        "foreign_boot": raw + "boot=another-boot\n",
+        "legacy_live": str(os.getpid()),
+        "unknown": "unknown owner",
+    }.items():
+        directory = root / name
+        directory.mkdir()
+        (directory / "owner.pid").write_text(marker)
+    # Retention accepts all candidates but cannot override live or uncertain owners.
+    pruned = native_bridge_common.prune_orphaned_dirs(root, should_prune=lambda path: True)
+    expected = {
+        "live",
+        "foreign_namespace",
+        "foreign_boot",
+        "legacy_live",
+        "unknown",
+        "oversized",
+    }
+    assert pruned == 7 - len(expected)
+    assert {p.name for p in root.iterdir() if p.is_dir() and p.name != ".locks"} == expected

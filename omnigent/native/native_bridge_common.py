@@ -7,11 +7,13 @@ co-locate persistent resume state there. When a launcher crashes or a session
 is abandoned, disposable bridge material must be reclaimed without deleting
 state the native runtime needs to resume.
 
-Every bridge dir carries an ``owner.pid`` marker naming the process that
-prepared it. The marker is refreshed on every turn's bridge prep. The sweep
-considers dirs whose owner is provably dead while leaving live dirs alone;
-harnesses may apply an additional retention policy, which also decides
-whether an unmarked dir is reclaimable.
+Every bridge dir carries an ``owner.pid`` claim naming the process that
+prepared it, its PID namespace and the boot (:mod:`omnigent.native.owner_claim`).
+The claim is refreshed on every turn's bridge prep. The sweep considers dirs
+whose owner is provably dead in the sweeper's own namespace and boot, so a
+sweep from a sandbox with its own PID namespace, where every host process
+looks gone, leaves them alone. Harnesses may apply an additional retention
+policy, which also decides whether an unmarked dir is reclaimable.
 
 This module factors the marker write and the per-root sweep so all five
 harnesses share one implementation (the per-harness modules only supply their
@@ -24,17 +26,20 @@ canonical process-liveness predicate.
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib
+import json
 import logging
 import os
 import shutil
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
+from omnigent.native import owner_claim
 from omnigent.process_logging import data_dir
 
 _logger = logging.getLogger(__name__)
@@ -89,18 +94,75 @@ def _try_bridge_dir_cleanup_lock(bridge_dir: Path) -> Iterator[bool]:
 
 def write_owner_pid_marker(bridge_dir: Path) -> None:
     """
-    Record the current process pid as the owner of *bridge_dir*.
+    Record the current process as the owner of *bridge_dir*.
 
-    Written on every bridge prep so the marker always names the live
-    runner; :func:`prune_orphaned_dirs` reaps only dirs whose marker
-    names a provably-dead process. Best-effort: a failed write (e.g. the
-    dir vanished mid-crash) never raises, matching ``inner/terminal.py``'s
-    owner.pid convention.
+    Written on every bridge prep so the claim always names the live
+    runner, with its PID namespace and boot; :func:`prune_orphaned_dirs`
+    reaps only dirs whose owner is provably dead where the sweep runs.
+    Older sweeps read only an integer and skip this format. Best-effort:
+    a failed write (e.g. the dir vanished mid-crash) never raises.
 
     :param bridge_dir: Per-session bridge directory to mark.
     """
     with contextlib.suppress(OSError):
-        (bridge_dir / OWNER_PID_FILENAME).write_text(str(os.getpid()), encoding="utf-8")
+        owner_claim.write_owner_claim(bridge_dir, filename=OWNER_PID_FILENAME)
+
+
+def read_bridge_session_id(bridge_dir: Path) -> str | None:
+    """Read session identity from config or state, preserving Claude's active owner."""
+    for record, keys in (
+        ("bridge.json", ("active_session_id", "conversation_id")),
+        ("state.json", ("session_id",)),
+    ):
+        try:
+            payload = json.loads((bridge_dir / record).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            continue
+        session_id = next(
+            (payload[key] for key in keys if isinstance(payload.get(key), str) and payload[key]),
+            None,
+        )
+        if session_id is not None:
+            return session_id
+    return None
+
+
+def bridge_serves_session(
+    bridge_dir: Path,
+    session_id: str,
+    *,
+    record: str,
+    session_keys: Sequence[str] = ("session_id",),
+    own_dirs: Collection[Path],
+) -> bool:
+    """Whether *bridge_dir*'s own record names *session_id*, so removing it harms no other.
+
+    A session's bridge id label can name any session's dir, and after a ``/clear`` the
+    replacement session keeps using its predecessor's. Without a record, only the
+    session's own dirs count; an unreadable record is kept.
+
+    :param bridge_dir: Bridge dir a session's teardown would remove.
+    :param session_id: The session being torn down, e.g. ``"conv_abc123"``.
+    :param record: The bridge's JSON record file, e.g. ``"state.json"``.
+    :param session_keys: Record fields naming the serving session; the first set wins.
+    :param own_dirs: The dirs the session's own id keys.
+    """
+    try:
+        raw = json.loads((bridge_dir / record).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return bridge_dir in own_dirs
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    serving = next(
+        (raw[key] for key in session_keys if isinstance(raw.get(key), str) and raw[key]), None
+    )
+    return serving == session_id
 
 
 def prune_orphaned_dirs(
@@ -113,10 +175,13 @@ def prune_orphaned_dirs(
 
     The in-run analog of the terminal/process orphan sweeps: scans
     *bridge_root* and removes each immediate child dir whose ``owner.pid``
-    marker names a process that no longer exists. A harness may provide an
-    additional eligibility predicate, such as a minimum inactivity period.
-    Conservative in the dangerous direction — a reused/foreign pid reads as
-    alive and is left.
+    claim names a process that no longer exists in this sweep's PID namespace
+    and boot. A claim from another namespace or boot proves nothing here, so
+    its dir is left. An older version's bare-PID marker is checked only from the
+    host's own namespace (see ``owner_claim.legacy_owner_is_gone``). A harness may
+    provide an additional eligibility predicate, such as a minimum inactivity
+    period. Conservative in the dangerous direction — a reused/foreign pid
+    reads as alive and is left.
     Cleanup holds the bridge directory's stable lock while checking the owner
     marker, liveness, and harness-specific eligibility and while removing the
     directory. A replacement runner holds the same lock throughout bridge
@@ -143,6 +208,22 @@ def prune_orphaned_dirs(
     from omnigent.inner.terminal import _process_alive
 
     pruned = 0
+    # One /proc scan per sweep, and only when an older version's marker needs it.
+    nested_pids = functools.cache(owner_claim.nested_namespace_pids)
+
+    def owner_gone(claim: owner_claim.OwnerClaim | None, legacy_pid: int | None) -> bool:
+        if claim is not None:
+            return owner_claim.owner_is_gone(claim, process_alive=_process_alive)
+        return legacy_pid is not None and owner_claim.legacy_owner_is_gone(
+            legacy_pid, process_alive=_process_alive, nested_pids=nested_pids
+        )
+
+    def read_owner(entry: Path) -> tuple[owner_claim.OwnerClaim | None, int | None]:
+        claim = owner_claim.read_owner_claim(entry, filename=OWNER_PID_FILENAME)
+        if claim is not None:
+            return claim, None
+        return None, owner_claim.read_legacy_owner_pid(entry, filename=OWNER_PID_FILENAME)
+
     for entry in bridge_root.iterdir():
         if not entry.is_dir() or entry.name == _LOCK_DIR_NAME:
             continue
@@ -150,16 +231,14 @@ def prune_orphaned_dirs(
             if not acquired:
                 continue
             marker = entry / OWNER_PID_FILENAME
-            pid: int | None
-            try:
-                pid = int(marker.read_text(encoding="utf-8").strip())
-            except FileNotFoundError:
-                pid = None
-            except (OSError, ValueError):
-                continue
-            if pid is None and should_prune is None:
-                continue
-            if pid is not None and _process_alive(pid):
+            claim, legacy_pid = read_owner(entry)
+            owned = claim is not None or legacy_pid is not None
+            if not owned:
+                # No owner to prove dead: an unreadable marker is kept, and an
+                # unmarked dir follows the harness's retention policy.
+                if should_prune is None or marker.exists():
+                    continue
+            elif not owner_gone(claim, legacy_pid):
                 continue
             if should_prune is not None:
                 try:
@@ -169,16 +248,10 @@ def prune_orphaned_dirs(
                     continue
                 if not eligible:
                     continue
-            confirmed_pid: int | None
-            try:
-                confirmed_pid = int(marker.read_text(encoding="utf-8").strip())
-            except FileNotFoundError:
-                confirmed_pid = None
-            except (OSError, ValueError):
+            # A runner that reclaimed the dir meanwhile wrote a new claim.
+            if read_owner(entry) != (claim, legacy_pid) or (not owned and marker.exists()):
                 continue
-            if confirmed_pid != pid or (
-                confirmed_pid is not None and _process_alive(confirmed_pid)
-            ):
+            if owned and not owner_gone(claim, legacy_pid):
                 continue
             cache_dir = attachment_cache_dir(entry)
             shutil.rmtree(entry, ignore_errors=True)
