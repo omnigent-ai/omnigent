@@ -1,16 +1,22 @@
 """Pending startup messages reuse item status, ordering, encryption and deletion."""
 
 import base64
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 from omnigent.db.db_models import SqlConversationItem, workspace_scope
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.errors import OmnigentError
-from omnigent.stores.conversation_store import MAX_PENDING_INPUTS, PENDING_INPUT_RESPONSE_ID
+from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
+    PENDING_INPUT_RESPONSE_ID,
+    STARTUP_LABEL,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -25,7 +31,7 @@ def _input(message="saved prompt", **kwargs):
     )
 
 
-def test_restart_and_concurrent_submission_claims(db_uri):
+def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
     first = SqlAlchemyConversationStore(db_uri)
     second = SqlAlchemyConversationStore(db_uri)
     session = first.create_conversation()
@@ -43,6 +49,87 @@ def test_restart_and_concurrent_submission_claims(db_uri):
         )
     assert sum(claims) == 1
     assert second.list_pending_inputs(session.id)[0].status == "incomplete"
+    queued = first.append(session.id, [_input("queued during submission")])[0]
+    first.set_labels(session.id, {STARTUP_LABEL: "cancelled"})
+    entered, release = threading.Event(), threading.Event()
+    competing = threading.Barrier(3)
+    first_lock = first._lock_conversation
+    lock_updates = []
+
+    def held_lock(transaction, conversation_id):
+        first_lock(transaction, conversation_id)
+        entered.set()
+        assert release.wait(10)
+
+    def observe_lock_attempt(connection, cursor, statement, parameters, context, executemany):
+        statement = statement.upper()
+        if statement.startswith("UPDATE CONVERSATIONS"):
+            lock_updates.append(statement)
+        if not release.is_set() and (
+            statement.startswith("BEGIN IMMEDIATE")
+            or ("FOR UPDATE" in statement and "CONVERSATIONS" in statement)
+        ):
+            competing.wait(timeout=5)
+
+    with (
+        ExitStack() as listeners,
+        monkeypatch.context() as patch,
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        patch.setattr(first, "_lock_conversation", held_lock)
+        cleanup = pool.submit(first.settle_pending_inputs, session.id, cancel=True)
+        try:
+            assert entered.wait(5)
+            event.listen(second._conv_engine, "before_cursor_execute", observe_lock_attempt)
+            listeners.callback(
+                event.remove, second._conv_engine, "before_cursor_execute", observe_lock_attempt
+            )
+            finish = pool.submit(second.settle_pending_inputs, session.id)
+            other_stop = pool.submit(second.settle_pending_inputs, session.id, cancel=True)
+            competing.wait(timeout=5)
+            assert not finish.done() and not other_stop.done()
+        finally:
+            release.set()
+        assert cleanup.result(timeout=5) == [item.id]
+        assert finish.result(timeout=5) == [item.id]
+        assert other_stop.result(timeout=5) == [item.id]
+    if db_uri.startswith("sqlite"):
+        assert len(lock_updates) == 2
+        assert all("WHERE WORKSPACE_ID = " in sql and "AND ID = " in sql for sql in lock_updates)
+    assert first.get_item(session.id, queued.id) is None
+    assert first.get_labels(session.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
+    assert not first.transition_pending_input(
+        session.id, queued.id, expected="in_progress", status="incomplete"
+    )
+    fresh = first.append(session.id, [_input("after Stop")])[0]
+    assert first.transition_pending_input(session.id, item.id, expected="incomplete", status=None)
+    assert first.settle_pending_inputs(session.id) == []
+    assert first.get_labels(session.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "ready"}
+    assert first.list_pending_inputs(session.id) == [fresh]
+    first.settle_pending_inputs(session.id, cancel=True)
+    assert first.get_labels(session.id, (STARTUP_LABEL,)) == {}
+
+
+def test_pending_input_cleanup_rolls_back_labels_and_deletions_together(db_uri, monkeypatch):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    submitted, queued = store.append(session.id, [_input(), _input()])
+    assert store.transition_pending_input(
+        session.id, submitted.id, expected="in_progress", status="incomplete"
+    )
+    store.set_labels(session.id, {STARTUP_LABEL: "ready"})
+
+    def fail_label_write(*_args, **_kwargs):
+        raise RuntimeError("storage failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store._upsert_labels", fail_label_write
+        )
+        with pytest.raises(RuntimeError, match="storage failure"):
+            store.settle_pending_inputs(session.id, cancel=True)
+    assert store.get_item(session.id, queued.id) is not None
+    assert store.get_labels(session.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "ready"}
 
 
 def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
@@ -121,9 +208,16 @@ def test_host_pagination_and_workspace_isolation(db_uri):
         store.append(session_id, [_input()])
     assert store.list_host_conversation_ids(host_id, limit=2) == ids[:2]
     assert store.list_host_conversation_ids(host_id, after=ids[1], limit=2) == ids[2:]
+    store.set_labels(ids[0], {STARTUP_LABEL: "cancelled"})
+    original_inputs = {session_id: store.list_pending_inputs(session_id) for session_id in ids}
     with workspace_scope(17):
         assert store.list_host_conversation_ids(host_id) == []
         assert store.list_pending_inputs(ids[0]) == []
+        assert store.settle_pending_inputs(ids[0], cancel=True) == []
+    assert {
+        session_id: store.list_pending_inputs(session_id) for session_id in ids
+    } == original_inputs
+    assert store.get_labels(ids[0], (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
     if not db_uri.startswith("sqlite"):
         return  # The plan check below uses SQLite's EXPLAIN syntax.
     with store._session("test_host_query_plan") as db:

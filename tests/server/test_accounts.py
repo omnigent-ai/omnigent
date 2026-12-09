@@ -956,6 +956,7 @@ def _build_accounts_app(
     monkeypatch: pytest.MonkeyPatch,
     *,
     init_admin_password: str | None,
+    db_uri: str | None = None,
 ) -> Iterator[TestClient]:
     """Build a production-shaped accounts-mode app + TestClient.
 
@@ -969,6 +970,7 @@ def _build_accounts_app(
     :param init_admin_password: When set, bootstrap creates the admin
         with it (admin exists, no setup pending). When ``None``, no
         admin is created and ``/v1/info`` reports ``needs_setup``.
+    :param db_uri: An isolated database, or None to migrate a fresh SQLite file.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
@@ -990,7 +992,7 @@ def _build_accounts_app(
     # Don't auto-open the browser during tests.
     monkeypatch.setenv("OMNIGENT_ACCOUNTS_AUTO_OPEN", "0")
 
-    db_url = f"sqlite:///{tmp_path}/test.db"
+    db_url = db_uri or f"sqlite:///{tmp_path}/test.db"
     from omnigent.db.utils import get_or_create_engine
     from omnigent.runtime import init as init_runtime
     from omnigent.runtime import telemetry
@@ -1052,12 +1054,22 @@ def _build_accounts_app(
 
 
 @pytest.fixture
-def accounts_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+def accounts_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> Iterator[TestClient]:
     """Accounts-mode app with the admin pre-seeded (``admin`` / ``admin-pw-12345``).
 
     The common case for route tests — an admin already exists, so
     ``/v1/info`` reports ``needs_setup=false`` and ``_login`` works.
     """
+    yield from _build_accounts_app(
+        tmp_path, monkeypatch, init_admin_password="admin-pw-12345", db_uri=db_uri
+    )
+
+
+@pytest.fixture
+def accounts_app_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    """Keep the setup lockout check on a newly migrated database."""
     yield from _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
 
 
@@ -1428,7 +1440,7 @@ def test_admin_can_list_users(accounts_app: TestClient) -> None:
 
 def test_admin_list_excludes_legacy_local_and_public_sentinels(
     accounts_app: TestClient,
-    tmp_path: Path,
+    db_uri: str,
 ) -> None:
     """The Members page hides ``"local"`` and ``"__public__"``.
 
@@ -1441,15 +1453,14 @@ def test_admin_list_excludes_legacy_local_and_public_sentinels(
     so listing them on the Members page is dead weight.
 
     We seed both rows directly (bypassing the accounts API, which
-    rejects reserved names) into the same sqlite file the
+    rejects reserved names) into the database the
     ``accounts_app`` fixture wired up, then confirm the admin
     list filter drops them.
     """
     from omnigent.db.db_models import SqlUser
     from omnigent.db.utils import get_or_create_engine, make_managed_session_maker
 
-    db_url = f"sqlite:///{tmp_path}/test.db"
-    engine = get_or_create_engine(db_url)
+    engine = get_or_create_engine(db_uri)
     session_maker = make_managed_session_maker(engine)
     with session_maker() as session:
         for sentinel in ("local", "__public__"):
@@ -1661,7 +1672,7 @@ def test_admin_can_delete_normal_member(accounts_app: TestClient) -> None:
     assert "alice" not in {u["id"] for u in post["users"]}
 
 
-def test_delete_user_revokes_durable_authority(accounts_app: TestClient, tmp_path: Path) -> None:
+def test_delete_user_revokes_durable_authority(accounts_app: TestClient, db_uri: str) -> None:
     """Deleting a user also kills everything that could act as them later.
 
     Scheduled tasks are disabled, refresh grants revoked, hosts removed,
@@ -1678,7 +1689,6 @@ def test_delete_user_revokes_durable_authority(accounts_app: TestClient, tmp_pat
         SqlAlchemyScheduledTaskStore,
     )
 
-    db_url = f"sqlite:///{tmp_path}/test.db"
     cookie_secret = bytes.fromhex(os.environ["OMNIGENT_ACCOUNTS_COOKIE_SECRET"])
     admin = _login(accounts_app, "admin", "admin-pw-12345")
     invite = admin.post("/auth/invite", json={}).json()["token"]
@@ -1696,13 +1706,13 @@ def test_delete_user_revokes_durable_authority(accounts_app: TestClient, tmp_pat
     refresh_token = r.json()["refresh_token"]
     assert alice.get("/auth/me").status_code == 200
 
-    tasks = SqlAlchemyScheduledTaskStore(db_url)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
     task = tasks.create(
         uuid.uuid4().hex, "nightly", "do it", "FREQ=DAILY", "alice", uuid.uuid4().hex, "UTC"
     )
-    hosts = HostStore(db_url)
+    hosts = HostStore(db_uri)
     host = hosts.upsert_on_connect(uuid.uuid4().hex, "laptop", "alice")
-    grants = DeviceGrantStore(db_url)
+    grants = DeviceGrantStore(db_uri)
     grant = grants.get_by_refresh_hash(hash_secret(refresh_token, cookie_secret))
     assert grant is not None and grant.user_id == "alice"
 
@@ -2101,19 +2111,19 @@ def test_setup_writes_loopback_cli_token(
     assert cli_auth.load_token(base_url) is not None
 
 
-def test_setup_409_once_an_admin_exists(accounts_app: TestClient) -> None:
+def test_setup_409_once_an_admin_exists(accounts_app_fresh: TestClient) -> None:
     """/auth/setup hard-locks the instant any account exists.
 
     This is the gate that stops the unauthenticated route from being
     used to escalate or add a second admin after first-run. The
-    ``accounts_app`` fixture pre-seeds an admin, so setup must 409.
+    ``accounts_app_fresh`` fixture pre-seeds an admin, so setup must 409.
     """
-    resp = accounts_app.post(
+    resp = accounts_app_fresh.post(
         "/auth/setup", json={"username": "mallory", "password": "mallory-pw-12345"}
     )
     assert resp.status_code == 409, resp.text
     # And no account was created by the rejected call.
-    assert accounts_app.get("/v1/info").json()["needs_setup"] is False
+    assert accounts_app_fresh.get("/v1/info").json()["needs_setup"] is False
 
 
 def test_setup_is_single_use(accounts_app_needs_setup: TestClient) -> None:

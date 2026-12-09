@@ -28,7 +28,7 @@ def create_session(client, *, guardrails=None):
 
 
 @pytest.fixture
-def setup_app(tmp_path, monkeypatch, request):
+def setup_app(tmp_path, monkeypatch, request, db_uri):
     import omnigent.server.app as app_module
 
     # Tests add API routes after create_app; the SPA catch-all would hide them.
@@ -41,9 +41,7 @@ def setup_app(tmp_path, monkeypatch, request):
             SqlAlchemyScheduledTaskStore,
         )
 
-        kwargs["scheduled_task_store"] = SqlAlchemyScheduledTaskStore(
-            str(kwargs["account_store"]._engine.url)
-        )
+        kwargs["scheduled_task_store"] = SqlAlchemyScheduledTaskStore(db_uri)
         from omnigent.server.feature_flags import resolve_feature_flags
 
         persistent = getattr(request, "param", False)
@@ -63,7 +61,9 @@ def setup_app(tmp_path, monkeypatch, request):
 
     monkeypatch.setattr(app_module, "create_app", capture)
     monkeypatch.delenv("OMNIGENT_OIDC_ISSUER", raising=False)
-    yield_from = _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
+    yield_from = _build_accounts_app(
+        tmp_path, monkeypatch, init_admin_password="admin-pw-12345", db_uri=db_uri
+    )
     client = next(yield_from)
     try:
         admin = _login(client, "admin", "admin-pw-12345")
@@ -889,7 +889,9 @@ async def test_stale_schedule_cannot_contact_replacement_host(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("admitted", [False, True])
-async def test_scheduled_dispatch_obeys_revocation_boundary(setup_app, monkeypatch, admitted):
+async def test_scheduled_dispatch_obeys_revocation_boundary(
+    setup_app, monkeypatch, admitted, db_uri
+):
     import asyncio
     import json
     import uuid
@@ -920,7 +922,7 @@ async def test_scheduled_dispatch_obeys_revocation_boundary(setup_app, monkeypat
             HostHelloFrame(version="0.15.0", frame_protocol_version=1, name="review-host"),
             "alice",
         )
-    tasks = SqlAlchemyScheduledTaskStore(str(stores["account_store"]._engine.url))
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
     task = tasks.create(
         uuid.uuid4().hex,
         "review-fire",

@@ -38,8 +38,43 @@ _install-omnidev:
 _check-omnidev:
     command -v omnidev >/dev/null 2>&1
 
+# Reinstall unless the installed omnidev was built from this checkout's omnidev source (committed
+# tree, local edits, untracked files). The binary reports its own build fingerprint via --source-id.
 _ensure-omnidev:
-    command -v omnidev >/dev/null 2>&1 || just _install-omnidev
+    #!/usr/bin/env bash
+    set -euo pipefail
+    untracked() { git ls-files --others --exclude-standard -- dev/omnidev; }
+    reported_id() { omnidev --source-id 2>/dev/null | sed -n "s/^omnidev-source-id //p"; }
+    if [ ! -e .git ]; then
+        # Not a git checkout (e.g. a source archive): nothing to compare, so keep an installed binary.
+        if command -v omnidev >/dev/null 2>&1; then exit 0; fi
+        source_id=unknown
+    elif ! source_id=$({ git rev-parse HEAD:dev/omnidev \
+        && git diff --no-ext-diff --no-textconv --no-color --binary HEAD -- dev/omnidev \
+        && untracked && untracked | git hash-object --stdin-paths; } | git hash-object --stdin); then
+        echo "warning: could not fingerprint dev/omnidev, so omnidev is rebuilt on every run" >&2
+        # One-off ID: never matches an installed binary, yet still lets the check below verify this build.
+        source_id="unfingerprinted-$$-$(date +%s)"
+    fi
+    if command -v omnidev >/dev/null 2>&1 && [ "$(reported_id)" = "$source_id" ]; then exit 0; fi
+    echo "omnidev is missing or was built from other source (an older version or another checkout); reinstalling…"
+    if ! OMNIDEV_SOURCE_ID=$source_id just _install-omnidev; then
+        # Offline, an old toolchain or a broken build: keep a working setup rather than block `just dev`.
+        if ! command -v omnidev >/dev/null 2>&1; then exit 1; fi
+        echo "warning: could not rebuild omnidev (see the cargo output above); running the installed one," \
+            "which may be stale" >&2
+        exit 0
+    fi
+    hash -r  # the check above may have cached the path of an older omnidev
+    if [ "$(reported_id)" != "$source_id" ]; then
+        if binary=$(command -v omnidev); then
+            echo "error: $binary still isn't this checkout's build after reinstalling (another omnidev" \
+                "earlier on PATH, or the new build fails to start); check with: omnidev --source-id" >&2
+        else
+            echo "error: cargo installed omnidev, but cargo's bin dir is not on PATH" >&2
+        fi
+        exit 1
+    fi
 
 # --- Aggregate setup checks / installs ---
 
@@ -51,9 +86,11 @@ ensure: _ensure-uv _ensure-hooks _ensure-ios _ensure-omnidev
 
 # --- Local dev ---
 
+# Local dev pod; `just dev ui` runs only the UI against a remote server.
 [group('dev')]
-dev: _ensure-omnidev
-    omnidev
+[positional-arguments]
+dev *args: _ensure-omnidev
+    omnidev "$@"
 
 [group('dev')]
 dev-mobile: _ensure-omnidev
@@ -111,7 +148,18 @@ generate-theme-palettes: _ensure-web
 # --- Electron desktop app ---
 
 _ensure-electron:
-    cd web/electron && test -d node_modules || pnpm install
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd web/electron
+    test -d node_modules || pnpm install
+    # A macOS package is built for both CPUs and each needs its own native
+    # Keychain binding, but a plain install fetches only this machine's.
+    if [ "$(uname)" = "Darwin" ] && ! node -e '
+        const fromKeyring = require("node:module").createRequire(require.resolve("@napi-rs/keyring"));
+        for (const cpu of ["x64", "arm64"]) fromKeyring.resolve(`@napi-rs/keyring-darwin-${cpu}`);
+    ' 2>/dev/null; then
+        (cd ../.. && pnpm install --filter ./web --filter ./web/electron --cpu x64 --cpu arm64)
+    fi
 
 [group('electron')]
 electron-dev: _ensure-web _ensure-electron

@@ -16,6 +16,7 @@ from mcp.types import ElicitRequestParams, ElicitResult
 from mcp.types import Tool as McpToolDef
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.runner.mcp_metrics import record_connection_outcome
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
 from omnigent.tools.base import is_valid_tool_name
 from omnigent.tools.mcp import McpServerConnection
@@ -817,9 +818,11 @@ class RunnerMcpManager:
                 try:
                     tools = await conn.connect()
                 except asyncio.CancelledError:
+                    record_connection_outcome(server.config.transport, "cancelled")
                     await self._safe_close(conn, spec_hash, server.config.name)
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    record_connection_outcome(server.config.transport, "error")
                     async with self._lock:
                         server.error = f"{type(exc).__name__}: {exc}"
                         server.connection = None
@@ -834,6 +837,7 @@ class RunnerMcpManager:
                     )
                     return
 
+                record_connection_outcome(server.config.transport, "success")
                 async with self._lock:
                     server.connection = conn
                     server.tools = tools
