@@ -205,7 +205,6 @@ export function TicketCardAgents({
               name: agent.name,
               avatar: (
                 <FactoryAvatar
-                  small
                   name={agent.name}
                   colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
                 />
