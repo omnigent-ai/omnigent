@@ -291,8 +291,8 @@ the header menu), and each place is a separate entry point.
   sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
   its **Team** item). For that, Board opening reads the project's roles, for the
   owner only. The Team tool then starts with a **No reviewer set** notice whose
-  **Choose reviewer** opens the Team dialog on **Routing**. Both clear once a
-  reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
+  **Choose reviewer** opens the Team dialog on **Routing**, at the reviewer picker.
+  Both clear once a reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
   channels · Beta** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace

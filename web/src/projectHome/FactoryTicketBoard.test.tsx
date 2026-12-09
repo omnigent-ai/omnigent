@@ -5276,35 +5276,45 @@ describe("Factory project tools", () => {
     expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
   });
 
-  /** The roster with *reviewers* as the project's ordered reviewers; none for an older server. */
-  function serveReviewers(reviewers: () => string[] | undefined) {
+  /** The roster with *initial* as the ordered reviewers (none for an older server), and writes. */
+  function serveReviewers(initial: string[] | undefined) {
     const roster = serveRoster(rosterIdentity({ id: "reviewer", name: "Reviewer" }));
-    return (method: string, path: string, body: unknown): Reply | undefined => {
-      if (method === "PUT" && path === `/v1/projects/${PROJECT_ID}/factory/reviewer`) {
-        const ids = (body as { identity_ids: string[] }).identity_ids;
-        return [200, { identity_id: ids[0] ?? null, identity_ids: ids }];
-      }
-      const reply = roster(method, path);
-      const ids = reviewers();
-      return (
-        reply && [reply[0], { ...(reply[1] as object), ...(ids && { reviewer_identity_ids: ids }) }]
-      );
+    let ids = initial;
+    return {
+      written: () => ids,
+      override: (method: string, path: string, body: unknown): Reply | undefined => {
+        if (method === "PUT" && path === `/v1/projects/${PROJECT_ID}/factory/reviewer`) {
+          ids = (body as { identity_ids: string[] }).identity_ids;
+          return [200, { identity_id: ids[0] ?? null, identity_ids: ids }];
+        }
+        const reply = roster(method, path);
+        return (
+          reply && [
+            reply[0],
+            { ...(reply[1] as object), ...(ids && { reviewer_identity_ids: ids }) },
+          ]
+        );
+      },
     };
   }
 
+  /** Chooses the Reviewer in the Team dialog *dialog*, then closes it. */
+  async function chooseReviewer(dialog: HTMLElement, written: () => string[] | undefined) {
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "Add reviewer" }), {
+      target: { value: "reviewer" },
+    });
+    await waitFor(() => expect(written()).toEqual(["reviewer"]));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+  }
+
   it("marks Team while review has no reviewer, points to choosing one, and clears once chosen", async () => {
-    let reviewers: string[] = [];
-    const roster = serveReviewers(() => reviewers);
+    const reviewers = serveReviewers([]);
     serve({
       owned: true,
       level: LEVEL_EDIT,
       extraSettings: () => ({ review_stage: "open" }),
-      override: (method, path, body) => {
-        const reply = roster(method, path, body);
-        if (method === "PUT" && reply)
-          reviewers = (body as { identity_ids: string[] }).identity_ids;
-        return reply;
-      },
+      override: reviewers.override,
     });
     renderHome(true);
     const rail = await screen.findByRole("tablist", { name: "Project tools" });
@@ -5314,17 +5324,15 @@ describe("Factory project tools", () => {
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     const setup = await within(panel).findByRole("region", { name: "Needs attention" });
     expect(setup).toHaveTextContent(
-      "No reviewer set. Automatic review handoffs need a configured role.",
+      "No reviewer set. Reviews won’t be handed off until you pick a reviewer.",
     );
     fireEvent.click(within(setup).getByRole("button", { name: "Choose reviewer" }));
-    // The Team dialog opens on Routing, where reviewers are chosen.
+    // The Team dialog opens on Routing, at the reviewer picker.
     const dialog = await screen.findByRole("dialog", { name: "Team" });
-    fireEvent.change(within(dialog).getByRole("combobox", { name: "Add reviewer" }), {
-      target: { value: "reviewer" },
-    });
-    await waitFor(() => expect(reviewers).toEqual(["reviewer"]));
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    await waitFor(() =>
+      expect(within(dialog).getByRole("combobox", { name: "Add reviewer" })).toHaveFocus(),
+    );
+    await chooseReviewer(dialog, reviewers.written);
     expect(await within(rail).findByRole("tab", { name: "Team" })).toBeInTheDocument();
     expect(within(rail).queryByTestId("attention-dot")).toBeNull();
     expect(within(panel).queryByRole("region", { name: "Needs attention" })).toBeNull();
@@ -5355,29 +5363,37 @@ describe("Factory project tools", () => {
       marked: false,
     },
   ])("marks Team for $viewer: $marked", async ({ owned, stage, ids, marked }) => {
-    serve({
+    const recorded = serve({
       owned,
       level: LEVEL_MANAGE,
       extraSettings: () => ({ review_stage: stage }),
-      override: serveReviewers(() => ids),
+      override: serveReviewers(ids).override,
     });
-    renderHome(true, "/projects/Payments?tool=team");
+    renderHome(true);
+    const rail = await screen.findByRole("tablist", { name: "Project tools" });
+    await screen.findByTestId("factory-ticket-board");
+    // Before Team opens, only the owner of a review project reads the roles, for the mark.
+    const reads = owned && stage !== null ? 1 : 0;
+    await waitFor(() =>
+      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(reads),
+    );
+    fireEvent.click(within(rail).getByRole("tab", { name: /^Team/ }));
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     await within(panel).findByRole("list", { name: "Team members" });
-    const rail = screen.getByRole("tablist", { name: "Project tools" });
     const name = marked ? "Team: No reviewer set" : "Team";
     expect(within(rail).getByRole("tab", { name })).toBeInTheDocument();
     expect(within(rail).queryAllByTestId("attention-dot")).toHaveLength(marked ? 1 : 0);
     expect(within(panel).queryByRole("region", { name: "Needs attention" }) !== null).toBe(marked);
   });
 
-  it("marks the phone's project menu and its Team item, with no rail to mark", async () => {
+  it("marks the phone's project menu and its Team item until a reviewer is chosen", async () => {
     viewport.phone = true;
+    const reviewers = serveReviewers([]);
     serve({
       owned: true,
       level: LEVEL_EDIT,
       extraSettings: () => ({ review_stage: "open" }),
-      override: serveReviewers(() => []),
+      override: reviewers.override,
     });
     renderHome(true, undefined, { title: true });
     const trigger = await screen.findByRole("button", {
@@ -5387,6 +5403,16 @@ describe("Factory project tools", () => {
     fireEvent.pointerDown(trigger, { button: 0 });
     const team = await screen.findByRole("menuitem", { name: "Team: No reviewer set" });
     expect(within(team).getByTestId("attention-dot")).toBeInTheDocument();
+    // With no rail, the menu's Team opens the panel full screen, which leads to the fix.
+    fireEvent.click(team);
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    fireEvent.click(await within(panel).findByRole("button", { name: "Choose reviewer" }));
+    await chooseReviewer(await screen.findByRole("dialog", { name: "Team" }), reviewers.written);
+    const cleared = await screen.findByRole("button", { name: "Project actions for Payments" });
+    expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
+    fireEvent.pointerDown(cleared, { button: 0 });
+    const item = await screen.findByRole("menuitem", { name: "Team" });
+    expect(within(item).queryByTestId("attention-dot")).toBeNull();
   });
 
   it("opens the Team dialog from Rules' Edit team and routing, with no Team button in the header", async () => {

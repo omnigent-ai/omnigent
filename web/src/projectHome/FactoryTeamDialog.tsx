@@ -185,6 +185,16 @@ export function FactoryTeamDialog({
       <DialogContent
         className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl"
         data-testid="factory-team-dialog"
+        // Opened on Routing to choose a reviewer, the dialog starts at the reviewer picker.
+        onOpenAutoFocus={(event) => {
+          if (initialSelection !== TEAM_ROUTING) return;
+          const picker = (event.currentTarget as HTMLElement).querySelector<HTMLSelectElement>(
+            "[data-reviewer-picker]:not(:disabled)",
+          );
+          if (!picker) return;
+          event.preventDefault();
+          picker.focus();
+        }}
       >
         <DialogHeader>
           <DialogTitle>Team</DialogTitle>
@@ -1329,6 +1339,7 @@ function RoutingChoices({
               Reviews changes
               <select
                 aria-label="Reviews changes"
+                data-reviewer-picker
                 className="rounded-md border bg-background p-2"
                 value={reviewerIdentityId ?? ""}
                 disabled={!access.owner || reviewerBusy}
@@ -1433,6 +1444,7 @@ function ReviewerChoices({
         Add reviewer
         <select
           aria-label="Add reviewer"
+          data-reviewer-picker
           className="rounded-md border bg-background p-2"
           value=""
           disabled={identityIds.length >= FACTORY_REVIEWERS_MAX || available.length === 0}

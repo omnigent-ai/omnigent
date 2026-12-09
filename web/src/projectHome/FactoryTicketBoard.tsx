@@ -87,7 +87,7 @@ import {
   availableProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
-import { hasReviewWorkflow, useReviewerSetupNeeded } from "./FactoryReviewerStatus";
+import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -120,6 +120,7 @@ import {
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
+  hasReviewWorkflow,
   readFactorySettings,
   useFactoryProject,
 } from "./useFactoryProject";

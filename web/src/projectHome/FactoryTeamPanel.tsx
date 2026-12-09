@@ -10,11 +10,7 @@ import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factory
 import { Link } from "@/lib/routing";
 import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
-import {
-  REVIEWER_HANDOFF_MISSING_MESSAGE,
-  reviewerEmptyStateText,
-  TEAM_ROUTING,
-} from "./FactoryTeamDialog";
+import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -86,7 +82,9 @@ export function FactoryTeamPanel({
             <div className="flex min-w-0 flex-col items-start gap-2">
               <p>
                 <span className="font-medium">{reviewerEmptyStateText(true)}.</span>{" "}
-                <span className="text-muted-foreground">{REVIEWER_HANDOFF_MISSING_MESSAGE}</span>
+                <span className="text-muted-foreground">
+                  Reviews won’t be handed off until you pick a reviewer.
+                </span>
               </p>
               <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
                 Choose reviewer

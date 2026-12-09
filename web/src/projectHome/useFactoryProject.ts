@@ -65,6 +65,11 @@ export async function readFactorySettings(projectId: string) {
   }
 }
 
+/** Whether tickets go to a reviewer on entering the settings' review stage. */
+export function hasReviewWorkflow(reviewStage: string | null | undefined): boolean {
+  return reviewStage !== null && reviewStage !== undefined;
+}
+
 /** Resolve the name-based project route, then let the server decide its Factory opt-in. */
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
@@ -150,7 +155,7 @@ export function useFactoryProject(projectName: string): {
       canEditBoard(settings.data.permission_level),
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
-    reviewWorkflow: featureOn && !denied && (settings.data?.review_stage ?? null) !== null,
+    reviewWorkflow: featureOn && !denied && hasReviewWorkflow(settings.data?.review_stage),
     pending:
       serverInfo === "loading" ||
       (featureOn &&

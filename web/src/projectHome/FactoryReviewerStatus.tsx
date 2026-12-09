@@ -21,10 +21,6 @@ function configuredReviewerIds(page: IdentityPage): string[] {
   return page.reviewer_identity_id ? [page.reviewer_identity_id] : [];
 }
 
-export function hasReviewWorkflow(reviewStage: string | null | undefined): boolean {
-  return reviewStage !== null && reviewStage !== undefined;
-}
-
 /** For the owner, who alone sets reviewers: whether tickets enter review with nobody to review. */
 export function useReviewerSetupNeeded(
   projectId: string | null,
