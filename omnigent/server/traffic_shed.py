@@ -20,9 +20,9 @@ HTTP gets ``429`` with ``Retry-After`` and
 with ``1013`` and the JSON reason ``{"code":"load_shed","limit":<class>,
 "retry_after_s":N}``. Shedding applies to new requests and new WebSockets; a
 WebSocket already open stays up until it reconnects. The client surface comes
-from self-reported headers, so this is an availability tool, not access control;
+from self-reported headers, so this is an availability tool, not access control.
 Omnigent components older than their component User-Agents send a bare HTTP
-library User-Agent and count as ``automated``.
+library User-Agent with ``Origin: omnigent://internal`` and count as ``control``.
 
 Nothing is shed unless configured. In the server config::
 
@@ -53,6 +53,7 @@ from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.debug_logging import debug_event
+from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.telemetry.surface import resolve_client_surface
 
 _logger = logging.getLogger(__name__)
@@ -87,15 +88,17 @@ _CONTROL_PATH = re.compile(
 )
 _CHILD_SESSIONS_PATH = re.compile(r"/v1/sessions/[^/]+/child_sessions")
 _COMPONENT_SURFACES = frozenset({"runner", "host", "harness"})
+# What a bare HTTP-library User-Agent (or none) resolves to.
+_UNIDENTIFIED_SURFACES = frozenset({"script", "unknown"})
 _PEOPLE_SURFACES = frozenset({"web", "desktop", "ios", "android", "mobile", "cli"})
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 def _client_headers(scope: Scope) -> dict[str, str]:
-    """The two headers the client-surface classifier reads, lower-cased."""
+    """The headers that identify the client, lower-cased."""
     headers: dict[str, str] = {}
     for name, value in scope.get("headers") or ():
-        if name in (b"user-agent", b"x-omnigent-client"):
+        if name in (b"user-agent", b"x-omnigent-client", b"origin"):
             headers[name.decode("latin-1")] = value.decode("latin-1")
     return headers
 
@@ -127,8 +130,13 @@ def traffic_class(scope: Scope) -> str | None:
         scope["type"] == "websocket" and _TUNNEL_PATH.fullmatch(path)
     ):
         return "control"
-    surface = resolve_client_surface(_client_headers(scope))
-    if surface in _COMPONENT_SURFACES:
+    headers = _client_headers(scope)
+    surface = resolve_client_surface(headers)
+    if surface in _COMPONENT_SURFACES or (
+        # Components older than their component User-Agents send a bare HTTP-library
+        # User-Agent with the internal Origin. The SDK sends that Origin too, but names itself.
+        surface in _UNIDENTIFIED_SURFACES and headers.get("origin") == OMNIGENT_INTERNAL_WS_ORIGIN
+    ):
         return "control"
     if surface not in _PEOPLE_SURFACES:
         return "automated"
@@ -236,14 +244,15 @@ def traffic_shed_from_config(config: Mapping[str, Any]) -> TrafficShedSource | N
     :param config: The whole server config mapping.
     :returns: ``None`` when the block is absent (nothing is installed), else the
         static policy or, with ``override_file``, a callable source.
-    :raises ValueError: If the block is malformed or names an unknown class.
+    :raises ValueError: If the block is malformed, including an explicit null, or
+        names an unknown class.
     """
-    section = config.get(TRAFFIC_SHED_CONFIG_KEY)
-    if section is None:
+    if TRAFFIC_SHED_CONFIG_KEY not in config:
         return None
+    section = config[TRAFFIC_SHED_CONFIG_KEY]
     if not isinstance(section, Mapping):
         raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY} must be a mapping")
-    raw_classes = section.get("classes") or []
+    raw_classes = section.get("classes", [])
     if not isinstance(raw_classes, list) or not all(isinstance(c, str) for c in raw_classes):
         raise ValueError(f"{TRAFFIC_SHED_CONFIG_KEY}.classes must be a list of class names")
     retry_after = section.get("retry_after_s", DEFAULT_RETRY_AFTER_S)
