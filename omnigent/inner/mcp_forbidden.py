@@ -24,9 +24,10 @@ _CLI_WRAPPER = re.compile(
 #   "Server returned 403 insufficient_scope after step-up re-authorization (...)"
 #   "Insufficient scope: required "<scope>""
 _CLIENT_ERROR = re.compile(
-    r"(?:Streamable HTTP error: |SSE error: )?(?:"
+    # The SSE transport always prefixes this one; bare, it is a tool's own error text.
+    r"SSE error: Non-200 status code \((?P<sse>\d{3})\)"
+    r"|(?:Streamable HTTP error: |SSE error: )?(?:"
     r"Error POSTing to endpoint(?: \(HTTP (?P<http>\d{3})\))?: ?"
-    r"|Non-200 status code \((?P<sse>\d{3})\)"
     r"|Server returned (?P<upscope>403) after trying upscoping"
     r"|Server returned (?P<stepup>403) insufficient_scope after step-up re-authorization"
     r"(?: \([^)\n]*\))?"

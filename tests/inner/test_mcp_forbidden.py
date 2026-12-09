@@ -42,6 +42,11 @@ from omnigent.inner.mcp_forbidden import mcp_forbidden_reason
             "Caller lacks the sales role",
         ),
         (
+            "<tool_use_error>Error calling tool (mcp__crm__lookup): SSE error: Non-200 status "
+            "code (403)</tool_use_error>",
+            "The server refused this account (HTTP 403).",
+        ),
+        (
             "<tool_use_error>Error: Error POSTing to endpoint (HTTP 403): Forbidden\nfor this "
             "tenant</tool_use_error>",
             "Forbidden for this tenant",
@@ -74,6 +79,9 @@ def test_client_refusals_carry_the_servers_reason(error: str, reason: str) -> No
         "Streamable HTTP error: Error POSTing to endpoint (HTTP 500): permission denied",
         "Error POSTing to endpoint (HTTP 404): Session not found (403)",
         "SSE error: Non-200 status code (429)",
+        # Only the SSE transport's own prefix makes this status the client's.
+        "Non-200 status code (403)",
+        "<tool_use_error>Error: Non-200 status code (403)</tool_use_error>",
         "Error POSTing to endpoint (HTTP 500): Error POSTing to endpoint: Forbidden",
         # A prefix inside the server's body does not override the client's status.
         "Streamable HTTP error: Error POSTing to endpoint (HTTP 500): "

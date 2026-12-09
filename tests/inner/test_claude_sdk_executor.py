@@ -5389,6 +5389,8 @@ async def test_mcp_refusal_tells_the_model_the_account_lacks_access() -> None:
                 }
             ),
         ),
+        # Without the SSE transport's prefix, this status is the tool's own error text.
+        ("mcp__wiki__read", "Non-200 status code (403)"),
         ("mcp__omnigent__run", "Error POSTing to endpoint (HTTP 403): Forbidden"),
         ("mcp__ghost__run", "Error POSTing to endpoint (HTTP 403): Forbidden"),
         ("Bash", "Error POSTing to endpoint (HTTP 403): Forbidden"),
@@ -5397,6 +5399,21 @@ async def test_mcp_refusal_tells_the_model_the_account_lacks_access() -> None:
         assert await failure(tool_name, error) == {}
         _note_mcp_tool_outcome(state, tool_name, True, error)
     assert state.mcp_server_refusals == {}
+
+
+def test_mcp_refusal_hook_is_skipped_on_an_sdk_without_the_failure_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An SDK that lacks PostToolUseFailure gets no hook the CLI wouldn't know."""
+    import claude_agent_sdk.types as sdk_types
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    monkeypatch.delattr(sdk_types, "PostToolUseFailureHookInput")
+    existing = {"UserPromptSubmit": [object()]}
+    options = sdk_types.ClaudeAgentOptions(hooks=dict(existing))
+    ClaudeSDKExecutor()._install_mcp_forbidden_hook(_make_recovery_fake_sdk(), options, "mcp")
+    assert options.hooks == existing
 
 
 # The relay round trips read the serve-mcp pipe with select(), and the relay keeps its
