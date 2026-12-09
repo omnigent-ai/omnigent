@@ -956,7 +956,7 @@ async def test_cancelled_upload_still_records_its_file_before_the_next_quota_che
     blocked_step: str,
 ) -> None:
     """A request cancelled mid-write finishes the file and its event under the quota lock."""
-    from omnigent.server.routes._sessions import helpers as session_helpers
+    from omnigent.runtime import session_stream
 
     monkeypatch.setattr(
         "omnigent.server.server_config.filesystem_attachment_file_limit", lambda: 1
@@ -964,13 +964,13 @@ async def test_cancelled_upload_still_records_its_file_before_the_next_quota_che
     writing, release = threading.Event(), threading.Event()
     published: list[str] = []
     published_before_append: list[bool] = []
-    real_publish = session_helpers.session_stream.publish
+    real_publish = session_stream.publish
 
     def recording_publish(session: str, payload: dict) -> None:
         published.append(payload.get("type", ""))
         real_publish(session, payload)
 
-    monkeypatch.setattr(session_helpers.session_stream, "publish", recording_publish)
+    monkeypatch.setattr(session_stream, "publish", recording_publish)
     if blocked_step == "blob":
         real_put = LocalArtifactStore.put
 
