@@ -225,7 +225,7 @@ async def start_identity_session(
         if manager_start or router_start or current_account_user() is None
         else nullcontext()
     )
-    starter_authority = RoleSessionAuthority.capture() if manager_start else None
+    starter_authority = RoleSessionAuthority.capture() if manager_start or router_start else None
     with ExitStack() as stack:
         if starter_authority is not None:
             stack.enter_context(

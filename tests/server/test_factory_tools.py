@@ -475,6 +475,64 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     assert conversations.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == BOB
 
 
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+async def test_the_live_router_cannot_refresh_revoked_request_authority(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    form: str,
+) -> None:
+    import sqlalchemy as sa
+    from fastapi import Request
+
+    from omnigent.db.account_authority import account_authority_scope
+    from omnigent.db.db_models import SqlUser
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.identity_sessions import start_identity_session
+
+    client = client_for("factory")
+    _use_role_form(client, form)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    _share(db_uri, project_id, LEVEL_EDIT)
+    lead = await _start(client, project_id, "orchestrator")
+    assert lead.status_code == 200, lead.text
+    source_id = lead.json()["session_id"]
+    app = client._transport.app
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    before = {
+        session.id
+        for session in conversations.list_conversations(limit=10, include_archived=True).data
+    }
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ALICE)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlUser).where(SqlUser.id == ALICE).values(account_generation="router-after")
+        )
+    request = Request({"type": "http", "app": app, "headers": []})
+    with (
+        account_authority_scope(ALICE, "router-before"),
+        pytest.raises(OmnigentError) as refused,
+    ):
+        await start_identity_session(
+            request,
+            app.state.factory,
+            FactoryCaller(BOB, project, LEVEL_EDIT, source_session_id=source_id),
+            identity_id,
+        )
+    assert refused.value.code == ErrorCode.UNAUTHORIZED
+    assert {
+        session.id
+        for session in conversations.list_conversations(limit=10, include_archived=True).data
+    } == before
+    assert (
+        app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
+        is None
+    )
+
+
 @pytest.mark.parametrize("source_kind", ["non-router", "former-router"])
 async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
     client_for: Any,  # noqa: F811
