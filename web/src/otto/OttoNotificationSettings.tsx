@@ -102,12 +102,17 @@ function zoneLabel(zone: string): string {
   return zone.replaceAll("_", " ");
 }
 
-/** The zone Otto reads times in: a searchable list of every zone this browser knows. */
+/**
+ * The zone Otto reads times in: a searchable list of every zone this browser knows. While
+ * none is saved it shows this device's, and picking that one saves it too.
+ */
 function OttoTimeZonePicker({
   zone,
+  saved,
   onChange,
 }: {
   zone: string;
+  saved: boolean;
   onChange: (zone: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -149,7 +154,7 @@ function OttoTimeZonePicker({
                 {...settingsRuntimeChoiceProps(OTTO_QUIET_HOURS_ENTRY, "timezone")}
                 onSelect={() => {
                   setOpen(false);
-                  if (option !== zone) onChange(option);
+                  if (!saved || option !== zone) onChange(option);
                 }}
               >
                 <span className="min-w-0 flex-1 truncate">{zoneLabel(option)}</span>
@@ -332,11 +337,14 @@ export function OttoNotificationsGroup() {
             <span aria-hidden>Time zone</span>
             <OttoTimeZonePicker
               zone={prefs.quietHours.timezone ?? deviceTimeZone()}
+              saved={typeof savedZone === "string"}
               onChange={(timezone) => updateQuiet({ timezone })}
             />
           </div>
-          <p className="text-sm text-muted-foreground">
-            Your working hours and Otto's daily brief use this zone.
+          <p className="text-sm text-muted-foreground" data-testid="otto-timezone-note">
+            {savedZone === null
+              ? "Not saved yet: until you pick a zone, Otto uses UTC for your working hours and daily brief."
+              : "Your working hours and Otto's daily brief use this zone."}
           </p>
         </SettingsItem>
         {save.isError && (

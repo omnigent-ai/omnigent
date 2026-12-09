@@ -127,10 +127,25 @@ describe("Otto's notification settings", () => {
     expect(zone).toBeEnabled();
   });
 
-  it("shows this device's zone until one is saved", async () => {
+  it("saves this device's zone when the person picks it on a fresh profile", async () => {
+    const user = userEvent.setup();
+    const device = deviceTimeZone().replaceAll("_", " ");
     renderWithOtto(<OttoNotificationsGroup />);
-    expect(await screen.findByRole("combobox", { name: "Time zone" })).toHaveTextContent(
-      deviceTimeZone().replaceAll("_", " "),
+    const zone = await screen.findByRole("combobox", { name: "Time zone" });
+    expect(zone).toHaveTextContent(device);
+    expect(await screen.findByTestId("otto-timezone-note")).toHaveTextContent("Not saved yet");
+    await user.click(zone);
+    await user.click(await screen.findByRole("option", { name: device }));
+    await waitFor(() =>
+      expect(saveOttoNotificationPrefs).toHaveBeenCalledWith(
+        { quietHours: { timezone: deviceTimeZone() } },
+        expect.anything(),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("otto-timezone-note")).toHaveTextContent(
+        "Your working hours and Otto's daily brief use this zone.",
+      ),
     );
   });
 
