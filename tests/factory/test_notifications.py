@@ -7,12 +7,13 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import delete
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
@@ -3131,3 +3132,194 @@ async def test_legacy_backlog_cannot_starve_new_tickets_or_read_payloads_when_di
     assert (
         board.factory.tickets.notification_event(legacy).notification_state == NOTIFICATION_QUEUED
     )
+
+
+@pytest.fixture
+def notification_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[[], dict[str, int]]]:
+    """Collect real SDK counters without a global provider or exporter."""
+    from opentelemetry import metrics
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
+    monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
+
+    def outcomes() -> dict[str, int]:
+        data = reader.get_metrics_data()
+        if data is None:
+            return {}
+        return {
+            point.attributes["outcome"]: point.value
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == "omnigent.factory.notification.outcomes"
+            for point in metric.data.data_points
+        }
+
+    try:
+        yield outcomes
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_notification_outcomes_count_real_delivery_skip_and_failure(
+    board: _Board, notification_outcomes: Callable[[], dict[str, int]]
+) -> None:
+    # Real outbox outcomes catch omitted increments and metrics leaking through the off gate.
+    from tests._helpers.statements import recorded_statements
+
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Deliver this")
+    board.share(project, EDITOR, LEVEL_EDIT)
+    tickets.comment_on_ticket(
+        board.factory, FactoryCaller(EDITOR, project, LEVEL_EDIT), ticket, text="Skip this"
+    )
+    board.share(project, EDITOR, None)
+    board.comment(project, ticket, "Fail this")
+
+    async def deliver(session: Any, text: str, **options: Any) -> bool:
+        if "Fail this" in text:
+            raise RuntimeError("Delivery boundary unavailable")
+        return await board.sent(session, text, **options)
+
+    worker = FactoryNotifications(board.factory, deliver, clock=board.worker._clock)
+    worker._enabled = lambda: board.flags.enabled(Feature.FACTORY)
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "-factory"})
+    with recorded_statements(board.db_uri) as statements:
+        assert not await worker.run_pass()
+    assert statements == [] and notification_outcomes() == {} and board.sent.turns == []
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
+    assert await worker.run_pass()
+    assert board.sent.to() == [lead]
+    states = board.states(project, ticket)
+    assert states[:2] == [NOTIFICATION_QUEUED, NOTIFICATION_SKIPPED]
+    assert states[2] in (NOTIFICATION_PENDING, NOTIFICATION_ROUTER_PENDING)
+    assert notification_outcomes() == {"delivered": 1, "skipped": 1, "failed": 1}
+
+
+@pytest.mark.asyncio
+async def test_digest_outcomes_count_attempts_once_and_ignore_deferral(
+    board: _Board, notification_outcomes: Callable[[], dict[str, int]]
+) -> None:
+    # A two-event digest must count as one attempt; retries owned elsewhere are not failures.
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    events = [
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=EventActor(OWNER),
+            payload={"title": title},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        for title in ("First update", "Second update")
+    ]
+    batch = board.factory.tickets.reserve_notification_batch(
+        events, session_id=lead, text=ticket_batch_turn(events)
+    )
+    assert batch is not None
+    clock = [batch.created_at]
+    accepted: list[bool | None] = [None]
+
+    async def deliver(session: Any, text: str, **options: Any) -> bool | None:
+        return accepted[0]
+
+    worker = FactoryNotifications(board.factory, deliver, clock=lambda: clock[0])
+    for response, expected in [
+        (None, {}),
+        (False, {"failed": 1}),
+        (True, {"delivered": 1, "failed": 1}),
+    ]:
+        accepted[0] = response
+        await worker.run_pass()
+        assert notification_outcomes() == expected
+        clock[0] += notifications.RETRY_MAX_SECONDS + 1
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_QUEUED] * 2
+    await worker.run_pass()
+    assert notification_outcomes() == {"delivered": 1, "failed": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["rollback", "replay", "replay-changed-choice"])
+async def test_recovered_skip_counts_only_the_committed_callback_choice(
+    board: _Board,
+    notification_outcomes: Callable[[], dict[str, int]],
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    # Commit faults expose phantom skips and replay choices invisible in successful passes.
+    project = board.project()
+    worker_session = board.session(project)
+    ticket = board.ticket(project)
+    event = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        payload={ticket_store.HANDOFF_PAYLOAD_KEY: {"pending": [worker_session]}},
+        actor=EventActor(user_id=OWNER),
+        notification_state=NOTIFICATION_HANDOFF_PENDING,
+    )
+    assert event is not None
+    expired_at = (
+        event.created_at
+        + notifications.PENDING_MAX_AGE_SECONDS
+        + notifications.HANDOFF_SAVE_GRACE_SECONDS
+    )
+    board.worker._clock = lambda: expired_at
+    engine = board.factory.tickets._engine
+    commits = 0
+    before_commit: list[dict[str, int]] = []
+
+    class SerializationFailure(Exception):
+        sqlstate = "40001"
+
+    def updated(connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().upper().startswith("UPDATE") and "notification_state" in statement:
+            connection.info["handoff_updated"] = True
+
+    def interrupted(connection: Any) -> None:
+        nonlocal commits
+        if not connection.info.pop("handoff_updated", False):
+            return
+        commits += 1
+        if commits == 1:
+            before_commit.append(notification_outcomes())
+            if fault == "rollback":
+                connection.exec_driver_sql("SELECT * FROM missing_notification_commit_boundary")
+            if fault == "replay-changed-choice":
+                board.worker._clock = lambda: expired_at - 1
+            raise sa.exc.DBAPIError(
+                "COMMIT", {}, SerializationFailure(1213, "concurrency conflict"), False
+            )
+
+    with monkeypatch.context() as driver:
+        if fault != "rollback" and engine.dialect.name != "mysql":
+            driver.setattr(engine.dialect, "name", "cockroachdb")
+        sa.event.listen(engine, "after_cursor_execute", updated)
+        sa.event.listen(engine, "commit", interrupted)
+        try:
+            await board.worker._expired_handoff(project, event)
+        finally:
+            sa.event.remove(engine, "after_cursor_execute", updated)
+            sa.event.remove(engine, "commit", interrupted)
+    assert before_commit == [{}]
+    if fault == "rollback":
+        assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+        assert notification_outcomes() == {}
+        await board.worker._expired_handoff(project, event)
+    expected = (
+        NOTIFICATION_HANDOFF_PENDING if fault == "replay-changed-choice" else NOTIFICATION_SKIPPED
+    )
+    assert board.states(project, ticket) == [expected]
+    assert notification_outcomes() == ({} if fault == "replay-changed-choice" else {"skipped": 1})
+    assert commits == (2 if fault == "replay" else 1)
