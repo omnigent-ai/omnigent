@@ -7,11 +7,17 @@ user where they are (no sign-in), and show the server's message with a way to
 reload.
 
 The test opens a real session page, lets it settle, then bans: every API request
-gets the ban 403 and the updates socket is closed with 4004. After a few seconds
-for in-flight requests and the first refusals, no request or socket dial may go
-out. Both 403 shapes are covered: today's ``detail`` text, and the structured
-``error.code == "user_blocked"`` (with a message other than the default text, so
-the code alone has to be recognized).
+gets the ban 403, and every later socket dial is refused. The page learns of the
+ban in one of the two ways the server tells it:
+
+- a request is refused: the user sends a message, which gets the ban 403, and
+  the open socket then drops. Both 403 shapes are covered: today's ``detail``
+  text, and ``error.code == "user_blocked"`` with a message other than the
+  default text, so the code alone has to be recognized;
+- the open socket is closed with 4004.
+
+From a few seconds after that first refusal, no request or socket dial may go
+out for 25 s.
 """
 
 from __future__ import annotations
@@ -30,17 +36,22 @@ _COMPOSER = "Send a message…"
 _API = re.compile(r"://[^/]+/(v1/|health)")
 _UPDATES_SOCKET = re.compile(r"/v1/sessions/updates")
 _BAN_CLOSE_CODE = 4004
+# A dropped connection, e.g. an ingress recycling it.
+_GOING_AWAY_CLOSE_CODE = 1001
 _BAN_DETAIL = "Execution is temporarily disabled by an administrator."
 _CODED_MESSAGE = "Sessions are paused for this account by an administrator."
-_BANS: dict[str, tuple[str, dict[str, Any]]] = {
-    "detail-text": (_BAN_DETAIL, {"detail": _BAN_DETAIL}),
-    "user-blocked-code": (
+# (how the page learns of the ban, message it must show, 403 body)
+_BANS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "403-detail-text": ("request", _BAN_DETAIL, {"detail": _BAN_DETAIL}),
+    "403-user-blocked-code": (
+        "request",
         _CODED_MESSAGE,
         {"detail": _CODED_MESSAGE, "error": {"code": "user_blocked", "message": _CODED_MESSAGE}},
     ),
+    "4004-close": ("socket", _BAN_DETAIL, {"detail": _BAN_DETAIL}),
 }
-# In-flight requests and the first refusals land in this window after the ban.
-_SETTLE_S = 5.0
+# In-flight requests and the first refusals land in this window after the first refusal.
+_SETTLE_S = 3.0
 # Then nothing may go out for this long.
 _QUIET_S = 25.0
 
@@ -48,16 +59,16 @@ _QUIET_S = 25.0
 class _Ban:
     """Pass traffic through until the ban, then refuse it and record each attempt."""
 
-    def __init__(self, message: str, body: dict[str, Any]) -> None:
-        self.message = message
+    def __init__(self, body: dict[str, Any]) -> None:
         self.body = body
-        self.banned_at: float | None = None
+        self.banned = False
         self.refused: list[tuple[float, str]] = []
         self.socket_dials: list[float] = []
         self.open_sockets: list[WebSocketRoute] = []
+        self.socket_closes: list[tuple[float, int]] = []
 
     def answer(self, route: Route) -> None:
-        if self.banned_at is None:
+        if not self.banned:
             route.continue_()
             return
         self.refused.append((time.monotonic(), urlparse(route.request.url).path))
@@ -67,16 +78,15 @@ class _Ban:
 
     def dial(self, ws: WebSocketRoute) -> None:
         self.socket_dials.append(time.monotonic())
-        if self.banned_at is None:
+        if not self.banned:
             ws.connect_to_server()
         self.open_sockets.append(ws)
 
-    def close_sockets(self) -> None:
+    def close_sockets(self, code: int, reason: str = "") -> None:
         # Closing a socket inside its route handler would block the sync API.
-        if self.banned_at is None:
-            return
         while self.open_sockets:
-            self.open_sockets.pop().close(code=_BAN_CLOSE_CODE, reason=self.message)
+            self.open_sockets.pop().close(code=code, reason=reason)
+            self.socket_closes.append((time.monotonic(), code))
 
 
 @pytest.mark.parametrize("ban", list(_BANS), ids=list(_BANS))
@@ -87,15 +97,16 @@ def test_ban_stops_polling_and_shows_the_block(
 
     :param page: Playwright page fixture.
     :param seeded_session: ``(base_url, session_id)`` for a server-backed session.
-    :param ban: Which ban 403 shape the server sends.
+    :param ban: How the server tells the page, and which 403 shape it sends.
     """
     base_url, session_id = seeded_session
-    message, body = _BANS[ban]
-    state = _Ban(message, body)
+    signal, message, body = _BANS[ban]
+    state = _Ban(body)
     page.route(_API, state.answer)
     page.route_web_socket(_UPDATES_SOCKET, state.dial)
     page.goto(f"{base_url}/c/{session_id}")
-    page.get_by_placeholder(_COMPOSER).wait_for(timeout=30_000)
+    composer = page.get_by_placeholder(_COMPOSER)
+    composer.wait_for(timeout=30_000)
     # Positive evidence the page is live: its updates socket is connected.
     deadline = time.monotonic() + 15
     while not state.socket_dials and time.monotonic() < deadline:
@@ -103,24 +114,40 @@ def test_ban_stops_polling_and_shows_the_block(
     assert state.socket_dials, "the session-updates socket never connected"
     page_url = page.url
 
-    state.banned_at = time.monotonic()
-    while time.monotonic() < state.banned_at + _SETTLE_S + _QUIET_S:
-        state.close_sockets()
+    state.banned = True
+    banned_at = time.monotonic()
+    if signal == "socket":
+        state.close_sockets(_BAN_CLOSE_CODE, _BAN_DETAIL)
+        first_refusal = state.socket_closes[0][0]
+    else:
+        composer.fill("Are you there?")
+        composer.press("Enter")
+        deadline = time.monotonic() + 10
+        while not state.refused and time.monotonic() < deadline:
+            page.wait_for_timeout(100)
+        assert state.refused, "the message send never reached the ban"
+        first_refusal = state.refused[0][0]
+    while time.monotonic() < first_refusal + _SETTLE_S + _QUIET_S:
+        # The open socket drops, and any later dial is refused.
+        if signal == "socket":
+            state.close_sockets(_BAN_CLOSE_CODE, _BAN_DETAIL)
+        elif time.monotonic() >= first_refusal + 1:
+            state.close_sockets(_GOING_AWAY_CLOSE_CODE)
         # Wait through Playwright so the route handlers keep answering.
         page.wait_for_timeout(100)
 
-    quiet_from = state.banned_at + _SETTLE_S
+    quiet_from = first_refusal + _SETTLE_S
     late_requests = [
-        (round(at - state.banned_at, 1), path) for at, path in state.refused if at >= quiet_from
+        (round(at - banned_at, 1), path) for at, path in state.refused if at >= quiet_from
     ]
-    late_dials = [round(at - state.banned_at, 1) for at in state.socket_dials if at >= quiet_from]
+    late_dials = [round(at - banned_at, 1) for at in state.socket_dials if at >= quiet_from]
     problems = []
-    if not state.refused:
-        problems.append("no request reached the ban")
+    if not state.socket_closes:
+        problems.append("the open socket was never closed")
     if late_requests:
         problems.append(
             f"{len(late_requests)} requests went out {_SETTLE_S:.0f}-"
-            f"{_SETTLE_S + _QUIET_S:.0f} s after the ban: {late_requests[:15]}"
+            f"{_SETTLE_S + _QUIET_S:.0f} s after the first refusal: {late_requests[:15]}"
         )
     if late_dials:
         problems.append(f"the updates socket redialed after the ban at {late_dials} s")
