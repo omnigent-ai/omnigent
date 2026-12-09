@@ -19,6 +19,7 @@ import {
   type TicketCardStatus,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
@@ -125,9 +126,12 @@ function isStale(status: TicketCardStatus, now: number): boolean {
 export function TicketCardStatusLine({
   status,
   ask,
+  waitChip,
 }: {
   status: TicketCardStatus | null | undefined;
   ask?: TicketAsk | null;
+  /** The card's needs-human chip already names who it waits on: always, or on coarse pointers. */
+  waitChip?: "shown" | "coarse";
 }) {
   const { enabled, viewerId } = useCardStatus();
   const now = useContext(CardStatusClock);
@@ -142,8 +146,10 @@ export function TicketCardStatusLine({
     lastUpdate === null ? null : Math.max(0, (status.observed_at - lastUpdate) * 1000) + elapsed;
   const running = known.some((agent) => agent.state === "running");
   let text: string | null = null;
+  const personWait = status.wait?.kind === "person";
   // The card's hand mark already says the ticket waits on the viewer.
-  if (status.wait?.kind === "person" && askNeedsViewer(ask, viewerId)) text = null;
+  if (personWait && askNeedsViewer(ask, viewerId)) text = null;
+  else if (personWait && waitChip === "shown") text = null;
   else if (status.wait)
     text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
   else if (running) {
@@ -162,7 +168,10 @@ export function TicketCardStatusLine({
   return (
     <span
       data-testid="factory-card-status"
-      className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground"
+      className={cn(
+        "flex min-w-0 items-center gap-2 text-xs text-muted-foreground",
+        personWait && waitChip === "coarse" && "pointer-coarse:hidden",
+      )}
     >
       <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate" title={text}>
         {text}

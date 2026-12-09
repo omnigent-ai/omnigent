@@ -289,7 +289,18 @@ export function TicketCard({
       {ticket.latest_update && (
         <span className="line-clamp-1 text-sm text-muted-foreground">{ticket.latest_update}</span>
       )}
-      <TicketCardStatusLine status={ticket.card_status} ask={ticket.ask} />
+      <TicketCardStatusLine
+        status={ticket.card_status}
+        ask={ticket.ask}
+        // Phone chips show their text, and compact ones do on coarse pointers.
+        waitChip={
+          labels.some((label) => label.key === NEEDS_HUMAN_LABEL)
+            ? desktopPresentation
+              ? "coarse"
+              : "shown"
+            : undefined
+        }
+      />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 whitespace-nowrap">
