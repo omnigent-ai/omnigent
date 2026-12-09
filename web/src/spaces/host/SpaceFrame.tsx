@@ -483,6 +483,8 @@ export function SpaceFrame({
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
   const onStoppedRef = useRef(onStopped);
   onStoppedRef.current = onStopped;
+  // Aborted when the frame is parked, and replaced for the next time it shows.
+  const leavingRef = useRef(new AbortController());
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
   // reporter (see the effect below); a preview reports nothing.
@@ -613,13 +615,26 @@ export function SpaceFrame({
           "Omnigent runs an action only right after a click in the space.",
         );
       }
-      return requestSpaceAction(
-        latestRef.current.app,
-        request,
-        goTo,
-        latestRef.current.sessionId,
-        signal,
-      );
+      // Parking ends what the request would do next on screen (open New session and its menu),
+      // as leaving the space always did. The request itself stays queued for its session.
+      const leaving = leavingRef.current;
+      const whileShown = new AbortController();
+      const stop = () => whileShown.abort();
+      signal.addEventListener("abort", stop, { once: true });
+      leaving.signal.addEventListener("abort", stop, { once: true });
+      if (signal.aborted || leaving.signal.aborted) stop();
+      try {
+        return await requestSpaceAction(
+          latestRef.current.app,
+          request,
+          goTo,
+          latestRef.current.sessionId,
+          whileShown.signal,
+        );
+      } finally {
+        signal.removeEventListener("abort", stop);
+        leaving.signal.removeEventListener("abort", stop);
+      }
     },
     [claimGesture, goTo],
   );
@@ -1182,6 +1197,8 @@ export function SpaceFrame({
     wasParkedRef.current = parked;
     bridgeRef.current?.setHidden(parked);
     if (parked) {
+      leavingRef.current.abort();
+      leavingRef.current = new AbortController();
       setSelection(null);
       setAutomationDraft(null);
       closePendingInput();

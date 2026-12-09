@@ -1726,6 +1726,84 @@ describe("SpaceFrame", () => {
       expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
     });
 
+    it("does not open New session for an action whose session lookup ends after the viewer left", async () => {
+      Object.defineProperty(navigator, "userActivation", {
+        value: { isActive: true },
+        configurable: true,
+      });
+      // Full screen, where a space with no session opens New session and its Create session menu.
+      act(() => useSpaceRailRequest.setState({ fullScreenSpaceId: "app-1" }));
+      let answerLookup: (response: Response) => void = () => {};
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      const fetchMock = vi.fn((url: RequestInfo | URL) =>
+        String(url).endsWith("/actions")
+          ? Promise.resolve(
+              json({ id: "a1", version: "v1", value: { action: "run_card", params: {} } }),
+            )
+          : new Promise<Response>((resolve) => {
+              answerLookup = resolve;
+            }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const element = (parked: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame app={editor} content={CONTENT} onRevisionChanged={() => {}} parked={parked} />
+        </MemoryRouter>
+      );
+      try {
+        const view = render(element(false));
+        const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+        const frameWindow = frame.contentWindow as Window;
+        vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+        const port = FakeMessageChannel.created[0].port1;
+        const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+        act(() => frame.focus());
+        act(() => {
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: "r1",
+                method: "agent.v1.request",
+                params: { action: "run_card", params: {} },
+                deadlineMs: 5_000,
+              },
+            }),
+          );
+        });
+        // Queued, and now looking for the viewer's space session.
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+        view.rerender(element(true));
+        await act(async () => {
+          answerLookup(json({ session_id: null, version: null }));
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+
+        // The request is queued for its session; nothing opens over the page the viewer went to.
+        await waitFor(() =>
+          expect(
+            port.postMessage.mock.calls
+              .map(([message]) => message as { id?: string; error?: { code: string } })
+              .find((message) => message.id === "r1"),
+          ).toMatchObject({ error: { code: "CANCELLED" } }),
+        );
+        expect(useSpaceRailRequest.getState().createSessionMenuRequested).toBe(false);
+      } finally {
+        Reflect.deleteProperty(navigator, "userActivation");
+        forgetSpaceSessionStarts();
+      }
+    });
+
     it("tells its keeper when its page stops, so a stopped page is not kept", () => {
       const onStopped = vi.fn();
       const { connect, frameWindow, mount } = parkable({ onStopped });

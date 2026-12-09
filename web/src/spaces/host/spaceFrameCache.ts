@@ -1,10 +1,5 @@
-// Keeps the frames of spaces the viewer left, running off screen, so a space they come back to
-// shows at once: its page, its scroll and what they typed are as they left them. A kept frame is
-// told it is hidden, so its polls wait and it asks the server nothing until it shows again.
-//
-// A frame's element moves between the place that shows it and the parking element with
-// `moveBefore`, which keeps an iframe's page loaded; any other move reloads it. Where the browser
-// lacks it nothing is kept, and a space loads each time it shows, as before.
+// Keeps the frames of spaces the viewer left, off screen, so one they come back to shows as it
+// was. A frame moves with `moveBefore`, which keeps its page loaded; without it nothing is kept.
 import type { SpaceFrameProps } from "./SpaceFrame";
 
 /** How many frames wait off screen; the least recently shown one goes first. */
