@@ -2258,7 +2258,9 @@ async def test_owner_and_manager_lead_start_and_stop_races(
     assert FACTORY_STOPPED_BY_LABEL_KEY not in fork.labels
 
 
-@pytest.mark.parametrize("phase", ["transit", "adopt-inprocess", "adopt-http"])
+@pytest.mark.parametrize(
+    "phase", ["transit", "adopt-inprocess", "adopt-http", "legacy", "legacy-after-probe"]
+)
 async def test_manager_start_preserves_actor_authority_across_the_plane(
     client_for: Any, db_uri: str, phase: str
 ) -> None:
@@ -2283,6 +2285,83 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
             sa.update(SqlUser).where(SqlUser.id == BOB).values(account_generation="manager-before")
         )
     internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+
+    if phase.startswith("legacy"):
+        calls: list[tuple[str, str]] = []
+
+        class LegacyReceiver(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                calls.append((request.method, request.url.path))
+                if request.url.path != "/internal/v1/role-sessions":
+                    if phase == "legacy-after-probe" and request.method == "OPTIONS":
+                        return await httpx.ASGITransport(app=internal).handle_async_request(
+                            request
+                        )
+                    return httpx.Response(
+                        404,
+                        json={"code": "not_found", "message": "Plane route not found"},
+                        headers={"X-Omnigent-Plane-Api": PLANE_API_VERSION},
+                    )
+                # Model the old receiver's extra="ignore" wire contract.
+                fields = json.loads(request.content)
+                fields.pop("starter_authority", None)
+                fields.pop("started_by", None)
+                legacy_request = httpx.Request(
+                    request.method,
+                    request.url,
+                    headers={k: v for k, v in request.headers.items() if k != "content-length"},
+                    json=fields,
+                )
+                return await asyncio.create_task(
+                    httpx.ASGITransport(app=internal).handle_async_request(legacy_request),
+                    context=Context(),
+                )
+
+        async with HttpRoleSessions(
+            token="role-test-token", transport=LegacyReceiver()
+        ) as transport:
+            app.state.role_sessions = transport
+            project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+            request = Request({"type": "http", "app": app, "headers": []})
+            with (
+                account_authority_scope(BOB, "manager-before"),
+                pytest.raises(OmnigentError) as refused,
+            ):
+                await start_identity_session(
+                    request,
+                    app.state.factory,
+                    FactoryCaller(BOB, project, LEVEL_MANAGE),
+                    "orchestrator",
+                )
+            assert refused.value.code == ErrorCode.INVALID_INPUT
+            assert (
+                app.state.factory.conversation_store.list_conversations(
+                    limit=10, include_archived=True
+                ).data
+                == []
+            )
+            assert (
+                app.state.factory.identities.get_identity(
+                    project_id, "orchestrator"
+                ).active_session_id
+                is None
+            )
+            delegated_path = "/internal/v1/role-sessions/delegated"
+            assert calls == [("OPTIONS", delegated_path)] + (
+                [("POST", delegated_path)] if phase == "legacy-after-probe" else []
+            )
+            manager_calls = list(calls)
+            with account_authority_scope(ALICE, None):
+                owner = await start_identity_session(
+                    request,
+                    app.state.factory,
+                    FactoryCaller(ALICE, project, LEVEL_OWNER),
+                    "orchestrator",
+                )
+            assert calls == [*manager_calls, ("POST", "/internal/v1/role-sessions")]
+            session = app.state.factory.conversation_store.get_conversation(owner["session_id"])
+            assert session is not None and FACTORY_STARTED_BY_LABEL_KEY not in session.labels
+        return
 
     class RevokeInTransit(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request):

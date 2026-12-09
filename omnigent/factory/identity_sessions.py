@@ -470,7 +470,7 @@ async def _start_identity_session(
                     # Retry only this key; an HTTP reply can no longer prove private creation.
                     await asyncio.sleep(1)
                     try:
-                        ready = await role_sessions.create(create_request)
+                        ready = await role_sessions.create(create_request, recovering=True)
                         break
                     except OmnigentError as retry:
                         if retry.code != ErrorCode.RUNNER_UNAVAILABLE:
