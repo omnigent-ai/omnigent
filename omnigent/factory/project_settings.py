@@ -46,6 +46,10 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.file_lifecycle import FILES_DELETING
+from omnigent.factory.helper_limit import (
+    MAX_CONCURRENT_HELPERS_SETTING,
+    validate_max_concurrent_helpers,
+)
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     IDENTITY_MAX_COUNT,
@@ -112,6 +116,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         "mandate": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         RETIRED_SETTING: LEVEL_MANAGE,
+        MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
 )
 #: The settings a write may name. Keys a newer server stored are kept, but only that
@@ -129,6 +134,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         EXTRA_REVIEWERS_SETTING,
         RETIRED_SETTING,
         REVIEW_STAGE_SETTING,
+        MAX_CONCURRENT_HELPERS_SETTING,
     }
 )
 #: Largest mandate, in UTF-8 bytes.
@@ -276,6 +282,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
+    if key == MAX_CONCURRENT_HELPERS_SETTING:
+        return validate_max_concurrent_helpers(value)
     return value
 
 

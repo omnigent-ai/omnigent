@@ -6,6 +6,8 @@ guidance and the ticket-work text.
 a session with no role. The Lead gets :data:`LEAD_SKILL`, which routes and coordinates.
 A router other than the Lead gets :data:`ROUTER_GUIDANCE`, which routes but doesn't
 coordinate. Every other session in the project gets :data:`TICKET_WORK_INSTRUCTIONS`.
+The Lead, the router and other role sessions also get :func:`helper_limit_section`. A
+session with no role gets no helper limit.
 All of it is Factory's own fixed text, so nobody edits it, and it names only the
 ``omnigent_factory__*`` tools.
 """
@@ -15,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from omnigent.factory.helper_limit import max_concurrent_helpers
 from omnigent.factory.work_rules import WORK_RULES_SETTING, has_default_landing, project_work_rules
 
 if TYPE_CHECKING:
@@ -377,6 +380,20 @@ ROUTER_GUIDANCE = "\n\n".join(
 )
 
 
+def helper_limit_section(limit: int) -> str:
+    """A role's helper limit, how to re-read it, and that it is guidance, not enforcement."""
+    return (
+        "## Helper sessions\n"
+        f"Keep to at most {limit} helper sessions at once. A helper is any background session "
+        "or subagent you start for parallel work, including your harness's own subagents; your "
+        "own session doesn't count. If the project's or your role's instructions name a lower "
+        "limit, keep to the lower one. Before you start helpers in a turn, read "
+        "`max_concurrent_helpers` with `omnigent_factory__project_get`. That value is current "
+        f"and wins over the {limit} here, which was the limit when this session last launched. "
+        f"If the read fails, keep to {limit}."
+    )
+
+
 def kind_section(settings: Mapping[str, Any]) -> str:
     """Router classification guidance from the same policy used by sign-off decisions."""
     rules = project_work_rules(settings)
@@ -413,19 +430,8 @@ def kind_section(settings: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def for_session(
-    identity: ProjectIdentity | None,
-    *,
-    router_id: str | None,
-    settings: Mapping[str, Any] | None = None,
-) -> str:
-    """The guidance for a session working as *identity*, or as no role."""
-    if identity is not None and identity.is_lead:
-        text = LEAD_SKILL
-    elif identity is not None and identity.id == router_id:
-        text = ROUTER_GUIDANCE
-    else:
-        return TICKET_WORK_INSTRUCTIONS
+def _kind_policy_applied(text: str, settings: Mapping[str, Any] | None) -> str:
+    """*text*, with its kind section replaced by the project's configured policy when set."""
     if (
         settings is not None
         and WORK_RULES_SETTING in settings
@@ -434,3 +440,25 @@ def for_session(
         old_section = ROUTING_SECTION[ROUTING_SECTION.index("### Kind\n") :]
         return text.replace(old_section, kind_section(settings))
     return text
+
+
+def for_session(
+    identity: ProjectIdentity | None,
+    *,
+    router_id: str | None,
+    settings: Mapping[str, Any] | None = None,
+) -> str:
+    """The guidance for a session working as *identity*, or as no role.
+
+    Only a role session gets the helper limit. A session with no role, such as a helper
+    session or a person's own chat, keeps :data:`TICKET_WORK_INSTRUCTIONS` unchanged.
+    """
+    if identity is None:
+        return TICKET_WORK_INSTRUCTIONS
+    if identity.is_lead:
+        text = _kind_policy_applied(LEAD_SKILL, settings)
+    elif identity.id == router_id:
+        text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
+    else:
+        text = TICKET_WORK_INSTRUCTIONS
+    return f"{text}\n\n{helper_limit_section(max_concurrent_helpers(settings or {}))}"

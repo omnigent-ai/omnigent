@@ -1090,6 +1090,7 @@ async def test_list_card_status_preserves_session_privacy(
     from omnigent.db.utils import now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import SharingMode
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests.server.test_project_access_provider import _seed_session
 
@@ -1120,6 +1121,9 @@ async def test_list_card_status_preserves_session_privacy(
         board.project, actor_user_id=ALICE, name="Builder"
     )
     board.factory.identities.set_active_session(board.project, role.id, linked[3])
+    # The role's earlier session keeps its label but no longer carries the role's name.
+    for session_id in (linked[1], linked[3]):
+        sessions.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     await board.request("PATCH", f"/{ticket['id']}", add_labels=[{"key": "needs-human"}])
     # Keep the existing routed ask's origin on the linked session.
     board.factory.tickets.append_event(
@@ -1142,16 +1146,29 @@ async def test_list_card_status_preserves_session_privacy(
         "running",
     ]
     assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is expect_raised
+    assert agents[0]["identity_id"] == role.id
     assert agents[0]["can_respond"] is expect_respond and agents[0]["last_update"] is not None
     assert agents[1] == {
         "session_id": linked[2],
         "name": None,
+        "identity_id": None,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
         "can_respond": False,
     }
     assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
+    assert agents[2]["identity_id"] is None
+    # The card's tooltip reads every link's name later, under the same session access.
+    named = (await board.request("GET", f"/{ticket['id']}/sessions?names=true"))["data"]
+    assert {row["session_id"]: (row["name"], row["identity_id"]) for row in named} == {
+        linked[3]: ("Builder", role.id),
+        linked[2]: (None, None),
+        linked[1]: ("test-agent", None),
+        linked[0]: ("test-agent", None),
+    }
+    plain = (await board.request("GET", f"/{ticket['id']}/sessions"))["data"]
+    assert all("name" not in row for row in plain)
     assert agents[2]["can_respond"] is False
     await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
     answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
@@ -1375,6 +1392,7 @@ async def test_list_card_session_facts_follow_live_read_access(
     unknown = {
         "session_id": session.id,
         "name": None,
+        "identity_id": None,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,

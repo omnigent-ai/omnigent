@@ -19,6 +19,7 @@ import { isEndStage } from "@/lib/factoryStages";
 import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
+import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 
 export type RulesSectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
@@ -480,6 +481,23 @@ export function FactoryRulesOverview({
               Session defaults are read-only. Managers can change model and effort; only the owner
               can change where and what runs as them.
             </p>
+          )}
+          {settings.max_concurrent_helpers !== undefined && (
+            <div className="space-y-3 border-t border-border/60 pt-3">
+              <h4 className="font-medium">Helpers per role</h4>
+              {manage ? (
+                <FactoryHelperLimitField
+                  key={settings.max_concurrent_helpers}
+                  projectId={projectId}
+                  limit={settings.max_concurrent_helpers}
+                />
+              ) : (
+                <p className="text-muted-foreground">
+                  Roles are asked to run at most {settings.max_concurrent_helpers} helper sessions
+                  at once. Managers can change this.
+                </p>
+              )}
+            </div>
           )}
         </Section>
       </div>
