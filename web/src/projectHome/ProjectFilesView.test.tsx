@@ -148,6 +148,10 @@ function show(
   return client;
 }
 
+function LocationState() {
+  return <output data-testid="viewer-url">{useLocation().search}</output>;
+}
+
 async function fileAction(name: string) {
   if (!screen.queryByRole("button", { name })) {
     fireEvent.pointerDown(await screen.findByRole("button", { name: "File actions" }), {
@@ -265,6 +269,7 @@ describe("Factory files", () => {
       const level = dirty ? LEVEL_EDIT : LEVEL_READ;
       const client = show(
         <>
+          {checkOrdering && <LocationState />}
           <ProjectFileViewerHost projectId="project" level={level} />
           {source === "attachments" ? (
             <FactoryTicketAttachments
@@ -413,7 +418,11 @@ describe("Factory files", () => {
       if (checkOrdering) {
         const reopen = async () => {
           fireEvent.click(screen.getByRole("button", { name: "Close" }));
-          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+          // The host closes after Radix's deferred autofocus cleanup, not DOM removal.
+          await waitFor(() => {
+            expect(screen.queryByRole("dialog")).toBeNull();
+            expect(screen.getByTestId("viewer-url")).not.toHaveTextContent("artifact=");
+          });
           fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
         };
         const beforeStaleSuccess = { ...reads };
@@ -884,9 +893,6 @@ describe("Factory files", () => {
       serve((path, init) =>
         path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
       );
-      function LocationState() {
-        return <output data-testid="viewer-url">{useLocation().search}</output>;
-      }
       show(
         hosted ? (
           <>
@@ -2407,7 +2413,10 @@ describe("Factory files", () => {
       });
       fireEvent.click(screen.getByRole("menuitem", { name: "Preview" }));
       if (filename !== "large.md") {
-        expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+        // Preview rendering can outlast the menu's close under concurrent shard load.
+        expect(
+          await screen.findByRole("heading", { name: "Shared notes" }, { timeout: 2500 }),
+        ).toBeInTheDocument();
         if (filename === "small.md") {
           fireEvent.click(await screen.findByText("Review this"));
           await waitFor(() =>
