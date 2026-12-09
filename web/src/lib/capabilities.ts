@@ -989,7 +989,10 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
   const retryable =
     failure instanceof ApiError ? isRetryableRequestError(failure) : isNetworkFailure(failure);
   if (retryable) {
-    setTimeout(() => void readServerInfo(failures + 1), queryRetryDelay(failures, failure));
+    // No sooner than the server asked, and no faster than the backoff, so a zero
+    // or past Retry-After can't make this a tight loop.
+    const delayMs = Math.max(queryRetryDelay(failures, failure), queryRetryDelay(failures, null));
+    setTimeout(() => void readServerInfo(failures + 1), delayMs);
   }
   return cachedServerInfo;
 }
