@@ -1549,13 +1549,56 @@ def create_project_tickets_router(
             store.stages, project_id, user_id=who.user_id, include_usage=include_usage
         )
 
+    async def update_factory_stages(
+        request: Request, project_id: str, who: TicketActor, body: UpdateTicketStages
+    ) -> dict[str, Any] | None:
+        """Where Factory runs, a stage edit is Factory's, whose stages the board shows.
+
+        :returns: The board's new stages, or ``None`` when Factory doesn't run here.
+        """
+        try:
+            project_hex = uuid_to_bytes(project_id).hex()
+        except InvalidUuidError:
+            return None
+        project = await factory_project(request, projects, project_hex)
+        if project is None:
+            return None
+        if "pinned_review_stage_id" in body.model_fields_set:
+            raise OmnigentError(
+                "Factory picks this project's review stage; leave pinned_review_stage_id out",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        factory = request.app.state.factory
+        level = await asyncio.to_thread(factory.project_level, project, who.user_id)
+        if level is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        caller = FactoryCaller(who.user_id, project, level, who.session_id)
+        await asyncio.to_thread(
+            factory.require_coordination, who.session_id, "Changing the board's stages"
+        )
+        # The stages as sent, so Factory keeps end stages and outcomes the edit leaves out.
+        sent = await request.json()
+        stages = await asyncio.to_thread(
+            factory.settings.update_stages,
+            project.id,
+            actor=caller.actor,
+            actor_level=caller.level,
+            document={"stages": sent["stages"]},
+            moves=body.moves,
+        )
+        if stages is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        return await asyncio.to_thread(store.stages, project_id, user_id=who.user_id)
+
     @router.put("/stages")
     async def update_ticket_stages(
         request: Request, project_id: str, body: UpdateTicketStages
     ) -> dict[str, Any]:
         who = await actor(request, project_id, "Changing the board's stages")
-        with _storage_errors():
-            configuration = await asyncio.to_thread(store.update_stages, project_id, body, who)
+        configuration = await update_factory_stages(request, project_id, who, body)
+        if configuration is None:
+            with _storage_errors():
+                configuration = await asyncio.to_thread(store.update_stages, project_id, body, who)
         wake(request)
         return configuration
 

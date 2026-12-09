@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -56,19 +57,80 @@ async def test_the_board_shows_factorys_stages_and_moves_tickets_through_them(
         assert refused.status_code == 400, refused.text
 
 
+CUSTOM_STAGES = [
+    {"id": "open", "name": "Triage"},
+    {"id": "fixing", "name": "Fixing", "instructions": "Write the failing test first."},
+    {"id": "needs_you", "name": "Needs you"},
+    {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+    {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+]
+
+
+def _summary(stages: dict[str, Any]) -> list[tuple[str, str, str | None]]:
+    return [(stage["id"], stage["name"], stage["outcome"]) for stage in stages["stages"]]
+
+
 @pytest.mark.asyncio
-async def test_the_board_leaves_stage_and_mandate_edits_to_factory(
+async def test_the_boards_stage_edit_saves_factorys_stages(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A Lead's or editor's stage edit on the board is Factory's, and both boards show it."""
+    async with _board(db_uri, tmp_path, factory_on=True) as (_, client, project_id, ticket):
+        project = f"/v1/projects/{project_id}"
+        _share(db_uri, project_id, LEVEL_EDIT)
+        edited = await client.put(
+            f"{project}/tickets/stages",
+            json={"stages": CUSTOM_STAGES, "moves": {"in_progress": "fixing", "review": "fixing"}},
+            headers=AS_BOB,
+        )
+        assert edited.status_code == 200, edited.text
+
+        expected = [(stage["id"], stage["name"], stage.get("outcome")) for stage in CUSTOM_STAGES]
+        assert _summary(edited.json()) == expected
+        board = (await client.get(f"{project}/tickets/stages", headers=AS_ALICE)).json()
+        factory = (await client.get(f"{project}/factory", headers=AS_ALICE)).json()
+        assert _summary(board) == _summary(factory["stages"]) == expected
+        moved = await client.patch(
+            f"{project}/tickets/{ticket}", json={"stage_id": "needs_you"}, headers=AS_BOB
+        )
+        assert moved.status_code == 200, moved.text
+
+
+@pytest.mark.asyncio
+async def test_a_board_keeps_its_own_stages_when_factory_is_turned_on(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    async with _board(db_uri, tmp_path, factory_on=False) as (_, client, project_id, ticket):
+        project = f"/v1/projects/{project_id}"
+        edited = await client.put(
+            f"{project}/tickets/stages",
+            json={"stages": CUSTOM_STAGES, "moves": {"in_progress": "fixing", "review": "fixing"}},
+            headers=AS_ALICE,
+        )
+        assert edited.status_code == 200, edited.text
+        moved = await client.patch(
+            f"{project}/tickets/{ticket}", json={"stage_id": "needs_you"}, headers=AS_ALICE
+        )
+        assert moved.status_code == 200, moved.text
+
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+
+        board = (await client.get(f"{project}/tickets/stages", headers=AS_ALICE)).json()
+        assert _summary(board) == [
+            (stage["id"], stage["name"], stage.get("outcome")) for stage in CUSTOM_STAGES
+        ]
+        kept = (await client.get(f"{project}/tickets/{ticket}", headers=AS_ALICE)).json()
+        assert kept["stage_id"] == "needs_you"
+
+
+@pytest.mark.asyncio
+async def test_the_board_leaves_mandate_edits_to_factory(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
     async with _board(db_uri, tmp_path, factory_on=True) as (_, client, project_id, _ticket):
         project = f"/v1/projects/{project_id}"
-        stages_edit = await client.put(
-            f"{project}/tickets/stages",
-            json={"stages": [{"id": "open", "name": "Open"}, {"id": "done", "name": "Done"}]},
-            headers=AS_ALICE,
-        )
-        assert stages_edit.status_code == 409, stages_edit.text
-        assert "Edit stages" in stages_edit.json()["error"]["message"]
         mandate_edit = await client.patch(project, json={"mandate": "Ship it"}, headers=AS_ALICE)
         assert mandate_edit.status_code == 409, mandate_edit.text
         assert "Team" in mandate_edit.json()["error"]["message"]

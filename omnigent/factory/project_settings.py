@@ -43,6 +43,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import Project
+from omnigent.entities.project_ticket import with_configured_outcomes
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.file_lifecycle import FILES_DELETING
 from omnigent.factory.identity_store import (
@@ -68,6 +69,7 @@ from omnigent.factory.stages import (
     Stages,
     project_stages,
     stage_change,
+    validate_stages,
 )
 from omnigent.factory.ticket_store import (
     EventActor,
@@ -315,6 +317,27 @@ def _encode_within_room(config: dict[str, Any], saving: str, shorten: str) -> st
         ) from exc
 
 
+def _adopt_board_stages(
+    settings: dict[str, Any], board_stages: Mapping[str, Any], config: Mapping[str, Any]
+) -> None:
+    """Give Factory the stages a project's board had before Factory was turned on.
+
+    Factory's stages replace the board's own, so without this the board's tickets would sit
+    in stages it no longer shows. A document Factory can't take leaves Factory's defaults.
+
+    :param board_stages: The project's ``ticket_stages`` document.
+    :param config: The decoded project config, which holds the board's end-stage outcomes.
+    """
+    try:
+        stages = validate_stages(with_configured_outcomes(board_stages, config), exact_ends=True)
+    except OmnigentError:
+        return
+    settings[STAGES_SETTING] = stages.document()
+    outcomes = stages.outcomes()
+    if outcomes:
+        settings[STAGE_OUTCOMES_SETTING] = outcomes
+
+
 class SqlAlchemyFactorySettingsStore:
     """Reads and writes ``projects.config.factory`` on the shared Omnigent database.
 
@@ -454,6 +477,8 @@ class SqlAlchemyFactorySettingsStore:
                     settings[key] = value
             if {ROUTER_SETTING, REVIEWER_SETTING, RETIRED_SETTING} & checked.keys():
                 _check_identity_settings(session, project_id, settings)
+            if enabled and STAGES_SETTING not in settings and row.ticket_stages is not None:
+                _adopt_board_stages(settings, row.ticket_stages, config)
             config[FACTORY_CONFIG_KEY] = settings
             encoded = (
                 _encode_within_room(config, "the mandate", "it or the stages")
