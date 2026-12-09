@@ -240,10 +240,22 @@ function ProjectFileDialog({
   initialAction = "view",
   navigationGuard,
   projectReadRefusal: incomingProjectReadRefusal,
+  hostAccessLost = false,
+  onOpenLink,
 }: ProjectFileViewerProps & {
   navigationGuard?: { current: (() => Promise<boolean>) | null };
   projectReadRefusal?: ProjectReadRefusal;
+  hostAccessLost?: boolean;
+  onOpenLink?: (href: string, newTab?: boolean) => boolean;
 }) {
+  const hostReadError = useMemo(() => new Error("Project access is unavailable."), []);
+  const previousHostAccessLost = useRef(hostAccessLost);
+  const [hostRecoveryRevision, setHostRecoveryRevision] = useState(0);
+  useLayoutEffect(() => {
+    if (previousHostAccessLost.current && !hostAccessLost)
+      setHostRecoveryRevision((revision) => revision + 1);
+    previousHostAccessLost.current = hostAccessLost;
+  }, [hostAccessLost]);
   const [retainedProjectReadRefusal, setRetainedProjectReadRefusal] = useState(
     incomingProjectReadRefusal,
   );
@@ -372,6 +384,7 @@ function ProjectFileDialog({
       setLinkReadRefused(true);
   }, [file.data?.type, file.error, recovery.error]);
   const accessLost =
+    hostAccessLost ||
     fileReadDenied(file.error) ||
     projectReadRefused ||
     (file.data?.type === "link"
@@ -487,10 +500,20 @@ function ProjectFileDialog({
         {file.isPending && <p role="status">Loading file…</p>}
         {(file.isError || recovery.isError || recovery.isPending || accessLost) && (
           <>
-            {(file.error || recovery.error || projectReadRefused) && (
-              <FileError error={file.error || recovery.error || projectReadError} />
+            {(file.error || recovery.error || projectReadRefused || hostAccessLost) && (
+              <FileError
+                error={
+                  file.error ||
+                  recovery.error ||
+                  (hostAccessLost ? hostReadError : projectReadError)
+                }
+              />
             )}
-            <Button variant="outline" disabled={recovery.isPending} onClick={retryRead}>
+            <Button
+              variant="outline"
+              disabled={recovery.isPending || hostAccessLost}
+              onClick={retryRead}
+            >
               Retry file
             </Button>
           </>
@@ -506,10 +529,17 @@ function ProjectFileDialog({
               <ProjectDocumentBody
                 key={documentKey}
                 onDirtyChange={onDocumentDirtyChange}
-                projectReadError={projectReadRefused ? projectReadError : undefined}
+                projectReadError={
+                  hostAccessLost ? hostReadError : projectReadRefused ? projectReadError : undefined
+                }
+                onOpenLink={onOpenLink}
                 onRetryRead={retryRead}
                 readRecoveryPending={recovery.isPending}
-                readRecoveryRevision={recovery.data}
+                readRecoveryRevision={
+                  recovery.data || hostRecoveryRevision
+                    ? (recovery.data ?? 0) + hostRecoveryRevision
+                    : undefined
+                }
                 projectId={projectId}
                 file={file.data}
                 level={accessLost || recovery.isPending ? 0 : level}
@@ -542,6 +572,7 @@ function ProjectFileDialog({
 /** A document uses the shared viewer while its data and permission scope stay project-local. */
 function ProjectDocumentBody({
   projectReadError,
+  onOpenLink,
   onRetryRead,
   readRecoveryPending,
   readRecoveryRevision,
@@ -558,6 +589,7 @@ function ProjectDocumentBody({
   portalContainer,
 }: {
   projectReadError?: Error;
+  onOpenLink?: (href: string, newTab?: boolean) => boolean;
   onRetryRead: () => void;
   readRecoveryPending: boolean;
   readRecoveryRevision?: number;
@@ -629,6 +661,7 @@ function ProjectDocumentBody({
       onRetryRead,
       readRecoveryPending,
       readRecoveryRevision,
+      onOpenLink,
     }),
     [
       projectId,
@@ -643,6 +676,7 @@ function ProjectDocumentBody({
       onRetryRead,
       readRecoveryPending,
       readRecoveryRevision,
+      onOpenLink,
     ],
   );
   const [search] = useSearchParams();
@@ -863,6 +897,7 @@ export function ProjectFileViewerHost({
 }) {
   const client = useQueryClient();
   const owner = useWorkspaceDraftOwner();
+  const hostAccessLost = !projectId || level === null;
   const [readRefusal, setReadRefusal] = useState<{
     projectId: string;
     owner: string;
@@ -916,6 +951,19 @@ export function ProjectFileViewerHost({
   const rebasePath = useRebasePath();
   const id = search.get("artifact");
   const [displayedId, setDisplayedId] = useState(id);
+  const authorizedScope = useRef<{
+    projectId: string;
+    owner: string;
+    fileId: string | null;
+  } | null>(null);
+  if (projectId && level !== null)
+    authorizedScope.current = { projectId, owner, fileId: displayedId };
+  const retainedProjectId =
+    authorizedScope.current?.owner === owner &&
+    (!projectId || projectId === authorizedScope.current.projectId) &&
+    (!hostAccessLost || authorizedScope.current.fileId === displayedId)
+      ? authorizedScope.current.projectId
+      : null;
   const displayedIdRef = useRef(displayedId);
   displayedIdRef.current = displayedId;
   const acceptedSearch = useRef(search);
@@ -970,9 +1018,8 @@ export function ProjectFileViewerHost({
       { replace: true },
     );
   }, [displayedId, setSearch]);
-  useLayoutEffect(() => {
-    if (!projectId || level === null) return;
-    const open = async (
+  const open = useCallback(
+    async (
       fileId: string,
       request: ProjectFileViewerProps | null,
       comment: string | null = null,
@@ -999,7 +1046,37 @@ export function ProjectFileViewerHost({
         if (comment) next.set("comment", comment);
         return next;
       });
-    };
+    },
+    [setSearch],
+  );
+  const onOpenLink = useCallback(
+    (href: string, newTab = false) => {
+      if (!projectId || level === null) return false;
+      let url: URL;
+      try {
+        url = new URL(href, window.location.href);
+      } catch {
+        return false;
+      }
+      const prefix = rebasePath(`/v1/projects/${encodeURIComponent(projectId)}/files/`);
+      if (url.origin !== window.location.origin || !url.pathname.startsWith(prefix)) return false;
+      const match = /^([^/]+)\/content$/.exec(url.pathname.slice(prefix.length));
+      if (!match) return false;
+      let fileId: string;
+      try {
+        fileId = decodeURIComponent(match[1]);
+      } catch {
+        return false;
+      }
+      if (newTab || url.searchParams.has("download"))
+        window.open(url.href, "_blank", "noopener,noreferrer");
+      else void open(fileId, null, url.searchParams.get("comment"));
+      return true;
+    },
+    [projectId, level, open, rebasePath],
+  );
+  useLayoutEffect(() => {
+    if (!projectId || level === null) return;
     const onRequest = (event: Event) => {
       const request = (event as CustomEvent<ProjectFileViewerProps>).detail;
       if (request.projectId !== projectId) return;
@@ -1024,24 +1101,13 @@ export function ProjectFileViewerHost({
         anchor.getAttribute("target") === "_blank"
       )
         return;
-      let url: URL;
+      const href = anchor.getAttribute("href")!;
       try {
-        url = new URL(anchor.getAttribute("href")!, window.location.href);
+        if (new URL(href, window.location.href).searchParams.has("download")) return;
       } catch {
         return;
       }
-      const prefix = rebasePath(`/v1/projects/${encodeURIComponent(projectId)}/files/`);
-      if (url.origin !== window.location.origin || !url.pathname.startsWith(prefix)) return;
-      const match = /^([^/]+)\/content$/.exec(url.pathname.slice(prefix.length));
-      if (!match || url.searchParams.has("download")) return;
-      let fileId: string;
-      try {
-        fileId = decodeURIComponent(match[1]);
-      } catch {
-        return;
-      }
-      event.preventDefault();
-      void open(fileId, null, url.searchParams.get("comment"));
+      if (onOpenLink(href)) event.preventDefault();
     };
     window.addEventListener(OPEN_PROJECT_FILE, onRequest);
     document.addEventListener("click", onClick, true);
@@ -1049,19 +1115,21 @@ export function ProjectFileViewerHost({
       window.removeEventListener(OPEN_PROJECT_FILE, onRequest);
       document.removeEventListener("click", onClick, true);
     };
-  }, [projectId, level, setSearch, rebasePath]);
-  if (!projectId || !displayedId || level === null) return null;
+  }, [projectId, level, open, onOpenLink]);
+  if (!retainedProjectId || !displayedId) return null;
   return (
     <ProjectFileDialog
-      key={`${owner}:${projectId}:${displayedId}`}
+      key={`${owner}:${retainedProjectId}:${displayedId}`}
       projectReadRefusal={
-        readRefusal?.projectId === projectId && readRefusal.owner === owner
+        readRefusal?.projectId === retainedProjectId && readRefusal.owner === owner
           ? readRefusal.refusal
           : undefined
       }
-      projectId={projectId}
+      projectId={retainedProjectId}
       fileId={displayedId}
-      level={level}
+      level={level ?? 0}
+      hostAccessLost={hostAccessLost}
+      onOpenLink={onOpenLink}
       initialAction={opener.current?.fileId === displayedId ? opener.current.initialAction : "view"}
       navigationGuard={navigationGuard}
       onClose={close}

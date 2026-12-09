@@ -13,7 +13,7 @@ import {
   useLocation,
 } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useEffect, useLayoutEffect } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type * as IdentityModule from "@/lib/identity";
 import type * as FileContentModule from "@/hooks/useFileContent";
 import { fetchFileContent, downloadApiFile } from "@/hooks/useFileContent";
@@ -26,6 +26,7 @@ import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { ProjectFileViewerHost, ProjectFileViewer } from "./ProjectFileViewer";
 import { encodePdfAnchor } from "@/shell/pdfCommentHelpers";
 import type { ActiveSelection } from "@/shell/codeViewerHelpers";
+import { FileViewerContext } from "@/shell/FileViewerContext";
 
 const { pdfSelectionEffect } = vi.hoisted(() => ({ pdfSelectionEffect: vi.fn() }));
 
@@ -441,6 +442,12 @@ describe("Factory files", () => {
         expect(await screen.findByText("<script>unsafe()</script>")).toBeVisible();
         expect(screen.queryByRole("button", { name: "Retry file" })).toBeNull();
       }
+      if (!dirty)
+        expect(
+          vi
+            .mocked(authenticatedFetch)
+            .mock.calls.every(([, init]) => !init?.method || init.method === "GET"),
+        ).toBe(true);
     },
   );
 
@@ -1623,6 +1630,7 @@ describe("Factory files", () => {
     "content-type-text",
     "content-type-binary",
     "content-rename",
+    "content-settings-recovery",
   ])("keeps a new-comment draft when the server refuses the write (%s)", async (surface) => {
     if (surface !== "comment") {
       let readRefused = false;
@@ -1679,8 +1687,18 @@ describe("Factory files", () => {
         return null;
       }
       let navigate!: ReturnType<typeof useNavigate>;
+      let setHostAuthorized!: (authorized: boolean) => void;
       function ProjectRoute() {
         navigate = useNavigate();
+        const [hostAuthorized, setAuthorized] = useState(true);
+        setHostAuthorized = setAuthorized;
+        if (surface === "content-settings-recovery")
+          return (
+            <ProjectFileViewerHost
+              projectId={hostAuthorized ? "project" : null}
+              level={hostAuthorized ? LEVEL_EDIT : null}
+            />
+          );
         return (
           <ProjectFileViewer
             projectId="project"
@@ -1694,6 +1712,8 @@ describe("Factory files", () => {
       const client = new QueryClient({
         defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
       });
+      if (surface === "content-settings-recovery")
+        window.history.replaceState({ idx: 2 }, "", "/project?artifact=file");
       render(
         <QueryClientProvider client={client}>
           <BrowserRouter>
@@ -1717,6 +1737,33 @@ describe("Factory files", () => {
         editor.commands.insertContent(" Retain my refused edit.");
       });
       await screen.findByText("Retry");
+      if (surface === "content-settings-recovery") {
+        const unsaved = editor.getHTML();
+        const before = { ...readCounts };
+        const savesBefore = saves;
+        act(() => setHostAuthorized(false));
+        expect(editor.isDestroyed).toBe(false);
+        await waitFor(() => expect(editor.isEditable).toBe(false));
+        expect(screen.getByText(/Retain my refused edit/)).not.toBeVisible();
+        expect(screen.queryByRole("button", { name: "File actions" })).toBeNull();
+        expect(screen.queryByLabelText("File comment")).toBeNull();
+        expect(editor.getHTML()).toBe(unsaved);
+        act(() => setHostAuthorized(true));
+        await waitFor(() => expect(screen.getByText(/Retain my refused edit/)).toBeVisible());
+        expect(editor.isDestroyed).toBe(false);
+        expect(
+          (
+            screen.getByText(/Retain my refused edit/).closest(".tiptap") as HTMLElement & {
+              editor: Editor;
+            }
+          ).editor,
+        ).toBe(editor);
+        expect(editor.getHTML()).toBe(unsaved);
+        expect(editor.isEditable).toBe(true);
+        expect(screen.getByText(/Unsaved changes —/)).toBeVisible();
+        expect(readCounts).toEqual(before);
+        expect(saves).toBe(savesBefore);
+      }
       if (surface === "content-push") {
         const unsaved = editor.getHTML();
         const savesBefore = saves;
@@ -2345,12 +2392,31 @@ describe("Factory files", () => {
     ["![Relative preview](diagrams/example.png)", "notes.markdown", "text/plain"],
     ["Large preview", "large.md", "text/markdown"],
     ["Small preview", "small.md", "text/markdown"],
+    [
+      "[Related notes](/v1/projects/project/files/other/content)\n\n[Download notes](/v1/projects/project/files/other/content?download=1)",
+      "notes.md",
+      "text/markdown",
+    ],
   ])(
     "keeps uploaded Markdown readable without remote image sources: %s (%s, %s)",
     async (image, filename, content_type) => {
+      const projectLink = image.startsWith("[Related notes]");
       const fetchRequest = vi.fn();
       vi.stubGlobal("fetch", fetchRequest);
       serve((path) => {
+        if (path === `${base}/files/other`)
+          return json({
+            ...file,
+            id: "other",
+            filename: "linked.md",
+            title: "Linked notes",
+            content_type: "text/markdown",
+            url: `${base}/files/other/content`,
+          });
+        if (path === `${base}/files/other/content`)
+          return new Response("# Linked notes\n\nOther project document.", {
+            headers: { "Content-Type": "text/markdown" },
+          });
         if (path === `${base}/files/file`) return json({ ...file, filename, content_type });
         if (["large.md", "small.md"].includes(filename) && path.endsWith("/comments"))
           return json(
@@ -2365,19 +2431,65 @@ describe("Factory files", () => {
           );
         return undefined;
       });
-      show(
+      const viewer = (
         <ProjectFileViewer
           projectId="project"
           fileId="file"
-          level={image.includes("Relative preview") ? LEVEL_EDIT : LEVEL_READ}
+          level={image.includes("Relative preview") || projectLink ? LEVEL_EDIT : LEVEL_READ}
           onClose={() => {}}
           onDeleted={() => {}}
-        />,
+        />
       );
+      function HostedMarkdown() {
+        const [sessionPath, setSessionPath] = useState("");
+        const sessionFiles = useMemo(
+          () => ({
+            openFile: setSessionPath,
+            openGithubTab: () => {},
+            isChangedPath: () => false,
+            conversationId: "session",
+            workspaceRoot: null,
+            workspaceHome: null,
+          }),
+          [],
+        );
+        return (
+          <FileViewerContext.Provider value={sessionFiles}>
+            <output data-testid="session-file-path">{sessionPath}</output>
+            <LocationState />
+            <ProjectFileViewerHost projectId="project" level={LEVEL_EDIT} />
+            {viewer}
+          </FileViewerContext.Provider>
+        );
+      }
+      show(projectLink ? <HostedMarkdown /> : viewer);
       if (filename === "large.md") await screen.findByRole("button", { name: /View mode:/ });
       else {
         expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
         expect(screen.getByText("Keep this text.")).toBeInTheDocument();
+      }
+      if (projectLink) {
+        const anchor = screen.getByRole("link", { name: "Related notes" });
+        expect(anchor.closest(".tiptap")).toHaveAttribute("contenteditable", "true");
+        fireEvent.click(anchor, { altKey: true });
+        expect(screen.getByTestId("viewer-url")).toHaveTextContent("artifact=file");
+        const range = document.createRange();
+        range.selectNodeContents(anchor);
+        window.getSelection()!.removeAllRanges();
+        window.getSelection()!.addRange(range);
+        fireEvent.click(anchor, { detail: 2 });
+        expect(screen.getByTestId("viewer-url")).toHaveTextContent("artifact=file");
+        window.getSelection()!.removeAllRanges();
+        fireEvent.click(screen.getByRole("link", { name: "Download notes" }));
+        expect(screen.getByTestId("viewer-url")).toHaveTextContent("artifact=file");
+        expect(screen.getByTestId("session-file-path")).toBeEmptyDOMElement();
+        fireEvent.click(anchor, { detail: 1 });
+        await waitFor(() =>
+          expect(screen.getByTestId("viewer-url")).toHaveTextContent("artifact=other"),
+        );
+        expect(await screen.findByText("Other project document.")).toBeVisible();
+        expect(screen.getByTestId("session-file-path")).toBeEmptyDOMElement();
+        return;
       }
       expect(
         document.querySelector('img[src^="https:"], img[src^="http:"], img[srcset]'),

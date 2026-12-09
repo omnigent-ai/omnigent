@@ -338,6 +338,9 @@ the header menu), and each place is a separate entry point.
   a compact title/path toolbar, Preview/Edit/Source where supported, Comments,
   Download, Copy link, Open in new tab and Fullscreen. Editors can replace supported
   text through the existing upload API; a refused save keeps their live text.
+  Same-project `/v1/projects/<project>/files/<file>/content` links also open the
+  project document viewer, including links in Markdown Edit mode. Modifier clicks
+  and text-selection gestures keep their existing behavior.
   Comments and their selected ranges survive reopening. Unsent new-comment and comment-edit
   drafts stay in this window, scoped to the person, project and file. Missing or
   stale quotes are shown as unanchored without jumping to unrelated text. Resolve

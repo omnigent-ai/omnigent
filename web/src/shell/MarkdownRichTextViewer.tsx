@@ -25,6 +25,7 @@ import { useCanEdit } from "@/hooks/usePermissions";
 import { useSessionActive } from "@/hooks/useWorkspaceChangedFiles";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { useFileViewer } from "./FileViewerContext";
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
 import { ToolbarPlugin } from "./MarkdownEditorToolbar";
 import { TableHandles } from "./TableBubbleMenu";
@@ -235,6 +236,7 @@ function MarkdownRichTextViewerInner({
   setContentRef,
 }: InnerProps) {
   const openFile = useFileViewer();
+  const project = useProjectFileScope(conversationId);
   const [isCopied, setIsCopied] = useState(false);
   const copyTimeoutRef = useRef<number>(0);
   useEffect(
@@ -509,6 +511,19 @@ function MarkdownRichTextViewerInner({
             /^[?#]/.test(href) ||
             selectingText ||
             (canEdit && !event.metaKey && !event.ctrlKey && (event.altKey || event.shiftKey))
+          ) {
+            event.preventDefault();
+            return;
+          }
+          if (
+            project?.onOpenLink?.(
+              href,
+              event.metaKey ||
+                event.ctrlKey ||
+                event.shiftKey ||
+                event.altKey ||
+                anchor.hasAttribute("download"),
+            )
           ) {
             event.preventDefault();
             return;
