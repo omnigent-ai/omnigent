@@ -19171,9 +19171,7 @@ def test_tool_call_timeout_follows_requested_timeout(
 
 
 @pytest.mark.asyncio
-async def test_budget_follows_requested_timeout(
-    monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """A call that asks for a longer timeout outlives the default budget."""
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_MAX_TIMEOUT_S", 1.0)
