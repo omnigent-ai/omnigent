@@ -1018,26 +1018,25 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
     fork transaction.
 
     :param session: Active SQLAlchemy session (one fork transaction).
-    :param rows: Pre-built item value dicts keyed like the ORM constructor
-        kwargs. Keys the physical table lacks are dropped: Core INSERT
-        compiles only real columns.
+    :param rows: Pre-built item value dicts keyed by mapped table column.
+        An unknown key fails statement compilation loudly instead of being
+        silently dropped.
     """
     if not rows:
         return
-    item_columns = set(SqlConversationItem.__table__.columns.keys())
+    column_count = len(SqlConversationItem.__table__.columns)
     dialect_name = session.get_bind().dialect.name
-    max_rows = _bulk_insert_max_rows(dialect_name, len(item_columns))
+    max_rows = _bulk_insert_max_rows(dialect_name, column_count)
     budget_bytes = _bulk_insert_budget_bytes(session, dialect_name)
     chunk: list[dict[str, Any]] = []
     chunk_bytes = 0
     for row in rows:
-        item_values = {key: value for key, value in row.items() if key in item_columns}
-        row_bytes = _estimated_row_bytes(item_values)
+        row_bytes = _estimated_row_bytes(row)
         if chunk and (len(chunk) >= max_rows or chunk_bytes + row_bytes > budget_bytes):
             session.execute(insert(SqlConversationItem).values(chunk))
             chunk = []
             chunk_bytes = 0
-        chunk.append(item_values)
+        chunk.append(row)
         chunk_bytes += row_bytes
     if chunk:
         session.execute(insert(SqlConversationItem).values(chunk))
