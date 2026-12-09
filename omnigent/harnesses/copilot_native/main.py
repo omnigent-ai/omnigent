@@ -10,8 +10,8 @@ injected via tmux paste and the transcript mirrors off copilot's
 orchestration: session create/resume, daemon runner bind, terminal-ready poll,
 and the direct tmux attach.
 
-Auth is copilot's own configuration (GitHub login via ``/login`` or
-``COPILOT_GITHUB_TOKEN``/``GH_TOKEN``); no Omnigent-managed key is required.
+Auth is copilot's own configuration (GitHub login via ``/login`` or a
+GitHub token env var); no Omnigent-managed key is required.
 """
 
 from __future__ import annotations
@@ -138,7 +138,7 @@ def resolve_copilot_executable(
         raise click.ClickException(
             "Native copilot requires the 'copilot' CLI on PATH. Install it with: "
             "npm install -g @github/copilot, then authenticate (run 'copilot' and "
-            "use /login, or set COPILOT_GITHUB_TOKEN/GH_TOKEN). You can also set "
+            "use /login, or set a GitHub token env var). You can also set "
             f"{_COPILOT_PATH_ENV}=/path/to/copilot."
         )
     return resolved
