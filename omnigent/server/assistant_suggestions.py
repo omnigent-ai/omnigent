@@ -74,10 +74,11 @@ _IDLE_SCAN = 50
 
 BRIEF_TEXT = (
     "Morning brief. Tell the person in one short message what needs them today, with at "
-    'most 3 suggestions, e.g. "3 things need you: …; nothing new from your projects '
-    'overnight." Lead with the Needs-you items and reminders below. Add agent messages you '
-    "held back and nudges that waited for this brief only if they clear the bar for an "
-    "unasked message. If nothing below needs them and nothing clears that bar, say nothing."
+    'most 3 suggestions, e.g. "3 things need you: …", adding "nothing new from your '
+    'projects overnight" only when no held-back messages are listed below. Lead with the '
+    "Needs-you items and reminders below. Add agent messages you held back and nudges that "
+    "waited for this brief only if they clear the bar for an unasked message. If nothing "
+    "below needs them and nothing clears that bar, say nothing."
 )
 # The Needs-you items a brief names; it counts the rest.
 BRIEF_NEEDS_YOU_SHOWN = 5
