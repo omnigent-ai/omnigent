@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import socket
 import ssl
 import threading
@@ -23,6 +24,7 @@ from omnigent.inner.credential_proxy import (
     CODEX_GATEWAY_TOKEN_ENV,
     SYNTHETIC_CREDENTIAL_PREFIX,
     CredentialRewriteRule,
+    CredentialSourceUnavailable,
     RefreshingSecretProvider,
     prepare_credential_proxy_runtime,
 )
@@ -142,6 +144,61 @@ async def test_concurrent_credentials_share_resolution_without_exhausting_execut
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_credential_refresh_failure_logs_safe_recovery_guidance(
+    ca_paths: tuple[Path, Path, Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def unavailable() -> str:
+        raise CredentialSourceUnavailable(
+            "raw provider failure with secret-token",
+            operator_hint=(
+                "Databricks profile 'workspace-profile' could not refresh authentication; "
+                "run `databricks auth login --profile workspace-profile` and retry."
+                "\nFORGED-LOG-LINE"
+            ),
+        )
+
+    rule = CredentialRewriteRule(
+        host="gateway.example.com",
+        scheme="bearer",
+        secret_provider=unavailable,
+    )
+    cert_path, key_path, _ = ca_paths
+    proxy = EgressProxy(
+        parse_rules(["POST gateway.example.com/responses"]),
+        cert_path,
+        key_path,
+        block_private_destinations=False,
+        credential_rewrites=[rule],
+    )
+
+    port = await proxy.start_tcp()
+    try:
+        with caplog.at_level(logging.WARNING):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(
+                b"POST http://gateway.example.com/responses HTTP/1.1\r\n"
+                b"Host: gateway.example.com\r\n"
+                b"Content-Length: 0\r\n\r\n"
+            )
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), timeout=3)
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await proxy.stop()
+
+    assert "databricks auth login --profile workspace-profile" in caplog.text
+    assert "secret-token" not in caplog.text
+    assert "\\nFORGED-LOG-LINE" in caplog.text
+    assert "\nFORGED-LOG-LINE" not in caplog.text
+    assert b"HTTP/1.1 502 Bad Gateway" in response
+    assert b"502 Bad Gateway: Credential source unavailable" in response
+    assert b"workspace-profile" not in response
+    assert b"secret-token" not in response
 
 
 @pytest.mark.asyncio

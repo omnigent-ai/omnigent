@@ -1415,8 +1415,16 @@ class EgressProxy:
                 headers_raw=headers_raw,
                 format_auth=lambda rule: auth_values[id(rule)],
             )
-        except CredentialSourceUnavailable:
-            logger.warning("CREDENTIAL-REFRESH-FAILED %s %s", method, host)
+        except CredentialSourceUnavailable as error:
+            if error.operator_hint is None:
+                logger.warning("CREDENTIAL-REFRESH-FAILED %s %s", method, host)
+            else:
+                logger.warning(
+                    "CREDENTIAL-REFRESH-FAILED %s %s: %r",
+                    method,
+                    host,
+                    error.operator_hint,
+                )
             return _AuthRewriteResult(
                 headers=b"", error="Credential source unavailable", status_code=502
             )
