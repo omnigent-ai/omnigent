@@ -3,6 +3,7 @@ import type { ComponentType, ReactNode, Ref } from "react";
 import { getBasePath, withBasePath } from "./basePath.ts";
 import { updatesRoutingKey } from "./sessionHost.ts";
 import { clientRoutingKey, SLICE_KEY_HEADER, SLICE_KEY_PARAM } from "./routingKey.ts";
+import { userBlockedResponse } from "./throttleWindow.ts";
 
 /**
  * Embed host integration seam.
@@ -438,6 +439,9 @@ export function hostFetch(
   init?: RequestInit,
   options?: RoutingOptions & { onUploadProgress?: UploadProgressListener },
 ): Promise<Response> {
+  // A blocked user's page answers its own requests until it is reloaded.
+  const blocked = userBlockedResponse();
+  if (blocked !== null) return Promise.resolve(blocked);
   const routedInit = withRoutingKey(init, options);
   if (hostConfig.fetcher) {
     // The host owns path rebasing (it proxies onto its own API surface), so

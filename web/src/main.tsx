@@ -1,4 +1,5 @@
 import { ServerRestartBanner } from "@/components/ServerRestartBanner";
+import { UserBlockedBanner } from "@/components/UserBlockedBanner";
 import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -167,6 +168,7 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
         <ExtensionProvider>
           <ThemeProvider>
             <ServerRestartBanner />
+            <UserBlockedBanner />
             <TooltipProvider>
               <ImageLightboxProvider>
                 <BrowserRouter basename={getBasePath() || undefined}>

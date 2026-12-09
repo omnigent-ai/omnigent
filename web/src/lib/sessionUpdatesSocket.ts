@@ -22,7 +22,15 @@ import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
 import { isPageHidden, nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
-import { closeReasonRetryAfterMs, noteRateLimited, rateLimitWaitMs } from "@/lib/throttleWindow";
+import {
+  closeReasonRetryAfterMs,
+  noteRateLimited,
+  noteUserBlocked,
+  rateLimitWaitMs,
+  USER_BLOCKED_CLOSE_CODE,
+  USER_BLOCKED_DETAIL,
+  userBlocked,
+} from "@/lib/throttleWindow";
 import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import {
@@ -284,6 +292,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   }
 
   private connect(): void {
+    // A blocked user stays disconnected until the page is reloaded.
+    if (userBlocked() !== null) return;
     let ws: WebSocket;
     try {
       this.connectedUrl = buildUpdatesUrl(this.path);
@@ -316,6 +326,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       // A rate-limit close's reason may name how long to wait.
       if (event.code === RATE_LIMITED_CLOSE_CODE) {
         noteRateLimited(closeReasonRetryAfterMs(event.reason));
+      } else if (event.code === USER_BLOCKED_CLOSE_CODE) {
+        noteUserBlocked(event.reason || USER_BLOCKED_DETAIL);
       }
       const wasHealthy =
         this.openedAt !== null && Date.now() - this.openedAt >= HEALTHY_CONNECTION_MS;

@@ -10,6 +10,7 @@ import {
   RATE_LIMIT_WAIT_JITTER,
   noteRateLimited,
   resetRateLimitWindowForTests,
+  userBlocked,
 } from "./throttleWindow";
 import {
   HEALTHY_CONNECTION_MS,
@@ -529,6 +530,20 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     expect(FakeWebSocket.instances.length).toBe(dials);
     vi.advanceTimersByTime(8_000);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("stays disconnected after a ban close, and blocks the page", () => {
+    resetRateLimitWindowForTests();
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    const dials = FakeWebSocket.instances.length;
+
+    latestWs().close(4004, "Execution is temporarily disabled by an administrator.");
+    vi.advanceTimersByTime(10 * 60_000);
+
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    expect(userBlocked()).toBe("Execution is temporarily disabled by an administrator.");
+    resetRateLimitWindowForTests();
   });
 
   it("restarts the ramp from the base once a connection stays up", () => {

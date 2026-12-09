@@ -1212,6 +1212,18 @@ describe("isSignInExpired", () => {
     },
   );
 
+  it("reads a ban's 403 as not expired: signing in again can't lift it", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ detail: "Execution is temporarily disabled by an administrator." }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const { isSignInExpired } = await import("./identity");
+
+    await expect(isSignInExpired()).resolves.toBe(false);
+  });
+
   it.each([
     ["a network failure", new TypeError("Failed to fetch")],
     ["a JSON answer", mockJsonResponse({ user_id: "alice" })],

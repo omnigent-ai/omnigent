@@ -1,4 +1,5 @@
 import { ServerRestartBanner } from "@/components/ServerRestartBanner";
+import { UserBlockedBanner } from "@/components/UserBlockedBanner";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { appConfig, type SidebarConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
@@ -232,6 +233,7 @@ function OmnigentProviders({
         style={{ height: "100%", width: "100%", colorScheme: isDarkMode ? "dark" : "light" }}
       >
         <ServerRestartBanner />
+        <UserBlockedBanner />
         <TooltipProvider>
           <ImageLightboxProvider>
             <RoutingProvider value={routing}>

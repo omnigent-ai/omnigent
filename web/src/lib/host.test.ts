@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { noteUserBlocked, resetRateLimitWindowForTests } from "./throttleWindow";
 
 import { sentXhrs } from "@/test/fetchBackedXhr";
 
@@ -39,6 +40,23 @@ describe("getCliServerUrl", () => {
     window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
     setOmnigentHostConfig({ cliServerUrlSuffix: "/api" });
     expect(getCliServerUrl()).toBe(`${window.location.origin}/proxy/6767/api`);
+  });
+});
+
+describe("hostFetch for a blocked user", () => {
+  afterEach(() => resetRateLimitWindowForTests());
+
+  it("answers with the ban instead of sending the request", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    noteUserBlocked("Paused by an administrator.");
+
+    const response = await hostFetch("/v1/sessions");
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      error: { code: "user_blocked", message: "Paused by an administrator." },
+    });
   });
 });
 

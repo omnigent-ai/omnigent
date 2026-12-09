@@ -3,6 +3,9 @@
 // each time a retry is turned away again and starts over after a success.
 // Query retries and stream and socket reconnects wait it out, so the page's
 // panels back off together instead of each on its own short clock.
+//
+// Its non-retryable variant is a ban: once an administrator has blocked this
+// user, the page sends nothing more until it is reloaded.
 
 /** First backoff after a 429, before jitter. */
 export const RATE_LIMIT_BASE_MS = 1_000;
@@ -91,8 +94,100 @@ export function rateLimitWaitMs(): number {
   return remaining > 0 ? remaining * (1 + Math.random() * RATE_LIMIT_WAIT_JITTER) : 0;
 }
 
-/** Close the window and forget past refusals (tests only). */
+/** Close the window, forget past refusals and lift a ban (tests only). */
 export function resetRateLimitWindowForTests(): void {
   limitedUntil = 0;
   refusals = 0;
+  blockedMessage = null;
+  blockedListeners.clear();
+}
+
+/** The `error.code` of a ban 403. */
+export const USER_BLOCKED_CODE = "user_blocked";
+/** The ban 403's `detail`, and its message when the server names none. */
+export const USER_BLOCKED_DETAIL = "Execution is temporarily disabled by an administrator.";
+/** The close code of a blocked user's WebSocket. */
+export const USER_BLOCKED_CLOSE_CODE = 4004;
+
+let blockedMessage: string | null = null;
+const blockedListeners = new Set<(message: string) => void>();
+
+/**
+ * The ban message in a 403 body, matched by `error.code` or by the `detail`
+ * text servers without the code send.
+ *
+ * @param body - The parsed response body.
+ * @returns The message to show, or `null` for any other 403.
+ */
+export function userBlockedMessage(body: unknown): string | null {
+  if (body === null || typeof body !== "object") return null;
+  const { detail, error } = body as {
+    detail?: unknown;
+    error?: { code?: unknown; message?: unknown };
+  };
+  if (error?.code === USER_BLOCKED_CODE) {
+    return typeof error.message === "string" && error.message.trim() !== ""
+      ? error.message
+      : USER_BLOCKED_DETAIL;
+  }
+  return detail === USER_BLOCKED_DETAIL ? USER_BLOCKED_DETAIL : null;
+}
+
+/**
+ * Block the page's traffic: an administrator disabled this user. Only a reload lifts it.
+ *
+ * @param message - The server's message, shown to the user.
+ */
+export function noteUserBlocked(message: string): void {
+  if (blockedMessage !== null) return;
+  blockedMessage = message;
+  for (const listener of blockedListeners) listener(message);
+}
+
+/** Block the page if *response* is a ban 403. */
+export async function noteIfUserBlocked(response: Response): Promise<void> {
+  if (blockedMessage !== null) return;
+  let body: unknown;
+  try {
+    body = await response.clone().json();
+  } catch {
+    return;
+  }
+  const message = userBlockedMessage(body);
+  if (message !== null) noteUserBlocked(message);
+}
+
+/** The ban's message while the page is blocked, else `null`. */
+export function userBlocked(): string | null {
+  return blockedMessage;
+}
+
+/**
+ * The answer a blocked page gives its own requests instead of sending them: the
+ * server's ban 403, so callers handle it as they would the real one.
+ *
+ * @returns The ban response, or `null` when the page isn't blocked.
+ */
+export function userBlockedResponse(): Response | null {
+  if (blockedMessage === null) return null;
+  const body = {
+    detail: blockedMessage,
+    error: { code: USER_BLOCKED_CODE, message: blockedMessage },
+  };
+  return new Response(JSON.stringify(body), {
+    status: 403,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/**
+ * Call *listener* once the page is blocked.
+ *
+ * @returns A function that removes the listener.
+ */
+export function subscribeUserBlocked(listener: (message: string) => void): () => void {
+  blockedListeners.add(listener);
+  return () => {
+    blockedListeners.delete(listener);
+  };
 }

@@ -1,4 +1,9 @@
-import { noteAnswered, noteRateLimited, parseRetryAfterMs } from "./throttleWindow";
+import {
+  noteAnswered,
+  noteIfUserBlocked,
+  noteRateLimited,
+  parseRetryAfterMs,
+} from "./throttleWindow";
 
 // Gateway failures and dropped connections can mark a server restart. Structured
 // application errors, including a runner's 503, keep their original meaning.
@@ -40,6 +45,9 @@ export async function observeServerResponse(
       // Every 429 is a rate limit, whatever its body, and holds back the page's retries.
       if (response.status === 429) {
         noteRateLimited(parseRetryAfterMs(response.headers?.get("Retry-After") ?? null));
+      } else if (response.status === 403) {
+        // A ban stops the page's traffic; any other 403 keeps its usual handling.
+        await noteIfUserBlocked(response);
       } else if (response.ok) {
         noteAnswered();
       }

@@ -10,6 +10,11 @@ import {
   noteRateLimited,
   rateLimitWaitMs,
   resetRateLimitWindowForTests,
+  subscribeUserBlocked,
+  USER_BLOCKED_DETAIL,
+  userBlocked,
+  userBlockedMessage,
+  userBlockedResponse,
 } from "./throttleWindow";
 
 describe("the page's rate-limit window", () => {
@@ -144,5 +149,59 @@ describe("closeReasonRetryAfterMs", () => {
     '{"retry_after_s":"5"}',
   ])("names no wait for %j", (reason) => {
     expect(closeReasonRetryAfterMs(reason)).toBeNull();
+  });
+});
+
+describe("a ban", () => {
+  beforeEach(() => resetRateLimitWindowForTests());
+  afterEach(() => resetRateLimitWindowForTests());
+
+  const forbidden = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 403,
+      headers: { "content-type": "application/json" },
+    });
+
+  it.each([
+    ["today's detail text", { detail: USER_BLOCKED_DETAIL }, USER_BLOCKED_DETAIL],
+    [
+      "the user_blocked code",
+      { error: { code: "user_blocked", message: "Paused by an administrator." } },
+      "Paused by an administrator.",
+    ],
+    ["the code without a message", { error: { code: "user_blocked" } }, USER_BLOCKED_DETAIL],
+  ])("is recognized by %s", (_label, body, message) => {
+    expect(userBlockedMessage(body)).toBe(message);
+  });
+
+  it.each([
+    ["a plain 403", { detail: "Forbidden" }],
+    ["another error code", { error: { code: "forbidden", message: "No access." } }],
+    ["a body that isn't an object", "Forbidden"],
+  ])("is not read into %s", (_label, body) => {
+    expect(userBlockedMessage(body)).toBeNull();
+  });
+
+  it("blocks the page once a ban 403 is observed, and only once", async () => {
+    const listener = vi.fn();
+    subscribeUserBlocked(listener);
+
+    await observeServerResponse(async () => forbidden({ detail: USER_BLOCKED_DETAIL }));
+    await observeServerResponse(async () =>
+      forbidden({ error: { code: "user_blocked", message: "Another message." } }),
+    );
+
+    expect(userBlocked()).toBe(USER_BLOCKED_DETAIL);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(USER_BLOCKED_DETAIL);
+    const answer = userBlockedResponse();
+    expect(answer?.status).toBe(403);
+    expect(userBlockedMessage(await answer?.json())).toBe(USER_BLOCKED_DETAIL);
+  });
+
+  it("leaves a plain 403 to its usual handling", async () => {
+    await observeServerResponse(async () => forbidden({ detail: "Forbidden" }));
+
+    expect(userBlocked()).toBeNull();
+    expect(userBlockedResponse()).toBeNull();
   });
 });
