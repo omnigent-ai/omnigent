@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -317,6 +318,7 @@ from omnigent.server.routes._sessions.helpers import (
     _forward_session_change_to_runner,
     _get_runner_client,
     _handle_advise_models_mcp,
+    _HostLaunchAttempt,
     _HostRunnerStopAttempt,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
@@ -5739,6 +5741,77 @@ async def _turn_may_be_running(
     return bool(page.data)
 
 
+async def _launch_managed_runner(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    *,
+    host_store: HostStore | None,
+    replace_move_claim: bool = False,
+) -> _HostLaunchAttempt:
+    """
+    Launch a runner on a managed host, installing a missing harness CLI and retrying once.
+
+    A sandbox image need not bake in every harness CLI, and nobody can reach the
+    sandbox to run setup on it. A failed install becomes the refused attempt's error.
+    """
+    from omnigent.onboarding.harness_install import ui_install_key
+    from omnigent.server.routes.hosts import harness_setup_supported, install_harness_on_host
+
+    move_claim = {"replace_move_claim": True} if replace_move_claim else {}
+    attempt = await _launch_runner_on_host(
+        conv, conversation_store, host_registry, host_conn, **move_claim
+    )
+    if attempt.error_code != _HARNESS_NOT_CONFIGURED_ERROR_CODE or host_store is None:
+        return attempt
+    harness = _resolve_harness(conv)
+    if (
+        harness is None
+        or ui_install_key(harness) is None
+        or not harness_setup_supported(host_conn)
+    ):
+        return attempt
+    try:
+        result = await install_harness_on_host(
+            host_registry=host_registry,
+            host_store=host_store,
+            host_conn=host_conn,
+            harness=harness,
+        )
+    except HTTPException as exc:
+        install_error: str | None = str(exc.detail)
+    else:
+        install_error = (
+            None
+            if result.get("status") != "failed"
+            else str(result.get("error") or "unknown error")
+        )
+    if install_error is not None:
+        _logger.warning(
+            "Installing harness %s on managed host %s failed: %s",
+            harness,
+            host_conn.host_id,
+            install_error,
+            extra={"session_id": conv.id},
+        )
+        return dataclasses.replace(
+            attempt,
+            error=(
+                f"harness {harness!r} is not installed in the managed sandbox, "
+                f"and installing it there failed: {install_error}"
+            ),
+        )
+    # Expect the refused binding, which already replaced any move claim, so a
+    # launch that replaced it during the install is ridden rather than superseded.
+    return await _launch_runner_on_host(
+        dataclasses.replace(conv, runner_id=attempt.runner_id),
+        conversation_store,
+        host_registry,
+        host_conn,
+    )
+
+
 async def _bind_and_launch_managed_runner(
     *,
     session_id: str,
@@ -5890,13 +5963,14 @@ async def _bind_and_launch_managed_runner(
         if host_registry is not None:
             if host_conn is not None:
                 try:
-                    launch_attempt = await _launch_runner_on_host(
+                    launch_attempt = await _launch_managed_runner(
                         conv,
                         conversation_store,
                         host_registry,
                         host_conn,
+                        host_store=host_store,
                         # Only a move's launch replaces its own claim.
-                        **({"replace_move_claim": True} if held_runner_id is not None else {}),
+                        replace_move_claim=held_runner_id is not None,
                     )
                     runner_id = launch_attempt.runner_id
                     runner_launch_acknowledged = launch_attempt.acknowledged

@@ -9,6 +9,8 @@ branches of the post-online launch stage are exercised:
   grace.
 
 In both cases the launch settles as ``failed`` on the session snapshot.
+A refused harness the host can install is installed and relaunched
+instead; only a failed install settles the launch as failed.
 The provider-side terminate must then fire and the managed host row
 (which holds the sandbox's launch token) must be deleted — the same
 teardown the delete-during-provisioning branch already performs. A
@@ -33,6 +35,8 @@ from httpx import ASGITransport, AsyncClient
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HostHelloFrame,
+    HostInstallHarnessFrame,
+    HostInstallHarnessResultFrame,
     HostLaunchRunnerFrame,
     HostLaunchRunnerResultFrame,
     decode_host_frame,
@@ -56,6 +60,7 @@ from tests.server.helpers import (
     HostStartInvocation,
     create_test_agent,
     install_fake_modal_launcher,
+    register_test_runner,
 )
 from tests.server.helpers import websocket_scope as _websocket_scope
 
@@ -133,6 +138,8 @@ async def _sandbox_host(
     token: str,
     *,
     refuse_launch: bool,
+    install_requests: list[str] | None = None,
+    install_error: str | None = None,
 ) -> ApplicationCommunicator:
     """Act as the host process inside the (fake) sandbox.
 
@@ -148,6 +155,11 @@ async def _sandbox_host(
     :param token: Raw launch token from the launch env.
     :param refuse_launch: Answer the launch frame with a structured
         harness-not-configured refusal instead of a launched result.
+    :param install_requests: When set, also serve ``host.install_harness``
+        after a refusal, recording each requested harness here. After a
+        successful install the next launch is confirmed and its runner
+        connects.
+    :param install_error: Install failure to report instead of success.
     :returns: The live tunnel communicator. The CALLER must keep it
         referenced for as long as the host should stay online.
     """
@@ -167,6 +179,7 @@ async def _sandbox_host(
         )
     )
     await comm.send_input({"type": "websocket.receive", "text": hello})
+    installed = False
     # Serve frames until the launch request arrives, then answer it.
     for _ in range(50):
         output = await comm.receive_output(timeout=deadline.next_wait(10.0))
@@ -177,8 +190,24 @@ async def _sandbox_host(
         except ValueError:
             # Runner-encoded ping frames share the socket; skip them.
             continue
-        if isinstance(frame, HostLaunchRunnerFrame):
-            if refuse_launch:
+        if isinstance(frame, HostInstallHarnessFrame) and install_requests is not None:
+            install_requests.append(frame.harness)
+            installed = install_error is None
+            install_result = HostInstallHarnessResultFrame(
+                request_id=frame.request_id,
+                status="ok" if installed else "failed",
+                configured_harnesses={frame.harness: True} if installed else None,
+                error=install_error,
+            )
+            await comm.send_input(
+                {"type": "websocket.receive", "text": encode_host_frame(install_result)},
+            )
+            if not installed:
+                return comm
+        elif isinstance(frame, HostLaunchRunnerFrame):
+            refused = refuse_launch and not installed
+            runner_id = token_bound_runner_id(frame.binding_token)
+            if refused:
                 result = HostLaunchRunnerResultFrame(
                     request_id=frame.request_id,
                     status="failed",
@@ -189,41 +218,44 @@ async def _sandbox_host(
                 result = HostLaunchRunnerResultFrame(
                     request_id=frame.request_id,
                     status="launched",
-                    runner_id=token_bound_runner_id(frame.binding_token),
+                    runner_id=runner_id,
                 )
             await comm.send_input(
                 {"type": "websocket.receive", "text": encode_host_frame(result)},
             )
-            return comm
+            if installed:
+                register_test_runner(app, runner_id)
+            if not (refused and install_requests is not None):
+                return comm
     raise AssertionError("fake sandbox host never received a launch frame")
 
 
-async def _wait_for_failed_launch(
+async def _wait_for_settled_launch(
     env: _Env,
     session_id: str,
     *,
     timeout_s: float = 15.0,
-) -> dict[str, Any]:
-    """Poll the session snapshot until the launch settles as failed.
+) -> dict[str, Any] | None:
+    """Poll the session snapshot until the launch settles.
 
     The same observation a client makes via ``GET /v1/sessions/{id}``:
     a failed managed launch is retained on the snapshot's
-    ``sandbox_status`` field.
+    ``sandbox_status`` field, and a ready one clears it.
 
     :param env: The managed-session test environment.
     :param session_id: The created session's id.
     :param timeout_s: Poll budget.
-    :returns: The failed ``sandbox_status`` payload.
+    :returns: The failed ``sandbox_status`` payload, or ``None`` once ready.
     """
     deadline = Deadline(timeout_s)
     while deadline.remaining() > 0:
         snapshot = await env.client.get(f"/v1/sessions/{session_id}")
         assert snapshot.status_code == 200, snapshot.text
         status = snapshot.json()["sandbox_status"]
-        if status is not None and status["stage"] == "failed":
+        if status is None or status["stage"] == "failed":
             return status
         await asyncio.sleep(0.05)
-    raise AssertionError(f"managed launch for session {session_id} never settled as failed")
+    raise AssertionError(f"managed launch for session {session_id} never settled")
 
 
 async def _wait_for_sandbox_teardown(
@@ -310,7 +342,8 @@ async def test_harness_refusal_failure_tears_down_managed_sandbox(
 
     # The host's structured refusal settles the launch as failed, and
     # the reason reaches the snapshot a reloading client cold-loads.
-    status = await _wait_for_failed_launch(env, session_id)
+    status = await _wait_for_settled_launch(env, session_id)
+    assert status is not None and status["stage"] == "failed", status
     assert "not configured" in (status["error"] or ""), status
 
     # Keep the fake host's tunnel alive (referenced) through the
@@ -332,6 +365,123 @@ async def test_harness_refusal_failure_tears_down_managed_sandbox(
     # provider terminate fires and the host row (launch token) goes.
     await _wait_for_sandbox_teardown(env, fake, launched_host_ids[0])
     assert fake.terminated == ["sb-fake-1"]
+    del tunnels
+
+
+@dataclass
+class _InstallScenario:
+    """A fake sandbox whose host refuses its first launch and serves the install.
+
+    :param fake: The fake launcher recording terminations.
+    :param host_futures: The started hosts' tunnels.
+    :param launched_host_ids: Host ids the launcher started.
+    :param install_requests: Harnesses the server asked the host to install.
+    """
+
+    fake: FakeSandboxLauncher
+    host_futures: list[asyncio.Future[ApplicationCommunicator]]
+    launched_host_ids: list[str]
+    install_requests: list[str]
+
+
+def _install_scenario(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    install_error: str | None,
+) -> _InstallScenario:
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", budget(10))
+    loop = asyncio.get_running_loop()
+    host_futures: list[asyncio.Future[ApplicationCommunicator]] = []
+    launched_host_ids: list[str] = []
+    install_requests: list[str] = []
+
+    def _start_fake_sandbox_host(invocation: HostStartInvocation) -> None:
+        launched_host_ids.append(invocation.host_id)
+        future = asyncio.run_coroutine_threadsafe(
+            _sandbox_host(
+                env.app,
+                invocation.host_id,
+                invocation.host_name,
+                invocation.token,
+                refuse_launch=True,
+                install_requests=install_requests,
+                install_error=install_error,
+            ),
+            loop,
+        )
+        host_futures.append(asyncio.wrap_future(future, loop=loop))
+
+    fake = FakeSandboxLauncher(on_host_start=_start_fake_sandbox_host)
+    install_fake_modal_launcher(monkeypatch, fake)
+    return _InstallScenario(fake, host_futures, launched_host_ids, install_requests)
+
+
+async def _create_pi_managed_session(env: _Env, agent_name: str) -> str:
+    agent = await create_test_agent(
+        env.client,
+        name=agent_name,
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
+    resp = await env.client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_type": "managed"},
+    )
+    assert resp.status_code == 201, resp.text
+    return str(resp.json()["id"])
+
+
+async def test_missing_harness_is_installed_and_managed_runner_relaunched(
+    teardown_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A fresh sandbox missing the session's installable harness CLI installs it
+    and launches the runner instead of failing and tearing the sandbox down.
+    """
+    env = teardown_env
+    scenario = _install_scenario(env, monkeypatch, install_error=None)
+    session_id = await _create_pi_managed_session(env, "managed-pi-install-agent")
+
+    assert await _wait_for_settled_launch(env, session_id) is None
+    assert scenario.install_requests == ["pi-native"]
+
+    tunnels = [await future for future in scenario.host_futures]
+    assert len(tunnels) == 1
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert conv.host_id == scenario.launched_host_ids[0]
+    host = env.host_store.get_host(conv.host_id)
+    assert host is not None, "a relaunched sandbox must keep its host row"
+    assert host.configured_harnesses == {"pi-native": True}
+    assert scenario.fake.terminated == []
+    del tunnels
+
+
+async def test_failed_harness_install_tears_down_managed_sandbox(
+    teardown_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    When installing the refused harness fails, the launch fails with the
+    install error and the fresh sandbox is still torn down.
+    """
+    env = teardown_env
+    scenario = _install_scenario(env, monkeypatch, install_error="npm not found")
+    session_id = await _create_pi_managed_session(env, "managed-pi-install-failure-agent")
+
+    status = await _wait_for_settled_launch(env, session_id)
+    assert status is not None and status["stage"] == "failed", status
+    assert status["error"] == (
+        "harness 'pi-native' is not installed in the managed sandbox, "
+        "and installing it there failed: npm not found"
+    ), status
+    assert scenario.install_requests == ["pi-native"]
+
+    tunnels = [await future for future in scenario.host_futures]
+    assert len(tunnels) == 1
+    await _wait_for_sandbox_teardown(env, scenario.fake, scenario.launched_host_ids[0])
+    assert scenario.fake.terminated == ["sb-fake-1"]
     del tunnels
 
 
@@ -388,7 +538,8 @@ async def test_runner_connect_timeout_failure_tears_down_managed_sandbox(
 
     # The connect grace expires and the launch settles as failed with
     # the connect-timeout reason on the snapshot.
-    status = await _wait_for_failed_launch(env, session_id)
+    status = await _wait_for_settled_launch(env, session_id)
+    assert status is not None and status["stage"] == "failed", status
     assert "did not connect" in (status["error"] or ""), status
 
     tunnels = [await future for future in host_futures]

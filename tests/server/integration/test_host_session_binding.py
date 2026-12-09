@@ -1886,6 +1886,87 @@ async def test_move_launch_queued_behind_a_refused_relaunch_still_starts(
     assert not is_move_claim(conv.runner_id)
 
 
+async def test_install_retry_rides_a_launch_that_replaced_the_refused_binding(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A launch that starts a runner while the refused harness CLI installs keeps
+    it: the install's retry rides that runner instead of stopping it to launch
+    another.
+    """
+    from typing import cast
+
+    from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
+    from omnigent.server.routes._sessions.orchestration import _launch_managed_runner
+
+    env = managed_session_env
+    session_id = await _session_released_from_laptop(env, agent_name="install-retry-race-agent")
+    env.conv_store.set_host_id(session_id, _MOVED_SANDBOX_HOST_ID, "/workspace")
+    launched: list[str] = []
+    stopped: list[str] = []
+
+    class _Registry:
+        async def admit_launch(self, conn: object, conversation_id: str, **_: object) -> None:
+            pass
+
+        def mcp_disabled_servers_active_harnesses(self) -> tuple[str, ...]:
+            return ()
+
+        def send_text(self, conn: Any, text: str) -> None:
+            frame = decode_host_frame(text)
+            assert isinstance(frame, HostLaunchRunnerFrame)
+            launched.append(token_bound_runner_id(frame.binding_token))
+            refusal = {"status": "failed", "error_code": "harness_not_configured"}
+            result = refusal if len(launched) == 1 else {"status": "launched"}
+            conn.pending_launches[frame.request_id].set_result(result)
+
+    registry = cast(Any, _Registry())
+    sandbox = cast(
+        Any,
+        SimpleNamespace(
+            host_id=_MOVED_SANDBOX_HOST_ID,
+            pending_launches={},
+            hello=SimpleNamespace(version="test"),
+        ),
+    )
+    competing: list[_HostLaunchAttempt] = []
+
+    async def install_while_another_launch_starts(**_: object) -> dict[str, str]:
+        seen = env.conv_store.get_conversation(session_id)
+        assert seen is not None
+        competing.append(
+            await sessions_facade._launch_runner_on_host(seen, env.conv_store, registry, sandbox)
+        )
+        return {"status": "ok"}
+
+    monkeypatch.setattr(sessions_facade, "_resolve_harness", lambda *_, **__: "pi-native")
+    monkeypatch.setattr(
+        "omnigent.server.routes.hosts.install_harness_on_host",
+        install_while_another_launch_starts,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._spawn_superseded_runner_stop",
+        lambda _session_id, _host_id, runner_id, _registry: stopped.append(runner_id),
+    )
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+
+    attempt = await _launch_managed_runner(
+        conv, env.conv_store, registry, sandbox, host_store=env.host_store
+    )
+
+    [winner] = competing
+    assert winner.error_code is None and attempt == winner
+    assert launched == [launched[0], winner.runner_id]
+    assert stopped == [launched[0]]
+    current = env.conv_store.get_conversation(session_id)
+    assert current is not None and current.runner_id == winner.runner_id
+
+
 @pytest.mark.parametrize("runner_id", ["", "runner_other_tab"])
 async def test_runner_change_waits_for_a_move_to_release_its_claim(
     managed_session_env: ManagedSessionEnv,
@@ -4665,15 +4746,17 @@ async def test_managed_launch_stops_following_relaunched_runners_at_its_deadline
 async def test_managed_launch_fails_and_tears_down_when_harness_not_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A host that refuses the harness is a fresh sandbox that will never
-    serve this session, so it must be torn down the same as the
-    delete-during-provisioning branch already is.
+    """A host that refuses a harness it cannot install is a fresh sandbox
+    that will never serve this session, so it must be torn down the same
+    as the delete-during-provisioning branch already is.
     """
     from omnigent.server.routes import sessions as sessions_module
 
     session_id = "3f3aa440b7274531a889fa4c25f4bb1b"
     host_id = "b4e372ad19634c62966a2c56aab8cfab"
-    conv = SimpleNamespace(id=session_id, labels={}, terminal_launch_args=None)
+    conv = SimpleNamespace(
+        id=session_id, labels={}, terminal_launch_args=None, harness_override="kiro-native"
+    )
     tracker = ManagedLaunchTracker()
     tracker.begin(session_id)
     stages: list[tuple[str, str | None]] = []
