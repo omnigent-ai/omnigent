@@ -212,3 +212,87 @@ async def test_scan_bound_keeps_outputs_paired_across_pages(
     else:
         pytest.fail("the scan never reached the session's end")
     assert seen == [("call_psql", 1), ("call_mcp", 4), ("call_running", None)]
+
+
+@pytest.mark.parametrize("limit", [1, 10])
+async def test_a_reused_call_id_pairs_the_output_with_the_retry(
+    client: httpx.AsyncClient, db_uri: str, limit: int
+) -> None:
+    """A stopped call's retry under the same call ID owns the output, at any page limit."""
+    session = await create_test_session(client, name="analyst")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.append(
+        session["id"],
+        [
+            _call("resp_a", "call_c", "Bash", {"command": "psql -c 'SELECT 1'"}),
+            _call("resp_b", "call_c", "Bash", {"command": "psql -c 'SELECT 2'"}),
+            _output("resp_b", "call_c", " n\n---\n 1\n 2\n(2 rows)\n"),
+        ],
+    )
+
+    seen: list[tuple[str | None, str | None, int | None]] = []
+    after: str | None = None
+    for _ in range(5):
+        page = collect_data_queries(store, session["id"], spec=None, after=after, limit=limit)
+        seen.extend((entry.response_id, entry.sql, entry.row_count) for entry in page.data)
+        if not page.has_more:
+            break
+        after = page.next_after
+    else:
+        pytest.fail("the scan never reached the session's end")
+    assert seen == [("resp_a", "SELECT 1", None), ("resp_b", "SELECT 2", 2)]
+
+
+async def test_a_non_query_call_reusing_the_id_takes_its_output(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """An unclassified retry under a query's call ID owns the output that follows it."""
+    session = await create_test_session(client, name="analyst")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.append(
+        session["id"],
+        [
+            _call("resp_a", "call_c", "Bash", {"command": "psql -c 'SELECT 1'"}),
+            _call("resp_b", "call_c", "Bash", {"command": "ls"}),
+            _output("resp_b", "call_c", "(7 rows)\n"),
+        ],
+    )
+    page = collect_data_queries(store, session["id"], spec=None, after=None, limit=10)
+    assert [(entry.call_id, entry.output_item_id, entry.row_count) for entry in page.data] == [
+        ("call_c", None, None)
+    ]
+
+
+async def test_calls_retried_under_their_id_dont_split_pages(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Superseded calls are final, so pages still hold *limit* queries each."""
+    session = await create_test_session(client, name="analyst")
+    store = SqlAlchemyConversationStore(db_uri)
+    items = [
+        _call("resp_a", "call_first", "Bash", {"command": "psql -c 'SELECT 1'"}),
+        _output("resp_a", "call_first", "(1 row)\n"),
+    ]
+    for attempt in range(6):
+        call_id = f"call_{attempt}"
+        items += [
+            _call("resp_a", call_id, "Bash", {"command": f"psql -c 'SELECT {attempt}'"}),
+            _call("resp_b", call_id, "Bash", {"command": f"psql -c 'SELECT {attempt}0'"}),
+            _output("resp_b", call_id, "(1 row)\n"),
+        ]
+    items += [_call("resp_c", f"call_ls_{n}", "Bash", {"command": "ls"}) for n in range(3)]
+    store.append(session["id"], items)
+
+    page_sizes: list[int] = []
+    after: str | None = None
+    for _ in range(12):
+        page = collect_data_queries(
+            store, session["id"], spec=None, after=after, limit=4, output_search_items=2
+        )
+        page_sizes.append(len(page.data))
+        if not page.has_more:
+            break
+        after = page.next_after
+    else:
+        pytest.fail("the scan never reached the session's end")
+    assert [size for size in page_sizes if size] == [4, 4, 4, 1]

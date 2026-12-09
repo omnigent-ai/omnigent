@@ -55,6 +55,7 @@ def collect_data_queries(
     limit: int,
     max_scanned_items: int = _MAX_SCANNED_ITEMS,
     page_size: int = _PAGE_SIZE,
+    output_search_items: int = _OUTPUT_SEARCH_ITEMS,
 ) -> SessionDataQueryList:
     """
     Classify a session's tool calls, oldest first, pairing each with its output.
@@ -70,6 +71,7 @@ def collect_data_queries(
     :param limit: Most data queries to return.
     :param max_scanned_items: Most items to take calls from in one page.
     :param page_size: Items read from the store at a time.
+    :param output_search_items: Most items read past the last taken call for outputs.
     :returns: The page; ``next_after`` resumes the scan when ``has_more``.
     :raises StaleCursorError: If *after* is not an item of the session.
     """
@@ -87,6 +89,8 @@ def collect_data_queries(
         for position, item in enumerate(page.data):
             previous, cursor = cursor, item.id
             if isinstance(item.data, FunctionCallData):
+                # A retry reusing a call ID owns the outputs that follow it.
+                awaiting_output.pop(item.data.call_id, None)
                 if classify_tool_call(item.data.name, item.data.arguments, spec=spec) is not None:
                     if taking_calls:
                         match = _Match(call=item, data=item.data, resume_after=previous)
@@ -105,7 +109,7 @@ def collect_data_queries(
             else:
                 read_for_outputs += 1
             if not taking_calls and (
-                not awaiting_output or read_for_outputs >= _OUTPUT_SEARCH_ITEMS
+                not awaiting_output or read_for_outputs >= output_search_items
             ):
                 stop = True
                 exhausted = not page.has_more and position == len(page.data) - 1
@@ -120,7 +124,10 @@ def collect_data_queries(
     next_after = None
     if has_more:
         next_after = accepted_through
-        unanswered = next((i for i, m in enumerate(matches) if m.output is None), None)
+        # Calls a retry superseded are no longer awaited; their missing output is final.
+        unanswered = next(
+            (i for i, m in enumerate(matches) if awaiting_output.get(m.data.call_id) is m), None
+        )
         if not exhausted and unanswered:
             # Outputs past the search distance: the next page starts at that call.
             next_after = matches[unanswered].resume_after

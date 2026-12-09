@@ -45,12 +45,17 @@ _MAX_RESULT_DEPTH = 4
 _RESULT_ENVELOPE_KEYS = ("structuredContent", "content", "stdout", "result", "output", "text")
 _MCP_CONTENT_TYPES = frozenset({"text", "image", "audio", "resource", "resource_link"})
 # ``password=...`` in connection strings; URL passwords are masked by ``_mask_url_passwords``.
+# Backslash escapes a quote or a space (libpq); an unclosed quote masks to the end.
 _KEYWORD_PASSWORD = re.compile(
-    r"(?i)\b(password|passwd|pwd|sslpassword)\s*=\s*(?:'[^']*'|\"[^\"]*\"|\S+)"
+    r"(?i)\b(password|passwd|pwd|sslpassword)\s*=\s*"
+    r"(?:'(?:[^'\\]|\\.)*'?|\"(?:[^\"\\]|\\.)*\"?|(?:[^\s\\]|\\.)+\\?|\\)",
+    re.DOTALL,
 )
 _WHITESPACE_RUN = re.compile(r"(\s+)")
 # Longest digit string read as a row count, far below Python's int-conversion limit.
 _MAX_COUNT_DIGITS = 18
+# Largest row count reported: the response's ``row_count`` is a signed 64-bit integer.
+_MAX_ROW_COUNT = 2**63 - 1
 # A redirection word: ``>``, ``2>>``, ``&>``, ``<``, ``2>&1``, optionally with its target attached.
 _REDIRECTION = re.compile(r"(?:\d+|&)?(?:>>|>&|<&|<>|>\||>|<)(?P<target>.*)", re.DOTALL)
 _SHORT_FLAG_BUNDLE = re.compile(r"-[A-Za-z]{2,}")
@@ -707,7 +712,7 @@ def _count(value: object, *, whole: bool) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if value >= 0 else None
+        return value if 0 <= value <= _MAX_ROW_COUNT else None
     if isinstance(value, str):
         return _small_int(value)
     if isinstance(value, list) and (

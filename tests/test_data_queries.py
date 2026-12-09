@@ -59,6 +59,18 @@ def _spec(*rules: dict[str, object], builtins: bool = True) -> DataQueriesSpec:
         ),
         ("psql 'host=db passwd = s3cret' -c 'SELECT 1'", "psql", "SELECT 1", "host=db passwd=***"),
         (
+            "psql \"host=db password='s3\\'cr et' dbname=shop\" -c 'SELECT 1'",
+            "psql",
+            "SELECT 1",
+            "host=db password=*** dbname=shop",
+        ),
+        (
+            "psql \"host=db password=s3\\ cr\\\\et dbname=shop\" -c 'SELECT 1'",
+            "psql",
+            "SELECT 1",
+            "host=db password=*** dbname=shop",
+        ),
+        (
             "psql 'host=db sslpassword=k3y dbname=shop' -c 'SELECT 1'",
             "psql",
             "SELECT 1",
@@ -420,6 +432,8 @@ def test_source_only_rules_mark_data_source_reads() -> None:
         (json.dumps({"rows": 7}), 7),
         (json.dumps({"rows": True}), None),
         (json.dumps({"rows": -1}), None),
+        (json.dumps({"rows": 2**63 - 1}), 2**63 - 1),
+        (json.dumps({"rows": 2**63}), None),
         (json.dumps({"structuredContent": {"rows": 4}, "content": []}), 4),
         ("not json", None),
         (None, None),
