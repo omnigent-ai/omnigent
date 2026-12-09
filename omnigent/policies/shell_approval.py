@@ -30,8 +30,13 @@ _SHOWN_ARGUMENTS = frozenset({"command", "description"})
 # Bounds on the other arguments listed on the card: how many, and each value's length.
 _OTHER_ARGUMENTS_MAX_COUNT = 20
 _OTHER_ARGUMENT_MAX_CHARS = 1_000
-# Bounds the event size; a longer command is cut and flagged as truncated.
+# Bounds the event size; a gated call with a longer command is refused, not shown cut.
 SHELL_COMMAND_MAX_CHARS = 16_000
+# Refusal for a gated shell call the approval card can't show in full.
+SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE = (
+    "This shell call needs approval but is too long to show in full on the approval "
+    "card, so it was not run; split it into shorter commands"
+)
 # Combining marks kept per base character, so stacked marks can't draw over
 # neighbouring lines of the card.
 _MAX_COMBINING_MARKS = 2
@@ -101,12 +106,8 @@ def shell_approval_details(
         but the command and purpose (e.g. ``{"timeout": 30}``); ``None`` when
         the call is not a shell tool with a string command.
     """
-    if isinstance(tool_name, str):
-        tool_name = tool_name.removeprefix(_OMNIGENT_MCP_PREFIX)
-    if tool_name not in SHELL_TOOLS or not isinstance(arguments, Mapping):
-        return None
-    command = arguments.get("command")
-    if not isinstance(command, str) or not command:
+    command = _shell_command(tool_name, arguments)
+    if command is None or not isinstance(arguments, Mapping):
         return None
     purpose_source = agent_arguments if isinstance(agent_arguments, Mapping) else arguments
     truncated = len(command) > SHELL_COMMAND_MAX_CHARS
@@ -117,39 +118,98 @@ def shell_approval_details(
         "cwd": cwd if isinstance(cwd, str) and cwd else None,
         # Settings such as a timeout, workdir, or sandbox override change how the
         # command runs, so the card lists them alongside it.
-        "other_arguments": _bounded_other_arguments(arguments),
+        "other_arguments": _bounded_other_arguments(arguments)[0],
     }
 
 
-def _bounded_other_arguments(arguments: Mapping[object, object]) -> dict[str, object]:
+def shell_call_too_long_to_review(tool_name: object, arguments: object) -> bool:
+    """
+    Whether an approval card would have to cut part of a shell call.
+
+    An approval must never cover text the person could not see, so a gated
+    call this returns ``True`` for is refused instead of shown cut short.
+
+    :param tool_name: The gated tool, e.g. ``"sys_os_shell"`` or ``"Bash"``.
+    :param arguments: The arguments that would run once approved, e.g.
+        ``{"command": "git push", "timeout": 30}``.
+    :returns: ``True`` when the command is longer than
+        :data:`SHELL_COMMAND_MAX_CHARS` or another argument is past the card's
+        bounds; ``False`` for any call that is not a shell command.
+    """
+    command = _shell_command(tool_name, arguments)
+    if command is None or not isinstance(arguments, Mapping):
+        return False
+    return len(command) > SHELL_COMMAND_MAX_CHARS or _bounded_other_arguments(arguments)[1]
+
+
+def is_shell_tool(tool_name: object) -> bool:
+    """
+    Whether *tool_name* names a shell tool whose ASK card shows its command.
+
+    :param tool_name: e.g. ``"mcp__omnigent__sys_os_shell"`` or ``"Bash"``.
+    :returns: ``True`` for these; ``False`` for e.g. ``"sys_os_read"``.
+    """
+    if isinstance(tool_name, str):
+        tool_name = tool_name.removeprefix(_OMNIGENT_MCP_PREFIX)
+    return tool_name in SHELL_TOOLS
+
+
+def _shell_command(tool_name: object, arguments: object) -> str | None:
+    """
+    Return the command of a shell tool call.
+
+    :param tool_name: e.g. ``"mcp__omnigent__sys_os_shell"`` or ``"Bash"``.
+    :param arguments: e.g. ``{"command": "git push"}``.
+    :returns: e.g. ``"git push"``; ``None`` when the call is not a shell tool
+        with a non-empty string command.
+    """
+    if not is_shell_tool(tool_name) or not isinstance(arguments, Mapping):
+        return None
+    command = arguments.get("command")
+    return command if isinstance(command, str) and command else None
+
+
+def _bounded_other_arguments(
+    arguments: Mapping[object, object],
+) -> tuple[dict[str, object], bool]:
     """
     Keep a bounded copy of a shell call's arguments besides the command and purpose.
 
     :param arguments: The call's arguments, e.g. ``{"command": "ls", "timeout": 30}``.
-    :returns: e.g. ``{"timeout": 30}``; at most :data:`_OTHER_ARGUMENTS_MAX_COUNT`
-        entries, and a value whose JSON form is longer than
-        :data:`_OTHER_ARGUMENT_MAX_CHARS` becomes that JSON cut short with ``"…"``.
+    :returns: The copy, e.g. ``{"timeout": 30}``, and whether anything was cut.
+        The copy holds at most :data:`_OTHER_ARGUMENTS_MAX_COUNT` entries, and a
+        value whose JSON form is longer than :data:`_OTHER_ARGUMENT_MAX_CHARS`
+        becomes that JSON cut short with ``"…"``.
     """
     bounded: dict[str, object] = {}
+    cut = False
     for key, value in arguments.items():
         if key in _SHOWN_ARGUMENTS:
             continue
         if len(bounded) == _OTHER_ARGUMENTS_MAX_COUNT:
-            break
+            return bounded, True
         try:
             encoded = json.dumps(value, ensure_ascii=False, default=str)
         except ValueError:  # e.g. a circular structure from a non-JSON caller
             encoded = value = repr(value)
         if len(encoded) > _OTHER_ARGUMENT_MAX_CHARS:
             value = encoded[: _OTHER_ARGUMENT_MAX_CHARS - 1] + "…"
-        bounded[str(key)[:_OTHER_ARGUMENT_MAX_CHARS]] = value
-    return bounded
+            cut = True
+        name = str(key)
+        if len(name) > _OTHER_ARGUMENT_MAX_CHARS:
+            name = name[:_OTHER_ARGUMENT_MAX_CHARS]
+            cut = True
+        bounded[name] = value
+    return bounded, cut
 
 
 __all__ = [
     "AGENT_PURPOSE_MAX_CHARS",
     "SHELL_APPROVAL_PARAM",
+    "SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE",
     "SHELL_COMMAND_MAX_CHARS",
+    "is_shell_tool",
     "sanitize_agent_purpose",
     "shell_approval_details",
+    "shell_call_too_long_to_review",
 ]

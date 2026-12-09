@@ -27,6 +27,10 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
+from omnigent.policies.shell_approval import (
+    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+    shell_call_too_long_to_review,
+)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     get_agent_cache,
@@ -1139,6 +1143,28 @@ def register_hooks_routes(
                         Phase.LLM_REQUEST,
                         Phase.REQUEST,
                     ):
+                        # The harness runs the input it sent, so the card must show all of it.
+                        if (
+                            phase == Phase.TOOL_CALL
+                            and isinstance(data, dict)
+                            and shell_call_too_long_to_review(
+                                data.get("name"), data.get("arguments")
+                            )
+                        ):
+                            too_long_body = {
+                                "result": "POLICY_ACTION_DENY",
+                                "reason": SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+                            }
+                            add_audit_attrs(
+                                policy_verdict="POLICY_ACTION_DENY",
+                                policy_phase=phase.value,
+                                policy_reason=SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+                                policy_gate="ask",
+                                policy_workspace_id=result.deciding_policy_workspace_id,
+                            )
+                            return Response(
+                                content=json.dumps(too_long_body), media_type="application/json"
+                            )
                         try:
                             approved = await _hold_native_ask_gate(
                                 request,

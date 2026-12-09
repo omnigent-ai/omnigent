@@ -1061,7 +1061,10 @@ Cross-harness journeys:
   drives a claude-sdk `sys_os_shell` call with a `description` through the real
   `blast_radius` policy to the card;
   `tests/server/integration/test_sessions_policy_evaluate.py::test_tool_call_ask_holds_gate_and_returns_allow_on_accept`
-  covers a native `Bash` prompt and its standalone approval page. To check the
+  covers a native `Bash` prompt and its standalone approval endpoint;
+  `tests/server/routes/test_sessions_mcp_proxy_policy_retry.py::test_retry_dispatches_policy_owned_arguments`
+  checks that an approval runs only the call its card showed, and refuses one a
+  policy changed while the card waited. To check the
   card by hand, give an SDK agent the `blast_radius` guardrail, ask it to run
   `cd repo && git push origin main` with a description, and compare Chat, Inbox,
   and the approval link.

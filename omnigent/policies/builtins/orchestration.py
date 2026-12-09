@@ -413,6 +413,11 @@ def _statement_operation(argv: list[str], text: str, severity: str) -> str | Non
     return None
 
 
+# Characters that can hide a statement separator inside one statement: quoting,
+# subshells, comments and heredocs.
+_QUOTING_CHARS = ("'", '"', "\\", "`", "(", "#", "<")
+
+
 def _excerpt(text: str) -> str:
     """
     Quote a command excerpt for a reason, cut to a readable length.
@@ -448,6 +453,9 @@ def _explain_blast_radius(command: str, severity: str) -> str:
             continue
         if len(statements) == 1:
             return f"{label}: {operation}. Command: {_excerpt(text)}."
+        if any(char in command for char in _QUOTING_CHARS):
+            # Splitting ignores quoting, so a quoted separator would skew the count.
+            return f"{label}: {operation}. Triggered by: {_excerpt(text)}."
         return (
             f"{label}: {operation}. Triggered by statement {position} of "
             f"{len(statements)}: {_excerpt(text)}."

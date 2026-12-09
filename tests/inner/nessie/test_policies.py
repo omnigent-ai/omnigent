@@ -390,6 +390,12 @@ def test_blast_radius_decisions_unchanged_and_ignore_description(
             "High-blast-radius command needs approval. Operation: kubectl apply can "
             "change deployed infrastructure. Command: 'kubectl get pods && echo apply'.",
         ),
+        # A quoted separator would skew the count, so no position is claimed.
+        (
+            "echo 'a;b' && git push",
+            "High-blast-radius command needs approval. Operation: git push publishes "
+            "commits to a remote. Triggered by: 'git push'.",
+        ),
     ],
 )
 def test_blast_radius_ask_reason_names_operation_and_statement(

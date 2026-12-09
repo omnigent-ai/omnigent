@@ -34,7 +34,11 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.runtime import get_caps, session_stream
+from omnigent.policies.shell_approval import (
+    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+    SHELL_COMMAND_MAX_CHARS,
+)
+from omnigent.runtime import get_caps, pending_elicitations, session_stream
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
@@ -1016,6 +1020,32 @@ async def test_tool_call_ask_returns_deny_on_decline(
     resp = await evaluate
     assert resp.status_code == 200, resp.text
     assert resp.json()["result"] == "POLICY_ACTION_DENY"
+
+
+async def test_tool_call_ask_refuses_a_command_too_long_to_show(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native shell ASK the card can't show in full is denied, never parked unseen."""
+    _patch_default_policies(monkeypatch, f"{__name__}._ask_for_bash")
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    command = "git push origin main && echo " + "x" * SHELL_COMMAND_MAX_CHARS
+
+    resp = await asyncio.wait_for(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_tool_call_request("Bash", {"command": command}),
+        ),
+        timeout=10,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "result": "POLICY_ACTION_DENY",
+        "reason": SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+    }
+    assert pending_elicitations.snapshot_for(session_id) == []
 
 
 async def test_tool_call_ask_forwards_popup_event_to_runner(
