@@ -664,6 +664,16 @@ class ConversationStore(ABC):
             if after is None:
                 return items
 
+    def list_pending_inputs_by_status(
+        self,
+        conversation_id: str,
+        *,
+        statuses: tuple[str, ...] = ("completed", "in_progress", "incomplete"),
+        limit: int = MAX_PENDING_INPUTS,
+    ) -> list[ConversationItem]:
+        """Read a bounded prefix of selected startup statuses in submission order."""
+        raise NotImplementedError
+
     def pending_input_snapshot(
         self, conversation_id: str, startup_state: str | None
     ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:

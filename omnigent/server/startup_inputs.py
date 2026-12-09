@@ -130,7 +130,9 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
 
 async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
     """Restore native receipt matching after an AP restart, without submitting again."""
-    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
+    for item in await asyncio.to_thread(
+        store.list_pending_inputs_by_status, session_id, statuses=("incomplete",)
+    ):
         if (
             item.status == "incomplete"
             and pending_inputs.pending_id_for_stable_id(session_id, item.id) is None
@@ -731,7 +733,12 @@ class ManagedStartupInputs:
         """Whether a saved input is still to be delivered (or confirmed) here."""
         return any(
             item.status in ("in_progress", "incomplete")
-            for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+            for item in await asyncio.to_thread(
+                self.conversations.list_pending_inputs_by_status,
+                session_id,
+                statuses=("in_progress", "incomplete"),
+                limit=1,
+            )
         )
 
     async def snapshot(self, session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -970,7 +977,7 @@ class ManagedStartupInputs:
                     if conv is None or not self.drains_here(app, conv):
                         return
                     items = await asyncio.to_thread(
-                        self.conversations.list_pending_inputs, session_id
+                        self.conversations.list_pending_inputs_by_status, session_id
                     )
                     if conv.labels.get(STARTUP_LABEL) == "cancelled":
                         interrupted = [item for item in items if item.status == "incomplete"]
@@ -1036,7 +1043,9 @@ class ManagedStartupInputs:
         state = conv.labels.get(STARTUP_LABEL)
         if state == "failed":
             return False
-        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        items = await asyncio.to_thread(
+            self.conversations.list_pending_inputs_by_status, session_id
+        )
         if state == "cancelled":
             interrupted = [item for item in items if item.status == "incomplete"]
             if interrupted:

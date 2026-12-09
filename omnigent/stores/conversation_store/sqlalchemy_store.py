@@ -992,20 +992,46 @@ def _waiting_input_status_codes(startup_state: str | None) -> list[int]:
 def _count_waiting_inputs(
     session: Session, conversation_id: str, startup_state: str | None
 ) -> int:
-    return len(
-        list(
-            session.scalars(
-                select(SqlConversationItem.id)
-                .where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                    SqlConversationItem.status.in_(_waiting_input_status_codes(startup_state)),
+    count = 0
+    for status in _waiting_input_status_codes(startup_state):
+        count += len(
+            list(
+                session.scalars(
+                    _pending_input_status_query(
+                        conversation_id, status, MAX_PENDING_INPUTS - count
+                    ).with_only_columns(SqlConversationItem.id)
                 )
-                .limit(MAX_PENDING_INPUTS)
             )
         )
+        if count == MAX_PENDING_INPUTS:
+            break
+    return count
+
+
+def _pending_input_status_query(conversation_id: str, status: int, limit: int) -> Select:
+    return (
+        select(SqlConversationItem)
+        .where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+            SqlConversationItem.status == status,
+        )
+        .order_by(SqlConversationItem.position, SqlConversationItem.id)
+        .limit(limit)
     )
+
+
+def _read_pending_input_statuses(
+    session: Session, conversation_id: str, statuses: list[int], limit: int
+) -> list[SqlConversationItem]:
+    if not statuses:
+        return []
+    queries = [_pending_input_status_query(conversation_id, status, limit) for status in statuses]
+    query = select(SqlConversationItem).from_statement(
+        union_all(*(select(part.subquery()) for part in queries))
+    )
+    return sorted(session.scalars(query), key=lambda row: (row.position, row.id))[:limit]
 
 
 def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
@@ -3351,6 +3377,24 @@ class SqlAlchemyConversationStore(ConversationStore):
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         return items, rows[-1].position if more else None
 
+    def list_pending_inputs_by_status(
+        self,
+        conversation_id: str,
+        *,
+        statuses: tuple[str, ...] = ("completed", "in_progress", "incomplete"),
+        limit: int = MAX_PENDING_INPUTS,
+    ) -> list[ConversationItem]:
+        limit = max(1, min(limit, MAX_PENDING_INPUTS))
+        with self._conv_session("list_pending_inputs_by_status") as session:
+            rows = _read_pending_input_statuses(
+                session,
+                conversation_id,
+                list(dict.fromkeys(encode_item_status(status) for status in statuses)),
+                limit,
+            )
+        decoded = self._decode_item_data_batch([row.data for row in rows])
+        return [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
+
     def pending_input_snapshot(
         self, conversation_id: str, startup_state: str | None
     ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
@@ -3363,28 +3407,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationItem.conversation_id == conversation_id,
         )
         with self._conv_session("pending_input_snapshot") as session:
-            candidates = list(
+            waiting = _read_pending_input_statuses(
+                session,
+                conversation_id,
+                _waiting_input_status_codes(startup_state),
+                MAX_PENDING_INPUTS,
+            )
+            failures = list(
                 session.scalars(
-                    select(SqlConversationItem)
-                    .where(
-                        *scope,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                        SqlConversationItem.status.in_(
-                            [*_waiting_input_status_codes(startup_state), failed_status]
-                        ),
-                    )
-                    .order_by(
-                        case((SqlConversationItem.status == failed_status, 1), else_=0),
-                        SqlConversationItem.position.desc(),
-                    )
-                    .limit(MAX_PENDING_INPUTS + failed_limit)
+                    _pending_input_status_query(conversation_id, failed_status, failed_limit)
+                    .order_by(None)
+                    .order_by(SqlConversationItem.position.desc(), SqlConversationItem.id.desc())
                 )
             )
-        failures = [row for row in candidates if row.status == failed_status][:failed_limit]
-        rows = sorted(
-            [row for row in candidates if row.status != failed_status] + failures,
-            key=lambda row: row.position,
-        )
+        rows = sorted(waiting + failures, key=lambda row: (row.position, row.id))
         decoded = self._decode_item_data_batch([row.data for row in rows])
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         neighbors: dict[str, tuple[list[str], list[str]]] = {}

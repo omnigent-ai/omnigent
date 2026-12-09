@@ -2076,10 +2076,10 @@ async def test_restore_does_not_requeue_an_input_received_after_listing(
         ],
     )
     pending_id = pending_inputs.record(session_id, _INPUT["data"]["content"], stable_id=stable_id)
-    list_pending = store.list_pending_inputs
+    list_pending = store.list_pending_inputs_by_status
 
-    def receipt_after_listing(session_id: str):
-        items = list_pending(session_id)
+    def receipt_after_listing(session_id: str, *, statuses: tuple[str, ...]):
+        items = list_pending(session_id, statuses=statuses)
         assert len(items) == 1 and items[0].status == "incomplete"
         drained = pending_inputs.resolve_oldest(session_id, hold=True)
         assert drained is not None
@@ -2100,7 +2100,7 @@ async def test_restore_does_not_requeue_an_input_received_after_listing(
         assert pending_inputs.snapshot_for(session_id) == []
         return items
 
-    monkeypatch.setattr(store, "list_pending_inputs", receipt_after_listing)
+    monkeypatch.setattr(store, "list_pending_inputs_by_status", receipt_after_listing)
     try:
         await restore_pending_inputs(store, session_id)
         assert list_pending(session_id) == []

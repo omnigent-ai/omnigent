@@ -372,3 +372,70 @@ def test_retry_plan_avoids_transcript_history(db_uri):
     assert store.get_item(conversation.id, failed.id).status == "in_progress"
     assert store.retry_pending_inputs(conversation.id) == 0
     assert store.settle_pending_inputs(conversation.id, cancel=True) == []
+
+
+@pytest.mark.parametrize("path", ["count", "snapshot", "hot"])
+def test_pending_status_seeks_are_index_bounded(db_uri, path):
+    # Small results can hide scans of retained failures or transcript history.
+    store = SqlAlchemyConversationStore(db_uri)
+    dialect = store._conv_engine.dialect.name
+    if dialect not in {"sqlite", "postgresql"}:
+        pytest.skip("Status seek plans use SQLite and PostgreSQL EXPLAIN")
+    store.saved_message_delivery_enabled = lambda: True
+    conversation = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    store.append(
+        conversation.id,
+        [_input().model_copy(update={"response_id": "history"}) for _ in range(1000)],
+    )
+    failures = store.append(
+        conversation.id, [_input().model_copy(update={"status": "failed"}) for _ in range(900)]
+    )
+    waiting = store.append(
+        conversation.id,
+        [
+            _input().model_copy(update={"status": status})
+            for status in ("completed", "in_progress", "incomplete")
+        ],
+    )
+    statements = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if (
+            statement.lstrip().upper().startswith("SELECT")
+            and "conversation_items.status" in statement
+            and "LIMIT" in statement.upper()
+        ):
+            statements.append((statement, parameters))
+
+    event.listen(store._conv_engine, "before_cursor_execute", capture)
+    try:
+        if path == "count":
+            store.append(conversation.id, [_input()])
+        elif path == "snapshot":
+            items, _ = store.pending_input_snapshot(conversation.id, "pending")
+            assert {item.id for item in items} == {item.id for item in waiting + failures[-5:]}
+        else:
+            assert store.list_pending_inputs_by_status(conversation.id) == waiting
+            assert (
+                store.list_pending_inputs_by_status(conversation.id, statuses=("incomplete",))
+                == waiting[-1:]
+            )
+            assert (
+                store.list_pending_inputs_by_status(
+                    conversation.id, statuses=("in_progress", "incomplete"), limit=1
+                )
+                == waiting[1:2]
+            )
+    finally:
+        event.remove(store._conv_engine, "before_cursor_execute", capture)
+    assert statements
+    assert all("conversation_items.status IN" not in sql for sql, _ in statements), statements
+    with store._conv_engine.connect() as connection:
+        if dialect == "postgresql":
+            connection.exec_driver_sql("ANALYZE conversation_items")
+        prefix = "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN "
+        for statement, parameters in statements:
+            plan = str(connection.exec_driver_sql(prefix + statement, parameters).all())
+            print(f"{dialect} {path}: {plan}")
+            assert "ix_conversation_items_pending_status_position" in plan, plan
+            assert "Sort" not in plan and "TEMP B-TREE" not in plan, plan
