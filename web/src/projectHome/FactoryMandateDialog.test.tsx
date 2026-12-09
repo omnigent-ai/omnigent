@@ -419,7 +419,17 @@ describe("mandate proposals", () => {
     await propose("Keep payments safe.\nShip daily.");
     await propose("Ship whenever.");
     renderHeader();
-    const { dialog, field } = await openMandateEditor();
+    // Waiting proposals mark ⋯ and count on Edit mandate, and the count follows each outcome.
+    const trigger = await screen.findByRole("button", {
+      name: "Project actions for Payments, 2 proposals waiting",
+    });
+    expect(within(trigger).getByTestId("attention-dot")).toBeInTheDocument();
+    await openMenu();
+    const item = await screen.findByRole("menuitem", { name: "Edit mandate, 2 proposals waiting" });
+    expect(within(item).getByTestId("attention-count")).toHaveTextContent("2");
+    fireEvent.click(item);
+    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+    const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
 
     const section = await within(dialog).findByRole("region", { name: "Proposed changes" });
     const cards = within(section).getAllByRole("group", { name: "Proposed mandate" });
@@ -437,6 +447,12 @@ describe("mandate proposals", () => {
     await waitFor(() => expect(server.failSettingsReads).toBe(0));
     expect(within(dialog).queryByRole("alert")).toBeNull();
     expect(server.mandate).toBe("Keep payments safe.\nShip daily.");
+    expect(
+      screen.getByRole("button", {
+        name: "Project actions for Payments, 1 proposal waiting",
+        hidden: true,
+      }),
+    ).toBeInTheDocument();
     // The draft follows the accepted mandate, so nothing is left unsaved.
     expect(field).toHaveValue("Keep payments safe.\nShip daily.");
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
@@ -457,6 +473,11 @@ describe("mandate proposals", () => {
       expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
     );
     expect(server.mandate).toBe("Keep payments safe.\nShip daily.");
+    const cleared = screen.getByRole("button", {
+      name: "Project actions for Payments",
+      hidden: true,
+    });
+    expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
 
     // Editing starts from the accepted mandate and saves as usual.
     fireEvent.change(field, { target: { value: "Keep payments safe.\nShip daily.\nTest first." } });
@@ -470,51 +491,6 @@ describe("mandate proposals", () => {
       `POST ${PROJECT}/factory/mandate-proposals/proposal-2/dismiss`,
       `PATCH ${PROJECT}/factory/settings`,
     ]);
-  });
-
-  it("counts waiting proposals on the menu and Edit mandate, and clears them as they resolve", async () => {
-    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
-    await propose("Ship daily.");
-    await propose("Ship whenever.");
-    renderHeader();
-    const trigger = await screen.findByRole("button", {
-      name: "Project actions for Payments, 2 proposals waiting",
-    });
-    expect(within(trigger).getByTestId("attention-dot")).toBeInTheDocument();
-    await openMenu();
-    const item = await screen.findByRole("menuitem", {
-      name: "Edit mandate, 2 proposals waiting",
-    });
-    expect(within(item).getByTestId("attention-count")).toHaveTextContent("2");
-
-    fireEvent.click(item);
-    const dialog = await screen.findByRole("dialog", { name: "Mandate" });
-    const section = await within(dialog).findByRole("region", { name: "Proposed changes" });
-    const [first] = within(section).getAllByRole("group", { name: "Proposed mandate" });
-    fireEvent.click(within(first).getByRole("button", { name: "Dismiss" }));
-    await waitFor(() =>
-      expect(within(section).getAllByRole("group", { name: "Proposed mandate" })).toHaveLength(1),
-    );
-    expect(
-      screen.getByRole("button", {
-        name: "Project actions for Payments, 1 proposal waiting",
-        hidden: true,
-      }),
-    ).toBeInTheDocument();
-    fireEvent.click(
-      within(within(section).getByRole("group", { name: "Proposed mandate" })).getByRole("button", {
-        name: "Dismiss",
-      }),
-    );
-    await waitFor(() =>
-      expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
-    );
-    expect(server.proposals).toEqual([]);
-    const cleared = screen.getByRole("button", {
-      name: "Project actions for Payments",
-      hidden: true,
-    });
-    expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
   });
 
   it("waits for unsaved edits before accepting a replacement", async () => {

@@ -26,7 +26,9 @@ export function usePendingMandateProposals(
     // failure doesn't.
     refetchInterval: (query) => (lastingRefusal(query.state.error) ? false : REFRESH_MS),
   });
-  return enabled ? (proposals.data?.items.length ?? 0) : 0;
+  // A lasting refusal leaves nothing to count, even proposals read before it.
+  if (!enabled || lastingRefusal(proposals.error)) return 0;
+  return proposals.data?.items.length ?? 0;
 }
 
 function lastingRefusal(error: unknown): boolean {

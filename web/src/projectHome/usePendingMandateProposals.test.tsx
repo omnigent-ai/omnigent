@@ -56,16 +56,23 @@ it("re-reads the count every minute", async () => {
   expect(reads()).toBe(2);
 });
 
-it.each([403, 404])("stops re-reading once the server answers %i", async (code) => {
-  const reads = serve(() => code);
-  const count = renderCount();
-  // Let the app's retries settle before watching the timer.
-  await advance(60_000);
-  const settled = reads();
-  await advance(180_000);
-  expect(reads()).toBe(settled);
-  expect(count.result.current).toBe(0);
-});
+it.each([401, 403, 404])(
+  "drops the count and stops re-reading once the server answers %i",
+  async (code) => {
+    let refused = false;
+    const reads = serve(() => (refused ? code : 200));
+    const count = renderCount();
+    await advance(1_000);
+    expect(count.result.current).toBe(1);
+    refused = true;
+    // The next minute's read is refused; let the app's retries settle.
+    await advance(120_000);
+    expect(count.result.current).toBe(0);
+    const settled = reads();
+    await advance(180_000);
+    expect(reads()).toBe(settled);
+  },
+);
 
 it("keeps re-reading after a passing failure, and counts once a read succeeds", async () => {
   let failing = true;
