@@ -11597,6 +11597,7 @@ def _reject_server_reserved_label_seed(
         SIDE_CHAT_STARTED_BY_LABEL_KEY,
         SLACK_RESPONDER_LABEL_KEY,
         SLACK_RESPONDER_ROLE_LABEL_KEY,
+        STUCK_ALERT_LABEL_KEY,
         STUCK_LABEL_KEY,
     )
 
@@ -11621,6 +11622,7 @@ def _reject_server_reserved_label_seed(
         FAMILY_LEFT_LABEL_KEY,
         # Marks a session stuck on a tool call: it moves ticket reminders and alerts.
         STUCK_LABEL_KEY,
+        STUCK_ALERT_LABEL_KEY,
         # Selects a persona that the project owner wrote for a role.
         PROJECT_IDENTITY_LABEL_KEY,
         # Lets the member who started an owner's side chat list it.

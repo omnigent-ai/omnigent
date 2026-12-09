@@ -1368,6 +1368,26 @@ class ManagedStartupInputs:
         _publish_inputs_failed(session_id)
         return True
 
+    async def withdraw(self, session_id: str, item_id: str) -> bool:
+        """Discard a queued or undelivered input; ``False`` once the agent may have it."""
+        from omnigent.server.routes.sessions import _publish_inputs_failed
+
+        for expected in ("in_progress", "failed"):
+            if await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                item_id,
+                expected=expected,
+                status=None,
+            ):
+                pending_inputs.resolve(
+                    session_id, pending_inputs.make_pending_id(session_id, item_id)
+                )
+                if expected == "failed":
+                    _publish_inputs_failed(session_id)
+                return True
+        return False
+
     async def retry(self, session_id: str) -> bool:
         changed = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):

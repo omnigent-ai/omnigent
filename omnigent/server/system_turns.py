@@ -49,6 +49,7 @@ HOUSEKEEPING_LABELS = frozenset(
         "Landing queue",
         "Catch-up",
         "Lead handoff",
+        "Stuck tool call resolved",
     }
 )
 

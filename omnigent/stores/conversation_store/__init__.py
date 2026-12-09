@@ -233,6 +233,8 @@ FAMILY_LEFT_LABEL_KEY = "omnigent.family_left"
 # Set by the server while a session has sat on one tool call too long; it moves ticket
 # reminders and the router's alert, so only the server writes it.
 STUCK_LABEL_KEY = "omnigent.stuck"
+# Server-owned: what the router was told about that call, so it is told once and resolved.
+STUCK_ALERT_LABEL_KEY = "omnigent.stuck_alert"
 
 
 def family_pinned_label_key(user_id: str | None) -> str:
@@ -321,6 +323,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     FAMILY_LEFT_LABEL_KEY,
     # A fork hasn't run the call its source is stuck on.
     STUCK_LABEL_KEY,
+    STUCK_ALERT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.

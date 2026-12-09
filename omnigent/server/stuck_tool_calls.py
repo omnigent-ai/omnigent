@@ -4,9 +4,12 @@ A session can stay "running" for hours on one tool call that never returns, such
 command reading a stdin that never closes: it posts no new items, so nothing else looks
 wrong. Once a running project session's newest item has been an open tool call for
 :data:`STUCK_AFTER_S`, with no newer item in that time, this check labels the session
-:data:`STUCK_LABEL_KEY` and tells the project's router once, naming the command. The
-label clears when the session moves on or stops running. The reliability loop reads the
-label for tickets waiting on the session and leaves the router alert to this check.
+:data:`STUCK_LABEL_KEY` and tells the project's router once, naming the command. What it
+told the router is kept on the session as :data:`STUCK_ALERT_LABEL_KEY`, so a restart
+doesn't report the same call again. When the session moves on or stops running, the
+label clears and the alert is withdrawn if the router hasn't been given it yet, or else
+followed by a note that it's resolved. The reliability loop reads the label for tickets
+waiting on the session and leaves the router alert to this check.
 """
 
 from __future__ import annotations
@@ -18,17 +21,25 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from omnigent.stores.conversation_store import STUCK_LABEL_KEY
+from omnigent.stores.conversation_store import STUCK_ALERT_LABEL_KEY, STUCK_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 
-__all__ = ["STUCK_AFTER_S", "STUCK_LABEL_KEY", "StuckToolCallCheck", "start"]
+__all__ = [
+    "RESOLVED_PREFIX",
+    "STUCK_AFTER_S",
+    "STUCK_ALERT_LABEL_KEY",
+    "STUCK_LABEL_KEY",
+    "StuckToolCallCheck",
+    "start",
+]
 STUCK_AFTER_S = float(os.environ.get("OMNIGENT_STUCK_TOOL_CALL_MINUTES", "20")) * 60
 NOTE_PREFIX = "Stuck tool call"
+RESOLVED_PREFIX = "Stuck tool call resolved"
 _CHECK_SECONDS = float(os.environ.get("OMNIGENT_STUCK_TOOL_CALL_CHECK_SECONDS", "60"))
 # A call that hands work to a sub-agent stays open while it works in its own transcript.
 _SUB_AGENT_TOOLS = frozenset({"Task", "Agent", "SubagentHandback"})
@@ -40,6 +51,27 @@ class _Watch:
     position: int
     since: float
     checked: bool = False
+
+
+@dataclass(frozen=True)
+class _Alert:
+    """What the router was told about a stuck session's call."""
+
+    position: int
+    since: float
+    router: str | None = None
+    item_id: str | None = None
+
+    def dump(self) -> str:
+        return f"{self.position}:{int(self.since)}:{self.router or ''}:{self.item_id or ''}"
+
+    @classmethod
+    def parse(cls, value: str | None) -> _Alert | None:
+        parts = (value or "").split(":")
+        if len(parts) != 4 or not (parts[0].isdigit() and parts[1].isdigit()):
+            return None
+        position, since, router, item_id = parts
+        return cls(int(position), float(since), router or None, item_id or None)
 
 
 @dataclass(frozen=True)
@@ -139,14 +171,20 @@ class StuckToolCallCheck:
         for sid in (set(self._watches) | self._labelled) - set(live):
             self._watches.pop(sid, None)
             if sid in self._labelled:
-                await self._clear(conversations, sid)
+                await self._clear(conversations, sid, None, "stopped", now)
         for sid, conv in live.items():
             position = int(conv.next_position or 0)
+            labels = conv.labels or {}
             watch = self._watches.get(sid)
             if watch is None or watch.position != position:
+                alert = _Alert.parse(labels.get(STUCK_ALERT_LABEL_KEY))
+                if watch is None and alert is not None and alert.position == position:
+                    # Still on the call reported before a restart: don't report it again.
+                    self._watches[sid] = _Watch(position=position, since=alert.since, checked=True)
+                    continue
                 self._watches[sid] = _Watch(position=position, since=now)
-                if sid in self._labelled or STUCK_LABEL_KEY in (conv.labels or {}):
-                    await self._clear(conversations, sid)
+                if sid in self._labelled or STUCK_LABEL_KEY in labels or alert is not None:
+                    await self._clear(conversations, sid, conv, "moved on", now)
                 continue
             if watch.checked or now - watch.since < STUCK_AFTER_S:
                 continue
@@ -161,34 +199,81 @@ class StuckToolCallCheck:
             await asyncio.to_thread(conversations.set_labels, sid, {STUCK_LABEL_KEY: reason})
             self._labelled.add(sid)
             self._save()
-            await self._tell_router(conv, call, minutes)
+            alert = _Alert(position=position, since=watch.since)
+            try:
+                alert = await self._tell_router(conv, call, minutes, alert)
+            finally:
+                await asyncio.to_thread(
+                    conversations.set_labels, sid, {STUCK_ALERT_LABEL_KEY: alert.dump()}
+                )
 
-    async def _clear(self, conversations: Any, session_id: str) -> None:
+    async def _clear(
+        self, conversations: Any, session_id: str, conv: Any, outcome: str, now: float
+    ) -> None:
+        if conv is None:
+            conv = await asyncio.to_thread(conversations.get_conversation, session_id)
+        labels = (conv.labels or {}) if conv is not None else {}
+        alert = _Alert.parse(labels.get(STUCK_ALERT_LABEL_KEY))
         try:
-            await asyncio.to_thread(conversations.delete_label, session_id, STUCK_LABEL_KEY)
+            for key in (STUCK_LABEL_KEY, STUCK_ALERT_LABEL_KEY):
+                await asyncio.to_thread(conversations.delete_label, session_id, key)
         except Exception:
             _logger.warning("Could not clear %s on %s", STUCK_LABEL_KEY, session_id, exc_info=True)
             return
         if session_id in self._labelled:
             self._labelled.discard(session_id)
             self._save()
+        if conv is not None and alert is not None and alert.router is not None:
+            try:
+                await self._resolve_alert(conv, alert.router, alert, outcome, now)
+            except Exception:
+                _logger.warning(
+                    "Could not resolve the stuck alert for %s", session_id, exc_info=True
+                )
 
-    async def _tell_router(self, conv: Any, call: OpenToolCall, minutes: int) -> None:
+    async def _resolve_alert(
+        self, conv: Any, router_id: str, alert: _Alert, outcome: str, now: float
+    ) -> None:
+        """Take back an alert the router hasn't been given, or tell it the session recovered."""
+        inputs = self._notifications.inputs
+        if alert.item_id is not None and await inputs.withdraw(router_id, alert.item_id):
+            return
+        router = await asyncio.to_thread(inputs.conversations.get_conversation, router_id)
+        project = await self._project(router.project_id) if router is not None else None
+        if project is None:
+            return
+        minutes = int(max(0.0, now - alert.since) // 60)
+        await self._send(
+            router_id,
+            f"[{RESOLVED_PREFIX}] Session `{conv.id[:8]}` ({(conv.title or '')[:80]}) {outcome} "
+            f"after {minutes} min on that tool call, so the earlier alert about it no longer "
+            "applies. Nothing to do.",
+            project.user_id,
+            label=RESOLVED_PREFIX,
+        )
+
+    async def _project(self, project_id: str | None) -> Any:
+        if project_id is None:
+            return None
+        projects = self._notifications.projects
+        owners = await asyncio.to_thread(projects.list_main_sessions)
+        owner = next((user for pid, user, _main in owners if pid == project_id), None)
+        return await asyncio.to_thread(projects.get, project_id, user_id=owner)
+
+    async def _tell_router(
+        self, conv: Any, call: OpenToolCall, minutes: int, alert: _Alert
+    ) -> _Alert:
         """Tell the project's router, once; a stuck Lead can't act on its own alert."""
         from omnigent.server.project_router import router_session_id
 
-        notifications = self._notifications
-        owners = await asyncio.to_thread(notifications.projects.list_main_sessions)
-        owner = next((user for pid, user, _main in owners if pid == conv.project_id), None)
-        projects = notifications.projects
-        project = await asyncio.to_thread(projects.get, conv.project_id, user_id=owner)
+        project = await self._project(conv.project_id)
         if project is None:
-            return
+            return alert
         router = await router_session_id(self.app, project)
         if router is None or router == conv.id:
-            return
+            return alert
         title = (conv.title or "")[:80]
-        await self._send(
+        item = await self._send(
             router,
             f"[{NOTE_PREFIX}] Session `{conv.id[:8]}` ({title}) has been on one tool call for "
             f"{minutes} min with no output: {call.name} `{call.preview}`. It may be waiting on "
@@ -197,15 +282,18 @@ class StuckToolCallCheck:
             "messages go in. Then message it about what to do instead.",
             project.user_id,
         )
+        return replace(alert, router=router, item_id=getattr(item, "id", None))
 
-    async def _send(self, session_id: str, text: str, user_id: str | None) -> None:
+    async def _send(
+        self, session_id: str, text: str, user_id: str | None, *, label: str = NOTE_PREFIX
+    ) -> Any:
         from starlette.datastructures import Headers
 
         from omnigent.server.schemas import SessionEventInput
         from omnigent.server.system_turns import system_turn
 
         inputs = self._notifications.inputs
-        await inputs.enqueue(
+        item = await inputs.enqueue(
             session_id,
             SessionEventInput(
                 type="message",
@@ -214,7 +302,7 @@ class StuckToolCallCheck:
                     "content": [
                         {
                             "type": "input_text",
-                            "text": system_turn(text, NOTE_PREFIX, own_headers=(NOTE_PREFIX,)),
+                            "text": system_turn(text, label, own_headers=(label,)),
                         }
                     ],
                 },
@@ -224,6 +312,7 @@ class StuckToolCallCheck:
             first=False,
         )
         await inputs.deliver_pending(self.app, session_id)
+        return item
 
     def _load(self) -> set[str]:
         """Sessions labelled before a restart, so their labels still clear."""
