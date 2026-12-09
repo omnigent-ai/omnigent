@@ -4477,6 +4477,7 @@ describe("Composer shared visible controls", () => {
       estimatesExceedMeasured: false,
       attachments: [],
       bytesPerToken: 4,
+      failedAttempt: null,
     });
     const user = userEvent.setup();
     render(
@@ -4512,6 +4513,39 @@ describe("Composer shared visible controls", () => {
     expect(ring).toHaveFocus();
   });
 
+  it("opens the context tray from /context instead of sending it", async () => {
+    clearSessionDrafts();
+    useChatStore.setState({
+      conversationId: "conv_ctx",
+      contextWindow: 200_000,
+      tokensUsed: 50_000,
+    });
+    vi.spyOn(sessionsApi, "getSessionContextBreakdown").mockResolvedValue({
+      measured: { totalTokens: 50_000, contextWindow: 200_000 },
+      categories: [],
+      estimatesExceedMeasured: false,
+      attachments: [],
+      bytesPerToken: 4,
+      failedAttempt: null,
+    });
+    const props = composerProps();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <Composer {...props} />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(textarea(), { target: { value: "/context" } });
+    // Send skips the slash menu, which would otherwise take the Enter.
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByRole("region", { name: "Context usage" })).toBeInTheDocument();
+    expect(textarea()).toHaveValue("");
+    expect(props.onSend).not.toHaveBeenCalled();
+  });
+
   it.each(["space dock", "active turn"])(
     "closes the context tray on Escape from the editor before the %s handler",
     async (mode) => {
@@ -4527,6 +4561,7 @@ describe("Composer shared visible controls", () => {
         estimatesExceedMeasured: false,
         attachments: [],
         bytesPerToken: 4,
+        failedAttempt: null,
       });
       const props = composerProps({
         status: "streaming",

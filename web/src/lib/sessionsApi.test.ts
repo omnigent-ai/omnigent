@@ -1947,6 +1947,10 @@ describe("getSessionContextBreakdown", () => {
         ],
         estimates_exceed_measured: true,
         bytes_per_token: 5,
+        failed_attempt: {
+          total_tokens: 190000,
+          categories: [{ kind: "history", source: "estimated", tokens: 190000, origin: "runner" }],
+        },
       }),
     );
     const { signal } = new AbortController();
@@ -1991,6 +1995,19 @@ describe("getSessionContextBreakdown", () => {
       ],
       estimatesExceedMeasured: true,
       bytesPerToken: 5,
+      failedAttempt: {
+        totalTokens: 190000,
+        categories: [
+          {
+            kind: "history",
+            source: "estimated",
+            tokens: 190000,
+            origin: "runner",
+            count: null,
+            detail: null,
+          },
+        ],
+      },
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "/v1/sessions/session%2Fwith%20space/context-breakdown",
@@ -2006,6 +2023,7 @@ describe("getSessionContextBreakdown", () => {
       attachments: [],
       estimatesExceedMeasured: false,
       bytesPerToken: 4,
+      failedAttempt: null,
     });
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ measured: { total_tokens: 0 } }));
     expect((await getSessionContextBreakdown("conv_1")).measured).toEqual({

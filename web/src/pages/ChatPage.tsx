@@ -3985,6 +3985,20 @@ function ComposerImpl(
       case "/context": {
         const state = useChatStore.getState();
         const { contextWindow, llmModel, sessionModelOverride, tokensUsed, blocks } = state;
+        if (
+          !isMobile &&
+          conversationId &&
+          contextWindow != null &&
+          contextWindow > 0 &&
+          tokensUsed != null
+        ) {
+          // The ring is on screen: open the same Context usage tray it opens on click.
+          dirtyRef.current = true;
+          setValue("");
+          setCommandError(null);
+          contextTray.setOpen(true);
+          return true;
+        }
         const lines: string[] = [];
         if (sessionModelOverride) lines.push(`Model: ${sessionModelOverride} (override)`);
         else if (llmModel) lines.push(`Model: ${llmModel}`);

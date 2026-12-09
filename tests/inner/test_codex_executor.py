@@ -1420,6 +1420,8 @@ class TestCodexExecutor(unittest.TestCase):
                 pass
             messages.append({"role": "assistant", "content": "remembered"})
             self.assertEqual(server_effort, effort or default_effort, f"turn {index}: {effort=}")
+            # Only the turn that started the thread seeded it from replayed history.
+            self.assertEqual(session.last_turn_started_thread, index == 1)
 
         self.assertEqual(
             applied_efforts,
@@ -1751,6 +1753,40 @@ class TestCodexExecutor(unittest.TestCase):
             self.assertEqual(executor._session_states, {})
 
         _run(_t())
+
+    def test_started_fresh_context_reads_the_session_thread(self):
+        executor = CodexExecutor(codex_path="/bin/echo")
+        app_session = _CodexAppServerSession(
+            codex_path="/bin/echo", cwd="/tmp/workspace", env={}, tool_executor=None
+        )
+        executor._session_states["s1"] = _CodexSessionState(app_session=app_session)
+
+        self.assertTrue(executor.started_fresh_context("s1"))
+        app_session.last_turn_started_thread = False
+        self.assertFalse(executor.started_fresh_context("s1"))
+        # A session with no app server yet starts its thread from history.
+        self.assertTrue(executor.started_fresh_context("unknown"))
+
+    def test_a_turn_that_fails_before_its_thread_started_none(self):
+        executor = CodexExecutor(codex_path="/bin/echo")
+        app_session = _CodexAppServerSession(
+            codex_path="/bin/echo", cwd="/tmp/workspace", env={}, tool_executor=None
+        )
+        executor._session_states["s1"] = _CodexSessionState(app_session=app_session)
+        messages = [{"role": "user", "content": "hi", "session_id": "s1"}]
+
+        async def _t():
+            return [
+                event
+                async for event in executor.run_turn(
+                    messages, [], "", ExecutorConfig(extra={"reasoning_effort": "bogus"})
+                )
+            ]
+
+        events = _run(_t())
+
+        self.assertEqual([type(event) for event in events], [ExecutorError])
+        self.assertFalse(executor.started_fresh_context("s1"))
 
     def test_enqueue_session_message_steers_active_turn(self):
         async def _t():
