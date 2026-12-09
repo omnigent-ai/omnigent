@@ -870,6 +870,24 @@ describe("Factory during project creation", () => {
     ).toBeVisible();
   });
 
+  it("marks a connected-host working directory required only while Factory is on", () => {
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+    };
+    renderButton([laptop]);
+
+    const workingDirectory = screen.getByRole("button", { name: /Working directory/ });
+    const factory = screen.getByRole("switch", { name: "Factory" });
+    expect(workingDirectory).toHaveTextContent("Working directory (required)");
+
+    fireEvent.click(factory);
+    expect(workingDirectory).toHaveTextContent("Working directory (optional)");
+
+    fireEvent.click(factory);
+    expect(workingDirectory).toHaveTextContent("Working directory (required)");
+  });
+
   it("turns Factory on once after the project is created", async () => {
     offerFactory();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
