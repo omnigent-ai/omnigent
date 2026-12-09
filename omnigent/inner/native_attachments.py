@@ -360,12 +360,15 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
     if filename in (".", "..") or os.sep in filename:
         return None
 
+    from omnigent.harnesses.claude_native.bridge import _ensure_private_dir
+
     attachments_dir = attachment_cache_dir(bridge_dir)
     # Cache publication and cleanup share this lock; neither nests a bridge lock.
     try:
+        attachments_dir.parent.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(attachments_dir.parent, os.getuid() if os.name == "posix" else None)
         with bridge_dir_preparation_lock(attachments_dir):
             try:
-                attachments_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 root_fd = os.open(
                     attachments_dir.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                 )
@@ -402,8 +405,10 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
                 return None
             finally:
                 os.close(dir_fd)
-    except OSError:
-        _logger.warning("Failed to lock attachment cache %s", attachments_dir, exc_info=True)
+    except (OSError, RuntimeError):
+        _logger.warning(
+            "Failed to prepare or lock attachment cache %s", attachments_dir, exc_info=True
+        )
         return None
 
 

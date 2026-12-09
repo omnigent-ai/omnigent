@@ -1,4 +1,4 @@
-"""Tests for the shared native-bridge owner-pid marker + orphan prune."""
+"""Native bridge cleanup preserves session ownership and private attachment state."""
 
 from __future__ import annotations
 
@@ -654,3 +654,47 @@ async def test_session_cleanup_ownership_grid(
     assert cache.exists() is not removed
     if cache_claim and record_owner in ("own", "other"):
         assert cache_owner.exists() is not removed
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("entry_path", ["materialize", "cleanup"])
+@pytest.mark.parametrize("existing", [False, True], ids=["new-root", "existing-0755"])
+async def test_attachment_root_is_private_before_cache_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_path: str, existing: bool
+) -> None:
+    # Intermediate mkdir permissions can expose every session's attachment names.
+    import stat
+
+    from omnigent.runner.native.orchestration import _delete_native_bridge_dirs
+
+    isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "state"))
+    directory = tmp_path / "bridge"
+    directory.mkdir()
+    root = attachment_cache_dir(directory).parent
+    if existing:
+        root.mkdir(parents=True)
+        root.chmod(0o755)
+    original_open = os.open
+
+    def check_private_at_lock(path, flags, *args, **kwargs):
+        if Path(path).parent == root / ".locks":
+            assert stat.S_IMODE(root.stat().st_mode) == 0o700
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", check_private_at_lock)
+    previous_umask = os.umask(0o022)
+    try:
+        if entry_path == "materialize":
+            assert (
+                materialize_attachment(
+                    {"type": "input_file", "filename": "file", "file_data": "data:;base64,eA=="},
+                    directory,
+                )
+                is not None
+            )
+        else:
+            await _delete_native_bridge_dirs(server_client=None, session_id="own")
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    finally:
+        os.umask(previous_umask)

@@ -11030,6 +11030,7 @@ async def _delete_native_bridge_dirs(
     )
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
+        _ensure_private_dir,
     )
     from omnigent.harnesses.claude_native.bridge import (
         bridge_dir_for_bridge_id as claude_bridge_dir,
@@ -11151,6 +11152,9 @@ async def _delete_native_bridge_dirs(
         ):
             continue
         try:
+            if target in cache_targets:
+                target.parent.parent.mkdir(parents=True, exist_ok=True)
+                _ensure_private_dir(target.parent, os.getuid() if os.name == "posix" else None)
             with bridge_dir_preparation_lock(target):
                 if target in cache_targets:
                     # Materialization holds this same cache lock through claim and byte writes.
@@ -11162,7 +11166,7 @@ async def _delete_native_bridge_dirs(
                     ):
                         continue
                 else:
-                    # Recheck the active owner while excluding handoff.
+                    # Recheck ownership while excluding bridge preparation and Claude handoff.
                     if not bridge_serves_session(
                         target,
                         session_id,
@@ -11179,7 +11183,7 @@ async def _delete_native_bridge_dirs(
                     attachment_cache_owner_path(target).unlink(missing_ok=True)
         except FileNotFoundError:
             pass
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             _logger.debug(
                 "Failed to remove native session directory %s for session %s: %s",
                 target,
