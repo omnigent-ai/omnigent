@@ -238,7 +238,7 @@ export function FactoryTicketActivity({
         )}
       <ol
         ref={listRef}
-        className="relative flex flex-col gap-3 text-sm before:absolute before:inset-y-3 before:left-3 before:border-l"
+        className="relative flex flex-col gap-3 text-sm before:absolute before:inset-y-3 before:left-3 before:border-l before:border-border"
       >
         {grouped.map((group) => {
           const renderEntry = (entry: TicketEvent) => (
