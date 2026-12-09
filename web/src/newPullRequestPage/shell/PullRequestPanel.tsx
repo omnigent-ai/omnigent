@@ -407,6 +407,7 @@ import {
 } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 import { CommentTimeLink } from "@/pullRequestComments/CommentTimeLink";
+import { AddCommentCommandScope } from "@/lib/commentBoxOpenRequests";
 
 // Upstream's pull request page imports these from the panel.
 export { refreshSessionPullRequests, useSessionHostOffline as useHostOffline };
@@ -2902,7 +2903,7 @@ function PullRequestDetailsProviders({
               {...references}
             >
               <MarkdownCompletionProvider source={completion}>
-                {children}
+                <AddCommentCommandScope>{children}</AddCommentCommandScope>
               </MarkdownCompletionProvider>
             </PullRequestReferenceScope>
           </PullRequestAttachmentsProvider>
@@ -4204,9 +4205,7 @@ export function PullRequestPanelDetails({
     />
   );
   // Activity's Add a comment opens the pinned box, the page's one comment box.
-  const activityAddComment = canEdit && data.selected_pr_url && (
-    <PullRequestAddCommentButton conversationId={conversationId} prUrl={data.selected_pr_url} />
-  );
+  const activityAddComment = canEdit && data.selected_pr_url && <PullRequestAddCommentButton />;
   // A push opens its commit on Commits, where this PR shows them.
   const openCommit = showCommitsTab
     ? (sha: string) => {

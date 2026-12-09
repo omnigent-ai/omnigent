@@ -1,8 +1,17 @@
 // Asks a mounted comment box to open, show Write, and take the caret at the end of its draft,
 // as Quote reply does once it has added its quote. Boxes are named by their draft's key.
 
-import { useEffect, useRef } from "react";
-import { create } from "zustand";
+import {
+  createContext,
+  createElement,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import type { PaletteCommand } from "@/store/paletteCommands";
 
@@ -41,27 +50,33 @@ export function useCommentBoxOpenRequests(name: string | undefined, open: () => 
   }, [name]);
 }
 
-// Each mounted box's ⌘K Add a comment, by name, while the box offers it.
-const useAddCommentCommands = create<Record<string, PaletteCommand>>(() => ({}));
+// One view's ⌘K Add a comment, shared with that view's other controls: a second view of the
+// same PR, such as its own tab and the list's, keeps its own.
+type ShareAddComment = Dispatch<SetStateAction<PaletteCommand | undefined>>;
+const ShareAddCommentContext = createContext<ShareAddComment | null>(null);
+const AddCommentContext = createContext<PaletteCommand | undefined>(undefined);
 
-/** Share the box's Add a comment command under `name`, so a control elsewhere runs the same one. */
-export function useShareAddCommentCommand(
-  name: string | undefined,
-  command: PaletteCommand | undefined,
-): void {
-  useEffect(() => {
-    if (!name || !command) return;
-    useAddCommentCommands.setState({ [name]: command });
-    return () =>
-      useAddCommentCommands.setState((shared) => {
-        if (shared[name] !== command) return shared;
-        const { [name]: _withdrawn, ...rest } = shared;
-        return rest;
-      }, true);
-  }, [name, command]);
+/** Where a PR view's comment box shares its Add a comment with the view's other controls. */
+export function AddCommentCommandScope({ children }: { children: ReactNode }) {
+  const [command, share] = useState<PaletteCommand>();
+  return createElement(
+    ShareAddCommentContext.Provider,
+    { value: share },
+    createElement(AddCommentContext.Provider, { value: command }, children),
+  );
 }
 
-/** The Add a comment command the box for `name` offers now, if it offers one. */
-export function useAddCommentCommand(name: string | undefined): PaletteCommand | undefined {
-  return useAddCommentCommands((shared) => (name ? shared[name] : undefined));
+/** Share the box's Add a comment within its view, so a control there runs the same command. */
+export function useShareAddCommentCommand(command: PaletteCommand | undefined): void {
+  const share = useContext(ShareAddCommentContext);
+  useEffect(() => {
+    if (!share || !command) return;
+    share(command);
+    return () => share((shared) => (shared === command ? undefined : shared));
+  }, [share, command]);
+}
+
+/** The Add a comment command this view's comment box offers now, if it offers one. */
+export function useAddCommentCommand(): PaletteCommand | undefined {
+  return useContext(AddCommentContext);
 }

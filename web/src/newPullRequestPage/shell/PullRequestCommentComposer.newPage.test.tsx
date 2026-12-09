@@ -9,6 +9,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -16,7 +17,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { usePullRequestCommentComposer } from "@/newPullRequestPage/hooks/usePullRequests";
-import { requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
+import { AddCommentCommandScope, requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   type PullRequestAttachmentsAvailability,
@@ -282,14 +283,21 @@ describe("the folded comment box on the new page", () => {
   }
 
   describe("Activity's Add a comment", () => {
-    function renderWithButton() {
-      return render(
-        <>
-          <PullRequestAddCommentButton conversationId="conv_1" prUrl={PR_URL} />
-          <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
-        </>,
-        { wrapper: wrapper() },
+    /** One PR view: its own Add a comment button and pinned box, as the panel scopes them. */
+    function View({ name, box = true }: { name: string; box?: boolean }) {
+      return (
+        <section aria-label={name}>
+          <AddCommentCommandScope>
+            <PullRequestAddCommentButton />
+            {box && (
+              <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
+            )}
+          </AddCommentCommandScope>
+        </section>
       );
+    }
+    function renderWithButton() {
+      return render(<View name="Pull request" />, { wrapper: wrapper() });
     }
     const button = () => screen.getByRole("button", { name: "Add a comment" });
     const paletteAdd = () =>
@@ -319,10 +327,29 @@ describe("the folded comment box on the new page", () => {
     });
 
     it("is disabled with no comment box on the page", () => {
-      render(<PullRequestAddCommentButton conversationId="conv_1" prUrl={PR_URL} />, {
-        wrapper: wrapper(),
-      });
+      render(<View name="Pull request" box={false} />, { wrapper: wrapper() });
       expect(button()).toBeDisabled();
+    });
+
+    it("opens its own view's box where two views show the same PR, and outlives the other", () => {
+      stubFetch();
+      const view = render(
+        <>
+          <View name="Tab" />
+          <View name="List" />
+        </>,
+        { wrapper: wrapper() },
+      );
+      const inView = (name: string) => within(screen.getByRole("region", { name }));
+      fireEvent.click(inView("Tab").getByRole("button", { name: "Add a comment" }));
+      expect(inView("Tab").getByRole("textbox", { name: "New PR comment" })).toHaveFocus();
+      expect(inView("List").queryByRole("textbox", { name: "New PR comment" })).toBeNull();
+
+      // The list's view goes away; the tab's button still opens the tab's box.
+      view.rerender(<View name="Tab" />);
+      fireEvent.click(inView("Tab").getByRole("button", { name: "Add a comment" }));
+      expect(inView("Tab").getByRole("button", { name: "Add a comment" })).toBeEnabled();
+      expect(inView("Tab").getByRole("textbox", { name: "New PR comment" })).toBeVisible();
     });
   });
 

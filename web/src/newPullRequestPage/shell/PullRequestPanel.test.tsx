@@ -192,7 +192,6 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
     pullRequestEditCapabilities: original.pullRequestEditCapabilities,
     mergeSectionShown: original.mergeSectionShown,
     usePullRequestCommentComposer: original.usePullRequestCommentComposer,
-    usePullRequestCommentBoxName: original.usePullRequestCommentBoxName,
     // The comment box's Close / Reopen runs on this Mac only; the panel's tests never send one.
     usePullRequestLifecycleChange: () => ({ change: vi.fn(), isPending: false }),
     // Draft, ready and auto-merge run on this Mac only; the panel's tests never send one.

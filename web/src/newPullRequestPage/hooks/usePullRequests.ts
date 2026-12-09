@@ -3069,12 +3069,6 @@ function usePullRequestCommentDraft(key: readonly string[]) {
 }
 
 /** A comment draft's key; drafts belong to the workspace user who wrote them. */
-/** The name the PR's own comment box answers to, for a control elsewhere that opens it. */
-export function usePullRequestCommentBoxName(conversationId: string, prUrl: string): string {
-  const owner = useWorkspaceDraftOwner();
-  return commentBoxName(commentDraftKey(owner, conversationId, prUrl));
-}
-
 export function commentDraftKey(
   owner: string,
   conversationId: string,

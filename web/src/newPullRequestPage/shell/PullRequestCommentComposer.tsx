@@ -17,7 +17,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   MAX_PULL_REQUEST_COMMENT_CHARACTERS,
   pullRequestCommentTooLong,
-  usePullRequestCommentBoxName,
   usePullRequestCommentComposer,
   type CommentMarkdownBinding,
   type PullRequestComment,
@@ -108,14 +107,8 @@ export function PullRequestCommentComposer({
  * Activity's way to the PR's comment box: runs ⌘K's Add a comment, which opens the pinned box
  * and puts the caret in it. Disabled while that box offers nothing to run.
  */
-export function PullRequestAddCommentButton({
-  conversationId,
-  prUrl,
-}: {
-  conversationId: string;
-  prUrl: string;
-}) {
-  const addComment = useAddCommentCommand(usePullRequestCommentBoxName(conversationId, prUrl));
+export function PullRequestAddCommentButton() {
+  const addComment = useAddCommentCommand();
   return (
     <Button
       type="button"
@@ -393,7 +386,7 @@ export function PullRequestCommentForm({
         : undefined,
     [runnable, rowOwner],
   );
-  useShareAddCommentCommand(boxName, addComment);
+  useShareAddCommentCommand(addComment);
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     if (!addComment || !paletteActive) return NO_PALETTE_COMMANDS;
     const rows: PaletteCommand[] = [addComment];
