@@ -1048,7 +1048,10 @@ def reap_orphaned_terminals() -> int:
         if claim is None or not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
             continue
         control_dir = entry / "control"
-        socket_path = (control_dir if control_dir.is_dir() else entry) / "tmux.sock"
+        # Only linux_bwrap isolates control; seatbelt and jobobject use the legacy socket.
+        # On Linux, control is masked from sandboxed panes, so they cannot plant it.
+        isolated_layout = sys.platform.startswith("linux") and control_dir.is_dir()
+        socket_path = (control_dir if isolated_layout else entry) / "tmux.sock"
         try:
             socket_info = socket_path.lstat()
         except FileNotFoundError:

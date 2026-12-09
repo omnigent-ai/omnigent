@@ -3958,19 +3958,21 @@ def test_reap_orphaned_terminals_reaps_only_dead_owner_dirs(
 
 
 @pytest.mark.parametrize(
-    ("socket_parent", "candidate_kind", "expected_reaped"),
+    ("platform", "socket_parent", "candidate_kind", "expected_reaped"),
     [
-        pytest.param(".", "socket", 1, id="legacy"),
-        pytest.param("control", "socket", 1, id="isolated"),
-        pytest.param(".", "symlink", 0, id="legacy-symlink"),
-        pytest.param("control", "symlink", 1, id="isolated-legacy-symlink"),
-        pytest.param(".", "file", 0, id="legacy-file"),
-        pytest.param("control", "legacy-socket", 1, id="isolated-legacy-socket"),
+        pytest.param("linux", ".", "socket", 1, id="legacy"),
+        pytest.param("linux", "control", "socket", 1, id="isolated"),
+        pytest.param("linux", ".", "symlink", 0, id="legacy-symlink"),
+        pytest.param("linux", "control", "symlink", 1, id="isolated-legacy-symlink"),
+        pytest.param("linux", ".", "file", 0, id="legacy-file"),
+        pytest.param("linux", "control", "legacy-socket", 1, id="isolated-legacy-socket"),
+        pytest.param("darwin", ".", "socket", 1, id="darwin-planted-control"),
     ],
 )
 def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
     short_tmp_parent: Path,
     monkeypatch: pytest.MonkeyPatch,
+    platform: str,
     socket_parent: str,
     candidate_kind: str,
     expected_reaped: int,
@@ -3984,6 +3986,7 @@ def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
 
     :param short_tmp_parent: Short fake temp root that fits Unix socket paths.
     :param monkeypatch: Pytest monkeypatch fixture.
+    :param platform: Host platform that determines which socket layouts are possible.
     :param socket_parent: Persistent socket layout of the instance.
     :param candidate_kind: Socket or untrusted replacement to place in the instance.
     :param expected_reaped: Number of instance directories safe to remove.
@@ -4004,6 +4007,8 @@ def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
         SimpleNamespace(run=_record_run, TimeoutExpired=TimeoutError),
     )
     dead_dir = _write_instance_dir(short_tmp_parent, "omnigent-terminal-dead2", _dead_pid())
+    if platform == "darwin":
+        (dead_dir / "control").mkdir()
     socket_path = dead_dir / socket_parent / "tmux.sock"
     socket_path.parent.mkdir(exist_ok=True)
     with socket.socket(socket.AF_UNIX) as server:
@@ -4020,6 +4025,7 @@ def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
             else:
                 server.bind(str(candidate_path))
 
+        monkeypatch.setattr(sys, "platform", platform)
         reaped = terminal_mod.reap_orphaned_terminals()
 
     assert reaped == expected_reaped
