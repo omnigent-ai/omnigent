@@ -903,11 +903,9 @@ describe("Expanded Factory ticket", () => {
       descriptionSection.compareDocumentPosition(attachments) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     fireEvent.click(editDescription);
-    const title = within(panel).getByRole("textbox", { name: "Title" });
+    const title = within(content).getByRole("heading", { name: "Fix the login redirect" });
     const description = within(panel).getByRole("textbox", { name: "Description" });
-    expect(content).toContainElement(title);
-    expect((title as HTMLInputElement).form).toBe(description.closest("form"));
-    fireEvent.change(title, { target: { value: "Unsaved title" } });
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
     const comment = within(panel).getByRole("textbox", { name: "Comment" });
     const mainScroller = within(panel).getByTestId("factory-ticket-main");
     const footer = within(panel).getByTestId("factory-ticket-footer");
@@ -1052,9 +1050,7 @@ describe("Expanded Factory ticket", () => {
     expect(aside).toHaveStyle({ width: `${initialWidth + 20}px` });
     expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
     expect(description).toHaveValue("Unsaved description");
-    expect(within(panel).getByRole("textbox", { name: "Title" })).toBe(title);
-    expect(title).toHaveValue("Unsaved title");
-    expect(content).toContainElement(title);
+    expect(within(content).getByRole("heading", { name: "Fix the login redirect" })).toBe(title);
     expect(within(content).getByRole("button", { name: "Copy T-1495" })).toBeVisible();
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
     expect(comment).toHaveValue("Unsaved comment");
@@ -1117,7 +1113,7 @@ describe("Expanded Factory ticket", () => {
       }
       expect(
         within(within(panel).getByTestId("factory-ticket-content")).getByRole("button", {
-          name: "Edit title: Fix the login redirect",
+          name: "Edit title",
         }),
       ).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
@@ -1281,7 +1277,7 @@ describe("Factory project home gate", () => {
         expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
       );
       expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
-      expect(within(panel).getByRole("button", { name: /^Edit title: / })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: "Edit title" })).toBeInTheDocument();
       expect(within(panel).getByRole("button", { name: "Edit description" })).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
       fireEvent.click(screen.getByRole("tab", { name: "Files" }));
@@ -3396,7 +3392,7 @@ describe("Factory ticket board levels", () => {
     const client = renderHome(true);
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Pending title draft" },
     });
@@ -3415,7 +3411,7 @@ describe("Factory ticket board levels", () => {
     await within(panel).findByText("Seen on staging too.");
     // An authoritative read refusal drops the ticket's stored drafts.
     expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
     expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
       "Fix the login redirect",
     );
@@ -3452,7 +3448,7 @@ describe("Factory ticket board levels", () => {
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
     const registrations = vi.mocked(watchTicketActivity).mock.calls.length;
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Pending title draft" },
     });
@@ -3493,10 +3489,11 @@ describe("Factory ticket board levels", () => {
     expect(vi.mocked(watchTicketActivity).mock.calls.length).toBe(registrations + 1);
     expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
     expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
     expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
       "Fix the login redirect",
     );
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
     expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
       "It loops after sign-in.",
     );
@@ -4077,9 +4074,6 @@ describe("Factory ticket board levels", () => {
       "You can't do this: This needs Editor access to the project",
     );
     fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
-    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
-      target: { value: "Keep my edit" },
-    });
     fireEvent.change(within(panel).getByRole("textbox", { name: "Description" }), {
       target: { value: "Keep my description" },
     });
@@ -4091,9 +4085,8 @@ describe("Factory ticket board levels", () => {
     expect(recorded).toContainEqual({
       method: "PATCH",
       path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
-      body: { title: "Keep my edit", description: "Keep my description" },
+      body: { description: "Keep my description" },
     });
-    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue("Keep my edit");
     expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
       "Keep my description",
     );
@@ -4650,7 +4643,7 @@ describe("Factory board cursor and draft handling", () => {
     expect(draft).toHaveValue("Next unsent comment");
   });
 
-  it("keeps a title draft through a stage change and saves it", async () => {
+  it("edits the title only from its pencil; leaving the field saves, Escape and ✕ cancel", async () => {
     let current = ticket();
     const recorded = serve({
       owned: true,
@@ -4671,60 +4664,68 @@ describe("Factory board cursor and draft handling", () => {
     });
     renderHome(true);
     const panel = await openTicketCard();
-    fireEvent.click(
-      await within(panel).findByRole("button", { name: "Edit title: Fix the login redirect" }),
-    );
-    const titleInput = within(panel).getByRole("textbox", { name: "Title" });
-    expect(titleInput).toHaveFocus();
-    fireEvent.change(titleInput, { target: { value: "Cancelled title draft" } });
-    fireEvent.keyDown(titleInput, { key: "Escape" });
-    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const titleField = () => within(panel).queryByRole("textbox", { name: "Title" });
+    fireEvent.click(await within(panel).findByRole("heading", { name: "Fix the login redirect" }));
+    expect(titleField()).toBeNull();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    expect(titleField()).toHaveFocus();
+    expect(within(panel).queryByRole("button", { name: "Save" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Cancel" })).toBeNull();
+    fireEvent.change(titleField()!, { target: { value: "Escaped title draft" } });
+    fireEvent.keyDown(titleField()!, { key: "Escape" });
+    expect(titleField()).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Edit title" })).toHaveFocus();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    expect(titleField()).toHaveValue("Fix the login redirect");
+    fireEvent.change(titleField()!, { target: { value: "Cancelled title draft" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Cancel title edit" }));
+    expect(titleField()).toBeNull();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    const input = titleField()!;
+    expect(input).toHaveValue("Fix the login redirect");
+    fireEvent.change(input, { target: { value: "Keep my title" } });
+    // Tabbing to the field's own ✓ keeps the edit open; leaving the field saves it.
+    await act(async () => within(panel).getByRole("button", { name: "Save title" }).focus());
+    expect(titleField()).toBe(input);
+    expect(input).toBeEnabled();
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    const comment = within(panel).getByRole("textbox", { name: "Comment" });
+    act(() => comment.focus());
+    await waitFor(() => expect(titleField()).toBeNull());
+    expect(recorded.filter((request) => request.method === "PATCH")).toEqual([
+      { method: "PATCH", path: ticketPath, body: { title: "Keep my title" } },
+    ]);
     expect(
-      within(panel).getByRole("button", { name: "Edit title: Fix the login redirect" }),
-    ).toHaveFocus();
-    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
-    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
-      "Fix the login redirect",
-    );
-    expect(within(panel).getByTestId("factory-ticket-content")).toContainElement(
-      within(panel).getByRole("textbox", { name: "Title" }),
-    );
-    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
-      target: { value: "Keep my title draft" },
-    });
-    fireEvent.keyDown(within(panel).getByRole("combobox", { name: "Stage" }), { key: "ArrowDown" });
-    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
-    await waitFor(() =>
-      expect(within(panel).getByRole("combobox", { name: "Stage" })).toHaveTextContent("Done"),
-    );
-    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
-      "Keep my title draft",
-    );
-    const save = within(panel).getByRole("button", { name: "Save" });
-    save.focus();
-    fireEvent.click(save);
-    await waitFor(() => expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull());
-    await waitFor(() =>
-      expect(within(panel).getByRole("button", { name: "Edit description" })).toHaveFocus(),
-    );
-    expect(recorded).toContainEqual({
-      method: "PATCH",
-      path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
-      body: { title: "Keep my title draft" },
-    });
-    expect(
-      await within(panel).findByRole("heading", { name: "Keep my title draft" }),
+      await within(panel).findByRole("heading", { name: "Keep my title" }),
     ).toBeInTheDocument();
     expect(
-      await within(screen.getByRole("region", { name: "Done" })).findByRole("link", {
-        name: /Keep my title draft/,
+      await within(screen.getByRole("region", { name: "Open" })).findByRole("link", {
+        name: /Keep my title/,
       }),
     ).toBeInTheDocument();
-    expect(
-      within(screen.getByRole("region", { name: "Open" })).queryByRole("link", {
-        name: /Keep my title draft|Fix the login redirect/,
-      }),
-    ).toBeNull();
+    expect(comment).toHaveFocus();
+
+    // As in session rename, an emptied title just closes and keeps the saved one.
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    fireEvent.change(titleField()!, { target: { value: "   " } });
+    act(() => comment.focus());
+    expect(titleField()).toBeNull();
+    expect(within(panel).getByRole("heading", { name: "Keep my title" })).toBeInTheDocument();
+
+    // Enter saves once, even though focus then leaves the field.
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    fireEvent.change(titleField()!, { target: { value: "Saved once" } });
+    fireEvent.keyDown(titleField()!, { key: "Enter" });
+    act(() => comment.focus());
+    expect(await within(panel).findByRole("heading", { name: "Saved once" })).toBeInTheDocument();
+    expect(recorded.filter((request) => request.method === "PATCH")).toEqual([
+      { method: "PATCH", path: ticketPath, body: { title: "Keep my title" } },
+      { method: "PATCH", path: ticketPath, body: { title: "Saved once" } },
+    ]);
   });
 
   it("pages linked sessions without dropping the earlier links", async () => {
@@ -8372,9 +8373,7 @@ describe("Pinned final result", () => {
         return;
       }
       fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
-      const title = within(panel).getByRole("textbox", { name: "Title" });
       const description = within(panel).getByRole("textbox", { name: "Description" });
-      fireEvent.change(title, { target: { value: "Unsaved title" } });
       fireEvent.change(description, { target: { value: "Unsaved description" } });
       const comment = within(panel).getByRole("textbox", { name: "Comment" });
       fireEvent.change(comment, { target: { value: "Keep my unsent reply" } });
@@ -8391,7 +8390,6 @@ describe("Pinned final result", () => {
         await within(panel).findByText("Final update unavailable. Check ticket activity.");
         fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
         await within(panel).findByText("is ready to use.", { exact: false });
-        expect(title).toHaveValue("Unsaved title");
         expect(description).toHaveValue("Unsaved description");
         expect(comment).toHaveValue("Keep my unsent reply");
       }
@@ -8513,7 +8511,6 @@ describe("Pinned final result", () => {
       expect(within(panel).queryByRole("region", { name: "Final update" })).toBeNull();
       expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
       expect(comment).toHaveValue("Keep my unsent reply");
-      expect(title).toHaveValue("Unsaved title");
       expect(description).toHaveValue("Unsaved description");
       expect(within(panel).getByText(/Choose a release window/)).toBeInTheDocument();
       const reads = () =>
@@ -8898,10 +8895,11 @@ describe("Factory ticket inline media", () => {
     const reopened = await openTicketCard();
     fireEvent.click(await within(reopened).findByRole("button", { name: "Edit description" }));
     expect(within(reopened).getByRole("textbox", { name: "Description" })).toHaveValue(description);
+    fireEvent.click(within(reopened).getByRole("button", { name: "Edit title" }));
     fireEvent.change(within(reopened).getByRole("textbox", { name: "Title" }), {
       target: { value: "Only the title changed" },
     });
-    fireEvent.click(within(reopened).getByRole("button", { name: "Save" }));
+    fireEvent.click(within(reopened).getByRole("button", { name: "Save title" }));
     await waitFor(() => expect(recorded.filter((r) => r.method === "PATCH")).toHaveLength(1));
     expect(recorded.find((r) => r.method === "PATCH")?.body).toEqual({
       title: "Only the title changed",
