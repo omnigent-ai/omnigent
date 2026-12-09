@@ -12,7 +12,8 @@ page is the stall every other user of the server sees.
 Budgets are constants, identical on every branch. Wall-clock asserts are noise-prone on shared
 CI runners, so the module runs only with ``OMNIGENT_LATENCY_BUDGETS=1``:
 
-    OMNIGENT_LATENCY_BUDGETS=1 .venv/bin/python -m pytest tests/benchmarks/test_items_page_encode_latency.py -q -s
+    OMNIGENT_LATENCY_BUDGETS=1 .venv/bin/python -m pytest \
+        tests/benchmarks/test_items_page_encode_latency.py -q -s
 """
 
 from __future__ import annotations
@@ -77,37 +78,53 @@ def _transcript_items(count: int) -> list[dict[str, Any]]:
                             "type": "tool_use",
                             "id": f"toolu_{index}_{turn}",
                             "name": "Read",
-                            "input": {"file_path": f"/w/{index}/{turn}.py", "offset": turn, "limit": 200},
+                            "input": {
+                                "file_path": f"/w/{index}/{turn}.py",
+                                "offset": turn,
+                                "limit": 200,
+                            },
                         },
                     ],
                     "usage": {"input_tokens": turn, "output_tokens": 2 * turn},
                 }
                 for turn in range(400)
             ]
-            item_type, item_data = "compaction", {
-                "summary": _text(rng, 2000, tag),
-                "last_item_id": f"before_{index}",
-                "model": "unknown",
-                "token_count": 0,
-                "compacted_messages": snapshot,
-            }
+            item_type, item_data = (
+                "compaction",
+                {
+                    "summary": _text(rng, 2000, tag),
+                    "last_item_id": f"before_{index}",
+                    "model": "unknown",
+                    "token_count": 0,
+                    "compacted_messages": snapshot,
+                },
+            )
         elif index % 4 == 0:
-            item_type, item_data = "message", {
-                "role": "user",
-                "content": [{"type": "input_text", "text": _text(rng, 400, tag)}],
-            }
+            item_type, item_data = (
+                "message",
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": _text(rng, 400, tag)}],
+                },
+            )
         elif index % 4 == 1:
-            item_type, item_data = "function_call", {
-                "agent": "claude-native",
-                "name": "Bash",
-                "call_id": f"call_{index}",
-                "arguments": json.dumps({"command": _text(rng, 160, tag)}),
-            }
+            item_type, item_data = (
+                "function_call",
+                {
+                    "agent": "claude-native",
+                    "name": "Bash",
+                    "call_id": f"call_{index}",
+                    "arguments": json.dumps({"command": _text(rng, 160, tag)}),
+                },
+            )
         elif index % 4 == 2:
-            item_type, item_data = "function_call_output", {
-                "call_id": f"call_{index - 1}",
-                "output": _text(rng, 4000, tag),
-            }
+            item_type, item_data = (
+                "function_call_output",
+                {
+                    "call_id": f"call_{index - 1}",
+                    "output": _text(rng, 4000, tag),
+                },
+            )
         else:
             blocks: list[dict[str, Any]] = [{"type": "output_text", "text": _text(rng, 600, tag)}]
             for block in range(4):
@@ -119,13 +136,25 @@ def _transcript_items(count: int) -> list[dict[str, Any]]:
                     for todo in range(5)
                 ]
                 blocks.append(
-                    {"type": "tool_use", "id": f"toolu_{index}_{block}", "name": "TodoWrite", "input": tool_input}
+                    {
+                        "type": "tool_use",
+                        "id": f"toolu_{index}_{block}",
+                        "name": "TodoWrite",
+                        "input": tool_input,
+                    }
                 )
-            item_type, item_data = "message", {"role": "assistant", "agent": "claude-native", "content": blocks}
+            item_type, item_data = (
+                "message",
+                {"role": "assistant", "agent": "claude-native", "content": blocks},
+            )
         items.append(
             {
                 "type": "external_conversation_item",
-                "data": {"item_type": item_type, "item_data": item_data, "source_id": f"t1817-{index}"},
+                "data": {
+                    "item_type": item_type,
+                    "item_data": item_data,
+                    "source_id": f"t1817-{index}",
+                },
             }
         )
     return items
@@ -147,13 +176,19 @@ async def _create_session(client: httpx.AsyncClient, agent_id: str, title: str) 
     return response.json()["id"]
 
 
-async def _fetch_page_while_probing(env: BenchEnvironment, page_session: str, probe_session: str) -> PageRun:
+async def _fetch_page_while_probing(
+    client: httpx.AsyncClient, page_session: str, probe_session: str
+) -> PageRun:
     """Fetch the page on one connection while another polls *probe_session*."""
     one_connection = httpx.Limits(max_connections=1, max_keepalive_connections=1)
-    headers = dict(env.client.headers)
+    headers = dict(client.headers)
     async with (
-        httpx.AsyncClient(base_url=env.base_url, headers=headers, timeout=120, limits=one_connection) as page_client,
-        httpx.AsyncClient(base_url=env.base_url, headers=headers, timeout=120, limits=one_connection) as probe_client,
+        httpx.AsyncClient(
+            base_url=client.base_url, headers=headers, timeout=120, limits=one_connection
+        ) as page_client,
+        httpx.AsyncClient(
+            base_url=client.base_url, headers=headers, timeout=120, limits=one_connection
+        ) as probe_client,
     ):
         probe_path = f"/v1/sessions/{probe_session}"
         (await page_client.get(probe_path)).raise_for_status()
@@ -181,7 +216,9 @@ async def _fetch_page_while_probing(env: BenchEnvironment, page_session: str, pr
         await asyncio.sleep(0.2)
         stop.set()
         await prober
-    overlapping = [(end - start) * 1000 for start, end in probes if start < page_ended and end > page_started]
+    overlapping = [
+        (end - start) * 1000 for start, end in probes if start < page_ended and end > page_started
+    ]
     assert overlapping, "no probe request overlapped the page request"
     return PageRun(
         page_ms=(page_ended - page_started) * 1000,
@@ -194,20 +231,28 @@ async def _fetch_page_while_probing(env: BenchEnvironment, page_session: str, pr
 async def _measure() -> tuple[list[dict[str, Any]], list[PageRun]]:
     seeded = _transcript_items(PAGE_ITEMS)
     async with BenchEnvironment() as env:
-        agents = (await env.client.get("/v1/agents")).json()
+        client = env.client
+        assert client is not None
+        agents = (await client.get("/v1/agents")).json()
         agent_id = (agents if isinstance(agents, list) else agents["data"])[0]["id"]
-        page_session = await _create_session(env.client, agent_id, "items page")
-        probe_session = await _create_session(env.client, agent_id, "probe")
+        page_session = await _create_session(client, agent_id, "items page")
+        probe_session = await _create_session(client, agent_id, "probe")
         for start in range(0, len(seeded), 25):
-            response = await env.client.post(f"/v1/sessions/{page_session}/events", json=seeded[start : start + 25])
+            response = await client.post(
+                f"/v1/sessions/{page_session}/events", json=seeded[start : start + 25]
+            )
             response.raise_for_status()
         for _ in range(WARMUP):
-            await _fetch_page_while_probing(env, page_session, probe_session)
-        runs = [await _fetch_page_while_probing(env, page_session, probe_session) for _ in range(REPEATS)]
+            await _fetch_page_while_probing(client, page_session, probe_session)
+        runs = [
+            await _fetch_page_while_probing(client, page_session, probe_session)
+            for _ in range(REPEATS)
+        ]
     for index, run in enumerate(runs, 1):
         print(
-            f"[items-page-latency] r{index}: page={run.page_ms:.1f} ms probe_stall={run.probe_stall_ms:.1f} ms "
-            f"probes_during={run.probes_during} bytes={len(run.body)} loadavg={os.getloadavg()[0]:.1f}"
+            f"[items-page-latency] r{index}: page={run.page_ms:.1f} ms"
+            f" probe_stall={run.probe_stall_ms:.1f} ms probes_during={run.probes_during}"
+            f" bytes={len(run.body)} loadavg={os.getloadavg()[0]:.1f}"
         )
     return seeded, runs
 
@@ -217,12 +262,18 @@ def measured() -> tuple[list[dict[str, Any]], list[PageRun]]:
     return asyncio.run(_measure())
 
 
-def test_page_is_complete_and_canonical_json(measured: tuple[list[dict[str, Any]], list[PageRun]]) -> None:
+def test_page_is_complete_and_canonical_json(
+    measured: tuple[list[dict[str, Any]], list[PageRun]],
+) -> None:
     seeded, runs = measured
     for run in runs:
         # Byte-identical to Starlette's JSONResponse rendering of the same JSON.
         canonical = json.dumps(
-            json.loads(run.body), ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")
+            json.loads(run.body),
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=None,
+            separators=(",", ":"),
         ).encode()
         assert run.body == canonical
     page = json.loads(runs[0].body)
@@ -237,7 +288,9 @@ def test_page_is_complete_and_canonical_json(measured: tuple[list[dict[str, Any]
             assert got["model" if key == "agent" else key] == value
 
 
-def test_page_does_not_stall_other_requests(measured: tuple[list[dict[str, Any]], list[PageRun]]) -> None:
+def test_page_does_not_stall_other_requests(
+    measured: tuple[list[dict[str, Any]], list[PageRun]],
+) -> None:
     _, runs = measured
     stall = statistics.median(run.probe_stall_ms for run in runs)
     assert stall <= PROBE_STALL_BUDGET_MS, (
