@@ -6,6 +6,7 @@ import asyncio
 import urllib.parse
 import warnings
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
 import click
 import httpx
@@ -13,12 +14,24 @@ import httpx
 from omnigent.host.daemon_launch import error_text
 from omnigent.util.http_retry import bounded_retry_after_seconds
 
+if TYPE_CHECKING:
+    from omnigent.inner.datamodel import OSEnvSpec
+
 DAEMON_HOST_ONLINE_TIMEOUT_S = 30.0
 DAEMON_RUNNER_ONLINE_TIMEOUT_S = 60.0
 DAEMON_TERMINAL_READY_TIMEOUT_S = 60.0
 _HTTP_429_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0)
 _HTTP_429_MAX_RETRY_AFTER_S = 10.0
 _sleep = asyncio.sleep
+
+
+def reject_unsupported_native_os_env(os_env: OSEnvSpec | None) -> None:
+    """Refuse explicit OS environments until native launch isolation is supported."""
+    if os_env is not None:
+        raise click.ClickException(
+            "Native OS-environment launch requests are not supported yet; "
+            "refusing to launch without the requested isolation."
+        )
 
 
 async def request_with_429_retry(
