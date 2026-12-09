@@ -30,8 +30,9 @@ MAX_RECENT_ACTIVITY_ITEMS = 6
 MAX_SESSION_BRIEF_CHARS = 1_200
 MAX_BRIEF_TITLE_CHARS = 80
 MAX_BRIEF_OPERATOR_REQUEST_CHARS = 200
-MAX_BRIEF_SUMMARY_CHARS = 400
-MAX_EVENT_SUMMARY_CHARS = 160
+MAX_BRIEF_SUMMARY_CHARS = 450
+MAX_STATUS_SUMMARY_CHARS = 1_000
+MAX_EVENT_SUMMARY_CHARS = 900
 MAX_BRIEF_RECENT_TOOLS = 3
 
 _NEUTRAL_EVENT_SUMMARIES: dict[str, str] = {
@@ -277,7 +278,11 @@ async def build_session_brief(
         raw_assistant = _extract_latest_assistant_text(chronological)
         latest_summary = (
             _single_line(
-                sanitize_for_voice_context(raw_assistant, max_chars=MAX_BRIEF_SUMMARY_CHARS)
+                sanitize_for_voice_context(
+                    raw_assistant,
+                    max_chars=MAX_BRIEF_SUMMARY_CHARS,
+                    preserve_tail=True,
+                )
             )
             if raw_assistant
             else ""
@@ -314,7 +319,7 @@ async def build_event_summary(
     items_page = await asyncio.to_thread(
         conversation_store.list_items,
         target_session_id,
-        10,
+        30,
         None,
         None,
         "desc",
@@ -328,7 +333,7 @@ async def build_event_summary(
     if not raw_text:
         return fallback
     sanitized = _single_line(
-        sanitize_for_voice_context(raw_text, max_chars=MAX_EVENT_SUMMARY_CHARS)
+        sanitize_for_voice_context(raw_text, max_chars=MAX_EVENT_SUMMARY_CHARS, preserve_tail=True)
     )
     return sanitized or fallback
 
@@ -387,17 +392,28 @@ def build_app_voice_live_manager(
             anchor = await asyncio.to_thread(
                 conversation_store.get_item, target_session_id, receipt.session_item_id
             )
+        # Always read newest-first so long multi-step turns (20+ tool/reasoning items)
+        # never truncate before reaching the final assistant reply.
         items_page = await asyncio.to_thread(
             conversation_store.list_items,
             target_session_id,
-            20,
-            anchor.id if anchor else None,
+            50,
             None,
-            "asc" if anchor else "desc",
+            None,
+            "desc",
             None,
         )
         raw_items = list(items_page.data or [])
-        chronological = raw_items if anchor else list(reversed(raw_items))
+        if anchor is not None:
+            anchor_id = getattr(anchor, "id", None)
+            newer_than_anchor: list[Any] = []
+            for item in raw_items:
+                if anchor_id is not None and getattr(item, "id", None) == anchor_id:
+                    break
+                newer_than_anchor.append(item)
+            chronological = list(reversed(newer_than_anchor))
+        else:
+            chronological = list(reversed(raw_items))
         latest_summary: str | None = None
         if context_mode != "metadata_only":
             filter_response_id = (
@@ -410,9 +426,15 @@ def build_app_voice_live_manager(
             raw_assistant = _extract_latest_assistant_text(
                 chronological, response_id=filter_response_id
             )
+            if not raw_assistant and filter_response_id is not None:
+                raw_assistant = _extract_latest_assistant_text(chronological)
             if raw_assistant:
                 latest_summary = (
-                    sanitize_for_voice_context(raw_assistant, max_chars=MAX_BRIEF_SUMMARY_CHARS)
+                    sanitize_for_voice_context(
+                        raw_assistant,
+                        max_chars=MAX_STATUS_SUMMARY_CHARS,
+                        preserve_tail=True,
+                    )
                     or None
                 )
         recent_activity = _build_recent_activity(chronological)

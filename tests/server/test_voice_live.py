@@ -551,7 +551,7 @@ async def test_build_app_voice_live_manager_reads_paged_data_live_status_and_hex
     assert status_res["session_title"] == "Backend Fix"
     assert status_res["recent_activity"] == []
     assert status_res["pending_approvals"] == 0
-    assert list_calls == [("sess/1", 20, None, None, "desc", None)]
+    assert list_calls == [("sess/1", 50, None, None, "desc", None)]
 
     turn_res = await manager.execute_delegation(
         session,
@@ -783,14 +783,13 @@ async def test_live_progress_breadcrumbs_hangup_benign_cancel_and_policy_revocat
             return _Item(id=item_id, type="message", data=None)
 
         def list_items(self, *args: Any) -> _Page:
-            del args
-            return _Page(
-                data=[
-                    _Item("i1", "function_call", _ToolData("shell", "echo sk-secret-token")),
-                    _Item("i2", "function_call", _ToolData("shell", "pytest -q")),
-                    _Item("i3", "function_call", _ToolData("Edit", '{"path":"a.py"}')),
-                ]
-            )
+            order = args[4] if len(args) > 4 else "asc"
+            items = [
+                _Item("i1", "function_call", _ToolData("shell", "echo sk-secret-token")),
+                _Item("i2", "function_call", _ToolData("shell", "pytest -q")),
+                _Item("i3", "function_call", _ToolData("Edit", '{"path":"a.py"}')),
+            ]
+            return _Page(data=list(reversed(items)) if order == "desc" else items)
 
     posted_urls: list[str] = []
 
@@ -2935,3 +2934,140 @@ async def test_live_realtime_session_config_truncation_semantic_vad_and_prompt_r
     }
     assert "idle_timeout_ms" not in cfg2["audio"]["input"]["turn_detection"]
     await sem_mgr.close_session(s2.voice_session_id, actor_user_id="alice")
+
+
+async def test_live_long_multistep_turn_relays_final_reply_and_closing_question() -> None:
+    """Multi-step turns (30+ items) return the final reply (not early intermediate notes)
+    and preserve both the opening headline and the closing decision/question."""
+
+    @dataclass
+    class _Block:
+        text: str
+
+    @dataclass
+    class _MsgData:
+        role: str
+        content: list[_Block]
+        response_id: str | None = None
+        is_meta: bool = False
+        interrupted: bool = False
+
+    @dataclass
+    class _ToolData:
+        name: str
+
+    @dataclass
+    class _Item:
+        id: str
+        type: str
+        data: Any
+
+    @dataclass
+    class _Page:
+        data: list[_Item]
+
+    @dataclass
+    class _Activity:
+        live_status: str = "idle"
+        pending_elicitation_count: int = 0
+
+    @dataclass
+    class _Conv:
+        title: str = "Mobile Release"
+        pending_elicitation_count: int = 0
+
+    long_final_reply = (
+        "None of the three mobile PRs can be merged yet because 274 has merge conflicts and "
+        "none have been reviewed. "
+        + ("Detailed per-PR status notes and commit hashes for context. " * 18)
+        + "Your decision on 279: Hold 279 and land the dev fix, 274 and 273 first (option C)?"
+    )
+    assert len(long_final_reply) > 1_200
+
+    chronological: list[_Item] = [
+        _Item("anchor_1", "message", _MsgData("user", [_Block("Can we merge the mobile PRs?")])),
+        _Item(
+            "early_note",
+            "message",
+            _MsgData("assistant", [_Block("Reading K8 desk status notes and summaries.")]),
+        ),
+    ]
+    for idx in range(25):
+        chronological.append(_Item(f"tool_{idx}", "function_call", _ToolData("bash")))
+    chronological.append(
+        _Item(
+            "final_msg",
+            "message",
+            _MsgData("assistant", [_Block(long_final_reply)], response_id="resp_final_1"),
+        )
+    )
+
+    class _MultiStepStore:
+        def get_conversation(self, session_id: str) -> _Conv | None:
+            return _Conv() if session_id == "sess_long" else None
+
+        def get_session_activity(self, session_ids: list[str]) -> dict[str, _Activity]:
+            return {sid: _Activity() for sid in session_ids}
+
+        def get_item(self, session_id: str, item_id: str) -> _Item | None:
+            del session_id
+            for item in chronological:
+                if item.id == item_id:
+                    return item
+            return None
+
+        def list_items(
+            self,
+            conversation_id: str,
+            limit: int = 100,
+            after: str | None = None,
+            before: str | None = None,
+            order: str = "asc",
+            type: str | None = None,
+        ) -> _Page:
+            del conversation_id, after, before, type
+            ordered = list(reversed(chronological)) if order == "desc" else list(chronological)
+            return _Page(data=ordered[:limit])
+
+    app = FastAPI()
+
+    @app.post("/v1/sessions/{session_id:path}/events")
+    async def _recv(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        del session_id, body
+        return {"queued": True, "item_id": "anchor_1"}
+
+    manager = build_app_voice_live_manager(
+        app=app,
+        server_config=None,
+        conversation_store=_MultiStepStore(),
+        permission_store=None,
+    )
+    session = await manager.create_session(actor_user_id="alice", target_session_id="sess_long")
+    submitted = await manager.execute_delegation(
+        session, tool_name="submit_user_turn", arguments={"instruction": "Check mobile PRs"}
+    )
+    rid = submitted["receipt"]["receipt_id"]
+    await manager.confirm_receipt(session.voice_session_id, rid, actor_user_id="alice")
+    session.receipts[rid].status = "completed"
+    session.receipts[rid].response_id = "resp_final_1"
+
+    status = await manager.execute_delegation(
+        session, tool_name="get_turn_status", arguments={"receipt_id": rid}
+    )
+    assert status["ok"] is True
+    summary = status["latest_summary"]
+    assert "Reading K8 desk status notes" not in summary
+    assert "None of the three mobile PRs can be merged yet" in summary
+    assert "option C" in summary
+
+    event_summary = await manager._fetch_event_summary(
+        session,
+        "response.completed",
+        context_mode="sanitized",
+        response_id="resp_final_1",
+        fallback="fallback",
+    )
+    assert "None of the three mobile PRs can be merged yet" in event_summary
+    assert "option C" in event_summary
+    assert len(event_summary) <= 900
+    await manager.shutdown()

@@ -1925,7 +1925,7 @@ class VoiceLiveManager:
                 )
         except Exception:  # noqa: BLE001 - event summary fetch must not stall observer
             return fallback
-        cleaned = sanitize_for_voice_context(summary, max_chars=160)
+        cleaned = sanitize_for_voice_context(summary, max_chars=900, preserve_tail=True)
         return cleaned or fallback
 
     async def _observe_turns(
@@ -2056,8 +2056,11 @@ class VoiceLiveManager:
                                     priority="when_idle",
                                     context_text=context_text,
                                     speak_instructions=(
-                                        "Briefly announce the coding turn outcome in one short "
-                                        "sentence (5–15 words). Do not call any tools."
+                                        "Relay the coding agent's actual conclusion from the "
+                                        "summary above in 1–3 concise spoken sentences, including "
+                                        "any decision or question it is asking the operator. "
+                                        "Do not just say the turn finished without giving the "
+                                        "substance. Do not call any tools."
                                     ),
                                     created_at=time.monotonic(),
                                     receipt_id=receipt.receipt_id,

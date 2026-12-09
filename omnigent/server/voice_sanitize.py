@@ -205,12 +205,49 @@ def _truncate_cleanly(text: str, max_chars: int) -> str:
     return f"{trimmed.rstrip()}…"
 
 
-def sanitize_for_voice_context(text: str, *, max_chars: int = 400) -> str:
+def _truncate_head_and_tail(text: str, max_chars: int) -> str:
+    """Keep both the opening headline and closing decision/question within *max_chars*."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    sep = " … "
+    if max_chars < 80:
+        return _truncate_cleanly(text, max_chars)
+    available = max_chars - len(sep)
+    head_budget = int(available * 0.45)
+    tail_budget = available - head_budget
+    head = _truncate_cleanly(text, head_budget).rstrip("…").rstrip()
+    tail_raw = text[-tail_budget:]
+    # Trim leading partial word/sentence fragment so the tail starts cleanly.
+    first_break = -1
+    for match in _SENTENCE_END_RE.finditer(tail_raw[: max(1, tail_budget // 3)]):
+        first_break = match.end()
+        break
+    if first_break > 0 and len(tail_raw) - first_break >= tail_budget // 2:
+        tail = tail_raw[first_break:].lstrip()
+    else:
+        first_space = tail_raw.find(" ")
+        tail = (
+            tail_raw[first_space + 1 :].lstrip()
+            if 0 < first_space < tail_budget // 4
+            else tail_raw.lstrip()
+        )
+    combined = f"{head}{sep}{tail}"
+    if len(combined) <= max_chars:
+        return combined
+    return _truncate_cleanly(combined, max_chars)
+
+
+def sanitize_for_voice_context(
+    text: str, *, max_chars: int = 400, preserve_tail: bool = False
+) -> str:
     """Sanitize untrusted session text for bounded Live Voice context injection.
 
     Applies speech sanitization and log secret redaction, strips spotlight/control
     delimiter spoofs, redacts 32+ char high-entropy opaque tokens, and truncates
-    cleanly at a sentence or word boundary within *max_chars*.
+    cleanly within *max_chars*. When *preserve_tail* is True, keeps both the
+    opening summary and the closing recommendation/question of long replies.
     """
     if not text or max_chars <= 0:
         return ""
@@ -222,6 +259,8 @@ def sanitize_for_voice_context(text: str, *, max_chars: int = 400) -> str:
     )
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
     cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned).strip()
+    if preserve_tail:
+        return _truncate_head_and_tail(cleaned, max_chars)
     return _truncate_cleanly(cleaned, max_chars)
 
 
