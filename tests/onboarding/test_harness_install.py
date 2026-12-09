@@ -1440,6 +1440,51 @@ def test_harness_login_runs_genie_onboarding_in_an_empty_folder(
     assert hi.genie_workspace() == ("https://workspace.example.com", "work")
 
 
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        pytest.param(
+            _ONBOARDED_GENIE_CONFIG.replace("https://workspace", "https://user:secret@workspace"),
+            ("https://workspace.example.com", "work"),
+            id="credentials-in-url",
+        ),
+        pytest.param(
+            _ONBOARDED_GENIE_CONFIG
+            + """
+[model_providers.other]
+base_url = "https://other.example.com/ai-gateway/clients/genie-cli/openai/v1"
+
+[model_providers.other.auth]
+args = ["auth", "token", "--profile", "other"]
+
+[profiles.alt]
+model_provider = "other"
+""",
+            ("https://workspace.example.com", "work"),
+            id="inactive-profile",
+        ),
+        pytest.param(
+            'profile = "alt"\n'
+            + _ONBOARDED_GENIE_CONFIG.replace('model_provider = "databricks"\n', "")
+            + """
+[profiles.alt]
+model_provider = "databricks"
+""",
+            ("https://workspace.example.com", "work"),
+            id="provider-from-active-profile",
+        ),
+    ],
+)
+def test_genie_workspace_reads_the_provider_genie_uses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config: str, expected: tuple[str, str]
+) -> None:
+    """The workspace comes from the provider genie resolves, without URL credentials."""
+    monkeypatch.setenv("GENIE_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(config)
+    assert hi.genie_onboarded() is True
+    assert hi.genie_workspace() == expected
+
+
 def test_harness_login_reports_an_unfinished_genie_onboarding(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
