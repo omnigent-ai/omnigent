@@ -1363,7 +1363,7 @@ async def test_a_run_starts_only_while_automations_are_on_for_its_owner(
         finally:
             acting_for.reset(token)
 
-    def automations_available() -> bool:
+    def automations_gate() -> bool:
         checked_as.append(acting_for.get())
         return available
 
@@ -1372,7 +1372,7 @@ async def test_a_run_starts_only_while_automations_are_on_for_its_owner(
         _deps(
             store,
             conversation_store=conversations,
-            app_state=SimpleNamespace(automations_available=automations_available),
+            app_state=SimpleNamespace(automations=automations_gate),
         ),
         fire_identity=identity,
         launch_dispatch=AsyncMock(),

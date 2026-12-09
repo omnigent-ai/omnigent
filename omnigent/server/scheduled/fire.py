@@ -102,7 +102,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
 )
 from omnigent.server.bundles import agent_for_user
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
     is_repo_workspace,
@@ -2033,8 +2033,9 @@ def _automations_off_for_owner(deps: FireDeps, task: ScheduledTask) -> bool:
     """
     if is_proactive_task(task) or factory_target(task.prompt) is not None:
         return False
-    available = getattr(deps.app_state, "automations_available", None)
-    return available is not None and not available()
+    # The per-caller gate alone: a running scheduler already has automations on.
+    gate = getattr(deps.app_state, "automations", None)
+    return gate is not None and not deployment_gate_enabled(gate, "automations")
 
 
 async def _owner_is_deleted(deps: FireDeps, task: ScheduledTask) -> bool:

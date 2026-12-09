@@ -102,9 +102,14 @@ the same way as for a scheduled occurrence.
   a scheduled one.
 - Run now also works on paused tasks, and never moves `next_run_at`. Each request
   is its own run and can overlap a scheduled run.
+- A task can have at most 10 requests waiting to start
+  (`MAX_WAITING_RUN_NOW_REQUESTS`); another is refused with 409 until one starts.
+  Requests normally start at the next poll, so they wait in numbers only while
+  dispatch is off or no server can start them.
 - Pausing a task records the requests still waiting as `skipped` (`task_paused`),
-  in the same write, so they never start. A request made after the pause still
-  starts the paused task.
+  in the same bounded write, so they never start. A request made after the pause
+  still starts the paused task. A server from before this cap neither limits
+  requests nor skips them on pause.
 - If the task is deleted before the claim, the run is recorded as `skipped`
   (`task_deleted`) and purged with the task. If the task's target changes first,
   the claim moves the run to the new host ID and leaves it for that host's owner.
@@ -905,12 +910,15 @@ The routes that pause and delete a task are behind the gate too, so the shared
 fire path, which both schedulers use, also checks the gate as each run starts. In
 the built-in executor it runs as the owner, inside `fire_identity` and the owner's
 account scope, before any session is created. A callable that reads the caller
-from a request must therefore also work in that scope. While the gate is off for the owner, each run of an automation or reminder
-is recorded as `skipped` (`automations_disabled`), whether it is a scheduled
-occurrence, a queued one, a retry or a Run now request. The task keeps its state
-and runs again once the gate is on for its owner. Agent timers, proactive tasks
-and Factory managers have their own gates and are not checked. A custom
-`on_fire` must check the gate itself.
+from a request must therefore also work in that scope.
+
+While the gate is off for the owner, each run of an automation or reminder is
+recorded as `skipped` (`automations_disabled`), whether it is a scheduled
+occurrence, a queued one, a retry or a Run now request. The task keeps its state,
+and its later occurrences run once the gate is on for its owner again. A skipped
+occurrence is not repeated, so a one-time task completed by its claim stays
+completed. Agent timers, proactive tasks and Factory managers have their own gates
+and are not checked. A custom `on_fire` must check the gate itself.
 
 ## Sub-hour schedule rollout
 

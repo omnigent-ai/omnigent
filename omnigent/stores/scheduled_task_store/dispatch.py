@@ -169,7 +169,9 @@ class ScheduledTaskDispatchStore(Protocol):
     ) -> ScheduledTaskRun | None:
         """Record a Run now request as a pending ``scheduled`` run, for any undeleted task.
 
-        Returns None if the task no longer exists or was deleted.
+        Returns None if the task no longer exists or was deleted. Raises a ``CONFLICT``
+        :class:`OmnigentError` while the task already has the most requests that may
+        wait to start, which keeps the pause that skips them bounded.
         """
         ...
 

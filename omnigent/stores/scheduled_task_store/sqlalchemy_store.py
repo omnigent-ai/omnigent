@@ -398,6 +398,26 @@ def _drop_queued_run(session: Session, task: SqlScheduledTask, now: int, error_c
         _skip_run(queued, now, error_code)
 
 
+# How many Run now requests a task may have waiting to start. They normally start at
+# the next poll and pile up only while dispatch is off or no server can start them; the
+# cap keeps the pause that skips them one bounded write.
+MAX_WAITING_RUN_NOW_REQUESTS = 10
+
+
+def _waiting_requests(workspace_id: int, task_id: str) -> tuple[ColumnElement[bool], ...]:
+    """Match a task's Run now requests that have not started."""
+    return (
+        SqlScheduledTaskRun.workspace_id == workspace_id,
+        SqlScheduledTaskRun.scheduled_task_id == task_id,
+        SqlScheduledTaskRun.status == _PENDING,
+        # A request saved before ``trigger_kind`` has none.
+        or_(
+            SqlScheduledTaskRun.trigger_kind == _MANUAL_KIND,
+            SqlScheduledTaskRun.trigger_kind.is_(None),
+        ),
+    )
+
+
 def _drop_requested_runs(session: Session, task: SqlScheduledTask, now: int) -> None:
     """Skip the Run now requests still waiting for a task that was just paused.
 
@@ -406,16 +426,8 @@ def _drop_requested_runs(session: Session, task: SqlScheduledTask, now: int) -> 
     """
     requested = session.scalars(
         select(SqlScheduledTaskRun)
-        .where(
-            SqlScheduledTaskRun.workspace_id == task.workspace_id,
-            SqlScheduledTaskRun.scheduled_task_id == task.id,
-            SqlScheduledTaskRun.status == _PENDING,
-            # A request saved before ``trigger_kind`` has none.
-            or_(
-                SqlScheduledTaskRun.trigger_kind == _MANUAL_KIND,
-                SqlScheduledTaskRun.trigger_kind.is_(None),
-            ),
-        )
+        .where(*_waiting_requests(task.workspace_id, task.id))
+        .limit(MAX_WAITING_RUN_NOW_REQUESTS)
         .with_for_update()
     )
     for run in requested:
@@ -2310,6 +2322,17 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ):
                 raise OmnigentError(
                     "The automation target changed; retry the request", code=ErrorCode.CONFLICT
+                )
+            waiting = session.scalars(
+                select(SqlScheduledTaskRun.id)
+                .where(*_waiting_requests(task.workspace_id, task.id))
+                .limit(MAX_WAITING_RUN_NOW_REQUESTS)
+            ).all()
+            if len(waiting) >= MAX_WAITING_RUN_NOW_REQUESTS:
+                raise OmnigentError(
+                    f"{MAX_WAITING_RUN_NOW_REQUESTS} Run now requests are already waiting "
+                    "for this automation; try again once they start",
+                    code=ErrorCode.CONFLICT,
                 )
             run = SqlScheduledTaskRun(
                 workspace_id=task.workspace_id,

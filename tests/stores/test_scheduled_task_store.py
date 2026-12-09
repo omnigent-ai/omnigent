@@ -2278,19 +2278,26 @@ def test_pausing_skips_run_now_requests_still_waiting(
     from sqlalchemy import update
 
     from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        MAX_WAITING_RUN_NOW_REQUESTS,
+    )
 
     task = _due_task(store)
     now = task.created_at + 10
     waiting = [
-        store.request_manual_run(task, now=now, trigger_key=key, host_id=task.host_id)
-        for key in ("manual:a", "manual:old")
+        store.request_manual_run(task, now=now, trigger_key=f"manual:{n}", host_id=task.host_id)
+        for n in range(MAX_WAITING_RUN_NOW_REQUESTS)
     ]
     with store._session_immediate("test_request_from_before_trigger_kind") as session:
         session.execute(
             update(SqlScheduledTaskRun)
-            .where(SqlScheduledTaskRun.id == waiting[1].id)
+            .where(SqlScheduledTaskRun.id == waiting[0].id)
             .values(trigger_kind=None)
         )
+    # The cap, which a request from before ``trigger_kind`` counts toward, bounds the pause.
+    with pytest.raises(OmnigentError) as refused:
+        store.request_manual_run(task, now=now, trigger_key="manual:over", host_id=task.host_id)
+    assert refused.value.code == ErrorCode.CONFLICT
 
     pause(store, task)
 
