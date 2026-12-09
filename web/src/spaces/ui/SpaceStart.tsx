@@ -1,24 +1,28 @@
 // Starting a new space: describe it, or make one from a template. The New space dialog and the
-// create page show it. Build makes the space and opens New session with the space beside the
-// composer and the build instructions in it; the viewer picks where the session runs and sends it.
+// create page show it. Build makes the space and starts the session that builds it, on the host
+// and with the agent chosen here, then opens that session with the space beside it.
 import { type RefObject, useCallback, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
+import { SessionStartFields, useSessionStart } from "@/components/sessionStart/SessionStartFields";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link, useNavigate } from "@/lib/routing";
 import { type Space, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
-import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
+import { markSpaceSessionPending, openSpaceInSession } from "@/spaces/host/spaceSession";
 import type { SpaceTemplate } from "@/spaces/templates/spaceTemplates";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
 import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
 import { invalidateSpaces } from "./spaceQueries";
 import { rememberUnbuiltSpace } from "./useAdoptStartedSpaceSession";
+
+// Names what New space last started a session with, kept apart from other dialogs' choices.
+const SPACE_BUILD_SCOPE = "space-build";
 
 export const SPACE_INTRO =
   "A space is a small app you build with an agent: it keeps its own data, hands work to agents, and you can share it.";
@@ -27,8 +31,8 @@ const START_EXPLANATION = (
   <>
     <span className="block text-foreground">{SPACE_INTRO}</span>
     <span className="block">
-      Say what it shows, what data it uses and what people do with it. Build opens a new session
-      with the space beside it; send the message there to build it.
+      Say what it shows, what data it uses and what people do with it. Build starts a session that
+      builds it, and opens it with the space beside it.
     </span>
   </>
 );
@@ -69,16 +73,57 @@ function SpaceStartContent({
     },
     [info, navigate, onLeave, queryClient],
   );
-  const build = async (description: string) => {
-    const space = await createSpace(spaceNameFrom(description), description);
-    if (dismissed.current) {
-      // Cancelled meanwhile: the list refreshes once the space is gone, never showing it.
-      void deleteSpace(space.id)
+  // Where the building session runs and with what, starting from what New space last used.
+  const start = useSessionStart(SPACE_BUILD_SCOPE);
+  // A space made by a Build whose session then failed to start: Build again continues with it
+  // rather than leave it behind and make another.
+  const unfinished = useRef<{ description: string; space: Space } | null>(null);
+  // Whether the server keeps an unbuilt space as the viewer's draft, to resume from the list.
+  const keepsDrafts = info !== "loading" && info.space_drafts === true;
+  const dropUnfinished = useCallback(
+    ({ keepDraft }: { keepDraft: boolean }) => {
+      const abandoned = unfinished.current;
+      unfinished.current = null;
+      if (abandoned === null) return;
+      if (keepDraft) {
+        invalidateSpaces(queryClient);
+        return;
+      }
+      // The list refreshes once the space is gone, never showing it.
+      void deleteSpace(abandoned.space.id)
         .catch(() => undefined)
         .finally(() => invalidateSpaces(queryClient));
+    },
+    [queryClient],
+  );
+  // New space closed before a session started: the space stays as a draft where the server
+  // keeps drafts, and is removed where it can't.
+  const keepsDraftsRef = useRef(keepsDrafts);
+  keepsDraftsRef.current = keepsDrafts;
+  useEffect(() => () => dropUnfinished({ keepDraft: keepsDraftsRef.current }), [dropUnfinished]);
+  const build = async (description: string) => {
+    // The description changed since the failed try: its space is not this one.
+    if (unfinished.current !== null && unfinished.current.description !== description) {
+      dropUnfinished({ keepDraft: false });
+    }
+    const space =
+      unfinished.current?.space ?? (await createSpace(spaceNameFrom(description), description));
+    unfinished.current = { description, space };
+    if (dismissed.current) {
+      // Cancelled while it was being made: it was never the viewer's to keep.
+      dropUnfinished({ keepDraft: false });
       return;
     }
-    openNewSession(space, composeSpaceBuildPrompt(space, description));
+    const { session } = await start.create({
+      text: composeSpaceBuildPrompt(space, description),
+      sendsTextOnOpen: true,
+    });
+    // The session exists and has the build message: the space is its own from here.
+    unfinished.current = null;
+    invalidateSpaces(queryClient);
+    // Shown beside the session, which becomes the space's session, then opened there.
+    await openSpaceInSession(space.id, session.id, (url) => navigate(appPathFromUrl(url)));
+    onLeave?.();
   };
   const onTemplateCreated = (space: Space, template: SpaceTemplate) => {
     if (dismissed.current) {
@@ -103,8 +148,16 @@ function SpaceStartContent({
           dismissed.current = true;
           onCancel?.();
         }}
-        errorTitle="Couldn’t create the space"
+        errorTitle="Couldn’t start building the space"
         compact={compact}
+        buildBlockedReason={start.ready ? null : "Choose where the session runs and its agent."}
+        settings={
+          <SessionStartFields
+            start={start}
+            componentIdPrefix="spaces.new"
+            testIdPrefix="space-build"
+          />
+        }
       />
       <SpaceTemplatesSection
         onCreated={onTemplateCreated}

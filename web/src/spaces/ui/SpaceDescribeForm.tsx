@@ -37,6 +37,10 @@ export interface SpaceDescribeFormProps {
   onDescriptionChange?: (description: string) => void;
   /** Caps how tall the description grows, where the form shares a dialog with the templates. */
   compact?: boolean;
+  /** More to choose before Build, shown between the suggestions and the buttons. */
+  settings?: ReactNode;
+  /** Why Build can't run yet, beyond an empty description; shown beside the buttons. */
+  buildBlockedReason?: string | null;
 }
 
 export function SpaceDescribeForm({
@@ -48,6 +52,8 @@ export function SpaceDescribeForm({
   initialDescription = "",
   onDescriptionChange,
   compact = false,
+  settings,
+  buildBlockedReason = null,
 }: SpaceDescribeFormProps) {
   const [description, setDescriptionState] = useState(initialDescription);
   const setDescription = (next: string) => {
@@ -60,7 +66,7 @@ export function SpaceDescribeForm({
   const explanationId = useId();
   const build = async () => {
     const text = description.trim();
-    if (!text || building) return;
+    if (!text || building || buildBlockedReason !== null) return;
     setBuilding(true);
     setError(undefined);
     try {
@@ -120,6 +126,12 @@ export function SpaceDescribeForm({
           </Button>
         ))}
       </div>
+      {settings && (
+        // Build is under way: what it starts with can't change any more.
+        <fieldset disabled={building} className="flex min-w-0 flex-col gap-3">
+          {settings}
+        </fieldset>
+      )}
       <div className="flex items-center gap-2">
         {/* A keyboard hint, so touch screens leave it out. */}
         <span className="flex min-w-0 flex-1 items-center gap-1 text-sm text-muted-foreground max-md:invisible pointer-coarse:invisible">
@@ -135,7 +147,8 @@ export function SpaceDescribeForm({
         <Button
           type="button"
           loading={building}
-          disabled={!description.trim()}
+          disabled={!description.trim() || buildBlockedReason !== null}
+          title={buildBlockedReason ?? undefined}
           componentId="spaces.describe.build"
           onClick={() => void build()}
         >

@@ -15,6 +15,11 @@ import { SpaceListPage } from "./SpaceListPage";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
+// New space chooses where its session runs; that form has its own tests.
+vi.mock("@/components/sessionStart/SessionStartFields", () => ({
+  useSessionStart: () => ({ ready: true, create: vi.fn() }),
+  SessionStartFields: () => <div data-testid="session-start-fields" />,
+}));
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   listSpaces: vi.fn(),
