@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -55,6 +56,7 @@ from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
 _DELAY_FILE = os.environ["E2E_USAGE_STORE_DELAY_FILE"]
+_HITS_FILE = os.environ["E2E_USAGE_STORE_HITS_FILE"]
 _SLOW = re.compile(r"\\bFROM agents\\b|\\bomnigent_conversation_metadata\\b", re.IGNORECASE)
 
 
@@ -64,9 +66,12 @@ def _slow_usage_store(conn, cursor, statement, parameters, context, executemany)
         return
     try:
         with open(_DELAY_FILE) as delay:
-            time.sleep(float(delay.read()))
+            seconds = float(delay.read())
     except FileNotFoundError:
-        pass
+        return
+    with open(_HITS_FILE, "a") as hits:
+        hits.write(f"{time.time()}\\n")
+    time.sleep(seconds)
 
 
 from omnigent.cli import main
@@ -80,9 +85,6 @@ _SESSIONS = 3
 # with the bookkeeping on the event loop, an overlapping call waits for all of it.
 _MAX_PROBE_LATENCY_S = 0.5
 _MIN_PROBE_CALLS = 5
-# The replies wait until the posts have returned and the fault is on, so only
-# the turn ends run against the slow database.
-_REPLY_DELAY_S = 2.0
 _TURN_TIMEOUT_S = 120.0
 
 
@@ -121,6 +123,22 @@ def _recorded_tokens(client: httpx.Client, session_id: str) -> int:
     return sum(int(usage.get("total_tokens") or 0) for usage in by_model.values())
 
 
+def _hits_file(delay_file: Path) -> Path:
+    """The file the fault appends each delayed statement's wall-clock time to."""
+    return delay_file.with_name("usage-store-delay-hits")
+
+
+def _release_reply(mock_url: str, gate: str, deadline: float) -> None:
+    """Release one held reply once its request has reached the mock."""
+    while time.monotonic() < deadline:
+        released = httpx.post(f"{mock_url}/gate/release", params={"gate": gate}, timeout=5.0)
+        released.raise_for_status()
+        if released.json()["released"]:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"reply {gate} never reached the mock")
+
+
 @pytest.fixture
 def stack(tmp_path: Path) -> Iterator[tuple[ServerRunner, Path]]:
     """Yield a dedicated server and runner, and the server's delay file."""
@@ -128,7 +146,10 @@ def stack(tmp_path: Path) -> Iterator[tuple[ServerRunner, Path]]:
     with server_runner(
         tmp_path / "stack",
         server_bootstrap=_SLOW_USAGE_STORE_BOOTSTRAP,
-        server_env={"E2E_USAGE_STORE_DELAY_FILE": str(delay_file)},
+        server_env={
+            "E2E_USAGE_STORE_DELAY_FILE": str(delay_file),
+            "E2E_USAGE_STORE_HITS_FILE": str(_hits_file(delay_file)),
+        },
         server_cwd=_REPO,
         health_timeout=120,
     ) as owned:
@@ -152,7 +173,8 @@ def test_turns_ending_while_the_usage_store_is_slow_keep_other_requests_fast(
                 mock_url,
                 [
                     {"text": f"warmed up {index}"},
-                    {"text": f"slow-db reply {index}", "delay": _REPLY_DELAY_S},
+                    # Held until the fault and probe are on, so the turn ends under them.
+                    {"text": f"slow-db reply {index}", "block": True, "gate": f"usage-{index}"},
                 ],
                 key=model,
             )
@@ -192,15 +214,18 @@ def test_turns_ending_while_the_usage_store_is_slow_keep_other_requests_fast(
             staged = delay_file.with_name(delay_file.name + ".tmp")
             staged.write_text(str(_STORE_DELAY_S))
             os.replace(staged, delay_file)
-            started = ResponsivenessProbe.mark()
+            started, started_wall = ResponsivenessProbe.mark(), time.time()
             try:
+                release_by = time.monotonic() + _TURN_TIMEOUT_S
+                for index in range(_SESSIONS):
+                    _release_reply(mock_url, f"usage-{index}", release_by)
                 results = [
                     poll_session_until_terminal(
                         client, session_id=sid, response_id=turns[sid], timeout=_TURN_TIMEOUT_S
                     )
                     for sid in sessions
                 ]
-                ended = ResponsivenessProbe.mark()
+                ended, ended_wall = ResponsivenessProbe.mark(), time.time()
             finally:
                 delay_file.unlink()
             window = health.window(started, ended, label="GET /health while turns end")
@@ -209,6 +234,9 @@ def test_turns_ending_while_the_usage_store_is_slow_keep_other_requests_fast(
         for index, result in enumerate(results):
             assert result["status"] == "completed", (result.get("status"), result.get("error"))
             assert f"slow-db reply {index}" in json.dumps(result["output"]), result["output"]
+        # The fault fired on the turn-end bookkeeping inside the measured window.
+        hits = [float(line) for line in _hits_file(delay_file).read_text().split()]
+        assert sum(started_wall <= hit <= ended_wall for hit in hits) >= _SESSIONS, hits
         tokens_after = {sid: _recorded_tokens(client, sid) for sid in sessions}
         assert all(tokens_after[sid] > tokens_before[sid] for sid in sessions), (
             tokens_before,
