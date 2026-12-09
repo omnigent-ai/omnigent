@@ -706,12 +706,10 @@ class WorkingCopySnapshots:
             state = self._checkouts.get(checkout.top_level)
             if state is None or state.store is None or state.store_record is None:
                 return None
-            # By identity first: a store made again at the same path passes the old record's
-            # check without the snapshot's objects, whoever started the capture making it.
+            # Identity and files in one locked check: a store made again at the same path
+            # passes the old record's file check without the snapshot's objects.
             record = state.store_record
-            usable = self._stores.current(checkout.top_level) is record and (
-                await asyncio.to_thread(record.intact)
-            )
+            usable = await asyncio.to_thread(self._stores.serves, checkout.top_level, record)
             if state.store_record is not record:
                 continue  # a capture replaced it during the check: check the new one instead
             if not usable:

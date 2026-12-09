@@ -314,10 +314,72 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
     assert [file.path for file in recaptured.files] == ["new.txt"]
 
 
-async def test_a_store_check_that_ends_after_a_new_capture_keeps_the_new_snapshot(
-    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+class _HeldCheck:
+    """Holds the first check of ``old``, the store a published snapshot lives in.
+
+    ``before``: before it reads anything. ``between``: before it reads, then again after, before
+    it decides. ``inside``: in its file check.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, old: Any, hold: str) -> None:
+        self.reached, self.resume = threading.Event(), threading.Event()
+        self.decided, self.resume_decision = asyncio.Event(), asyncio.Event()
+        self.locked: bool | None = None
+        self._held = False
+        if hold in {"before", "between"}:
+            real_to_thread = asyncio.to_thread
+
+            async def to_thread(function: Any, /, *args: Any, **kwargs: Any) -> Any:
+                if not self._claim(getattr(function, "__name__", "") in {"intact", "serves"}):
+                    return await real_to_thread(function, *args, **kwargs)
+                await real_to_thread(self._hold)
+                answer = await real_to_thread(function, *args, **kwargs)
+                if hold == "between":
+                    self.decided.set()
+                    await self.resume_decision.wait()
+                return answer
+
+            monkeypatch.setattr(snapshot_capture.asyncio, "to_thread", to_thread)
+        else:
+            real_intact = snapshot_store.SnapshotStore.intact
+            stores = snapshots.working_copy_snapshots()._stores  # type: ignore[union-attr]
+
+            def intact(store: snapshot_store.SnapshotStore) -> bool:
+                if self._claim(store is old):
+                    self.locked = stores._lock.locked()
+                    self._hold()
+                return real_intact(store)
+
+            monkeypatch.setattr(snapshot_store.SnapshotStore, "intact", intact)
+
+    def _claim(self, matches: bool) -> bool:
+        if not matches or self._held:
+            return False
+        self._held = True
+        return True
+
+    def _hold(self) -> None:
+        self.reached.set()
+        self.resume.wait(30)
+
+
+@pytest.mark.parametrize(
+    ("hold", "change"),
+    [
+        ("before", "re-kept"),
+        ("between", "replaced"),
+        ("inside", "re-kept"),
+        ("inside", "replaced"),
+    ],
+)
+async def test_a_slow_store_check_serves_a_snapshot_only_from_the_store_kept_for_it(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold: str, change: str
 ) -> None:
-    """A slow check of a store that was removed meanwhile, while a capture made it again."""
+    """A check of a snapshot's store is held while that store is removed and made again.
+
+    ``re-kept``: the capture making it again has kept the new store but not yet taken it
+    for the checkout. ``replaced``: that capture has published a new snapshot.
+    """
     root = _repository(tmp_path / "repo")
     (root / "new.txt").write_text("new\n")
     assert (await _captured(root)).base.snapshot.commit
@@ -326,29 +388,60 @@ async def test_a_store_check_that_ends_after_a_new_capture_keeps_the_new_snapsho
     repository = await GitRepository.discover(root, Deadline(10))
     assert repository is not None
     old = manager._checkouts[repository.top_level].store_record
-    checking, resume = threading.Event(), threading.Event()
-    real_intact = snapshot_store.SnapshotStore.intact
+    held = _HeldCheck(monkeypatch, old, hold)
+    remade, release = asyncio.Event(), asyncio.Event()
+    real_store_for = snapshot_store.SnapshotStores.store_for
 
-    def intact(store: snapshot_store.SnapshotStore) -> bool:
-        if store is not old:
-            return real_intact(store)
-        checking.set()
-        resume.wait(30)
-        return False  # its files went with it
+    async def kept_not_taken(*args: Any, **kwargs: Any) -> Any:
+        store = await real_store_for(*args, **kwargs)
+        remade.set()
+        await release.wait()
+        return store
 
-    monkeypatch.setattr(snapshot_store.SnapshotStore, "intact", intact)
-    check = asyncio.ensure_future(manager.store_for(repository))
-    try:
-        assert await asyncio.to_thread(checking.wait, 30)
+    async def make_again() -> None:
+        if change == "replaced":
+            assert (await _captured(root)).base.snapshot.commit
+            return
+        monkeypatch.setattr(snapshot_store.SnapshotStores, "store_for", kept_not_taken)
+        # A capture request checks no store, so the held check is the only one running.
+        (await manager.request_capture(repository, root)).close()
+        await asyncio.wait_for(remade.wait(), 30)
+
+    async def remake() -> None:
         await manager._stores.forget(repository.top_level)
-        recaptured = await _captured(root)  # makes the store again and publishes
-        assert recaptured.base.snapshot.commit
-    finally:
-        resume.set()
+        if hold == "between":
+            held.resume.set()  # it reads the removed store's files, then waits to decide
+            await asyncio.wait_for(held.decided.wait(), 30)
+        await make_again()
 
-    assert await asyncio.wait_for(check, 30) is not None
+    check = asyncio.ensure_future(manager.store_for(repository))
+    remaking = None
+    try:
+        assert await asyncio.to_thread(held.reached.wait, 30)
+        if hold == "inside":
+            # The file check holds the stores' lock, so the store can't change under it.
+            assert held.locked is True
+            remaking = asyncio.ensure_future(remake())
+        else:
+            await remake()
+    finally:
+        held.resume.set()
+        held.resume_decision.set()
+    served = await asyncio.wait_for(check, 30)
+    if remaking is not None:
+        assert served is not None  # the store it checked was still kept for it
+        await asyncio.wait_for(remaking, 60)
+
     published = manager.published(repository)
-    assert published is not None and published.commit == recaptured.base.snapshot.commit
+    if change == "re-kept":
+        if hold == "before":
+            assert served is None and published is None  # its commit isn't in the new store
+        assert await manager.store_for(repository) is None
+        release.set()
+        assert (await _captured(root)).base.snapshot.commit
+    else:
+        # The replacement stays published, and the old check checked it in its turn.
+        assert served is not None and published is not None and published.commit
     assert await manager.store_for(repository) is not None
 
 

@@ -427,6 +427,15 @@ class SnapshotStores:
         with self._lock:
             return self._stores.get(top_level)
 
+    def serves(self, top_level: Path, store: SnapshotStore) -> bool:
+        """Whether ``store`` is still the one kept for ``top_level`` and passes its check.
+
+        Both are decided under the lock that keeping, evicting and remaking take, so the files
+        checked can't be those of a store made again at the same path. Run it in a thread.
+        """
+        with self._lock:
+            return self._stores.get(top_level) is store and store.intact()
+
     def path_for(self, top_level: Path) -> Path:
         """A checkout's store, keyed by its discovered top level."""
         key = hashlib.sha256(os.fsencode(str(top_level))).hexdigest()[:24]
