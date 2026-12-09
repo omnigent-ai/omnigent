@@ -94,9 +94,7 @@ export function sortAgentsForDisplay<T extends AvailableAgent>(agents: readonly 
   );
 }
 
-// Headless CLI-subprocess harnesses that should appear in the picker's
-// "Harnesses" group alongside native TUIs and ACP harnesses (user experience
-// groups all "pick a harness" rows together, separate from "pick a composed agent").
+// Headless CLI harnesses that belong in the picker's Harnesses group.
 const HEADLESS_CLI_HARNESSES = new Set(["genie"]);
 
 /**

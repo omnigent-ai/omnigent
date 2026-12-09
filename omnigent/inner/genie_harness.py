@@ -148,8 +148,7 @@ def _materialize_genie_agent_spec(tmpdir: Path) -> Path:
         ),
         "executor": {
             "harness": "genie",
-            # Conservative default; genie will negotiate the actual window
-            # size via its API responses.
+            # Declared size only; genie doesn't report its window to Omnigent.
             "context_window": 200_000,
         },
     }
