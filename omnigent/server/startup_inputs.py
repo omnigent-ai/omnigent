@@ -28,7 +28,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
-from omnigent.server.feature_flags import Feature, factory_may_be_enabled
+from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -79,6 +79,13 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
+
+
+def _feature_enabled(app: Any, feature: Feature) -> bool:
+    flags = getattr(app.state, "feature_flags", None)
+    if flags is None:
+        flags = resolve_feature_flags({})
+    return flags.enabled(feature)
 
 
 def _settled_startup(conv: Conversation) -> str | None:
@@ -776,7 +783,7 @@ class ManagedStartupInputs:
         return [item.id for item in preceding.data], [item.id for item in following.data]
 
     def host_changed(self, app: Any, host_id: str) -> None:
-        if not app.state.feature_flags.enabled(Feature.HOST_SAVED_INPUT_SCAN):
+        if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
             return
         key = (current_workspace_id(), host_id)
         connection = self.hosts.get(host_id)
@@ -795,7 +802,7 @@ class ManagedStartupInputs:
             after = None
             delay = 0.25
             while self.hosts.get(host_id) is connection:
-                if not app.state.feature_flags.enabled(Feature.HOST_SAVED_INPUT_SCAN):
+                if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
                 busy = False
                 try:
@@ -830,7 +837,7 @@ class ManagedStartupInputs:
         tunnels = app.state.tunnel_registry
         connection = tunnels.get(runner_id)
         existing = self._runner_workers.get(key)
-        if not app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY):
+        if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
             if existing is not None:
                 existing[1].cancel()
             return
@@ -845,8 +852,8 @@ class ManagedStartupInputs:
             after = None
             idle_delay = 0.25
             scan_busy = False
-            while tunnels.get(runner_id) is connection and app.state.feature_flags.enabled(
-                Feature.SAVED_MESSAGE_DELIVERY
+            while tunnels.get(runner_id) is connection and _feature_enabled(
+                app, Feature.SAVED_MESSAGE_DELIVERY
             ):
                 try:
                     conversations = await asyncio.to_thread(
@@ -979,9 +986,7 @@ class ManagedStartupInputs:
                                 await asyncio.wait_for(
                                     wake.wait(),
                                     timeout=0.25
-                                    if app.state.feature_flags.enabled(
-                                        Feature.SAVED_MESSAGE_DELIVERY
-                                    )
+                                    if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
                                     else 5.0,
                                 )
                             continue

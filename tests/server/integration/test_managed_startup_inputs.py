@@ -2359,6 +2359,45 @@ async def test_saved_input_scans_obey_live_load_gates(
         await inputs.shutdown()
 
 
+async def test_host_scan_resumes_saved_input_on_next_event_after_enable(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live switch flip must recover inputs saved while the host scan was disabled."""
+    from tests._helpers.statements import recorded_statements
+
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "-host_saved_input_scan"}
+    )
+    session_id = await _create(env)
+    _bind(env, session_id)
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.host_id is not None
+    env.conv_store.set_runner_id(session_id, uuid4().hex)
+    _connect_host(env, conv.host_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    try:
+        with recorded_statements(
+            engines=[env.conv_store._engine, env.conv_store._conv_engine]
+        ) as statements:
+            startup.host_changed(env.app, conv.host_id)
+            await asyncio.sleep(0)
+        assert statements == []
+        assert not startup._workers
+        assert len(env.conv_store.list_pending_inputs(session_id)) == 1
+        env.app.state.feature_flags = resolve_feature_flags({})
+        startup.host_changed(env.app, conv.host_id)
+        await poll_until_async(
+            lambda: not env.conv_store.list_pending_inputs(session_id), timeout_s=5
+        )
+        assert len([event for event in forwarded if event.get("type") == "message"]) == 1
+    finally:
+        await startup.shutdown()
+        await runner.aclose()
+
+
 @pytest.mark.parametrize("receipt", ["settled", "expired"])
 async def test_cancelled_receipt_wait_uses_a_five_second_off_budget(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, receipt: str
