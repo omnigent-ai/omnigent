@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { createWindowDrafts } from "@/pullRequestReviews/reviewDraftStorage";
 import { draftOwner, SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
+import { randomUUID } from "@/lib/randomUUID";
 
 const schema = z.object({
   body: z.string(),
+  revision: z.string().optional(),
   edits: z.record(z.string(), z.string()).default({}),
   selection: z
     .object({
@@ -16,6 +18,12 @@ const schema = z.object({
 });
 export type ProjectFileDraft = z.infer<typeof schema>;
 const drafts = createWindowDrafts({ namespace: "project-file-comments", schema });
+// Keep the current window's revisions usable when sessionStorage refuses a write.
+const memoryDrafts = new Map<string, ProjectFileDraft | null>();
+const acknowledgements = new Map<
+  string,
+  Set<(revision: string | undefined, draft: ProjectFileDraft) => boolean>
+>();
 
 function key(projectId: string, fileId: string, owner: string) {
   return JSON.stringify([owner, projectId, fileId]);
@@ -27,9 +35,9 @@ export function readProjectFileDraft(
   owner = draftOwner(),
 ): ProjectFileDraft | null {
   if (owner === SIGNED_OUT_DRAFT_OWNER) return null;
-  return (
-    drafts.loadAll().find((draft) => draft.key === key(projectId, fileId, owner))?.value ?? null
-  );
+  const id = key(projectId, fileId, owner);
+  if (memoryDrafts.has(id)) return memoryDrafts.get(id) ?? null;
+  return drafts.loadAll().find((draft) => draft.key === id)?.value ?? null;
 }
 
 export function saveProjectFileDraft(
@@ -38,7 +46,11 @@ export function saveProjectFileDraft(
   value: ProjectFileDraft | null,
   owner = draftOwner(),
 ) {
-  if (owner !== SIGNED_OUT_DRAFT_OWNER) drafts.save(key(projectId, fileId, owner), value);
+  if (owner === SIGNED_OUT_DRAFT_OWNER) return;
+  const id = key(projectId, fileId, owner);
+  const outcome = drafts.save(id, value);
+  if (outcome !== "saved") memoryDrafts.set(id, value);
+  else memoryDrafts.delete(id);
 }
 
 /** Update one unsent form without erasing another form on the same document. */
@@ -47,14 +59,21 @@ export function updateProjectFileDraft(
   fileId: string,
   value: Partial<ProjectFileDraft> | ((current: ProjectFileDraft) => Partial<ProjectFileDraft>),
   owner = draftOwner(),
+  fallback?: ProjectFileDraft | null,
 ) {
   const current: ProjectFileDraft = {
     body: "",
     selection: null,
     edits: {},
-    ...readProjectFileDraft(projectId, fileId, owner),
+    ...(readProjectFileDraft(projectId, fileId, owner) ?? fallback),
   };
   const next = { ...current, ...(typeof value === "function" ? value(current) : value) };
+  if (
+    next.body !== current.body ||
+    JSON.stringify(next.selection) !== JSON.stringify(current.selection)
+  ) {
+    next.revision = randomUUID();
+  }
   saveProjectFileDraft(
     projectId,
     fileId,
@@ -62,4 +81,51 @@ export function updateProjectFileDraft(
     owner,
   );
   return next;
+}
+
+/** A reopened viewer can acknowledge its unchanged submitted form without clearing a newer one. */
+export function subscribeProjectFileDraftAcknowledgement(
+  projectId: string,
+  fileId: string,
+  owner: string,
+  listener: (revision: string | undefined, draft: ProjectFileDraft) => boolean,
+) {
+  const id = key(projectId, fileId, owner);
+  const listeners = acknowledgements.get(id) ?? new Set();
+  acknowledgements.set(id, listeners);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size) acknowledgements.delete(id);
+  };
+}
+
+export function acknowledgeProjectFileDraft(
+  projectId: string,
+  fileId: string,
+  owner: string,
+  revision: string | undefined,
+  body: string,
+) {
+  let cleared = false;
+  if (owner === SIGNED_OUT_DRAFT_OWNER) {
+    for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
+      cleared = listener(revision, { body: "", selection: null, edits: {} }) || cleared;
+    return cleared;
+  }
+  const next = updateProjectFileDraft(
+    projectId,
+    fileId,
+    (current) => {
+      if (current.revision !== revision || current.body.trim() !== body) return {};
+      cleared = true;
+      return { body: "", selection: null };
+    },
+    owner,
+  );
+  if (cleared) {
+    for (const listener of acknowledgements.get(key(projectId, fileId, owner)) ?? [])
+      listener(revision, next);
+  }
+  return cleared;
 }

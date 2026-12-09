@@ -768,7 +768,11 @@ function CodeViewerBody({
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
   const showMonaco =
     viewMode !== "preview" &&
-    !(projectFile && viewMode === "source" && !markdownSourceFallback) &&
+    !(
+      projectFile &&
+      viewMode === "source" &&
+      (!markdownSourceFallback || (!canEdit && !preserveProjectEditor))
+    ) &&
     (markdownSourceFallback || lang !== "markdown");
   // HTML, markdown, and notebook previews render through their own surfaces and
   // never read the Shiki tokens, so skipping them avoids a wasted full-file pass.

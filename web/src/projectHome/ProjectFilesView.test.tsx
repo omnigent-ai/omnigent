@@ -129,10 +129,11 @@ function show(
   client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   }),
+  initialEntries = ["/"],
 ) {
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={initialEntries}>
         <SidebarDataProvider identityReady={false}>{ui}</SidebarDataProvider>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -172,6 +173,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -1008,9 +1010,15 @@ describe("Factory files", () => {
     expect(screen.queryByRole("link", { name: "Ticket" })).toBeNull();
   });
 
-  it.each([false, true, "panel"] as const)(
+  it.each([false, true, "panel", "closed", "body", "unchanged", "storage", "insecure"] as const)(
     "keeps a newly selected range while the previous comment post finishes (reopen=%s)",
     async (reopen) => {
+      if (reopen === "insecure")
+        vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
+      if (reopen === "storage")
+        vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+          throw new DOMException("Storage refused", "SecurityError");
+        });
       let finish!: (response: Response) => void;
       const pending = new Promise<Response>((resolve) => {
         finish = resolve;
@@ -1070,6 +1078,35 @@ describe("Factory files", () => {
       selectRange(0, 2);
       fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
       fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+      if (reopen === "storage" || reopen === "insecure") {
+        saved = { ...comment, body: "First", start_index: 0, end_index: 2, anchor_content: "Re" };
+        await act(async () => {
+          finish(json(saved));
+        });
+        expect(screen.getByLabelText("File comment")).toHaveValue("");
+        return;
+      }
+      if (reopen === "closed") {
+        cleanup();
+        saved = { ...comment, body: "First", start_index: 0, end_index: 2, anchor_content: "Re" };
+        await act(async () => {
+          finish(json(saved));
+        });
+        show(
+          <ProjectFileViewer
+            projectId="project"
+            fileId="file"
+            level={LEVEL_EDIT}
+            onClose={() => {}}
+            onDeleted={() => {}}
+          />,
+          client,
+        );
+        expect(await screen.findByText("First", { selector: "p" })).toBeInTheDocument();
+        expect(screen.getByLabelText("File comment")).toHaveValue("");
+        expect(screen.queryByText(/Comment on selected range/)).toBeNull();
+        return;
+      }
       if (reopen === "panel") {
         fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
         saved = { ...comment, body: "First", start_index: 0, end_index: 2, anchor_content: "Re" };
@@ -1079,6 +1116,40 @@ describe("Factory files", () => {
         fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
         expect(screen.getByLabelText("File comment")).toHaveValue("");
         selectRange(3, 6);
+        expect(screen.getByLabelText("File comment")).toHaveValue("");
+        return;
+      }
+      if (reopen === "body") {
+        fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+        fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+        fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
+        saved = { ...comment, body: "First", start_index: 0, end_index: 2, anchor_content: "Re" };
+        await act(async () => {
+          finish(json(saved));
+        });
+        expect(screen.getByLabelText("File comment")).toHaveValue("Second");
+        expect(screen.getByText(/Comment on selected range \(0–2\)/)).toBeInTheDocument();
+        return;
+      }
+      if (reopen === "unchanged") {
+        cleanup();
+        show(
+          <ProjectFileViewer
+            projectId="project"
+            fileId="file"
+            level={LEVEL_EDIT}
+            onClose={() => {}}
+            onDeleted={() => {}}
+          />,
+          client,
+        );
+        await screen.findByText("Release checklist before publishing");
+        expect(screen.getByLabelText("File comment")).toHaveValue("First");
+        saved = { ...comment, body: "First", start_index: 0, end_index: 2, anchor_content: "Re" };
+        await act(async () => {
+          finish(json(saved));
+        });
+        expect(await screen.findByText("First", { selector: "p" })).toBeInTheDocument();
         expect(screen.getByLabelText("File comment")).toHaveValue("");
         return;
       }
@@ -1565,6 +1636,106 @@ describe("Factory files", () => {
   );
 
   it.each([
+    ["csv", "text/csv", ",", LEVEL_READ],
+    ["tsv", "text/tab-separated-values", "\t", LEVEL_READ],
+    ["csv", "text/csv", ",", LEVEL_EDIT],
+    ["tsv", "text/tab-separated-values", "\t", LEVEL_EDIT],
+  ])(
+    "reveals a %s comment's source from its link and from Preview (%s, %s, level=%s)",
+    async (extension, mime, separator, level) => {
+      const content = `name${separator}city\nRiley${separator}Oslo`;
+      const anchored = { ...comment, start_index: 10, end_index: 15, anchor_content: "Riley" };
+      const second = {
+        ...anchored,
+        id: "second",
+        body: "Check the header",
+        start_index: 0,
+        end_index: 4,
+        anchor_content: "name",
+      };
+      let nextLink!: () => void;
+      function LinkNavigation() {
+        const navigate = useNavigate();
+        useLayoutEffect(() => {
+          nextLink = () => navigate("/?comment=second");
+        }, [navigate]);
+        return null;
+      }
+      serve((path) => {
+        if (path === `${base}/files/file`)
+          return json({ ...file, filename: `people.${extension}`, content_type: mime });
+        if (path.endsWith("/content"))
+          return new Response(content, { headers: { "Content-Type": mime } });
+        if (path.endsWith("/comments")) return json(page([anchored, second]));
+        return undefined;
+      });
+      show(
+        <>
+          <LinkNavigation />
+          <ProjectFileViewer
+            projectId="project"
+            fileId="file"
+            level={level}
+            onClose={() => {}}
+            onDeleted={() => {}}
+          />
+        </>,
+        undefined,
+        ["/?comment=comment"],
+      );
+      await screen.findByText("Review this");
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "View mode: Source" })).toBeInTheDocument(),
+      );
+      expect(screen.queryByRole("table")).toBeNull();
+      expect(screen.getByRole("dialog").querySelector('[data-line="2"]')).toHaveTextContent(
+        "Riley",
+      );
+      expect(
+        screen.getByRole("dialog").querySelector('[data-line="2"] .bg-yellow-400\\/25'),
+      ).not.toBeNull();
+      fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Preview" }));
+      expect(await screen.findByRole("table")).toBeInTheDocument();
+      fireEvent.click(screen.getByText("Review this"));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "View mode: Source" })).toBeInTheDocument(),
+      );
+      expect(screen.queryByRole("table")).toBeNull();
+      expect(screen.getByRole("dialog").querySelector('[data-line="2"]')).toHaveTextContent(
+        "Riley",
+      );
+      fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Preview" }));
+      expect(await screen.findByRole("table")).toBeInTheDocument();
+      act(() => nextLink());
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "View mode: Source" })).toBeInTheDocument(),
+      );
+      expect(
+        screen.getByRole("dialog").querySelector('[data-line="1"] .bg-yellow-400\\/25'),
+      ).not.toBeNull();
+      if (level === LEVEL_EDIT) {
+        fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
+          button: 0,
+          ctrlKey: false,
+        });
+        fireEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+        await waitFor(() =>
+          expect(screen.getByRole("button", { name: "View mode: Edit" })).toBeInTheDocument(),
+        );
+        expect(screen.queryByRole("table")).toBeNull();
+      }
+    },
+  );
+
+  it.each([
     ["![Remote preview](https://images.example.test/preview.png)", "notes.md", "text/markdown"],
     [
       '<img src="https://images.example.test/preview.png" alt="Remote preview">',
@@ -1574,6 +1745,8 @@ describe("Factory files", () => {
     ["![Relative preview](diagrams/example.png)", "notes.md", "text/markdown"],
     ["![Remote preview](https://images.example.test/preview.png)", "NOTES.MD", "text/plain"],
     ["![Relative preview](diagrams/example.png)", "notes.markdown", "text/plain"],
+    ["Large preview", "large.md", "text/markdown"],
+    ["Small preview", "small.md", "text/markdown"],
   ])(
     "keeps uploaded Markdown readable without remote image sources: %s (%s, %s)",
     async (image, filename, content_type) => {
@@ -1581,10 +1754,17 @@ describe("Factory files", () => {
       vi.stubGlobal("fetch", fetchRequest);
       serve((path) => {
         if (path === `${base}/files/file`) return json({ ...file, filename, content_type });
+        if (["large.md", "small.md"].includes(filename) && path.endsWith("/comments"))
+          return json(
+            page([{ ...comment, start_index: 2, end_index: 14, anchor_content: "Shared notes" }]),
+          );
         if (path.endsWith("/content"))
-          return new Response(`# Shared notes\n\nKeep this text.\n\n${image}`, {
-            headers: { "Content-Type": content_type },
-          });
+          return new Response(
+            `# Shared notes\n\nKeep this text.\n\n${image}${filename === "large.md" ? " Plain paragraph.".repeat(18000) : ""}`,
+            {
+              headers: { "Content-Type": content_type },
+            },
+          );
         return undefined;
       });
       show(
@@ -1596,8 +1776,11 @@ describe("Factory files", () => {
           onDeleted={() => {}}
         />,
       );
-      expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
-      expect(screen.getByText("Keep this text.")).toBeInTheDocument();
+      if (filename === "large.md") await screen.findByRole("button", { name: /View mode:/ });
+      else {
+        expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+        expect(screen.getByText("Keep this text.")).toBeInTheDocument();
+      }
       expect(
         document.querySelector('img[src^="https:"], img[src^="http:"], img[srcset]'),
       ).toBeNull();
@@ -1616,13 +1799,42 @@ describe("Factory files", () => {
       else expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();
       fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
       expect(screen.queryByRole("heading", { name: "Shared notes" })).toBeNull();
-      expect(screen.getByText(/# Shared notes/)).toBeInTheDocument();
+      if (filename === "large.md") {
+        await waitFor(() =>
+          expect(screen.getByRole("dialog").querySelector('[data-line="1"]')).toHaveTextContent(
+            "# Shared notes",
+          ),
+        );
+        expect(
+          screen.getByRole("dialog").querySelector('[contenteditable="true"], textarea.inputarea'),
+        ).toBeNull();
+      } else expect(screen.getByText(/# Shared notes/)).toBeInTheDocument();
       fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
         button: 0,
         ctrlKey: false,
       });
       fireEvent.click(screen.getByRole("menuitem", { name: "Preview" }));
-      expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+      if (filename !== "large.md") {
+        expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+        if (filename === "small.md") {
+          fireEvent.click(await screen.findByText("Review this"));
+          await waitFor(() =>
+            expect(
+              screen
+                .getByRole("dialog")
+                .querySelector('.tiptap .md-comment-active[data-comment-id="comment"]'),
+            ).toHaveTextContent("Shared notes"),
+          );
+        }
+      } else {
+        fireEvent.click(await screen.findByText("Review this"));
+        await waitFor(() =>
+          expect(screen.getByRole("button", { name: "View mode: Source" })).toBeInTheDocument(),
+        );
+        expect(screen.getByRole("dialog").querySelector('[data-line="1"]')).toHaveTextContent(
+          "# Shared notes",
+        );
+      }
     },
   );
 

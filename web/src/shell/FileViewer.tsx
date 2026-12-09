@@ -1,7 +1,10 @@
 import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import {
   readProjectFileDraft,
   updateProjectFileDraft,
+  acknowledgeProjectFileDraft,
+  subscribeProjectFileDraftAcknowledgement,
   type ProjectFileDraft,
 } from "@/projectHome/projectFileDrafts";
 import { anchorStartIn } from "./commentAnchoring";
@@ -668,11 +671,15 @@ function FileViewerBody({
       patch: Partial<ProjectFileDraft> | ((current: ProjectFileDraft) => Partial<ProjectFileDraft>),
     ) => {
       if (!project) return;
-      updateProjectFileDraft(project.projectId, project.file.id, patch, project.owner);
-      setSavedDraft((current) => {
-        const latest: ProjectFileDraft = { body: "", selection: null, edits: {}, ...current };
-        return { ...latest, ...(typeof patch === "function" ? patch(latest) : patch) };
-      });
+      const next = updateProjectFileDraft(
+        project.projectId,
+        project.file.id,
+        patch,
+        project.owner,
+        savedDraftRef.current,
+      );
+      savedDraftRef.current = next;
+      setSavedDraft(next);
     },
     [project],
   );
@@ -698,14 +705,28 @@ function FileViewerBody({
   // Tracks the in-progress comment textarea body. Used by MarkdownCommentPlugin
   // to decide whether to preserve the pending mark when the user clicks away.
   const pendingBodyRef = useRef(savedDraft?.body ?? "");
-  // A completion from a closed viewer cannot clear forms in its replacement.
-  const draftGeneration = useRef(0);
-  useEffect(
-    () => () => {
-      draftGeneration.current += 1;
-    },
-    [],
-  );
+  const savedDraftRef = useRef(savedDraft);
+  savedDraftRef.current = savedDraft;
+  useEffect(() => {
+    if (!project) return;
+    return subscribeProjectFileDraftAcknowledgement(
+      project.projectId,
+      project.file.id,
+      project.owner,
+      (revision, next) => {
+        if (savedDraftRef.current?.revision !== revision) return false;
+        const acknowledged =
+          project.owner === SIGNED_OUT_DRAFT_OWNER
+            ? { ...next, edits: savedDraftRef.current?.edits ?? {} }
+            : next;
+        pendingBodyRef.current = "";
+        savedDraftRef.current = acknowledged;
+        setSavedDraft(acknowledged);
+        setActiveSelection(null);
+        return true;
+      },
+    );
+  }, [project]);
   const selectionRef = useRef(activeSelection);
   selectionRef.current = activeSelection;
   const [isEditorDirty, setIsEditorDirty] = useState(false);
@@ -1105,6 +1126,11 @@ function FileViewerBody({
     linkedCommentAppliedRef.current = true;
     commentsInitializedRef.current = true;
     setCommentsOpen(true);
+    if (project) {
+      setDeepLinkBiasPath(path);
+      if (detectLang(path) === "markdown")
+        setLargeMarkdownMode({ conversationId, path, mode: "source" });
+    }
     handleSetActiveSelection({
       start_index: comment.start_index,
       end_index: comment.end_index,
@@ -1118,6 +1144,8 @@ function FileViewerBody({
     commentsQuery.projectPaging,
     commentsQuery.error,
     linkedCommentId,
+    conversationId,
+    path,
     project,
     fileQuery.data,
     handleSetActiveSelection,
@@ -1406,7 +1434,9 @@ function FileViewerBody({
   // Citations preserve diff mode; previewable files need source to expose line numbers.
   const viewMode: "editor" | "preview" | "source" | "diff" =
     project && !isPdf && !isImage && !isVideo && !markdownSourceFallback
-      ? previewableViewMode
+      ? isPreviewable && previewableViewMode !== "editor"
+        ? fileViewMode
+        : previewableViewMode
       : effectiveDiffActive && isDiffAvailable
         ? "diff"
         : isSpreadsheet
@@ -1581,15 +1611,21 @@ function FileViewerBody({
   // measurement hides the toggle, so it never flickers off before layout.
   const splitToggleAvailable =
     contentWidth === null || contentWidth === 0 || contentWidth >= MONACO_SPLIT_BREAKPOINT;
+  const preserveProjectCommentSelection =
+    projectDocument && viewMode === "editor" && deepLinkBiasPath === path;
   useEffect(() => {
     if (viewMode !== "editor") handleDirtyChange(false);
     // Skip on mount — only clear when the user actively switches modes.
     // Clearing on mount would race with the linked-comment effect.
-    if (viewModeInitializedRef.current && (viewMode === "editor" || viewMode === "preview")) {
+    if (
+      viewModeInitializedRef.current &&
+      (viewMode === "editor" || viewMode === "preview") &&
+      !preserveProjectCommentSelection
+    ) {
       setActiveSelection(null);
     }
     viewModeInitializedRef.current = true;
-  }, [viewMode, handleDirtyChange]);
+  }, [viewMode, handleDirtyChange, preserveProjectCommentSelection]);
 
   // Sync diff state to URL. Skip when already in sync to avoid clobbering ?file=
   // that AppShell writes (React Router v7 BrowserRouter defers via startTransition,
@@ -1752,10 +1788,12 @@ function FileViewerBody({
       ),
       largeMarkdown
         ? modeOption(
-            "md-edit",
-            "Edit",
-            "Edit Markdown source (too large for the rich text editor)",
-            editIcon,
+            project && !canEdit ? "md-source" : "md-edit",
+            project && !canEdit ? "Source" : "Edit",
+            project && !canEdit
+              ? "Raw Markdown source"
+              : "Edit Markdown source (too large for the rich text editor)",
+            project && !canEdit ? <CodeIcon className="size-4" /> : editIcon,
             "source",
           )
         : modeOption("md-edit", "Edit", "Rich text editor", editIcon, "editor"),
@@ -2638,7 +2676,9 @@ function FileViewerBody({
                     return Promise.resolve(false);
                   const selection = viewerSelection;
                   if ((selection?.anchor_content.length ?? 0) > 2000) return Promise.resolve(false);
-                  const generation = draftGeneration.current;
+                  const submittedRevision =
+                    readProjectFileDraft(project.projectId, project.file.id, project.owner)
+                      ?.revision ?? savedDraftRef.current?.revision;
                   return addComment
                     .mutateAsync({
                       path,
@@ -2649,16 +2689,13 @@ function FileViewerBody({
                     })
                     .then(
                       () => {
-                        if (draftGeneration.current !== generation) return true;
-                        if (
-                          pendingBodyRef.current.trim() === body &&
-                          selectionRef.current === selection
-                        ) {
-                          pendingBodyRef.current = "";
-                          persistDraft("");
-                        }
-                        setActiveSelection((current) => (current === selection ? null : current));
-                        return true;
+                        return acknowledgeProjectFileDraft(
+                          project.projectId,
+                          project.file.id,
+                          project.owner,
+                          submittedRevision,
+                          body,
+                        );
                       },
                       () => false,
                     );
@@ -2685,10 +2722,13 @@ function FileViewerBody({
               }}
               onClickComment={(comment) => {
                 if (unanchoredIds.has(comment.id)) return;
-                if (project && detectLang(path) === "markdown") setPreviewableViewMode("editor");
+                if (project && detectLang(path) === "markdown") {
+                  setPreviewableViewMode("editor");
+                  setLargeMarkdownMode({ conversationId, path, mode: "source" });
+                }
                 // A data table or chart can't show comment anchors, so picking a comment
                 // opens Source as a ?comment= link does; the toggle still reaches the preview.
-                if (previewHidesComments(path)) setDeepLinkBiasPath(path);
+                if (project || previewHidesComments(path)) setDeepLinkBiasPath(path);
                 handleSetActiveSelection({
                   start_index: comment.start_index,
                   end_index: comment.end_index,

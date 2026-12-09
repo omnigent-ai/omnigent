@@ -1,4 +1,7 @@
+// Guards file rendering, source routing, comment context and permission-safe editor lifetimes.
 import { readFileSync } from "node:fs";
+import { ProjectFileScopeContext, projectFileScopeId } from "@/projectHome/projectFileViewerScope";
+import type { ProjectFile } from "@/lib/factoryApi";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { useFileContent } from "@/hooks/useFileContent";
@@ -140,6 +143,7 @@ const MINIMAL_NB = JSON.stringify({
 });
 
 interface ViewerOptions {
+  preserveProjectEditor?: boolean;
   conversationId?: string;
   viewMode?: "editor" | "preview" | "source" | "diff";
   truncated?: boolean;
@@ -171,6 +175,7 @@ function renderViewer(
 function viewerElement(content: string, panelOpen: boolean, path: string, opts: ViewerOptions) {
   return (
     <CodeViewer
+      preserveProjectEditor={opts.preserveProjectEditor}
       markdownSourceFallback={opts.markdownSourceFallback ?? false}
       position={opts.position}
       conversationId={opts.conversationId ?? "conv_1"}
@@ -193,6 +198,31 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
 }
 
 describe("Cmd+F on a rendered preview", () => {
+  // Losing edit permission must not unmount the only copy of a dirty project buffer.
+  it("keeps dirty project source mounted when edit access is revoked", async () => {
+    const commonScope = {
+      projectId: "project",
+      file: { id: "file", filename: "large.md", content_type: "text/markdown" } as ProjectFile,
+      owner: "owner",
+      onReadDenied: () => {},
+      onReadRefusal: () => {},
+    };
+    const scopes = { 1: { ...commonScope, level: 1 }, 2: { ...commonScope, level: 2 } };
+    const scene = (level: 1 | 2) => (
+      <ProjectFileScopeContext.Provider value={scopes[level]}>
+        {viewerElement("# Saved baseline", true, "large.md", {
+          conversationId: projectFileScopeId("project", "file"),
+          viewMode: "source",
+          markdownSourceFallback: true,
+          preserveProjectEditor: true,
+        })}
+      </ProjectFileScopeContext.Provider>
+    );
+    const { rerender } = render(scene(2));
+    const editor = await screen.findByTestId("monaco-editor-stub");
+    rerender(scene(1));
+    expect(screen.getByTestId("monaco-editor-stub")).toBe(editor);
+  });
   it.each([
     ["the viewer is where the user is working", true],
     ["the user is working in the chat beside it", false],
