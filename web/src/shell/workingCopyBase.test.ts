@@ -76,23 +76,20 @@ describe("workingCopyBaseMenu", () => {
     {
       id: "compare-automatic",
       label: "Automatic",
-      name: "Automatic",
       checked: false,
       unavailableReason: null,
       run: () => {},
     },
     {
       id: "compare-branch-point",
-      label: "All Branch Changes",
-      name: "All branch changes",
+      label: "All branch changes",
       checked: true,
       unavailableReason: null,
       run: () => {},
     },
     {
       id: "refresh-changes",
-      label: "Refresh Changes",
-      name: "Refresh changes",
+      label: "Refresh changes",
       unavailableReason: null,
       run: () => {},
     },
@@ -110,7 +107,7 @@ describe("workingCopyBaseMenu", () => {
         { id: "compare-automatic", checked: false },
         { id: "compare-branch-point", checked: true },
       ],
-      actions: [{ id: "refresh-changes", label: "Refresh Changes" }],
+      actions: [{ id: "refresh-changes", label: "Refresh changes" }],
     });
   });
 

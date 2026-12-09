@@ -14,15 +14,32 @@ import {
   SPACE_CONTENT_SECURITY_POLICY,
   SpaceFrame,
   buildSpaceFrameDocument,
+  buildSpaceHostDocument,
+  currentSpaceTheme,
   selectionPopupPosition,
+  watchSpaceTheme,
 } from "./SpaceFrame";
 import type { Space, SpaceContent } from "../api/spaceApi";
-import { SPACE_CONNECT_MESSAGE_TYPE, SPACE_HELLO_MESSAGE_TYPE } from "../sdk/spaceProtocol";
-import { setOmnigentHostConfig, type SpaceFrameHostProps } from "@/lib/host";
+import {
+  SPACE_CONNECT_MESSAGE_TYPE,
+  SPACE_HELLO_MESSAGE_TYPE,
+  SPACE_LEAVING_MESSAGE_TYPE,
+  SPACE_LIMITS,
+  SPACE_REPORT_MESSAGE_TYPE,
+} from "../sdk/spaceProtocol";
+import * as spaceApi from "../api/spaceApi";
+import { FRAME_ERROR_THROTTLE_MS } from "./spaceFrameErrors";
+import {
+  setEmbedRoot,
+  setEmbedScopeRoot,
+  setOmnigentHostConfig,
+  type SpaceFrameHostProps,
+} from "@/lib/host";
+import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { SPACES_INFO } from "../ui/testUtils";
-import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
+import { resetSpaceRailRequests, spaceCount, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { forgetSpaceSessionStarts, setSpaceSessionStarting } from "./spaceSession";
 import {
   SPACE_CACHED_READS_MAX_BYTES,
@@ -35,6 +52,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import * as sessionsApi from "@/lib/sessionsApi";
+
+vi.mock("../api/spaceApi", async (importActual) => ({
+  ...(await importActual<typeof spaceApi>()),
+  reportSpaceFrameError: vi.fn(() => Promise.resolve()),
+}));
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
@@ -103,11 +125,11 @@ function renderFrame(info: ServerInfo | "loading" = "loading") {
   return { ...view, frame };
 }
 
-/** The frame ID and nonce the bootstrap script in the frame's document carries. */
+/** The frame ID and nonce the app's host document for the space carries. */
 function mountOf(frame: HTMLIFrameElement): { frameId: string; nonce: string } {
   const srcDoc = frame.getAttribute("srcdoc") ?? "";
-  const frameId = /"frameId":"([^"]+)"/.exec(srcDoc)?.[1] ?? "";
-  const nonce = /"nonce":"([^"]+)"/.exec(srcDoc)?.[1] ?? "";
+  const frameId = /data-frame-id="([^"]+)"/.exec(srcDoc)?.[1] ?? "";
+  const nonce = /data-nonce="([^"]+)"/.exec(srcDoc)?.[1] ?? "";
   return { frameId, nonce };
 }
 
@@ -127,7 +149,102 @@ afterEach(() => {
   resetSpaceRailRequests();
 });
 
+describe("buildSpaceHostDocument", () => {
+  it("embeds the space document in a sandboxed frame under a frame-src policy", () => {
+    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
+
+    expect(hostDocument).toContain(`content="frame-src 'none'"`);
+    expect(hostDocument).toContain('data-frame-id="frame-1"');
+    expect(hostDocument).toContain('data-nonce="n-1"');
+    expect(hostDocument).toContain('sandbox="allow-scripts"');
+    expect(hostDocument).toContain('title="Space content"');
+    expect(hostDocument).toContain('srcdoc="&lt;p&gt;Hi&lt;/p&gt;"');
+  });
+
+  /** Runs the host document's relay with stub windows and returns the handles the tests drive. */
+  function runRelay() {
+    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
+    const relayScript = /<script>([\s\S]*?)<\/script>/.exec(hostDocument)?.[1] ?? "";
+    const spaceLoadListeners: (() => void)[] = [];
+    const spaceWindow = { postMessage: vi.fn() };
+    const space = {
+      contentWindow: spaceWindow,
+      addEventListener: (type: string, listener: () => void) => {
+        if (type === "load") spaceLoadListeners.push(listener);
+      },
+    };
+    const parentWindow = { postMessage: vi.fn() };
+    const attributes: Record<string, string> = { "data-frame-id": "frame-1", "data-nonce": "n-1" };
+    const fakeDocument = {
+      getElementById: (id: string) => (id === "space" ? space : null),
+      body: { getAttribute: (name: string) => attributes[name] ?? null },
+    };
+    const messageListeners: ((event: unknown) => void)[] = [];
+    const fakeWindow = {
+      parent: parentWindow,
+      addEventListener: (type: string, listener: (event: unknown) => void) => {
+        if (type === "message") messageListeners.push(listener);
+      },
+    };
+    const run = new Function("window", "document", relayScript) as (
+      window: unknown,
+      document: unknown,
+    ) => void;
+    run(fakeWindow, fakeDocument);
+    const deliver = (event: unknown) => messageListeners.forEach((listener) => listener(event));
+    return { spaceLoadListeners, spaceWindow, parentWindow, deliver };
+  }
+
+  it("reports a second load of the space frame as leaving, and nothing on the first", () => {
+    const { spaceLoadListeners, parentWindow } = runRelay();
+
+    spaceLoadListeners.forEach((listener) => listener());
+    expect(parentWindow.postMessage).not.toHaveBeenCalled();
+
+    spaceLoadListeners.forEach((listener) => listener());
+    expect(parentWindow.postMessage).toHaveBeenCalledTimes(1);
+    expect(parentWindow.postMessage).toHaveBeenCalledWith(
+      { type: SPACE_LEAVING_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" },
+      "*",
+    );
+  });
+
+  it("forwards the app's messages and their ports to the space, and the space's to the app", () => {
+    const { spaceWindow, parentWindow, deliver } = runRelay();
+    const transferredPort = { name: "port2" };
+    const connectMessage = { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" };
+
+    deliver({ source: parentWindow, data: connectMessage, ports: [transferredPort] });
+    expect(spaceWindow.postMessage).toHaveBeenCalledWith(connectMessage, "*", [transferredPort]);
+
+    const helloMessage = { type: SPACE_HELLO_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" };
+    deliver({ source: spaceWindow, data: helloMessage, ports: [] });
+    expect(parentWindow.postMessage).toHaveBeenCalledWith(helloMessage, "*");
+  });
+
+  it("ignores messages from any window other than the app and the space frame", () => {
+    const { spaceWindow, parentWindow, deliver } = runRelay();
+    const unrelated = { postMessage: vi.fn() };
+
+    deliver({ source: unrelated, data: { type: SPACE_CONNECT_MESSAGE_TYPE }, ports: [{}] });
+    deliver({ source: unrelated, data: { type: SPACE_HELLO_MESSAGE_TYPE }, ports: [] });
+
+    expect(spaceWindow.postMessage).not.toHaveBeenCalled();
+    expect(parentWindow.postMessage).not.toHaveBeenCalled();
+  });
+});
+
 describe("buildSpaceFrameDocument", () => {
+  it("puts the design kit and an empty theme style before the bootstrap and the page", () => {
+    const document = buildSpaceFrameDocument(CONTENT.html, "window.boot = 1;");
+    const kit = document.indexOf('<style id="omni-kit">');
+    const theme = document.indexOf('<style id="omni-theme"></style>');
+    const bootstrap = document.indexOf("<script>window.boot = 1;</script>");
+    expect(kit).toBeGreaterThan(0);
+    expect(theme).toBeGreaterThan(kit);
+    expect(bootstrap).toBeGreaterThan(theme);
+    expect(document).toContain(".omni-page {");
+  });
   it("puts the CSP and the bootstrap first, after the doctype", () => {
     const document = buildSpaceFrameDocument(CONTENT.html, "window.boot = 1;");
 
@@ -570,6 +687,70 @@ describe("SpaceFrame", () => {
         "noopener,noreferrer",
       );
     });
+
+    it("opens an external https URL in a new tab on a click inside the space, and refuses without a gesture or in preview", () => {
+      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const { call, port } = connectAndClick();
+
+      // With a fresh gesture: opens in a new tab with noopener,noreferrer.
+      call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
+      expect(opened).toHaveBeenCalledWith(
+        "https://example.com/docs?page=2",
+        "_blank",
+        "noopener,noreferrer",
+      );
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        ok: true,
+        result: { opened: true },
+      });
+
+      // Without a fresh gesture: refused and nothing opens.
+      opened.mockClear();
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(opened).not.toHaveBeenCalled();
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
+    });
+
+    it("refuses navigation.v1.openUrl in template preview mode", () => {
+      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} preview onRevisionChanged={() => {}} />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      // Establish a focused-frame gesture so denial proves preview disables navigation itself.
+      frame.focus();
+      fireEvent.blur(window);
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r-preview",
+              method: "navigation.v1.openUrl",
+              params: { url: "https://example.com/preview" },
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+      expect(opened).not.toHaveBeenCalled();
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        id: "r-preview",
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
+    });
   });
 
   describe("the viewer's sessions", () => {
@@ -695,9 +876,84 @@ describe("SpaceFrame", () => {
           error: { code: "PERMISSION_DENIED" },
         }),
       );
-      list("r2");
-      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: false }));
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps "Don\'t allow" for the page load: a repeated ask is refused without the dialog', async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      await waitFor(() => expect(responseFor("r1")).toMatchObject({ ok: false }));
+
+      list("r2");
+      await waitFor(() =>
+        expect(responseFor("r2")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+      expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("treats the close button as not now: the call is refused, and the next call asks again", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Not now" }));
+      await waitFor(() =>
+        expect(responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+
+      list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
+    });
+
+    it("treats Escape as not now: the call is refused, and the next call asks again", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      await screen.findByText("Let this space see your sessions?");
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      await waitFor(() =>
+        expect(responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+
+      list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
     });
   });
 
@@ -842,16 +1098,101 @@ describe("SpaceFrame", () => {
 
       const token = await show("s1", "sess_1");
       const popover = await screen.findByTestId("space-pending-input-popover");
+      expect(popover).toHaveAttribute("aria-label", "Team board needs you");
       expect(popover).toHaveTextContent("Deploy to staging?");
       expect(JSON.stringify(responseFor("s1"))).not.toContain("Deploy to staging?");
 
       // Answered elsewhere: the server stops counting it, the card closes, the frame hears both.
       setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
       await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-        expect.objectContaining({ token, answered: true }),
+      await waitFor(() => {
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]);
+      });
+      // The sidebar still lists the session with nothing waiting, so the frame hears it was answered.
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: ["sess_1"] }),
       ]);
-      expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
+    });
+
+    it("asks the frame to return focus when the viewer closes the sheet with Escape", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      // The sheet takes focus when it opens, so Escape reaches it.
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
+    });
+
+    it("doesn't ask for focus back when focus moves out of the space during the settling delay", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      act(() => elsewhere.focus());
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
+    });
+
+    it("doesn't ask for focus back when the viewer's focus is elsewhere as the sheet closes", async () => {
+      const { eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      act(() => elsewhere.focus());
+
+      // Answered elsewhere while the viewer types somewhere else: the frame is not asked for focus.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      await waitFor(() => {
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]);
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
     });
 
     it("doesn't call a session answered when it only left the loaded rows", async () => {
@@ -869,6 +1210,9 @@ describe("SpaceFrame", () => {
       await waitFor(() => expect(eventsOf("sessions.pendingInputClosed")).toHaveLength(1));
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: [] }),
       ]);
     });
 
@@ -951,6 +1295,30 @@ describe("SpaceFrame", () => {
         expect(eventsOf("sessions.pendingInputClosed")).toEqual([
           expect.objectContaining({ token, answered: true }),
         ]),
+      );
+
+      // A mirrored child answered directly in its session or Inbox (without opening the space's
+      // popover) is still reported as answered when its parent row clears.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child_2" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ sessionId: "child_2" })]),
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 0 }, server: { parent: 0 }, serverUpdatedAt: 1_700_000_600 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: expect.arrayContaining(["child_2"]),
+        }),
       );
     });
 
@@ -1075,7 +1443,8 @@ describe("SpaceFrame", () => {
       await waitFor(
         () =>
           expect(
-            queryClient.getQueryState(["inbox-elicitations", "parent", 1, 1_700_000_900])?.status,
+            queryClient.getQueryState(["inbox-elicitations", "parent", 1, null, 1_700_000_900])
+              ?.status,
           ).toBe("error"),
         { timeout: 3_000 },
       );
@@ -1128,18 +1497,23 @@ describe("SpaceFrame", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      // The card stays on screen, showing the prompt rather than Loading.
+      // The card stays on screen, showing the prompt rather than Loading, and the frame is not
+      // told the session was answered while submission is still in flight.
       const inFlightPopover = screen.getByTestId("space-pending-input-popover");
       expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
       expect(inFlightPopover).not.toHaveTextContent("Loading…");
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [],
+        answered: [],
+      });
 
       await act(async () => {
         rejectAnswer(new Error("offline"));
         await Promise.resolve();
       });
       setCounts({ local: { sess_1: 1 }, server: { sess_1: 1 } });
-      // The card comes back to be answered again, and the frame heard nothing closed.
+      // The card comes back to be answered again, and the frame heard nothing closed or answered.
       await waitFor(() =>
         expect(
           within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
@@ -1148,15 +1522,43 @@ describe("SpaceFrame", () => {
         ).toBeEnabled(),
       );
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [expect.objectContaining({ sessionId: "sess_1" })],
+        answered: [],
+      });
 
       // Closed by the viewer before any answer landed: not answered.
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-        expect.objectContaining({ token, answered: false }),
-      ]);
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
+
+      // A later in-flight answer whose local list is already empty delivers answered once the
+      // server confirms it.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 1 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: [],
+        }),
+      );
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: ["sess_1"],
+        }),
+      );
     });
 
-    it("opens nothing for a call that ran out of time while the viewer decided to allow it", async () => {
+    it("keeps a call waiting with no deadline while the viewer decides, then answers it", async () => {
       const { frame, call, responseFor } = connectWithPendingInput({
         local: { sess_1: 1 },
         server: { sess_1: 1 },
@@ -1169,7 +1571,7 @@ describe("SpaceFrame", () => {
         100,
       );
       const allowButton = await screen.findByRole("button", { name: "Allow" });
-      // The call's deadline (as short as the protocol allows here) passes before Allow.
+      // Longer than the call's deadline (as short as the protocol allows here): the dialog holds it.
       await act(async () => {
         await new Promise((resolve) => {
           setTimeout(resolve, 250);
@@ -1177,10 +1579,8 @@ describe("SpaceFrame", () => {
       });
 
       fireEvent.click(allowButton);
-      await waitFor(() =>
-        expect(responseFor("s1")).toMatchObject({ ok: false, error: { code: "CANCELLED" } }),
-      );
-      expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
+      await waitFor(() => expect(responseFor("s1")).toMatchObject({ ok: true }));
+      expect(await screen.findByTestId("space-pending-input-popover")).toBeVisible();
     });
 
     it("answers a second read at once when the kinds already loaded", async () => {
@@ -1224,7 +1624,23 @@ describe("SpaceFrame", () => {
     });
   });
 
-  // Teardown after the navigation, not prevention: its request has already left by then.
+  it("stops a frame that announces it is leaving its page, before it goes", () => {
+    const { frame } = renderFrame();
+    const first = mountOf(frame());
+    const frameWindow = frame().contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...first });
+
+    greet(frameWindow, { type: SPACE_LEAVING_MESSAGE_TYPE, ...first });
+
+    expect(FakeMessageChannel.created[0].port1.close).toHaveBeenCalled();
+    expect(document.querySelector("iframe")).toBeNull();
+    expect(
+      screen.getByText("This space tried to leave its page, so Omnigent stopped it"),
+    ).toBeInTheDocument();
+  });
+
+  // Fallback for a document that loads without the leave notice: stopped on its second load.
   it("tears down a frame that navigated and says so, then reloads it on request", () => {
     const { frame } = renderFrame();
     const first = mountOf(frame());
@@ -1252,6 +1668,31 @@ describe("SpaceFrame", () => {
     // The old document's hello can't take over the new mount.
     greet(frame().contentWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...first });
     expect(posted).not.toHaveBeenCalled();
+  });
+
+  it("does not reload its document when the space is renamed", () => {
+    const view = renderFrame();
+    const frame = view.frame();
+    const srcDocBefore = frame.getAttribute("srcdoc");
+
+    view.rerender(
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame
+            app={{ ...APP, name: "Renamed board" }}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+          />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+
+    // Changing srcdoc reloads the document, and a reload counts as leaving the page.
+    expect(view.frame().getAttribute("srcdoc")).toBe(srcDocBefore);
+    expect(view.frame().getAttribute("title")).toBe("Space: Renamed board");
+    expect(
+      screen.queryByText("This space tried to leave its page, so Omnigent stopped it"),
+    ).toBeNull();
   });
 
   describe("Reply on a selection", () => {
@@ -1299,9 +1740,23 @@ describe("SpaceFrame", () => {
       return { ...view, select };
     }
 
+    it("says that a selection longer than 4,000 characters is quoted only up to that", () => {
+      useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
+      const { select } = selectInFrame("conv_story");
+      select("Short quote", { x: 10, y: 10, width: 40, height: 12 });
+      expect(screen.queryByText(/quoted up to 4,000 characters/i)).toBeNull();
+
+      select("y".repeat(4_000), { x: 10, y: 10, width: 40, height: 12 });
+      expect(screen.getByText(/quoted up to 4,000 characters/i)).toBeInTheDocument();
+    });
+
     it("opens the session's composer by the selection while the space fills the screen", async () => {
       useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
       const { select } = selectInFrame("conv_story");
+      // The actions render outside the frame, so a screen reader hears them from this live region.
+      expect(screen.getByRole("status").textContent).toBe(
+        "Text selected. Actions: Reply, Ask in side chat.",
+      );
 
       fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
 
@@ -1334,5 +1789,246 @@ describe("SpaceFrame", () => {
         expect.stringContaining("702 weekly signups"),
       ]);
     });
+  });
+});
+
+describe("app theme in an embedded app", () => {
+  afterEach(() => {
+    setEmbedRoot(null);
+    setEmbedScopeRoot(null);
+    document.body.replaceChildren();
+  });
+
+  it("reads the values and the scheme from the embedded roots, and reports a later change there", async () => {
+    const scope = document.createElement("div");
+    const inner = document.createElement("div");
+    scope.append(inner);
+    document.body.append(scope);
+    setEmbedScopeRoot(scope);
+    setEmbedRoot(inner);
+    inner.style.setProperty("--background", "#0e0b19");
+
+    expect(currentSpaceTheme().colorScheme).toBe("light");
+    expect(currentSpaceTheme().tokens["--omni-bg"]).toBe("#0e0b19");
+
+    const schemes: string[] = [];
+    const stop = watchSpaceTheme(() => schemes.push(currentSpaceTheme().colorScheme));
+    inner.classList.add("dark");
+    await waitFor(() => expect(schemes).toEqual(["dark"]));
+    expect(currentSpaceTheme().colorScheme).toBe("dark");
+    stop();
+  });
+
+  it("reports a palette change on its own, with the scheme unchanged", async () => {
+    const scope = document.createElement("div");
+    const inner = document.createElement("div");
+    scope.append(inner);
+    document.body.append(scope);
+    setEmbedScopeRoot(scope);
+    setEmbedRoot(inner);
+    inner.style.setProperty("--background", "#0e0b19");
+    inner.classList.add("dark");
+
+    const changes: string[] = [];
+    const stop = watchSpaceTheme(() => changes.push(currentSpaceTheme().tokens["--omni-bg"] ?? ""));
+    inner.style.setProperty("--background", "#1e1a2b");
+    await waitFor(() => expect(changes).toEqual(["#1e1a2b"]));
+    expect(currentSpaceTheme().colorScheme).toBe("dark");
+    stop();
+  });
+});
+
+describe("watchSpaceTheme", () => {
+  const originalMatchMedia = window.matchMedia;
+  afterEach(() => {
+    window.matchMedia = originalMatchMedia;
+  });
+
+  it("reports a crossing of the mobile breakpoint and stops listening once stopped", () => {
+    const listeners = new Set<() => void>();
+    const query = {
+      addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener),
+    };
+    const matchMedia = vi.fn().mockReturnValue(query);
+    window.matchMedia = matchMedia as unknown as typeof window.matchMedia;
+    const onChange = vi.fn();
+
+    const stop = watchSpaceTheme(onChange);
+    expect(matchMedia).toHaveBeenCalledWith(UI_FONT_SIZE_MOBILE_QUERY);
+    for (const listener of listeners) listener();
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    stop();
+    expect(listeners.size).toBe(0);
+  });
+});
+
+describe("frame error reports and open timing", () => {
+  const reported = () => vi.mocked(spaceApi.reportSpaceFrameError);
+
+  beforeEach(() => {
+    reported().mockClear();
+    FakeMessageChannel.created = [];
+    vi.stubGlobal("MessageChannel", FakeMessageChannel);
+  });
+
+  afterEach(() => {
+    setOmnigentHostConfig({});
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function renderWithCapabilities(capabilities: string[] = ["data.read"]) {
+    const view = render(
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={{ ...CONTENT, capabilities }}
+            onRevisionChanged={() => {}}
+          />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+    const frame = () => view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = () => frame().contentWindow as Window;
+    vi.spyOn(frameWindow(), "postMessage").mockImplementation(() => {});
+    return { ...view, frame, frameWindow };
+  }
+
+  function report(frame: HTMLIFrameElement, body: Record<string, unknown>, nonce?: string) {
+    const mount = mountOf(frame);
+    greet(frame.contentWindow, {
+      type: SPACE_REPORT_MESSAGE_TYPE,
+      frameId: mount.frameId,
+      nonce: nonce ?? mount.nonce,
+      ...body,
+    });
+  }
+
+  it("sends a report from its own frame to the server, with only its enumerated values", () => {
+    const { frame } = renderWithCapabilities();
+
+    report(frame(), { category: "script_error", detail: "TypeError", stack: "at x:1" });
+
+    expect(reported()).toHaveBeenCalledExactlyOnceWith("app-1", {
+      category: "script_error",
+      detail: "TypeError",
+    });
+  });
+
+  it("drops a report with another mount's nonce, or values outside the enums", () => {
+    const { frame } = renderWithCapabilities();
+
+    report(frame(), { category: "script_error", detail: "TypeError" }, "other-nonce");
+    report(frame(), { category: "free_text", detail: "x" });
+    report(frame(), { category: "script_error", detail: "Something at https://x.test/a.js" });
+    report(frame(), { category: "connect_timeout", detail: "late" });
+
+    expect(reported()).not.toHaveBeenCalled();
+  });
+
+  it("sends one report per category and detail in each window, and stops at the mount's maximum", () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const { frame } = renderWithCapabilities();
+
+    report(frame(), { category: "script_error", detail: "Error" });
+    report(frame(), { category: "script_error", detail: "Error" });
+    expect(reported()).toHaveBeenCalledTimes(1);
+
+    vi.mocked(Date.now).mockReturnValue(1_000_000 + FRAME_ERROR_THROTTLE_MS);
+    report(frame(), { category: "script_error", detail: "Error" });
+    expect(reported()).toHaveBeenCalledTimes(2);
+
+    const details = ["TypeError", "ReferenceError", "SyntaxError", "RangeError", "other"];
+    for (let round = 1; round <= 5; round += 1) {
+      vi.mocked(Date.now).mockReturnValue(1_000_000 + FRAME_ERROR_THROTTLE_MS * (round + 1));
+      for (const detail of details) report(frame(), { category: "script_error", detail });
+    }
+    expect(reported()).toHaveBeenCalledTimes(20);
+  });
+
+  it("reports a connect timeout when the frame's hello never arrives", () => {
+    vi.useFakeTimers();
+    const { frame } = renderWithCapabilities();
+
+    act(() => {
+      vi.advanceTimersByTime(SPACE_LIMITS.connectTimeoutMs);
+    });
+
+    expect(frame()).toBeInTheDocument();
+    expect(reported()).toHaveBeenCalledExactlyOnceWith("app-1", { category: "connect_timeout" });
+    // The frame never came up, so a space opened from a link in this tab stops waiting on it. A
+    // failed start would end a handoff too, and a late hello still completes one.
+    expect(spaceCount(useSpaceRailRequest.getState().frameTimeouts, "app-1")).toBe(1);
+    expect(spaceCount(useSpaceRailRequest.getState().failedStarts, "app-1")).toBe(0);
+  });
+
+  it("does not report a connect timeout once the frame has said hello", () => {
+    vi.useFakeTimers();
+    const { frame, frameWindow } = renderWithCapabilities();
+    greet(frameWindow(), { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame()) });
+
+    act(() => {
+      vi.advanceTimersByTime(SPACE_LIMITS.connectTimeoutMs);
+    });
+
+    expect(reported()).not.toHaveBeenCalled();
+    expect(spaceCount(useSpaceRailRequest.getState().frameTimeouts, "app-1")).toBe(0);
+  });
+
+  it("reports a declined sessions read, and not an allowed one", async () => {
+    const { frame, frameWindow } = renderWithCapabilities(["data.read", "sessions.read"]);
+    greet(frameWindow(), { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame()) });
+    const port = FakeMessageChannel.created[0].port1;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "sessions.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+
+    list("r1");
+    const allow = await screen.findByRole("button", { name: "Allow" });
+    expect(allow).toHaveAttribute("data-component-id", "spaces.sessions_access.allow");
+    expect(screen.getByRole("button", { name: "Don’t allow" })).toHaveAttribute(
+      "data-component-id",
+      "spaces.sessions_access.decline",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Don’t allow" }));
+
+    await waitFor(() =>
+      expect(reported()).toHaveBeenCalledWith("app-1", {
+        category: "consent_declined",
+        detail: "sessions_read",
+      }),
+    );
+    expect(reported()).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends no report from a template preview's frame", () => {
+    const view = render(
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} preview />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+
+    report(frame, { category: "script_error", detail: "TypeError" });
+
+    expect(reported()).not.toHaveBeenCalled();
   });
 });

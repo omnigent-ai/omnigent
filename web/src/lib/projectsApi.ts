@@ -22,6 +22,8 @@ import { apiErrorFromResponse } from "./sessionsApi";
 export interface ProjectConfig {
   /** Default host id, or the sandbox sentinel. */
   host_id?: string;
+  /** Managed sandboxes provision their own host and working directory. */
+  host_type?: "managed";
   /** Default working directory / repo path on that host. */
   workspace?: string;
   /**
@@ -92,8 +94,13 @@ interface ProjectListResponse {
 
 async function readError(res: Response): Promise<string> {
   try {
-    const body = (await res.json()) as { error?: { message?: string }; message?: string };
-    return body.error?.message ?? body.message ?? `${res.status} ${res.statusText}`;
+    const body = (await res.json()) as {
+      error?: { message?: string };
+      message?: string;
+      detail?: unknown;
+    };
+    const detail = typeof body.detail === "string" && body.detail ? body.detail : undefined;
+    return body.error?.message ?? body.message ?? detail ?? `${res.status} ${res.statusText}`;
   } catch {
     return `${res.status} ${res.statusText}`;
   }
@@ -118,11 +125,19 @@ export async function getProject(id: string): Promise<Project> {
  * Create a project, optionally with initial `config` defaults. Rejects with the
  * server's message on a duplicate name (409) so callers can surface it inline.
  */
-export async function createProject(name: string, config?: ProjectConfig): Promise<Project> {
+export async function createProject(
+  name: string,
+  config?: ProjectConfig,
+  factoryEnabled = false,
+): Promise<Project> {
   const res = await authenticatedFetch("/v1/projects", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config ? { name, config } : { name }),
+    body: JSON.stringify({
+      name,
+      ...(config ? { config } : {}),
+      ...(factoryEnabled ? { factory_enabled: true } : {}),
+    }),
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as Project;
@@ -207,27 +222,28 @@ export async function deleteProjectTickets(
   return progress;
 }
 
+// Each request removes up to 5,000 rows (25 batches of 200), so one click clears up to
+// 50,000 rows. Larger boards need another click.
+const CLEANUP_REQUESTS_PER_CLICK = 10;
+
 /** Clear tickets with bounded retries, including tickets spanning several batches. */
 export async function clearProjectTickets(
   id: string,
   onProgress?: (remaining: number) => void,
 ): Promise<void> {
-  async function nextBatch(batch: number, stalled: number): Promise<void> {
+  for (let request = 0; request < CLEANUP_REQUESTS_PER_CLICK; request++) {
+    // Each cleanup request must finish before the next one starts.
+    // oxlint-disable-next-line no-await-in-loop
     const progress = await deleteProjectTickets(id);
     if (progress.remaining === "unknown") {
       throw new Error("Ticket cleanup is unavailable on this server.");
     }
     onProgress?.(progress.remaining);
     if (progress.remaining === 0) return;
-    const noProgress = progress.removed_rows > 0 ? 0 : stalled + 1;
-    if (batch >= 499 || noProgress >= 10) {
-      throw new Error(
-        "Ticket cleanup is incomplete. Try again to continue; the project was not deleted.",
-      );
-    }
-    return nextBatch(batch + 1, noProgress);
   }
-  return nextBatch(0, 0);
+  throw new Error(
+    "Ticket cleanup is incomplete. The project was not deleted. Click Delete again to continue.",
+  );
 }
 
 export interface ProjectOrder {

@@ -69,13 +69,44 @@ describe("createProject", () => {
     await expect(createProject("New")).rejects.toThrow("already exists");
   });
 
-  it("includes config in the body when provided", async () => {
+  it("surfaces FastAPI detail when runtime validation rejects the project", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ detail: "host not found" }, { ok: false, status: 404 }),
+    );
+    await expect(
+      createProject("New", { host_id: "missing", workspace: "/work" }, true),
+    ).rejects.toThrow("host not found");
+  });
+
+  it("ignores FastAPI validation-list detail", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse(
+        {
+          detail: [
+            {
+              type: "value_error",
+              loc: ["body", "name"],
+              msg: "name must be at most 100 characters",
+            },
+          ],
+        },
+        { ok: false, status: 422 },
+      ),
+    );
+    await expect(createProject("x".repeat(101))).rejects.toThrow(/^422 /);
+  });
+
+  it.each([
+    ["without Factory intent", undefined, {}],
+    ["with Factory intent", true, { factory_enabled: true }],
+  ] as const)("includes config in the body %s", async (_case, factoryEnabled, factoryBody) => {
     fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1", name: "New" }));
-    await createProject("New", { host_id: "h1", agent_id: "ag_1" });
+    await createProject("New", { host_id: "h1", agent_id: "ag_1" }, factoryEnabled);
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string)).toEqual({
       name: "New",
       config: { host_id: "h1", agent_id: "ag_1" },
+      ...factoryBody,
     });
   });
 });
@@ -156,19 +187,32 @@ describe("ticket cleanup", () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 1 }));
     expect((await deleteProjectTickets("p_1", true)).remaining).toBe(1);
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects/p_1/tickets:delete-all?dry_run=true");
-    for (let i = 0; i < 11; i++)
+    for (let i = 0; i < 9; i++)
       fetchMock.mockResolvedValueOnce(
-        mockResponse({ deleted: 0, removed_rows: 5000, remaining: 1 }),
+        mockResponse({ deleted: 0, removed_rows: 200, remaining: 1 }),
       );
     fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 1, removed_rows: 2, remaining: 0 }));
     const progress = vi.fn();
     await clearProjectTickets("p_1", progress);
-    expect(progress).toHaveBeenCalledTimes(12);
+    expect(progress).toHaveBeenCalledTimes(10);
     expect(progress).toHaveBeenLastCalledWith(0);
   });
+  it("clears a large board with several batches per request", async () => {
+    // 2,500 tickets with 19 activity rows each take ten requests of 5,000 rows.
+    for (let batch = 0; batch < 10; batch++) {
+      fetchMock.mockResolvedValueOnce(
+        mockResponse({
+          deleted: 250,
+          removed_rows: 5_000,
+          remaining: Math.max(0, 2_500 - (batch + 1) * 250),
+        }),
+      );
+    }
+    await clearProjectTickets("p_1");
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+  });
+
   it.each([
-    { name: "stalled", response: { deleted: 0, removed_rows: 0, remaining: 1 }, calls: 10 },
-    { name: "limit", response: { deleted: 0, removed_rows: 1, remaining: 1 }, calls: 500 },
     { name: "invalid", response: {}, calls: 1 },
     { name: "forbidden", response: {}, init: { ok: false, status: 403 }, calls: 1 },
   ])("stops on $name cleanup", async ({ response, init, calls }) => {
@@ -177,18 +221,22 @@ describe("ticket cleanup", () => {
     expect(fetchMock).toHaveBeenCalledTimes(calls);
   });
 
-  it("resets the stall counter when row cleanup resumes", async () => {
-    for (let batch = 0; batch < 9; batch++) {
-      fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 1 }));
-    }
-    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 1, remaining: 1 }));
-    for (let batch = 0; batch < 9; batch++) {
-      fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 1 }));
-    }
-    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 1, removed_rows: 1, remaining: 0 }));
-    await clearProjectTickets("p_1");
-    expect(fetchMock).toHaveBeenCalledTimes(20);
-  });
+  it.each([0, 5_000])(
+    "asks for another click after ten requests removing %i rows",
+    async (removedRows) => {
+      fetchMock.mockResolvedValue(
+        mockResponse({ deleted: 0, removed_rows: removedRows, remaining: 1 }),
+      );
+      await expect(clearProjectTickets("p_1")).rejects.toThrow(
+        "Ticket cleanup is incomplete. The project was not deleted. Click Delete again to continue.",
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(10);
+
+      fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 1, removed_rows: 2, remaining: 0 }));
+      await clearProjectTickets("p_1");
+      expect(fetchMock).toHaveBeenCalledTimes(11);
+    },
+  );
 
   it.each([{ detail: "Not Found" }, { error: { code: "not_found", message: "Not found" } }])(
     "reports an unknown ticket count when an older server lacks the preview route %#",

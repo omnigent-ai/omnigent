@@ -1,0 +1,92 @@
+# Factory project Rules
+
+Factory projects with explicit beta availability show Rules beside Board and
+Summary. Board stays the default. Rules reads existing settings and bounded
+identity/share pages; edits remain in the existing dialogs.
+
+## Sub-features
+
+- `navigation`: `tab=rules` selects Rules. Its five sections are Mandate (the
+  default), Stages, Who approves what, Ownership & access, and Advanced. The
+  `rules_section` values are `mandate`, `stages`, `approvals`, `people`, and
+  `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
+  select Mandate. There is no Project tools tab. This key is independent of
+  Summary's `section`. View and section links push normal browser history and
+  preserve unrelated query parameters.
+  Ticket search in the board controls row leaves Rules for Board, removes `tab`,
+  and keeps the other URL parameters, including an open ticket and chat.
+- `mounted-state`: Board and Summary stay mounted; Rules contents mount on the first
+  Rules visit and then stay mounted. Desktop switches retain ticket/chat, unsent
+  chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
+  cover the main view. Rules scroll is retained per project and section.
+- `contents`: Only the selected section is visible. Mandate shows the agent
+  instructions; Stages shows the stages/review stage; Who approves what shows
+  configured ticket kinds, start guidance, landing profiles and team routing.
+  Ownership & access shows the caller's access and permitted sharing details;
+  Advanced holds Session defaults. Rules does not infer effective sign-off policy
+  or product approvers; unsupported fields are explicitly unavailable.
+  Invalid stored work rules are shown as needing owner repair, separately from an
+  older server that does not return work rules.
+- `team`: Roles, router and ordered reviewers use identities pages of at most 100,
+  loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
+  instructions stay in Team.
+- `access`: Own access comes from settings. Only Managers/owners request shares;
+  only owners see board readers when returned. These are not product-approver roles.
+- `copy-url`: Copy URL in Ownership & access copies a shareable project link with
+  `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
+  shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL
+  for manual copying. Copying a link does not grant access.
+- `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
+  needs Editor, with review-stage changes still owner-only. Project settings is
+  owner-only here. Rules opens Share and Team from the board’s own state
+  (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
+  Rules hosts the existing Stages, project settings and dedicated Mandate
+  dialogs; the header also opens the Mandate dialog. Work-rule editing and
+  effective-policy explanations are unavailable.
+- `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
+  state until reload. Sharing refusals hide only cached shared access and refresh
+  the caller's access; an unsupported sharing route also hides only shared access. Other
+  read failures hide their source's values and allow retry.
+- `gates`: Factory/beta off means no Rules view or new read. Roster/share reads
+  start only while Rules is active. Opening Rules writes nothing. The Team and
+  Files tools stay beside the board; Files and its close preserve
+  replacement-navigation and folder behavior.
+
+## How to get to it (user POV)
+
+Open an enabled Factory project and select Rules. Choose a section in Rules'
+navigation, or use Copy URL in Ownership & access to share that section.
+An authorized Edit link opens the existing dialog. Switch views with an
+unsent ticket comment or chat message, then return: the open panel and draft remain.
+Use ticket search in the board controls row to return to matching tickets on Board.
+
+When both `factory` and `spaces` are enabled and the server reports `home_space_id`,
+the project owner can open **⋯ → Home space** to link or remove one of their non-template
+Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while Board stays
+the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
+`/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
+Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+
+## Driving it with the repro environment
+
+Preconditions: A Factory-enabled server, beta availability and a project shared
+with a Viewer and Manager.
+
+Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
+links. Load another roles page, open Edit mandate as Manager, save in its dedicated
+Mandate dialog without losing a ticket's unsent comment. Check browser Back between
+Rules sections. Open an old `?tab=rules&rules_section=tools` bookmark and check
+that Advanced is selected. `FactoryTicketBoard.test.tsx` covers navigation and a
+permission, older-server and refusal journey through the HTTP boundary.
+`FactoryProjectRules.test.tsx` covers legacy links, query preservation and Copy
+URL feedback; `shareLink.test.ts` covers deployment and embedded routing.
+
+## Gotchas
+
+Configured landing profiles do not resolve a particular ticket's current sign-off
+policy. Missing fields are not empty policy. Board readers are owner-only and
+shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
+configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
+`spaces` are enabled) sits beside Board, Summary and Rules and clears `tab=home`
+when searching tickets; the global shell, the right rail, a new editor,
+product-approver management and ownership transfer remain outside Rules.

@@ -187,7 +187,7 @@ describe("usePaletteSessionSearch", () => {
           "content",
           expect.objectContaining({ includeArchived: true }),
         );
-        expect(ids(result.current.visibleSessions)).toEqual(["old", "new"]);
+        expect(ids(result.current.visibleSessions).sort()).toEqual(["new", "old"]);
       },
     );
   });

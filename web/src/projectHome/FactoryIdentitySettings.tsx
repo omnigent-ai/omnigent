@@ -2,6 +2,8 @@
 // Managers change how its sessions think and spend; only the owner changes
 // what runs with their credentials and where, and no mode that skips approval.
 
+import type { ReactNode } from "react";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -24,6 +26,7 @@ import {
   canonicalNativeHarness,
 } from "@/lib/nativeHarnessModes";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import { cn } from "@/lib/utils";
 
 export type SessionOverrides = Record<string, unknown>;
 
@@ -134,6 +137,7 @@ export function IdentitySessionSettings({
   ownerSet,
   owner,
   canEdit,
+  className,
 }: {
   projectId: string;
   overrides: SessionOverrides;
@@ -144,6 +148,7 @@ export function IdentitySessionSettings({
   ownerSet?: string[];
   owner: boolean;
   canEdit: boolean;
+  className?: string;
 }) {
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
@@ -152,7 +157,12 @@ export function IdentitySessionSettings({
   const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
   const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
   return (
-    <fieldset className="flex flex-col gap-3 rounded-lg border border-border/60 p-3 text-sm">
+    <fieldset
+      className={cn(
+        "flex flex-col gap-3 rounded-lg border border-border/60 p-3 text-sm",
+        className,
+      )}
+    >
       <legend className="px-1 font-medium">Session settings</legend>
       <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
       {!owner && configuredByOwner.length > 0 && (
@@ -254,7 +264,7 @@ function SettingSelect({
   value: string;
   disabled: boolean;
   onChange: (value: string) => void;
-  options: { value: string; label: string }[];
+  options: { value: string; label: string; icon?: ReactNode }[];
 }) {
   return (
     <label className="flex flex-col gap-1">
@@ -270,6 +280,7 @@ function SettingSelect({
         <SelectContent>
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
+              {option.icon}
               {option.label}
             </SelectItem>
           ))}
@@ -349,15 +360,25 @@ function OwnerSettings({
     : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
   const unsupportedMode =
     resolved && Boolean(displayedMode && !modes.some((option) => option.value === displayedMode));
+  const defaultAgent = agentFor(projectConfig?.agent_id || "");
   const agentOptions = [
-    { value: INHERIT, label: "Project default" },
+    {
+      value: INHERIT,
+      label: "Project default",
+      icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
+    },
     ...selectableSessionAgents(agents).map((agent) => ({
       value: agent.id,
       label: agent.display_name || agent.name,
+      icon: <ComposerAgentIcon agent={agent} />,
     })),
   ];
   if (ownAgent && !agentOptions.some((option) => option.value === ownAgent)) {
-    agentOptions.push({ value: ownAgent, label: ownAgent });
+    agentOptions.push({
+      value: ownAgent,
+      label: ownAgent,
+      icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
+    });
   }
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
     (key) => (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) && key in overrides,

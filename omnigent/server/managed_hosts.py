@@ -86,6 +86,7 @@ stores into ``create_app``):
            cloud: {endpoint: https://boxlite.example.com:8100}  # CLOUD; key: BOXLITE_API_KEY env
            # local: {home_dir: /data/boxlite, registry: {...}}  # LOCAL (default if omitted)
          daytona:                 # optional block (provider: daytona)
+           # snapshot: host-release  # supplies the image, cpu, memory, and disk
            image: docker.io/me/omnigent-host:latest  # default: official image
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES whose
                                              # values are injected as
@@ -93,9 +94,12 @@ stores into ``create_app``):
            cpu: 4                 # optional; default: 2
            memory: 8              # optional; GiB, default: 4
            disk: 20               # optional; GiB, default: Daytona's
+           auto_stop_minutes: 60  # optional; idle minutes before Daytona
+                                  # stops a sandbox (default: never)
            auto_delete_interval: 60  # optional; minutes a STOPPED sandbox
                                      # lingers before Daytona deletes it
                                      # (default: never)
+           secrets: {ENV_VAR_NAME: daytona-secret-name}  # optional; pre-created Daytona secret
          blaxel:                  # optional block (provider: blaxel)
            image: blaxel/omnigent-host:TAG  # optional fixed tag override
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES
@@ -210,7 +214,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -1067,6 +1071,7 @@ class ManagedSandboxDeployment:
         dataclass_field(default_factory=dict)
     )
     shutdown_drain_s: float = 0.0
+    daytona_snapshot_reactivation: Callable[[], bool] | None = None
 
     def __post_init__(self) -> None:
         # Enforce the "never empty" invariant the accessors rely on
@@ -2009,22 +2014,52 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         )
         token_ttl_s = MODAL_MANAGED_TOKEN_TTL_S
     elif provider == "daytona":
+        from omnigent.onboarding.sandboxes.daytona import minimum_auto_stop_minutes
+
         section = _parse_provider_section(raw, "daytona")
+        snapshot = _parse_provider_string(raw, "daytona", "snapshot")
         if section is not None:
             _reject_unknown_keys(
                 section,
-                {"image", "env", "cpu", "memory", "disk", "auto_delete_interval"},
+                {
+                    "image",
+                    "snapshot",
+                    "env",
+                    "cpu",
+                    "memory",
+                    "disk",
+                    "auto_stop_minutes",
+                    "auto_delete_interval",
+                    "secrets",
+                },
                 "sandbox.daytona",
+            )
+            if snapshot is not None:
+                for field in ("image", "cpu", "memory", "disk"):
+                    if section.get(field) is not None:
+                        raise ValueError(
+                            f"sandbox.daytona.snapshot conflicts with sandbox.daytona.{field}"
+                        )
+        auto_stop_minutes = _parse_provider_nonnegative_int(raw, "daytona", "auto_stop_minutes")
+        min_auto_stop_minutes = minimum_auto_stop_minutes()
+        if auto_stop_minutes and auto_stop_minutes < min_auto_stop_minutes:
+            raise ValueError(
+                "server config 'sandbox.daytona.auto_stop_minutes' must be 0 (disabled) or at "
+                f"least {min_auto_stop_minutes} (twice the keepalive interval), "
+                f"got {auto_stop_minutes}"
             )
         launcher_factory = _daytona_launcher_factory(
             image=_parse_provider_image(raw, "daytona"),
+            snapshot=snapshot,
             env=_parse_provider_env(raw, "daytona"),
             cpu=_parse_provider_positive_int(raw, "daytona", "cpu"),
             memory=_parse_provider_positive_int(raw, "daytona", "memory"),
             disk=_parse_provider_positive_int(raw, "daytona", "disk"),
+            auto_stop_minutes=auto_stop_minutes,
             auto_delete_interval=_parse_provider_nonnegative_int(
                 raw, "daytona", "auto_delete_interval"
             ),
+            secrets=_parse_provider_str_mapping(raw, "daytona", "secrets"),
         )
         token_ttl_s = DAYTONA_MANAGED_TOKEN_TTL_S
     elif provider == "blaxel":
@@ -2442,11 +2477,14 @@ def _parse_modal_secrets(raw: dict[str, object]) -> list[str] | None:
 def _daytona_launcher_factory(
     *,
     image: str | None,
+    snapshot: str | None,
     env: list[str] | None,
     cpu: int | None,
     memory: int | None,
     disk: int | None,
+    auto_stop_minutes: int | None,
     auto_delete_interval: int | None,
+    secrets: dict[str, str] | None,
 ) -> Callable[[], SandboxHostLauncher]:
     """
     Build the launcher factory for the YAML ``provider: daytona`` path.
@@ -2455,6 +2493,7 @@ def _daytona_launcher_factory(
         e.g. ``"docker.io/me/omnigent-host:latest"``, or ``None`` to
         use the official prebaked host image (env-overridable; see
         :class:`omnigent.onboarding.sandboxes.daytona.DaytonaSandboxLauncher`).
+    :param snapshot: Registered Daytona snapshot name, or ``None`` for image-based creation.
     :param env: Names of server-process environment variables (harness
         LLM credentials, gateway URLs, ``GIT_TOKEN``) injected into
         every sandbox, e.g. ``["OPENAI_API_KEY", "GIT_TOKEN"]``, or
@@ -2465,9 +2504,13 @@ def _daytona_launcher_factory(
         launcher default.
     :param disk: Disk in GiB per sandbox, or ``None`` for Daytona's own
         default.
+    :param auto_stop_minutes: Idle minutes before Daytona stops a
+        sandbox, or ``None`` / ``0`` to keep idle auto-stop disabled.
     :param auto_delete_interval: Minutes a STOPPED sandbox lingers
         before Daytona deletes it server-side, or ``None`` to leave
         auto-delete disabled.
+    :param secrets: Sandbox environment variable names mapped to pre-created
+        Daytona secret names, or ``None`` to attach no secrets.
     :returns: A factory producing parameterized Daytona launchers.
     """
 
@@ -2477,11 +2520,14 @@ def _daytona_launcher_factory(
 
         return DaytonaSandboxLauncher(
             image=image,
+            snapshot=snapshot,
             env=env,
             cpu=cpu,
             memory=memory,
             disk=disk,
+            auto_stop_minutes=auto_stop_minutes,
             auto_delete_interval=auto_delete_interval,
+            secrets=secrets,
         )
 
     return _build
@@ -3470,7 +3516,7 @@ def _parse_provider_str_mapping(
         raise ValueError(
             f"server config 'sandbox.{provider}.{key}' must be a mapping of "
             "non-empty string keys to non-empty string values, e.g. "
-            "{'disktype': 'ssd'}"
+            "{'name': 'value'}"
         )
     return {k.strip(): v.strip() for k, v in value.items()}
 
@@ -4167,6 +4213,9 @@ def build_owner_launcher(
     :returns: A ready launcher.
     """
     launcher = entry.launcher_factory()
+    bind_reactivation = getattr(launcher, "bind_snapshot_reactivation", None)
+    if bind_reactivation is not None and deployment is not None:
+        bind_reactivation(deployment.daytona_snapshot_reactivation)
     # getattr: embedding deployments may inject duck-typed launchers.
     bind_owner = getattr(launcher, "bind_owner", None)
     if bind_owner is not None:
@@ -4901,16 +4950,29 @@ async def _wait_for_host_online(
     :raises HTTPException: 502 when the host does not come online
         within :data:`MANAGED_HOST_ONLINE_TIMEOUT_S`.
     """
+    from omnigent.server.routes._sessions.common import get_server_host_registry
+
+    registry = get_server_host_registry()
     deadline = time.monotonic() + MANAGED_HOST_ONLINE_TIMEOUT_S
     while time.monotonic() < deadline:
-        if observed_after is None:
-            if await asyncio.to_thread(host_store.is_online, host_id):
-                return
-        else:
-            host = await asyncio.to_thread(host_store.get_host, host_id)
-            if host is not None and host_is_live(host) and host.updated_at > observed_after:
-                return
-        await asyncio.sleep(_ONLINE_POLL_INTERVAL_S)
+        # A tunnel landing on this replica wakes the wait at once; the DB poll
+        # still covers tunnels that land on another replica.
+        with (
+            registry.registration_signal(host_id) if registry is not None else nullcontext()
+        ) as registered:
+            if observed_after is None:
+                if await asyncio.to_thread(host_store.is_online, host_id):
+                    return
+            else:
+                host = await asyncio.to_thread(host_store.get_host, host_id)
+                if host is not None and host_is_live(host) and host.updated_at > observed_after:
+                    return
+            if registered is None:
+                await asyncio.sleep(_ONLINE_POLL_INTERVAL_S)
+            else:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(_ONLINE_POLL_INTERVAL_S):
+                        await registered.wait()
     raise HTTPException(
         status_code=502,
         detail=(

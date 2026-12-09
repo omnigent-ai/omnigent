@@ -1066,12 +1066,12 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
     """
     agy's skill directories with their namespace, in discovery order.
 
-    The five sources agy's own ``/skills`` panel lists (live-verified, agy
-    1.1.9 — the panel prints these paths verbatim)::
+    The supported skill sources, in Omnigent's first-match order::
 
         <workspace>/.agents/skills/<skill>/SKILL.md          "Workspace"
         ~/.gemini/antigravity-cli/skills/<skill>/SKILL.md    "Global"
         ~/.gemini/skills/<skill>/SKILL.md                    "Shared"
+        ~/.gemini/config/skills/<skill>/SKILL.md             global config
         ~/.gemini/config/plugins/<plugin>/skills/<skill>/…   imported plugins
         ~/.gemini/antigravity-cli/builtin/skills/<skill>/…   shipped builtins
 
@@ -1089,7 +1089,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
 
     :param ctx: Session discovery context. ``home`` is the real user home, which
         is truthful for every source above even though agy runs under a
-        bridge-owned ``--gemini_dir``: the plugin, Global and Shared trees are
+        bridge-owned ``--gemini_dir``: the plugin and home skill trees are
         linked back to the real home by ``_seed_isolated_agy_plugins`` /
         ``_seed_isolated_agy_skills``; the workspace tree is not under the Gemini
         dir at all; and agy recreates its builtins in whatever Gemini dir it is
@@ -1108,6 +1108,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
     for bare in (
         gemini / "antigravity-cli" / "skills",
         gemini / "skills",
+        gemini / "config" / "skills",
     ):
         if bare.is_dir():
             dirs.append((bare, None))
@@ -1132,7 +1133,7 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
 
 def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     """
-    agy's own skills: enabled ``~/.gemini`` plugins plus shipped builtins.
+    agy's workspace, home, plugin and builtin skills.
 
     agy owns a host-skill mechanism (a ``/skills`` TUI listing backed by
     :func:`_agy_skill_dirs`), and unlike Pi's that mechanism is enumerable — so
