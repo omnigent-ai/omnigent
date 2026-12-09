@@ -67,6 +67,33 @@ export function agentNoteFoldKeys(
   return keys;
 }
 
+/**
+ * The ask each question comment raised, by the comment's id. One write stores the comment,
+ * then its ask with the comment's text capped as the question; the feed shows them as one.
+ */
+export function askingComments(events: readonly TicketEvent[]): Map<string, TicketEvent> {
+  const asks = new Map<string, TicketEvent>();
+  for (const [index, ask] of events.entries()) {
+    const comment = events[index - 1];
+    const { question } = ask.payload;
+    const { text } = comment?.payload ?? {};
+    if (
+      comment !== undefined &&
+      ask.kind === "ask" &&
+      comment.kind === "comment" &&
+      comment.payload.ask === true &&
+      ask.position === comment.position + 1 &&
+      ask.user_id === comment.user_id &&
+      ask.session_id === comment.session_id &&
+      typeof question === "string" &&
+      typeof text === "string" &&
+      text.trim().startsWith(question)
+    )
+      asks.set(comment.id, ask);
+  }
+  return asks;
+}
+
 /** The text an entry shows under its summary: a comment, an update or a question. */
 export function eventBody(event: TicketEvent): string | null {
   const { payload } = event;
