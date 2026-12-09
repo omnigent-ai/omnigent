@@ -344,7 +344,7 @@ class FactoryNotifications:
             interval = LEASE_POLL_SECONDS
             try:
                 # Local events bypass the polling lease on every pod.
-                if timed:
+                if timed and await asyncio.to_thread(self._elect_scanner):
                     await self._run_owned_pass()
                 else:
                     await self.run_pass()

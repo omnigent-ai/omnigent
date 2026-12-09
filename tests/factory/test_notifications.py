@@ -1925,6 +1925,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
         "unsharded",
         "flag-off-sharded",
         "flag-off-unsharded",
+        "flag-off-background-closed",
         "flip-off",
     ],
 )
@@ -1975,7 +1976,8 @@ async def test_outbox_election_statement_budget(
         ),
         batch_writes_enabled=lambda: digests,
     )
-    worker._enabled = lambda: state != "off"
+    background_closed = state in {"off", "flag-off-background-closed"}
+    worker._enabled = lambda: not background_closed
     try:
         # Prime the idle reader outside the budget, including dialect/connection setup.
         runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
@@ -1992,7 +1994,7 @@ async def test_outbox_election_statement_budget(
         queries = [s for s in statements if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
         outbox = [s for s in queries if "project_ticket_events" in s]
         lease = [s for s in queries if "beta_factory_queue" in s]
-        assert len(outbox) == (0 if state in {"off", "loser"} else scans)
+        assert len(outbox) == (0 if background_closed or state == "loser" else scans)
         assert len(lease) == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(
             state, 0
         )
@@ -2007,14 +2009,20 @@ async def test_outbox_election_statement_budget(
                 await worker._run_owned_pass()
             assert not any("beta_factory_queue" in s for s in disabled)
             assert worker._lease_until == worker._election_at == 0
-        if state in {"unsharded", "flag-off-sharded", "flag-off-unsharded", "flip-off"}:
+        if state in {
+            "unsharded",
+            "flag-off-sharded",
+            "flag-off-unsharded",
+            "flag-off-background-closed",
+            "flip-off",
+        }:
             # An unleased pass issues the same SQL as legacy timed polling.
             with recorded_statements(engines=[sa.Engine]) as baseline:
                 await worker.run_pass()
             baseline_queries = [
                 s for s in baseline if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))
             ]
-            assert len(baseline_queries) == scans
+            assert len(baseline_queries) == (0 if background_closed else scans)
             assert worker._lease_until == worker._election_at == 0
             checked = asyncio.Event()
             intervals = []
@@ -2030,7 +2038,7 @@ async def test_outbox_election_statement_budget(
                 SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait})),
             )
             with recorded_statements(engines=[sa.Engine]) as loop_statements:
-                worker.start(turn_end_enabled=lambda: True)
+                worker.start(turn_end_enabled=lambda: not background_closed)
                 await asyncio.wait_for(checked.wait(), 5)
             assert intervals == [5.0 if digests else 30.0]
             assert not any("beta_factory_queue" in s for s in loop_statements)
