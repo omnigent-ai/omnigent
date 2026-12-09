@@ -10,6 +10,7 @@ from fastapi import (
     APIRouter,
     Query,
     Request,
+    Response,
 )
 
 from omnigent.entities import Conversation
@@ -195,7 +196,7 @@ def register_items_routes(
         before: str | None = Query(default=None),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
-    ) -> PaginatedList:
+    ) -> Response:
         """
         List items in a session with cursor-based pagination.
 
@@ -214,8 +215,8 @@ def register_items_routes(
             default) or ``"desc"``.
         :param type: Only items of this type, e.g. ``"message"``; ``None``
             lists every type. An unknown type is a 422.
-        :returns: A page of flattened conversation items, documented as
-            :class:`SessionItemList`.
+        :returns: A JSON :class:`PaginatedList` page of flattened
+            conversation items, documented as :class:`SessionItemList`.
         :raises OmnigentError: 404 if no session exists.
         """
         # An empty cursor (``?after=``) means the same as omitting it.
@@ -256,11 +257,17 @@ def register_items_routes(
                     rendered = runner_message_content(content, item.get("created_by"), harness)
                     if rendered != content:
                         item["agent_content"] = rendered
-        return PaginatedList(
-            data=data,
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
+        # Serialize in pydantic's core. Returned as a model, a response_model=None
+        # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
+        # event loop that takes seconds on a large 1000-item page. Same bytes.
+        return Response(
+            content=PaginatedList(
+                data=data,
+                first_id=page.first_id,
+                last_id=page.last_id,
+                has_more=page.has_more,
+            ).model_dump_json(),
+            media_type="application/json",
         )
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
