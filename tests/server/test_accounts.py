@@ -1440,7 +1440,7 @@ def test_admin_can_list_users(accounts_app: TestClient) -> None:
 
 def test_admin_list_excludes_legacy_local_and_public_sentinels(
     accounts_app: TestClient,
-    tmp_path: Path,
+    db_uri: str,
 ) -> None:
     """The Members page hides ``"local"`` and ``"__public__"``.
 
@@ -1453,15 +1453,14 @@ def test_admin_list_excludes_legacy_local_and_public_sentinels(
     so listing them on the Members page is dead weight.
 
     We seed both rows directly (bypassing the accounts API, which
-    rejects reserved names) into the same sqlite file the
+    rejects reserved names) into the database the
     ``accounts_app`` fixture wired up, then confirm the admin
     list filter drops them.
     """
     from omnigent.db.db_models import SqlUser
     from omnigent.db.utils import get_or_create_engine, make_managed_session_maker
 
-    db_url = f"sqlite:///{tmp_path}/test.db"
-    engine = get_or_create_engine(db_url)
+    engine = get_or_create_engine(db_uri)
     session_maker = make_managed_session_maker(engine)
     with session_maker() as session:
         for sentinel in ("local", "__public__"):
@@ -1673,7 +1672,7 @@ def test_admin_can_delete_normal_member(accounts_app: TestClient) -> None:
     assert "alice" not in {u["id"] for u in post["users"]}
 
 
-def test_delete_user_revokes_durable_authority(accounts_app: TestClient, tmp_path: Path) -> None:
+def test_delete_user_revokes_durable_authority(accounts_app: TestClient, db_uri: str) -> None:
     """Deleting a user also kills everything that could act as them later.
 
     Scheduled tasks are disabled, refresh grants revoked, hosts removed,
@@ -1690,7 +1689,6 @@ def test_delete_user_revokes_durable_authority(accounts_app: TestClient, tmp_pat
         SqlAlchemyScheduledTaskStore,
     )
 
-    db_url = f"sqlite:///{tmp_path}/test.db"
     cookie_secret = bytes.fromhex(os.environ["OMNIGENT_ACCOUNTS_COOKIE_SECRET"])
     admin = _login(accounts_app, "admin", "admin-pw-12345")
     invite = admin.post("/auth/invite", json={}).json()["token"]
@@ -1708,13 +1706,13 @@ def test_delete_user_revokes_durable_authority(accounts_app: TestClient, tmp_pat
     refresh_token = r.json()["refresh_token"]
     assert alice.get("/auth/me").status_code == 200
 
-    tasks = SqlAlchemyScheduledTaskStore(db_url)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
     task = tasks.create(
         uuid.uuid4().hex, "nightly", "do it", "FREQ=DAILY", "alice", uuid.uuid4().hex, "UTC"
     )
-    hosts = HostStore(db_url)
+    hosts = HostStore(db_uri)
     host = hosts.upsert_on_connect(uuid.uuid4().hex, "laptop", "alice")
-    grants = DeviceGrantStore(db_url)
+    grants = DeviceGrantStore(db_uri)
     grant = grants.get_by_refresh_hash(hash_secret(refresh_token, cookie_secret))
     assert grant is not None and grant.user_id == "alice"
 
