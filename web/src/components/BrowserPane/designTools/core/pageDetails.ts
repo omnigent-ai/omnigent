@@ -15,8 +15,10 @@ export interface PageDetails {
 const MAX_LINES = 16;
 const LABEL_MAX = 40;
 const VALUE_MAX = 400;
-// eslint-disable-next-line no-control-regex -- stripping control characters from page text
-const CONTROL = /[\u0000-\u001F\u007F-\u009F\u2028\u2029​‎‏‪-‮⁠⁦-⁩﻿]/g;
+/* eslint-disable no-control-regex -- stripping control characters from page text */
+const CONTROL =
+  /[\u0000-\u001F\u007F-\u009F\u2028\u2029\u200B\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+/* eslint-enable no-control-regex */
 // A label names a line, like a form field: words, not markup or a second sentence.
 const LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._/()-]*$/u;
 
