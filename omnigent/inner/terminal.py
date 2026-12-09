@@ -1112,7 +1112,8 @@ def reap_orphaned_terminals() -> int:
         claim = owner_claim.read_owner_claim(entry)
         if claim is None or not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
             continue
-        socket_path = entry / "tmux.sock"
+        isolated_socket = entry / "control" / "tmux.sock"
+        socket_path = isolated_socket if isolated_socket.exists() else entry / "tmux.sock"
         had_socket = socket_path.exists()
         if had_socket:
             try:
@@ -1449,6 +1450,7 @@ class TerminalInstance:
     # Unix socket don't outlive the terminal.
     _egress_handle: EgressProxyHandle | None = field(default=None, repr=False)
     _egress_tmpdir: Path | None = field(default=None, repr=False)
+    _target_environment_path: Path | None = field(default=None, init=False, repr=False)
     _git_ssh_broker: GitSshBroker | None = field(default=None, repr=False)
     _git_ssh_tmpdir: Path | None = field(default=None, repr=False)
     _tcp_egress_broker: TcpEgressBroker | None = field(default=None, repr=False)
@@ -2034,7 +2036,17 @@ class TerminalInstance:
     async def _create_exec_launcher(
         self, cli_path: str, policy: SandboxPolicy, *, cwd: str | None = None
     ) -> str:
-        if cwd is None:
+        if self._target_environment_path is not None:
+            build_task = asyncio.create_task(
+                asyncio.to_thread(
+                    create_exec_launcher,
+                    cli_path,
+                    policy,
+                    cwd=cwd,
+                    target_environment_path=str(self._target_environment_path),
+                )
+            )
+        elif cwd is None:
             build_task = asyncio.create_task(
                 asyncio.to_thread(create_exec_launcher, cli_path, policy)
             )
@@ -2120,6 +2132,8 @@ class TerminalInstance:
         sandbox_for_launcher: SandboxPolicy | None = self.sandbox_policy
         if sandbox_for_launcher is not None and sandbox_for_launcher.active:
             env = strip_desktop_session_env(env)
+            if sandbox_for_launcher.credential_proxy is not None and not self.egress_rules:
+                raise ValueError("Terminal credential proxy requires explicit egress rules")
             if self.egress_rules or self.model_access is not None:
                 bootstrap_task = asyncio.create_task(
                     asyncio.to_thread(self._bootstrap_egress_proxy, sandbox_for_launcher, env)
@@ -2464,15 +2478,13 @@ class TerminalInstance:
         mtls_identities = (
             credential_runtime.mtls_identities if credential_runtime is not None else None
         )
-        require_auth = bool(rewrites or mtls_identities)
         self._egress_handle = start_egress_proxy(
             rules=self.egress_rules or [],
             tmpdir=self._egress_tmpdir,
             allow_private_destinations=self.egress_allow_private_destinations,
-            # Credential rewrites and mTLS identities require proxy auth. Because tmux
-            # closes inherited FDs before exec, the token is placed in the pane spawn
-            # env (visible to same-UID ps -E); credential-free terminals stay tokenless.
-            require_auth=require_auth,
+            # Every terminal proxy requires auth. Its token reaches the target only through
+            # the environment file the launcher applies after containment, never the pane env.
+            require_auth=True,
             credential_rewrites=rewrites,
             mtls_identities=mtls_identities,
             model_access=self.model_access,
@@ -2484,8 +2496,24 @@ class TerminalInstance:
             env,
             relay_port=self._egress_handle.relay_port,
             ca_bundle_path=self._egress_handle.ca_bundle_path,
-            auth_token=self._egress_handle.auth_token if require_auth else None,
+            auth_token=None,
         )
+        target_overrides: dict[str, str] = {}
+        apply_egress_env(
+            target_overrides,
+            relay_port=self._egress_handle.relay_port,
+            ca_bundle_path=self._egress_handle.ca_bundle_path,
+            auth_token=self._egress_handle.auth_token,
+        )
+        self._target_environment_path = self._egress_tmpdir / "target-environment.json"
+        descriptor = os.open(
+            self._target_environment_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as target_environment:
+            json.dump(
+                {"inherit": True, "unset": [], "variables": {}, "overrides": target_overrides},
+                target_environment,
+            )
         return replace(
             sandbox,
             allow_network=False,
@@ -2554,6 +2582,7 @@ class TerminalInstance:
         if self._egress_tmpdir is not None:
             cleanup_private_tmpdir(self._egress_tmpdir)
             self._egress_tmpdir = None
+        self._target_environment_path = None
         self._stop_git_ssh()
         self._stop_tcp_egress()
 
@@ -3676,6 +3705,19 @@ def create_terminal_instance(
                 if sandbox.active:
                     if os_env is not None:
                         os_env.prepare_sandbox(sandbox)
+                    if sandbox.backend_type == "linux_bwrap":
+                        control_dir = private_dir / "control"
+                        control_dir.mkdir(mode=0o700)
+                        socket_path = control_dir / "tmux.sock"
+                        sandbox = replace(
+                            sandbox, mask_paths=[*(sandbox.mask_paths or []), control_dir]
+                        )
+                        executable_paths = [
+                            Path(os.path.realpath(executable))
+                            for tool in ("git", "gh", "claude", "codex")
+                            if (executable := shutil.which(tool)) is not None
+                        ]
+                        sandbox = with_additional_read_roots(sandbox, executable_paths)
                     # Add the private dir to write roots so a forked working
                     # tree (``private_dir/root``) and the instance dir stay
                     # writable inside the pane.
