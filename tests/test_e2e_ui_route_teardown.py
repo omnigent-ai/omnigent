@@ -42,8 +42,9 @@ class FakePage:
 
 
 class FakeContext:
-    def __init__(self, pages):
+    def __init__(self, pages, error=None):
         self.pages = pages
+        self.error = error
         self.tracing = FakeTracing()
 
     def on(self, event, callback):
@@ -51,16 +52,21 @@ class FakeContext:
 
     def unroute_all(self, behavior=None):
         log(f"context.unroute_all({behavior})")
+        if self.error:
+            raise RuntimeError(self.error)
 
     def close(self, **kwargs):
         log("context.close")
 
 
 class FakeBrowser:
-    page_error = None
+    # Errors the next context's unroutes raise, by target name.
+    errors = {}
 
     def new_context(self, **kwargs):
-        return FakeContext([FakePage("first", self.page_error), FakePage("second")])
+        errors, self.errors = self.errors, {}
+        pages = [FakePage("first", errors.get("first")), FakePage("second")]
+        return FakeContext(pages, errors.get("context"))
 
 
 @pytest.fixture(scope="session")
@@ -82,10 +88,14 @@ def test_closed_by_the_test(context):
     log("body")
 
 
-def test_closed_although_unrouting_fails(browser, new_context):
-    browser.page_error = "page is gone"
+def test_unroutes_the_rest_when_a_page_fails(browser, new_context):
+    browser.errors = {"first": "first page is gone"}
     new_context()
-    browser.page_error = None
+
+
+def test_reports_the_first_unroute_error(browser, new_context):
+    browser.errors = {"first": "first page is gone", "context": "context is gone"}
+    new_context()
 
 
 def test_a_context_the_test_opens_itself_is_left_alone(browser):
@@ -116,9 +126,18 @@ def test_contexts_unroute_before_they_close(
         "-q", "-p", "no:cacheprovider", "-p", "pytest_playwright.pytest_playwright"
     )
 
-    # The unroute error surfaces in teardown, after the context still closed.
-    result.assert_outcomes(passed=4, errors=1)
-    result.stdout.fnmatch_lines(["*RuntimeError: page is gone*"])
+    # An unroute error surfaces in its own test's teardown, after every target
+    # was unrouted and the context still closed; only the first error is raised.
+    result.assert_outcomes(passed=5, errors=2)
+    result.stdout.fnmatch_lines(
+        [
+            "*ERROR at teardown of test_unroutes_the_rest_when_a_page_fails*",
+            "*RuntimeError: first page is gone",
+            "*ERROR at teardown of test_reports_the_first_unroute_error*",
+            "*RuntimeError: first page is gone",
+        ]
+    )
+    result.stdout.no_fnmatch_line("*RuntimeError: context is gone*")
     calls: dict[str, list[str]] = {}
     for line in log.read_text().splitlines():
         nodeid, entry = line.split("|", 1)
@@ -126,9 +145,7 @@ def test_contexts_unroute_before_they_close(
     assert calls == {
         "test_closed_at_teardown[chromium]": ["body", *_UNROUTE, *_PLAYWRIGHT_CLOSE],
         "test_closed_by_the_test[chromium]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE, "body"],
-        "test_closed_although_unrouting_fails[chromium]": [
-            "first.unroute_all(ignoreErrors)",
-            *_PLAYWRIGHT_CLOSE,
-        ],
+        "test_unroutes_the_rest_when_a_page_fails[chromium]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE],
+        "test_reports_the_first_unroute_error[chromium]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE],
         "test_a_context_the_test_opens_itself_is_left_alone[chromium]": ["context.close"],
     }

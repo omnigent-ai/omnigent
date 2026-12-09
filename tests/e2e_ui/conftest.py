@@ -492,16 +492,22 @@ def _unroute_before_close(context: BrowserContext) -> None:
     context closes, reading that response fails, and Playwright raises the error
     on the worker's next call, in another test. ``ignoreErrors`` drops such late
     failures; ``wait`` would block on routes a test parked and never handled.
+    One target failing to unroute must not leave the others' handlers in place.
     """
     close = context.close
 
     def close_after_unrouting(*args: Any, **kwargs: Any) -> None:
+        first_error: Exception | None = None
         try:
-            for page in context.pages:
-                page.unroute_all(behavior="ignoreErrors")
-            context.unroute_all(behavior="ignoreErrors")
+            for target in (*context.pages, context):
+                try:
+                    target.unroute_all(behavior="ignoreErrors")
+                except Exception as exc:
+                    first_error = first_error or exc
         finally:
             close(*args, **kwargs)
+        if first_error is not None:
+            raise first_error
 
     context.close = close_after_unrouting  # type: ignore[method-assign]
 
