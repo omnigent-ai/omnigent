@@ -251,8 +251,9 @@ the header menu), and each place is a separate entry point.
   the owner can manage Slack links whenever Factory and beta storage are available.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles, each opening its session; a role with none says
-  **No session** and opens in the Team dialog, where it starts. **Edit team**
-  opens the roles and role-session controls,
+  **No session** and opens in the Team dialog, where it starts. On desktop the
+  rail and its open tool run the window's full height, beside the project header.
+  **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
   **New team member** (Managers and the owner), the Lead, the roles, a
   **Retired** group whose **Restore** brings a role back, and **Routing**. A new

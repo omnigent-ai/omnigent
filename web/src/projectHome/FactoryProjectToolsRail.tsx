@@ -1,9 +1,18 @@
 // A Factory board's project tools, Files and Team, opened from a rail of tabs on the board's
 // right edge. The open tool is the `tool` search parameter; the panel's width persists.
+// On desktop the rail and open tool run the window's full height, beside the shell header.
 // Phones have no rail: a tool fills the screen.
 
-import { useId, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import {
+  useId,
+  useLayoutEffect,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { ClockIcon, FolderIcon, UsersIcon } from "lucide-react";
+import { create } from "zustand";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
@@ -37,6 +46,23 @@ export const FACTORY_PROJECT_TOOL_MIN_WIDTH_PX = 320;
 const BOARD_MIN_WIDTH_PX = 320;
 const TOOL_MAX_WIDTH_PX = 640;
 const TOOL_DEFAULT_WIDTH_PX = 448;
+const TABS_WIDTH = "3.25rem";
+
+/** The board's room below the shell header, which the project page adds to its clearance. */
+export const FACTORY_BOARD_EXTRA_TOP = "0.5rem";
+// The tools rise through the page's header clearance to the window's top.
+const TOOLS_RISE = `calc(-1 * (${FACTORY_BOARD_EXTRA_TOP} + var(--omnigent-header-height)))`;
+
+interface ProjectToolsColumnState {
+  width: string | null;
+  setWidth: (width: string | null) => void;
+}
+
+/** The desktop tools column's width as a CSS length, which the shell header keeps clear of. */
+export const useProjectToolsColumnStore = create<ProjectToolsColumnState>((set) => ({
+  width: null,
+  setWidth: (width) => set({ width }),
+}));
 const KEY_STEPS: Partial<Record<string, -1 | 1>> = {
   ArrowUp: -1,
   ArrowLeft: -1,
@@ -115,6 +141,10 @@ export function FactoryProjectToolsRail({
       label: "Resize project tools panel",
     },
   );
+  const columnWidth = phone ? null : `calc(${resize.panelWidth ?? 0}px + ${TABS_WIDTH})`;
+  const setColumnWidth = useProjectToolsColumnStore((state) => state.setWidth);
+  useLayoutEffect(() => setColumnWidth(columnWidth), [columnWidth, setColumnWidth]);
+  useLayoutEffect(() => () => setColumnWidth(null), [setColumnWidth]);
 
   // Arrow keys and Home/End move focus along the rail; Enter or Space opens the tab. Opening
   // on arrow would move focus into a panel and close a ticket on every pass.
@@ -138,7 +168,9 @@ export function FactoryProjectToolsRail({
       role="tablist"
       aria-label="Project tools"
       aria-orientation="vertical"
-      className="flex w-13 shrink-0 flex-col items-center gap-1 p-2"
+      // Collapsed, the tabs carry the sidebar's left edge; an open panel carries it otherwise.
+      className={cn("flex shrink-0 flex-col items-center gap-1 p-2", !activeTool && "border-l")}
+      style={{ width: TABS_WIDTH, marginTop: TOOLS_RISE }}
     >
       {tools.map((tool, index) => {
         const selected = tool.id === selectedTool;
@@ -186,7 +218,7 @@ export function FactoryProjectToolsRail({
               paddingTop: "var(--omnigent-inset-top, 0px)",
               paddingBottom: "var(--omnigent-inset-bottom, 0px)",
             }
-          : { width: resize.panelWidth }
+          : { width: resize.panelWidth, marginTop: TOOLS_RISE }
       }
     >
       {!phone && (

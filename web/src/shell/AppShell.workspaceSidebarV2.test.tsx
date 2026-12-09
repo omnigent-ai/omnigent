@@ -21,6 +21,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
+import { PROJECT_ID_PARAM } from "@/projectHome/projectHomeNavigation";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
@@ -194,6 +196,8 @@ vi.mock("@/hooks/useAgents", () => ({
 vi.mock("./Sidebar", () => ({
   Sidebar: () => <div data-testid="sidebar" />,
   isMobileViewport: vi.fn(() => false),
+  // A project page's header asks for its folder menu.
+  useProjectFolderMenu: () => ({ actions: {}, dialogs: null }),
 }));
 vi.mock("./PullRequestPanel", () => ({
   selectPullRequestInPanel: vi.fn(),
@@ -386,6 +390,7 @@ function renderShell(info: ServerInfo | "loading", entry = "/c/conv_ws") {
               <Routes>
                 <Route element={<AppShell />}>
                   <Route path="c/:conversationId" element={<ChatProbe />} />
+                  <Route path="projects/:projectName" element={<p>Project home</p>} />
                 </Route>
               </Routes>
             </MemoryRouter>
@@ -749,6 +754,26 @@ describe("workspace_sidebar_v2", () => {
     resizeTo(DESKTOP);
     await waitFor(() => expect(tabs.host).toMatchObject({ placement: "rail" }));
     expect(Number.parseFloat(offset())).toBeGreaterThan(0);
+  });
+
+  it("keeps the header clear of a Factory board's tools column on its project page only", async () => {
+    setViewport(DESKTOP);
+    act(() => useProjectToolsColumnStore.getState().setWidth("calc(448px + 3.25rem)"));
+    onTestFinished(() => useProjectToolsColumnStore.getState().setWidth(null));
+    // The header's column, which sets the room the header leaves on its right.
+    const offset = () =>
+      document
+        .querySelector(".chat-header")!
+        .parentElement!.style.getPropertyValue("--workspace-panel-offset");
+    const project = renderShell(withFlag(true), `/projects/Payments?${PROJECT_ID_PARAM}=p1`);
+    expect(await screen.findByText("Project home")).toBeInTheDocument();
+    expect(offset()).toBe("calc(448px + 3.25rem)");
+    project.unmount();
+
+    // A session page leaves a stale width alone.
+    renderShell(withFlag(true));
+    expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
+    expect(offset()).not.toContain("3.25rem");
   });
 
   it("shows the tabs in the Workspace drawer in a narrow desktop window", async () => {
