@@ -49,7 +49,7 @@ function isTicketWatchArray(value: unknown): value is TicketWatch[] {
   );
 }
 
-type FrameListener = (frame: SessionUpdatesFrame) => void;
+type FrameListener = (frame: SessionUpdatesFrame, discovered?: readonly string[]) => void;
 
 export interface WatchOptions {
   force?: boolean;
@@ -494,8 +494,8 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     });
   }
 
-  private deliver(frame: SessionUpdatesFrame): void {
-    for (const listener of this.listeners) listener(frame);
+  private deliver(frame: SessionUpdatesFrame, discovered?: readonly string[]): void {
+    for (const listener of this.listeners) listener(frame, discovered);
   }
 
   private syncConnected(): void {
@@ -520,11 +520,6 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
   // ── This tab's socket ──────────────────────────────────────────────────
 
   private onTransportFrame(frame: SessionUpdatesFrame): void {
-    if (this.mode === "direct" || this.mode === "detached" || this.handingOff) {
-      this.deliver(frame);
-      return;
-    }
-    if (this.mode !== "leader" || this.environment === null) return;
     // The server announces a session on its own only in a delta, and only one
     // it wasn't watching when it sent the delta. What this tab last asked for
     // doesn't say: the server may be behind it, in either direction.
@@ -532,6 +527,11 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       frame.type === "changed"
         ? frame.items.map((item) => item.id).filter((id) => !this.transport.isWatching(id))
         : [];
+    if (this.mode === "direct" || this.mode === "detached" || this.handingOff) {
+      this.deliver(frame, discovered);
+      return;
+    }
+    if (this.mode !== "leader" || this.environment === null) return;
     // A snapshot restates what the server was watching; tell tabs waiting on
     // one whether it had all of their ids.
     const covers =
@@ -547,7 +547,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       new Set(discovered),
       frame.type === "snapshot" && this.watched.every((id) => this.transport.isWatching(id)),
     );
-    if (own !== null) this.deliver(own);
+    if (own !== null) this.deliver(own, discovered);
   }
 
   private onTransportStatus(): void {
@@ -670,7 +670,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     const covered = tabId !== undefined && message.covers?.includes(tabId) === true;
     if (covered) this.endHandoff();
     const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered), covered);
-    if (own !== null) this.deliver(own);
+    if (own !== null) this.deliver(own, message.discovered);
   }
 
   // ── Leader ─────────────────────────────────────────────────────────────

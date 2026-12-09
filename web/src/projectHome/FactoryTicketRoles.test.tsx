@@ -1,11 +1,16 @@
-// Guards card freshness and request budgets without changing sidebar membership or retaining watches.
+// Guards card freshness, late-frame sidebar isolation, and legitimate session discovery.
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
+import { fetchConversationsPage } from "@/hooks/useConversations";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
-import { recentlyCreatedSessions, type ConversationsInfiniteData } from "@/lib/sessionListCache";
+import {
+  clearRecentlyCreated,
+  recentlyCreatedSessions,
+  type ConversationsInfiniteData,
+} from "@/lib/sessionListCache";
 import { FactoryTicketRoles, useSessionReadable } from "./FactoryTicketRoles";
 
 // Only the browser transport is replaced; the socket, cache and components run together.
@@ -46,12 +51,16 @@ function Readable() {
 afterEach(() => {
   cleanup();
   sessionUpdatesSocket.stop();
+  clearRecentlyCreated();
   CardSocket.instances = [];
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
-async function cardSocketJourney(initialReadFails: boolean) {
+async function cardSocketJourney(
+  initialReadFails: boolean,
+  insertAfterUnmount?: "list" | "discovery",
+) {
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", CardSocket);
   const requests: string[] = [];
@@ -70,6 +79,27 @@ async function cardSocketJourney(initialReadFails: boolean) {
     requests.push(url.pathname);
     if (url.pathname === "/v1/sessions/card-session" && failRead) {
       return new Response("{}", { status: 503 });
+    }
+    if (url.pathname === "/v1/sessions") {
+      return new Response(
+        JSON.stringify({
+          object: "list",
+          data: [
+            {
+              ...row(),
+              id: "sidebar-session",
+              object: "conversation",
+              title: "Recent session",
+              created_at: 100,
+              updated_at: 100,
+            },
+            { ...row(), object: "conversation", title: null, updated_at: 1 },
+          ],
+          first_id: "sidebar-session",
+          last_id: "card-session",
+          has_more: false,
+        }),
+      );
     }
     const body =
       url.pathname === "/v1/sessions/card-session"
@@ -140,6 +170,11 @@ async function cardSocketJourney(initialReadFails: boolean) {
     );
   }
   const view = render(<App readable={initialReadFails} />);
+  if (insertAfterUnmount) {
+    await act(async () => {
+      CardSocket.instances.at(-1)!.open();
+    });
+  }
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);
   });
@@ -150,6 +185,70 @@ async function cardSocketJourney(initialReadFails: boolean) {
     initialReadFails ? "Unavailable" : "Idle",
   );
   const socket = CardSocket.instances.at(-1)!;
+  if (insertAfterUnmount) {
+    // A watches the sidebar; B adds the card; C removes its last observer.
+    view.rerender(<App cards={false} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(socket.sent.map((watch) => watch.session_ids)).toEqual([
+      ["sidebar-session"],
+      ["sidebar-session", "card-session"],
+      ["sidebar-session"],
+    ]);
+    const sidebar = client.getQueryData<ConversationsInfiniteData>(sidebarKey)!.pages[0].data[0];
+    await act(async () => {
+      socket.emit({ type: "snapshot", items: [sidebar] });
+    });
+    expect.soft(sidebarIds()).toEqual(["sidebar-session"]);
+    expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
+    await act(async () => {
+      socket.emit({ type: "snapshot", items: [sidebar, row()] });
+    });
+    expect.soft(sidebarIds()).toEqual(["sidebar-session"]);
+    expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
+    await act(async () => {
+      socket.emit({ type: "changed", items: [{ ...row(), status: "running" }] });
+      socket.emit({ type: "snapshot", items: [sidebar] });
+    });
+    expect.soft(sidebarIds()).toEqual(["sidebar-session"]);
+    expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
+    if (insertAfterUnmount === "list") {
+      await act(async () => {
+        await client.fetchQuery({
+          queryKey: sidebarKey,
+          queryFn: async () => ({
+            pages: [
+              await fetchConversationsPage({
+                searchQuery: "",
+                includeArchived: false,
+                queryClient: client,
+              }),
+            ],
+            pageParams: [undefined],
+          }),
+          staleTime: 0,
+        });
+      });
+    } else {
+      // After C, an unsolicited announcement is normal sidebar discovery.
+      await act(async () => {
+        socket.emit({ type: "changed", items: [row()] });
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(sidebarIds()).toEqual(
+      insertAfterUnmount === "list"
+        ? ["sidebar-session", "card-session"]
+        : ["card-session", "sidebar-session"],
+    );
+    expect(recentlyCreatedSessions.has("card-session")).toBe(insertAfterUnmount === "discovery");
+    expect(socket.sent.at(-1)?.session_ids).toContain("card-session");
+    client.clear();
+    return;
+  }
   await act(async () => {
     socket.open();
     socket.emit({ type: "snapshot", items: [row()] });
@@ -231,5 +330,10 @@ async function cardSocketJourney(initialReadFails: boolean) {
 
 it.each([false, true])(
   "streams cards and preserves the fallback (initial read fails: %s)",
-  cardSocketJourney,
+  (initialReadFails) => cardSocketJourney(initialReadFails),
+);
+
+it.each(["list", "discovery"] as const)(
+  "isolates queued card frames after unmount and permits a legitimate %s insert",
+  (source) => cardSocketJourney(false, source),
 );

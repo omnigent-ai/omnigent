@@ -1,3 +1,4 @@
+// Guards shared-tab watch acknowledgement and discovery through browser transport boundaries.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionListWireItem } from "./sessionListCache";
 import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
@@ -319,8 +320,12 @@ describe("SharedSessionUpdates", () => {
         environment("follower"),
       );
       const received: SessionUpdatesFrame[] = [];
+      const announcements: string[][] = [];
       const watched = target === "leader" ? first : second;
-      watched.subscribe((frame) => received.push(frame));
+      watched.subscribe((frame, discovered = []) => {
+        received.push(frame);
+        announcements.push([...discovered]);
+      });
       try {
         const firstIds = target === "leader" ? ["card-session"] : ["other"];
         first.setWatched(firstIds);
@@ -339,6 +344,11 @@ describe("SharedSessionUpdates", () => {
         (target === "leader" ? second : first).setWatched(["other", "new-other"]);
         wire.emit({ type: "snapshot", items: [row("other"), row("new-other")] });
         expect(received.at(-1)).toEqual({ type: "snapshot", items: [] });
+        watched.setWatched([]);
+        wire.emit({ type: "snapshot", items: [row("other"), row("new-other")] });
+        wire.emit({ type: "changed", items: [row("card-session")] });
+        expect(received.at(-1)).toEqual({ type: "changed", items: [row("card-session")] });
+        expect(announcements.at(-1)).toEqual(["card-session"]);
       } finally {
         first.stop();
         second.stop();
