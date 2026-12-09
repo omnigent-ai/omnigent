@@ -127,7 +127,7 @@ import { FileViewer } from "./FileViewer";
 import { ResponsiveViewerSlot } from "./ResponsiveViewerSlot";
 import { TasksPanel } from "./TasksPanel";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
-import { PullRequestPanel } from "./PullRequestPanel";
+import { LazyPullRequestPanel } from "./LazyPullRequestPanel";
 import type { ChangedSort } from "./FlatFileList";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { useTerminalStatuses } from "./useTerminalStatuses";
@@ -2755,7 +2755,7 @@ function WorkspacePanelImpl({
               </RenderErrorBoundary>
             ) : scopeView === "github" ? (
               <RenderErrorBoundary name="pull requests" resetKey={conversationId}>
-                <PullRequestPanel conversationId={conversationId} active={open && !inert} />
+                <LazyPullRequestPanel conversationId={conversationId} active={open && !inert} />
               </RenderErrorBoundary>
             ) : scopeView === "tasks" && conversationId ? (
               <RenderErrorBoundary name="tasks" resetKey={conversationId}>

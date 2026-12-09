@@ -199,8 +199,8 @@ vi.mock("./Sidebar", () => ({
   // A project page's header asks for its folder menu.
   useProjectFolderMenu: () => ({ actions: {}, dialogs: null }),
 }));
+vi.mock("./classicPullRequestPanelView", () => ({ selectPullRequestInPanel: vi.fn() }));
 vi.mock("./PullRequestPanel", () => ({
-  selectPullRequestInPanel: vi.fn(),
   PullRequestPanel: () => <div data-testid="github-panel" />,
 }));
 vi.mock("./FilesPanel", () => ({

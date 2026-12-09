@@ -43,9 +43,6 @@ import { IN_APP_SPACE_OPEN } from "./spaceNavigation";
 import { SharedSpaceTemplates } from "./SharedSpaceTemplates";
 import { SpaceTemplatePreview } from "./SpaceTemplatePreview";
 
-/** The longest name the server takes. */
-export const MAX_SPACE_NAME_LENGTH = 120;
-
 /** The blank template's name until its first build names it. */
 const UNTITLED_SPACE = "Untitled space";
 

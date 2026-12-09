@@ -251,9 +251,9 @@ import {
   usePullRequestReviewCandidates,
 } from "@/hooks/usePullRequests";
 
+import { selectPullRequestInPanel } from "./classicPullRequestPanelView";
 import {
   PullRequestPanel,
-  selectPullRequestInPanel,
   derivePullRequestPanelState,
   LARGE_DIFF_THRESHOLD,
   type PullRequestSubtab,

@@ -10,6 +10,7 @@
 //   Existing comments highlight the lines they span. Clicking inside a
 //   highlighted range navigates to that comment in CommentsPanel.
 
+import { CodeViewerLoading } from "./CodeViewerLoading";
 import { useFileViewer, type FilePosition } from "./FileViewerContext";
 import { isFilePositionPending } from "./filePositionState";
 import { createPortal } from "react-dom";
@@ -1015,13 +1016,7 @@ export function CodeViewer({
       </div>
     );
   }
-  if (fileQuery.isLoading) {
-    return (
-      <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
-        Loading…
-      </div>
-    );
-  }
+  if (fileQuery.isLoading) return <CodeViewerLoading />;
   // A failed refresh keeps the loaded content (and any unsaved edits) on screen.
   if (fileQuery.isLoadingError) {
     return (

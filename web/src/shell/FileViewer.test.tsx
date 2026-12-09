@@ -516,7 +516,7 @@ function clearIOSViewport(): void {
 describe("FileViewer render failures", () => {
   it.each(["retry", "source", "another file"])(
     "contains a preview crash and recovers through %s",
-    (recovery) => {
+    async (recovery) => {
       const error = new Error("File preview failed");
       const suppressExpectedError = (event: ErrorEvent) => {
         if (event.error === error) event.preventDefault();
@@ -536,6 +536,8 @@ describe("FileViewer render failures", () => {
       );
       try {
         const view = render(tree());
+        // The viewer's code loads on the first file opened.
+        expect(await screen.findByTestId("code-viewer")).toBeInTheDocument();
         const draft = screen.getByRole("textbox", { name: "Chat draft" });
         fireEvent.change(draft, { target: { value: "Unsent message" } });
         broken = true;

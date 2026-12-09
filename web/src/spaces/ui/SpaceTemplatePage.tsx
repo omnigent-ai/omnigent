@@ -23,12 +23,12 @@ import {
   type SpaceTemplateSummary,
   createSpaceFromTemplate,
   getSpaceTemplate,
+  MAX_SPACE_NAME_LENGTH,
 } from "@/spaces/api/spaceApi";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { useNavigate, useParams } from "@/lib/routing";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { useSpaceNavigate } from "./spaceNavigation";
-import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { SpaceTemplatePreview } from "./SpaceTemplatePreview";
 import { SPACES_KEY, invalidateSpaces } from "./spaceQueries";
 

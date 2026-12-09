@@ -146,7 +146,7 @@ import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { usePendingWork } from "@/hooks/usePendingWork";
 import { pendingFileName } from "@/lib/pendingWork";
-import { CodeViewer } from "./CodeViewer";
+import { CodeViewerLoading } from "./CodeViewerLoading";
 import {
   MONACO_SPLIT_BREAKPOINT,
   type SaveStatus,
@@ -173,6 +173,8 @@ const loadMonacoDiffViewer = () => import("./MonacoDiffViewer");
 const MonacoDiffViewer = lazy(() =>
   loadMonacoDiffViewer().then((m) => ({ default: m.MonacoDiffViewer })),
 );
+// Its Markdown preview, rich text editor and media viewers load with the first file opened.
+const CodeViewer = lazy(() => import("./CodeViewer").then((m) => ({ default: m.CodeViewer })));
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -2233,33 +2235,36 @@ function FileViewerBody({
                   )
                 )
               ) : (
-                <CodeViewer
-                  position={filePosition}
-                  conversationId={conversationId}
-                  path={path}
-                  fileQuery={fileQuery}
-                  onDirtyChange={handleDirtyChange}
-                  onSaveStatusChange={setSaveStatus}
-                  comments={openComments}
-                  addressedComments={addressedComments}
-                  activeSelection={activeSelection}
-                  onSetActiveSelection={handleSetActiveSelection}
-                  pendingBodyRef={pendingBodyRef}
-                  panelOpen={open}
-                  mediaActive={onScreen}
-                  searchOpen={searchOpen}
-                  setSearchOpen={setSearchOpen}
-                  ownsFindShortcut={ownsFindShortcut}
-                  searchFocusNonce={searchFocusNonce}
-                  searchInputRef={searchInputRef}
-                  viewMode={viewMode}
-                  markdownSourceFallback={markdownSourceFallback ?? false}
-                  wrapLines={wrapLines}
-                  tocOpen={tocOpen}
-                  onTocToggle={() => setTocOpen((prev) => !prev)}
-                  onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
-                  attachToAgent={attachToAgent}
-                />
+                // The fallback matches the viewer's own loading state, so the file shows no extra step.
+                <Suspense fallback={<CodeViewerLoading />}>
+                  <CodeViewer
+                    position={filePosition}
+                    conversationId={conversationId}
+                    path={path}
+                    fileQuery={fileQuery}
+                    onDirtyChange={handleDirtyChange}
+                    onSaveStatusChange={setSaveStatus}
+                    comments={openComments}
+                    addressedComments={addressedComments}
+                    activeSelection={activeSelection}
+                    onSetActiveSelection={handleSetActiveSelection}
+                    pendingBodyRef={pendingBodyRef}
+                    panelOpen={open}
+                    mediaActive={onScreen}
+                    searchOpen={searchOpen}
+                    setSearchOpen={setSearchOpen}
+                    ownsFindShortcut={ownsFindShortcut}
+                    searchFocusNonce={searchFocusNonce}
+                    searchInputRef={searchInputRef}
+                    viewMode={viewMode}
+                    markdownSourceFallback={markdownSourceFallback ?? false}
+                    wrapLines={wrapLines}
+                    tocOpen={tocOpen}
+                    onTocToggle={() => setTocOpen((prev) => !prev)}
+                    onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
+                    attachToAgent={attachToAgent}
+                  />
+                </Suspense>
               )}
             </RenderErrorBoundary>
           </div>
