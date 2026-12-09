@@ -77,6 +77,7 @@ class Feature(StrEnum):
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
+    REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
@@ -530,6 +531,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.27.0",
         follows=Feature.WORKSPACE_SIDEBAR_V2,
+    ),
+    FeatureDefinition(
+        feature=Feature.REDUCED_UI_POLLING,
+        description="Pause hidden-tab polls and slow healthy sidebar polling during live updates",
+        owner="web",
+        review_by_release="0.32.0",
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.SHARED_SESSION_UPDATES_SOCKET,

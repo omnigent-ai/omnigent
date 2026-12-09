@@ -13,6 +13,11 @@
 import { useEffect, useState } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { onHostStatusChanged } from "@/lib/nativeBridge";
+import {
+  getCachedServerInfo,
+  reducedUiPollingEnabled,
+  initialServerInfo,
+} from "@/lib/capabilities";
 
 // Minimal shape the poller needs from each session: just its id. Both
 // the sidebar `Conversation` list and a single-session snapshot satisfy
@@ -126,13 +131,18 @@ export function useRunnerHealth(
 
     const ids = sessions.map((c) => c.id);
 
+    let pauseWhileHidden = reducedUiPollingEnabled();
+    const isVisible = () => !pauseWhileHidden || document.visibilityState !== "hidden";
     let cancelled = false;
+    let inFlight = false;
     // Self-rescheduling poll: backs off on error so we don't hammer
     // /health when it's already returning 5xx.
     let nextDelayMs = POLL_INTERVAL_MS;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     async function poll(scheduled: boolean) {
+      if (cancelled || inFlight || !isVisible()) return;
+      inFlight = true;
       let success = false;
       try {
         const param = ids.join(",");
@@ -161,18 +171,38 @@ export function useRunnerHealth(
       } catch {
         // Network error — leave current state unchanged.
       }
+      inFlight = false;
       if (cancelled) return;
       if (success) {
         nextDelayMs = POLL_INTERVAL_MS;
       } else {
         nextDelayMs = Math.min(nextDelayMs * 2, POLL_MAX_INTERVAL_MS);
       }
-      timer = setTimeout(() => void poll(true), nextDelayMs);
+      if (isVisible()) {
+        timer = setTimeout(() => void poll(true), nextDelayMs);
+      }
     }
 
+    const onVisibilityChange = () => {
+      if (timer !== null) clearTimeout(timer);
+      if (isVisible()) void poll(false);
+    };
+    if (pauseWhileHidden) document.addEventListener("visibilitychange", onVisibilityChange);
+    if (getCachedServerInfo() === null) {
+      void initialServerInfo.then(() => {
+        if (cancelled || !reducedUiPollingEnabled()) return;
+        pauseWhileHidden = true;
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        if (!isVisible() && timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      });
+    }
     void poll(false);
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (timer !== null) clearTimeout(timer);
     };
   }, [sessions, hostStatusRevision]);
