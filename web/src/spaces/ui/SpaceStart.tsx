@@ -10,7 +10,7 @@ import { SessionStartFields, useSessionStart } from "@/components/sessionStart/S
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link, useNavigate } from "@/lib/routing";
-import { type Space, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
+import { type Space, createSpace, deleteSpace, linkSpaceToSession } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending, openSpaceInSession } from "@/spaces/host/spaceSession";
@@ -100,7 +100,15 @@ function SpaceStartContent({
   // keeps drafts, and is removed where it can't.
   const keepsDraftsRef = useRef(keepsDrafts);
   keepsDraftsRef.current = keepsDrafts;
-  useEffect(() => () => dropUnfinished({ keepDraft: keepsDraftsRef.current }), [dropUnfinished]);
+  // Whether a Build's session is being created now. Whether its space is kept is decided once
+  // that is known: a space whose session started is never removed.
+  const launching = useRef(false);
+  useEffect(
+    () => () => {
+      if (!launching.current) dropUnfinished({ keepDraft: keepsDraftsRef.current });
+    },
+    [dropUnfinished],
+  );
   const build = async (description: string) => {
     // The description changed since the failed try: its space is not this one.
     if (unfinished.current !== null && unfinished.current.description !== description) {
@@ -114,15 +122,32 @@ function SpaceStartContent({
       dropUnfinished({ keepDraft: false });
       return;
     }
-    const { session } = await start.create({
-      text: composeSpaceBuildPrompt(space, description),
-      sendsTextOnOpen: true,
-    });
+    launching.current = true;
+    let sessionId: string;
+    try {
+      const { session } = await start.create({
+        text: composeSpaceBuildPrompt(space, description),
+        sendsTextOnOpen: true,
+      });
+      sessionId = session.id;
+    } catch (error) {
+      // New space was closed meanwhile: what its close would have done to the space is done now.
+      if (dismissed.current) dropUnfinished({ keepDraft: keepsDraftsRef.current });
+      throw error;
+    } finally {
+      launching.current = false;
+    }
     // The session exists and has the build message: the space is its own from here.
     unfinished.current = null;
     invalidateSpaces(queryClient);
+    if (dismissed.current) {
+      // Closed while the session started: the space still goes beside it, where the session
+      // builds it once opened, and the page the viewer went to stays.
+      void linkSpaceToSession(space.id, sessionId, true).catch(() => undefined);
+      return;
+    }
     // Shown beside the session, which becomes the space's session, then opened there.
-    await openSpaceInSession(space.id, session.id, (url) => navigate(appPathFromUrl(url)));
+    await openSpaceInSession(space.id, sessionId, (url) => navigate(appPathFromUrl(url)));
     onLeave?.();
   };
   const onTemplateCreated = (space: Space, template: SpaceTemplate) => {

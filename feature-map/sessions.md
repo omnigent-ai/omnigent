@@ -656,9 +656,11 @@ the header menu), and each place is a separate entry point.
   linked to the space and gets the action. On a phone, the session header's menu
   lists each linked space by name; choosing one opens it in a drawer over the
   session, and **Close** shows the session again. New spaces start on the
-  Spaces page's **New** button (also at `/space/new`): describe one and press
-  **Build**, or open a template's **Preview** and press **Use template**; Blank
-  is made in one click. Hill climber starts with a target chosen from scanned
+  Spaces page's **New** button (also at `/space/new`): describe one, choose the
+  host or sandbox, directory and agent its session runs with, and press
+  **Build**, which starts that session and opens it with the space beside it;
+  or open a template's **Preview** and press **Use template**. Blank is made in
+  one click and opens New session, where it is described. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   plan step lists the proposed hypotheses, and the person can add an idea with
   **Add** there. The person can revise the plan or approve it with **Go**, then follow the climb,

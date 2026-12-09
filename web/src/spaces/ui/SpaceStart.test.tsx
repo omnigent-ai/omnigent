@@ -149,6 +149,80 @@ describe("New space", () => {
     expect(deleteSpace).not.toHaveBeenCalled();
   });
 
+  it.each([{ drafts: true }, { drafts: false }])(
+    "keeps the space and stays on the page when New space is cancelled while the session starts (drafts: $drafts)",
+    async ({ drafts }) => {
+      vi.mocked(createSpace).mockResolvedValue(CREATED);
+      let finishStart: (started: { session: { id: string }; prompt: null }) => void = () => {};
+      sessionStart.create.mockReturnValue(
+        new Promise((resolve) => {
+          finishStart = resolve;
+        }),
+      );
+      const view = renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />, {
+        path: "/space",
+        info: { ...SPACES_INFO, space_drafts: drafts },
+      });
+      const dialog = screen.getByRole("dialog", { name: "New space" });
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
+        target: { value: "A reading list" },
+      });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
+      await waitFor(() => expect(sessionStart.create).toHaveBeenCalled());
+
+      // Closed while the session is being created: nothing is decided about the space yet.
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      view.rerender(<SpaceStartDialog open={false} onOpenChange={vi.fn()} />);
+      expect(deleteSpace).not.toHaveBeenCalled();
+
+      await act(async () => {
+        finishStart({ session: { id: "sess_1" }, prompt: null });
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+
+      // The session started, so its space stays and goes beside it; the viewer stays where they are.
+      expect(deleteSpace).not.toHaveBeenCalled();
+      expect(linkSpaceToSession).toHaveBeenCalledWith("new-1", "sess_1", true);
+      expect(location().pathname).toBe("/space");
+      expect(useSpaceRailRequest.getState().requested).toBeNull();
+    },
+  );
+
+  it("removes the space on a server without drafts when its session fails to start after Cancel", async () => {
+    vi.mocked(createSpace).mockResolvedValue(CREATED);
+    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    let failStart: (error: Error) => void = () => {};
+    sessionStart.create.mockReturnValue(
+      new Promise((_resolve, reject) => {
+        failStart = reject;
+      }),
+    );
+    const view = renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />, {
+      path: "/space",
+      info: { ...SPACES_INFO, space_drafts: false },
+    });
+    const dialog = screen.getByRole("dialog", { name: "New space" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
+      target: { value: "A reading list" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
+    await waitFor(() => expect(sessionStart.create).toHaveBeenCalled());
+    view.rerender(<SpaceStartDialog open={false} onOpenChange={vi.fn()} />);
+    expect(deleteSpace).not.toHaveBeenCalled();
+
+    await act(async () => {
+      failStart(new Error("The host went offline."));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+
+    await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("new-1"));
+    expect(location().pathname).toBe("/space");
+  });
+
   it.each([
     { drafts: true, outcome: "keeps it as the viewer's draft" },
     { drafts: false, outcome: "removes it on a server without drafts" },
