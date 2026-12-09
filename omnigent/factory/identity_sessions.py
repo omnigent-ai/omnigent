@@ -2,7 +2,8 @@
 
 An identity's sessions run with the project owner's credentials. The owner starts
 any identity's session in person; Managers may also start the Lead in person. The
-owner's verified agent sessions in the project start any but the Lead's. Each start
+owner's verified agent sessions and the current router session in the project start
+any but the Lead's. Each start
 goes through the server's own session create
 with the identity named, so it gets the identity's overrides, label and
 active-session binding, and the usual create-time checks, and takes no creator's
@@ -27,6 +28,7 @@ from omnigent.entities import Agent, Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
+from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     ProjectIdentity,
@@ -187,6 +189,21 @@ async def start_identity_session(
     caller: FactoryCaller,
     identity_id: str,
 ) -> dict[str, Any]:
+    def is_live_router() -> bool:
+        router_id = router_identity(factory, caller.project)
+        router = (
+            factory.identities.get_identity(caller.project.id, router_id)
+            if router_id is not None
+            else None
+        )
+        live = (
+            factory.live_identity_session(caller.project, router, read_only=True)
+            if router is not None
+            else None
+        )
+        return live is not None and live.id == caller.source_session_id
+
+    router_start = caller.source_session_id is not None and await asyncio.to_thread(is_live_router)
     manager_start = (
         not caller.is_owner
         and identity_key(identity_id) == LEAD_IDENTITY_UUID
@@ -194,14 +211,14 @@ async def start_identity_session(
         and caller.source_session_id is None
         and caller.level_cap is None
     )
-    if not caller.is_owner and not manager_start:
+    if not caller.is_owner and not manager_start and not router_start:
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
         )
     # The role transport owns the shared create flight and its borrowed candidates.
     scope = (
         await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
-        if manager_start or current_account_user() is None
+        if manager_start or router_start or current_account_user() is None
         else nullcontext()
     )
     starter_authority = RoleSessionAuthority.capture() if manager_start else None
@@ -214,10 +231,13 @@ async def start_identity_session(
         return await _start_identity_session(
             request,
             factory,
-            replace(caller, user_id=caller.project.user_id) if manager_start else caller,
+            replace(caller, user_id=caller.project.user_id)
+            if manager_start or router_start
+            else caller,
             identity_id,
-            started_by=caller.user_id if manager_start else None,
+            started_by=caller.user_id if manager_start or router_start else None,
             starter_authority=starter_authority,
+            router_start=router_start,
         )
 
 
@@ -229,6 +249,7 @@ async def _start_identity_session(
     *,
     started_by: str | None = None,
     starter_authority: RoleSessionAuthority | None = None,
+    router_start: bool = False,
 ) -> dict[str, Any]:
     """Resume the identity's live session, or start one.
 
@@ -236,13 +257,13 @@ async def _start_identity_session(
     the one that won.
 
     :raises OmnigentError: ``FORBIDDEN`` for anyone but the owner or, for any
-        identity but the Lead, the owner's verified agent sessions in the project;
+        identity but the Lead, the owner's verified agents or current router session;
         ``NOT_FOUND`` without the identity; ``INVALID_INPUT`` for a retired identity
         or settings the session can't start with.
     """
     # Only a person may start the Lead: its owner or a Manager. Other roles also allow
-    # the owner's verified agents; a Manager's agents and capped sessions never qualify.
-    if not caller.is_owner:
+    # the owner's verified agents and the project's current router session.
+    if not caller.is_owner and not router_start:
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
         )
@@ -257,7 +278,7 @@ async def _start_identity_session(
     project = caller.project
 
     async def require_starter_access() -> None:
-        if started_by is not None:
+        if started_by is not None and not router_start:
             level = await asyncio.to_thread(factory.project_level, project, started_by)
             if level is None or level < LEVEL_MANAGE:
                 raise OmnigentError(
