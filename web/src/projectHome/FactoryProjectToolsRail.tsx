@@ -168,7 +168,8 @@ export function FactoryProjectToolsRail({
       role="tablist"
       aria-label="Project tools"
       aria-orientation="vertical"
-      className="flex shrink-0 flex-col items-center gap-1 p-2"
+      // Collapsed, the tabs carry the sidebar's left edge; an open panel carries it otherwise.
+      className={cn("flex shrink-0 flex-col items-center gap-1 p-2", !activeTool && "border-l")}
       style={{ width: TABS_WIDTH, marginTop: TOOLS_RISE }}
     >
       {tools.map((tool, index) => {
