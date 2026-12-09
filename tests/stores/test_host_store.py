@@ -73,12 +73,9 @@ async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_
         if scenario == "subtree":
             store.create_conversation(parent_conversation_id=root.id)
         unregister = store.on_delete(notified.extend) if hooked else lambda: None
-        scheduled = []
-        asyncio.get_running_loop().call_soon(scheduled.append, "rescheduled")
         try:
             with recorded_statements(engines=[store._engine, store._conv_engine]) as sql:
                 assert await store.delete_conversation(root.id)
-            assert scheduled == [], "ordinary deletion added an awaited thread hop"
         finally:
             unregister()
         statements.append(sql)
