@@ -118,6 +118,7 @@ def test_resolved_api_key_refs_reach_cli_and_terminal_policy(
     stopped = Mock()
     handle = SimpleNamespace(
         relay_port=18373,
+        auth_token="terminal-proxy-capability",
         socket_path=tmp_path / "relay.sock",
         ca_bundle_path=tmp_path / "ca.pem",
         stop=stopped,
