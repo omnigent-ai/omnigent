@@ -21,6 +21,7 @@ vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   updateProjectMandate: vi.fn(),
   acceptMandateProposal: vi.fn(),
   dismissMandateProposal: vi.fn(),
+  listProjectIdentities: vi.fn(),
 }));
 
 const PROPOSAL = { id: "proposal", text: "Attach a video to every change.", created_at: 1 };
@@ -48,6 +49,7 @@ async function openEditor() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(api.listProjectIdentities).mockResolvedValue([]);
   projects.data = [{ id: "project", name: "Shipping" }];
   projects.isLoading = false;
   projects.error = null;
@@ -286,7 +288,8 @@ describe("Project mandate editor", () => {
       ],
     });
     renderDialog();
-    const [stale, fresh] = await screen.findAllByTestId("project-mandate-proposal");
+    // Newest first: the later section deletion leads.
+    const [fresh, stale] = await screen.findAllByTestId("project-mandate-proposal");
     expect(stale).toHaveTextContent("Replace the whole mandate");
     expect(screen.getByTestId("project-mandate-proposal-stale")).toHaveTextContent("Out of date");
     const accept = (card: HTMLElement) => within(card).getByRole("button", { name: "Accept" });
@@ -296,6 +299,64 @@ describe("Project mandate editor", () => {
     await userEvent.type(await openEditor(), " More.");
     expect(accept(fresh!)).toBeDisabled();
     expect(fresh).toHaveTextContent("Save or cancel your edits");
+  });
+
+  it("lists proposals newest first, with who proposed each and when, and flags a superseded one", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    vi.mocked(api.getProject).mockResolvedValue({
+      id: "project",
+      name: "Shipping",
+      mandate: "Only edit docs/.",
+      main_session_id: "lead-session",
+      mandate_proposals: [
+        {
+          id: "older",
+          text: "Old full text.",
+          created_at: nowSeconds - 3 * 3600,
+          session_id: "lead-session",
+          mode: "replace_all",
+          current_text: "Only edit docs/.",
+        },
+        {
+          id: "role",
+          text: "Attach a video.",
+          created_at: nowSeconds - 2 * 3600,
+          session_id: "role-session",
+        },
+        {
+          id: "newer",
+          text: "New full text.",
+          created_at: nowSeconds - 3600,
+          session_id: "lead-session",
+          mode: "replace_all",
+          current_text: "Only edit docs/.",
+        },
+      ],
+    });
+    vi.mocked(api.listProjectIdentities).mockResolvedValue([
+      { id: "reviewer", name: "Reviewer", builtin: false, active_session_id: "role-session" },
+    ] as api.ProjectIdentity[]);
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getAllByTestId("project-mandate-proposal-meta")[1]).toHaveTextContent(
+        "Proposed by Reviewer",
+      ),
+    );
+    const cards = screen.getAllByTestId("project-mandate-proposal");
+    expect(
+      cards.map((card) => within(card).getByTestId("project-mandate-proposal-meta").textContent),
+    ).toEqual([
+      expect.stringMatching(/^Proposed by the Lead · .+ · 1h ago$/),
+      expect.stringMatching(/^Proposed by Reviewer · .+ · 2h ago$/),
+      expect.stringMatching(/^Proposed by the Lead · .+ · 3h ago$/),
+    ]);
+    expect(cards[0]).toHaveTextContent("New full text.");
+    const superseded = screen.getAllByTestId("project-mandate-proposal-superseded");
+    expect(superseded).toHaveLength(1);
+    expect(cards[2]).toContainElement(superseded[0]!);
+    expect(superseded[0]).toHaveTextContent("Superseded by a newer proposal above.");
+    // Display only: the superseded one can still be accepted.
+    expect(within(cards[2]!).getByRole("button", { name: "Accept" })).toBeEnabled();
   });
 
   it("does not offer a blank editor when the mandate fails to load", async () => {

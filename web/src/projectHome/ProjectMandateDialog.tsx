@@ -29,6 +29,13 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { TextLineDiff } from "./TextLineDiff";
 import { TicketError } from "./TicketControls";
 import { useTicketProject } from "./useProjectTickets";
+import { useProjectIdentities } from "./useProjectIdentities";
+import {
+  mandateProposalAuthor,
+  mandateProposalTime,
+  newestMandateProposalsFirst,
+  supersededMandateProposalIds,
+} from "./mandateProposalOrder";
 
 const encoder = new TextEncoder();
 
@@ -96,7 +103,7 @@ export function useMandateProposalsForViewer(projectId: string | null): {
   const viewerId = useViewerId();
   if (!enabled || project === undefined || !canEditMandate(project, viewerId))
     return { project, proposals: [] };
-  return { project, proposals: project.mandate_proposals ?? [] };
+  return { project, proposals: newestMandateProposalsFirst(project.mandate_proposals ?? []) };
 }
 
 /** How many mandate proposals wait on the viewer: zero unless they can accept them. */
@@ -166,7 +173,10 @@ export function ProjectMandateDialog({
       setDraft(next);
     },
   });
-  const proposals = query.data?.mandate_proposals ?? [];
+  // Newest first, so the latest proposal is the first one read.
+  const proposals = newestMandateProposalsFirst(query.data?.mandate_proposals ?? []);
+  const superseded = supersededMandateProposalIds(proposals);
+  const identities = useProjectIdentities(proposals.length > 0 ? projectId : null).data;
   const viewerId = useViewerId();
   const readOnly = !canEditMandate(query.data, viewerId);
   const busy = save.isPending || resolve.isPending;
@@ -213,43 +223,65 @@ export function ProjectMandateDialog({
                 <h3 className="font-medium text-ui">Proposed changes</h3>
                 <p className="text-sm text-muted-foreground">
                   {readOnly
-                    ? "Agents suggested these. They apply only once the owner accepts them."
-                    : "Agents suggested these from your feedback. They apply only once you accept them."}
+                    ? "Agents suggested these, newest first. They apply only once the owner accepts them."
+                    : "Agents suggested these from your feedback, newest first. They apply only once you accept them."}
                 </p>
                 {proposals.map((proposal) => {
                   const label = proposalLabel(proposal);
                   const blockedByEdits = label !== null && draft !== loaded;
+                  const replaced = superseded.has(proposal.id) && !proposal.stale;
                   return (
                     <div
                       key={proposal.id}
                       className="flex flex-col gap-2 rounded-lg border border-border p-2.5 sm:flex-row sm:items-start"
                       data-testid="project-mandate-proposal"
                       data-stale={proposal.stale || undefined}
+                      data-superseded={replaced || undefined}
                     >
-                      {label === null ? (
-                        <ProseMarkdown className="min-w-0 flex-1 text-sm">
-                          {proposal.text}
-                        </ProseMarkdown>
-                      ) : (
-                        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                          <p className="text-sm font-medium">{label}</p>
-                          {proposal.stale && (
-                            <p
-                              className="text-sm text-amber-700 dark:text-amber-400"
-                              data-testid="project-mandate-proposal-stale"
-                            >
-                              Out of date: the mandate changed since this was proposed. Dismiss it
-                              and ask for a new one.
-                            </p>
-                          )}
-                          {blockedByEdits && !proposal.stale && (
-                            <p className="text-sm text-muted-foreground">
-                              Save or cancel your edits before accepting a replacement.
-                            </p>
-                          )}
-                          <ProposalDiff proposal={proposal} />
-                        </div>
-                      )}
+                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <p
+                          className="text-xs text-muted-foreground"
+                          data-testid="project-mandate-proposal-meta"
+                        >
+                          Proposed by {mandateProposalAuthor(proposal, query.data, identities)} ·{" "}
+                          <time
+                            dateTime={new Date(proposal.created_at * 1000).toISOString()}
+                            title={new Date(proposal.created_at * 1000).toLocaleString()}
+                          >
+                            {mandateProposalTime(proposal.created_at)}
+                          </time>
+                        </p>
+                        {replaced && (
+                          <p
+                            className="text-sm text-amber-700 dark:text-amber-400"
+                            data-testid="project-mandate-proposal-superseded"
+                          >
+                            Superseded by a newer proposal above.
+                          </p>
+                        )}
+                        {label === null ? (
+                          <ProseMarkdown className="text-sm">{proposal.text}</ProseMarkdown>
+                        ) : (
+                          <>
+                            <p className="text-sm font-medium">{label}</p>
+                            {proposal.stale && (
+                              <p
+                                className="text-sm text-amber-700 dark:text-amber-400"
+                                data-testid="project-mandate-proposal-stale"
+                              >
+                                Out of date: the mandate changed since this was proposed. Dismiss it
+                                and ask for a new one.
+                              </p>
+                            )}
+                            {blockedByEdits && !proposal.stale && (
+                              <p className="text-sm text-muted-foreground">
+                                Save or cancel your edits before accepting a replacement.
+                              </p>
+                            )}
+                            <ProposalDiff proposal={proposal} />
+                          </>
+                        )}
+                      </div>
                       {!readOnly && (
                         <div className="flex shrink-0 gap-1">
                           <Button
