@@ -108,6 +108,12 @@ together in Comments.
   **Open on GitHub**, or **Open in sidebar** while GitHub is chosen. Elsewhere,
   and with Shift, ⌘/Ctrl, Alt or middle clicks, the link opens its code host as
   before.
+- `comment-time-link`: A comment's time ("2h ago") links to the comment on its
+  code host, in Activity, the side panel and review threads. A plain click or
+  ⌘/Ctrl-click opens it like the comment's **Open in browser**. Right-click
+  opens the browser's own menu, whose **Copy Link Address** copies the link,
+  and Shift or middle clicks keep the browser's own handling. A
+  comment with no link of its own, such as a review's body, shows plain text.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 

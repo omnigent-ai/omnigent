@@ -1,8 +1,17 @@
-import { useId, type FormEvent, type KeyboardEvent, type Ref, type ReactNode } from "react";
-import { PencilIcon, PlusIcon } from "lucide-react";
+import {
+  useId,
+  useRef,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type Ref,
+  type ReactNode,
+} from "react";
+import { CheckIcon, PencilIcon, PlusIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { INLINE_RENAME_FIELD_PROPS } from "@/lib/inlineRename";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 
 export type TicketEditField = "title" | "description";
@@ -23,13 +32,22 @@ function cancelOnEscape(event: KeyboardEvent, busy: boolean, onCancel: () => voi
   onCancel();
 }
 
-/** Controlled presentation; the panel owns drafts, writes and explicit focus requests. */
+/** Keeps focus in the title field while its ✓ or ✕ is pressed, so blur doesn't save first. */
+function keepFieldFocus(event: MouseEvent) {
+  event.preventDefault();
+}
+
+/**
+ * Controlled presentation; the panel owns drafts, writes and explicit focus requests. Like
+ * session renaming, Enter, ✓ or leaving the field saves, and Escape or ✕ cancels.
+ */
 export function FactoryTicketTitle({
   title,
   value,
-  formId,
   inputRef,
+  error,
   onChange,
+  onCommit,
   canEdit,
   editing,
   busy,
@@ -39,55 +57,111 @@ export function FactoryTicketTitle({
 }: InlineEditProps & {
   title: string;
   value: string;
-  formId: string;
   inputRef?: Ref<HTMLInputElement>;
+  error?: string;
   onChange: (value: string) => void;
+  onCommit: () => void;
 }) {
+  const errorId = useId();
+  // Enter confirming an IME candidate must not save the title.
+  const composing = useRef(false);
   if (canEdit && editing) {
     return (
-      <Input
-        ref={inputRef}
-        aria-label="Title"
-        form={formId}
-        value={value}
-        maxLength={160}
-        required
-        disabled={busy}
-        className="h-auto min-h-9 min-w-0 flex-1 py-1 text-xl font-semibold md:text-xl"
-        onChange={(event) => onChange(event.target.value)}
-        onKeyDown={(event) => cancelOnEscape(event, busy, onCancel)}
-      />
+      <div className="flex min-w-0 flex-col gap-2">
+        {/* Negative margins offset the padding, so the text stays where the heading's was. */}
+        <div
+          className="-my-1 -ml-2 flex min-w-0 items-center gap-1 rounded-md bg-muted pr-1 pl-2"
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) onCommit();
+          }}
+        >
+          <input
+            ref={inputRef}
+            {...INLINE_RENAME_FIELD_PROPS}
+            type="text"
+            aria-label="Title"
+            aria-describedby={error ? errorId : undefined}
+            aria-invalid={error ? true : undefined}
+            value={value}
+            maxLength={160}
+            required
+            disabled={busy}
+            className="min-w-0 flex-1 bg-transparent py-1 text-xl leading-snug font-semibold outline-none disabled:opacity-50"
+            onChange={(event) => onChange(event.target.value)}
+            onCompositionStart={() => {
+              composing.current = true;
+            }}
+            onCompositionEnd={() => {
+              composing.current = false;
+            }}
+            onKeyDown={(event) => {
+              if (isImeCompositionKeyEvent(event, composing.current)) return;
+              if (event.key === "Enter") {
+                event.preventDefault();
+                onCommit();
+                return;
+              }
+              cancelOnEscape(event, busy, onCancel);
+            }}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Save title"
+            title="Save title"
+            disabled={busy}
+            onMouseDown={keepFieldFocus}
+            onClick={onCommit}
+          >
+            <CheckIcon />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Cancel title edit"
+            title="Cancel"
+            disabled={busy}
+            onMouseDown={keepFieldFocus}
+            onClick={onCancel}
+          >
+            <XIcon />
+          </Button>
+        </div>
+        {error && (
+          <p id={errorId} role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+      </div>
     );
   }
   return (
-    <h2
-      aria-label={title}
-      className="flex min-w-0 items-start gap-2 text-xl leading-snug font-semibold wrap-anywhere"
-    >
-      {canEdit ? (
-        <button
+    <div className="flex min-w-0 items-start gap-2">
+      <h2 className="min-w-0 flex-1 text-xl leading-snug font-semibold wrap-anywhere">{title}</h2>
+      {canEdit && (
+        <Button
           ref={triggerRef}
           type="button"
-          aria-label={`Edit title: ${title}`}
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Edit title"
+          title="Edit title"
           disabled={busy}
-          className="group flex w-full min-w-0 items-start gap-2 rounded-sm text-left outline-none hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          className="shrink-0 text-muted-foreground"
           onClick={() => onStart("title")}
         >
-          <span className="min-w-0 flex-1">{title}</span>
-          <PencilIcon aria-hidden className="mt-1 size-4 shrink-0 text-muted-foreground" />
-        </button>
-      ) : (
-        title
+          <PencilIcon />
+        </Button>
       )}
-    </h2>
+    </div>
   );
 }
 
 export function FactoryTicketDescription({
   description,
   value,
-  title,
-  formId,
   inputRef,
   sessionId,
   projectId,
@@ -106,8 +180,6 @@ export function FactoryTicketDescription({
 }: InlineEditProps & {
   description: string;
   value: string;
-  title: string;
-  formId: string;
   inputRef?: Ref<HTMLTextAreaElement>;
   sessionId?: string | null;
   projectId?: string;
@@ -154,7 +226,6 @@ export function FactoryTicketDescription({
       </div>
       {canEdit && editing ? (
         <form
-          id={formId}
           onSubmit={onSave}
           onKeyDown={(event) => cancelOnEscape(event, busy, onCancel)}
           className="flex min-w-0 flex-col gap-3"
@@ -168,7 +239,7 @@ export function FactoryTicketDescription({
             <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onCancel}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={!title.trim() || !canSave || busy}>
+            <Button type="submit" size="sm" disabled={!canSave || busy}>
               {saving ? "Saving…" : "Save"}
             </Button>
           </div>

@@ -7444,7 +7444,7 @@ function ConversationRowImpl({
                 <FactoryAvatar
                   name={factoryRole.name}
                   colorKey={factoryRole.id}
-                  className="data-[size=sm]:size-4 [&_[data-slot=avatar-fallback]]:text-[0.5625rem]"
+                  className="size-4"
                 />
               ) : (
                 <SessionHarnessIcon

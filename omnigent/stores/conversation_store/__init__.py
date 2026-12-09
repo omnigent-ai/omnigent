@@ -634,6 +634,11 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
+    def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        """Find saved inputs among at most 200 sessions in the current workspace."""
+        del session_ids
+        return []
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002

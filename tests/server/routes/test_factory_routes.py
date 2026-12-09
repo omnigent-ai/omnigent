@@ -647,6 +647,8 @@ async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
     disabled = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
     assert disabled.status_code == 200, disabled.text
     assert disabled.json()["enabled"] is False
+    # With Factory off, the view carries no helper limit.
+    assert "max_concurrent_helpers" not in disabled.json()
 
 
 @pytest.mark.asyncio
@@ -663,12 +665,17 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     url = f"/v1/projects/{project_id}/factory/settings"
     changed = await client.patch(url, json={"mandate": "Ship weekly."}, headers=AS_BOB)
     assert changed.status_code == status, changed.text
+    # The helper limit takes the same level as the mandate: a Manager, not a viewer or editor.
+    limited_by_bob = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_BOB)
+    assert limited_by_bob.status_code == status, limited_by_bob.text
     view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
     assert view["mandate"] == ("Ship weekly." if status == 200 else "")
     assert view["permission_level"] == level and "board_readers" not in view
     other = uuid.uuid4().hex
     # The default stages' review stage, until the owner names another.
     assert view["review_stage"] == "review"
+    # The helper limit defaults to ten until someone with the level sets it.
+    assert view["max_concurrent_helpers"] == (4 if status == 200 else 10)
     for owner_only in ({"board_readers": [other]}, {"review_stage": "review"}):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
@@ -680,6 +687,16 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert owned.status_code == 200 and owned.json()["board_readers"] == [other]
     reviewed = await client.patch(url, json={"review_stage": "in_progress"}, headers=AS_ALICE)
     assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "in_progress"
+    limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
+    assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
+    for refused_limit in (0, 21):
+        out_of_range = await client.patch(
+            url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
+        )
+        assert out_of_range.status_code == 400, out_of_range.text
+    assert (
+        await client.patch(url, json={"max_concurrent_helpers": "4"}, headers=AS_ALICE)
+    ).status_code == 422
     invalid = await client.patch(url, json={"board_readers": [project_id]}, headers=AS_ALICE)
     assert invalid.status_code == 400
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)

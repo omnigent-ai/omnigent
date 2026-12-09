@@ -7,8 +7,9 @@ marks it ready through the host, and the list's Link a PR button and ⌘K open t
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
 purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
-whose name it copies. A PR opened from the list shows full width, and the list shows beside it
-only once shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the
+whose name it copies, and a conversation comment's time links to the comment. A PR opened
+from the list shows full width, and the list shows beside it only once shown in that tab,
+which keeps it. A PR link in the chat opens a menu that shows the
 PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
 rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
@@ -114,6 +115,7 @@ def _pull_request_stack(
     head_owner: str | None = None,
     head_ref: str | None = None,
     body: str | None = None,
+    comments: list[dict[str, Any]] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -130,6 +132,7 @@ def _pull_request_stack(
     :param head_owner: The owner of the fork the PR's head branch is in.
     :param head_ref: The head branch's name as GitHub reports it.
     :param body: The PR's description, in place of the stand-in's own.
+    :param comments: The PR's conversation comments.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -166,6 +169,7 @@ def _pull_request_stack(
         head_owner=head_owner,
         head_ref=head_ref,
         body=body,
+        comments=comments,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -523,6 +527,43 @@ def test_the_header_refreshes_the_pull_request_from_its_own_button(
         changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
         changes.click()
         expect(sidebar.get_by_text("parser/strip.py").first).to_be_visible(timeout=60_000)
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+_COMMENT_URL = f"{_PR_URL}#issuecomment-1001"
+
+
+def test_a_conversation_comments_time_links_to_the_comment(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A comment's time links to it on GitHub, so the browser can copy it or open it."""
+    posted = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 3600))
+    comment = {
+        "id": "IC_kwDOAAAAAAAAA1001",
+        "author": {"login": "reviewer"},
+        "body": "Looks right to me.",
+        "createdAt": posted,
+        "url": _COMMENT_URL,
+        "isMinimized": False,
+    }
+    with _pull_request_stack(tmp_path, comments=[comment]) as session:
+        # The comment opens in a new tab; GitHub itself isn't reached.
+        page.context.route(
+            "https://github.com/**", lambda route: route.fulfill(status=200, body="")
+        )
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        card = sidebar.get_by_role("article", name="Comment by reviewer").filter(visible=True)
+        expect(card).to_have_count(1, timeout=60_000)
+        link = card.get_by_role("link", name="2h ago")
+        expect(link).to_have_attribute("href", _COMMENT_URL)
+        link.hover()
+        expect(link).to_have_css("text-decoration-line", "underline")
+        card.screenshot(path=str(tmp_path / "comment-time-link.png"))
+
+        with page.expect_popup() as popup:
+            link.click()
+        assert popup.value.url == _COMMENT_URL
         _assert_no_gh_call_failed(session.gh_binary)
 
 

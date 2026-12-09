@@ -4438,6 +4438,9 @@ def register_core_routes(
             factory = getattr(request.app.state, "factory", None)
             if factory is not None and updated is not None:
                 factory.role_session_ended(updated)
+            from omnigent.server.startup_inputs import forget_factory_idle
+
+            forget_factory_idle(normalize_uuid(session_id) or session_id)
             _prune_session_read_state(session_id)
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.

@@ -1,8 +1,8 @@
-// Compact router snapshots keep their original provenance and payload behind System details.
+// Compact router snapshots and routed comments keep their original prompt behind System details.
 
 import { type ReactNode, useState } from "react";
 import { queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, CircleAlertIcon } from "lucide-react";
+import { ChevronRightIcon, CircleAlertIcon, MessageSquareIcon } from "lucide-react";
 import { useSession } from "@/hooks/useSession";
 import { useProjects } from "@/hooks/useConversations";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -12,10 +12,11 @@ import { ApiError, fetchSessionItemsPage } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import {
   type TicketUpdateMessage,
+  ticketEventRaisedAsk,
   ticketUpdateSnippet,
-  ticketQuestionMatches,
 } from "@/lib/ticketUpdateMessage";
 import { StageBadge } from "@/projectHome/FactoryStageAppearance";
+import { FoldedTicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
 import { askAudience } from "@/projectHome/factoryTicketDecision";
 import { projectHomePath, projectTicketPanelSearch } from "@/projectHome/projectHomeNavigation";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
@@ -108,14 +109,15 @@ export function TicketUpdatePreview({
   createdAtS: number | undefined;
 }) {
   const { project, loading } = useTicketUpdateProject(sessionId);
+  const loadingLabel = props.message.comment ? "Loading ticket" : "Loading ticket activity";
   if (loading)
     return (
       <div
         data-message-id={messageId}
         className="w-full rounded-xl border text-sm text-muted-foreground"
       >
-        <p role="status" aria-label="Loading ticket activity" className="px-3.5 py-2">
-          Loading ticket activity…
+        <p role="status" aria-label={loadingLabel} className="px-3.5 py-2">
+          {loadingLabel}…
         </p>
         <TicketUpdateDetails
           systemText={props.systemText}
@@ -207,20 +209,64 @@ export function TicketUpdateCards({
       typeof ask.raised_at === "number" &&
       receivedAt != null &&
       ask.raised_at <= receivedAt &&
-      events.some(
-        ({ kind, payload }) =>
-          (kind === "ask" || payload.ask === true) &&
-          (typeof (payload.question ?? payload.text) === "string"
-            ? ask.question !== null &&
-              ticketQuestionMatches(String(payload.question ?? payload.text), ask.question)
-            : kind === "ask" && payload.question === null && payload.reason === ask.reason),
-      )
+      events.some((event) => ticketEventRaisedAsk(event, ask))
         ? (ask.question ?? "A decision is waiting on you.")
         : null;
     const stage = project.settings.stages.stages.find((entry) => entry.id === ticket?.stage_id);
     const latest = events.at(-1)!;
     return { ticketId, ticket, stage, currentAsk, snippet: ticketUpdateSnippet(latest) };
   });
+  const ticketLink = (ticketId: string) =>
+    `${projectHomePath(project.projectName)}${projectTicketPanelSearch(
+      ticketId,
+      new URLSearchParams({ projectId: project.projectId }),
+    )}`;
+  const comment = message.comment;
+  if (comment) {
+    const [row] = rows;
+    // The card records the message, so it names the ticket as the message did.
+    const title = comment.title;
+    return (
+      <section
+        aria-label="Ticket comment"
+        className="w-full overflow-hidden rounded-xl border bg-background text-sm shadow-xs"
+      >
+        <p className="flex min-w-0 items-center gap-1.5 px-3.5 py-2 text-muted-foreground">
+          <MessageSquareIcon aria-hidden className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate" title={`${comment.author} commented`}>
+            <span className="font-medium text-foreground">{comment.author}</span> commented
+          </span>
+        </p>
+        {row && (
+          <div className="flex min-w-0 flex-col gap-1 border-t px-3.5 py-2">
+            <Link
+              to={ticketLink(row.ticketId)}
+              aria-label={`Open ticket: ${title}`}
+              className="group flex min-w-0 items-center gap-2.5"
+            >
+              {row.stage && <StageBadge stage={row.stage} className="h-[18px] px-1.5 text-xs" />}
+              <span
+                className="min-w-0 flex-1 truncate font-medium group-hover:underline"
+                title={title}
+              >
+                {title}
+              </span>
+            </Link>
+            <div className="text-muted-foreground">
+              <FoldedTicketMarkdown
+                sessionId={sessionId}
+                projectId={project.projectId}
+                className="text-[13px]"
+              >
+                {row.snippet}
+              </FoldedTicketMarkdown>
+            </div>
+          </div>
+        )}
+        <TicketUpdateDetails systemText={systemText} author={author} createdAtS={createdAtS} />
+      </section>
+    );
+  }
   return (
     <section
       aria-label="Ticket activity"
@@ -245,10 +291,7 @@ export function TicketUpdateCards({
         .map((row) => (
           <Link
             key={row.ticketId}
-            to={`${projectHomePath(project.projectName)}${projectTicketPanelSearch(
-              row.ticketId,
-              new URLSearchParams({ projectId: project.projectId }),
-            )}`}
+            to={ticketLink(row.ticketId)}
             aria-label={`Open ticket: ${row.ticket?.title ?? "Ticket"}${row.currentAsk ? `. Needs your answer: ${row.currentAsk}` : ""}`}
             className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t px-3.5 py-2 hover:bg-muted/50 sm:flex-nowrap"
           >
