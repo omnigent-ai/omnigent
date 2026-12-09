@@ -741,6 +741,10 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
     from tests.server.helpers import register_test_runner
 
     env = manager
+    if failed_count:
+        env.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory,saved_message_delivery"}
+        )
     env.app.state.factory_forwarded_caps_enabled = lambda: True
     linked = await env.client.post(
         f"/v1/projects/{env.project}/slack/links", json={"channel_id": "C0STILLLINKED"}

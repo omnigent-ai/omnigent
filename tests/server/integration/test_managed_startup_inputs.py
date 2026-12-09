@@ -23,6 +23,7 @@ from starlette.datastructures import Headers
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
+from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
 from omnigent.runtime import pending_inputs
@@ -159,12 +160,17 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     return response.json()["id"]
 
 
-@pytest.mark.parametrize("case", ["failed", "cancelled", "settle", "retry", "ceiling", "snapshot"])
+@pytest.mark.parametrize(
+    "case", ["failed", "cancelled", "settle", "retry", "ceiling", "snapshot", "flag_off"]
+)
 async def test_saved_queue_admission_matches_visible_waiting_inputs(
     teardown_env: _Env, case: str
 ) -> None:
     # This real-store journey guards hidden leftovers filling admission while the view is empty.
     env = teardown_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "" if case == "flag_off" else "saved_message_delivery"}
+    )
     cancelled = case in {"cancelled", "settle"}
     agent = await create_test_agent(env.client)
     session_id = env.conv_store.create_conversation(
@@ -183,6 +189,23 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
         )
 
     startup = env.app.state.startup_inputs
+    if case == "flag_off":
+        failures = env.conv_store.append(
+            session_id, [saved("failed") for _ in range(MAX_PENDING_INPUTS)]
+        )
+        with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+            with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
+                env.conv_store.append(session_id, [saved("in_progress")])
+        counts = [sql for sql in statements if "count(" in sql and "conversation_items" in sql]
+        assert len(counts) == 1, statements
+        assert not any(sql.lstrip().upper().startswith("INSERT") for sql in statements)
+        assert env.conv_store.list_pending_inputs(session_id) == failures
+        env.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "saved_message_delivery"}
+        )
+        env.conv_store.append(session_id, [saved("in_progress")])
+        assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS + 1
+        return
     if case == "retry":
         # Concurrent retries must not overfill admission or strand settlement after failures.
         failures = env.conv_store.append(session_id, [saved("failed") for _ in range(300)])

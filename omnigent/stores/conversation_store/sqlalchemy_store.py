@@ -4115,6 +4115,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if item.response_id == PENDING_INPUT_RESPONSE_ID:
                     new_pending[cast(str, values["id"])] = item.status
             if new_pending:
+                delivery_enabled = self.saved_message_delivery_enabled
+                stored_limit = (
+                    MAX_STORED_PENDING_INPUTS
+                    if delivery_enabled is not None and delivery_enabled()
+                    else MAX_PENDING_INPUTS
+                )
                 startup = session.get(
                     SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
                 )
@@ -4127,11 +4133,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationItem.conversation_id == conversation_id,
                             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                         )
-                        .limit(MAX_STORED_PENDING_INPUTS)
+                        .limit(stored_limit)
                         .subquery()
                     )
                 )
-                if (stored or 0) + len(new_pending) > MAX_STORED_PENDING_INPUTS:
+                if (stored or 0) + len(new_pending) > stored_limit:
                     raise OmnigentError(
                         "Undelivered messages are piling up. Resend them or start a new session.",
                         code=ErrorCode.CONFLICT,
