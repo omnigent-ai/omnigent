@@ -922,6 +922,21 @@ Structured Databricks authentication is mutually exclusive with `api_key`,
 selectors prevent launch. The trusted parent mints and refreshes the token and
 sends it only to the configured gateway's exact `POST .../responses` route.
 
+Non-Databricks gateways can instead use a renewable protected file or Unix
+socket source. This binding must come from trusted agent configuration; the
+source stays outside sandbox-readable paths and a parent-owned issuer must
+renew it. The exact route and locked Codex settings above still apply.
+
+```yaml
+    credential_proxy:
+      - type: https_bearer
+        target: model.example.com
+        env: OMNIGENT_CODEX_GATEWAY_TOKEN
+        source:
+          unix_socket: /private/model-token.sock
+          refresh_interval_seconds: 300
+```
+
 Before a release includes gateway broker support, the minimum runner build is
 [8ee1f8558f](https://github.com/omnigent-ai/omnigent/commit/8ee1f8558fc8f5e86244e8ac9bbcb1189eb6e375)
 or a later build containing that implementation. Upgrade every runner that can
