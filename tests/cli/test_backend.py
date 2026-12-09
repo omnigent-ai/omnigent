@@ -3327,6 +3327,7 @@ def _patch_daemon_lifecycle_during_sign_in(
     daemon_exits_during_sign_in: bool = False,
     host_status: cli._HostHttpResult = _HOST_OFFLINE,
     concurrent_daemon_pid: int | None = None,
+    successor_during_grace_pid: int | None = None,
     teardown_stops_daemon: bool = True,
 ) -> list[str]:
     """Script a Databricks Apps launch whose sign-in renews the refused credential.
@@ -3340,6 +3341,9 @@ def _patch_daemon_lifecycle_during_sign_in(
     :param host_status: What the server answers for the daemon's host row.
     :param concurrent_daemon_pid: Pid of another invocation's daemon that claims
         the record first, or ``None`` when this launch's daemon claims it.
+    :param successor_during_grace_pid: Pid of another invocation's daemon that
+        claims the record after this launch's daemon exits during the
+        reconnect grace, or ``None``.
     :param teardown_stops_daemon: Whether ``_terminate_host_unit`` stops it.
     :returns: Reasons passed to ``_terminate_host_unit``.
     """
@@ -3373,7 +3377,22 @@ def _patch_daemon_lifecycle_during_sign_in(
     exited: set[int] = set()
     monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: cli._pid_alive(record.pid))
     monkeypatch.setattr(cli, "_pid_alive", lambda pid: pid not in exited)
-    monkeypatch.setattr(cli, "_daemon_host_status_probe", lambda record, **_kw: host_status)
+
+    def _probe(record: cli._HostDaemonRecord, **_kw: object) -> cli._HostHttpResult:
+        if successor_during_grace_pid is not None and record.pid not in exited:
+            exited.add(record.pid)
+            _write_daemon_registry_record(
+                tmp_path,
+                pid=successor_during_grace_pid,
+                target=_SIGN_IN_APP_SERVER,
+                mode="server",
+                server_url=_SIGN_IN_APP_SERVER,
+                log_path=str(tmp_path / "successor.log"),
+                config_sig=cli.server_config_signature(include_features=False),
+            )
+        return host_status
+
+    monkeypatch.setattr(cli, "_daemon_host_status_probe", _probe)
     monkeypatch.setattr(cli, "_DAEMON_RECONNECT_GRACE_S", 0.0)
     torn_down: list[str] = []
 
@@ -3494,13 +3513,20 @@ def test_ensure_backend_reuses_older_daemon_after_sign_in(
     assert torn_down == []
 
 
+@pytest.mark.parametrize(
+    "successor",
+    [
+        pytest.param({"concurrent_daemon_pid": 4343}, id="claimed-at-start"),
+        pytest.param({"successor_during_grace_pid": 4343}, id="claimed-during-grace"),
+    ],
+)
 def test_ensure_backend_reuses_concurrent_daemon_after_sign_in(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, successor: dict[str, int]
 ) -> None:
     """Another invocation's daemon that claimed the record during sign-in is kept."""
     captured: dict[str, object] = {}
     torn_down = _patch_daemon_lifecycle_during_sign_in(
-        monkeypatch, tmp_path, captured, concurrent_daemon_pid=4343
+        monkeypatch, tmp_path, captured, **successor
     )
 
     _ensure_backend(_SIGN_IN_APP_SERVER)
@@ -3526,6 +3552,52 @@ def test_ensure_backend_reports_offline_daemon_that_does_not_stop(
     assert "host stop --server https://app.example.com --force" in raised.value.message
     assert _spawned_pids(captured) == [7001]
     assert torn_down == [_TEARDOWN_REASON]
+
+
+@pytest.mark.parametrize(
+    ("later_status", "stays_offline", "judged_at_s"),
+    [
+        pytest.param(_HOST_OFFLINE, True, 5.0, id="offline"),
+        pytest.param(
+            cli._HostHttpResult(status_code=200, body={"status": "online"}),
+            False,
+            1.0,
+            id="online",
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=401, body={"detail": "unauthorized"}),
+            False,
+            1.0,
+            id="rejected",
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=0, body="timed out"), False, 1.0, id="unreachable"
+        ),
+    ],
+)
+def test_daemon_host_stays_offline_through_grace(
+    monkeypatch: pytest.MonkeyPatch,
+    later_status: cli._HostHttpResult,
+    stays_offline: bool,
+    judged_at_s: float,
+) -> None:
+    """Only a host reported offline for the whole grace counts as offline."""
+    clock = [0.0]
+
+    def _advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=_advance))
+    monkeypatch.setattr(cli, "_DAEMON_RECONNECT_GRACE_S", 5.0)
+    replies = [_HOST_OFFLINE, _HOST_OFFLINE]
+    monkeypatch.setattr(
+        cli,
+        "_daemon_host_status_probe",
+        lambda record, **_kw: replies.pop(0) if replies else later_status,
+    )
+
+    assert cli._daemon_host_stays_offline(_online_record()) is stays_offline
+    assert clock[0] == judged_at_s
 
 
 @pytest.mark.parametrize("refresh_credentials", [False, True])

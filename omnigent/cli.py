@@ -3095,6 +3095,34 @@ def _delete_daemon_record(record: _HostDaemonRecord) -> None:
             _HOST_PID_PATH.unlink()
 
 
+def _delete_unclaimed_daemon_record(record: _HostDaemonRecord) -> None:
+    """
+    Delete an exited daemon's registry record unless another daemon has claimed its target.
+
+    A daemon claims a target by taking the record's flock before rewriting it, so
+    holding that flock keeps a new claim from landing between the check and the delete.
+
+    :param record: Record of a daemon that is no longer running.
+    """
+    from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+
+    path = _daemon_record_path(record.target)
+    lock = DaemonLifecycleLock(target=record.target, record_path=path, pid=record.pid)
+    deadline = time.monotonic() + 2.0
+    while lock.try_acquire() is False:
+        # An exited daemon's last threads can hold its lock briefly after its pid reads dead.
+        current = _read_daemon_record(path)
+        if current is None or current.pid != record.pid or time.monotonic() >= deadline:
+            return
+        time.sleep(0.05)
+    try:
+        current = _read_daemon_record(path)
+        if current is None or current.pid == record.pid:
+            _delete_daemon_record(record)
+    finally:
+        lock.release()
+
+
 def _legacy_daemon_record() -> _HostDaemonRecord | None:
     """
     Build a daemon record from the legacy ``host.pid`` file.
@@ -4426,11 +4454,13 @@ def _restart_daemon_started_before_sign_in(server: str) -> None:
     if (
         record is not None
         and record.pid in _host_daemon_pids_spawned_here
-        and _daemon_owner_is_live(record)
+        and _pid_is_recorded_daemon(record)
         and _daemon_host_stays_offline(record)
+        # Once it exits, another invocation's daemon can claim the record.
+        and _pid_is_recorded_daemon(record)
     ):
         _terminate_host_unit(record, reason="it started before sign-in renewed the credential")
-        if _daemon_owner_is_live(record):
+        if _pid_is_recorded_daemon(record):
             raise click.ClickException(
                 f"The host daemon for {_host_display_url(record.target)!r} could not connect "
                 f"after sign-in and did not stop. Stop it with "
@@ -12244,33 +12274,33 @@ def _terminate_daemon(record: _HostDaemonRecord, *, force: bool) -> str:
                 f"{_describe_pid(record.pid)} is not this daemon (pid recycled).",
                 err=True,
             )
-        _delete_daemon_record(record)
+        _delete_unclaimed_daemon_record(record)
         return _STOP_DROPPED_STALE
     outcome = _signal_daemon_pid(record, signal.SIGTERM)
     if outcome == _SIGNAL_FOREIGN:
-        _delete_daemon_record(record)
+        _delete_unclaimed_daemon_record(record)
         return _STOP_DROPPED_FOREIGN
     if outcome == _SIGNAL_GONE:
-        _delete_daemon_record(record)
+        _delete_unclaimed_daemon_record(record)
         return _STOP_TERMINATED
     deadline = time.monotonic() + _HOST_DAEMON_STOP_GRACE_S
     while time.monotonic() < deadline:
         if not _pid_alive(record.pid):
-            _delete_daemon_record(record)
+            _delete_unclaimed_daemon_record(record)
             return _STOP_TERMINATED
         time.sleep(0.1)
     if force:
         outcome = _signal_daemon_pid(record, getattr(signal, "SIGKILL", signal.SIGTERM))
         if outcome == _SIGNAL_FOREIGN:
-            _delete_daemon_record(record)
+            _delete_unclaimed_daemon_record(record)
             return _STOP_DROPPED_FOREIGN
         if outcome == _SIGNAL_GONE:
-            _delete_daemon_record(record)
+            _delete_unclaimed_daemon_record(record)
             return _STOP_TERMINATED
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if not _pid_alive(record.pid):
-                _delete_daemon_record(record)
+                _delete_unclaimed_daemon_record(record)
                 return _STOP_TERMINATED
             time.sleep(0.1)
     raise click.ClickException(
