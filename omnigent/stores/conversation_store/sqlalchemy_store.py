@@ -752,6 +752,8 @@ def _fetch_labels(
     :returns: Mapping from label key to value (string-typed).
         Empty dict when no rows match.
     """
+    if keys == ():
+        return {}
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
         statement = select(SqlConversationLabel.key, SqlConversationLabel.value).where(
             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -1697,7 +1699,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Fetch a conversation by its unique ID.
 
-        Issues three queries: the conversation row (which carries the agent
+        Issues up to three queries: the conversation row (which carries the agent
         binding + per-session override blob), the Omnigent-DB metadata row, and
         a label fetch on ``conversation_labels``. They run inside a
         :func:`shared_read_scope` so the whole read costs one pool checkout per
@@ -1708,6 +1710,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
+            An empty tuple skips the label query.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
