@@ -9,7 +9,6 @@ import { Spinner } from "@/components/ui/spinner";
 import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -17,16 +16,11 @@ const ROW_ACTION_CLASS =
 
 export function FactoryTeamPanel({
   projectId,
-  owner,
-  reviewWorkflow,
   focusOnOpen,
   onClose,
   onEditTeam,
 }: {
   projectId: string;
-  owner: boolean;
-  /** Whether the project hands tickets to a reviewer automatically, whose status shows here. */
-  reviewWorkflow: boolean;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
@@ -82,14 +76,6 @@ export function FactoryTeamPanel({
               </li>
             ))}
           </ul>
-        )}
-        {reviewWorkflow && identities.data !== undefined && (
-          <FactoryReviewerStatus
-            projectId={projectId}
-            owner={owner}
-            reviewWorkflow
-            label="Agent review"
-          />
         )}
       </div>
     </div>

@@ -283,14 +283,10 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  For every automatic review project, the Board shows a separate **Agent review**
-  status. Before another surface loads role details (for example Team, Project
-  settings or an open ticket), it points to **Reviewer details in Team** without
-  adding a role read to Board opening; once loaded, it shows the configured
-  reviewers or **No reviewer set**. The Team tool shows the same status below its
-  members. When one is missing, Project settings offers
-  **Choose an existing role**; selecting one writes immediately and updates the
-  Board and Team through the existing reviewer setting.
+  For every automatic review project, Project settings shows **Reviewer setup**
+  with the configured reviewers or **No reviewer set**. When one is missing, it
+  offers **Choose an existing role**; selecting one writes immediately through
+  the existing reviewer setting.
   When Factory and beta storage are available, the owner also gets **Slack
   channels · Beta** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
