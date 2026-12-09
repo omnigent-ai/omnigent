@@ -13,6 +13,7 @@ import {
   spaceFrameCacheReady,
   stopSpaceFrame,
   subscribeSpaceFrames,
+  unmarkSpaceFramesUsed,
   updateSpaceFrame,
   usedSpaceFrameContent,
 } from "./spaceFrameCache";
@@ -20,7 +21,11 @@ import { installMoveBefore } from "./spaceFrameCacheTestUtils";
 
 function propsFor(spaceId: string): SpaceFrameProps {
   return {
-    app: { id: spaceId } as SpaceFrameProps["app"],
+    app: {
+      id: spaceId,
+      viewer_id: "viewer@example.com",
+      permissions: { read: true, write_data: true, publish: false, manage: false },
+    } as SpaceFrameProps["app"],
     content: { revision_id: "rev-1" } as SpaceFrameProps["content"],
     onRevisionChanged: () => {},
   };
@@ -141,9 +146,8 @@ describe("the space frame cache", () => {
     hideSpaceFrame(outdated.id);
 
     stopSpaceFrame(stopped.id);
-    cachedSpaceFrames()
-      .find((frame) => frame.id === outdated.id)
-      ?.props.onRevisionChanged();
+    expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual([outdated.id]);
+    cachedSpaceFrames()[0].props.onRevisionChanged();
 
     expect(cachedSpaceFrames()).toEqual([]);
   });
@@ -158,11 +162,40 @@ describe("the space frame cache", () => {
     // What they typed is in it: it waits for them to come back and choose to reload.
     expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual([shown.id]);
     expect(shown.host.isConnected).toBe(true);
-    expect(usedSpaceFrameContent("space-1", () => true)).toBe(shown.props.content);
+    expect(usedSpaceFrameContent(propsFor("space-1").app)).toBe(shown.props.content);
 
     // A page that stopped is no use to them, used or not.
     stopSpaceFrame(shown.id);
     expect(cachedSpaceFrames()).toEqual([]);
+  });
+
+  it("keeps a used frame of an older revision when a newer one shows, until its viewer's access changes", () => {
+    const used = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    markSpaceFramesUsed("space-1:rev-1");
+    hideSpaceFrame(used.id);
+
+    // A newer revision shows meanwhile: the page with their draft is still there to go back to.
+    const newer = showSpaceFrame("space-1:rev-2", slot(), propsFor("space-1"));
+    expect(usedSpaceFrameContent(propsFor("space-1").app)).toBe(used.props.content);
+    hideSpaceFrame(newer.id);
+
+    // With other access, what the page could do is not what they may do now: it goes.
+    const reader = propsFor("space-1");
+    reader.app = { ...reader.app, permissions: { ...reader.app.permissions, write_data: false } };
+    showSpaceFrame("space-1:rev-2:reader", slot(), reader);
+    expect(used.host.isConnected).toBe(false);
+    expect(usedSpaceFrameContent(reader.app)).toBeUndefined();
+  });
+
+  it("no longer keeps a frame for its draft once the viewer chose to reload", () => {
+    const used = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    markSpaceFramesUsed("space-1:rev-1");
+    unmarkSpaceFramesUsed("space-1:rev-1");
+    hideSpaceFrame(used.id);
+
+    showSpaceFrame("space-1:rev-2", slot(), propsFor("space-1"));
+
+    expect(used.host.isConnected).toBe(false);
   });
 
   it("leaves a kept frame without its last place's comment action", () => {

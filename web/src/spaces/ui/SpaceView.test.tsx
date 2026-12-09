@@ -185,6 +185,60 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     expect(onReload).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a used page of the older revision when another place takes over with the newer one known", async () => {
+    const onReload = vi.fn();
+    const placed = (place: string, space: Space) => (
+      <>
+        <SpaceFrameCacheHost />
+        <SpaceView
+          key={place}
+          space={space}
+          sessionId="conv_1"
+          onReloadSpace={onReload}
+          toolbarTarget={null}
+          renderToolbar={(commentsButton) => commentsButton}
+        />
+      </>
+    );
+    const newer = { ...BOARD, published_revision: "rev-2" };
+    const { rerender } = renderWithSpaces(placed("panel", BOARD));
+    await screen.findByTestId("space-frame");
+    const input = await useFrame();
+    fireEvent.change(input, { target: { value: "half written" } });
+    // The space now names a newer version, whose content the next read returns.
+    vi.mocked(getSpaceContent).mockResolvedValue({
+      revision_id: "rev-2",
+      html: "<p>board, version two</p>",
+      sdk_version: SPACE_SDK_VERSION,
+      capabilities: ["data.read"],
+    });
+    rerender(placed("panel", newer));
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+
+    // Another place takes the space over in the same step, knowing only the newer version.
+    rerender(placed("drawer", newer));
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+
+    // The page with the draft is the one on screen, with its notice, until Reload.
+    expect(screen.getAllByLabelText("Frame input")).toHaveLength(1);
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(input).toHaveValue("half written");
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+    expect(onReload).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(onReload).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board, version two</p>"),
+    );
+    expect(cachedSpaceFrames()).toHaveLength(1);
+  });
+
   it.each([
     {
       change: "access",

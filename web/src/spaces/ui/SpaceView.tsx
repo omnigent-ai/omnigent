@@ -1,7 +1,7 @@
 // A space with its controls and comments, as a session's side panel and New session show it.
 // Its actions, quotes and addressed comments go to `sessionId` when it is shown beside a
 // session, and otherwise to the viewer's space session.
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { InfoIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -14,6 +14,7 @@ import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
 import {
   markSpaceFramesRevisionChanged,
   markSpaceFramesUsed,
+  unmarkSpaceFramesUsed,
   usedSpaceFrameContent,
 } from "@/spaces/host/spaceFrameCache";
 import type { SpaceFrame } from "@/spaces/host/SpaceFrame";
@@ -72,12 +73,14 @@ function PublishedSpace({
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
   // A page they used and left is kept running: coming back shows it, still counted as used.
   const [usedContent, setUsedContent] = useState<SpaceContent | undefined>(() =>
-    usedSpaceFrameContent(
-      space.id,
-      ({ app }) =>
-        app.viewer_id === space.viewer_id && permissionsKey(app) === permissionsKey(space),
-    ),
+    usedSpaceFrameContent(space),
   );
+  // Again once this page is in place: a page it replaced in the same step had not let its
+  // frame go when this one first rendered.
+  useLayoutEffect(() => {
+    setUsedContent((current) => current ?? usedSpaceFrameContent(space));
+    // Only as the page mounts.
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const pageUsed = usedContent !== undefined;
   const content = useQuery<SpaceContent, Error, SpaceContent, readonly unknown[]>({
     ...spaceContentQuery(space, usedContent?.revision_id ?? revision),
@@ -217,6 +220,8 @@ function PublishedSpace({
             size="sm"
             componentId="spaces.reload_new_version"
             onClick={() => {
+              // Their choice to give the page up: its frame is no longer kept for its draft.
+              unmarkSpaceFramesUsed(spaceFrameKey(space, usedContent));
               setUsedContent(undefined);
               setRevisionChanged(false);
               onReloadSpace();

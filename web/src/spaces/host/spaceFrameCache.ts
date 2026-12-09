@@ -104,9 +104,17 @@ export function showSpaceFrame(
   props: SpaceFrameProps,
 ): CachedSpaceFrame {
   const spaceId = props.app.id;
+  // A page this viewer used waits for them whatever revision shows meanwhile: its place asks
+  // for it by its own key once it sees it.
   const outdated = new Set(
     records
-      .filter((record) => !record.shown && record.spaceId === spaceId && record.key !== key)
+      .filter(
+        (record) =>
+          !record.shown &&
+          record.spaceId === spaceId &&
+          record.key !== key &&
+          !(record.used && sameSpaceViewer(record.props.app, props.app)),
+      )
       .map((record) => record.id),
   );
   remove(outdated);
@@ -203,22 +211,38 @@ export function markSpaceFramesUsed(key: string): void {
   for (const record of records) if (record.shown && record.key === key) record.used = true;
 }
 
+/** The viewer chose to reload: the frames shown for `key` are no longer kept for what they hold. */
+export function unmarkSpaceFramesUsed(key: string): void {
+  for (const record of records) {
+    if (record.shown && record.key === key) {
+      record.used = false;
+      record.revisionChanged = false;
+    }
+  }
+}
+
+type SpaceViewer = SpaceFrameProps["app"];
+
+/** Whether two reads of a space are for the same viewer with the same access. */
+export function sameSpaceViewer(left: SpaceViewer, right: SpaceViewer): boolean {
+  const access = ({ permissions }: SpaceViewer) =>
+    [permissions.read, permissions.write_data, permissions.publish, permissions.manage].join();
+  return left.viewer_id === right.viewer_id && access(left) === access(right);
+}
+
 /**
- * The content of a kept frame of `spaceId` whose page the viewer has used, among those `matches`
- * accepts (the same viewer and access). Its place shows that page again, with what they typed,
- * and asks before a newer revision replaces it.
+ * The content of a kept frame of `space` whose page this viewer has used, with the access they
+ * have now. Its place shows that page again, with what they typed, and asks before a newer
+ * revision replaces it.
  */
-export function usedSpaceFrameContent(
-  spaceId: string,
-  matches: (props: SpaceFrameProps) => boolean,
-): SpaceFrameProps["content"] | undefined {
+export function usedSpaceFrameContent(space: SpaceViewer): SpaceFrameProps["content"] | undefined {
   return records.find(
     (record) =>
       !record.shown &&
       !record.stopped &&
       record.used &&
-      record.spaceId === spaceId &&
-      matches(record.props),
+      record.spaceId === space.id &&
+      sameSpaceViewer(record.props.app, space),
   )?.props.content;
 }
 
