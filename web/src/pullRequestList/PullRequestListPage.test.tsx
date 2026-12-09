@@ -1587,6 +1587,17 @@ describe("PullRequestListPage", () => {
       expect(controller.focus).toHaveBeenLastCalledWith(null);
     });
 
+    it("leaves the keyboard off a row that becomes active while focus is outside the list", () => {
+      const props = { selectedUrl: "https://github.com/acme/app/pull/1" };
+      const view = renderList(props);
+      // Stepping to another PR beside the list moves its active row, with focus elsewhere.
+      props.selectedUrl = "https://github.com/acme/app/pull/3";
+      view.rerender();
+      expect(rowNamed("Try a new layout")).toHaveClass("active");
+      expect(controller.focus).not.toHaveBeenCalledWith("https://github.com/acme/app/pull/3");
+      expect(controller.focus).not.toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
+    });
+
     it("picks up a pointer still on its row once the host can answer again", () => {
       const props = { hostOffline: false };
       const view = renderList(props);
