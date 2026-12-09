@@ -591,9 +591,10 @@ async def test_create_after_its_save_keeps_a_newer_edited_schedule_armed(
     selects the legacy scheduler (no dispatch hooks).
     """
     store = auth_app.state.scheduled_task_store
-    original_create = store.create
-    entered, release = threading.Event(), threading.Event()
+    original_create, original_get, original_update = store.create, store.get, store.update
+    entered, release, edit_arrived = threading.Event(), threading.Event(), threading.Event()
     saved_ids: list[str] = []
+    edits_written: list[str] = []
 
     def create_then_park(**fields):
         # Park the create after its commit, before its worker returns.
@@ -603,7 +604,19 @@ async def test_create_after_its_save_keeps_a_newer_edited_schedule_armed(
         assert release.wait(10), "the create's save never resumed after its commit"
         return saved
 
+    def recording_get(scheduled_task_id, **kwargs):
+        if saved_ids and scheduled_task_id == saved_ids[0]:
+            # The edit has read the task and is on its way to the task's lock.
+            edit_arrived.set()
+        return original_get(scheduled_task_id, **kwargs)
+
+    def recording_update(scheduled_task_id, **kwargs):
+        edits_written.append(scheduled_task_id)
+        return original_update(scheduled_task_id, **kwargs)
+
     monkeypatch.setattr(store, "create", create_then_park)
+    monkeypatch.setattr(store, "get", recording_get)
+    monkeypatch.setattr(store, "update", recording_update)
     pending = asyncio.create_task(
         auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
     )
@@ -619,8 +632,15 @@ async def test_create_after_its_save_keeps_a_newer_edited_schedule_armed(
                 headers=_headers(),
             )
         )
+        # Wait until the edit has read the task and run its checks: it is now
+        # waiting for the task's registration lock, not still starting up.
+        assert await asyncio.to_thread(edit_arrived.wait, 2)
+        for _ in range(50):
+            await asyncio.sleep(0)
         await asyncio.sleep(0.1)
         assert not pending.done()
+        assert not pending_edit.done()
+        assert edits_written == []
     finally:
         release.set()
     created = await pending
@@ -2967,6 +2987,77 @@ async def test_update_writes_off_the_event_loop_and_a_cancel_waits_for_it(
         assert (saved.agent_id, saved.state) == (copy_id, "paused")
         assert deleted_agents == []
         assert scheduler.next_run_at(created["id"]) is None
+
+
+async def test_cancelling_an_update_waiting_for_the_registration_lock_keeps_no_copy(
+    auth_client, auth_app, monkeypatch
+):
+    """A cancellation while an update waits for the task lock releases its copy.
+
+    An agent-switching update binds its owned agent copy before it waits for
+    the task's registration lock, which a concurrent mutation can hold. The
+    waiting update's cancellation must not leak that copy; the copy of an
+    update that succeeds is kept.
+    """
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    store = auth_app.state.scheduled_task_store
+    original_update = store.update
+    writing, release = threading.Event(), threading.Event()
+    bound = threading.Event()
+    copy_ids: list[str] = []
+    deleted_agents: list[str] = []
+
+    def slow_update(scheduled_task_id, **kwargs):
+        writing.set()
+        assert release.wait(15)
+        return original_update(scheduled_task_id, **kwargs)
+
+    def fake_agent_for_user(*args):
+        copy_ids.append(uuid.uuid4().hex)
+        bound.set()
+        return SimpleNamespace(id=copy_ids[-1])
+
+    def delete_copy(self, agent_id):
+        deleted_agents.append(agent_id)
+
+    monkeypatch.setattr(scheduled_tasks_routes, "agent_for_user", fake_agent_for_user)
+    monkeypatch.setattr(SqlAlchemyAgentStore, "delete", delete_copy)
+    monkeypatch.setattr(store, "update", slow_update)
+    # A first edit holds the task's registration lock inside its parked write.
+    holder = asyncio.ensure_future(
+        auth_client.patch(
+            f"/v1/scheduled-tasks/{created['id']}",
+            json={"state": "paused"},
+            headers=_headers(),
+        )
+    )
+    try:
+        assert await asyncio.to_thread(writing.wait, 15)
+        # The agent-switching edit binds its copy, then waits for the lock.
+        waiting = asyncio.ensure_future(
+            auth_client.patch(
+                f"/v1/scheduled-tasks/{created['id']}",
+                json={"agent_id": builtin_agent_id(CODEX_NATIVE_AGENT_NAME)},
+                headers=_headers(),
+            )
+        )
+        assert await asyncio.to_thread(bound.wait, 15)
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    finally:
+        release.set()
+    assert (await holder).status_code == 200, (await holder).text
+    # The cancelled edit's bound copy was released; the task kept its agent.
+    assert deleted_agents == copy_ids
+    saved = store.get(created["id"])
+    assert saved.agent_id not in copy_ids
+    assert saved.state == "paused"
 
 
 @pytest.mark.parametrize("operation", ["create", "update"])
@@ -5973,9 +6064,10 @@ async def test_a_failed_create_deletes_the_copy_with_its_file_rows(
     assert [stored.filename for stored in files.list(source_id).data] == kept
 
 
-@pytest.mark.parametrize("failure", [None, "missing source", "store create"])
+@pytest.mark.parametrize("failure", [None, "missing source", "store create", "scheduler add"])
 async def test_create_saves_the_store_allocated_id_and_releases_an_unsaved_one(
     auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     failure: str | None,
@@ -6009,7 +6101,26 @@ async def test_create_saves_the_store_allocated_id_and_releases_an_unsaved_one(
     monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "release_scheduled_task_id", _release)
     if failure == "store create":
         monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "create", _failing_create)
+    if failure == "scheduler add":
+
+        def _failing_add(task: Any) -> None:
+            raise RuntimeError("scheduler unavailable")
+
+        monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "add", _failing_add)
     source_id = uuid.uuid4().hex if failure == "missing source" else _session_with_history(db_uri)
+
+    if failure == "scheduler add":
+        # The save persisted the row; a registration failure afterwards must
+        # not release its ID, and the task must survive for a retry.
+        with pytest.raises(RuntimeError, match="scheduler unavailable"):
+            await auth_client.post(
+                "/v1/scheduled-tasks",
+                json=_create_body(source_session_id=source_id),
+                headers=_headers(),
+            )
+        assert calls == [("allocate", ("alice@example.com", "nightly triage"))]
+        assert SqlAlchemyScheduledTaskStore(db_uri).get(allocated) is not None
+        return
 
     resp = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(source_session_id=source_id), headers=_headers()
@@ -6237,6 +6348,71 @@ async def test_deleting_the_automation_keeps_its_copy_as_an_ordinary_session(
     kept = conversations.get_conversation(copy_id)
     assert kept is not None
     assert SCHEDULED_TASK_SOURCE_LABEL_KEY not in kept.labels
+
+
+async def test_cancelling_a_delete_waiting_for_the_registration_lock_keeps_the_label(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancellation while a delete waits for the task lock keeps the label.
+
+    The delete takes the task's registration lock before it clears the source
+    session's automation label, so a cancellation while a concurrent mutation
+    holds the lock leaves the automation and its source exactly as they were.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
+
+    source_id = _session_with_history(db_uri, title="Daily alerts")
+    created = (
+        await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(source_session_id=source_id),
+            headers=_headers(),
+        )
+    ).json()
+    copy_id = created["source_session_id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    store = auth_app.state.scheduled_task_store
+    original_update = store.update
+    writing, release = threading.Event(), threading.Event()
+
+    def slow_update(scheduled_task_id, **kwargs):
+        writing.set()
+        assert release.wait(15)
+        return original_update(scheduled_task_id, **kwargs)
+
+    monkeypatch.setattr(store, "update", slow_update)
+    # A concurrent edit holds the task's registration lock inside its write.
+    holder = asyncio.ensure_future(
+        auth_client.patch(
+            f"/v1/scheduled-tasks/{created['id']}",
+            json={"state": "paused"},
+            headers=_headers(),
+        )
+    )
+    try:
+        assert await asyncio.to_thread(writing.wait, 15)
+        # The delete waits for the lock before touching the source's label.
+        deleting = asyncio.ensure_future(
+            auth_client.delete(f"/v1/scheduled-tasks/{created['id']}", headers=_headers())
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.1)
+        assert not deleting.done()
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+    finally:
+        release.set()
+    assert (await holder).status_code == 200
+    # The undeleted automation keeps its source label and its task.
+    still = conversations.get_conversation(copy_id)
+    assert still is not None
+    assert still.labels[SCHEDULED_TASK_SOURCE_LABEL_KEY] == created["id"]
+    assert store.get(created["id"]) is not None
 
 
 async def test_a_patch_that_picks_a_session_takes_no_agent_copy(
