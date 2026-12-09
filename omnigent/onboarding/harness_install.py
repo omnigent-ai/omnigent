@@ -65,6 +65,10 @@ from omnigent.harnesses.opencode_native.client import (
 )
 from omnigent.inner import _proc
 from omnigent.inner._proc import run_isolated
+from omnigent.onboarding.codex_auth_readiness import (
+    effective_codex_model_provider,
+    effective_custom_provider_table,
+)
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
 
 _logger = logging.getLogger(__name__)
@@ -222,24 +226,26 @@ def genie_onboarded() -> bool:
     ``~/.genie``), and a headless genie has no workspace to call without it.
     Never raises.
 
-    :returns: ``True`` when the config names a model provider.
+    :returns: ``True`` when the config names a model provider, directly or
+        through its active profile.
     """
-    provider = _genie_config().get("model_provider")
-    return isinstance(provider, str) and bool(provider.strip())
+    return effective_codex_model_provider(_genie_config()) is not None
 
 
 def genie_workspace() -> tuple[str | None, str | None]:
     """Return the workspace host and Databricks CLI profile genie's onboarding chose.
 
+    Reads the provider the active profile selects, as genie does, and never
+    returns credentials embedded in the URL.
+
     :returns: ``(host, profile)``, e.g. ``("https://workspace.example.com",
         "DEFAULT")``; either is ``None`` when the config doesn't name it or
         its URL is malformed.
     """
-    config = _genie_config()
-    providers = config.get("model_providers")
-    provider = providers.get(config.get("model_provider")) if isinstance(providers, dict) else None
-    if not isinstance(provider, dict):
+    effective = effective_custom_provider_table(_genie_config())
+    if effective is None:
         return None, None
+    _, provider = effective
     base_url = provider.get("base_url")
     host = None
     if isinstance(base_url, str):
@@ -247,7 +253,9 @@ def genie_workspace() -> tuple[str | None, str | None]:
             parsed = urlparse(base_url)
         except ValueError:
             parsed = None
-        host = f"{parsed.scheme}://{parsed.netloc}" if parsed and parsed.netloc else None
+        # Drop any "user:password@" so it can't be printed.
+        netloc = parsed.netloc.rpartition("@")[2] if parsed else ""
+        host = f"{parsed.scheme}://{netloc}" if parsed and netloc else None
     auth = provider.get("auth")
     args = auth.get("args") if isinstance(auth, dict) else None
     profile = None
