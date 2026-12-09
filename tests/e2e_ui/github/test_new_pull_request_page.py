@@ -478,8 +478,8 @@ def test_the_overview_names_base_then_head_and_copies_the_head_branch(
 def test_the_header_refreshes_the_pull_request_from_its_own_button(
     page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
 ) -> None:
-    """Refresh pull request sits in the header beside its menu, which no longer holds it, and a
-    refresh after a push shows the new push's files."""
+    """Refresh pull request sits in the header beside its menu, which no longer holds it; its
+    click runs the refresh, which waits on the page's reads and then shows the new push."""
     page.emulate_media(color_scheme=color_scheme)
     with _pull_request_stack(tmp_path) as session:
         sidebar = _open_pull_request_list(page, session)
@@ -497,12 +497,32 @@ def test_the_header_refreshes_the_pull_request_from_its_own_button(
         expect(menu.get_by_role("menuitem", name="Refresh pull request")).to_have_count(0)
         page.keyboard.press("Escape")
 
+        # The page's reads wait while the button is clicked, so only the click can start the
+        # refresh the header then shows as running; the page's own polling shows nothing.
+        held: list[Route] = []
+        holding = True
+
+        def hold_reads(route: Route) -> None:
+            if holding:
+                held.append(route)
+            else:
+                route.continue_()
+
+        reads = re.compile(r"WorkspaceService/")
+        page.route(reads, hold_reads)
         push(session.gh_binary, _PUSHED_HEAD)
         refresh.click()
+        status = sidebar.get_by_role("status").filter(has_text="Refreshing…")
+        expect(status).to_have_count(1)
+        expect(refresh).to_be_disabled()
+        holding = False
+        for route in held:
+            route.continue_()
+        expect(status).to_have_count(0, timeout=60_000)
+        expect(refresh).to_be_enabled()
         changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
         changes.click()
         expect(sidebar.get_by_text("parser/strip.py").first).to_be_visible(timeout=60_000)
-        expect(refresh).to_be_enabled()
         _assert_no_gh_call_failed(session.gh_binary)
 
 
