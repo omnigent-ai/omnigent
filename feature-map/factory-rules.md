@@ -30,6 +30,13 @@ identity/share pages; edits remain in the existing dialogs.
 - `team`: Roles, router and ordered reviewers use identities pages of at most 100,
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
+- `role-placement`: In Team → Agent & model, human Managers choose the project's
+  placement or another active role's placement on an owner-owned host, and an
+  authorized project, role or server agent. Server agents load in pages of at most
+  100 with an explicit Load more agents control. Saves recheck access and resources,
+  reject stale settings with Reload, and apply only at the next start. Unset agents
+  inherit the server default. Project placement stays owner-only; saving never
+  starts a session or moves a running one. Older servers show an unsupported message.
 - `access`: Own access comes from settings. Only Managers/owners request shares;
   only owners see board readers when returned. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with

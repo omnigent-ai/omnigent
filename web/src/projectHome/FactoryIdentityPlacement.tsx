@@ -17,21 +17,27 @@ export function FactoryIdentityPlacement({
   identityId: string;
   onSaved: () => Promise<unknown>;
 }) {
-  const [refused, setRefused] = useState(false);
+  const [refused, setRefused] = useState<number | null>(null);
   const [saved, setSaved] = useState(false);
   const placement = useQuery({
     queryKey: ["factory", projectId, "identity-placement", identityId],
     queryFn: () => getIdentityPlacement(projectId, identityId),
-    enabled: !refused,
+    enabled: refused === null,
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  if (
-    refused ||
-    (placement.error instanceof ApiError && [401, 403, 404].includes(placement.error.status))
-  ) {
+  const refusalStatus =
+    refused ?? (placement.error instanceof ApiError ? placement.error.status : null);
+  if (refusalStatus === 404) {
+    return (
+      <p role="status">
+        This server doesn't support role placement editing yet, or the role is unavailable.
+      </p>
+    );
+  }
+  if (refusalStatus === 401 || refusalStatus === 403) {
     return <p role="status">Manager access is required to change this role's placement.</p>;
   }
   if (placement.isError)
@@ -51,7 +57,7 @@ export function FactoryIdentityPlacement({
         identityId={identityId}
         view={placement.data}
         reload={() => placement.refetch()}
-        refuse={() => setRefused(true)}
+        refuse={setRefused}
         onSaved={async () => {
           await onSaved();
           await placement.refetch();
@@ -74,7 +80,7 @@ function PlacementForm({
   identityId: string;
   view: IdentityPlacementView;
   reload: () => Promise<unknown>;
-  refuse: () => void;
+  refuse: (status: number) => void;
   onSaved: () => Promise<unknown>;
 }) {
   const [placement, setPlacement] = useState("");
@@ -82,13 +88,38 @@ function PlacementForm({
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [message, setMessage] = useState("");
+  const [agentChoices, setAgentChoices] = useState(view.choices.agent);
+  const [agentNextAfter, setAgentNextAfter] = useState(view.agent_next_after);
+  const [loadingAgents, setLoadingAgents] = useState(false);
+  async function loadMoreAgents() {
+    if (!agentNextAfter) return;
+    setLoadingAgents(true);
+    setMessage("");
+    try {
+      const page = await getIdentityPlacement(projectId, identityId, agentNextAfter);
+      setAgentChoices((previous) => {
+        const choices = new Map(previous.map((item) => [JSON.stringify(item.choice), item]));
+        for (const item of page.choices.agent) choices.set(JSON.stringify(item.choice), item);
+        return [...choices.values()];
+      });
+      setAgentNextAfter(page.agent_next_after);
+    } catch (error) {
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        refuse(error.status);
+      } else {
+        setMessage("Couldn't load more agents. Try again.");
+      }
+    } finally {
+      setLoadingAgents(false);
+    }
+  }
   async function save() {
     setBusy(true);
     setMessage("");
     try {
       await updateIdentityPlacement(projectId, identityId, {
         ...(placement !== "" && { placement: view.choices.placement[Number(placement)].choice }),
-        ...(agent !== "" && { agent: view.choices.agent[Number(agent)].choice }),
+        ...(agent !== "" && { agent: agentChoices[Number(agent)].choice }),
         expected: view.expected,
       });
       setPlacement("");
@@ -96,7 +127,7 @@ function PlacementForm({
       await onSaved();
     } catch (error) {
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        refuse();
+        refuse(error.status);
       } else if (error instanceof ApiError && error.status === 409) {
         setConflict(true);
         setMessage("This role's settings changed. Reload the current values before saving again.");
@@ -159,17 +190,27 @@ function PlacementForm({
           disabled={busy || conflict || !view.can_edit.includes("agent")}
         >
           <option value="">Keep the current agent</option>
-          {view.choices.agent.map((item, index) => (
+          {agentChoices.map((item, index) => (
             <option key={JSON.stringify(item.choice)} value={index}>
               {item.label}
             </option>
           ))}
         </select>
       </label>
+      {agentNextAfter && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={loadMoreAgents}
+          disabled={busy || conflict || loadingAgents}
+        >
+          {loadingAgents ? "Loading more agents…" : "Load more agents"}
+        </Button>
+      )}
       <Button
         type="button"
         onClick={save}
-        disabled={busy || conflict || (placement === "" && agent === "")}
+        disabled={busy || conflict || loadingAgents || (placement === "" && agent === "")}
       >
         Save placement and agent
       </Button>

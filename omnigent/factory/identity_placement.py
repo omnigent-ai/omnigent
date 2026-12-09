@@ -18,6 +18,7 @@ from omnigent.factory.agent_rules import (
     require_agent_keeps_approval,
     usable_by_identities,
 )
+from omnigent.factory.identity_sessions import default_project_agent
 from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_ID,
@@ -82,6 +83,9 @@ class PlacementChoices:
         caller: FactoryCaller,
         identity: ProjectIdentity,
         identities: Sequence[ProjectIdentity],
+        *,
+        agent_after: str | None = None,
+        list_server_agents: bool = True,
     ) -> None:
         self.factory = factory
         self.project = project
@@ -90,13 +94,25 @@ class PlacementChoices:
         self.host_store = getattr(request.app.state, "host_store", None)
         self.hosts: dict[str, Host | None] = {}
         self.agents: dict[str, Agent | None] = {}
+        self.project_agent = (
+            self._agent(project.config["agent_id"])
+            if project.config.get("agent_id")
+            else default_project_agent(request, factory)
+        )
+        if self.project_agent is not None:
+            self.agents[self.project_agent.id] = self.project_agent
+        self.agent_next_after: str | None = None
         self.placements: list[dict[str, Any]] = [
             {"choice": {"from": "project"}, "label": "Use the project's settings"}
         ]
         self.agent_choices: list[dict[str, Any]] = []
         self.sources: dict[str, ProjectIdentity] = {}
         retired = retired_identities(project.config.get(FACTORY_CONFIG_KEY, {}))
-        self._add_agent({"from": "project"}, "The project's agent", project.config.get("agent_id"))
+        self._add_agent(
+            {"from": "project"},
+            "The project's agent",
+            self.project_agent.id if self.project_agent else None,
+        )
         for source in identities:
             if source.id == identity.id or source.id in retired:
                 continue
@@ -118,8 +134,10 @@ class PlacementChoices:
                     f"The {source.name}'s agent",
                     source.agent_id,
                 )
-        if factory.agent_store is not None:
-            for agent in factory.agent_store.list(limit=100).data:
+        if list_server_agents and factory.agent_store is not None:
+            page = factory.agent_store.list(limit=100, after=agent_after)
+            self.agent_next_after = page.last_id if page.has_more else None
+            for agent in page.data:
                 if agent.operator_authored and usable_by_identities(agent, project):
                     self.agents[agent.id] = agent
                     self._add_agent({"from": "server", "agent_id": agent.id}, agent.name, agent.id)
@@ -190,12 +208,14 @@ class PlacementChoices:
                     "The owner's host is offline. Connect a host before starting."
                 )
         agent_id = self.identity.agent_id or self.project.config.get("agent_id")
-        agent = self._agent(agent_id)
+        agent = self._agent(agent_id) if agent_id else self.project_agent
         label = "The role's agent" if self.identity.agent_id else "The project's agent"
         if agent is None or not usable_by_identities(agent, self.project):
             unavailable["agent"] = "The owner's agent is unavailable. Ask the owner to change it."
         elif agent.operator_authored or agent.created_by == self.caller.user_id:
             label = agent.name
+        if not agent_id and agent is not None:
+            label = f"{label} (server default)"
         if agent is not None and usable_by_identities(agent, self.project):
             try:
                 _validate_model(self.factory, agent, effective.get("model"))
@@ -210,7 +230,8 @@ class PlacementChoices:
             unavailable.setdefault("placement", str(exc.detail))
         return {
             **placement,
-            "agent_name": label if agent_id else None,
+            "agent_name": label if agent is not None else None,
+            "agent_next_after": self.agent_next_after,
             "expected": _own(self.identity),
             "unavailable": unavailable,
             "choices": {"placement": self.placements, "agent": self.agent_choices},
@@ -264,9 +285,19 @@ class PlacementChoices:
             )
             changes.update({key: source.get(key) for key in PLACEMENT_KEYS})
         if body.agent is not None:
-            if not any(item["choice"] == body.agent for item in self.agent_choices):
-                raise _unlisted()
             choice = body.agent
+            if choice.get("from") == "server":
+                if set(choice) != {"from", "agent_id"} or not isinstance(choice["agent_id"], str):
+                    raise _unlisted()
+                selected = self._agent(choice["agent_id"])
+                if (
+                    selected is None
+                    or not selected.operator_authored
+                    or not usable_by_identities(selected, self.project)
+                ):
+                    raise _unlisted()
+            elif not any(item["choice"] == choice for item in self.agent_choices):
+                raise _unlisted()
             changes["agent_id"] = (
                 self.sources[choice["identity_id"]].agent_id
                 if choice["from"] == "identity"
@@ -283,7 +314,7 @@ class PlacementChoices:
         agent_id = changes.get("agent_id", self.identity.agent_id) or self.project.config.get(
             "agent_id"
         )
-        agent = self._agent(agent_id)
+        agent = self._agent(agent_id) if agent_id else self.project_agent
         if agent_id and (agent is None or not usable_by_identities(agent, self.project)):
             raise _unlisted()
         if agent is not None:
@@ -315,7 +346,9 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
     path = "/projects/{project_id}/factory/identities/{identity_id}/placement"
 
     @router.get(path)
-    async def get_placement(request: Request, identity_id: str, caller: manager) -> dict[str, Any]:
+    async def get_placement(
+        request: Request, identity_id: str, caller: manager, agent_after: str | None = None
+    ) -> dict[str, Any]:
         factory = factory_for(request, caller.project.user_id)
 
         def read() -> dict[str, Any]:
@@ -327,7 +360,13 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
             if identity is None:
                 raise not_found()
             return PlacementChoices(
-                request, factory, caller.project, caller, identity, identities
+                request,
+                factory,
+                caller.project,
+                caller,
+                identity,
+                identities,
+                agent_after=agent_after,
             ).view()
 
         return await asyncio.to_thread(read)
@@ -366,7 +405,13 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
             if identity.id in retired_identities(project.config.get(FACTORY_CONFIG_KEY, {})):
                 raise HTTPException(status_code=422, detail="Restore the role first")
             return PlacementChoices(
-                request, factory, project, caller, identity, identities
+                request,
+                factory,
+                project,
+                caller,
+                identity,
+                identities,
+                list_server_agents=False,
             ).resolve(body)
 
         identity, saved = await asyncio.to_thread(

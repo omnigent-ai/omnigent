@@ -127,6 +127,7 @@ export interface IdentityPlacementView {
   use_worktree: boolean | null;
   base_branch: string | null;
   agent_name: string | null;
+  agent_next_after: string | null;
   expected: IdentityPlacementValues;
   unavailable: Record<string, string>;
   can_edit: ("placement" | "agent")[];
@@ -146,9 +147,11 @@ export interface IdentityPlacementView {
 export function getIdentityPlacement(
   projectId: string,
   identityId: string,
+  agentAfter?: string,
 ): Promise<IdentityPlacementView> {
   return request(
-    projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`),
+    projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`) +
+      (agentAfter ? `?agent_after=${encodeURIComponent(agentAfter)}` : ""),
   );
 }
 

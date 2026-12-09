@@ -102,8 +102,27 @@ async def test_choice_resource_grid_and_sparse_copy(
     )
     agents.create_user_agent(owner_agent_id, "Owner private name", owner_location, owner=ALICE)
     identities.update_identity(project_id, source.id, actor_user_id=ALICE, agent_id=owner_agent_id)
+    catalog_ids = {uuid.uuid4().hex for _ in range(101)}
+    for index, agent_id in enumerate(catalog_ids):
+        agents.create(agent_id, f"Catalog agent {index}", f"{sessions.NATIVE_AGENT_ID}/bundle")
     url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
     view = (await client.get(url, headers=AS_BOB)).json()
+    first_page = agents.list(limit=100)
+    assert view["agent_next_after"] == first_page.last_id
+    first_choices = [
+        item for item in view["choices"]["agent"] if item["choice"]["from"] == "server"
+    ]
+    assert len(first_choices) == 100
+    later = (
+        await client.get(url, headers=AS_BOB, params={"agent_after": view["agent_next_after"]})
+    ).json()
+    assert later["agent_next_after"] is None
+    later_choice = next(
+        item["choice"]
+        for item in later["choices"]["agent"]
+        if item["choice"].get("agent_id") in catalog_ids
+    )
+    assert later_choice not in [item["choice"] for item in first_choices]
     assert "host" in view["unavailable"]
     assert {item["choice"].get("identity_id") for item in view["choices"]["placement"]} == {
         None,
@@ -141,7 +160,7 @@ async def test_choice_resource_grid_and_sparse_copy(
         headers=AS_BOB,
         json={
             "placement": {"from": "identity", "identity_id": source.id},
-            "agent": {"from": "server", "agent_id": sessions.NATIVE_AGENT_ID},
+            "agent": later_choice,
             "expected": expected,
         },
     )
@@ -159,7 +178,7 @@ async def test_choice_resource_grid_and_sparse_copy(
         "use_worktree": True,
         "base_branch": "main",
     }
-    assert stored.agent_id == sessions.NATIVE_AGENT_ID
+    assert stored.agent_id == later_choice["agent_id"]
     acp_id = uuid.uuid4().hex
     acp_location = f"{acp_id}/bundle"
     LocalArtifactStore(str(tmp_path / "artifacts")).put(
@@ -237,6 +256,7 @@ async def test_choice_resource_grid_and_sparse_copy(
         "missing-host",
         "retired",
         "running",
+        "server-default-agent",
     ],
 )
 async def test_project_placement_grid(client_for: Any, db_uri: str, state: str) -> None:
@@ -259,8 +279,12 @@ async def test_project_placement_grid(client_for: Any, db_uri: str, state: str) 
         config["workspace"] = "relative"
     if state == "missing-host":
         config["host_id"] = uuid.uuid4().hex
+    if state == "server-default-agent":
+        config.pop("agent_id")
     SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=config)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
+    if state == "server-default-agent":
+        identities.update_identity(project_id, identity_id, actor_user_id=ALICE, agent_id=None)
     if state == "retired":
         retired = await client.post(
             f"/v1/projects/{project_id}/identities/{identity_id}/retire",
@@ -280,11 +304,14 @@ async def test_project_placement_grid(client_for: Any, db_uri: str, state: str) 
         identities.set_active_session(project_id, identity_id, conversation.id)
         before = SqlAlchemyConversationStore(db_uri).get_conversation(conversation.id)
     url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
-    expected = (await client.get(url, headers=AS_BOB)).json()["expected"]
+    view = (await client.get(url, headers=AS_BOB)).json()
+    expected = view["expected"]
+    if state == "server-default-agent":
+        assert "server default" in view["agent_name"] and "agent" not in view["unavailable"]
     result = await client.put(
         url, headers=AS_BOB, json={"placement": {"from": "project"}, "expected": expected}
     )
-    valid = state in ("complete", "sandbox", "running")
+    valid = state in ("complete", "sandbox", "running", "server-default-agent")
     assert result.status_code == (200 if valid else 422), result.text
     if valid:
         identity = identities.get_identity(project_id, identity_id)
@@ -320,6 +347,12 @@ async def test_repair_conflicts_and_live_access(client_for: Any, db_uri: str) ->
     assert stale.json()["current"] == next(
         result.json() for result in results if result.status_code == 200
     )
+    unlisted = await client.put(
+        url,
+        headers=AS_BOB,
+        json={**body, "agent": {"from": "server", "agent_id": uuid.uuid4().hex}},
+    )
+    assert unlisted.status_code == 409 and unlisted.json() == stale.json()
     _share(db_uri, project_id, LEVEL_EDIT)
     assert (await client.put(url, headers=AS_BOB, json=body)).status_code == 403
 

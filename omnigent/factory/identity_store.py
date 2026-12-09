@@ -866,12 +866,16 @@ class SqlAlchemyProjectIdentityStore:
             if row is None:
                 raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
             identity = _identity(row, self._session_ids)
+            placement_keys = {"host_id", "workspace", "use_worktree", "base_branch"}
+            current = {key: identity.session_overrides.get(key) for key in placement_keys}
+            current["agent_id"] = identity.agent_id
+            if current != dict(expected):
+                return identity, False
             changes = resolve(
                 project,
                 identity,
                 [_identity(item, self._session_ids) for item in rows],
             )
-            placement_keys = {"host_id", "workspace", "use_worktree", "base_branch"}
             if set(changes) - (placement_keys | {"agent_id"}):
                 raise _invalid("Only placement and agent choices can change on this route")
             _overrides(
@@ -881,10 +885,6 @@ class SqlAlchemyProjectIdentityStore:
                     if field != "agent_id" and value is not None
                 }
             )
-            current = {key: identity.session_overrides.get(key) for key in placement_keys}
-            current["agent_id"] = identity.agent_id
-            if current != dict(expected):
-                return identity, False
             overrides = dict(identity.session_overrides)
             overrides.pop("agent_id", None)
             row.agent_id = identity.agent_id
