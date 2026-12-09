@@ -135,6 +135,8 @@ async def test_actor_grid(
     changes = {"model": "example-model"}
     editable = ["model", "effort"]
     if route == "placement":
+        if actor in ("owner_agent", "manager_agent"):
+            get_status = 403
         identity = app.state.factory.identities.create_identity(
             project_id, actor_user_id=ALICE, name="Reviewer"
         )

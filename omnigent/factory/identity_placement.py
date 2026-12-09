@@ -339,7 +339,6 @@ class PlacementChoices:
 
 def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
-    manager = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE))]
     person = Annotated[
         FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
     ]
@@ -347,7 +346,7 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(path)
     async def get_placement(
-        request: Request, identity_id: str, caller: manager, agent_after: str | None = None
+        request: Request, identity_id: str, caller: person, agent_after: str | None = None
     ) -> dict[str, Any]:
         factory = factory_for(request, caller.project.user_id)
 
