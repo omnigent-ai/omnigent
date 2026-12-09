@@ -234,7 +234,10 @@ def test_import_command_sends_force_override(tmp_path: Path) -> None:
 def test_import_command_names_and_files_the_imported_session(tmp_path: Path) -> None:
     """``--title`` replaces the harness title and ``--project`` files the import."""
     session_id = "a1b2c3d4-1234-5678-9abc-def01234567d"
-    _write_claude_transcript(tmp_path, session_id, text="fix the login page")
+    transcript = _write_claude_transcript(tmp_path, session_id, text="fix the login page")
+    with transcript.open("a", encoding="utf-8") as handle:
+        title_record = {"type": "custom-title", "customTitle": "Harness title"}
+        handle.write(json.dumps(title_record) + "\n")
     route = respx.post(f"{_BASE}/v1/imports").mock(
         return_value=httpx.Response(
             201, json={"session_id": "conv_filed", "status": "imported", "item_count": 1}
