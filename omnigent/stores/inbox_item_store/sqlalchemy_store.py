@@ -24,7 +24,6 @@ from omnigent.db.utils import (
 from omnigent.entities import InboxItem
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
-    SERVER_CARD_KEY_PREFIX,
     DuplicateInboxItemError,
     InboxItemStore,
     InboxItemTooLargeError,
@@ -194,7 +193,6 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == item.user_id,
                 SqlInboxItem.source_session_id == item.source_session_id,
-                ~SqlInboxItem.dedupe_key.startswith(SERVER_CARD_KEY_PREFIX),
             )
             .limit(INBOX_ITEMS_PER_SESSION)
             .subquery()
