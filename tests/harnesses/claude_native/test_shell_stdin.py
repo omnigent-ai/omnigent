@@ -123,8 +123,9 @@ def test_static_shell_refuses_invalid_real_shell(shell_name: str, value: str) ->
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("managed_source", ["file", "drop-in"])
 def test_shell_selection_respects_sources_and_invocation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_source: str
 ) -> None:
     # Controlled executables keep settings precedence independent of installed shell versions.
     shells = {}
@@ -151,11 +152,28 @@ def test_shell_selection_respects_sources_and_invocation(
         launch = claude_shell_launch_env(env, cwd=workspace, claude_args=arguments, flag_env=flags)
         selected = claude_empty_stdin_env(launch, cwd=workspace)
         assert selected[REAL_SHELL_ENV] == shells[expected]
-    from omnigent.harnesses.claude_native import main
+    # Local settings must still beat project settings found at a parent repository root.
+    (workspace / ".git").mkdir()
+    nested = workspace / "nested"
+    (nested / ".claude").mkdir(parents=True)
+    (nested / ".claude" / "settings.local.json").write_text(
+        json.dumps({"env": {CLAUDE_SHELL_ENV: shells["zsh"]}})
+    )
+    local = claude_shell_launch_env(env, cwd=nested, claude_args=[], flag_env={})
+    assert claude_empty_stdin_env(local, cwd=nested)[REAL_SHELL_ENV] == shells["zsh"]
+    from omnigent.onboarding import ambient
 
     managed = tmp_path / "managed-settings.json"
-    managed.write_text(json.dumps({"env": {CLAUDE_SHELL_ENV: shells["zsh"]}}))
-    monkeypatch.setattr(main, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
+    managed.write_text("{}")
+    target = managed
+    key = CLAUDE_SHELL_ENV
+    if managed_source == "drop-in":
+        # A shell in a managed drop-in must outrank our generated invocation settings.
+        target = managed.with_name("managed-settings.d") / "10-shell.json"
+        target.parent.mkdir()
+        key = "SHELL"
+    target.write_text(json.dumps({"env": {key: shells["zsh"]}}))
+    monkeypatch.setattr(ambient, "CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
     assert claude_empty_stdin_env(env, cwd=workspace) == {}
 
 
