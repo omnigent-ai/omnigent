@@ -12,6 +12,7 @@ import {
   listProjectFolders,
 } from "@/lib/factoryApi";
 import { useSearchParams, useReplaceSearchParams } from "@/lib/routing";
+import { PROJECT_TOOL_PARAM } from "./projectHomeNavigation";
 import {
   FileError,
   FilePages,
@@ -124,7 +125,7 @@ export function ProjectFilesView({
       const latest = currentSearch.current;
       if (
         mounted.current &&
-        (!panel || latest.get("view") === "files") &&
+        (!panel || latest.get(PROJECT_TOOL_PARAM) === "files") &&
         (latest.get("folder") ?? "") === path
       ) {
         changeFolder(path.slice(0, Math.max(0, path.lastIndexOf("/"))), latest);

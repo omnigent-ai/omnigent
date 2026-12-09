@@ -2,6 +2,7 @@ import {
   BellIcon,
   BellOffIcon,
   Columns3Icon,
+  FolderIcon,
   MessageCirclePlusIcon,
   MoreHorizontalIcon,
   PencilIcon,
@@ -11,6 +12,7 @@ import {
   Settings2Icon,
   ShareIcon,
   Trash2Icon,
+  UsersIcon,
   XIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -38,7 +40,12 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
-import { PROJECT_ID_PARAM, projectHomePath } from "./projectHomeNavigation";
+import {
+  PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
+  PROJECT_ID_PARAM,
+  projectHomePath,
+  projectToolSearch,
+} from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
@@ -297,6 +304,7 @@ function ProjectHomeActionsMenu({
   const navigate = useNavigate();
   const { projectId, projectName, config } = useProjectHomeConfig(routeName);
   const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
   const { actions, dialogs } = useProjectFolderMenu(
     projectName,
     projectId,
@@ -330,7 +338,7 @@ function ProjectHomeActionsMenu({
   const [sharing, setSharing] = useState<string | null>(null);
   if (sharing !== null && sharing !== shareProjectId) setSharing(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
-  const opening = useRef<"stages" | "mandate" | "share" | null>(null);
+  const opening = useRef<"stages" | "mandate" | "share" | "tool" | null>(null);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -382,6 +390,7 @@ function ProjectHomeActionsMenu({
             size="icon-sm"
             aria-label={`Project actions for ${projectName}`}
             data-testid="project-home-actions"
+            {...{ [PROJECT_ACTIONS_TRIGGER_ATTRIBUTE]: "" }}
             className={buttonClass}
           >
             <MoreHorizontalIcon className={iconClass} />
@@ -403,12 +412,41 @@ function ProjectHomeActionsMenu({
             }
             event.preventDefault();
             opening.current = null;
+            // An opened tool keeps the focus it took rather than returning it here.
+            if (dialog === "tool") return;
             if (dialog === "stages") setEditingStages(stagesProjectId);
             else if (dialog === "mandate") setEditingMandate(mandateProjectId);
             else setSharing(shareProjectId);
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
+          {/* Phones have no tool rail, so the menu opens the Files and Team tools. */}
+          {isMobile && factory.projectId !== null && (
+            <>
+              <DropdownMenuItem
+                className={itemClass}
+                onSelect={() => {
+                  // Files hides behind the composer, as it does behind a ticket.
+                  useProjectComposerStore.getState().setOpen(false);
+                  opening.current = "tool";
+                  replaceSearchParams(projectToolSearch(searchParams, "files"));
+                }}
+              >
+                <FolderIcon className="size-3.5" />
+                Files
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className={itemClass}
+                onSelect={() => {
+                  opening.current = "tool";
+                  replaceSearchParams(projectToolSearch(searchParams, "team"));
+                }}
+              >
+                <UsersIcon className="size-3.5" />
+                Team
+              </DropdownMenuItem>
+            </>
+          )}
           {ownerActions && (
             <DropdownMenuItem className={itemClass} onSelect={actions.openRename}>
               <PencilIcon className="size-3.5" />

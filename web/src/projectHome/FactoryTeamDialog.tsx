@@ -2,9 +2,9 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useId, useState, type FormEvent, type ReactNode, type Ref } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, PlusIcon, UserIcon, UsersIcon } from "lucide-react";
+import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -132,48 +132,12 @@ export function teamAccess(owner: boolean, level: number): TeamAccess {
   return { owner, canManage: owner || level >= LEVEL_MANAGE };
 }
 
-/** Opens the project's Team. */
-export function FactoryTeamButton({
-  projectId,
-  projectName,
-  access,
-  betaAvailable = false,
-  reviewWorkflow,
-  buttonRef,
-}: {
-  projectId: string;
-  projectName: string;
-  access: TeamAccess;
-  /** Whether the project's beta features, such as role KPIs, are available. */
-  betaAvailable?: boolean;
-  reviewWorkflow: boolean;
-  buttonRef?: Ref<HTMLButtonElement>;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
-        <UsersIcon /> Team
-      </Button>
-      {open && (
-        <FactoryTeamDialog
-          projectId={projectId}
-          projectName={projectName}
-          access={access}
-          betaAvailable={betaAvailable}
-          reviewWorkflow={reviewWorkflow}
-          onClose={() => setOpen(false)}
-        />
-      )}
-    </>
-  );
-}
-
 export function FactoryTeamDialog({
   projectId,
   projectName,
   access,
   betaAvailable = false,
+  initialSelection = LEAD_IDENTITY_ID,
   reviewWorkflow,
   onClose,
 }: {
@@ -182,6 +146,8 @@ export function FactoryTeamDialog({
   access: TeamAccess;
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
+  /** The member the dialog opens on; the Lead unless a member was chosen. */
+  initialSelection?: string;
   /** Whether this project has an automatic review handoff stage. */
   reviewWorkflow: boolean;
   onClose: () => void;
@@ -191,7 +157,7 @@ export function FactoryTeamDialog({
     queryFn: () => listIdentities(projectId),
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
-  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const [selected, setSelected] = useState<string>(initialSelection);
   const [routingOpen, setRoutingOpen] = useState(false);
   const select = (id: string) => {
     setSelected(id);

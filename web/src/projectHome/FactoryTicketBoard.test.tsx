@@ -653,7 +653,7 @@ describe("Expanded Factory ticket", () => {
         (settings) => settings && { ...settings, mandate: "desktop" },
       );
     });
-    await waitFor(() => expect(screen.queryByRole("tab")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("tablist", { name: "Lanes" })).toBeNull());
     expect(scroller().scrollTop).toBe(240);
     fireEvent.pointerDown(scroller());
     scroller().scrollTop = 120;
@@ -1123,27 +1123,29 @@ describe("Factory project home gate", () => {
       function Home({ loading }: { loading: boolean }) {
         return (
           <QueryClientProvider client={client}>
-            <CapabilitiesProvider
-              info={
-                loading
-                  ? "loading"
-                  : { ...FALLBACK_SERVER_INFO, features: { factory }, factory_available: factory }
-              }
-            >
-              <MemoryRouter initialEntries={["/projects/Payments"]}>
-                <Routes>
-                  <Route
-                    path="/projects/:projectName"
-                    element={
-                      <>
-                        <ProjectHomeHeaderActions projectName="Payments" />
-                        <ProjectHomePage />
-                      </>
-                    }
-                  />
-                </Routes>
-              </MemoryRouter>
-            </CapabilitiesProvider>
+            <TooltipProvider>
+              <CapabilitiesProvider
+                info={
+                  loading
+                    ? "loading"
+                    : { ...FALLBACK_SERVER_INFO, features: { factory }, factory_available: factory }
+                }
+              >
+                <MemoryRouter initialEntries={["/projects/Payments"]}>
+                  <Routes>
+                    <Route
+                      path="/projects/:projectName"
+                      element={
+                        <>
+                          <ProjectHomeHeaderActions projectName="Payments" />
+                          <ProjectHomePage />
+                        </>
+                      }
+                    />
+                  </Routes>
+                </MemoryRouter>
+              </CapabilitiesProvider>
+            </TooltipProvider>
           </QueryClientProvider>
         );
       }
@@ -1178,7 +1180,7 @@ describe("Factory project home gate", () => {
       expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
       expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Files" })).toBeNull();
+      expect(screen.queryByRole("tab", { name: "Files" })).toBeNull();
       expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
       expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
       expect(screen.queryByRole("link", { name: "Rules" })).toBeNull();
@@ -1218,7 +1220,7 @@ describe("Factory project home gate", () => {
       expect(within(panel).getByRole("button", { name: /^Edit title: / })).toBeInTheDocument();
       expect(within(panel).getByRole("button", { name: "Edit description" })).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
-      fireEvent.click(screen.getByRole("button", { name: "Files" }));
+      fireEvent.click(screen.getByRole("tab", { name: "Files" }));
       expect(
         await screen.findByText("Files are not available on this server."),
       ).toBeInTheDocument();
@@ -3028,12 +3030,7 @@ describe("Factory Summary navigation", () => {
     expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
     expect(projectViews().getByRole("link", { name: "Rules" })).toHaveFocus();
     expect(rulesScroll.scrollTop).toBe(80);
-    fireEvent.click(
-      within(screen.getByRole("navigation", { name: "Project views" }).parentElement!).getByRole(
-        "button",
-        { name: "Files" },
-      ),
-    );
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
     const files = await screen.findByRole("region", { name: "Project files" });
     expect(files).toBeVisible();
     fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
@@ -3147,7 +3144,14 @@ describe("Factory Summary navigation", () => {
     async ({ phone, section }) => {
       viewport.phone = phone;
       vi.mocked(useProjectFolderMenu).mockReturnValue({
-        actions: {},
+        actions: {
+          openRename: () => undefined,
+          openSettings: () => undefined,
+          openDelete: () => undefined,
+          onMenuOpen: () => undefined,
+          onMenuClose: () => undefined,
+          onCloseAutoFocus: () => undefined,
+        },
         dialogs: null,
       } as unknown as ReturnType<typeof useProjectFolderMenu>);
       vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -3161,7 +3165,7 @@ describe("Factory Summary navigation", () => {
         true,
         `/projects/Payments?tab=summary&view=files&folder=notes${section ? `&section=${section}` : ""}`,
       );
-      let files = await screen.findByRole("complementary", { name: "Files" });
+      let files = await screen.findByRole("tabpanel", { name: "Files" });
       const reads = () =>
         recorded.filter(({ path }) =>
           [valuesPath, telemetryPath, prsPath, statsPath].some((prefix) => path.startsWith(prefix)),
@@ -3190,8 +3194,11 @@ describe("Factory Summary navigation", () => {
       fireEvent.click(screen.getByRole("link", { name: "Insights" }));
       await screen.findByRole("region", { name: "Work started" });
       const before = insightsReads();
-      fireEvent.click(screen.getByRole("button", { name: "Files" }));
-      files = await screen.findByRole("complementary", { name: "Files" });
+      if (phone) {
+        openProjectMenu();
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Files" }));
+      } else fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+      files = await screen.findByRole("tabpanel", { name: "Files" });
       const coveredReads = reads();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(120_000);
@@ -3204,7 +3211,7 @@ describe("Factory Summary navigation", () => {
           "page",
         );
         fireEvent.click(screen.getByRole("link", { name: "Board" }));
-        expect(screen.getByRole("complementary", { name: "Files" })).toBe(files);
+        expect(screen.getByRole("tabpanel", { name: "Files" })).toBe(files);
         fireEvent.click(screen.getByRole("link", { name: "Summary" }));
       }
       fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
@@ -3218,7 +3225,7 @@ describe("Factory Summary navigation", () => {
       fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
       expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
       expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
-      expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+      expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
       const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
       expect(Object.fromEntries(location.searchParams)).toEqual({
         tab: "summary",
@@ -3577,8 +3584,8 @@ describe("Factory ticket board levels", () => {
   ])("offers the $name Share in the project menu only to manage access", async (access) => {
     const recorded = serve({ owned: access.owned, level: access.level });
     const client = renderHome(access.ownFlag, undefined, { factoryAvailable: true, title: true });
-    expect(await screen.findByRole("button", { name: "Team" })).toBeInTheDocument();
-    // Share is no longer in the board's toolbar, only in the project menu.
+    expect(await screen.findByRole("tab", { name: "Team" })).toBeInTheDocument();
+    // Share lives only in the project menu, not the board toolbar.
     expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
     openProjectMenu();
     expect(screen.queryByRole("menuitem", { name: "Share" }) !== null).toBe(access.shown);
@@ -3658,8 +3665,8 @@ describe("Factory ticket board levels", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Give up Manager" }));
     await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
     expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Team" })).toBeInTheDocument();
-    // The menu no longer offers Share to a Viewer.
+    expect(screen.getByRole("tab", { name: "Team" })).toBeInTheDocument();
+    // The menu offers Share only to those who can manage access.
     openProjectMenu();
     expect(await screen.findByRole("menuitem", { name: "View mandate" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
@@ -4101,10 +4108,10 @@ describe("Factory board cursor and draft handling", () => {
       } else fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
       expect(await screen.findByRole("button", { name: /Linked notes/ })).toBeInTheDocument();
       expect(screen.getByTestId("location")).toHaveTextContent(
-        "view=files&folder=design%2Fresearch",
+        "tool=files&folder=design%2Fresearch",
       );
       expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
-      const filesPanel = screen.getByRole("complementary", { name: "Files" });
+      const filesPanel = screen.getByRole("tabpanel", { name: "Files" });
       await waitFor(() =>
         expect(within(filesPanel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
       );
@@ -4114,7 +4121,7 @@ describe("Factory board cursor and draft handling", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(screen.getByRole("region", { name: "Project files" })).toBeInTheDocument();
       expect(screen.getByTestId("location")).toHaveTextContent(
-        "view=files&folder=design%2Fresearch",
+        "tool=files&folder=design%2Fresearch",
       );
     },
   );
@@ -4198,106 +4205,98 @@ describe("Factory board cursor and draft handling", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Remove folder placeholder" }));
     await waitFor(() => expect(deleteStarted).toBe(true));
     fireEvent.click(screen.getByRole("button", { name: "Close files" }));
-    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+    expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
     finishDelete();
     await waitFor(() => expect(client.isMutating()).toBe(0));
-    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
-    expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
+    expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("tool=files");
   });
 
-  it.each([false, true])(
-    "keeps the board mounted when the Files tool opens and closes (phone=%s)",
-    async (phone) => {
-      viewport.phone = phone;
-      vi.mocked(useProjectFolderMenu).mockReturnValue({
-        actions: {
-          openRename: () => undefined,
-          openSettings: () => undefined,
-          openDelete: () => undefined,
-          onMenuOpen: () => undefined,
-          onMenuClose: () => undefined,
-          onCloseAutoFocus: () => undefined,
-        },
-        dialogs: null,
-      } as unknown as ReturnType<typeof useProjectFolderMenu>);
-      try {
-        let refuseSettings = false;
-        serve({
-          owned: true,
-          level: LEVEL_EDIT,
-          override: (_method, path) =>
-            refuseSettings && path === `/v1/projects/${PROJECT_ID}/factory`
-              ? [500, { error: { message: "Temporary settings failure" } }]
-              : undefined,
-        });
-        const client = renderHome(true);
-        const board = await screen.findByTestId("factory-ticket-board");
-        board.scrollLeft = 96;
-        await within(board).findByRole("link", { name: /Fix the login redirect/ });
-        const laneScroller = screen.getByTestId("factory-lane-open").lastElementChild!;
-        fireEvent.pointerDown(laneScroller);
-        laneScroller.scrollTop = 148;
-        fireEvent.scroll(laneScroller);
-        const tool = screen.getByRole("button", { name: "Files" });
-        expect(tool.previousElementSibling).toBe(screen.getByRole("button", { name: "Team" }));
-        expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
-        expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
-        fireEvent.click(tool);
-        const panel = await screen.findByRole("complementary", { name: "Files" });
-        expect(screen.getByTestId("factory-ticket-board")).toBe(board);
-        expect(board.closest("[hidden]") !== null).toBe(phone);
-        if (phone) {
-          laneScroller.scrollTop = 0;
-          fireEvent.scroll(laneScroller);
-        }
-        expect(tool).toHaveAttribute("aria-expanded", "true");
-        expect(within(panel).getByRole("button", { name: "Upload" })).toBeInTheDocument();
-        expect(within(panel).getByRole("button", { name: "New" })).toBeInTheDocument();
-        await waitFor(() =>
-          expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
-        );
-        fireEvent.pointerDown(within(panel).getByRole("button", { name: "New" }), { button: 0 });
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
-        const draft = within(panel).getByRole("textbox", { name: "New folder name" });
-        fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
-        refuseSettings = true;
-        await act(async () => {
-          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
-        });
-        expect(screen.getByRole("complementary", { name: "Files" })).toBe(panel);
-        expect(draft).toHaveValue("Keep during transient failure");
-        expect(draft).toBeInTheDocument();
-        refuseSettings = false;
-        await act(async () => {
-          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
-        });
-        fireEvent.click(within(panel).getByRole("button", { name: "Close files" }));
-        expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
-        expect(screen.getByTestId("factory-ticket-board")).toBe(board);
-        expect(board.closest("[hidden]")).toBeNull();
-        expect(board.scrollLeft).toBe(96);
-        expect(screen.getByTestId("factory-lane-open").lastElementChild).toBe(laneScroller);
-        expect(laneScroller.scrollTop).toBe(148);
-        expect(tool).toHaveFocus();
-        expect(tool).toHaveAttribute("aria-expanded", "false");
-        expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
-        fireEvent.click(tool);
-        await screen.findByRole("complementary", { name: "Files" });
-        fireEvent.keyDown(document.body, { key: "Escape" });
-        expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
-        expect(tool).toHaveFocus();
-      } finally {
-        viewport.phone = false;
-      }
-    },
-  );
+  it("keeps the board mounted when the Files tool opens and closes", async () => {
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    let refuseSettings = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        refuseSettings && path === `/v1/projects/${PROJECT_ID}/factory`
+          ? [500, { error: { message: "Temporary settings failure" } }]
+          : undefined,
+    });
+    const client = renderHome(true);
+    const board = await screen.findByTestId("factory-ticket-board");
+    board.scrollLeft = 96;
+    await within(board).findByRole("link", { name: /Fix the login redirect/ });
+    const laneScroller = screen.getByTestId("factory-lane-open").lastElementChild!;
+    fireEvent.pointerDown(laneScroller);
+    laneScroller.scrollTop = 148;
+    fireEvent.scroll(laneScroller);
+    const tool = screen.getByRole("tab", { name: "Files" });
+    expect(tool.nextElementSibling).toBe(screen.getByRole("tab", { name: "Team" }));
+    expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+    fireEvent.click(tool);
+    const panel = await screen.findByRole("tabpanel", { name: "Files" });
+    expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+    expect(board.closest("[hidden]")).toBeNull();
+    expect(tool).toHaveAttribute("aria-selected", "true");
+    expect(within(panel).getByRole("button", { name: "Upload" })).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "New" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
+    );
+    fireEvent.pointerDown(within(panel).getByRole("button", { name: "New" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    const draft = within(panel).getByRole("textbox", { name: "New folder name" });
+    fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
+    refuseSettings = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      // Let the failed refresh reach the page before checking what survived it.
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.getByRole("tabpanel", { name: "Files" })).toBe(panel);
+    expect(draft).toHaveValue("Keep during transient failure");
+    expect(draft).toBeInTheDocument();
+    refuseSettings = false;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Close files" }));
+    expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
+    expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+    expect(board.closest("[hidden]")).toBeNull();
+    expect(board.scrollLeft).toBe(96);
+    expect(screen.getByTestId("factory-lane-open").lastElementChild).toBe(laneScroller);
+    expect(laneScroller.scrollTop).toBe(148);
+    expect(tool).toHaveFocus();
+    expect(tool).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("tool=files");
+    fireEvent.click(tool);
+    await screen.findByRole("tabpanel", { name: "Files" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
+    expect(tool).toHaveFocus();
+  });
 
   it("switches to Files while the session composer is open", async () => {
     serve({ owned: true, level: LEVEL_EDIT });
     useProjectComposerStore.getState().setOpen(true);
     renderHome(true);
     expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "Files" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Files" }));
     expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
     expect(screen.queryByTestId("project-floating-composer")).toBeNull();
   });
@@ -4750,6 +4749,576 @@ describe("Factory board cursor and draft handling", () => {
   });
 });
 
+/** A role as the identities page lists it; a test overrides only what it reads. */
+function rosterIdentity(overrides: Record<string, unknown>) {
+  return {
+    object: "project.identity",
+    project_id: PROJECT_ID,
+    is_lead: false,
+    instructions: "",
+    session_overrides: {},
+    agent_id: null,
+    active_session_id: null,
+    created_by_session_id: null,
+    created_at: 1_700_000_000,
+    updated_at: null,
+    router: false,
+    reviewer: false,
+    retired: null,
+    ...overrides,
+  };
+}
+
+/** Answers the project's identities with the Lead, whose session is lead-1, then *roles*. */
+function serveRoster(...roles: Record<string, unknown>[]) {
+  const lead = rosterIdentity({
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    active_session_id: "lead-1",
+    router: true,
+  });
+  return (_method: string, path: string): Reply | undefined =>
+    path === `/v1/projects/${PROJECT_ID}/identities`
+      ? [
+          200,
+          {
+            object: "list",
+            data: [lead, ...roles.map((role) => rosterIdentity(role))],
+            next_cursor: null,
+            router_identity_id: null,
+          },
+        ]
+      : undefined;
+}
+
+describe("Factory project tools", () => {
+  it("shows the project tools as a rail only on Factory boards", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true);
+    const rail = await screen.findByRole("tablist", { name: "Project tools" });
+    expect(rail).toHaveAttribute("aria-orientation", "vertical");
+    expect(
+      within(rail)
+        .getAllByRole("tab")
+        .map((tab) => tab.getAttribute("aria-label")),
+    ).toEqual(["Files", "Team"]);
+  });
+
+  it("has no tool rail on the sessions board", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(false);
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: "Project tools" })).toBeNull();
+    expect(screen.queryByRole("tab")).toBeNull();
+  });
+
+  it("opens Files and Team from the rail, and selecting the open tab closes it", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true);
+    const files = await screen.findByRole("tab", { name: "Files" });
+    fireEvent.click(files);
+    const filesPanel = await screen.findByRole("tabpanel", { name: "Files" });
+    expect(files).toHaveAttribute("aria-selected", "true");
+    expect(files).toHaveAttribute("aria-controls", filesPanel.id);
+    expect(within(filesPanel).getByRole("region", { name: "Project files" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=files");
+    // Files takes Escape before the app's other Escape keys; Team leaves it to a ticket's chat.
+    expect(filesPanel).toHaveAttribute("data-escape-owner");
+
+    const team = screen.getByRole("tab", { name: "Team" });
+    fireEvent.click(team);
+    expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
+    const teamPanel = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(team).toHaveAttribute("aria-controls", teamPanel.id);
+    // Opened here, the panel's heading takes focus.
+    expect(within(teamPanel).getByRole("heading", { name: "Team" })).toHaveFocus();
+    expect(teamPanel).not.toHaveAttribute("data-escape-owner");
+    expect(files).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=team");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("tool=files");
+
+    fireEvent.click(team);
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    expect(team).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("tool=");
+  });
+
+  it("opens an old view=files link in the Files tool with its folder, in place", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, "/projects/Payments?view=files&folder=design%2Fresearch");
+    const files = await screen.findByRole("tabpanel", { name: "Files" });
+    expect(within(files).getByRole("button", { name: "/ research" })).toBeInTheDocument();
+    // The rewrite replaces the URL after the first render, so the check waits for it.
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "tool=files&folder=design%2Fresearch",
+      ),
+    );
+    expect(screen.getByTestId("location")).not.toHaveTextContent("view=");
+  });
+
+  it("keeps an open ticket and its chat when the Team tool opens and closes", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`);
+    expect(await screen.findByTestId("project-session-panel")).toHaveTextContent(
+      "Chat with lead-1",
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeInTheDocument();
+    expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Chat with lead-1");
+    expect(screen.getByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Ticket" })).not.toHaveAttribute("inert");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Chat with lead-1");
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    expect(screen.getByTestId("location")).toHaveTextContent("chat=lead-1");
+
+    // Beside a ticket on desktop, Escape closes the chat first and leaves Team open.
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await screen.findByRole("tabpanel", { name: "Team" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("location")).not.toHaveTextContent("chat="));
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    expect(screen.getByRole("tabpanel", { name: "Team" })).toBeInTheDocument();
+  });
+
+  it("hides Files behind an open ticket until the ticket closes", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, `/projects/Payments?tool=files&ticket=${TICKET_ID}`);
+    const ticketPanel = await screen.findByTestId("factory-ticket-panel");
+    expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(within(ticketPanel).getByRole("button", { name: "Close ticket" }));
+    expect(await screen.findByRole("tabpanel", { name: "Files" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("closes the open ticket when the rail opens Files", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    await screen.findByTestId("factory-ticket-panel");
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    expect(await screen.findByRole("tabpanel", { name: "Files" })).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+  });
+
+  it("moves the open folder up when its placeholder is removed while Files is open", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (path !== `/v1/projects/${PROJECT_ID}/files/folders`) return undefined;
+        if (method === "DELETE") return [200, { deleted: true }];
+        return [200, { data: [{ path: "design/notes", created_at: 0 }], next_cursor: null }];
+      },
+    });
+    renderHome(true, "/projects/Payments?tool=files&folder=design%2Fnotes");
+    fireEvent.click(await screen.findByRole("button", { name: "Remove folder placeholder" }));
+    await waitFor(() => {
+      const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
+      expect(location.searchParams.get("folder")).toBe("design");
+    });
+    expect(screen.getByRole("tabpanel", { name: "Files" })).toBeInTheDocument();
+  });
+
+  it("closes the open tool on Escape and returns focus to its tab", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    const heading = within(panel).getByRole("heading", { name: "Team" });
+    await waitFor(() => expect(heading).toHaveFocus());
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    expect(screen.getByRole("tab", { name: "Team" })).toHaveFocus();
+  });
+
+  it("moves focus along the rail with the arrow keys, Home and End, and opens on activation", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true);
+    const files = await screen.findByRole("tab", { name: "Files" });
+    const team = screen.getByRole("tab", { name: "Team" });
+    expect(files).toHaveAttribute("tabindex", "0");
+    expect(team).toHaveAttribute("tabindex", "-1");
+    act(() => files.focus());
+    fireEvent.keyDown(files, { key: "ArrowDown" });
+    expect(team).toHaveFocus();
+    expect(team).toHaveAttribute("tabindex", "0");
+    expect(files).toHaveAttribute("tabindex", "-1");
+    fireEvent.keyDown(team, { key: "ArrowDown" });
+    expect(files).toHaveFocus();
+    fireEvent.keyDown(files, { key: "ArrowUp" });
+    expect(team).toHaveFocus();
+    fireEvent.keyDown(team, { key: "Home" });
+    expect(files).toHaveFocus();
+    fireEvent.keyDown(files, { key: "End" });
+    expect(team).toHaveFocus();
+    // Arrows only move focus; a tool opens when its tab is activated.
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    fireEvent.click(team);
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeInTheDocument();
+  });
+
+  it("saves the tool panel's width when resized from the keyboard", async () => {
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, "/projects/Payments?tool=team");
+    const separator = await screen.findByRole("separator", { name: "Resize project tools panel" });
+    const initialWidth = Number(separator.getAttribute("aria-valuenow"));
+    fireEvent.keyDown(separator, { key: "ArrowLeft" });
+    expect(separator).toHaveAttribute("aria-valuenow", String(initialWidth + 20));
+    expect(screen.getByRole("tabpanel", { name: "Team" })).toHaveStyle({
+      width: `${initialWidth + 20}px`,
+    });
+    expect(readPanelSizePreference("factoryProjectToolPanelWidthPx")).toBe(initialWidth + 20);
+    fireEvent.keyDown(separator, { key: "Home" });
+    expect(readPanelSizePreference("factoryProjectToolPanelWidthPx")).toBe(320);
+  });
+
+  it("drags the ticket's edge beside Team without a jump, and saves the width it tracks", async () => {
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+    // The row ends at the rail, and Team fills its right edge. The board and ticket end where
+    // Team begins, so only the ticket's own container leaves Team out.
+    const ROW_WIDTH_PX = 1600;
+    const TOOL_WIDTH_PX = 448;
+    const rightEdge = (element: HTMLElement) => {
+      if (element.querySelector('[role="tabpanel"][aria-label="Team"]')) return ROW_WIDTH_PX;
+      return element.querySelector('[aria-label="Ticket"]') ? ROW_WIDTH_PX - TOOL_WIDTH_PX : 0;
+    };
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return rightEdge(this);
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return { left: 0, right: rightEdge(this) } as DOMRect;
+    });
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`);
+    const ticketPanel = await screen.findByRole("complementary", { name: "Ticket" });
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    const ticketEdge = screen.getByRole("separator", { name: "Resize ticket panel" });
+    const toolEdge = screen.getByRole("separator", { name: "Resize project tools panel" });
+    expect(toolEdge).toHaveAttribute("aria-valuenow", String(TOOL_WIDTH_PX));
+    const ticketWidth = Number(ticketEdge.getAttribute("aria-valuenow"));
+    const ticketLeft = ROW_WIDTH_PX - TOOL_WIDTH_PX - ticketWidth;
+    fireEvent.pointerDown(ticketEdge, { button: 0, pointerId: 1, clientX: ticketLeft });
+    fireEvent.pointerMove(document, { pointerId: 1, buttons: 1, clientX: ticketLeft - 20 });
+    expect(ticketEdge).toHaveAttribute("aria-valuenow", String(ticketWidth + 20));
+    expect(ticketPanel).toHaveStyle({ width: `${ticketWidth + 20}px` });
+    fireEvent.pointerUp(document, { pointerId: 1, clientX: ticketLeft - 20 });
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(ticketWidth + 20);
+    expect(toolEdge).toHaveAttribute("aria-valuenow", String(TOOL_WIDTH_PX));
+    expect(team).toHaveStyle({ width: `${TOOL_WIDTH_PX}px` });
+    // A wide row keeps the ticket beside Team, and leaves Escape to the ticket and its chat.
+    expect(ticketPanel).toBeVisible();
+    expect(ticketPanel).not.toHaveAttribute("inert");
+    expect(team).not.toHaveAttribute("data-escape-owner");
+  });
+
+  it("lets Team take the ticket's place on a row too narrow for both beside the board", async () => {
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+    // Below the board, ticket and tool minimums combined (320 + 360 + 320).
+    const ROW_WIDTH_PX = 828;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.querySelector('[role="tabpanel"], [aria-label="Ticket"]') ? ROW_WIDTH_PX : 0;
+    });
+    const recorded = serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    // Warm caches render the ticket and its activity before the row is first measured.
+    const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    const warmTicket = await screen.findByTestId("factory-ticket-panel");
+    expect(await within(warmTicket).findByText("It loops after sign-in.")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+    );
+    cleanup();
+    const reopened = recorded.length;
+    const activity = () =>
+      recorded
+        .slice(reopened)
+        .filter((request) => request.path.includes("/events") || request.path.endsWith("/seen"));
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`, { client });
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    // The ticket stays mounted, but hidden and out of reach, so the board keeps its room.
+    const ticketPanel = screen.getByTestId("factory-ticket-panel").closest("aside");
+    await waitFor(() => expect(ticketPanel).not.toBeVisible());
+    expect(ticketPanel).toHaveAttribute("inert");
+    // Nor is its activity read or marked seen, even before the row is measured.
+    expect(within(ticketPanel!).getByText("It loops after sign-in.")).toBeInTheDocument();
+    expect(activity()).toEqual([]);
+    // Covering the inert ticket, Team owns Escape, so a covered chat's approval can't take it.
+    expect(team).toHaveAttribute("data-escape-owner");
+    // Escape closes Team first, and the ticket comes back where it was.
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull());
+    expect(team).not.toBeInTheDocument();
+    expect(ticketPanel).toBeVisible();
+    expect(ticketPanel).not.toHaveAttribute("inert");
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    await waitFor(() => expect(activity()).not.toEqual([]));
+    // Opening Team again covers the ticket, but a ticket opened after Team closes it instead,
+    // from New ticket or a card.
+    const toolInUrl = () =>
+      new URL(screen.getByTestId("location").textContent!, "https://example.test").searchParams.get(
+        "tool",
+      );
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await screen.findByRole("tabpanel", { name: "Team" });
+    await waitFor(() => expect(ticketPanel).not.toBeVisible());
+    fireEvent.click(screen.getByRole("button", { name: /New ticket/ }));
+    await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull());
+    expect(toolInUrl()).toBeNull();
+    expect(screen.getByRole("region", { name: "New ticket" })).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await screen.findByRole("tabpanel", { name: "Team" });
+    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull());
+    expect(toolInUrl()).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    const openedPanel = screen.getByRole("complementary", { name: "Ticket" });
+    expect(openedPanel).toBeVisible();
+    expect(openedPanel).not.toHaveAttribute("inert");
+    // An expanded ticket already hides the board, so it stays beside Team on the same row.
+    fireEvent.click(
+      within(screen.getByTestId("factory-ticket-panel")).getByRole("button", {
+        name: "Expand ticket",
+      }),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    expect(openedPanel).toBeVisible();
+    expect(openedPanel).not.toHaveAttribute("inert");
+  });
+
+  it("lists the Lead and active roles, links each to its session, and opens the Team dialog from Edit team", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+        rosterIdentity({ id: "reviewer", name: "Reviewer" }),
+        rosterIdentity({
+          id: "archivist",
+          name: "Archivist",
+          active_session_id: "archivist-1",
+          retired: { retired_at: 1_700_000_200, reason: "Work moved" },
+        }),
+      ),
+    });
+    renderHome(true, "/projects/Payments?tool=team");
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    const members = await within(panel).findByRole("list", { name: "Team members" });
+    // A page loaded with Team open leaves focus where it was.
+    expect(within(panel).getByRole("heading", { name: "Team" })).not.toHaveFocus();
+    expect(within(members).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(members).getByRole("link", { name: "Lead" })).toHaveAttribute(
+      "href",
+      "/c/lead-1",
+    );
+    expect(within(members).getByRole("link", { name: "Designer" })).toHaveAttribute(
+      "href",
+      "/c/designer-1",
+    );
+    expect(within(members).getByText("Reviewer").closest("li")).toHaveTextContent("No session");
+    expect(within(members).queryByText("Archivist")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
+    const lead = await screen.findByRole("dialog", { name: "Team" });
+    expect(await within(lead).findByRole("textbox", { name: "Charter" })).toBeInTheDocument();
+    fireEvent.keyDown(lead, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    // A member with no session opens in the Team dialog, where it can be started.
+    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
+    const reviewer = await screen.findByRole("dialog", { name: "Team" });
+    expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
+  });
+
+  it("opens the Team dialog from Rules' Edit team and routing, with no Team button in the header", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: serveRoster(),
+    });
+    renderHome(true, "/projects/Payments?tab=rules", { factoryAvailable: true });
+    const rules = await screen.findByRole("region", { name: "Rules content" });
+    expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Rules sections" })).getByRole("link", {
+        name: "Who approves what",
+      }),
+    );
+    fireEvent.click(await within(rules).findByRole("button", { name: "Edit team and routing" }));
+    expect(await screen.findByRole("dialog", { name: "Team" })).toBeInTheDocument();
+  });
+
+  it("doesn't read or mark a ticket's activity while a phone's tool covers it", async () => {
+    viewport.phone = true;
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    try {
+      const recorded = serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+      // No chat: only Team covers the ticket.
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`, {
+        factoryAvailable: true,
+      });
+      const team = await screen.findByRole("tabpanel", { name: "Team" });
+      const coveredTicket = await screen.findByTestId("factory-ticket-panel");
+      // The covered ticket has rendered, so its activity would have been read by now.
+      expect(await within(coveredTicket).findByText("It loops after sign-in.")).toBeInTheDocument();
+      const activity = () =>
+        recorded.filter(
+          (request) => request.path.includes("/events") || request.path.endsWith("/seen"),
+        );
+      expect(activity()).toEqual([]);
+      fireEvent.click(within(team).getByRole("button", { name: "Close team" }));
+      await waitFor(() =>
+        expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+      );
+    } finally {
+      viewport.phone = false;
+    }
+  });
+
+  it("has no tool rail on a phone, and the project menu opens Files and Team full-screen", async () => {
+    viewport.phone = true;
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    try {
+      // A Manager also has Share in the menu, which opening a tool must not open.
+      let refuseSettings = false;
+      const roster = serveRoster();
+      serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        override: (method, path) =>
+          refuseSettings && path === `/v1/projects/${PROJECT_ID}/factory`
+            ? [500, { error: { message: "Temporary settings failure" } }]
+            : roster(method, path),
+      });
+      const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`, {
+        factoryAvailable: true,
+      });
+      const board = await screen.findByTestId("factory-ticket-board");
+      expect(await screen.findByTestId("project-session-panel")).toHaveTextContent(
+        "Chat with lead-1",
+      );
+      expect(screen.queryByRole("tablist", { name: "Project tools" })).toBeNull();
+
+      // Team covers the ticket and its chat, so Escape closes Team and leaves both open.
+      openProjectMenu();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Team" }));
+      const coveringTeam = await screen.findByRole("tabpanel", { name: "Team" });
+      const teamHeading = within(coveringTeam).getByRole("heading", { name: "Team" });
+      await waitFor(() => expect(teamHeading).toHaveFocus());
+      // The covered ticket and its chat stay mounted but can't take focus.
+      const coveredTicket = screen.getByTestId("factory-ticket-panel").closest("aside");
+      expect(coveredTicket).toHaveAttribute("inert");
+      fireEvent.keyDown(teamHeading, { key: "Escape" });
+      expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+      expect(screen.getByTestId("location")).toHaveTextContent("chat=lead-1");
+      expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Chat with lead-1");
+      expect(coveredTicket).not.toHaveAttribute("inert");
+
+      // Closing the chat, then going back to the board, returns the board for the tools below.
+      fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+      fireEvent.click(screen.getByRole("link", { name: "Back to board" }));
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+      expect(board.closest("[hidden]")).toBeNull();
+
+      board.scrollLeft = 96;
+      await within(board).findByRole("link", { name: /Fix the login redirect/ });
+      const laneScroller = screen.getByTestId("factory-lane-open").lastElementChild!;
+      fireEvent.pointerDown(laneScroller);
+      laneScroller.scrollTop = 148;
+      fireEvent.scroll(laneScroller);
+
+      openProjectMenu();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Files" }));
+      const files = await screen.findByRole("tabpanel", { name: "Files" });
+      expect(files).toHaveClass("fixed", "inset-0");
+      expect(screen.getByTestId("location")).toHaveTextContent("tool=files");
+      expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+      expect(board.closest("[hidden]")).not.toBeNull();
+      // A hidden board loses its scroll position, as it does in a browser.
+      laneScroller.scrollTop = 0;
+      fireEvent.scroll(laneScroller);
+      // A folder draft survives a failed settings refresh.
+      fireEvent.pointerDown(within(files).getByRole("button", { name: "New" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      const draft = within(files).getByRole("textbox", { name: "New folder name" });
+      fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
+      refuseSettings = true;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        // Let the failed refresh reach the page before checking what survived it.
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.getByRole("tabpanel", { name: "Files" })).toBe(files);
+      expect(draft).toBeInTheDocument();
+      expect(draft).toHaveValue("Keep during transient failure");
+      refuseSettings = false;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      });
+      fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
+      expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
+      expect(board.closest("[hidden]")).toBeNull();
+      expect(board.scrollLeft).toBe(96);
+      expect(screen.getByTestId("factory-lane-open").lastElementChild).toBe(laneScroller);
+      expect(laneScroller.scrollTop).toBe(148);
+      // With no rail tab, focus returns to the project menu.
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
+
+      openProjectMenu();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Team" }));
+      const team = await screen.findByRole("tabpanel", { name: "Team" });
+      expect(team).toHaveClass("fixed", "inset-0");
+      expect(screen.getByTestId("location")).toHaveTextContent("tool=team");
+      expect(within(team).getByRole("heading", { name: "Team" })).toHaveFocus();
+      // The menu opened a tool, not one of its own dialogs.
+      expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
+      fireEvent.click(within(team).getByRole("button", { name: "Close team" }));
+      expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
+    } finally {
+      viewport.phone = false;
+    }
+  });
+});
+
 describe("Factory board background refresh", () => {
   it.each([
     { resource: "settings", owned: true },
@@ -4986,8 +5555,6 @@ describe("Factory board groups", () => {
               canEdit={false}
               groupings={["owner"]}
               groupingsReported
-              teamButton={null}
-              filesButton={null}
               betaViews={null}
               viewNavigation={null}
               summaryOpen={false}
@@ -5236,8 +5803,8 @@ describe("Factory board groups", () => {
     const pat = screen.getByRole("region", { name: "pat@example.com lane" });
     expect(within(pat).getByRole("button", { name: /pat@example\.com/ })).toHaveTextContent("100+");
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
-    // The grouped board keeps the stage columns' toolbar.
-    expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
+    // The grouped board keeps the Team tool in its rail.
+    expect(screen.getAllByRole("tab", { name: "Team" })).toHaveLength(1);
 
     const paths = recorded.map(({ path }) => path);
     expect(paths).toContain(`${PROJECT}/tickets/lanes?group=owner`);
@@ -5386,7 +5953,7 @@ describe("Factory board groups", () => {
     ).toBeInTheDocument();
     expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
     expect(screen.queryByRole("button", { name: "Group: Owner" })).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
+    expect(screen.getAllByRole("tab", { name: "Team" })).toHaveLength(1);
 
     act(() => useProjectBoardSearchStore.getState().setQuery(""));
     expect(await screen.findByRole("button", { name: "Group: Owner" })).toBeInTheDocument();
@@ -7225,7 +7792,11 @@ describe("Factory board controls", () => {
     const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
     expect(within(card).getByText("priority: Before release")).toBeVisible();
     expect(within(card).queryByRole("img")).toBeNull();
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Open1", "Done"]);
+    expect(
+      within(screen.getByRole("tablist", { name: "Lanes" }))
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent),
+    ).toEqual(["Open1", "Done"]);
     fireEvent.mouseDown(screen.getByRole("tab", { name: /Done/ }));
     expect(await screen.findByText("Nothing in Done right now.")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
@@ -8294,7 +8865,6 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const board = within(screen.getByTestId("factory-ticket-board"));
   const navigation = screen.getByRole("navigation", { name: "Project views" });
   const projectViews = within(navigation);
-  const projectHeader = within(navigation.parentElement!);
   const card = (title: string) => within(board.getByText(title, { exact: true }).closest("a")!);
   for (const [title, _status, expected] of cases) {
     if (expected)
@@ -8373,8 +8943,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
     "Linked session running",
   );
-  fireEvent.click(projectHeader.getByRole("button", { name: "Files" }));
-  await screen.findByRole("complementary", { name: "Files" });
+  fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+  await screen.findByRole("tabpanel", { name: "Files" });
   expect(board.getByText("Running", { exact: true })).toBeVisible();
   const beforeFiles = perList();
   // Observe successful reads between batches, without rendering every simulated second.

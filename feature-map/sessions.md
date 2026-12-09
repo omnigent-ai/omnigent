@@ -249,12 +249,15 @@ the header menu), and each place is a separate entry point.
   Slack’s **Manage channel links** opens the channel controls inside Connections.
   Factory off hides the menu. Source automation capabilities gate only source reads;
   the owner can manage Slack links whenever Factory and beta storage are available.
-  The board’s **Team** button opens the roles and role-session controls, starting
-  on the Lead, whose instructions are its **Charter**. Its list runs **New team
-  member** (Managers and the owner), the Lead, the roles, a **Retired** group
-  whose **Restore** brings a role back, and **Routing**. A new member can start
-  from a role template (**Blank**, **Reviewer**, **Designer**, **PM**,
-  **Engineer**) that fills in its name and instructions, then **Add member**.
+  The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
+  Lead and the active roles, each opening its session; a role with none says
+  **No session** and opens in the Team dialog, where it starts. **Edit team**
+  opens the roles and role-session controls,
+  starting on the Lead, whose instructions are its **Charter**. Its list runs
+  **New team member** (Managers and the owner), the Lead, the roles, a
+  **Retired** group whose **Restore** brings a role back, and **Routing**. A new
+  member can start from a role template (**Blank**, **Reviewer**, **Designer**,
+  **PM**, **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
   fold under **Agent & model**, marked **Project defaults** or **Custom**. With
   beta available, a selected role other than the Lead also shows its own KPI
@@ -283,7 +286,8 @@ the header menu), and each place is a separate entry point.
   status. Before another surface loads role details (for example Team, Project
   settings or an open ticket), it points to **Reviewer details in Team** without
   adding a role read to Board opening; once loaded, it shows the configured
-  reviewers or **No reviewer set**. When one is missing, Project settings offers
+  reviewers or **No reviewer set**. The Team tool shows the same status below its
+  members. When one is missing, Project settings offers
   **Choose an existing role**; selecting one writes immediately and updates the
   Board and Team through the existing reviewer setting.
   When Factory and beta storage are available, the owner also gets **Slack
@@ -317,10 +321,14 @@ the header menu), and each place is a separate entry point.
   list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
-  **Files**, immediately after **Team** (`?view=files`), opens a closable panel
-  beside the board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and folder
-  navigation. Narrow screens cover the board while keeping it mounted; closing
-  Files restores the same board context. Ticket detail
+  **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
+  board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
+  folder navigation. Old `?view=files` links open it in place, keeping their
+  folder. Files hides behind an open ticket and returns when the ticket closes.
+  Where a window is too narrow for the board, an open ticket and Team side by side,
+  Team takes the ticket's place until it closes; opening another ticket closes Team.
+  On phones, the project’s ⋯ menu opens Files or Team full-screen, keeping the
+  board mounted; closing it restores the same board context. Ticket detail
   lists its attachment history, including unavailable deleted files. Viewers
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
@@ -797,7 +805,8 @@ the header menu), and each place is a separate entry point.
   **Write**, beside a rendered **Preview**, and **Save** stores it; a long
   mandate shows its size against the 32,000-byte limit. Everyone else who can
   read the project gets **View mandate**, a read-only rendered view, so a shared
-  Viewer's ⋯ menu holds only that item. With beta available, agents' proposed
+  Viewer's ⋯ menu holds only that item, plus **Files** and **Team** on phones.
+  With beta available, agents' proposed
   replacements show above it under **Proposed changes**, each as a line diff
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
   counted in a warning; the owner and Managers **Accept** one to make it the
