@@ -321,6 +321,33 @@ describe("design tools: React, in the page's own world", () => {
     assert.deepEqual(await looking, NULL);
     await eventually(() => marks(t) === 0);
   });
+
+  for (const [name, ask] of [
+    ["react", (t, key) => t.ask("react", { target: { key } })],
+    ["reactParent", (t, key) => t.ask("reactParent", { key })],
+  ]) {
+    it(`takes off the mark of a marking script that ran only after the ${name} lookup gave up`, async () => {
+      const t = reactPage({ opTimeoutMs: 40, reactTimeoutMs: 400 });
+      const key = await keyOfHeading(t);
+      // The page is busy: its tools-world scripts run in order, but only once it recovers.
+      let recover;
+      let busy = new Promise((resolve) => {
+        recover = resolve;
+      });
+      const run = t.webContents.executeJavaScriptInIsolatedWorld;
+      t.webContents.executeJavaScriptInIsolatedWorld = async (world, scripts) => {
+        await busy;
+        return run(world, scripts);
+      };
+      assert.deepEqual(await ask(t, key), NULL);
+      assert.equal(marks(t), 0, "nothing ran yet");
+      recover();
+      busy = Promise.resolve();
+      await eventually(() => marks(t) === 0);
+      await wait(30);
+      assert.equal(marks(t), 0, "the mark that ran late was taken off");
+    });
+  }
 });
 
 describe("design tools: React's page scripts", () => {

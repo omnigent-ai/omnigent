@@ -234,6 +234,8 @@ export async function sendAnnotation(session: ToolSession): Promise<string | nul
   const { picked, request } = current;
   // Frozen while it's taken, so what's sent is what was asked.
   if (!session.begin("preparing")) return null;
+  // Waited on beside the screenshot, not after it: the lookup is already running.
+  const lateLookup = lateReact(session, picked);
   const rect = await pickedRectNow(session, picked);
   if (session.isEnded) return null;
   const files: File[] = [];
@@ -245,7 +247,7 @@ export async function sendAnnotation(session: ToolSession): Promise<string | nul
   }
   if (session.isEnded) return null;
   // What the pick's own full lookup said, if it was still running when Send was pressed.
-  const late = await lateReact(session, picked);
+  const late = await lateLookup;
   if (session.isEnded) return null;
   const prompt = buildAnnotatePrompt(picked.element, late ?? picked.react, request);
   queueDesignRequest({

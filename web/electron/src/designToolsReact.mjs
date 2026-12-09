@@ -166,9 +166,13 @@ const parsed = (answer) => (typeof answer === "string" ? JSON.parse(answer) : nu
  * page, shadow roots included, for it).
  */
 async function reach(target, worlds, mark, left) {
-  const marked = parsed(await worlds.tools(reactMarkScript(target, mark)));
-  if (!marked) return null;
+  // Owed from here: a marking script that runs late, after this gives up, still leaves its mark.
   left.mark = true;
+  const marked = parsed(await worlds.tools(reactMarkScript(target, mark)));
+  if (!marked) {
+    left.mark = false;
+    return null;
+  }
   const probe = await worlds.page(reactProbeScript(mark));
   // The probe took the mark off a page without React.
   if (probe === "none") left.mark = false;
