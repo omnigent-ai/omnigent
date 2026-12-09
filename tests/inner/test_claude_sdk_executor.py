@@ -1937,6 +1937,17 @@ class TestResolveGatewayEnv(unittest.TestCase):
         self.assertNotIn("CLAUDE_CODE_USE_GATEWAY", env)
         self.assertNotIn("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", env)
 
+    def test_runner_gateway_opt_in_keeps_betas_on_generic_gateway(self):
+        """A runner's ``CLAUDE_CODE_USE_GATEWAY=1`` keeps tool search on, as in claude-native."""
+        from omnigent.inner.claude_sdk_executor import _resolve_gateway_env
+
+        with patch.dict("os.environ", {"CLAUDE_CODE_USE_GATEWAY": "1"}, clear=True):
+            env = _resolve_gateway_env(
+                base_url_override="https://llm-gateway.example.com/anthropic",
+                auth_command_override="printf sk-test",
+            )
+        self.assertNotIn("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", env)
+
     def test_strips_trailing_slash(self):
         from omnigent.inner.claude_sdk_executor import _resolve_gateway_env
         from omnigent.inner.databricks_executor import DatabricksCredentials

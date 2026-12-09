@@ -2021,7 +2021,8 @@ def _resolve_gateway_env(
     # (`claude_native.py` CLAUDE_CODE_USE_GATEWAY=1); claude-sdk — the harness
     # behind Polly and Debby — never got that change. Scope it to a real
     # Databricks Unity Gateway base URL so a generic gateway (or a mock server)
-    # that cannot negotiate betas keeps the original workaround.
+    # that cannot negotiate betas keeps the original workaround, unless the
+    # runner exports CLAUDE_CODE_USE_GATEWAY=1 as claude-native allows.
     if is_databricks_ai_gateway_url(base_url):
         gateway_env["CLAUDE_CODE_USE_GATEWAY"] = "1"
         # The gateway rejects advisor tools instead of retrying without them.
@@ -2032,7 +2033,7 @@ def _resolve_gateway_env(
             via_ug=is_ug_route(base_url),
             client_surface=harness_client_surface(),
         )
-    else:
+    elif os.environ.get("CLAUDE_CODE_USE_GATEWAY") != "1":
         gateway_env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
     return gateway_env
 
