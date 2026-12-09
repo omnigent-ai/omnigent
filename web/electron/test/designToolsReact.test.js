@@ -195,6 +195,26 @@ describe("design tools: React, in the page's own world", () => {
     assert.deepEqual(crossed, ["null", "null"], "the page's script answered null itself");
   });
 
+  it("scans nothing to clean up after a parent pick with nothing further out", async () => {
+    const t = reactPage();
+    const key = await keyOfHeading(t);
+    const outer = JSON.parse((await t.ask("reactParent", { key })).result).key;
+    // React rendered the outermost element too, so the lookup reaches the page's script.
+    vm.runInContext(
+      'document.getElementById("app")["__reactFiber$abc"] = { tag: 5, _debugOwner: null };',
+      t.webContents.pageWorld,
+    );
+    const { document } = t.window;
+    const scanned = [];
+    const querySelectorAll = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (selector) => {
+      scanned.push(selector);
+      return querySelectorAll(selector);
+    };
+    assert.deepEqual(await t.ask("reactParent", { key: outer }), NULL);
+    assert.ok(!scanned.includes("*"), "nothing was marked, so nothing was searched for");
+  });
+
   it("finds a marked element in the document without scanning it for shadow roots", async () => {
     const t = reactPage();
     const key = await keyOfHeading(t);

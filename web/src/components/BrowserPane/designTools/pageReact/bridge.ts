@@ -36,6 +36,9 @@ const MAX_DOM_STEPS = 25;
 const SOURCE_TIMEOUT_MS = 2500;
 /** Components crossed looking for a key, so a route's key far above isn't reported. */
 const KEY_COMPONENT_DEPTH = 4;
+/** Longer than the app shows, so it can still say a key was cut; no longer than a reply holds. */
+const KEY_CUT = 1000;
+const NAME_CUT = 200;
 
 /** Production React builds have no dev data (no `_debugOwner`), so nothing to tell. */
 const isDevFiber = (fiber: Fiber) => "_debugOwner" in fiber;
@@ -107,7 +110,7 @@ async function sourceOf(fiber: Fiber): Promise<ReactSource | undefined> {
 function reactKey(fiber: Fiber): string | undefined {
   let crossed = 0;
   for (let current: Fiber | null = fiber; current; current = current.return) {
-    if (current.key !== null) return String(current.key);
+    if (current.key !== null) return String(current.key).slice(0, KEY_CUT);
     if (isCompositeFiber(current) && ++crossed > KEY_COMPONENT_DEPTH) break;
   }
   return undefined;
@@ -182,7 +185,9 @@ async function describe(el: Element, options?: { brief?: boolean }): Promise<Rea
   const components = namedComponents(fiber);
   if (options?.brief === true) {
     return {
-      components: components.map((component) => componentName(component) ?? ""),
+      components: components.map((component) =>
+        (componentName(component) ?? "").slice(0, NAME_CUT),
+      ),
       ...(inside ? { outsideReact: true as const } : {}),
       ...(enclosingComponentElement(el) ? { enclosing: true as const } : {}),
     };
@@ -194,7 +199,7 @@ async function describe(el: Element, options?: { brief?: boolean }): Promise<Rea
   ]);
   const key = reactKey(fiber);
   return {
-    components: components.map((component) => componentName(component) ?? ""),
+    components: components.map((component) => (componentName(component) ?? "").slice(0, NAME_CUT)),
     // Markup React didn't render has no JSX of its own: the source is its container's.
     ...(source ? (inside ? { containerSource: source } : { source }) : {}),
     ...(inside ? { outsideReact: true as const } : {}),

@@ -220,6 +220,30 @@ describe("Annotate on a React page", () => {
     expect(tabTools(TAB).picked).toMatchObject({ key: "e9", element: { tag: "section" } });
   });
 
+  it("drops a step-out reply that lands after the pick changed, and clears the stepping state", async () => {
+    let step!: (json: string) => void;
+    unregister = withReact({
+      react: async () => JSON.stringify(BUTTON),
+      reactParent: () =>
+        new Promise<string>((resolve) => {
+          step = resolve;
+        }),
+    });
+    openTool(TAB, "annotate");
+    replies.push(JSON.stringify(HIT));
+    await pickElement(session(), 2, 3);
+    const stepping = pickEnclosingComponent(session());
+    await flush();
+    // The user clears the pick and points at something else while the page is answering.
+    session().edit({ picked: null });
+    replies.push(JSON.stringify({ ...HIT, key: "e5" }));
+    await pickElement(session(), 4, 5);
+    step(JSON.stringify({ ...CART_HIT, react: CART }));
+    await expect(stepping).resolves.toBe(false);
+    expect(tabTools(TAB).picked).toMatchObject({ key: "e5" });
+    expect(isSteppingOut(session())).toBe(false);
+  });
+
   it("keeps the pick when the step-out reply names no element key", async () => {
     const { key: _key, ...keyless } = CART_HIT;
     unregister = withReact({

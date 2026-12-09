@@ -248,6 +248,31 @@ describe("BrowserToolbarOverflow", () => {
       }
     });
 
+    it("doesn't open late when a press elsewhere came while the page was being captured", async () => {
+      let answer!: (value: unknown) => void;
+      desktop(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      render(
+        <div data-browser-pane-conversation="conv_1">
+          <Toolbar />
+        </div>,
+      );
+      await layOut(MIN_ADDRESS_WIDTH - 40);
+      await openMore();
+      await act(async () => {
+        fireEvent.pointerDown(document.body);
+      });
+      await act(async () => {
+        answer(STILL);
+      });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(still()).toBeNull();
+    });
+
     it("closes its menu, and drops its still, when its pane goes inactive", async () => {
       const bridge = desktop(STILL);
       const row = (active: boolean) => (

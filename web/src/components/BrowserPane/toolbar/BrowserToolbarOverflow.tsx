@@ -199,13 +199,21 @@ export function BrowserToolbarOverflow({ active = true }: { active?: boolean }) 
     clearTimeout(linger.current);
     const mine = ++generation.current;
     const shown = entriesOf(moved);
+    // A press elsewhere while the page is captured means the menu isn't wanted any more.
+    const giveUp = (event: Event) => {
+      if (!own.current?.contains(event.target as Node)) generation.current += 1;
+    };
+    document.addEventListener("pointerdown", giveUp, true);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const frame = await Promise.race([
       stillOf(row),
       new Promise<null>((resolve) => {
         timer = setTimeout(resolve, STILL_WAIT_MS, null);
       }),
-    ]).finally(() => clearTimeout(timer));
+    ]).finally(() => {
+      clearTimeout(timer);
+      document.removeEventListener("pointerdown", giveUp, true);
+    });
     opening.current = false;
     if (generation.current !== mine) return;
     setStill(frame);

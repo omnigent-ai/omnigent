@@ -135,8 +135,8 @@ export function reactDescribeScript(mark, brief = false) {
 export function reactParentScript(mark, upMark) {
   return (
     `(async () => { ${BRIDGE_JS}${takeMarkedJs(mark)}const react = bridge(); ` +
-    "if (!marked || !react) return 'null'; const up = react.enclosingComponentElement(marked); " +
-    `if (!up) return 'null'; up.setAttribute(${JSON.stringify(markAttr(upMark))}, ''); ` +
+    "if (!marked || !react) return 'none'; const up = react.enclosingComponentElement(marked); " +
+    `if (!up) return 'none'; up.setAttribute(${JSON.stringify(markAttr(upMark))}, ''); ` +
     "const json = JSON.stringify(await react.describe(up)); " +
     `return typeof json !== 'string' || json.length > ${REACT_REPLY_MAX} ? 'null' : json; })()`
   );
@@ -210,6 +210,11 @@ export async function reactParent(key, worlds) {
     upLeft = true;
     const said = await worlds.page(reactParentScript(mark, upMark));
     left.mark = false;
+    // Nothing was marked: no cleanup to do (it would scan the whole document for the mark).
+    if (said === "none") {
+      upLeft = false;
+      return "null";
+    }
     // The page writes React's part, so it's capped; the DOM hit beside it is the tools' own.
     if (typeof said === "string" && said.length > REACT_REPLY_MAX) return "null";
     const react = parsed(said);

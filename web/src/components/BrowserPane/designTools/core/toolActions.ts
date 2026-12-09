@@ -30,7 +30,8 @@ export function elementTag(element: DesignModeElement): string {
   return text ? `${tag} "${text.length > 28 ? `${text.slice(0, 27)}…` : text}"` : tag;
 }
 
-const isFiniteNumber = (value: unknown) => typeof value === "number" && Number.isFinite(value);
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
 
 /** A hit test's reply, checked: it comes from the page. */
 export function asHit(value: unknown): Hit | null {
@@ -190,13 +191,13 @@ async function pickedRectNow(session: ToolSession, picked: Hit): Promise<CssRect
 /** Where element `key` is now, where the platform can say; null otherwise. */
 async function elementRectNow(session: ToolSession, key: string): Promise<CssRect | null> {
   try {
-    const answer: unknown = JSON.parse(
-      await session.run((page) => page.elementRect?.(key) ?? Promise.resolve("null")),
-    );
+    const raw = await session.run((page) => page.elementRect?.(key) ?? Promise.resolve("null"));
+    if (raw.length > REACT_REPLY_MAX) return null;
+    const answer: unknown = JSON.parse(raw);
     if (!answer || typeof answer !== "object") return null;
-    const rect = answer as Partial<CssRect>;
-    return [rect.x, rect.y, rect.width, rect.height].every(isFiniteNumber)
-      ? (rect as CssRect)
+    const { x, y, width, height } = answer as Partial<CssRect>;
+    return isFiniteNumber(x) && isFiniteNumber(y) && isFiniteNumber(width) && isFiniteNumber(height)
+      ? { x, y, width, height }
       : null;
   } catch {
     return null;

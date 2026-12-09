@@ -1,6 +1,7 @@
 // What a page says about an element itself through `window.omnigentPageDetails` (read by
 // pageReact/bridge.ts): details only the page knows, such as which template drew it. It's the
 // page's word: plain strings only, clamped, and labelled as the page's in the prompts.
+import { quoted } from "./quotedText";
 
 export interface PageDetailLine {
   label: string;
@@ -15,7 +16,7 @@ const MAX_LINES = 16;
 const LABEL_MAX = 40;
 const VALUE_MAX = 400;
 // eslint-disable-next-line no-control-regex -- stripping control characters from page text
-const CONTROL = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
+const CONTROL = /[\u0000-\u001F\u007F-\u009F\u2028\u2029​‎‏‪-‮⁠⁦-⁩﻿]/g;
 // A label names a line, like a form field: words, not markup or a second sentence.
 const LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._/()-]*$/u;
 
@@ -57,5 +58,5 @@ export function asPageDetails(value: unknown): PageDetails | undefined {
 
 /** Annotate's lines: `<label> (from the page): <value>`. */
 export function pageDetailLines(details: PageDetails): string[] {
-  return details.lines.map((line) => `${line.label} (from the page): ${line.value}`);
+  return details.lines.map((line) => `${line.label} (from the page): ${quoted(line.value)}`);
 }

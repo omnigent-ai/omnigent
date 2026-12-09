@@ -48,6 +48,16 @@ describe("asReactDetails", () => {
     const long = asReactDetails({ components: ["Row"], key: `${"k".repeat(199)}😀` });
     expect(long?.key).toBe("k".repeat(199));
     expect(long?.keyCut).toBe(true);
+    // A key that wasn't cut is kept as written, whatever it ends in.
+    const short = asReactDetails({ components: ["Row"], key: "k\uD83D" });
+    expect(short?.key).toBe("k\uD83D");
+    expect(short?.keyCut).toBeUndefined();
+  });
+
+  it("takes invisible direction and zero-width characters out of page text, and shows them in a key", () => {
+    const checked = asReactDetails({ components: ["Or\u202Eder\u200B"], key: "a\u202Eb" });
+    expect(checked?.components).toEqual(["Or der"]);
+    expect(reactPromptLines(checked!)).toContain('React key: "a\\u202eb"');
   });
 
   it("drops positions that aren't positive whole numbers, and a column without a line", () => {

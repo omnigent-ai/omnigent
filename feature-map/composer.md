@@ -495,7 +495,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 - Choose **+ → Browser** to open a Browser soft tab and navigate to a page. Use
   Annotate to click an element and type an instruction, or Draw to mark up the
-  page and add a note, then send. Where they're unavailable (older shells),
+  page and add a note, then send. In a narrow pane they are under **More
+  tools**; on a React page, **Parent component** in Annotate steps the pick out
+  to the component around the element. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
   floating popup, and use Send or Enter.
 - Change Settings → Always steer (on by default) to choose whether
