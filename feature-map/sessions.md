@@ -2187,7 +2187,8 @@ its discoverability.
   then answer another from the session and check **Answer** goes from the space.
 - **Stopped evaluations in the space templates:** `hillClimberTemplate.test.ts`, `bugBurndownTemplate.test.ts` and `kpiKeeperTemplate.test.ts` (recovery shown only after a finished evaluation) and `templateKit.test.ts` (`latest action`). By hand: with `OMNIGENT_FEATURES=spaces`, make a Hill climber and name a target; reload while its evaluation runs, and **Evaluate again** and **Pick a different target** stay unavailable. Then end the evaluation before its verdict and reload: its failure text and **Evaluate again** appear.
 - **`spaces`:** `tests/e2e_ui/spaces/` drives Where was I, pending input, and unbuilt
-  drafts (Build, leave, reload, Discard). `web/src/shell/AppShell.test.tsx`
+  drafts (Resume building, leave, reload, Discard) and the direct Build
+  (`test_space_build_direct.py`: Build starts the session and opens it). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;

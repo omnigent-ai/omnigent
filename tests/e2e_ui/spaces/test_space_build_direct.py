@@ -113,6 +113,8 @@ def test_build_starts_the_session_and_opens_it_with_the_space_beside_it(
     # The build message goes to the session as its first message, naming the new space.
     [space] = [item for item in _spaces(base) if item["name"] == _DESCRIPTION]
     assert f"space_id {space['id']}" in (first_message.value.post_data or "")
+    # No runner is bound here, so the server turns the message away; that it was sent is the
+    # dialog's part.
     # The space shows beside the session, which is where its actions go.
     assert shown_in(base, session_id) == [space["id"]]
     expect(page.locator('[data-testid="space-rail-tab"]')).to_have_count(1, timeout=_UI_MS)

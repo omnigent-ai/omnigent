@@ -149,48 +149,78 @@ describe("New space", () => {
     expect(deleteSpace).not.toHaveBeenCalled();
   });
 
-  it.each([{ drafts: true }, { drafts: false }])(
-    "keeps the space and stays on the page when New space is cancelled while the session starts (drafts: $drafts)",
-    async ({ drafts }) => {
-      vi.mocked(createSpace).mockResolvedValue(CREATED);
-      let finishStart: (started: { session: { id: string }; prompt: null }) => void = () => {};
-      sessionStart.create.mockReturnValue(
-        new Promise((resolve) => {
-          finishStart = resolve;
-        }),
-      );
-      const view = renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />, {
-        path: "/space",
-        info: { ...SPACES_INFO, space_drafts: drafts },
+  it("can't be cancelled or closed while its session starts, then opens the session", async () => {
+    vi.mocked(createSpace).mockResolvedValue(CREATED);
+    let finishStart: (started: { session: { id: string }; prompt: null }) => void = () => {};
+    sessionStart.create.mockReturnValue(
+      new Promise((resolve) => {
+        finishStart = resolve;
+      }),
+    );
+    const onOpenChange = vi.fn();
+    renderWithSpaces(<SpaceStartDialog open onOpenChange={onOpenChange} />, { path: "/space" });
+    const dialog = screen.getByRole("dialog", { name: "New space" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
+      target: { value: "A reading list" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
+    await waitFor(() => expect(sessionStart.create).toHaveBeenCalled());
+
+    // The session is being created with the build message: Build can't be taken back now.
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled(),
+    );
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    await act(async () => {
+      finishStart({ session: { id: "sess_1" }, prompt: null });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
       });
-      const dialog = screen.getByRole("dialog", { name: "New space" });
-      fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
-        target: { value: "A reading list" },
+    });
+    await waitFor(() => expect(location().pathname).toBe("/c/sess_1"));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(deleteSpace).not.toHaveBeenCalled();
+  });
+
+  it("opens the session a Build started even when its page was left meanwhile, and closes no later New space", async () => {
+    vi.mocked(createSpace).mockResolvedValue(CREATED);
+    let finishLink: (spaces: Space[]) => void = () => {};
+    vi.mocked(linkSpaceToSession).mockReturnValue(
+      new Promise((resolve) => {
+        finishLink = resolve;
+      }),
+    );
+    const view = renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />, {
+      path: "/space",
+    });
+    const dialog = screen.getByRole("dialog", { name: "New space" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
+      target: { value: "A reading list" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
+    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalled());
+
+    // Its page closes it, then opens another New space, while the space is being shown there.
+    view.rerender(<SpaceStartDialog open={false} onOpenChange={vi.fn()} />);
+    const laterOnOpenChange = vi.fn();
+    view.rerender(<SpaceStartDialog open onOpenChange={laterOnOpenChange} />);
+    await act(async () => {
+      finishLink([CREATED]);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
       });
-      fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
-      await waitFor(() => expect(sessionStart.create).toHaveBeenCalled());
+    });
 
-      // Closed while the session is being created: nothing is decided about the space yet.
-      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-      view.rerender(<SpaceStartDialog open={false} onOpenChange={vi.fn()} />);
-      expect(deleteSpace).not.toHaveBeenCalled();
+    // The session has the build message to send as it opens, so it opens; the space is kept.
+    await waitFor(() => expect(location().pathname).toBe("/c/sess_1"));
+    expect(deleteSpace).not.toHaveBeenCalled();
+    expect(laterOnOpenChange).not.toHaveBeenCalled();
+  });
 
-      await act(async () => {
-        finishStart({ session: { id: "sess_1" }, prompt: null });
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, 0);
-        });
-      });
-
-      // The session started, so its space stays and goes beside it; the viewer stays where they are.
-      expect(deleteSpace).not.toHaveBeenCalled();
-      expect(linkSpaceToSession).toHaveBeenCalledWith("new-1", "sess_1", true);
-      expect(location().pathname).toBe("/space");
-      expect(useSpaceRailRequest.getState().requested).toBeNull();
-    },
-  );
-
-  it("removes the space on a server without drafts when its session fails to start after Cancel", async () => {
+  it("removes the space on a server without drafts when its session fails to start after its page left", async () => {
     vi.mocked(createSpace).mockResolvedValue(CREATED);
     vi.mocked(deleteSpace).mockResolvedValue(undefined);
     let failStart: (error: Error) => void = () => {};

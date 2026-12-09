@@ -31,6 +31,8 @@ export interface SpaceDescribeFormProps {
   onBuild: (description: string) => Promise<void>;
   /** Shows Cancel, which calls it. */
   onCancel?: () => void;
+  /** A Build past the point where it can be taken back: Cancel waits for it. */
+  cancelDisabled?: boolean;
   errorTitle: string;
   /** The description to start with, such as one typed before a reload. */
   initialDescription?: string;
@@ -48,6 +50,7 @@ export function SpaceDescribeForm({
   explanation,
   onBuild,
   onCancel,
+  cancelDisabled = false,
   errorTitle,
   initialDescription = "",
   onDescriptionChange,
@@ -140,7 +143,7 @@ export function SpaceDescribeForm({
           to build
         </span>
         {onCancel && (
-          <Button type="button" variant="outline" onClick={onCancel}>
+          <Button type="button" variant="outline" disabled={cancelDisabled} onClick={onCancel}>
             Cancel
           </Button>
         )}

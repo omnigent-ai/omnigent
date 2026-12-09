@@ -1,7 +1,7 @@
 // Starting a new space: describe it, or make one from a template. The New space dialog and the
 // create page show it. Build makes the space and starts the session that builds it, on the host
 // and with the agent chosen here, then opens that session with the space beside it.
-import { type RefObject, useCallback, useEffect, useRef } from "react";
+import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon } from "lucide-react";
 
@@ -10,7 +10,7 @@ import { SessionStartFields, useSessionStart } from "@/components/sessionStart/S
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link, useNavigate } from "@/lib/routing";
-import { type Space, createSpace, deleteSpace, linkSpaceToSession } from "@/spaces/api/spaceApi";
+import { type Space, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending, openSpaceInSession } from "@/spaces/host/spaceSession";
@@ -40,11 +40,14 @@ const START_EXPLANATION = (
 function SpaceStartContent({
   onCancel,
   onLeave,
+  onLaunchingChange,
   compact = false,
 }: {
   onCancel?: () => void;
   /** After it opens the new space somewhere else. */
   onLeave?: () => void;
+  /** Told while a Build's session is starting, when New space can't be closed. */
+  onLaunchingChange?: (launching: boolean) => void;
   /** In the dialog, the description grows less, keeping the templates in view. */
   compact?: boolean;
 }) {
@@ -100,9 +103,19 @@ function SpaceStartContent({
   // keeps drafts, and is removed where it can't.
   const keepsDraftsRef = useRef(keepsDrafts);
   keepsDraftsRef.current = keepsDrafts;
-  // Whether a Build's session is being created now. Whether its space is kept is decided once
-  // that is known: a space whose session started is never removed.
+  // From the session's create until it opens, a Build can't be taken back: its session exists
+  // or is about to, with the build message waiting to be sent as it opens. New space stays open
+  // meanwhile, and whether the space is kept is decided once the create's outcome is known.
   const launching = useRef(false);
+  const [launchingNow, setLaunchingNow] = useState(false);
+  const setLaunching = useCallback(
+    (next: boolean) => {
+      launching.current = next;
+      setLaunchingNow(next);
+      onLaunchingChange?.(next);
+    },
+    [onLaunchingChange],
+  );
   useEffect(
     () => () => {
       if (!launching.current) dropUnfinished({ keepDraft: keepsDraftsRef.current });
@@ -122,7 +135,7 @@ function SpaceStartContent({
       dropUnfinished({ keepDraft: false });
       return;
     }
-    launching.current = true;
+    setLaunching(true);
     let sessionId: string;
     try {
       const { session } = await start.create({
@@ -131,24 +144,23 @@ function SpaceStartContent({
       });
       sessionId = session.id;
     } catch (error) {
-      // New space was closed meanwhile: what its close would have done to the space is done now.
+      setLaunching(false);
+      // Its page was left meanwhile: what leaving would have done to the space is done now.
       if (dismissed.current) dropUnfinished({ keepDraft: keepsDraftsRef.current });
       throw error;
-    } finally {
-      launching.current = false;
     }
     // The session exists and has the build message: the space is its own from here.
     unfinished.current = null;
     invalidateSpaces(queryClient);
-    if (dismissed.current) {
-      // Closed while the session started: the space still goes beside it, where the session
-      // builds it once opened, and the page the viewer went to stays.
-      void linkSpaceToSession(space.id, sessionId, true).catch(() => undefined);
-      return;
+    try {
+      // Shown beside the session, which becomes the space's session, then opened there. A page
+      // left meanwhile still opens it: the session sends its build message as it opens.
+      await openSpaceInSession(space.id, sessionId, (url) => navigate(appPathFromUrl(url)));
+    } finally {
+      setLaunching(false);
     }
-    // Shown beside the session, which becomes the space's session, then opened there.
-    await openSpaceInSession(space.id, sessionId, (url) => navigate(appPathFromUrl(url)));
-    onLeave?.();
+    // A New space opened since is another one's to close.
+    if (!dismissed.current) onLeave?.();
   };
   const onTemplateCreated = (space: Space, template: SpaceTemplate) => {
     if (dismissed.current) {
@@ -173,6 +185,7 @@ function SpaceStartContent({
           dismissed.current = true;
           onCancel?.();
         }}
+        cancelDisabled={launchingNow}
         errorTitle="Couldn’t start building the space"
         compact={compact}
         buildBlockedReason={start.ready ? null : "Choose where the session runs and its agent."}
@@ -210,8 +223,18 @@ export function SpaceStartDialog({
   returnFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+  // While a Build's session is starting, Escape and the close button wait for it.
+  const launching = useRef(false);
+  const onLaunchingChange = useCallback((next: boolean) => {
+    launching.current = next;
+  }, []);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (next || !launching.current) onOpenChange(next);
+      }}
+    >
       <DialogContent
         aria-describedby={undefined}
         // A fixed height, so a growing description or an error scrolls inside instead of moving
@@ -229,7 +252,14 @@ export function SpaceStartDialog({
           <DialogTitle>New space</DialogTitle>
         </DialogHeader>
         <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-6 py-5">
-          {open && <SpaceStartContent onCancel={close} onLeave={close} compact />}
+          {open && (
+            <SpaceStartContent
+              onCancel={close}
+              onLeave={close}
+              onLaunchingChange={onLaunchingChange}
+              compact
+            />
+          )}
         </div>
       </DialogContent>
     </Dialog>
