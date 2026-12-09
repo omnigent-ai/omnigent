@@ -23,7 +23,15 @@ import {
 // HTTP reconciliation so new sessions from other tabs / CLIs are still
 // discovered while the socket handles watched-row freshness.
 
-import { type ReactNode, useCallback, useContext, useEffect, useRef } from "react";
+import {
+  type ReactNode,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
@@ -68,6 +76,9 @@ import { isTempConvId } from "@/lib/tempConversationId";
 // enough to feel live, long enough to batch the flurry of cache writes a
 // single frame can trigger.
 const DEBOUNCE_MS = 250;
+
+/** Rows in the current connection's latest snapshot, after the server's watch cap. */
+export const StreamedSessionIdsContext = createContext<ReadonlySet<string>>(new Set());
 
 /**
  * How long an unchanged sub-agent row stops snapshots from refetching its
@@ -362,6 +373,7 @@ function removeIdsFromCache(queryClient: QueryClient, ids: string[]): Set<string
  */
 export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
+  const [streamedIds, setStreamedIds] = useState<ReadonlySet<string>>(new Set());
   const sidebarData = useContext(SidebarDataContext);
   const identityReady = sidebarData?.identityReady ?? true;
   const sidebarIds = sidebarData?.watchedIds;
@@ -426,6 +438,21 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     // the open session even when it's off-sidebar.
     const active = activeIdRef.current;
     if (active && !ids.includes(active)) ids.push(active);
+    // Mounted ticket cards and readable checks share fetched session rows.
+    // Ignore inactive queries so leaving the board also releases its watches.
+    for (const query of queryClient
+      .getQueryCache()
+      .findAll({ queryKey: ["conversation-backfill"] })) {
+      const id = query.queryKey[1];
+      if (
+        query.meta?.sessionUpdates &&
+        query.isActive() &&
+        typeof id === "string" &&
+        !ids.includes(id)
+      ) {
+        ids.push(id);
+      }
+    }
     // Include all child session ids from the sub-agent tree caches so the
     // server streams status changes for them. When a child's changed frame
     // arrives below, we invalidate its parent's child_sessions query key,
@@ -556,7 +583,10 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     });
 
     const unsubscribeStatus = sessionUpdatesSocket.subscribeStatus(() => {
-      if (!sessionUpdatesSocket.isConnected()) childRowFingerprintsRef.current.clear();
+      if (!sessionUpdatesSocket.isConnected()) {
+        childRowFingerprintsRef.current.clear();
+        setStreamedIds(new Set());
+      }
     });
 
     const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame: SessionUpdatesFrame) => {
@@ -580,6 +610,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           reconciler.schedule();
           return;
         case "removed":
+          setStreamedIds(
+            (previous) => new Set([...previous].filter((id) => !frame.ids.includes(id))),
+          );
           for (const id of frame.ids) {
             commentsFingerprintsRef.current.delete(id);
             childRowFingerprintsRef.current.delete(id);
@@ -620,6 +653,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             // keep the map bounded. A pruned session that re-enters the
             // watch-set re-baselines via the first-sight invalidation.
             const watchedIds = new Set(frame.items.map((item) => item.id));
+            setStreamedIds((previous) =>
+              watchedIds.size === previous.size && [...watchedIds].every((id) => previous.has(id))
+                ? previous
+                : watchedIds,
+            );
             for (const id of commentsFingerprintsRef.current.keys()) {
               if (!watchedIds.has(id)) commentsFingerprintsRef.current.delete(id);
             }
@@ -731,6 +769,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       if (Array.isArray(key) && key[0] === "conversation" && key[2] === "child_sessions") {
         scheduleWatch();
       }
+      if (key[0] === "conversation-backfill" && event.query.meta?.sessionUpdates) {
+        scheduleWatch();
+      }
     });
 
     return () => {
@@ -745,5 +786,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     };
   }, [identityReady, queryClient, pushWatched]);
 
-  return children;
+  return (
+    <StreamedSessionIdsContext.Provider value={streamedIds}>
+      {children}
+    </StreamedSessionIdsContext.Provider>
+  );
 }
