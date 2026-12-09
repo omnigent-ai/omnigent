@@ -25,7 +25,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, TypedDict
@@ -43,6 +43,7 @@ from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
+    HostDiskStatusFrame,
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
@@ -239,6 +240,17 @@ def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
         conn.pending_harness_login_starts,
         conn.pending_harness_login_cancels,
         conn.pending_harness_logouts,
+    ):
+        _fail_pending_inventory(pending, conn.host_id)
+
+
+def _fail_pending_chrome_profile_rpcs(conn: HostConnection) -> None:
+    """Wake Chrome browser setup and reset route waiters when their tunnel disappears."""
+    for pending in (
+        conn.pending_chrome_profile_setup_starts,
+        conn.pending_chrome_profile_setup_cancels,
+        conn.pending_chrome_profile_setup_statuses,
+        conn.pending_chrome_profile_resets,
     ):
         _fail_pending_inventory(pending, conn.host_id)
 
@@ -539,6 +551,8 @@ class HostConnection:
     # user machine reusing a managed host's id under ordinary login. Read by the
     # default-public policy so only genuine sandboxes count as managed.
     registered_with_managed_token: bool = False
+    disk_status: HostDiskStatusFrame | None = None
+    disk_checked_at: float | None = None
     recovery_task: asyncio.Task[None] | None = None
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,
@@ -592,6 +606,18 @@ class HostConnection:
     )
     harness_logins: dict[str, HarnessLoginState] = field(default_factory=dict)
     active_harness_logins: dict[str, str] = field(default_factory=dict)
+    pending_chrome_profile_setup_starts: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_cancels: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_statuses: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_resets: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
     inflight_installs: dict[str, asyncio.Task[dict[str, Any]]] = field(
         default_factory=dict,
     )
@@ -679,6 +705,10 @@ class HostRegistry:
         # server re-learns it from the reconnect handshake.
         self._gateway_inference: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
+        # Callers waiting for a host to register on this replica, woken by register().
+        self._registration_waiters: dict[
+            tuple[int, str], list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]
+        ] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
@@ -686,6 +716,51 @@ class HostRegistry:
     def mcp_disabled_servers_active_harnesses(self) -> list[str] | None:
         """Resolve launch activation; omit the wire field when no harness is active."""
         return active_harnesses(self._mcp_disabled_servers, self._feature_flags) or None
+
+    def live_newer_duplicate(
+        self,
+        host_id: str,
+        hello: HostHelloFrame,
+        owner: str | None,
+        *,
+        max_silence_s: float,
+        workspace_id: int | None = None,
+    ) -> HostConnection | None:
+        """Return the live connection an older duplicate host must not replace.
+
+        ``register`` lets the newest connection win so a reconnecting host can
+        retire its own stale socket. A second, older host process sharing the
+        id (a forgotten daemon from an earlier install) would win each
+        reconnect too, so launches would flap onto a build that cannot run
+        current sessions.
+
+        :param host_id: Host identifier from the tunnel path, in any accepted
+            spelling (see :func:`_canonical_host_id`).
+        :param hello: The connecting host's hello frame.
+        :param owner: Authenticated owner of the connecting tunnel.
+        :param max_silence_s: How recently the registered connection must have
+            sent a frame to count as live, e.g. ``90.0``.
+        :param workspace_id: Tenant partition; defaults to
+            :func:`current_workspace_id`.
+        :returns: The registered connection when it belongs to the same owner,
+            sent a frame within ``max_silence_s``, and reports a strictly newer
+            PEP 440 version than ``hello``; otherwise ``None``, including when
+            either version does not parse.
+        """
+        from packaging.version import InvalidVersion, Version
+
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        with self._lock:
+            current = self._hosts.get((ws_id, _canonical_host_id(host_id)))
+            if current is None or current.owner != owner:
+                return None
+            if time.monotonic() - current.last_frame_monotonic > max_silence_s:
+                return None
+            try:
+                is_newer = Version(current.hello.version) > Version(hello.version)
+            except InvalidVersion:
+                return None
+            return current if is_newer else None
 
     def register(
         self,
@@ -762,6 +837,7 @@ class HostRegistry:
                 _fail_pending_worktrees(old)
                 _fail_pending_clones(old)
                 _fail_pending_harness_rpcs(old)
+                _fail_pending_chrome_profile_rpcs(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
                 self._interactive_shells[host_id] = normalize_interactive_shells(
@@ -769,7 +845,40 @@ class HostRegistry:
                 )
             else:
                 self._interactive_shells.pop(host_id, None)
+            waiters = self._registration_waiters.pop(key, [])
+        for loop, registered in waiters:
+            with suppress(RuntimeError):  # the waiter's loop already closed
+                loop.call_soon_threadsafe(registered.set)
         return conn
+
+    @contextmanager
+    def registration_signal(
+        self, host_id: str, workspace_id: int | None = None
+    ) -> Iterator[asyncio.Event]:
+        """Yield an event set when *host_id* next registers on this replica.
+
+        Subscribe before checking persisted state so a registration in between
+        is not missed. A tunnel on another replica never sets the event, so
+        callers keep their persisted-state check and wait with a timeout.
+
+        :param host_id: Host identifier to watch.
+        :param workspace_id: Tenant partition; defaults to the request-bound one.
+        :returns: Context manager yielding the event.
+        """
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        key = (ws_id, _canonical_host_id(host_id))
+        waiter = (asyncio.get_running_loop(), asyncio.Event())
+        with self._lock:
+            self._registration_waiters.setdefault(key, []).append(waiter)
+        try:
+            yield waiter[1]
+        finally:
+            with self._lock:
+                remaining = self._registration_waiters.get(key)
+                if remaining is not None and waiter in remaining:
+                    remaining.remove(waiter)
+                    if not remaining:
+                        del self._registration_waiters[key]
 
     def deregister(
         self,
@@ -815,6 +924,7 @@ class HostRegistry:
         _fail_pending_worktrees(removed)
         _fail_pending_clones(removed)
         _fail_pending_harness_rpcs(removed)
+        _fail_pending_chrome_profile_rpcs(removed)
         return True
 
     def mark_frame_seen(self, conn: HostConnection) -> bool:

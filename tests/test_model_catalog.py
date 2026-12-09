@@ -2776,6 +2776,44 @@ def test_keychain_credential_ref_degrades_not_crashes(
     assert listing.note, "degraded keychain row must carry an explanatory note"
 
 
+def test_model_services_advertise_gemini_native() -> None:
+    """Keep native API capabilities for dual-wire and native-only services."""
+    payload = {
+        "model_services": [
+            {"name": "system.ai.gemini-native", "supported_api_types": ["gemini/v1beta"]},
+            {
+                "name": "system.ai.gemini-dual",
+                "supported_api_types": ["gemini", "mlflow/v1/chat/completions"],
+            },
+            {
+                "name": "system.ai.gemini-chat",
+                "supported_api_types": ["mlflow/v1/chat/completions"],
+            },
+            {"name": "system.ai.other", "supported_api_types": ["gemini/v1beta"]},
+        ]
+    }
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    entries = model_catalog.fetch_databricks_model_service_entries(
+        "https://example.test", "token", transport=transport, include_gemini_native=True
+    )
+    by_id = {entry.id: entry.metadata.wire_apis for entry in entries}
+    assert by_id["system.ai.gemini-native"] == {ModelWireAPI.GEMINI_GENERATE_CONTENT}
+    assert by_id["system.ai.gemini-dual"] == {
+        ModelWireAPI.GEMINI_GENERATE_CONTENT,
+        ModelWireAPI.OPENAI_CHAT,
+    }
+    assert by_id["system.ai.gemini-chat"] == {ModelWireAPI.OPENAI_CHAT}
+    assert "system.ai.other" not in by_id
+    old_entries = model_catalog.fetch_databricks_model_service_entries(
+        "https://example.test", "token", transport=transport
+    )
+    assert {entry.id for entry in old_entries} == {
+        "system.ai.gemini-dual",
+        "system.ai.gemini-chat",
+    }
+    assert all(entry.metadata.wire_apis == {ModelWireAPI.OPENAI_CHAT} for entry in old_entries)
+
+
 def test_model_services_listing_is_scoped_and_paginated() -> None:
     """The UC model-services listing is scoped to ``system.ai`` and follows pages.
 

@@ -40,6 +40,8 @@ export type WorkspacePlace =
       range?: ExplicitRange;
       /** The session's comparison this visit showed; showing the visit again applies it. */
       comparison?: ComparisonChoice;
+      /** The folder, absolute, whose review showed `comparison`; absent for the workspace. */
+      comparisonRoot?: string;
       fileTab?: true;
     }
   | { kind: "pulls" }
@@ -51,6 +53,8 @@ export type WorkspacePlace =
       commit?: string;
       path?: string;
       line?: LineRange;
+      /** The session's pull requests show beside it, and choosing one shows it in this tab. */
+      list?: true;
     }
   | { kind: "terminal"; key: string }
   | { kind: "agents" }
@@ -61,7 +65,9 @@ export type WorkspacePlace =
   | { kind: "chat"; id?: string }
   | { kind: "search"; query?: string }
   /** An embedded browser page; no `url` is a blank page. */
-  | { kind: "web"; url?: string };
+  | { kind: "web"; url?: string }
+  /** A space shown beside the session; no `id` is the session's New space draft. */
+  | { kind: "space"; id?: string };
 
 export type WorkspacePlaceKind = WorkspacePlace["kind"];
 
@@ -107,7 +113,8 @@ export function placeIdentity(place: WorkspacePlace): string | null {
     case "pulls":
       return "pulls";
     case "pull":
-      return `pull:${place.url}`;
+      // A pull request beside the list never stands in for its own tab, nor it for the list.
+      return place.list ? `pull-list:${place.url}` : `pull:${place.url}`;
     case "terminal":
       return `terminal:${place.key}`;
     case "agents":
@@ -120,5 +127,7 @@ export function placeIdentity(place: WorkspacePlace): string | null {
       return place.id === undefined ? null : `chat:${place.id}`;
     case "search":
       return "search";
+    case "space":
+      return place.id === undefined ? "space-draft" : `space:${place.id}`;
   }
 }

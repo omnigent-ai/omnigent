@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { AVAILABLE, HIDDEN } from "@/store/paletteCommands";
-import { FILE_COMMAND_IDS, fileCommands, fileCommandsById, type FileCommandFacts } from "./model";
+import { AVAILABLE, HIDDEN, unavailableBecause } from "@/store/paletteCommands";
+import {
+  FILE_COMMAND_IDS,
+  fileCommands,
+  fileCommandsById,
+  type FileCommandFacts,
+  fileShareAvailability,
+  type FileShareFacts,
+  isShareableWorkspacePath,
+  WORKSPACE_FILES_NOT_SHARED_REASON,
+  WORKSPACE_SHARING_BLOCKED_REASON,
+} from "./model";
 
 function facts(overrides: Partial<FileCommandFacts> = {}): FileCommandFacts {
   return {
@@ -12,6 +22,8 @@ function facts(overrides: Partial<FileCommandFacts> = {}): FileCommandFacts {
     newTabOpenable: true,
     rootable: true,
     linkable: true,
+    shareOffered: true,
+    share: AVAILABLE,
     revealable: true,
     fileManager: "Finder",
     editors: ["vscode", "cursor"],
@@ -112,5 +124,130 @@ describe("fileCommands", () => {
         }),
       ),
     ).toEqual(["copy-path", "copy-relative-path", "open-in-cursor"]);
+  });
+
+  describe("Share file", () => {
+    const share = (overrides: Partial<FileCommandFacts> = {}) =>
+      fileCommandsById(facts(overrides)).share.availability;
+
+    it("shares a workspace file where the surface offers it and the session can share", () => {
+      expect(share()).toEqual(AVAILABLE);
+      expect(fileCommandsById(facts()).share.label).toBe("Share file");
+    });
+
+    it("is left out where the surface has its own Share item, or there's no session", () => {
+      expect(share({ shareOffered: false })).toEqual(HIDDEN);
+      expect(share({ linkable: false })).toEqual(HIDDEN);
+    });
+
+    it("shares files only, never a folder or a deleted file", () => {
+      expect(share({ directory: true })).toEqual(HIDDEN);
+      expect(share({ deleted: true })).toEqual(HIDDEN);
+    });
+
+    it.each([
+      ["outside the workspace", null],
+      ["the workspace root", ""],
+      ["absolute", "/etc/hosts"],
+      ["at home", "~/notes.md"],
+      ["a Windows drive", "C:\\notes.md"],
+      ["climbing out", "src/../../secret.txt"],
+    ])("can't put a path %s in a link", (_case, relativePath) => {
+      expect(share({ relativePath })).toEqual(HIDDEN);
+    });
+
+    it("takes the session's own answer, such as why it can't be shared", () => {
+      const reason = unavailableBecause("Sharing is unavailable from a local server.");
+      expect(share({ share: reason })).toEqual(reason);
+      expect(share({ share: HIDDEN })).toEqual(HIDDEN);
+    });
+  });
+
+  it("hides a folder even where the session itself can't be shared", () => {
+    const sharingOff = unavailableBecause("Sharing has been disabled for this Omnigent server.");
+    expect(
+      fileCommandsById(facts({ directory: true, share: sharingOff })).share.availability,
+    ).toEqual(HIDDEN);
+    expect(
+      fileCommandsById(facts({ relativePath: "../x.md", share: sharingOff })).share.availability,
+    ).toEqual(HIDDEN);
+  });
+
+  it("names shareable workspace paths", () => {
+    expect(isShareableWorkspacePath("docs/guide.md")).toBe(true);
+    expect(isShareableWorkspacePath("..hidden/a.md")).toBe(true);
+    expect(isShareableWorkspacePath("../a.md")).toBe(false);
+    expect(isShareableWorkspacePath("a\\..\\b.md")).toBe(false);
+  });
+});
+
+describe("fileShareAvailability", () => {
+  const SHARED = { path: "/repo", filesShared: true };
+  function fileShare(overrides: Partial<FileShareFacts> = {}) {
+    return fileShareAvailability({
+      owner: true,
+      ownerUnknown: false,
+      topLevel: true,
+      server: { singleUser: false, sharingOff: false, local: false },
+      workspace: SHARED,
+      restrictedReadOnly: false,
+      ...overrides,
+    });
+  }
+  const server = (overrides: Partial<FileShareFacts["server"]>) => ({
+    server: { singleUser: false, sharingOff: false, local: false, ...overrides },
+  });
+
+  it("shares a file once the owner has shared the workspace's files", () => {
+    expect(fileShare()).toEqual(AVAILABLE);
+  });
+
+  it("waits for the owner to share the workspace's files, and never turns them on itself", () => {
+    expect(fileShare({ workspace: { path: "/repo", filesShared: false } })).toEqual(
+      unavailableBecause(WORKSPACE_FILES_NOT_SHARED_REASON),
+    );
+  });
+
+  it("hides where nobody can share: one user, a sub-agent, or a session without a workspace", () => {
+    expect(fileShare(server({ singleUser: true }))).toEqual(HIDDEN);
+    expect(fileShare({ topLevel: false })).toEqual(HIDDEN);
+    expect(fileShare({ workspace: { path: null, filesShared: true } })).toEqual(HIDDEN);
+    expect(fileShare({ workspace: { path: "", filesShared: true } })).toEqual(HIDDEN);
+  });
+
+  it("hides for a session with no workspace before any reason the session gives", () => {
+    const noWorkspace = { workspace: { path: null, filesShared: false } };
+    expect(fileShare({ ...noWorkspace, owner: false })).toEqual(HIDDEN);
+    expect(fileShare({ ...noWorkspace, ...server({ sharingOff: true }) })).toEqual(HIDDEN);
+    expect(fileShare({ ...noWorkspace, ...server({ local: true }) })).toEqual(HIDDEN);
+  });
+
+  it("says why, server reasons first, then the owner, then the workspace", () => {
+    expect(fileShare({ ...server({ sharingOff: true, local: true }), owner: false })).toEqual(
+      unavailableBecause("Sharing has been disabled for this Omnigent server."),
+    );
+    expect(fileShare(server({ local: true }))).toEqual(
+      unavailableBecause("Sharing is unavailable from a local server."),
+    );
+    expect(fileShare({ owner: false, workspace: { path: "/repo", filesShared: false } })).toEqual(
+      unavailableBecause("Only the session owner can share this session"),
+    );
+    // Until the snapshot loads, nobody can say whose session it is.
+    expect(fileShare({ owner: false, ownerUnknown: true, workspace: null })).toEqual(
+      unavailableBecause("Can't tell who owns this session"),
+    );
+  });
+
+  it("keeps a home-folder workspace private on a read-only server", () => {
+    const blocked = unavailableBecause(WORKSPACE_SHARING_BLOCKED_REASON);
+    for (const path of ["/", "/root", "/home/someone", "/Users/someone"]) {
+      expect(
+        fileShare({ restrictedReadOnly: true, workspace: { path, filesShared: true } }),
+      ).toEqual(blocked);
+    }
+    expect(fileShare({ restrictedReadOnly: true })).toEqual(AVAILABLE);
+    expect(fileShare({ workspace: { path: "/home/someone", filesShared: true } })).toEqual(
+      AVAILABLE,
+    );
   });
 });

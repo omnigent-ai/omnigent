@@ -37,6 +37,7 @@ from omnigent.inner.datamodel import (
 )
 from omnigent.inner.git_ssh_policy import parse_git_ssh_bindings as _parse_git_ssh
 from omnigent.inner.sandbox import containment_prefix
+from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     MEMORY_TOOL_NAMES,
@@ -308,12 +309,9 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     # ``false`` / ``no``) consistently.
     async_enabled = bool(raw.get("async", True))
     # Top-level ``timers:`` flag gates the LLM-callable timer
-    # builtins (``sys_timer_set``, ``sys_timer_cancel``).
-    # Defaults to False to match
-    # ``omnigent/inner/datamodel.py::AgentDef.timers`` — agents
-    # opt into the timer surface explicitly. See step 10 of the
-    # harness contract migration.
-    timers = bool(raw.get("timers", False))
+    # builtins (``sys_timer_set``, ``sys_timer_cancel``). On unless
+    # the agent sets ``timers: false``, like ``AgentDef.timers``.
+    timers = bool(raw.get("timers", True))
     # Top-level ``spawn:`` flag grants spawning OUTSIDE any declared
     # sub-agent list: ``sys_session_create`` (existing agents by id,
     # or custom bundles via config_path) plus send/close to drive the
@@ -355,7 +353,6 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         tool_groups,
         raw.get("tool_groups"),
         builtins=tools_config.builtins,
-        agent_name=raw.get("name"),
     )
 
     return AgentSpec(
@@ -534,6 +531,9 @@ def _parse_tools_config(
 
 
 _TOOL_GROUP_NAMES: frozenset[str] = frozenset(ToolGroupsConfig.__dataclass_fields__)
+# Groups a release removed (``gadgets`` was renamed to ``spaces``); leftover keys
+# are ignored with a warning so old specs keep loading and never enable anything.
+_RETIRED_TOOL_GROUPS = frozenset({"gadgets"})
 
 
 def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
@@ -541,20 +541,24 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
     Parse the top-level ``tool_groups:`` block into a
     :class:`ToolGroupsConfig`.
 
-    Strict on purpose: the block exists to *remove* tools, so a typo'd
-    group name or a non-boolean value fails the load rather than
-    silently leaving every group registered. Shared by the native parser
-    and the omnigent-dialect adapter so both loaders reject the same input.
+    Strict on purpose: the block mostly exists to *remove* tools, so a
+    typo'd group name or a non-boolean value fails the load rather than
+    silently leaving every group registered (or ``files`` off). Shared by
+    the native parser and the omnigent-dialect adapter so both loaders
+    reject the same input.
 
     :param raw: The raw ``tool_groups:`` value, or ``None`` if absent.
-        Example: ``{"browser": False, "scheduled_tasks": False}``.
+        Example: ``{"browser": False, "files": True}``.
     :param spawn: The spec's top-level ``spawn:`` flag, needed to reject
         disabling agent discovery while ``sys_session_create`` is granted.
-    :returns: A populated :class:`ToolGroupsConfig`; every group on
-        when *raw* is ``None``.
+    :returns: A populated :class:`ToolGroupsConfig`; every group but
+        ``files`` on when *raw* is ``None``.
     :raises OmnigentError: If *raw* is not a mapping, names an unknown
         group, maps a group to a non-boolean, or disables
         ``agent_discovery`` while a tool that needs it stays enabled.
+
+    A retired group key (see :data:`_RETIRED_TOOL_GROUPS`) is accepted and
+    ignored with a warning, without changing the group it was renamed to.
     """
     if raw is None:
         return ToolGroupsConfig()
@@ -563,7 +567,11 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
             f"tool_groups must be a YAML mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
-    unknown = sorted(str(key) for key in raw if str(key) not in _TOOL_GROUP_NAMES)
+    unknown = sorted(
+        str(key)
+        for key in raw
+        if str(key) not in _TOOL_GROUP_NAMES and str(key) not in _RETIRED_TOOL_GROUPS
+    )
     if unknown:
         raise OmnigentError(
             f"tool_groups: unknown group(s) {unknown}; "
@@ -572,6 +580,9 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
         )
     enabled: dict[str, bool] = {}
     for name, value in raw.items():
+        if str(name) in _RETIRED_TOOL_GROUPS:
+            _log.warning("tool_groups.%s has been retired; ignoring it", name)
+            continue
         if not isinstance(value, bool):
             raise OmnigentError(
                 f"tool_groups.{name} must be a boolean, got {type(value).__name__}",
@@ -653,21 +664,20 @@ def resolve_file_tool_group(
     raw_tool_groups: object,
     *,
     builtins: Iterable[BuiltinToolConfig],
-    agent_name: str | None,
 ) -> ToolGroupsConfig:
     """
     Keep the file tools off for an agent that still declares their removed names.
 
-    ``upload_file``, ``list_files`` and ``download_file`` became the default
-    ``sys_upload_file``, ``sys_list_files`` and ``sys_download_file``. A policy
+    ``upload_file``, ``list_files`` and ``download_file`` became the opt-in
+    ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``. A policy
     written for an old name does not match the new one, so an agent that still
-    lists an old name gets no file tools until those entries are removed.
+    lists an old name cannot turn the file tools on until those entries are
+    removed.
 
     :param tool_groups: The parsed groups.
     :param raw_tool_groups: The raw ``tool_groups:`` value, to tell an explicit
         ``files: true`` from the default.
     :param builtins: The spec's ``tools.builtins`` entries.
-    :param agent_name: The spec's name, for the warning.
     :returns: *tool_groups*, with ``files`` off when a removed name is declared.
     :raises OmnigentError: If ``files: true`` is set alongside a removed name.
     """
@@ -680,15 +690,6 @@ def resolve_file_tool_group(
             "builtins: remove them from tools.builtins, and rename any policy selector "
             "that names them to the sys_ tool.",
             code=ErrorCode.INVALID_INPUT,
-        )
-    if tool_groups.files:
-        _log.warning(
-            "Agent %r declares the removed %s builtins, so its sys_upload_file, "
-            "sys_list_files and sys_download_file tools stay off: a policy written for "
-            "the old names would not apply to them. Remove those tools.builtins entries "
-            "and rename any policy selector that names them.",
-            agent_name,
-            ", ".join(removed),
         )
     return replace(tool_groups, files=False)
 
@@ -3700,6 +3701,7 @@ def _parse_label_defs(
             f"guardrails.labels: must be a mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    reject_level_cap_labels(str(key) for key in raw)
     defs: dict[str, LabelDef] = {}
     for key, entry in raw.items():
         defs[str(key)] = _parse_single_label_def(str(key), entry)

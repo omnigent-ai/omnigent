@@ -9,8 +9,9 @@ import { lazy, Suspense, useCallback, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { CompactShortcutKeys } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
-import { shortcutKeys } from "@/shell/workspaceTabs/workspaceSidebarShortcuts";
+import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
+import { useShowIgnoredFiles, writeShowIgnoredFiles } from "@/lib/filesTreeIgnoredPreferences";
 import type { ChangedSort } from "@/lib/changedSort";
 import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
 import { useFilesTreePageCommands } from "@/shell/fileTree/useFilesTreePageCommands";
@@ -19,12 +20,13 @@ import { isFilePositionPending } from "@/shell/filePositionState";
 import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
 import type { TabLanding } from "../workspaceTabsStore";
 import {
   WORKSPACE_SIDEBAR_LAYOUT,
-  WORKSPACE_TOOLBAR_CLASS,
   WorkspaceSidebarLayout,
   WorkspaceSidebarToggle,
   useWorkspaceSidebarWidth,
@@ -52,13 +54,16 @@ import {
 } from "./placeViewActions";
 import { FILES_TREE_WIDTH } from "./filesTreeWidth";
 import { FilesPageTree } from "./FilesPageTree";
-import { FilesTreeOptionsMenu, useFilesTreeOptionCommands } from "./filesTreeOptions";
+import { useFilesTreeOptionCommands } from "./filesTreeOptions";
 import { type FilesPageLeaveGuard, FilesPageViewer } from "./FilesPageViewer";
 import {
   HIDE_FILES_TREE_LABEL,
   SHOW_FILES_TREE_LABEL,
   useFilesTreeToggleCommand,
 } from "./useFilesTreeToggleCommand";
+
+// Loaded only with Pull Requests v2 on, so the new page's code never reaches a client without it.
+const RoutedPullRequestPlaceView = lazy(() => import("./RoutedPullRequestPlaceView"));
 
 // Loaded only where the Diffs tab setting picks Changes review, with the review it shares.
 const ChangesReview = lazy(() =>
@@ -76,12 +81,14 @@ export interface PlaceViewFileSettings {
 
 export interface WorkspacePlaceViewProps {
   conversationId: string;
+  /** The tab showing this place. */
+  tabId: string;
   place: FilesPlace | ChangesPlace | PullRequestPlace;
   /** How the tab last landed on `place`, by a step, a link or an open. */
   landing?: TabLanding;
   /**
-   * This is the session's Files tab, which browses with its tree. Other file tabs
-   * show just their file, so a tree click can't land in a different tab.
+   * This is a Files tab, which browses with its tree; a session can have several. Other file
+   * tabs show just their file, so a tree click can't land in a different tab.
    */
   filesTab: boolean;
   /** The tab is selected and the sidebar is open. */
@@ -146,6 +153,18 @@ function usePosition(line: LineRange | undefined): FilePosition | undefined {
 }
 
 export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
+  // With Pull Requests v2, each tab's reviews keep their filters as the tab moves away and back.
+  const filterMemoryScope = usePullRequestsV2()
+    ? `${props.conversationId}\u0000${props.tabId}`
+    : null;
+  return (
+    <ReviewFilterMemoryScope.Provider value={filterMemoryScope}>
+      <PlaceView {...props} />
+    </ReviewFilterMemoryScope.Provider>
+  );
+}
+
+function PlaceView(props: WorkspacePlaceViewProps) {
   switch (props.place.kind) {
     case "files":
       return <FilesPlaceView {...props} place={props.place} />;
@@ -156,8 +175,29 @@ export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
   }
 }
 
+/**
+ * The new PR page with Pull Requests v2 on, where the session's route serves the PR methods;
+ * else the classic one. Neither shows while the route is asked, so nothing flashes.
+ */
+function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
+  if (!usePullRequestsV2()) return <ClassicPullRequestPlaceView {...props} />;
+  const pending = (
+    <div className="flex min-h-0 flex-1" data-testid="workspace-pull-request-place" />
+  );
+  return (
+    <Suspense fallback={pending}>
+      <RoutedPullRequestPlaceView
+        {...props}
+        classic={ClassicPullRequestPlaceView}
+        pending={pending}
+      />
+    </Suspense>
+  );
+}
+
 function FilesPlaceView({
   conversationId,
+  tabId,
   place,
   active,
   onNavigate,
@@ -173,12 +213,12 @@ function FilesPlaceView({
   const run = useRunAction(onNavigate, onOpen);
   const placePosition = usePosition(place.line);
   const shownPosition = position ?? placePosition;
-  // With no file open, a narrow Files tab is the tree itself rather than an empty page.
+  // With no file open, the tree always shows, and a narrow Files tab is the tree itself.
   const tree = useWorkspaceSidebar(FILES_TREE_VISIBLE_STORAGE_KEY, {
-    fillWhenNarrow: place.path === undefined,
+    alwaysShown: place.path === undefined,
   });
   const treeWidth = useWorkspaceSidebarWidth(tree, FILES_TREE_WIDTH);
-  useFilesTreeToggleCommand(tree, commandsActive);
+  useFilesTreeToggleCommand(tree, commandsActive && !tree.alwaysShown);
   const goToFileKeys = shortcutKeys("palette.files");
   const fileFinderAvailable = useFileFinderAvailable(conversationId);
   // ⌘K reveals the file and roots the tree from here, so both stay while it is hidden.
@@ -189,19 +229,26 @@ function FilesPlaceView({
     enabled: commandsActive,
   });
   useFilesTreeShowRequests(active ? conversationId : undefined, tree.show);
-  useFilesTreeOptionCommands(files, commandsActive);
-  // Every Files place, the Files tab or a file tab, shows the same tree beside its file; a
-  // docked tree's options sit beside its toggle.
+  // Git-ignored files are a per-device choice of the Files tree, beside the panel's settings.
+  const showIgnored = useShowIgnoredFiles();
+  const treeOptions = { ...files, showIgnored, onShowIgnoredChange: writeShowIgnoredFiles };
+  useFilesTreeOptionCommands(treeOptions, commandsActive);
+  // Every Files place, the Files tab or a file tab, shows the same tree beside its file; the
+  // tree's options sit in its own header.
   const treeToggle = (
-    <>
-      <WorkspaceSidebarToggle
-        state={tree}
-        showLabel={SHOW_FILES_TREE_LABEL}
-        hideLabel={HIDE_FILES_TREE_LABEL}
-      />
-      {tree.wide && tree.shown ? <FilesTreeOptionsMenu {...files} /> : null}
-    </>
+    <WorkspaceSidebarToggle
+      state={tree}
+      showLabel={SHOW_FILES_TREE_LABEL}
+      hideLabel={HIDE_FILES_TREE_LABEL}
+    />
   );
+  // A file picked in the tree or the breadcrumbs: a file tab steps to it, the Files tab opens it.
+  const openPickedFile = (path: string, options?: { newTab?: boolean }) =>
+    run(
+      filesTab || options?.newTab
+        ? treeFileChosen(path, { newTab: options?.newTab, tabId })
+        : fileTabFileChosen(place, path),
+    );
   return (
     <WorkspaceSidebarLayout
       data-testid="workspace-files-place"
@@ -211,50 +258,51 @@ function FilesPlaceView({
       sidebar={
         <FilesPageTree
           conversationId={conversationId}
+          active={active}
+          commandsActive={commandsActive}
           activePath={place.path}
           sort={files.sort}
+          onSortChange={files.onSortChange}
           showHidden={files.showHidden}
-          onShowHidden={() => files.onShowHiddenChange(true)}
+          onShowHiddenChange={files.onShowHiddenChange}
+          showIgnored={showIgnored}
+          onShowIgnoredChange={writeShowIgnoredFiles}
           onFileSelect={(path, options) => {
             tree.dismissPopover();
-            // A file tab's tree steps that tab; the Files tab's opens there as before.
-            run(
-              filesTab || options?.newTab
-                ? treeFileChosen(path, { newTab: options?.newTab })
-                : fileTabFileChosen(place, path),
-            );
+            openPickedFile(path, options);
           }}
         />
       }
     >
       {place.path === undefined ? (
+        // The tree's own header is the page's toolbar; a tree across the page leaves no room
+        // for anything beside it.
         <div className={cn("flex flex-col bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)}>
-          <div className={cn(WORKSPACE_TOOLBAR_CLASS, WORKSPACE_SIDEBAR_LAYOUT.toolbar)}>
-            {treeToggle}
-          </div>
-          <div
-            className={cn(
-              "flex flex-col items-center justify-center gap-1 px-6 text-center",
-              WORKSPACE_SIDEBAR_LAYOUT.content,
-            )}
-          >
-            <p className="text-ui font-medium text-foreground">Open a file</p>
-            <p className="text-ui text-muted-foreground">
-              Pick a file in the tree, or search for one.
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-2"
-              disabled={!fileFinderAvailable}
-              onClick={() => requestFileFinder(conversationId)}
+          {!tree.fills && (
+            <div
+              className={cn(
+                "flex flex-col items-center justify-center gap-1 px-6 text-center",
+                WORKSPACE_SIDEBAR_LAYOUT.content,
+              )}
             >
-              <SearchIcon />
-              Go to file
-              {goToFileKeys.length > 0 ? <CompactShortcutKeys keys={goToFileKeys} /> : null}
-            </Button>
-          </div>
+              <p className="text-ui font-medium text-foreground">Open a file</p>
+              <p className="text-ui text-muted-foreground">
+                Pick a file in the tree, or search for one.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                disabled={!fileFinderAvailable}
+                onClick={() => requestFileFinder(conversationId)}
+              >
+                <SearchIcon />
+                Go to file
+                {goToFileKeys.length > 0 ? <CompactShortcutKeys keys={goToFileKeys} /> : null}
+              </Button>
+            </div>
+          )}
         </div>
       ) : (
         <FilesPageViewer
@@ -263,11 +311,16 @@ function FilesPlaceView({
           path={place.path}
           position={shownPosition}
           active={active}
-          toolbarLeading={treeToggle}
+          toolbarTrailing={treeToggle}
           registerLeaveGuard={registerLeaveGuard}
           permissionLevel={files.permissionLevel}
           commentId={place.comment}
-          // The Files tab closes its file back to the tree; another file tab goes to the Files tab.
+          onOpenComment={(comment) =>
+            onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
+          }
+          onOpenFile={(path) => openPickedFile(path)}
+          // A Files tab closes its file back to the tree; another file tab goes to the Files tab
+          // used last.
           onClose={() =>
             filesTab
               ? onNavigate({ kind: "files" }, { replace: false })
@@ -320,7 +373,8 @@ function ChangesPlaceView({
             place.comparison ??
             (range ? { kind: "typed", base: range.base, head: range.head ?? "" } : undefined)
           }
-          onComparisonShown={(shown, { step }) => run(changesComparisonShown(place, shown, step))}
+          comparisonRoot={place.comparisonRoot ?? null}
+          onComparisonShown={(shown, options) => run(changesComparisonShown(place, shown, options))}
           landing={landing}
           active={active}
           sort={files.sort}
@@ -335,7 +389,7 @@ function ChangesPlaceView({
   );
 }
 
-function PullRequestPlaceView({
+function ClassicPullRequestPlaceView({
   conversationId,
   place,
   active,

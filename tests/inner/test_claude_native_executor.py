@@ -9,6 +9,7 @@ import json
 import logging
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +36,7 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.inner.native_attachments import attachment_cache_dir
+from tests.budgets import budget
 
 # Minimal valid 1x1 white PNG used for multimodal attachment tests.
 _TINY_PNG_B64 = (
@@ -331,10 +333,16 @@ async def test_run_turn_points_auth_commands_at_a_remedy_reachable_from_the_host
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("free_bytes", [4096, 512 * 1024 * 1024])
-async def test_run_turn_holds_a_message_until_the_transcript_disk_has_space(
+@pytest.mark.parametrize(
+    ("transcript_known", "full_filesystem"),
+    [(True, "transcript"), (True, "bridge"), (False, "bridge")],
+)
+async def test_run_turn_holds_a_message_until_delivery_disks_have_space(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     free_bytes: int,
+    transcript_known: bool,
+    full_filesystem: str,
 ) -> None:
     """
     A full disk holds the message before typing and delivers once space returns.
@@ -343,15 +351,17 @@ async def test_run_turn_holds_a_message_until_the_transcript_disk_has_space(
     the web transcript missing and later reporting a delivery failure.
     """
     transcript = tmp_path / "projects" / "session.jsonl"
-    (tmp_path / claude_bridge._STATE_FILE).write_text(
-        json.dumps({"transcript_path": str(transcript)}), encoding="utf-8"
-    )
+    if transcript_known:
+        (tmp_path / claude_bridge._STATE_FILE).write_text(
+            json.dumps({"transcript_path": str(transcript)}), encoding="utf-8"
+        )
+    constrained_directory = transcript.parent if full_filesystem == "transcript" else tmp_path
     checked: list[Path] = []
     typed: list[str] = []
 
     def fake_disk_usage(path: Path) -> SimpleNamespace:
         checked.append(Path(path))
-        available = free_bytes if len(checked) == 1 else 512 * 1024 * 1024
+        available = free_bytes if Path(path) == constrained_directory else 512 * 1024 * 1024
         return SimpleNamespace(total=1 << 40, used=(1 << 40) - available, free=available)
 
     def fake_inject_user_message(
@@ -365,25 +375,23 @@ async def test_run_turn_holds_a_message_until_the_transcript_disk_has_space(
     monkeypatch.setattr(claude_native_executor, "_HOST_DISK_POLL_S", 0.0, raising=False)
 
     executor = ClaudeNativeExecutor(tmp_path)
-    events = [
-        event
-        async for event in executor.run_turn(
-            messages=[{"role": "user", "content": "hello from web"}],
-            tools=[],
-            system_prompt="ignored",
-        )
-    ]
-
-    assert typed == ["hello from web"]
-    assert events == (
-        [
-            TextChunk(text=claude_native_executor._HOST_DISK_WAIT_MESSAGE),
-            TurnComplete(response=None),
-        ]
-        if free_bytes == 4096
-        else [TurnComplete(response=None)]
+    turn = executor.run_turn(
+        messages=[{"role": "user", "content": "hello from web"}],
+        tools=[],
+        system_prompt="ignored",
     )
-    assert checked == [transcript.parent] if free_bytes > 4096 else [transcript.parent] * 2
+    try:
+        if free_bytes == 4096:
+            assert await turn.__anext__() == TextChunk(
+                text=claude_native_executor._HOST_DISK_WAIT_MESSAGE
+            )
+            assert typed == []
+            free_bytes = 512 * 1024 * 1024
+        assert [event async for event in turn] == [TurnComplete(response=None)]
+    finally:
+        await turn.aclose()
+    assert constrained_directory in checked
+    assert typed == ["hello from web"]
 
 
 @pytest.mark.asyncio
@@ -398,7 +406,7 @@ async def test_run_turn_cancels_a_full_disk_hold_without_failing(
     )
     monkeypatch.setattr(
         claude_native_executor,
-        "_transcript_disk_full",
+        "_delivery_disk_full",
         Mock(return_value=True),
     )
     injected = Mock()
@@ -1755,79 +1763,50 @@ async def test_a_routed_first_message_switches_the_model_exactly_once(
 
 
 @pytest.mark.asyncio
-async def test_run_turn_reaps_tmux_before_reporting_prompt_timeout(
+async def test_run_turn_preserves_the_live_pane_after_prompt_timeout(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A readiness timeout cannot leave a failed turn's pane alive."""
+    """A refused follow-up leaves the native turn and queued inputs alive."""
     bridge_dir = tmp_path / "bridge"
     killed: list[Path] = []
+    delivered: list[str] = []
 
-    def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
-        del bridge_dir_arg, content, timeout_s
-        raise ClaudePromptTimeout("terminal did not become ready")
+    def inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, timeout_s
+        if content == "first follow-up":
+            raise ClaudePromptTimeout("terminal did not become ready")
+        delivered.append(content)
 
-    monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", inject)
     monkeypatch.setattr(
         claude_native_executor,
         "kill_session",
         lambda bridge_dir_arg, *, timeout_s, expected_close=False: killed.append(bridge_dir_arg),
     )
-
     executor = ClaudeNativeExecutor(bridge_dir)
-    events = [
+    failed = [
         event
         async for event in executor.run_turn(
-            messages=[{"role": "user", "content": "hi"}],
-            tools=[],
-            system_prompt="",
+            messages=[{"role": "user", "content": "first follow-up"}], tools=[], system_prompt=""
         )
     ]
+    assert len(failed) == 1
+    assert isinstance(failed[0], ExecutorError)
+    assert failed[0].undelivered is True
+    assert failed[0].message == "terminal did not become ready"
+    assert delivered == [], "an unconfirmed input must not be automatically replayed"
+    assert killed == [], "a readiness timeout must not destroy the live native turn"
 
-    assert killed == [bridge_dir]
-    assert len(events) == 1
-    assert isinstance(events[0], ExecutorError)
-
-
-@pytest.mark.asyncio
-async def test_run_turn_marks_its_timeout_reap_as_an_expected_close(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """
-    The runner must read the reap as Omnigent's close, not a terminal crash.
-
-    The pane is alive when the readiness wait times out, and the reap ends it
-    moments before the runner would otherwise report the exit as a failure.
-    The turn's own error is the one failure the person should see.
-    """
-    kill_flags: list[bool] = []
-
-    def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
-        del bridge_dir_arg, content, timeout_s
-        raise ClaudePromptTimeout("terminal did not become ready")
-
-    def record_kill(
-        bridge_dir_arg: Path, *, timeout_s: float, expected_close: bool = False
-    ) -> None:
-        del bridge_dir_arg, timeout_s
-        kill_flags.append(expected_close)
-
-    monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
-    monkeypatch.setattr(claude_native_executor, "kill_session", record_kill)
-
-    executor = ClaudeNativeExecutor(tmp_path / "bridge")
-    events = [
+    recovered = [
         event
         async for event in executor.run_turn(
-            messages=[{"role": "user", "content": "hi"}],
-            tools=[],
-            system_prompt="",
+            messages=[{"role": "user", "content": "later follow-up"}], tools=[], system_prompt=""
         )
     ]
-
-    assert kill_flags == [True]
-    assert isinstance(events[0], ExecutorError)
+    assert recovered == [TurnComplete(response=None)]
+    assert delivered == ["later follow-up"]
+    assert killed == []
 
 
 @pytest.mark.asyncio
@@ -1873,8 +1852,8 @@ async def test_run_turn_keeps_the_pane_when_a_terminal_dialog_blocks_delivery(
     A dialog holding the terminal fails the turn without reaping the pane.
 
     The person answers the dialog in the embedded terminal and resends, so
-    killing the pane would destroy the very thing they need. Only readiness
-    timeouts reap. The gate raised before anything was typed, so the error
+    killing the pane would destroy the very thing they need.
+    The gate raised before anything was typed, so the error
     is classified undelivered and the sender's queued copy is settled.
     """
     bridge_dir = tmp_path / "bridge"
@@ -2194,6 +2173,41 @@ async def test_run_turn_logs_a_closed_terminal_below_error(
 
 
 @pytest.mark.asyncio
+async def test_failed_worker_submission_cannot_deliver_after_reporting_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pool = ThreadPoolExecutor(max_workers=2)
+    asyncio.get_running_loop().set_default_executor(pool)
+    occupied = threading.Event()
+    release = threading.Event()
+    delivered: list[str] = []
+
+    def occupy_worker() -> None:
+        occupied.set()
+        assert release.wait(budget(10))
+
+    existing = pool.submit(occupy_worker)
+    assert occupied.wait(budget(2))
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    try:
+        with monkeypatch.context() as patch:
+            # submit queues the callback before attempting to grow the pool.
+            patch.setattr(
+                pool,
+                "_adjust_thread_count",
+                Mock(side_effect=RuntimeError("can't start new thread")),
+            )
+            with pytest.raises(RuntimeError, match="can't start new thread"):
+                await executor._inject(lambda: delivered.append("rejected message"))
+    finally:
+        release.set()
+        existing.result(timeout=budget(2))
+        pool.shutdown(wait=True)
+
+    assert delivered == [], "a failed submission must not type into the pane later"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delivery", ["message", "steering", "model"])
 @pytest.mark.parametrize("watchdog", [False, True])
 async def test_cancelled_delivery_drains_worker_before_unlocking(
@@ -2320,17 +2334,15 @@ async def test_run_turn_does_not_reap_unrelated_runtime_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ClaudePromptTimeout, ClaudeTerminalExited])
-async def test_run_turn_reports_reap_failure_with_prompt_timeout(
+async def test_run_turn_reports_reap_failure_after_terminal_exit(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    failure: type[ClaudePromptTimeout],
 ) -> None:
     """A failed hard-stop remains visible beside the delivery error."""
 
     def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
         del bridge_dir_arg, content, timeout_s
-        raise failure("terminal did not become ready")
+        raise ClaudeTerminalExited("terminal exited")
 
     def fail_kill(bridge_dir_arg: Path, *, timeout_s: float, expected_close: bool = False) -> None:
         del bridge_dir_arg, timeout_s, expected_close
@@ -2350,13 +2362,13 @@ async def test_run_turn_reports_reap_failure_with_prompt_timeout(
     ]
 
     assert isinstance(events[0], ExecutorError)
-    assert "terminal did not become ready" in events[0].message
+    assert "terminal exited" in events[0].message
     assert "Cleanup also failed: tmux kill failed" in events[0].message
     assert events[0].undelivered is True
 
 
 @pytest.mark.asyncio
-async def test_run_turn_ignores_missing_tmux_during_timeout_reap(
+async def test_run_turn_ignores_missing_tmux_during_exit_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2364,7 +2376,7 @@ async def test_run_turn_ignores_missing_tmux_during_timeout_reap(
 
     def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
         del bridge_dir_arg, content, timeout_s
-        raise ClaudePromptTimeout("terminal did not become ready")
+        raise ClaudeTerminalExited("terminal exited")
 
     def absent_kill(
         bridge_dir_arg: Path, *, timeout_s: float, expected_close: bool = False
@@ -2386,4 +2398,4 @@ async def test_run_turn_ignores_missing_tmux_during_timeout_reap(
     ]
 
     assert isinstance(events[0], ExecutorError)
-    assert events[0].message == "terminal did not become ready"
+    assert events[0].message == "terminal exited"

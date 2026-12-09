@@ -14,7 +14,9 @@ import {
   type WorkspaceTabAction,
   NO_CLOSED_TAB_REASON,
   NO_OTHER_TABS_REASON,
+  PINNED_SWITCH_APP_REASON,
   SIDEBAR_CLOSED_REASON,
+  SWITCH_APP_LABEL,
   NO_TAB_REASON,
   TAB_NOT_CLOSABLE_REASON,
   workspaceTabActionCommands,
@@ -337,6 +339,23 @@ describe("workspace history commands", () => {
 });
 
 describe("workspaceTabActionCommands", () => {
+  it("names every action in sentence case, in the menu and in ⌘K", () => {
+    const commands = workspaceTabActionCommands({
+      canReopen: true,
+      selectedIndex: 0,
+      tabCount: 2,
+      groupCloseCounts: {
+        "close-merged-pull-requests": 1,
+        "close-pull-request-tabs": 1,
+        "close-file-tabs": 1,
+        "close-page-tabs": 1,
+      },
+    });
+    for (const label of commands.flatMap((command) => [command.label, command.menuLabel])) {
+      expect(label.slice(1)).toBe(label.slice(1).toLowerCase());
+    }
+  });
+
   it("keeps New tab and Reopen available with the sidebar closed and says why the others wait", () => {
     const commands = workspaceTabActionCommands({
       canReopen: true,
@@ -355,6 +374,7 @@ describe("workspaceTabActionCommands", () => {
     for (const action of [
       "close-tab",
       "close-others",
+      "switch-app",
       "move-left",
       "move-right",
       "toggle-pin",
@@ -375,11 +395,66 @@ describe("workspaceTabActionCommands", () => {
       AVAILABLE,
       unavailableBecause(NO_CLOSED_TAB_REASON),
       unavailableBecause(NO_OTHER_TABS_REASON),
+      // Switch app
+      AVAILABLE,
       unavailableBecause(FIRST_TAB_REASON),
       unavailableBecause(LAST_TAB_REASON),
       AVAILABLE,
       AVAILABLE,
+      // Move out of sidebar
+      AVAILABLE,
     ]);
+  });
+
+  it("offers Switch app on the selected tab unless it's refused, and names the tab in ⌘K", () => {
+    const switchApp = (overrides: Partial<Parameters<typeof workspaceTabActionCommands>[0]>) =>
+      tabActionCommandFor(
+        workspaceTabActionCommands({
+          canReopen: false,
+          selectedIndex: 0,
+          tabCount: 1,
+          ...overrides,
+        }),
+        "switch-app",
+      );
+    expect(switchApp({}).menuLabel).toBe(SWITCH_APP_LABEL);
+    expect(switchApp({}).label).toBe(`${SWITCH_APP_LABEL} in workspace tab`);
+    expect(switchApp({}).availability).toEqual(AVAILABLE);
+    expect(switchApp({ selectedSwitchAppRefusal: "That tab shows a shell." }).availability).toEqual(
+      unavailableBecause("That tab shows a shell."),
+    );
+    expect(switchApp({ selectedSwitchAppRefusal: PINNED_SWITCH_APP_REASON }).availability).toEqual(
+      unavailableBecause(PINNED_SWITCH_APP_REASON),
+    );
+    expect(switchApp({ selectedIndex: -1 }).availability).toEqual(
+      unavailableBecause(NO_TAB_REASON),
+    );
+    expect(switchApp({ sidebarOpen: false }).availability).toEqual(
+      unavailableBecause(SIDEBAR_CLOSED_REASON),
+    );
+  });
+
+  it("offers a tab as a pane unless it's refused or none is selected, even with the sidebar closed", () => {
+    const openAsPane = (overrides: Partial<Parameters<typeof workspaceTabActionCommands>[0]>) =>
+      tabActionCommandFor(
+        workspaceTabActionCommands({
+          canReopen: false,
+          selectedIndex: 0,
+          tabCount: 1,
+          ...overrides,
+        }),
+        "open-as-pane",
+      );
+    expect(openAsPane({}).menuLabel).toBe("Move out of sidebar");
+    expect(openAsPane({}).label).toBe("Move workspace tab out of sidebar");
+    expect(openAsPane({}).availability).toEqual(AVAILABLE);
+    expect(openAsPane({ sidebarOpen: false }).availability).toEqual(AVAILABLE);
+    expect(openAsPane({ selectedPaneRefusal: "No room for another pane." }).availability).toEqual(
+      unavailableBecause("No room for another pane."),
+    );
+    expect(openAsPane({ selectedIndex: -1 }).availability).toEqual(
+      unavailableBecause(NO_TAB_REASON),
+    );
   });
 
   describe("with pinned tabs", () => {
@@ -467,6 +542,55 @@ describe("workspaceTabActionCommands", () => {
       unavailableBecause(NO_TABS_REASON),
     );
     expect(search({ sidebarOpen: false }).availability).toEqual(
+      unavailableBecause(SIDEBAR_CLOSED_REASON),
+    );
+  });
+
+  it("offers a group's close only where the tab list groups tabs, counting what it closes", () => {
+    const base = { canReopen: false, selectedIndex: 0, tabCount: 4 };
+    expect(
+      workspaceTabActionCommands(base).some((command) =>
+        [
+          "close-merged-pull-requests",
+          "close-pull-request-tabs",
+          "close-file-tabs",
+          "close-page-tabs",
+        ].includes(command.action),
+      ),
+    ).toBe(false);
+    const commands = workspaceTabActionCommands({
+      ...base,
+      groupCloseCounts: {
+        "close-merged-pull-requests": 1,
+        "close-pull-request-tabs": 3,
+        "close-file-tabs": 0,
+        "close-page-tabs": 2,
+      },
+    });
+    const merged = tabActionCommandFor(commands, "close-merged-pull-requests");
+    expect(merged).toMatchObject({
+      label: "Close merged pull request tabs",
+      menuLabel: "Close merged (1)",
+      availability: AVAILABLE,
+    });
+    expect(tabActionCommandFor(commands, "close-pull-request-tabs").label).toBe(
+      "Close all pull request tabs",
+    );
+    expect(tabActionCommandFor(commands, "close-page-tabs").menuLabel).toBe("Close all");
+    expect(tabActionCommandFor(commands, "close-file-tabs").availability).toEqual(
+      unavailableBecause("No file tabs can close."),
+    );
+    const closed = workspaceTabActionCommands({
+      ...base,
+      sidebarOpen: false,
+      groupCloseCounts: {
+        "close-merged-pull-requests": 1,
+        "close-pull-request-tabs": 1,
+        "close-file-tabs": 1,
+        "close-page-tabs": 1,
+      },
+    });
+    expect(tabActionCommandFor(closed, "close-merged-pull-requests").availability).toEqual(
       unavailableBecause(SIDEBAR_CLOSED_REASON),
     );
   });

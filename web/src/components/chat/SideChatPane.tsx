@@ -1,3 +1,5 @@
+import { isTempConvId } from "@/lib/tempConversationId";
+import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
@@ -9,10 +11,12 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
+import { orderedTranscriptItemIds } from "@/lib/blocks";
 import { getCurrentAuthorId } from "@/lib/identity";
 import type {
   ComposerKeyboardEvent,
@@ -46,6 +50,7 @@ import {
   type ComposerKeyIntent,
 } from "@/components/composer/ChatComposer";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerContextRing, contextUsedPercent } from "@/components/composer/ComposerContextRing";
 import {
   COMPOSER_TAIL_INPUT_ID,
   composerTargetElement,
@@ -85,7 +90,7 @@ import { RunnerStartingIndicator, SandboxActionBanner } from "@/pages/ChatIndica
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
 import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
-import { shouldQueueSend } from "@/lib/messageQueue";
+import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
 import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { insertPastedText } from "@/lib/composerText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -100,6 +105,7 @@ import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { useSkills } from "@/hooks/useSkills";
+import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useFileMentionHarnesses } from "@/lib/agentLabels";
@@ -288,6 +294,17 @@ const NO_TAGGED_MENTIONS: TaggedMentions = { files: [], sessions: [] };
 // fork (hidden from the sidebar), so the copy doesn't promise it disappears.
 const EMPTY_STATE_BODY = "Ask a question here without affecting the main conversation.";
 
+/** A side chat's own session: its links and `#123` act for it, and its PR links read through its host. */
+function SideChatScopes({ childId, children }: { childId: string; children: ReactNode }) {
+  return (
+    <ConversationScopeContext.Provider value={childId}>
+      <ChatPullRequestReferenceScope sessionId={isTempConvId(childId) ? null : childId}>
+        {children}
+      </ChatPullRequestReferenceScope>
+    </ConversationScopeContext.Provider>
+  );
+}
+
 /**
  * A scoped chat surface for a side-chat, rendered as a Workspace-rail tab beside
  * the still-active main chat.
@@ -371,9 +388,11 @@ export function SideChatPane({
   const state = useConversationEntryState(pending ? null : childId);
   const {
     blocks,
+    loadedItemIds,
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
+    failedUploads,
     failedInputs,
     subagentRoutingOverride,
     sessionStatus,
@@ -499,17 +518,22 @@ export function SideChatPane({
       subagentRoutingOverride,
     );
     // A session opened in a grid shows its undelivered startup messages too.
+    // Inherited items stay as invisible anchors even when their bubbles are hidden.
     return withUncommittedUserBubbles(
       committed,
       pendingUserMessages,
       failedInputs,
       getCurrentAuthorId(),
+      failedUploads,
+      failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, visibleBlocks) : [],
     );
   }, [
     visibleBlocks,
+    loadedItemIds,
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
+    failedUploads,
     failedInputs,
     subagentRoutingOverride,
     sessionStatus,
@@ -539,6 +563,7 @@ export function SideChatPane({
   // follows the tail again. A side chat is short and non-virtualized, so a
   // bottom sentinel scrolled on each change is enough.
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -592,9 +617,18 @@ export function SideChatPane({
   };
 
   return (
-    <ConversationScopeContext.Provider value={childId}>
+    <SideChatScopes childId={childId}>
       {/* Keys pressed in here belong to the side chat, not the parent's question. */}
-      <div className="side-chat-backdrop flex h-full min-h-0 flex-col" data-side-chat-pane="">
+      {/* Focusable, so a click in a side chat's transcript keeps the keyboard in it. */}
+      <div
+        ref={paneRef}
+        tabIndex={fullSession ? undefined : -1}
+        className={cn(
+          "side-chat-backdrop flex h-full min-h-0 flex-col",
+          !fullSession && "outline-none",
+        )}
+        data-side-chat-pane=""
+      >
         {replaceDraftDialog}
         <div
           ref={transcriptRef}
@@ -712,6 +746,7 @@ export function SideChatPane({
               </p>
             ) : (
               <SideChatComposer
+                paneRef={paneRef}
                 fullSession={fullSession}
                 childId={childId}
                 harness={sessionHarness}
@@ -732,7 +767,21 @@ export function SideChatPane({
           </div>
         )}
       </div>
-    </ConversationScopeContext.Provider>
+    </SideChatScopes>
+  );
+}
+
+/**
+ * The side chat's own context ring, shown only when its usage differs from the
+ * main chat's ring beside it (a fresh fork shares the parent's context).
+ */
+function SideChatContextRing({ childId }: { childId: string }) {
+  const { contextWindow, tokensUsed } = useConversationEntryState(childId);
+  const mainUsedPercent = useChatStore((s) => contextUsedPercent(s.contextWindow, s.tokensUsed));
+  const usedPercent = contextUsedPercent(contextWindow, tokensUsed);
+  if (usedPercent === null || usedPercent === mainUsedPercent) return null;
+  return (
+    <ComposerContextRing contextWindow={contextWindow} tokensUsed={tokensUsed} className="mx-1" />
   );
 }
 
@@ -869,6 +918,7 @@ function SideChatCommandsPublisher({
  * The draft is kept if creation fails.
  */
 function SideChatComposer({
+  paneRef,
   fullSession,
   childId,
   harness,
@@ -885,6 +935,8 @@ function SideChatComposer({
   onSend,
   gridComposer,
 }: {
+  /** The side chat around this composer: typing there after a click comes here. */
+  paneRef: RefObject<HTMLElement | null>;
   fullSession: boolean;
   childId: string;
   harness: string | null | undefined;
@@ -933,8 +985,7 @@ function SideChatComposer({
     () => allQueuedMessages.filter((message) => message.conversationId === childId),
     [allQueuedMessages, childId],
   );
-  // Grid cells queue like the full-screen composer; other full sessions wait for the turn to end.
-  const queues = !pending && (!fullSession || gridCell);
+  const queues = !pending;
   useEffect(() => {
     if (queues && queuedMessages.length > 0 && !settingsSaving) maybeFlushQueuedHead(childId);
   }, [queues, queuedMessages, busy, agentId, childId, maybeFlushQueuedHead, settingsSaving]);
@@ -1120,6 +1171,11 @@ function SideChatComposer({
   }, [autoSend, agentId, send, childId, clearSideChatDraft, refreshLabels, settingsSaving]);
 
   const ready = (pending ? !starting : agentId !== null) && !settingsSaving;
+  // A full session (a grid cell, a project or workflow panel) keeps its own keyboard handling.
+  useTypeToComposer(() => tailTextareaRef.current?.focus(), paneRef, {
+    enabled: ready && !fullSession,
+    whenNothingFocused: false,
+  });
   // A tab opened from a "+" is ready to type without a click. A live fork's
   // input stays disabled until the child's agent binding arrives, so wait for it.
   const autoFocus = composer?.autoFocus === true;
@@ -1161,11 +1217,7 @@ function SideChatComposer({
     ...quotes.map((replyQuote) => replyQuote.before),
   ]);
   const sendContext: ComposerSendContext = {
-    mentions: composerInlineMentions(
-      sharedTags?.files ?? [],
-      sharedTags?.sessions ?? [],
-      harness ?? null,
-    ),
+    mentions: composerInlineMentions(sharedTags ?? { files: [], sessions: [] }, harness ?? null),
     reviewComments,
   };
   const addFiles = (incoming: File[]) => {
@@ -1340,8 +1392,8 @@ function SideChatComposer({
     sendContext: { ...sendContext, quotes },
   });
   usePublishComposerCommands(childId, menuCommandNames, nativeShell);
-  // Like the main composer, a draft turns Interrupt into Send; a grid cell queues its draft.
-  const showInterrupt = !pending && busy && ((fullSession && !gridCell) || !canSend);
+  // Like the main composer, a draft turns Interrupt into Send.
+  const showInterrupt = !pending && busy && !canSend;
 
   const interruptSideChat = () => {
     if (interrupting || !interruptReady) return;
@@ -1351,7 +1403,7 @@ function SideChatComposer({
       .finally(() => setInterrupting(false));
   };
 
-  const submit = () => {
+  const submit = ({ queue = false }: ComposerSendOptions = {}) => {
     if (settingsSavePending()) return;
     const trimmed = outgoingText;
     const refused = () => {
@@ -1365,8 +1417,7 @@ function SideChatComposer({
       void onStart(serializeReplyDraft({ quotes, text: trimmed }));
       return;
     }
-    // A grid cell queues or steers its send while the session works; other full sessions wait.
-    if ((busy && fullSession && !gridCell) || !canSend || agentId === null || refused()) return;
+    if (!canSend || agentId === null || refused()) return;
     // On in-process harnesses /help and skills resolve locally; native TUIs
     // (claude-native, codex-native) read the text themselves, and a quote, attachment,
     // tag or review comment is always an ordinary message.
@@ -1419,7 +1470,7 @@ function SideChatComposer({
         child.status,
         child.sessionStatus,
         useChatStore.getState().queuedMessages,
-        readAlwaysSteer(),
+        readAlwaysSteer() && !queue,
         // A codex /side command posts now even mid-turn, as the full-screen composer does.
         gridCell && usesNativeSideChatFork(harness) && isSideChatCommand(message.trim()),
         holdsInitialDraft(child),
@@ -1433,6 +1484,7 @@ function SideChatComposer({
         outgoing,
         gridCell ? composed.replyDraft : snapshotReplyDraft({ quotes, text: trimmed }),
         childId,
+        { drainInStore: true },
       );
       return;
     }
@@ -1448,11 +1500,16 @@ function SideChatComposer({
   };
 
   const handleKeyDown = (event: ComposerKeyboardEvent, intent: ComposerKeyIntent) => {
-    // Mod+Enter submits any draft, then steers the whole queue into the running turn.
+    // Mod+Enter inverts Always steer mid-turn: with it on, the draft waits in the queue
+    // for the turn to end; otherwise it submits any draft, then steers the whole queue.
     if (queues && intent.shouldSteerAllFromKeyboard) {
       event.preventDefault();
       // An open "@" menu keeps its draft unsent, so the queue waits with it.
       if (settingsSavePending() || mentionMenuOpen) return;
+      if (canSend && busy && readAlwaysSteer()) {
+        submit({ queue: true });
+        return;
+      }
       submit();
       steerAllQueuedMessages(childId);
       return;
@@ -1676,6 +1733,7 @@ function SideChatComposer({
           ),
           trailing: (
             <>
+              {!fullSession && !pending && <SideChatContextRing childId={childId} />}
               {!fullSession && settingsSession?.id && (
                 <SideChatSettings
                   key={childId}
@@ -1727,7 +1785,7 @@ function SideChatComposer({
                 interrupt={showInterrupt}
                 busy={showInterrupt && interrupting}
                 disabled={showInterrupt ? interrupting || !interruptReady : !canSend || !ready}
-                onClick={showInterrupt ? interruptSideChat : submit}
+                onClick={showInterrupt ? interruptSideChat : () => submit()}
                 data-testid={showInterrupt ? "side-chat-interrupt" : "side-chat-send"}
               />
             </>
