@@ -7,9 +7,10 @@ marks it ready through the host, and the list's Link a PR button and ⌘K open t
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
 purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
-whose name it copies, and a conversation comment's time links to the comment. A PR opened
-from the list shows full width, and the list shows beside it only once shown in that tab,
-which keeps it. A PR link in the chat opens a menu that shows the
+whose name it copies, a conversation comment's time links to the comment, and its Activity's Add
+a comment opens the pinned comment box. A PR opened from the list shows full width, and the list
+shows beside it only once shown in that tab, which keeps it. A PR link in the chat opens a menu
+that shows the
 PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
 rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
@@ -564,6 +565,37 @@ def test_a_conversation_comments_time_links_to_the_comment(
         with page.expect_popup() as popup:
             link.click()
         assert popup.value.url == _COMMENT_URL
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_activity_add_a_comment_opens_the_pinned_comment_box(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """Activity opens with Add a comment, which opens the page's one comment box, pinned below."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        activity = overview.get_by_role("region", name="Activity")
+        expect(activity).to_be_visible(timeout=60_000)
+        add_comment = activity.get_by_role("button", name="Add a comment")
+        expect(add_comment).to_be_enabled()
+        expect(overview.get_by_role("button", name="Add a comment…")).to_have_count(1)
+        activity.scroll_into_view_if_needed()
+        page.screenshot(path=str(tmp_path / f"activity-add-comment-{color_scheme}.png"))
+
+        add_comment.click()
+        box = overview.get_by_role("textbox", name="New PR comment")
+        expect(box).to_have_count(1)
+        expect(box).to_be_focused()
+        expect(box).to_be_in_viewport()
+        # The page keeps one comment box: the pinned one opened, not one inside Activity.
+        expect(activity.get_by_role("textbox", name="New PR comment")).to_have_count(0)
+        page.keyboard.type("Ship it once CI passes")
+        expect(box).to_have_value("Ship it once CI passes")
+        page.screenshot(path=str(tmp_path / f"activity-add-comment-open-{color_scheme}.png"))
         _assert_no_gh_call_failed(session.gh_binary)
 
 
