@@ -96,6 +96,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
 from omnigent.stores.project_store.sqlalchemy_store import (
+    _CONFIG_MAX_SERIALIZED_LEN,
     decode_config,
     encode_config,
     project_entity,
@@ -625,6 +626,7 @@ class SqlAlchemyFactorySettingsStore:
         actor_level: int | None = None,
         expected_session_id: str | None = None,
         archive_authorized: bool = False,
+        skip_if_full: bool = False,
     ) -> Project | None:
         """Grant or revoke automatic starts under the project's lock.
 
@@ -634,6 +636,7 @@ class SqlAlchemyFactorySettingsStore:
         only while the expected active binding still matches. Managers never grant
         automatic starts.
         A stale revocation returns the current project without changing its config.
+        An optional grant may leave the config unchanged when it would exceed capacity.
         """
         parsed, identity = parse_id(project_id), identity_key(identity_id)
         if parsed is None:
@@ -704,6 +707,12 @@ class SqlAlchemyFactorySettingsStore:
                 raise _invalid(f"At most {IDENTITY_MAX_COUNT + 1} roles may start automatically")
             settings[AUTO_START_ROLES_SETTING] = sorted(grants)
             config[FACTORY_CONFIG_KEY] = settings
+            if (
+                allowed
+                and skip_if_full
+                and len(json.dumps(config, separators=(",", ":"))) > _CONFIG_MAX_SERIALIZED_LEN
+            ):
+                return project_entity(row)
             encoded = encode_config(config)
             if encoded != row.config:
                 row.config = encoded

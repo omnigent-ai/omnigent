@@ -423,24 +423,27 @@ async def _start_identity_session(
         else None
     )
     if not automatic and (started_by or caller.user_id) == project.user_id:
-        try:
-            authorized = await asyncio.to_thread(
-                factory.settings.set_role_auto_start,
-                project.id,
-                snapshot.id,
-                actor_user_id=caller.user_id,
-                actor_level=caller.level,
-                source_session_id=caller.source_session_id,
-                allowed=True,
-            )
-        except OmnigentError as exc:
-            if joined is None or exc.code != ErrorCode.INVALID_INPUT:
-                raise
-        else:
-            if authorized is None:
-                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-            project = authorized
+        authorized = await asyncio.to_thread(
+            factory.settings.set_role_auto_start,
+            project.id,
+            snapshot.id,
+            actor_user_id=caller.user_id,
+            actor_level=caller.level,
+            source_session_id=caller.source_session_id,
+            allowed=True,
+            skip_if_full=True,
+        )
+        if authorized is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        project = authorized
+        if snapshot.id in auto_start_roles(factory_settings(project.config)):
             factory.wake_role_sessions(project.id, reset=True, identity_id=snapshot.id)
+        else:
+            _logger.warning(
+                "Automatic recovery was not enabled for role %s in project %s: settings are full",
+                snapshot.id,
+                project.id,
+            )
     if joined is not None:
         await require_starter_access()
         ready = await ready_joined_role(joined)

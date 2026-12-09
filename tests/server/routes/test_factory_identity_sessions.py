@@ -4716,6 +4716,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "deferred-http-joiner",
         "public-start-metadata",
         "live-config-full",
+        "fresh-config-full",
         "crash-interleaving",
         "archive-labels",
         "host-scan",
@@ -4730,7 +4731,11 @@ async def test_first_run_team_keeps_role_sessions_alive(
     ],
 )
 async def test_factory_role_keepalive_gates(
-    client_for: Any, db_uri: str, gate: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any,
+    db_uri: str,
+    gate: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Real-store gates cover deferred HTTP races, private/shared cleanup and persisted Undo grace.
     client = client_for("factory", authenticated=gate != "local-owner")
@@ -5151,30 +5156,53 @@ async def test_factory_role_keepalive_gates(
                 assert not store.get_conversation(stale.id).archived
                 assert store.get_conversation(stale.id).project_id == destination
             return
-        if gate == "live-config-full":
-            started = await _start(client, pid, _role)
-            assert started.status_code == 200, started.text
-            original = started.json()["session_id"]
+        if gate in {"live-config-full", "fresh-config-full"}:
+            original = None
+            if gate == "live-config-full":
+                started = await _start(client, pid, _role)
+                assert started.status_code == 200, started.text
+                original = started.json()["session_id"]
+            factory.settings.set_role_auto_start(
+                pid, _role, actor_user_id=ALICE, allowed=False, expected_session_id=original
+            )
             config = factory.project(pid).config
-            config["factory"].pop("auto_start_roles")
             config["padding"] = ""
             encoded = encode_config(config)
             assert encoded is not None
             config["padding"] = "x" * (65_536 - len(encoded))
             assert len(encode_config(config) or "") == 65_536
-            with get_or_create_engine(db_uri).begin() as connection:
-                connection.execute(
-                    sa.update(SqlProject)
-                    .where(SqlProject.workspace_id == current_workspace_id(), SqlProject.id == pid)
-                    .values(config=encode_config(config))
-                )
+            patched = await client.patch(
+                f"/v1/projects/{pid}", headers=HEADERS, json={"config": config}
+            )
+            assert patched.status_code == 200, patched.text
             saved = factory.project(pid).config
-            resumed = await _start(client, pid, _role)
+            with caplog.at_level("WARNING", logger="omnigent.factory.identity_sessions"):
+                resumed = await _start(client, pid, _role)
             assert resumed.status_code == 200, resumed.text
-            assert resumed.json()["session_id"] == original
-            assert resumed.json()["created"] is False
+            session_id = resumed.json()["session_id"]
+            assert resumed.json()["created"] is (original is None)
+            if original is not None:
+                assert session_id == original
             assert factory.project(pid).config == saved
-            assert not factory.conversation_store.get_conversation(original).archived
+            assert _role not in saved["factory"]["auto_start_roles"]
+            assert not factory.conversation_store.get_conversation(session_id).archived
+            assert (
+                sum(
+                    "Automatic recovery was not enabled" in record.message
+                    for record in caplog.records
+                )
+                == 1
+            )
+            with pytest.raises(OmnigentError) as invalid:
+                factory.settings.set_role_auto_start(
+                    pid,
+                    _role,
+                    actor_user_id=ALICE,
+                    allowed=True,
+                    expected_session_id="invalid",
+                    skip_if_full=True,
+                )
+            assert invalid.value.code == ErrorCode.INVALID_INPUT
             return
         if gate == "public-start-metadata":
             started = await _start(client, pid, _role)
