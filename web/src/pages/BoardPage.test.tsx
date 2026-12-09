@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { BoardPage } from "./BoardPage";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -118,6 +118,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   resetReadStateForTests();
+  conversationsHook.clearSessionTombstones();
   localStorage.clear();
 });
 
@@ -175,7 +176,7 @@ describe("BoardPage", () => {
     await waitFor(() =>
       expect(patchBodies()).toEqual([
         {
-          url: "/v1/sessions/conv_review",
+          url: "/v1/sessions/conv_review?include_usage=false",
           body: { labels: { [BOARD_ACCEPTED_LABEL_KEY]: "rev_review" } },
         },
       ]),
@@ -192,7 +193,10 @@ describe("BoardPage", () => {
 
     await waitFor(() =>
       expect(patchBodies()).toEqual([
-        { url: "/v1/sessions/conv_review", body: { labels: { [BOARD_ACCEPTED_LABEL_KEY]: "" } } },
+        {
+          url: "/v1/sessions/conv_review?include_usage=false",
+          body: { labels: { [BOARD_ACCEPTED_LABEL_KEY]: "" } },
+        },
       ]),
     );
   });
@@ -206,16 +210,39 @@ describe("BoardPage", () => {
           })
         : new Response(JSON.stringify({ object: "list", data: [], has_more: false })),
     );
-    mockRows([conversation(), conversation({ id: "conv_other", title: "Other" })]);
+    // Serve the list from the query cache, so the optimistic write moves the card.
+    const listed = [conversation(), conversation({ id: "conv_other", title: "Other" })];
+    vi.mocked(conversationsHook.useConversations).mockImplementation(() => {
+      const { data } = useQuery({
+        queryKey: ["conversations", "", false],
+        queryFn: () => new Promise<never>(() => {}),
+        initialData: {
+          pages: [{ data: listed, first_id: null, last_id: null, has_more: false }],
+          pageParams: [undefined],
+        },
+        staleTime: Infinity,
+      });
+      return conversationsStub(data.pages[0].data);
+    });
     renderPage();
 
-    const accept = column("needs_review").getByRole("button", { name: "Accept Review me" });
-    fireEvent.click(accept);
+    fireEvent.click(column("needs_review").getByRole("button", { name: "Accept Review me" }));
 
-    await waitFor(() => expect(accept).toBeDisabled());
+    // The card remounts in Done, and its Reopen waits for the Accept to settle.
+    const reopen = await waitFor(() =>
+      column("done").getByRole("button", { name: "Reopen Review me" }),
+    );
+    expect(reopen).toBeDisabled();
     expect(column("needs_review").getByRole("button", { name: "Accept Other" })).toBeEnabled();
-    respond(new Response(JSON.stringify(conversation()), { status: 200 }));
-    await waitFor(() => expect(accept).toBeEnabled());
+    respond(
+      new Response(
+        JSON.stringify(conversation({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101:a" } })),
+        { status: 200 },
+      ),
+    );
+    await waitFor(() =>
+      expect(column("done").getByRole("button", { name: "Reopen Review me" })).toBeEnabled(),
+    );
   });
 
   it("shows an accepted failed turn in Done without the failure icon", () => {

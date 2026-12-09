@@ -29,13 +29,17 @@ export async function setSessionBoardAccepted(
   id: string,
   reviewedRevision: string | null,
 ): Promise<Conversation> {
-  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      labels: { [BOARD_ACCEPTED_LABEL_KEY]: reviewedRevision ?? "" },
-    }),
-  });
+  // Only the stored label is read back, so skip the usage roll-up.
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(id)}?include_usage=false`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        labels: { [BOARD_ACCEPTED_LABEL_KEY]: reviewedRevision ?? "" },
+      }),
+    },
+  );
   if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Conversation;
 }

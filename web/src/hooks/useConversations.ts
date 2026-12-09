@@ -576,13 +576,9 @@ export function withMoveTombstone<
 
 // ── Label-write tombstones ────────────────────────────────────────────
 //
-// A label PATCH reaches `GET /v1/sessions` only after the async reindex, so a
-// list fetch while it is in flight, or soon after it lands, would repaint the
-// old value. The latest write of each session's label keeps its value on rows
-// that still show the label it replaced, at the session state it was made
-// against. Any other label value, or newer activity, is left alone; labels whose
-// server writes never repeat a value (the Board's) are thus safe from a later
-// write in another tab that a lagging read could otherwise look like.
+// A label PATCH reaches `GET /v1/sessions` only after the async reindex. Until
+// then, the latest write of each session's label overrides rows that still show
+// the value it replaced at the state it was made against; nothing else changes.
 export interface LabelWriteTombstone {
   key: string;
   /** The label the write replaces; only rows still showing it are overridden. */
@@ -663,19 +659,20 @@ export function withLabelWrite<
         ? row.board_revision === entry.boardRevision
         : row.updated_at === entry.updatedAt;
     if (streamed && entry.landed) {
-      // Frames come from the database in order. A frame showing the replaced
-      // value was read before the write committed; any other value is the
-      // latest write, which lagging list reads then show in its place.
+      // Frames come from the database in order. Any value but the replaced one
+      // is the latest write, which lagging list reads then show in its place.
       const streamedValue = labels[entry.key];
-      // A frame without the label carries no write of it.
       if (streamedValue !== undefined && streamedValue !== entry.before) {
         entry.value = streamedValue;
         entry.confirmed = true;
-      } else if (entry.confirmed) {
+        continue;
+      }
+      if (entry.confirmed) {
         // A server that reuses values reopened it to the replaced one.
         unmarkLabelWrite(row.id, entry);
+        continue;
       }
-      continue;
+      // Otherwise the frame was read before the write committed: keep the write.
     }
     if (!sameState) continue;
     if (labels[entry.key] !== entry.before || entry.before === entry.value) continue;

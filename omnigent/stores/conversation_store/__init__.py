@@ -830,6 +830,24 @@ class ConversationStore(ABC):
         """
         return self.get_conversation(conversation_id) is not None
 
+    # Off until the server wires its session_board gate, so activity writes skip
+    # Board work wherever the Board is off.
+    _board_acceptance_gate: Callable[[], bool] | None = None
+
+    def set_board_acceptance_gate(self, gate: Callable[[], bool]) -> None:
+        """
+        Read ``gate`` on each activity write to decide whether it reopens Board work.
+
+        :param gate: Whether the web Board may be on, read live; e.g. the
+            server's ``session_board`` feature.
+        """
+        self._board_acceptance_gate = gate
+
+    def board_acceptance_enabled(self) -> bool:
+        """Whether activity writes currently reopen accepted Board work."""
+        gate = self._board_acceptance_gate
+        return gate is not None and gate()
+
     def on_delete(
         self, callback: Callable[[Sequence[DeletedConversation]], None]
     ) -> Callable[[], None]:

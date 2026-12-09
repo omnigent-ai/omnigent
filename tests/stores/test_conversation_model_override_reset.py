@@ -17,7 +17,6 @@ from sqlalchemy.sql.dml import Update
 from omnigent.db import current_query_name
 from omnigent.db.db_models import (
     SqlConversation,
-    SqlConversationLabel,
     SqlConversationMetadata,
     current_workspace_id,
     workspace_scope,
@@ -278,16 +277,13 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
     dialect: Dialect,
 ) -> None:
     original = '{"model_override":"unavailable-model","future_setting":"é"}'
-    statements: list[object] = []
+    statements: list[Update] = []
 
     class _Session:
-        def scalar(self, statement: object) -> str | None:
-            # The session has no Board acceptance to reopen.
-            if SqlConversationLabel.__table__ in statement.get_final_froms():  # type: ignore[attr-defined]
-                return None
+        def scalar(self, _statement: object) -> str:
             return original
 
-        def execute(self, statement: object) -> SimpleNamespace:
+        def execute(self, statement: Update) -> SimpleNamespace:
             statements.append(statement)
             return SimpleNamespace(rowcount=1)
 
@@ -301,9 +297,8 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
 
     assert conversation_store.clear_model_override_if_matches("a" * 32, "unavailable-model")
 
-    # The settings write may also drop a Board acceptance; check the UPDATE.
-    [update_statement] = [s for s in statements if isinstance(s, Update)]
-    compiled = update_statement.compile(dialect=dialect)
+    assert len(statements) == 1
+    compiled = statements[0].compile(dialect=dialect)
     sql = str(compiled)
     assert "conversations.workspace_id = " in sql
     assert "conversations.id = " in sql

@@ -1590,12 +1590,21 @@ async def test_patch_session_pins_and_unpins(
     assert user_key not in conv.labels
 
 
+@pytest.fixture()
+def board_on(app: Any) -> None:
+    """Turn on the session Board, which gates acceptance writes."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_board"})
+
+
 async def _listed_session(client: httpx.AsyncClient, session_id: str) -> dict:
     resp = await client.get("/v1/sessions")
     assert resp.status_code == 200, resp.text
     return next(row for row in resp.json()["data"] if row["id"] == session_id)
 
 
+@pytest.mark.usefixtures("board_on")
 async def test_patch_board_acceptance_stores_a_stamp_and_keeps_activity_time(
     client: httpx.AsyncClient,
     session_id: str,
@@ -1632,31 +1641,19 @@ async def test_patch_board_acceptance_stores_a_stamp_and_keeps_activity_time(
     assert row["board_revision"] == reviewed["board_revision"]
 
     # Reopening stores a stampless value without bumping the activity time either.
-    reopened = []
-    for _ in range(2):
-        resp = await client.patch(
-            f"/v1/sessions/{session_id}",
-            json={"labels": {"omnigent.board.accepted": ""}},
-        )
-        assert resp.status_code == 200, resp.text
-        reopened.append(resp.json()["labels"]["omnigent.board.accepted"])
-    row = await _listed_session(client, session_id)
-    assert row["labels"]["omnigent.board.accepted"] == reopened[-1]
-    assert all(value.startswith(":") for value in reopened)
-    assert row["updated_at"] == reviewed_at
-
-    # No two writes store the same value, so a client can tell a lagging read
-    # of the label it replaced from another tab's later write.
     resp = await client.patch(
         f"/v1/sessions/{session_id}",
-        json={"labels": {"omnigent.board.accepted": reviewed["board_revision"]}},
+        json={"labels": {"omnigent.board.accepted": ""}},
     )
     assert resp.status_code == 200, resp.text
-    reaccepted = resp.json()["labels"]["omnigent.board.accepted"]
-    assert reaccepted.startswith(f"{reviewed_at + 1}:")
-    assert len({accepted, *reopened, reaccepted}) == 4
+    reopened = resp.json()["labels"]["omnigent.board.accepted"]
+    assert reopened.startswith(":")
+    row = await _listed_session(client, session_id)
+    assert row["labels"]["omnigent.board.accepted"] == reopened
+    assert row["updated_at"] == reviewed_at
 
 
+@pytest.mark.usefixtures("board_on")
 async def test_activity_after_board_acceptance_reopens_it(
     client: httpx.AsyncClient,
     session_id: str,
@@ -1708,6 +1705,7 @@ async def test_new_session_starts_without_a_seeded_board_acceptance(
     assert "omnigent.board.accepted" not in created.labels
 
 
+@pytest.mark.usefixtures("board_on")
 async def test_board_acceptance_must_be_its_own_request(
     client: httpx.AsyncClient,
     session_id: str,
@@ -1726,6 +1724,7 @@ async def test_board_acceptance_must_be_its_own_request(
     assert "other" not in row["labels"]
 
 
+@pytest.mark.usefixtures("board_on")
 async def test_board_acceptance_of_a_stale_review_is_refused(
     client: httpx.AsyncClient,
     session_id: str,
@@ -1739,6 +1738,50 @@ async def test_board_acceptance_of_a_stale_review_is_refused(
         json={"labels": {"omnigent.board.accepted": reviewed["board_revision"]}},
     )
     assert resp.status_code == 409, resp.text
+    row = await _listed_session(client, session_id)
+    assert "omnigent.board.accepted" not in row["labels"]
+
+
+def test_activity_reopens_board_work_wherever_the_board_may_be_on(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """Activity writes run outside any viewer's scope, so a per-user rollout whose
+    ambient ``enabled`` reads off must still reopen accepted work."""
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    class PerUserFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return False
+
+    store = SqlAlchemyConversationStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    )
+    assert not store.board_acceptance_enabled()
+    app.state.feature_flags = PerUserFlags()
+    assert store.board_acceptance_enabled()
+
+
+async def test_board_acceptance_is_refused_while_the_board_is_off(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> None:
+    """The default-off Board stores no acceptance, so activity never has one to reopen."""
+    reviewed = await _listed_session(client, session_id)
+    for value in (reviewed["board_revision"], ""):
+        resp = await client.patch(
+            f"/v1/sessions/{session_id}", json={"labels": {"omnigent.board.accepted": value}}
+        )
+        assert resp.status_code == 403, resp.text
     row = await _listed_session(client, session_id)
     assert "omnigent.board.accepted" not in row["labels"]
 

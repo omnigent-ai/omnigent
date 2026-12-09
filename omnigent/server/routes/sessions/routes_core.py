@@ -4731,16 +4731,18 @@ def register_core_routes(
             )
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
         labels_to_set = dict(body.labels or {})
-        # Validated before other writes; stored last, through the store's check.
+        # Stored last, through the store's locked review check.
         board_acceptance = None
         if BOARD_ACCEPTED_LABEL_KEY in labels_to_set:
+            if not request.app.state.feature_flags.enabled(Feature.SESSION_BOARD):
+                raise OmnigentError("The session Board is disabled", code=ErrorCode.FORBIDDEN)
             if body.model_fields_set != {"labels"} or len(labels_to_set) != 1:
                 raise OmnigentError(
                     f"{BOARD_ACCEPTED_LABEL_KEY} must be the only change in its request",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            board_acceptance = await resolve_board_acceptance(
-                conversation_store, session_id, labels_to_set.pop(BOARD_ACCEPTED_LABEL_KEY)
+            board_acceptance = resolve_board_acceptance(
+                labels_to_set.pop(BOARD_ACCEPTED_LABEL_KEY)
             )
         if PROJECT_LABEL_KEY in labels_to_set and (
             not set_project or labels_to_set[PROJECT_LABEL_KEY]

@@ -1126,11 +1126,19 @@ describe("SessionUpdatesProvider label write in flight", () => {
       board_revision: "rev_a",
       labels: { accepted },
     });
+    const key = ["conversations", "", false];
+    client.setQueryData<ConversationsInfiniteData>(key, {
+      pages: [{ data: [at("101")], first_id: "conv_a", last_id: "conv_a", has_more: false }],
+      pageParams: [undefined],
+    });
     markLabelWrite("conv_a", accept);
     renderProvider(client, ["/"]);
+    const labels = () =>
+      client.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data[0].labels;
 
     // A frame read just before the Accept committed, delivered after its response.
-    act(() => frameHandler()({ type: "changed", items: [at("")] }));
+    act(() => frameHandler()({ type: "changed", items: [{ ...at(""), title: "Late" }] }));
+    expect(labels()).toEqual({ accepted: "101" });
     expect(isLatestLabelWrite("conv_a", accept)).toBe(true);
     // A list index that has not caught up with the Accept yet.
     vi.stubGlobal(
@@ -1153,6 +1161,9 @@ describe("SessionUpdatesProvider label write in flight", () => {
     });
     await waitFor(() => expect(result.current.data).toBeDefined());
     expect(result.current.data!.pages[0].data[0].labels).toEqual({ accepted: "101" });
+    // A frame from newer activity is the server's answer, not a stale read.
+    act(() => frameHandler()({ type: "changed", items: [{ ...at(""), board_revision: "rev_b" }] }));
+    expect(labels()).toEqual({ accepted: "" });
   });
 });
 

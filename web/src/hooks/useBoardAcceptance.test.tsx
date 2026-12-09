@@ -110,7 +110,10 @@ function deferredResponses(listed: Conversation[] = []) {
       return new Response(JSON.stringify(page(...listed)), { status: 200 });
     return new Promise<Response>((resolve) => {
       pending.push(resolve);
-      bySession.set(decodeURIComponent(path.split("/").at(-1)!), resolve);
+      bySession.set(
+        decodeURIComponent(new URL(path, "http://test").pathname.split("/").at(-1)!),
+        resolve,
+      );
     });
   });
   return Object.assign(pending, { to: (id: string) => bySession.get(id)! });
@@ -164,7 +167,7 @@ describe("setSessionBoardAccepted", () => {
     await setSessionBoardAccepted("conv a", null);
 
     const calls = vi.mocked(authenticatedFetch).mock.calls;
-    expect(calls[0][0]).toBe("/v1/sessions/conv%20a");
+    expect(calls[0][0]).toBe("/v1/sessions/conv%20a?include_usage=false");
     expect(calls[0][1]?.method).toBe("PATCH");
     expect(JSON.parse(String(calls[0][1]?.body))).toEqual({
       labels: { [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed" },
@@ -540,8 +543,11 @@ describe("useSetBoardAccepted", () => {
       });
 
       // The superseded Accept reads nothing back; the Reopen still owns the label.
-      const urls = vi.mocked(authenticatedFetch).mock.calls.map(([url]) => String(url));
-      expect(urls.filter((url) => url.startsWith("/v1/sessions/conv_a?"))).toEqual([]);
+      const reads = vi
+        .mocked(authenticatedFetch)
+        .mock.calls.filter(([, init]) => init?.method !== "PATCH")
+        .map(([url]) => String(url));
+      expect(reads.filter((url) => url.startsWith("/v1/sessions/conv_a?"))).toEqual([]);
       for (const key of [LIST_KEY, FOLDER_KEY])
         expect(cachedLabels(client, key)?.[BOARD_ACCEPTED_LABEL_KEY]).toBe("");
     } finally {

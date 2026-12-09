@@ -2325,6 +2325,8 @@ def create_app(
         raise ValueError("plane must be session, project or all")
     from omnigent.planes.guards import CONVERSATION_READS, guard_store
 
+    # The plane guard may hold the store read-only; the Board gate is set on the store itself.
+    writable_conversation_store = conversation_store
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
@@ -3134,6 +3136,13 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
+    # Activity writes reopen accepted Board work only while the Board may be on.
+    writable_conversation_store.set_board_acceptance_gate(
+        lambda: deployment_gate_enabled(
+            lambda: app.state.feature_flags.may_be_enabled(Feature.SESSION_BOARD),
+            "session_board",
+        )
+    )
     if project_access_provider is None:
         # Only consulted under the Factory gate, which also needs a project store.
         project_access_provider = (

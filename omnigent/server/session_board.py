@@ -8,7 +8,10 @@ client can tell a lagging read of a label from a later write. The client sends t
 the session list); the store writes the label only if that revision is still
 current, under the conversation's write lock. Every store write that later
 advances ``updated_at`` reopens the label in its own transaction, so later
-activity reopens the work whatever timestamp its writer sampled.
+activity reopens the work whatever timestamp its writer sampled. Accepting needs
+``session_board`` on for the viewer, and activity reopens only while it may be on
+for anyone. An acceptance left while it was off still reads as reopened once
+``updated_at`` reaches its stamp, except for activity in the accepted second.
 """
 
 from __future__ import annotations
@@ -21,7 +24,6 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.conversation_store import (
     BOARD_ACCEPTED_LABEL_KEY,
     board_acceptance_value,
-    board_revision,
 )
 
 if TYPE_CHECKING:
@@ -58,30 +60,18 @@ def drop_board_acceptance_seed(labels: dict[str, str] | None) -> None:
         labels.pop(BOARD_ACCEPTED_LABEL_KEY, None)
 
 
-async def resolve_board_acceptance(
-    conversation_store: ConversationStore,
-    session_id: str,
-    requested: str,
-) -> BoardAcceptance:
+def resolve_board_acceptance(requested: str) -> BoardAcceptance:
     """
-    Validate a client's acceptance label value before any write.
+    Read a client's acceptance label value as an Accept or a Reopen.
 
-    :param conversation_store: Store used to read the session's current row.
-    :param session_id: Session being accepted, e.g. ``"conv_abc123"``.
+    The review itself is checked only by :func:`write_board_acceptance`, under
+    the session's write lock.
+
     :param requested: The ``board_revision`` the user reviewed, e.g.
         ``"3f2a9c0d81b4e6f7"``, or ``""`` to reopen.
     :returns: The acceptance to write.
-    :raises OmnigentError: 404 for a missing session, 409 when the session
-        changed after the reviewed revision.
     """
-    if requested == "":
-        return BoardAcceptance(reviewed_revision=None)
-    conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    if conversation is None:
-        raise OmnigentError(f"Session {session_id!r} not found", code=ErrorCode.NOT_FOUND)
-    if board_revision(conversation) != requested:
-        raise OmnigentError(_CHANGED_MESSAGE, code=ErrorCode.CONFLICT)
-    return BoardAcceptance(reviewed_revision=requested)
+    return BoardAcceptance(reviewed_revision=requested or None)
 
 
 async def write_board_acceptance(
@@ -95,7 +85,9 @@ async def write_board_acceptance(
     :param conversation_store: Store to write through.
     :param session_id: Session being accepted or reopened.
     :param acceptance: The value from :func:`resolve_board_acceptance`.
-    :raises OmnigentError: 409 when the session changed after validation.
+    :raises OmnigentError: 409 when the session changed after the reviewed
+        revision, or is gone; the PATCH route has already answered 404 for a
+        missing session.
     """
     if acceptance.reviewed_revision is None:
         await asyncio.to_thread(

@@ -750,7 +750,7 @@ def _dialect_upsert_labels(
     session.execute(stmt)
 
 
-def _drop_board_acceptance(session: Session, conversation_id: str) -> None:
+def _reopen_board_acceptance(session: Session, conversation_id: str) -> None:
     """
     Reopen web Board work the user accepted, inside an activity write.
 
@@ -4287,7 +4287,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if conv_row is not None and has_new_conversation_activity:
                 conv_row.updated_at = now
-                _drop_board_acceptance(session, conversation_id)
+                self._drop_board_acceptance(session, conversation_id)
 
             # Allocate item positions from the conversation's maintained
             # next_position counter instead of running a MAX(position) aggregate
@@ -4567,6 +4567,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
             return [row[0] for row in ap_sess.execute(stmt).all()]
 
+    def _drop_board_acceptance(self, session: Session, conversation_id: str) -> None:
+        """Reopen accepted Board work in an activity write, while the Board may be on."""
+        if self.board_acceptance_enabled():
+            _reopen_board_acceptance(session, conversation_id)
+
     def accept_board_review(self, conversation_id: str, reviewed_revision: str) -> str | None:
         """
         Store a web Board acceptance unless the session changed since review.
@@ -4574,7 +4579,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         Re-checks the reviewed :func:`board_revision` and writes the label under
         the conversation's write lock, so it serializes with activity writers:
         one that commits afterwards reopens it (see
-        :func:`_drop_board_acceptance`).
+        :meth:`_drop_board_acceptance`).
 
         :param conversation_id: The session being accepted, e.g. ``"conv_abc123"``.
         :param reviewed_revision: The :func:`board_revision` the user reviewed.
@@ -5720,7 +5725,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     row.archived = archived
                     ap_changed = True
             if ap_changed or label_updates:
-                _drop_board_acceptance(ap_sess, conversation_id)
+                self._drop_board_acceptance(ap_sess, conversation_id)
             if label_updates:
                 if label_updates.get("omnigent.closed") == "true":
                     recovery = _read_session_recovery(ap_sess, conversation_id)
@@ -5958,7 +5963,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if changed:
                 row.session_overrides = _encode_session_overrides(overrides)
                 row.updated_at = now_epoch()
-                _drop_board_acceptance(session, conversation_id)
+                self._drop_board_acceptance(session, conversation_id)
 
         run_write_transaction(
             self._conv_session_immediate, "restore_session_settings_if_matches", restore
@@ -6004,7 +6009,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if result.rowcount != 1:
                 return False
-            _drop_board_acceptance(session, conversation_id)
+            self._drop_board_acceptance(session, conversation_id)
             return True
 
     def rename_conversation_if_title_matches(
@@ -6034,7 +6039,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if result.rowcount != 1:
                 return False
-            _drop_board_acceptance(session, conversation_id)
+            self._drop_board_acceptance(session, conversation_id)
             return True
 
         if not run_write_transaction(
@@ -7228,7 +7233,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             if changed:
                 ap_row.updated_at = updated_at
-                _drop_board_acceptance(ap_sess, conversation_id)
+                self._drop_board_acceptance(ap_sess, conversation_id)
             labels = _fetch_labels(ap_sess, conversation_id)
             return ap_row, labels
 
