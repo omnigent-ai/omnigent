@@ -164,7 +164,9 @@ class _FakeProcess:
         self.stdout = _FakePipe()
         self.stderr = _FakePipe()
         self.returncode: int | None = None
-        self.pid = 12345
+        # Above Linux's PID_MAX_LIMIT (2**22), so the real terminate_tree that
+        # session cleanup reaches can never signal a live process.
+        self.pid = 2**22 + 1
 
     def terminate(self) -> None:
         self.returncode = 0
