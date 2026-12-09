@@ -149,31 +149,38 @@ describe("the header's account", () => {
   });
 
   it("is a plain label where there is nothing to switch to, or the host can't switch it", () => {
-    const { unmount } = renderTrigger(
-      account({ accounts: [{ login: "octo", active: true, state: "success", host: null }] }),
-    );
-    expect(screen.queryByRole("button")).toBeNull();
-    expect(screen.getByLabelText("Changes as @octo")).toHaveTextContent("@octo");
-    unmount();
-    served.methods = new Set();
-    renderTrigger(account());
-    expect(screen.queryByRole("button")).toBeNull();
-  });
-
-  it("says why there's no switch when the host offers only one account", () => {
-    const only = [{ login: "octo", active: true, state: "success", host: "github.com" }];
-    const { unmount } = renderTrigger(account({ accounts: only }));
-    const label = screen.getByLabelText("Changes as @octo");
+    const only = [{ login: "octo", active: true, state: "success", host: null }];
     const why = "The only GitHub account this session's host offers";
-    expect(label).toHaveAttribute("title", `Changes as @octo. ${why}`);
-    expect(label).toHaveAccessibleDescription(why);
-    unmount();
+    const label = () => screen.getByLabelText("Changes as @octo");
+    // Where the host could switch but offers just the account shown, the label says so.
+    let rendered = renderTrigger(account({ accounts: only }));
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(label()).toHaveTextContent("@octo");
+    expect(label()).toHaveAttribute("title", `Changes as @octo. ${why}`);
+    expect(label()).toHaveAccessibleDescription(why);
+    rendered.unmount();
 
-    // Where the host can't switch at all, there's no other account to explain.
+    // Elsewhere there's no other account to explain: a host that can't switch, or whose
+    // one account isn't the one shown.
+    const cantSwitch = account({ accounts: only });
+    cantSwitch.info = { ...cantSwitch.info, capabilities: { account_switching: false } as never };
+    for (const unexplained of [
+      cantSwitch,
+      account({ accounts: [{ login: "octo-work", active: false, state: "success", host: null }] }),
+    ]) {
+      rendered = renderTrigger(unexplained);
+      expect(screen.queryByRole("button")).toBeNull();
+      expect(label()).toHaveAttribute("title", "Changes as @octo");
+      expect(label()).not.toHaveAttribute("aria-description");
+      rendered.unmount();
+    }
     served.methods = new Set();
-    renderTrigger(account({ accounts: only }));
-    expect(screen.getByLabelText("Changes as @octo")).toHaveAttribute("title", "Changes as @octo");
-    expect(screen.getByLabelText("Changes as @octo")).not.toHaveAttribute("aria-description");
+    for (const unserved of [account(), account({ accounts: only })]) {
+      rendered = renderTrigger(unserved);
+      expect(screen.queryByRole("button")).toBeNull();
+      expect(label()).not.toHaveAttribute("aria-description");
+      rendered.unmount();
+    }
   });
 
   it("names a managed user's login and offers to switch to the host's other account", async () => {
