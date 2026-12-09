@@ -264,7 +264,6 @@ export function TicketCard({
           <span
             className={cn(
               "line-clamp-2 font-medium leading-snug break-words",
-              unread && "font-semibold",
               cancelled && "line-through decoration-muted-foreground/60",
             )}
           >
@@ -312,10 +311,10 @@ export function TicketCard({
             <span
               data-testid="factory-card-comments"
               data-unread={unread || undefined}
-              // New activity shows on the comment count, in the highlight color.
+              // New activity shows only on the comment count, in the theme's accent.
               className={cn(
                 "flex shrink-0 items-center gap-1 tabular-nums",
-                unread && "font-medium text-primary",
+                unread && "font-semibold text-brand-accent",
               )}
               title={ticket.comment_count > 0 ? commentLabel : undefined}
             >
@@ -325,12 +324,12 @@ export function TicketCard({
                   {unread && (
                     <span
                       aria-hidden
-                      className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-primary ring-1 ring-card-solid"
+                      className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-brand-accent ring-2 ring-card-solid"
                     />
                   )}
                 </span>
               ) : (
-                unread && <span aria-hidden className="size-1.5 rounded-full bg-primary" />
+                unread && <span aria-hidden className="size-1.5 rounded-full bg-brand-accent" />
               )}
               {ticket.comment_count > 0 &&
                 (desktopPresentation ? (

@@ -3579,7 +3579,9 @@ describe("Factory ticket board levels", () => {
     expect(unreadCard).toHaveTextContent("Unread");
     // New activity shows on the comment count, in the highlight color with a dot.
     expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveAttribute("data-unread");
-    expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveClass("text-primary");
+    expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveClass(
+      "text-brand-accent",
+    );
     const panel = await openTicketCard();
     expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
     // A Viewer sees the ticket's pull requests and their live state too.
@@ -3613,7 +3615,7 @@ describe("Factory ticket board levels", () => {
       within(lane).getByRole("link", { name: /Fix the login redirect/ }),
     ).getByTestId("factory-card-comments");
     expect(readComments).not.toHaveAttribute("data-unread");
-    expect(readComments).not.toHaveClass("text-primary");
+    expect(readComments).not.toHaveClass("text-brand-accent");
   });
 
   it("shows a pull request an agent links while the ticket is open", async () => {
@@ -9300,7 +9302,11 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   expect(board.queryByText(/Linked session running|Possibly stalled/)).toBeNull();
   expect(card("Hidden").getByText("500+ agents")).toBeVisible();
   expect(card("Hidden").queryByText("Builder")).toBeNull();
-  expect(card("Running").getByText(/Last recorded session update:/)).toBeInTheDocument();
+  // Only the corner mark reads a working session; the agents' text keeps the rest.
+  expect(card("Running").queryByText(/Builder: running/)).toBeNull();
+  expect(
+    card("Idle").getByText(/Builder: idle\. Last recorded session update:/),
+  ).toBeInTheDocument();
   expect(card("Older server").queryByTestId("factory-card-status")).toBeNull();
   const lists = () =>
     recorded.filter(({ path }) => path.split("?")[0] === `/v1/projects/${PROJECT_ID}/tickets`)

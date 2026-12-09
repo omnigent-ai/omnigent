@@ -336,6 +336,8 @@ export function TicketCardAgents({
         {named.length > 0 && `${count}. `}
         {agents?.map((agent) => {
           if (agent.state === "unknown") return "Session activity unknown. ";
+          // The corner mark already names each working session and its last update.
+          if (agent.state === "running" && !stale) return "";
           const state =
             stale && agent.state === "running" ? "Session activity unknown" : agent.state;
           return `${sessionName(agent) ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
