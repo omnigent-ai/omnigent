@@ -9,6 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { hitTestScript } = require("./designToolsPage.mjs");
 const {
+  PARENT_REPLY_MAX,
   REACT_REPLY_MAX,
   asReactTarget,
   elementRectScript,
@@ -649,7 +650,9 @@ function createDesignTools({
       case "reactParent": {
         const target = asReactTarget({ key: args.key });
         if (!target) return invalid();
-        return ifOpen(await reactAnswer(reactParent(target.key, reactWorlds(webContents))));
+        return ifOpen(
+          await reactAnswer(reactParent(target.key, reactWorlds(webContents)), PARENT_REPLY_MAX),
+        );
       }
       case "elementRect": {
         const target = asReactTarget({ key: args.key });

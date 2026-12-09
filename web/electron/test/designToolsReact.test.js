@@ -195,6 +195,18 @@ describe("design tools: React, in the page's own world", () => {
     assert.deepEqual(crossed, ["null", "null"], "the page's script answered null itself");
   });
 
+  it("passes on a parent pick whose React part is near the cap, with its DOM hit beside it", async () => {
+    const near = BRIDGE.replace(
+      'components: [el.id === "app" ? "App" : "Heading"]',
+      'components: ["x".repeat(65400)]',
+    );
+    const t = reactPage({ reactBridge: () => near });
+    const key = await keyOfHeading(t);
+    const answer = (await t.ask("reactParent", { key })).result;
+    assert.ok(answer.length > 64 * 1024, "the whole reply is over the React cap");
+    assert.equal(JSON.parse(answer).element.tag, "main");
+  });
+
   it("scans nothing to clean up after a parent pick with nothing further out", async () => {
     const t = reactPage();
     const key = await keyOfHeading(t);

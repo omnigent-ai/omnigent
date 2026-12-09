@@ -17,6 +17,7 @@ import {
   canPickEnclosingComponent,
   isSteppingOut,
   pickElement,
+  PARENT_REPLY_MAX,
   pickEnclosingComponent,
   REACT_REPLY_MAX,
   SENDING,
@@ -293,6 +294,19 @@ describe("Annotate on a React page", () => {
     expect(isSteppingOut(session())).toBe(false);
   });
 
+  it("takes a step-out reply whose React part is near the cap, with the DOM hit beside it", async () => {
+    const near = { ...CART, components: ["x".repeat(REACT_REPLY_MAX - 1000)] };
+    unregister = withReact({
+      react: async () => JSON.stringify(BUTTON),
+      reactParent: async () => JSON.stringify({ ...CART_HIT, react: near }),
+    });
+    openTool(TAB, "annotate");
+    replies.push(JSON.stringify(HIT));
+    await pickElement(session(), 2, 3);
+    await expect(pickEnclosingComponent(session())).resolves.toBe(true);
+    expect(tabTools(TAB).picked).toMatchObject({ key: "e9" });
+  });
+
   it("keeps the pick when the step-out reply names no element key", async () => {
     const { key: _key, ...keyless } = CART_HIT;
     unregister = withReact({
@@ -324,7 +338,7 @@ describe("Annotate on a React page", () => {
   it("keeps the pick when the page's step-out reply is oversized", async () => {
     unregister = withReact({
       react: async () => JSON.stringify(BUTTON),
-      reactParent: async () => JSON.stringify({ ...CART_HIT, pad: "x".repeat(REACT_REPLY_MAX) }),
+      reactParent: async () => JSON.stringify({ ...CART_HIT, pad: "x".repeat(PARENT_REPLY_MAX) }),
     });
     openTool(TAB, "annotate");
     replies.push(JSON.stringify(HIT));

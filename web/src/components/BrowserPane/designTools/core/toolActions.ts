@@ -69,6 +69,8 @@ async function pageOf(session: ToolSession): Promise<DesignPage | null> {
 
 /** The longest React reply read (a real one is a few KB, page details included). */
 export const REACT_REPLY_MAX = 64 * 1024;
+/** A step-out reply: React's part (up to the cap) beside the page's DOM description of it. */
+export const PARENT_REPLY_MAX = REACT_REPLY_MAX + 8 * 1024;
 
 /**
  * What the page's React says about `target`, asked of the page directly rather than through
@@ -176,7 +178,7 @@ export async function pickEnclosingComponent(session: ToolSession): Promise<bool
     const page = await pageOf(session);
     if (!page?.reactParent || !samePick(session.state().picked, current)) return false;
     const raw = await page.reactParent(current.key);
-    if (raw.length > REACT_REPLY_MAX) return false;
+    if (raw.length > PARENT_REPLY_MAX) return false;
     const reply: unknown = JSON.parse(raw);
     const hit = asHit(reply);
     // The parent has no point of its own, so only its key can find it again.

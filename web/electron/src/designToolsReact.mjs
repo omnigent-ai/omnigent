@@ -13,6 +13,8 @@ const FIBER_STEPS = 25;
 
 /** The longest React reply read from the page (a real one is a few KB). */
 export const REACT_REPLY_MAX = 64 * 1024;
+// A parent pick's whole reply: React's part (up to the cap) beside the tools' own DOM hit.
+export const PARENT_REPLY_MAX = REACT_REPLY_MAX + 8 * 1024;
 
 const markSelector = (mark) => JSON.stringify(`[${markAttr(mark)}]`);
 
