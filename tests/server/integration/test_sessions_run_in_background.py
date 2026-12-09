@@ -62,6 +62,7 @@ def _fake_runner_returning(status: int) -> tuple[httpx.AsyncClient, list[dict[st
 )
 async def test_run_in_background_reports_the_runner_outcome(
     client: httpx.AsyncClient,
+    db_uri: str,
     runner_status: int,
     expected_status: int,
     expected_text: str,
@@ -77,10 +78,12 @@ async def test_run_in_background_reports_the_runner_outcome(
             "/v1/sessions", json={"agent_id": agent["id"], "initial_items": []}
         )
         assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
         resp = await client.post(
-            f"/v1/sessions/{created.json()['id']}/events",
+            f"/v1/sessions/{session_id}/events",
             json={"type": "run_in_background", "data": {}},
         )
+        items = await client.get(f"/v1/sessions/{session_id}/items")
     finally:
         await runner.aclose()
         set_runner_client(None)
@@ -90,6 +93,9 @@ async def test_run_in_background_reports_the_runner_outcome(
     if runner_status == 200:
         assert resp.json() == {"queued": False}
     assert captured == [{"type": "run_in_background"}]
+    # A control, not input: nothing joins the transcript or the input queue.
+    assert items.json()["data"] == []
+    assert SqlAlchemyConversationStore(db_uri).list_pending_inputs(session_id) == []
 
 
 @pytest.mark.parametrize("target", ["host-bound", "sub-agent-child"])
