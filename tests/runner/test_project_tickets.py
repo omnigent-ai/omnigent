@@ -819,6 +819,18 @@ async def test_setup_propose_opens_and_closes_the_live_setup(reply, status, note
             "pending_owner_review",
             "These still wait for the owner",
         ),
+        (
+            {
+                "id": "f" * 32,
+                "roles": [{"name": "Other Project QA"}, {"name": "Other Project PM"}],
+                "description": None,
+                "mandate": None,
+                "stages": {"stages": []},
+                "proposed_by": {"user_id": "owner@example.com", "session_id": None},
+            },
+            "pending_owner_review",
+            "with 2 roles, waits for their review",
+        ),
         (None, "none", "No setup is under way"),
     ],
 )
@@ -849,14 +861,23 @@ async def test_peeking_at_the_setup_only_reads_it(pending, status, note):
     assert [call for call in calls if call[1].startswith("/v1/projects")] == [
         ("GET", f"/v1/projects/{PROJECT}/setup/proposals")
     ]
-    if pending is not None:
-        # Names only: never the personas or text, which may be a team the owner copied.
+    if pending is not None and pending["proposed_by"]["session_id"]:
+        # The Lead's own setup by name, never the personas or text.
         assert result["proposal"] == {
             "id": "f" * 32,
             "from_lead": True,
             "roles": ["QA"],
             "parts": ["mandate"],
         }
+    elif pending is not None:
+        # A team copied from another project: counts only, never its role names.
+        assert result["proposal"] == {
+            "id": "f" * 32,
+            "from_lead": False,
+            "role_count": 2,
+            "parts": ["stages"],
+        }
+        assert "Other Project" not in json.dumps(result)
 
 
 def test_peek_refuses_anything_that_would_change_the_setup():

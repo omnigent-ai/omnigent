@@ -785,9 +785,9 @@ class SysProjectSetupProposeTool(_TicketTool):
         "a message: leave decided parts out of later calls, and never claim a part is in "
         "effect before you hear it was accepted. A part whose current text changes before it "
         "is accepted goes stale; propose it again. Once nothing waits and you have nothing "
-        "more to propose, call it with done=true to close the setup. To check what still "
-        "waits without changing anything, call it with peek=true. Only the Lead, or the "
-        "persona routing the board, may call it."
+        "more to propose, call it with done=true to close the setup. Only the Lead, or the "
+        "persona routing the board, may propose or close it. Any role may call it with "
+        "peek=true to check what still waits; that changes nothing."
     )
     arguments = ProposeSetup
 

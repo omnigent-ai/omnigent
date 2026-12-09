@@ -710,26 +710,30 @@ async def _peek_setup(project_id: str, request: Any) -> str:
             {"status": "none", "note": "No setup is under way, so nothing waits for the owner."},
             ensure_ascii=False,
         )
-    waiting = {
-        "roles": [role["name"] for role in pending.get("roles") or []],
-        "parts": [
-            part for part in ("description", "mandate", "stages") if pending.get(part) is not None
-        ],
-    }
-    by_lead = bool((pending.get("proposed_by") or {}).get("session_id"))
-    note = (
-        "Nothing changed. These still wait for the owner in the Team panel; anything you "
-        "proposed that isn't listed was accepted (check the team) or rejected."
-        if by_lead
-        else "Nothing changed. This is a team the owner copied from another project, waiting "
-        "for their review; leave it to them."
-    )
+    roles = [role["name"] for role in pending.get("roles") or []]
+    parts = [
+        part for part in ("description", "mandate", "stages") if pending.get(part) is not None
+    ]
+    if (pending.get("proposed_by") or {}).get("session_id"):
+        proposal = {"id": pending["id"], "from_lead": True, "roles": roles, "parts": parts}
+        note = (
+            "Nothing changed. These still wait for the owner in the Team panel; anything you "
+            "proposed that isn't listed was accepted (check the team) or rejected."
+        )
+    else:
+        # Another project's team: how much waits, never its role names.
+        proposal = {
+            "id": pending["id"],
+            "from_lead": False,
+            "role_count": len(roles),
+            "parts": parts,
+        }
+        note = (
+            f"Nothing changed. A team the owner copied from another project, with {len(roles)} "
+            f"role{'' if len(roles) == 1 else 's'}, waits for their review; leave it to them."
+        )
     return json.dumps(
-        {
-            "status": "pending_owner_review",
-            "proposal": {"id": pending["id"], "from_lead": by_lead, **waiting},
-            "note": note,
-        },
+        {"status": "pending_owner_review", "proposal": proposal, "note": note},
         ensure_ascii=False,
     )
 
