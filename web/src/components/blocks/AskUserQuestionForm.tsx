@@ -1,10 +1,37 @@
 // Question carousel for structured elicitation, with single- or multi-select answers.
 // isOther controls custom input; submit requires an answer to every question.
+//
+// Keyboard: Enter advances or submits, 1-9 pick options. Keys act only from inside the
+// form, and Escape never declines. Enter submits only after the user chose every answer.
+//
+// Unsent answers are restored on remount (see ``@/lib/askUserQuestionDrafts``).
 
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react";
-import { type ChangeEvent, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
+import { ENTER_KEY } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
+import { CompactShortcutKeys } from "@/components/ui/kbd";
+import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
+import { useComposerEngineHandoff } from "@/components/composer/engine/useComposerEngineHandoff";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import type { ClaudeQuestion } from "@/lib/askUserQuestion";
+import {
+  type AskUserQuestionDraft,
+  askUserQuestionSignature,
+  clearAskUserQuestionDraft,
+  getAskUserQuestionDraft,
+  saveAskUserQuestionDraft,
+} from "@/lib/askUserQuestionDrafts";
+import { isFocusInDialogOrMenu, isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { presentTaggedMentions, type SessionMention } from "@/lib/composerMentions";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import {
+  AnswerMentionScope,
+  AskUserQuestionAnswerEditor,
+  expandAnswerMentions,
+} from "./AskUserQuestionAnswerEditor";
 
 /**
  * Map from question id/text → either a single selected label
@@ -13,6 +40,8 @@ import type { ClaudeQuestion } from "@/lib/askUserQuestion";
 export type AskUserQuestionAnswers = Record<string, string | string[]>;
 
 interface AskUserQuestionFormProps {
+  /** Pending elicitation the questions belong to; keys the unsent draft. */
+  elicitationId: string;
   questions: ClaudeQuestion[];
   onSubmit: (answers: AskUserQuestionAnswers) => void;
   onReject: () => void;
@@ -55,39 +84,201 @@ function questionKey(question: ClaudeQuestion): string {
   return question.id && question.id.length > 0 ? question.id : question.question;
 }
 
-export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQuestionFormProps) {
+// Digit keys 1-9 pick the first nine rows: the options, then the custom row.
+const DIGIT_SHORTCUT_COUNT = 9;
+const DIGIT_KEY = /^[1-9]$/;
+// Buttons and links inside the form, which Enter activates natively.
+const NATIVE_CLICK_SELECTOR = "button, a[href], [role='button'], [role='link']";
+// A live dictation take, which commits on Enter.
+const DICTATION_ACTIVE = "[data-dictating]";
+/** Answers on a freshly opened card, before the user touches it. */
+function initialAnswers(questions: ClaudeQuestion[]): Omit<AskUserQuestionDraft, "currentIndex"> {
+  const answers: Omit<AskUserQuestionDraft, "currentIndex"> = {
+    selections: {},
+    customSelected: {},
+    customInputs: {},
+    sessionMentions: {},
+  };
+  for (const q of questions) {
+    const key = questionKey(q);
+    answers.selections[key] = q.multiSelect ? [] : (q.options[0]?.label ?? "");
+    answers.customSelected[key] = q.textInput !== undefined;
+    answers.customInputs[key] = q.textInput?.default ?? "";
+  }
+  return answers;
+}
+
+/** Questions whose restored draft differs from the defaults, so the user chose them before. */
+function pickedKeysFromDraft(
+  questions: ClaudeQuestion[],
+  draft: AskUserQuestionDraft | null | undefined,
+  initial: Omit<AskUserQuestionDraft, "currentIndex">,
+): Set<string> {
+  const picked = new Set<string>();
+  if (!draft) return picked;
+  for (const question of questions) {
+    const key = questionKey(question);
+    const changed =
+      JSON.stringify(draft.selections[key]) !== JSON.stringify(initial.selections[key]) ||
+      draft.customSelected[key] !== initial.customSelected[key] ||
+      draft.customInputs[key] !== initial.customInputs[key];
+    if (changed) picked.add(key);
+  }
+  return picked;
+}
+
+export function AskUserQuestionForm({
+  elicitationId,
+  questions,
+  onSubmit,
+  onReject,
+}: AskUserQuestionFormProps) {
+  // Form state belongs to the first questions; ApprovalCard remounts the form for new ones.
+  // The same question can show twice at once (in the chat and in a space's answer popover), so
+  // input IDs and radio groups are scoped to this form.
+  const formId = useId();
+  const [draftQuestions] = useState(questions);
+  const [signature] = useState(() => askUserQuestionSignature(questions));
+  const [draft] = useState(() => getAskUserQuestionDraft(elicitationId, signature));
+  const [initial] = useState(() => initialAnswers(questions));
+  const rootRef = useRef<HTMLDivElement>(null);
+  const questionRef = useRef<HTMLFieldSetElement>(null);
+  const customInputRef = useRef<ComposerTextTarget | null>(null);
+  // The textarea's caret and focus, carried into the prompt editor that replaces it.
+  const textareaHandoffRef = useRef<{
+    key: string;
+    focused: boolean;
+    start: number;
+    end: number;
+  } | null>(null);
+  // Set by a keystroke inside the form that moves to another question, so focus
+  // follows the question instead of dropping to the page.
+  const focusQuestionOnMoveRef = useRef(false);
+  const isMobileViewport = useIsMobileViewport();
+  // The prompt editor only where the chat composer uses it (flag on, desktop, chunk loaded).
+  // The editor replaces the textarea once its chunk loads, but not while the user is composing.
+  const engine = useComposerEngineHandoff(useRequestedComposerEngine(), rootRef, {
+    draftKey: elicitationId,
+  });
+  // The mobile layout keeps Enter as the newline key, as the composer does.
+  const preventsKeyboardSubmit = isMobileViewport;
+  const showKeyHints = !preventsKeyboardSubmit;
+  // The window listener is registered once and calls the latest handler through this ref.
+  const handleKeyRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  // Arrow keys check each radio they pass, which doesn't mean the custom row was chosen.
+  const radioArrowKeyRef = useRef(false);
+
   // Currently-visible question (carousel index).
-  const [currentIndex, setCurrentIndex] = useState(0);
+  const [currentIndex, setCurrentIndex] = useState(draft?.currentIndex ?? 0);
+  // Questions shown so far, so Enter doesn't submit default answers to unseen ones.
+  const [seenIndexes, setSeenIndexes] = useState<ReadonlySet<number>>(
+    () => new Set([draft?.currentIndex ?? 0]),
+  );
+  if (!seenIndexes.has(currentIndex)) setSeenIndexes(new Set([...seenIndexes, currentIndex]));
+  const allSeen = questions.every((_question, index) => seenIndexes.has(index));
 
   // Per-question option selection. Single-select stores a string;
   // multi-select stores a deduped array.
-  const [selections, setSelections] = useState<Record<string, string | string[]>>(() => {
-    const initial: Record<string, string | string[]> = {};
-    for (const q of questions) {
-      initial[questionKey(q)] = q.multiSelect ? [] : "";
-    }
-    return initial;
-  });
+  const [selections, setSelections] = useState(draft?.selections ?? initial.selections);
 
-  // Per-question custom-input state. ``text`` is what the user
-  // typed; ``selected`` is whether the custom row's radio/checkbox
+  // Per-question custom-input state. ``customInputs`` is what the user
+  // typed; ``customSelected`` is whether the custom row's radio/checkbox
   // is checked (which determines whether the typed text is part of
   // the answer).
-  const [customSelected, setCustomSelected] = useState<Record<string, boolean>>(() => {
-    const initial: Record<string, boolean> = {};
-    for (const q of questions) initial[questionKey(q)] = q.textInput !== undefined;
-    return initial;
-  });
-  const [customInputs, setCustomInputs] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = {};
-    for (const q of questions) initial[questionKey(q)] = q.textInput?.default ?? "";
-    return initial;
-  });
+  const [customSelected, setCustomSelected] = useState(
+    draft?.customSelected ?? initial.customSelected,
+  );
+  const [customInputs, setCustomInputs] = useState(draft?.customInputs ?? initial.customInputs);
+  // Questions the user chose an answer for. A preselected default is not a choice, so Enter
+  // never sends it.
+  const [pickedKeys, setPickedKeys] = useState<ReadonlySet<string>>(() =>
+    pickedKeysFromDraft(questions, draft, initial),
+  );
+  const markPicked = (key: string) =>
+    setPickedKeys((previous) => (previous.has(key) ? previous : new Set(previous).add(key)));
+  // Session tags per question: each question's scope reads its entry and writes it back here.
+  const currentQuestionKey = questions[currentIndex] ? questionKey(questions[currentIndex]) : "";
+  const [sessionMentionsByKey, setSessionMentionsByKey] = useState<
+    Record<string, SessionMention[]>
+  >(draft?.sessionMentions ?? {});
+  const rememberTextareaCaret = (element: HTMLTextAreaElement) => {
+    textareaHandoffRef.current = {
+      key: currentQuestionKey,
+      focused: document.activeElement === element,
+      start: element.selectionStart,
+      end: element.selectionEnd,
+    };
+  };
+  // After the editor replaces the textarea, the user's caret and focus go with it.
+  useLayoutEffect(() => {
+    const snapshot = textareaHandoffRef.current;
+    textareaHandoffRef.current = null;
+    const editor = customInputRef.current;
+    if (engine !== "codemirror" || !snapshot || snapshot.key !== currentQuestionKey || !editor)
+      return;
+    editor.setSelectionRange(snapshot.start, snapshot.end);
+    if (snapshot.focused) editor.focus();
+  }, [engine, currentQuestionKey]);
+
+  useEffect(() => {
+    const answers = {
+      selections: { ...selections },
+      customSelected: { ...customSelected },
+      customInputs: { ...customInputs },
+      sessionMentions: {} as Record<string, SessionMention[]>,
+    };
+    // Answers to a secret question are never kept past this mount, nor their session tags.
+    for (const q of draftQuestions) {
+      const key = questionKey(q);
+      if (!q.isSecret) {
+        // Only tags whose token still shows in their own answer are kept.
+        const kept = presentTaggedMentions(
+          { files: [], sessions: sessionMentionsByKey[key] ?? [] },
+          [customInputs[key] ?? ""],
+        )?.sessions;
+        if (kept) answers.sessionMentions[key] = kept;
+        continue;
+      }
+      answers.selections[key] = initial.selections[key]!;
+      answers.customSelected[key] = initial.customSelected[key]!;
+      answers.customInputs[key] = initial.customInputs[key]!;
+    }
+    // Untouched cards keep no draft, so they cannot evict real ones.
+    if (currentIndex === 0 && JSON.stringify(answers) === JSON.stringify(initial)) {
+      clearAskUserQuestionDraft(elicitationId, signature);
+      return;
+    }
+    saveAskUserQuestionDraft(elicitationId, signature, { currentIndex, ...answers });
+  }, [
+    elicitationId,
+    draftQuestions,
+    signature,
+    initial,
+    currentIndex,
+    selections,
+    customSelected,
+    customInputs,
+    sessionMentionsByKey,
+  ]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => handleKeyRef.current(event);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
+  // Focus stays in the form when a keystroke moves to another question.
+  useEffect(() => {
+    if (!focusQuestionOnMoveRef.current) return;
+    focusQuestionOnMoveRef.current = false;
+    questionRef.current?.focus({ preventScroll: true });
+  }, [currentIndex]);
 
   const handleSingleSelect = (key: string, label: string) => {
     // Single-select mutex: clicking a real option clears the
     // custom row selection so the radio group exposes exactly one
     // chosen value.
+    markPicked(key);
     setSelections((prev) => ({ ...prev, [key]: label }));
     setCustomSelected((prev) => ({ ...prev, [key]: false }));
   };
@@ -95,11 +286,13 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
   const handleCustomToggleSingle = (key: string) => {
     // Selecting the custom row clears the real-option selection
     // for the same single-select mutex reason.
+    markPicked(key);
     setCustomSelected((prev) => ({ ...prev, [key]: true }));
     setSelections((prev) => ({ ...prev, [key]: "" }));
   };
 
   const handleMultiToggle = (key: string, label: string) => {
+    markPicked(key);
     setSelections((prev) => {
       const current = prev[key];
       const set = new Set(Array.isArray(current) ? current : []);
@@ -113,11 +306,12 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
   };
 
   const handleCustomToggleMulti = (key: string) => {
+    markPicked(key);
     setCustomSelected((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const handleCustomInput = (key: string, e: ChangeEvent<HTMLTextAreaElement>) => {
-    const text = e.target.value;
+  const handleCustomInput = (key: string, text: string) => {
+    markPicked(key);
     setCustomInputs((prev) => ({ ...prev, [key]: text }));
     // Typing implies intent to use the custom answer — auto-check
     // the custom radio/checkbox so the user doesn't have to click
@@ -136,17 +330,29 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
   // Every question needs at least one answer. Without this guard
   // the form submits half-filled answers and the LLM sees ``null``
   // for the missing slots.
-  const allAnswered = questions.every((q) => {
-    const key = questionKey(q);
+  const isAnswered = (question: ClaudeQuestion) => {
+    const key = questionKey(question);
     return (
       answerForQuestion(
-        q,
+        question,
         selections[key] ?? "",
         customSelected[key] ?? false,
         customInputs[key] ?? "",
       ) !== null
     );
-  });
+  };
+  const firstUnansweredIndex = questions.findIndex((question) => !isAnswered(question));
+  const allAnswered = firstUnansweredIndex === -1;
+  // Enter needs a choice the user made, not a preselected default.
+  const isChosen = (question: ClaudeQuestion) =>
+    isAnswered(question) && pickedKeys.has(questionKey(question));
+  const firstUnchosenIndex = questions.findIndex((question) => !isChosen(question));
+  const allChosen = firstUnchosenIndex === -1;
+  // Says which question keeps Submit disabled; it can be on another page.
+  const firstUnanswered = questions[firstUnansweredIndex];
+  const submitBlockedReason = firstUnanswered
+    ? `Answer question ${firstUnansweredIndex + 1}${firstUnanswered.header ? ` (${firstUnanswered.header})` : ""} to submit`
+    : undefined;
 
   const handleSubmit = () => {
     const finalAnswers: AskUserQuestionAnswers = {};
@@ -156,13 +362,92 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
         q,
         selections[key] ?? "",
         customSelected[key] ?? false,
-        customInputs[key] ?? "",
+        expandAnswerMentions(customInputs[key] ?? "", sessionMentionsByKey[key] ?? []),
       );
       if (answer === null) return; // unreachable while ``allAnswered`` gates the button
       finalAnswers[key] = answer;
     }
     onSubmit(finalAnswers);
   };
+
+  // Keys act only from inside the form. Escape is never claimed here, so it reaches
+  // whatever owns it (an open panel, the sheet that closes on it) and never declines.
+  const handleKey = (event: KeyboardEvent) => {
+    const target = event.target;
+    const activeQuestion = questions[currentIndex];
+    if (!activeQuestion || !(target instanceof HTMLElement)) return;
+    if (rootRef.current?.contains(target) !== true) return;
+    if (event.key === "Escape") return;
+    // An open @ menu in the custom answer takes its keys before the form does.
+    if (rootRef.current?.querySelector("[data-suggestions-open='true']")) return;
+    // An open overlay keeps the keys even when focus wandered back into the form behind it.
+    if (isKeyOwningOverlayOpen(rootRef.current)) return;
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (isImeCompositionKeyEvent({ nativeEvent: event }) || isFocusInDialogOrMenu(rootRef.current))
+      return;
+    // An open /btw side answer keeps every key.
+    if (document.querySelector("[data-btw-overlay]") !== null) return;
+
+    // Consumes the key so the composer and page handlers do not act on it too.
+    const claim = (action: () => void) => {
+      event.preventDefault();
+      event.stopPropagation();
+      // Auto-repeat is consumed without repeating the action.
+      if (!event.repeat) action();
+    };
+
+    if (event.key === "Enter") {
+      if (event.shiftKey || preventsKeyboardSubmit) return;
+      if (target.matches(NATIVE_CLICK_SELECTOR)) return;
+      // A live dictation take commits on Enter.
+      if (document.querySelector(DICTATION_ACTIVE) !== null) return;
+      claim(() => {
+        const firstUnseenIndex = questions.findIndex((_question, index) => !seenIndexes.has(index));
+        if (allChosen && allSeen) {
+          handleSubmit();
+          return;
+        }
+        const nextIndex =
+          currentIndex === questions.length - 1
+            ? firstUnchosenIndex === -1
+              ? firstUnseenIndex
+              : firstUnchosenIndex
+            : currentIndex + 1;
+        if (nextIndex === currentIndex) return;
+        focusQuestionOnMoveRef.current = true;
+        setCurrentIndex(nextIndex);
+      });
+      return;
+    }
+
+    if (DIGIT_KEY.test(event.key)) {
+      const digit = Number(event.key);
+      const optionCount = activeQuestion.options.length;
+      const customDigit = activeQuestion.isOther !== false ? optionCount + 1 : null;
+      if (digit > optionCount && digit !== customDigit) return;
+      if (isTextEntry(target)) return;
+      claim(() => {
+        const activeKey = questionKey(activeQuestion);
+        const option = activeQuestion.options[digit - 1];
+        if (option) {
+          if (activeQuestion.multiSelect) handleMultiToggle(activeKey, option.label);
+          else handleSingleSelect(activeKey, option.label);
+          return;
+        }
+        // The digit after the last option picks the custom row and focuses its input.
+        markPicked(activeKey);
+        if (!(customSelected[activeKey] ?? false)) {
+          if (activeQuestion.multiSelect) {
+            setCustomSelected((prev) => ({ ...prev, [activeKey]: true }));
+          } else {
+            handleCustomToggleSingle(activeKey);
+          }
+        }
+        customInputRef.current?.focus();
+      });
+    }
+  };
+  handleKeyRef.current = handleKey;
 
   const current = questions[currentIndex];
   if (!current) return null;
@@ -188,12 +473,18 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
   );
 
   const allowCustomInput = current.isOther !== false;
-  const customRowId = `${currentKey}__custom`;
+  const groupName = `${formId}-${currentKey}`;
+  const customRowId = `${groupName}__custom`;
   const customRowChecked = customSelected[currentKey] ?? false;
   const customRowValue = customInputs[currentKey] ?? "";
 
-  return (
-    <div className="flex flex-col gap-2 text-foreground" data-testid="ask-user-question-form">
+  const renderBody = () => (
+    <div
+      ref={rootRef}
+      className="flex flex-col gap-2 text-foreground"
+      data-ask-user-question-form=""
+      data-testid="ask-user-question-form"
+    >
       <div className="flex items-center gap-2 text-sm text-muted-foreground">
         <span data-testid="ask-user-question-progress">
           Question {currentIndex + 1} of {questions.length}:
@@ -207,30 +498,73 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
 
       <fieldset
         key={currentKey}
-        className="flex flex-col gap-2 mb-2"
+        ref={questionRef}
+        tabIndex={-1}
+        className="flex flex-col gap-2 mb-2 focus:outline-none"
         data-testid="ask-user-question-section"
+        onKeyDown={(event) => {
+          if (!event.key.startsWith("Arrow")) return;
+          radioArrowKeyRef.current = true;
+          // The radio changes in this keydown's default action, before the timeout runs.
+          setTimeout(() => {
+            radioArrowKeyRef.current = false;
+          });
+        }}
       >
         <legend className="text-foreground text-ui font-medium flex items-center gap-2 mb-2">
           {current.question}
         </legend>
         <div className="flex flex-col gap-2">
-          {current.options.map((opt) => {
-            const inputId = `${currentKey}-${opt.label}`;
+          {current.options.map((opt, optionIndex) => {
+            const inputId = `${groupName}-${opt.label}`;
+            const keyHint =
+              showKeyHints && optionIndex < DIGIT_SHORTCUT_COUNT ? (
+                <CompactShortcutKeys keys={[String(optionIndex + 1)]} className="mt-0.5" />
+              ) : null;
             if (current.multiSelect) {
               const sel = selections[currentKey];
               const checked = Array.isArray(sel) && sel.includes(opt.label);
               return (
+                <div key={opt.label} className="flex items-start gap-2">
+                  <label
+                    htmlFor={inputId}
+                    className="flex flex-1 items-start gap-2 cursor-pointer text-ui text-foreground mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center"
+                  >
+                    <input
+                      type="checkbox"
+                      id={inputId}
+                      checked={checked}
+                      onChange={() => handleMultiToggle(currentKey, opt.label)}
+                      className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
+                    />
+                    <span className="flex flex-col">
+                      <span>{opt.label}</span>
+                      {opt.description && (
+                        <span className="text-muted-foreground text-sm">{opt.description}</span>
+                      )}
+                    </span>
+                  </label>
+                  {keyHint}
+                </div>
+              );
+            }
+            const sel = selections[currentKey];
+            const checked = sel === opt.label && !customSelected[currentKey];
+            return (
+              <div key={opt.label} className="flex items-start gap-2">
                 <label
-                  key={opt.label}
                   htmlFor={inputId}
-                  className="flex items-start gap-2 cursor-pointer text-ui text-foreground"
+                  className="flex flex-1 items-start gap-2 cursor-pointer text-ui text-foreground mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center"
                 >
                   <input
-                    type="checkbox"
+                    type="radio"
                     id={inputId}
+                    name={groupName}
                     checked={checked}
-                    onChange={() => handleMultiToggle(currentKey, opt.label)}
-                    className="mt-1"
+                    onChange={() => handleSingleSelect(currentKey, opt.label)}
+                    // Clicking the preselected option fires no change, but it is still a choice.
+                    onClick={() => markPicked(currentKey)}
+                    className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
                   />
                   <span className="flex flex-col">
                     <span>{opt.label}</span>
@@ -239,31 +573,8 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
                     )}
                   </span>
                 </label>
-              );
-            }
-            const sel = selections[currentKey];
-            const checked = sel === opt.label && !customSelected[currentKey];
-            return (
-              <label
-                key={opt.label}
-                htmlFor={inputId}
-                className="flex items-start gap-2 cursor-pointer text-ui text-foreground"
-              >
-                <input
-                  type="radio"
-                  id={inputId}
-                  name={currentKey}
-                  checked={checked}
-                  onChange={() => handleSingleSelect(currentKey, opt.label)}
-                  className="mt-1"
-                />
-                <span className="flex flex-col">
-                  <span>{opt.label}</span>
-                  {opt.description && (
-                    <span className="text-muted-foreground text-sm">{opt.description}</span>
-                  )}
-                </span>
-              </label>
+                {keyHint}
+              </div>
             );
           })}
           {allowCustomInput && (
@@ -271,36 +582,83 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
                matching radio/checkbox prefix, so the user picks
                between predefined options and free-form input the
                same way. */
-            <label
-              htmlFor={customRowId}
-              className="flex items-start gap-2 cursor-pointer text-ui text-foreground"
-            >
-              <input
-                type={current.multiSelect ? "checkbox" : "radio"}
-                id={customRowId}
-                name={current.multiSelect ? undefined : currentKey}
-                checked={customRowChecked}
-                onChange={() =>
-                  current.multiSelect
-                    ? handleCustomToggleMulti(currentKey)
-                    : handleCustomToggleSingle(currentKey)
-                }
-                className="mt-1"
-                data-testid="ask-user-question-custom-toggle"
-              />
-              {/* ``field-sizing-content`` (Tailwind v4 / CSS) auto-grows
+            <div className="flex items-start gap-2 text-ui text-foreground mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center">
+              <label
+                htmlFor={customRowId}
+                className="flex shrink-0 cursor-pointer mobile-touch-target mobile-app:items-center mobile-app:justify-center"
+              >
+                <input
+                  type={current.multiSelect ? "checkbox" : "radio"}
+                  id={customRowId}
+                  name={current.multiSelect ? undefined : groupName}
+                  checked={customRowChecked}
+                  onChange={() => {
+                    if (current.multiSelect) handleCustomToggleMulti(currentKey);
+                    else handleCustomToggleSingle(currentKey);
+                    // Choosing the custom row means its answer is typed next.
+                    if (!customRowChecked && !radioArrowKeyRef.current) {
+                      customInputRef.current?.focus();
+                    }
+                  }}
+                  // Choosing the already-selected custom row fires no change, but it is still a choice.
+                  onClick={() => markPicked(currentKey)}
+                  aria-label="Select custom answer"
+                  className="mt-1 mobile-app:mt-0"
+                  data-testid="ask-user-question-custom-toggle"
+                />
+              </label>
+              <AnswerMentionScope
+                key={currentKey}
+                currentKey={currentKey}
+                customText={customRowValue}
+                onCustomTextChange={(text) => handleCustomInput(currentKey, text)}
+                initialSessions={sessionMentionsByKey[currentKey] ?? []}
+                onSessionsChange={setSessionMentionsByKey}
+                isMobile={isMobileViewport}
+                inputRef={customInputRef}
+              >
+                {(mentions) =>
+                  engine === "codemirror" ? (
+                    <AskUserQuestionAnswerEditor
+                      inputRef={customInputRef}
+                      value={customRowValue}
+                      onValueChange={(text) => handleCustomInput(currentKey, text)}
+                      mentions={mentions}
+                    />
+                  ) : (
+                    /* ``field-sizing-content`` (Tailwind v4 / CSS) auto-grows
                   the textarea to fit its content, so typing past the
                   first line wraps and expands downward instead of
-                  scrolling within a fixed single row. */}
-              <textarea
-                rows={1}
-                placeholder="Type something"
-                value={customRowValue}
-                onChange={(e) => handleCustomInput(currentKey, e)}
-                data-testid="ask-user-question-custom-input"
-                className="field-sizing-content flex-1 resize-none bg-transparent text-ui placeholder:text-muted-foreground focus:outline-none"
-              />
-            </label>
+                  scrolling within a fixed single row. */
+                    <textarea
+                      ref={(element) => {
+                        customInputRef.current = element;
+                      }}
+                      rows={1}
+                      placeholder="Type something"
+                      value={customRowValue}
+                      onChange={(e) => {
+                        mentions.browser.noteTextChange(e);
+                        handleCustomInput(currentKey, e.target.value);
+                        rememberTextareaCaret(e.currentTarget);
+                      }}
+                      onFocus={(e) => rememberTextareaCaret(e.currentTarget)}
+                      onSelect={(e) => rememberTextareaCaret(e.currentTarget)}
+                      onBlur={(e) => rememberTextareaCaret(e.currentTarget)}
+                      data-testid="ask-user-question-custom-input"
+                      aria-label="Custom answer"
+                      className="mobile-touch-target mobile-app:min-w-0 mobile-app:py-3 field-sizing-content flex-1 resize-none bg-transparent text-ui placeholder:text-muted-foreground focus:outline-none"
+                    />
+                  )
+                }
+              </AnswerMentionScope>
+              {showKeyHints && current.options.length < DIGIT_SHORTCUT_COUNT && (
+                <CompactShortcutKeys
+                  keys={[String(current.options.length + 1)]}
+                  className="mt-0.5"
+                />
+              )}
+            </div>
           )}
         </div>
         {previewsToShow.length > 0 && (
@@ -317,12 +675,13 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
         )}
       </fieldset>
 
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 mobile-app:flex-wrap">
         <Button
           size="sm"
           variant="outline"
           onClick={() => setCurrentIndex((i) => i - 1)}
           disabled={isFirst}
+          className="mobile-touch-target mobile-app:h-auto mobile-app:whitespace-normal"
           data-testid="ask-user-question-prev"
           componentId="question.prev"
         >
@@ -334,30 +693,40 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
             size="sm"
             variant="outline"
             onClick={() => setCurrentIndex((i) => i + 1)}
+            className="mobile-touch-target mobile-app:h-auto mobile-app:whitespace-normal"
             data-testid="ask-user-question-next"
             componentId="question.next"
           >
             Next
             <ChevronRightIcon className="ml-1 size-3.5" />
+            {showKeyHints && !(allChosen && allSeen) && (
+              <CompactShortcutKeys keys={[ENTER_KEY]} className="ml-1.5" />
+            )}
           </Button>
         )}
         {isLast && (
-          <Button
-            size="sm"
-            onClick={handleSubmit}
-            disabled={!allAnswered}
-            data-testid="ask-user-question-submit"
-            componentId="question.submit"
-          >
-            <CheckIcon className="mr-1 size-3.5" />
-            Submit
-          </Button>
+          <DisabledActionTooltip reason={submitBlockedReason} label="Submit">
+            <Button
+              size="sm"
+              onClick={handleSubmit}
+              disabled={!allAnswered}
+              className="mobile-touch-target mobile-app:h-auto mobile-app:whitespace-normal"
+              data-testid="ask-user-question-submit"
+              componentId="question.submit"
+            >
+              <CheckIcon className="mr-1 size-3.5" />
+              Submit
+              {showKeyHints && allChosen && allSeen && (
+                <CompactShortcutKeys keys={[ENTER_KEY]} className="ml-1.5" />
+              )}
+            </Button>
+          </DisabledActionTooltip>
         )}
         <Button
           size="sm"
           variant="outline"
           onClick={onReject}
-          className="ml-auto"
+          className="ml-auto mobile-touch-target mobile-app:h-auto mobile-app:whitespace-normal"
           componentId="question.cancel"
         >
           <XIcon className="mr-1 size-3.5" />
@@ -366,4 +735,5 @@ export function AskUserQuestionForm({ questions, onSubmit, onReject }: AskUserQu
       </div>
     </div>
   );
+  return renderBody();
 }

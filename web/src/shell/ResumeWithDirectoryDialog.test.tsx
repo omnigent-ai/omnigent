@@ -9,8 +9,18 @@ import { useHosts } from "@/hooks/useHosts";
 import { useHostFilesystem } from "@/hooks/useHostFilesystem";
 import { useDirectorySessions } from "@/hooks/useDirectorySessions";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
-import { getSessionSlim, launchRunner } from "@/lib/sessionsApi";
+import {
+  ApiError,
+  getSessionSlim,
+  launchManagedHost,
+  launchRunner,
+  updateSession,
+} from "@/lib/sessionsApi";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { useChatStore } from "@/store/chatStore";
 import type { Session } from "@/lib/types";
+import type * as SessionsApiModule from "@/lib/sessionsApi";
 
 // Heavy children are exercised by their own tests; stub them so this
 // test focuses on the dialog's prefill + bind + fallback logic.
@@ -63,7 +73,13 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 vi.mock("@/hooks/useRecentWorkspaces", () => ({
   useRecentWorkspaces: () => ({ recent: [], addRecent: vi.fn() }),
 }));
-vi.mock("@/lib/sessionsApi", () => ({ getSessionSlim: vi.fn(), launchRunner: vi.fn() }));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApiModule>()),
+  getSessionSlim: vi.fn(),
+  launchManagedHost: vi.fn(),
+  launchRunner: vi.fn(),
+  updateSession: vi.fn(),
+}));
 // Radix Select uses a portal + pointer events that jsdom can't drive, so
 // stub it to a native <select>; lets tests switch the selected host.
 vi.mock("@/components/ui/select", () => ({
@@ -86,9 +102,20 @@ vi.mock("@/components/ui/select", () => ({
   ),
   SelectTrigger: ({ children }: { children: ReactNode }) => children,
   SelectValue: () => null,
+  SelectSeparator: () => null,
   SelectContent: ({ children }: { children: ReactNode }) => children,
-  SelectItem: ({ value, children }: { value: string; children: ReactNode }) => (
-    <option value={value}>{children}</option>
+  SelectItem: ({
+    value,
+    children,
+    "data-testid": testId,
+  }: {
+    value: string;
+    children: ReactNode;
+    "data-testid"?: string;
+  }) => (
+    <option value={value} data-testid={testId}>
+      {children}
+    </option>
   ),
 }));
 
@@ -98,6 +125,8 @@ const useDirectorySessionsMock = vi.mocked(useDirectorySessions);
 const useRunnerHealthMock = vi.mocked(useRunnerHealthRegistration);
 const getSessionMock = vi.mocked(getSessionSlim);
 const launchRunnerMock = vi.mocked(launchRunner);
+const launchManagedHostMock = vi.mocked(launchManagedHost);
+const updateSessionMock = vi.mocked(updateSession);
 
 function sourceSession(over: Partial<Session>): Session {
   return {
@@ -135,6 +164,10 @@ beforeEach(() => {
   useRunnerHealthMock.mockReset();
   getSessionMock.mockReset();
   launchRunnerMock.mockReset();
+  updateSessionMock.mockReset().mockResolvedValue({} as Awaited<ReturnType<typeof updateSession>>);
+  launchManagedHostMock
+    .mockReset()
+    .mockResolvedValue({} as Awaited<ReturnType<typeof launchManagedHost>>);
   // No home listing by default (the ~-resolve tests override this); the
   // absolute-path tests don't need it.
   useHostFilesystemMock.mockReturnValue({
@@ -362,26 +395,47 @@ describe("ResumeWithDirectoryDialog", () => {
   });
 });
 
-function renderHostless(prefill?: {
-  hostId?: string | null;
-  workspace?: string | null;
-  gitBranch?: string | null;
-}) {
+function renderHostless(
+  prefill?: {
+    hostId?: string | null;
+    workspace?: string | null;
+    gitBranch?: string | null;
+  },
+  info?: Partial<ServerInfo>,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const dialog = (
+    <ResumeWithDirectoryDialog
+      open
+      onOpenChange={() => {}}
+      sessionId="conv_imported"
+      // Host-less: no fork source.
+      sourceSessionId={null}
+      prefill={prefill}
+      serverUrl="http://localhost:5173"
+    />
+  );
   return render(
     <QueryClientProvider client={client}>
-      <ResumeWithDirectoryDialog
-        open
-        onOpenChange={() => {}}
-        sessionId="conv_imported"
-        // Host-less: no fork source.
-        sourceSessionId={null}
-        prefill={prefill}
-        serverUrl="http://localhost:5173"
-      />
+      {info === undefined ? (
+        dialog
+      ) : (
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...info }}>
+          {dialog}
+        </CapabilitiesProvider>
+      )}
     </QueryClientProvider>,
   );
 }
+
+const SANDBOX_SERVER: Partial<ServerInfo> = {
+  managed_sandboxes_enabled: true,
+  move_to_managed_sandbox: true,
+  sandbox_provider: "modal",
+  sandbox_providers: ["modal"],
+  // A provider that manages profiles still attaches to a session with no host.
+  sandbox_provider_capabilities: { modal: { accepts_session_move: false } },
+};
 
 describe("ResumeWithDirectoryDialog (host-less session)", () => {
   it("prefills from the session's own fields and binds without fetching a source", async () => {
@@ -456,5 +510,134 @@ describe("ResumeWithDirectoryDialog (host-less session)", () => {
     expect(screen.queryByTestId("resume-dir-cli-fallback")).toBeNull();
     expect(screen.queryByTestId("resume-dir-host-select")).toBeNull();
     expect(launchRunnerMock).not.toHaveBeenCalled();
+  });
+
+  describe("new sandbox", () => {
+    afterEach(() => useChatStore.setState({ conversationId: null, sandboxStatus: null }));
+
+    it("offers a sandbox, not the dead end, when no machine is online", async () => {
+      useHostsMock.mockReturnValue({
+        data: [{ host_id: "host_old", name: "old", owner: "me", status: "offline" }],
+      } as unknown as ReturnType<typeof useHosts>);
+
+      renderHostless({ workspace: "/home/previous/project" }, SANDBOX_SERVER);
+
+      expect(await screen.findByTestId("resume-dir-sandbox-option-modal")).toHaveTextContent(
+        "Modal Sandbox",
+      );
+      expect(screen.queryByTestId("resume-dir-no-hosts")).toBeNull();
+      // Selected by default, and says the files stay behind.
+      expect(screen.getByTestId("mock-host-select")).toHaveValue("__sandbox__:modal");
+      expect(screen.getByTestId("resume-dir-sandbox-warning")).toHaveTextContent(
+        "The conversation carries over, but files don't",
+      );
+      // Never the previous machine's directory.
+      expect(screen.queryByTestId("mock-workspace-input")).toBeNull();
+    });
+
+    it("attaches the sandbox with the repository and no directory", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      const onBound = vi.fn();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={client}>
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...SANDBOX_SERVER }}>
+            <ResumeWithDirectoryDialog
+              open
+              onOpenChange={() => {}}
+              sessionId="conv_imported"
+              sourceSessionId={null}
+              prefill={{ workspace: "/home/previous/project" }}
+              serverUrl="http://localhost:5173"
+              onBound={onBound}
+            />
+          </CapabilitiesProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByTestId("resume-dir-sandbox-option-modal");
+      fireEvent.change(screen.getByTestId("resume-dir-sandbox-repo-input"), {
+        target: { value: "https://github.com/example/repo" },
+      });
+      fireEvent.change(screen.getByTestId("resume-dir-sandbox-branch-input"), {
+        target: { value: "feature/login" },
+      });
+      fireEvent.click(screen.getByTestId("resume-dir-bind-button"));
+
+      await waitFor(() => expect(launchManagedHostMock).toHaveBeenCalledTimes(1));
+      expect(launchManagedHostMock).toHaveBeenCalledWith("conv_imported", {
+        provider: "modal",
+        workspace: "https://github.com/example/repo#feature/login",
+      });
+      expect(launchRunnerMock).not.toHaveBeenCalled();
+      // The earlier machine's model override goes once the launch is accepted.
+      await waitFor(() =>
+        expect(updateSessionMock).toHaveBeenCalledWith("conv_imported", {
+          modelOverride: null,
+          silent: true,
+        }),
+      );
+      expect(updateSessionMock.mock.invocationCallOrder[0]).toBeGreaterThan(
+        launchManagedHostMock.mock.invocationCallOrder[0],
+      );
+      await waitFor(() => expect(onBound).toHaveBeenCalledTimes(1));
+    });
+
+    it("lists the sandbox beside the machines that are online", async () => {
+      useHostsMock.mockReturnValue({
+        data: [{ host_id: "host_a", name: "laptop", owner: "me", status: "online" }],
+      } as unknown as ReturnType<typeof useHosts>);
+
+      renderHostless({ workspace: "/repo" }, SANDBOX_SERVER);
+
+      expect(await screen.findByTestId("resume-dir-sandbox-option-modal")).toBeInTheDocument();
+      // The machine stays the default; a sandbox is a deliberate choice.
+      expect(screen.getByTestId("mock-host-select")).toHaveValue("host_a");
+      expect(screen.getByTestId("mock-workspace-input")).toBeInTheDocument();
+    });
+
+    it("explains an older server's refusal, leaves settings alone and stops offering the sandbox", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      launchManagedHostMock.mockRejectedValue(
+        new ApiError(
+          "This session has no host to move from: it is already moving to a sandbox, or it needs resuming on a machine.",
+          409,
+          "conflict",
+        ),
+      );
+      renderHostless({ workspace: "/repo" }, SANDBOX_SERVER);
+      await screen.findByTestId("resume-dir-sandbox-option-modal");
+      fireEvent.click(screen.getByTestId("resume-dir-bind-button"));
+
+      expect(await screen.findByTestId("resume-dir-legacy-server")).toHaveTextContent(
+        "needs an upgrade",
+      );
+      expect(screen.queryByTestId("resume-dir-sandbox-option-modal")).toBeNull();
+      expect(updateSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("hides the sandbox while the session is provisioning one", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      useChatStore.setState({
+        conversationId: "conv_imported",
+        sandboxStatus: { stage: "provisioning", error: null, provider: "modal" },
+      });
+
+      renderHostless({ workspace: "/repo" }, SANDBOX_SERVER);
+
+      expect(await screen.findByTestId("resume-dir-no-hosts")).toBeTruthy();
+      expect(screen.queryByTestId("resume-dir-sandbox-option-modal")).toBeNull();
+    });
+
+    it("offers no sandbox on a server that can't launch one", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+
+      renderHostless(
+        { workspace: "/repo" },
+        { ...SANDBOX_SERVER, managed_sandboxes_enabled: false },
+      );
+
+      expect(await screen.findByTestId("resume-dir-no-hosts")).toBeTruthy();
+    });
   });
 });

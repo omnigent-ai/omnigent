@@ -128,7 +128,7 @@ def claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _ClaudeCode:
     monkeypatch.setattr(claude_bridge, "_claude_pane_state", fake.pane_state)
     monkeypatch.setattr(claude_native_executor, "inject_user_message", fake.inject_user_message)
     monkeypatch.setattr(claude_native_executor, "kill_session", fake.kill_session)
-    monkeypatch.setattr(claude_native_executor, "_ANSWER_POLL_S", 0.01)
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_POLL_S", 0.01)
     return fake
 
 
@@ -265,13 +265,13 @@ async def test_a_message_held_past_the_limit_is_delivered(
 
     A later ``/``-led message still holds the messages after it once Claude takes the first.
     """
-    monkeypatch.setattr(claude_native_executor, "_ANSWER_HOLD_S", 0.05)
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_S", 0.05)
     executor = ClaudeNativeExecutor(tmp_path / "bridge")
     claude.busy = True
     await _steer(executor, _SLASH_LED)
 
     await asyncio.wait_for(_steer(executor, "bravo"), timeout=5)
-    monkeypatch.setattr(claude_native_executor, "_ANSWER_HOLD_S", 60.0)
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_S", 60.0)
     await asyncio.wait_for(_steer(executor, "charlie"), timeout=5)
     await asyncio.wait_for(_steer(executor, _SECOND_SLASH_LED), timeout=5)
     assert claude.typed == [_SLASH_LED, "bravo", "charlie", _SECOND_SLASH_LED]

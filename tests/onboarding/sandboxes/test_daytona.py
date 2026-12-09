@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
@@ -10,6 +11,8 @@ from pathlib import Path
 import click
 import pytest
 
+from omnigent.harnesses.opencode_native.app_server import filtered_server_env
+from omnigent.host.connect import _build_runner_env
 from omnigent.onboarding.sandboxes.base import (
     DEFAULT_HOST_IMAGE,
     SandboxCapabilityError,
@@ -17,6 +20,7 @@ from omnigent.onboarding.sandboxes.base import (
 )
 from omnigent.onboarding.sandboxes.daytona import (
     HOST_IMAGE_ENV_VAR,
+    OUTBOUND_PROXY_URL_ENV_VAR,
     SANDBOX_ENV_PASSTHROUGH_ENV_VAR,
     DaytonaSandboxLauncher,
 )
@@ -55,6 +59,8 @@ class _FakeSandboxState(Enum):
     ARCHIVING = "archiving"
     DESTROYING = "destroying"
     DESTROYED = "destroyed"
+    ERROR = "error"
+    BUILD_FAILED = "build_failed"
 
 
 @dataclass
@@ -220,13 +226,21 @@ class _FakeSandbox:
         self.process = _FakeProcess()
         self.fs = _FakeFileSystem()
         self.state = _FakeSandboxState.STARTED
+        self.error_reason: str | None = None
         self.refresh_states: list[_FakeSandboxState] = []
         self.refresh_data_calls: int = 0
         self.start_calls: list[float | None] = []
+        self.stop_calls: list[float | None] = []
+        self.start_waits: list[float | None] = []
+        self.stop_waits: list[float | None] = []
+        self.auto_stop_interval: int = 0
         self.autostop_intervals: list[int] = []
         # Exception ``set_autostop_interval`` raises (models a
         # provider rejection), or ``None`` for normal configuration.
         self.autostop_raises: Exception | None = None
+        self.activity_refreshes: int = 0
+        # Exception ``refresh_activity`` raises, or ``None`` for a normal refresh.
+        self.refresh_activity_raises: Exception | None = None
 
     def refresh_data(self) -> None:
         """Record the state refresh."""
@@ -239,11 +253,40 @@ class _FakeSandbox:
         self.start_calls.append(timeout)
         self.state = _FakeSandboxState.STARTED
 
+    def stop(self, timeout: float | None = 60, force: bool = False) -> None:
+        """Record the stop and settle it, as STOPPED by default."""
+        del force
+        self.stop_calls.append(timeout)
+        self._settle(_FakeSandboxState.STOPPED)
+
+    def wait_for_sandbox_start(self, timeout: float | None = 60) -> None:
+        """Record the wait and settle an in-flight start, as STARTED by default."""
+        self.start_waits.append(timeout)
+        self._settle(_FakeSandboxState.STARTED)
+
+    def wait_for_sandbox_stop(self, timeout: float | None = 60) -> None:
+        """Record the wait and settle an in-flight stop, as STOPPED by default."""
+        self.stop_waits.append(timeout)
+        self._settle(_FakeSandboxState.STOPPED)
+
+    def _settle(self, target: _FakeSandboxState) -> None:
+        """Take the next scripted state, raising on failure states."""
+        self.state = self.refresh_states.pop(0) if self.refresh_states else target
+        if self.state in {_FakeSandboxState.ERROR, _FakeSandboxState.BUILD_FAILED}:
+            raise _FakeDaytonaError(f"Sandbox {self.id} failed with state: {self.state.value}")
+
     def set_autostop_interval(self, interval: int) -> None:
         """Record the configured idle auto-stop interval."""
         if self.autostop_raises is not None:
             raise self.autostop_raises
+        self.auto_stop_interval = interval
         self.autostop_intervals.append(interval)
+
+    def refresh_activity(self) -> None:
+        """Record a reset of the idle auto-stop timer."""
+        if self.refresh_activity_raises is not None:
+            raise self.refresh_activity_raises
+        self.activity_refreshes += 1
 
 
 @dataclass
@@ -260,14 +303,21 @@ class _CreateParams:
     :param env_vars: Injected workload env, or ``None``.
     :param labels: Sandbox labels.
     :param auto_stop_interval: Idle auto-stop minutes (0 = disabled).
+    :param auto_delete_interval: Minutes a stopped sandbox lingers
+        before Daytona deletes it (``None`` = provider default: never).
     :param resources: The ``Resources`` instance passed.
+    :param outbound_proxy_url: Sandbox HTTP(S) proxy URL, or ``None``.
+    :param secrets: Sandbox environment variable names mapped to Daytona secret names, or ``None``.
     """
 
     image: str
     env_vars: dict[str, str] | None
     labels: dict[str, str]
     auto_stop_interval: int
+    auto_delete_interval: int | None
     resources: _FakeResources
+    outbound_proxy_url: str | None
+    secrets: dict[str, str] | None = None
 
 
 @dataclass
@@ -277,10 +327,12 @@ class _FakeResources:
 
     :param cpu: vCPU count.
     :param memory: Memory in GiB.
+    :param disk: Disk in GiB, or ``None`` for Daytona's default.
     """
 
     cpu: int
     memory: int
+    disk: int | None = None
 
 
 @dataclass
@@ -366,6 +418,7 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
                 )
             )
             sandbox = _FakeSandbox(f"dt-new-{len(state.create_calls)}")
+            sandbox.auto_stop_interval = params.auto_stop_interval
             state.sandboxes[sandbox.id] = sandbox
             return sandbox
 
@@ -410,6 +463,7 @@ def fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
     # that assert the no-injection default.
     monkeypatch.delenv(SANDBOX_ENV_PASSTHROUGH_ENV_VAR, raising=False)
     monkeypatch.delenv(HOST_IMAGE_ENV_VAR, raising=False)
+    monkeypatch.delenv(OUTBOUND_PROXY_URL_ENV_VAR, raising=False)
     return _install_fake_daytona(monkeypatch)
 
 
@@ -454,12 +508,42 @@ def test_provision_defaults_official_image_and_disables_autostop(
     # would stop the session host mid-conversation.
     assert create.params.auto_stop_interval == 0
     assert create.params.env_vars is None
+    assert create.params.outbound_proxy_url is None
+    assert create.params.secrets is None
     assert create.params.labels == {"omnigent-name": "managed-abc"}
-    assert create.params.resources == _FakeResources(cpu=2, memory=4)
+    assert create.params.resources == _FakeResources(cpu=2, memory=4, disk=None)
+    # None = Daytona's default (auto-delete disabled), i.e. unchanged
+    # behaviour for a deployment that configures no sizing block.
+    assert create.params.auto_delete_interval is None
     # Cold creates pull + snapshot the image (minutes); the SDK's 60s
     # default only covers the warm path.
     assert create.timeout > 60
     assert create.has_log_callback is True
+
+
+def test_provision_applies_configured_sizing_and_auto_delete(
+    fake_daytona: _FakeDaytonaState,
+) -> None:
+    """
+    Configured ``cpu`` / ``memory`` / ``disk`` reach ``Resources`` and
+    ``auto_delete_interval`` reaches the create params for stopped-sandbox
+    cleanup.
+    """
+    DaytonaSandboxLauncher(cpu=4, memory=8, disk=20, auto_delete_interval=60).provision(
+        "managed-big"
+    )
+
+    [create] = fake_daytona.create_calls
+    assert create.params.resources == _FakeResources(cpu=4, memory=8, disk=20)
+    assert create.params.auto_delete_interval == 60
+
+
+def test_provision_partial_sizing_keeps_defaults(fake_daytona: _FakeDaytonaState) -> None:
+    """Unset sizing fields fall back to the launcher defaults."""
+    DaytonaSandboxLauncher(memory=16).provision("managed-ram")
+
+    [create] = fake_daytona.create_calls
+    assert create.params.resources == _FakeResources(cpu=2, memory=16, disk=None)
 
 
 def test_provision_image_resolution_order(
@@ -478,6 +562,109 @@ def test_provision_image_resolution_order(
     first, second = fake_daytona.create_calls
     assert first.params.image == "docker.io/explicit/img:2"
     assert second.params.image == "docker.io/env/override:1"
+
+
+def test_provision_outbound_proxy_url_from_server_env(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Daytona receives the upstream URL. Runners inherit the sandbox gateway address.
+    """
+    proxy_url = "https://user:pass@proxy.example.com:28431"
+    monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, proxy_url)
+
+    DaytonaSandboxLauncher().provision("a")
+
+    [create] = fake_daytona.create_calls
+    assert create.params.outbound_proxy_url == proxy_url
+    gateway_url = "http://gateway.example:18080"
+    daytona_proxy_env = {
+        "HTTP_PROXY": gateway_url,
+        "HTTPS_PROXY": gateway_url,
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+    }
+    runner_env = _build_runner_env(
+        {**(create.params.env_vars or {}), **daytona_proxy_env},
+        server_url="https://omnigent.example.com",
+        runner_id="runner_abc",
+        binding_token="tok",
+        workspace="/home/daytona/workspace",
+        parent_pid=42,
+    )
+    assert {name: runner_env.get(name) for name in daytona_proxy_env} == daytona_proxy_env
+    assert proxy_url not in runner_env.values()
+
+
+def test_provision_outbound_proxy_url_empty_string_treated_as_unset(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty server env proxy URL is treated as unset."""
+    monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, "")
+
+    DaytonaSandboxLauncher().provision("a")
+
+    [create] = fake_daytona.create_calls
+    assert create.params.outbound_proxy_url is None
+    assert create.params.env_vars is None
+
+
+def test_provision_secrets_forwarded_to_create(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The mounted placeholder and proxy settings survive the host and OpenCode filters."""
+    DaytonaSandboxLauncher(secrets={"OPENAI_API_KEY": "my-secret-name"}).provision("a")
+
+    [create] = fake_daytona.create_calls
+    assert create.params.secrets == {"OPENAI_API_KEY": "my-secret-name"}
+    assert create.params.env_vars is not None
+    secret_env = {
+        "OPENAI_API_KEY": "dtn_secret_example",
+        "HTTPS_PROXY": "http://proxy.example:8080",
+        "NODE_EXTRA_CA_CERTS": "/etc/example/ca.pem",
+        "SSL_CERT_FILE": "/etc/example/ca-bundle.pem",
+    }
+    runner_env = _build_runner_env(
+        create.params.env_vars | secret_env | {"UNRELATED_VALUE": "host-only"},
+        server_url="https://server.example",
+        runner_id="runner",
+        binding_token="token",
+        workspace=str(tmp_path),
+        parent_pid=1,
+    )
+    assert "UNRELATED_VALUE" not in runner_env
+    monkeypatch.setattr(os, "environ", runner_env)
+    opencode_env = filtered_server_env(bridge_dir=tmp_path, auth_secret="test")
+    assert {name: opencode_env.get(name) for name in secret_env} == secret_env
+
+
+@pytest.mark.parametrize(
+    ("outbound_proxy_url", "secrets"),
+    [
+        ("", {"MY_API_KEY": "my-secret-name"}),
+        ("https://proxy.example", None),
+        ("https://proxy.example", {"MY_API_KEY": "my-secret-name"}),
+    ],
+    ids=["secrets", "outbound-proxy", "both"],
+)
+def test_provision_keeps_configured_runner_passthrough(
+    fake_daytona: _FakeDaytonaState,
+    monkeypatch: pytest.MonkeyPatch,
+    outbound_proxy_url: str,
+    secrets: dict[str, str] | None,
+) -> None:
+    """Passthrough names injected through ``env`` stay first and are not repeated."""
+    monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, outbound_proxy_url)
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "MY_API_KEY, HTTP_PROXY")
+
+    DaytonaSandboxLauncher(env=["OMNIGENT_RUNNER_ENV_PASSTHROUGH"], secrets=secrets).provision("a")
+
+    [create] = fake_daytona.create_calls
+    assert create.params.env_vars == {
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
+            "MY_API_KEY,HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy,"
+            "SSL_CERT_FILE,NODE_EXTRA_CA_CERTS,REQUESTS_CA_BUNDLE,CURL_CA_BUNDLE,GIT_SSL_CAINFO"
+        )
+    }
 
 
 def test_provision_env_passthrough_resolves_from_server_env(
@@ -766,20 +953,6 @@ def test_resume_deleted_sandbox_requests_recreation(fake_daytona: _FakeDaytonaSt
         DaytonaSandboxLauncher().resume("dt-gone")
 
 
-def test_resume_destroying_sandbox_preserves_binding(fake_daytona: _FakeDaytonaState) -> None:
-    """Deletion in progress remains retryable until absence is definitive."""
-    launcher = DaytonaSandboxLauncher()
-    sandbox_id = launcher.provision("a")
-    sandbox = fake_daytona.sandboxes[sandbox_id]
-    sandbox.state = _FakeSandboxState.DESTROYING
-
-    with pytest.raises(click.ClickException, match="being deleted; retry later") as exc:
-        launcher.resume(sandbox_id)
-
-    assert not isinstance(exc.value, SandboxGoneError)
-    assert sandbox.start_calls == []
-
-
 def test_resume_provider_failure_does_not_request_replacement(
     fake_daytona: _FakeDaytonaState,
 ) -> None:
@@ -788,6 +961,170 @@ def test_resume_provider_failure_does_not_request_replacement(
 
     with pytest.raises(click.ClickException, match="provider unavailable") as exc:
         DaytonaSandboxLauncher().resume("dt-unknown")
+
+    assert not isinstance(exc.value, SandboxGoneError)
+
+
+def test_stop_parks_sandbox_for_in_place_resume(fake_daytona: _FakeDaytonaState) -> None:
+    """Parking stops compute without deleting, so a later resume reuses the workspace."""
+    launcher = DaytonaSandboxLauncher()
+    sandbox_id = launcher.provision("a")
+    sandbox = fake_daytona.sandboxes[sandbox_id]
+
+    launcher.stop(sandbox_id)
+
+    assert len(sandbox.stop_calls) == 1
+    assert sandbox.state is _FakeSandboxState.STOPPED
+    assert fake_daytona.deleted == []
+
+    launcher.resume(sandbox_id)
+
+    assert sandbox.start_calls == [900.0]
+
+
+@pytest.mark.parametrize(
+    ("state", "refresh_states", "start_waits", "stop_waits", "stop_calls"),
+    [
+        (_FakeSandboxState.STARTED, [], [], [], [900.0]),
+        (_FakeSandboxState.STOPPED, [], [], [], []),
+        (_FakeSandboxState.ARCHIVED, [], [], [], []),
+        (_FakeSandboxState.STOPPING, [], [], [900.0], []),
+        (_FakeSandboxState.ARCHIVING, [_FakeSandboxState.ARCHIVED], [], [], []),
+        (_FakeSandboxState.STARTING, [], [900.0], [], [900.0]),
+        (_FakeSandboxState.RESTORING, [], [900.0], [], [900.0]),
+    ],
+)
+def test_stop_settles_each_state_without_conflicting_transitions(
+    fake_daytona: _FakeDaytonaState,
+    state: _FakeSandboxState,
+    refresh_states: list[_FakeSandboxState],
+    start_waits: list[float],
+    stop_waits: list[float],
+    stop_calls: list[float],
+) -> None:
+    """Parked sandboxes are left alone, and an in-flight start finishes before the stop."""
+    launcher = DaytonaSandboxLauncher()
+    sandbox_id = launcher.provision("a")
+    sandbox = fake_daytona.sandboxes[sandbox_id]
+    sandbox.state = state
+    sandbox.refresh_states = list(refresh_states)
+
+    launcher.stop(sandbox_id)
+
+    assert sandbox.start_waits == start_waits
+    assert sandbox.stop_waits == stop_waits
+    assert sandbox.stop_calls == stop_calls
+    assert sandbox.state in {_FakeSandboxState.STOPPED, _FakeSandboxState.ARCHIVED}
+    assert sandbox.start_calls == []
+    assert fake_daytona.deleted == []
+
+
+@pytest.mark.parametrize(
+    ("state", "settled", "message", "gone", "stop_calls"),
+    [
+        (
+            _FakeSandboxState.STARTED,
+            _FakeSandboxState.DESTROYED,
+            "no longer exists",
+            True,
+            [900.0],
+        ),
+        (
+            _FakeSandboxState.STARTED,
+            _FakeSandboxState.ERROR,
+            "failed with state: error",
+            False,
+            [900.0],
+        ),
+        (_FakeSandboxState.STOPPING, _FakeSandboxState.DESTROYED, "no longer exists", True, []),
+        (
+            _FakeSandboxState.STOPPING,
+            _FakeSandboxState.ERROR,
+            "failed with state: error",
+            False,
+            [],
+        ),
+        (_FakeSandboxState.ARCHIVING, _FakeSandboxState.ERROR, "in state 'error'", False, []),
+        (_FakeSandboxState.ARCHIVING, _FakeSandboxState.DESTROYED, "no longer exists", True, []),
+        (
+            _FakeSandboxState.STARTING,
+            _FakeSandboxState.ERROR,
+            "failed with state: error",
+            False,
+            [],
+        ),
+    ],
+)
+def test_stop_reports_a_transition_that_settles_unusable(
+    fake_daytona: _FakeDaytonaState,
+    state: _FakeSandboxState,
+    settled: _FakeSandboxState,
+    message: str,
+    gone: bool,
+    stop_calls: list[float],
+) -> None:
+    """A stop or wait ending in failure or deletion raises instead of reporting it parked."""
+    launcher = DaytonaSandboxLauncher()
+    sandbox_id = launcher.provision("a")
+    sandbox = fake_daytona.sandboxes[sandbox_id]
+    sandbox.state = state
+    sandbox.refresh_states = [settled]
+
+    with pytest.raises(click.ClickException, match=message) as exc:
+        launcher.stop(sandbox_id)
+
+    assert isinstance(exc.value, SandboxGoneError) is gone
+    assert sandbox.stop_calls == stop_calls
+    assert fake_daytona.deleted == []
+
+
+@pytest.mark.parametrize("transition", ["resume", "stop"])
+@pytest.mark.parametrize(
+    ("state", "message", "gone"),
+    [
+        (_FakeSandboxState.ERROR, "in state 'error': disk quota exceeded", False),
+        (_FakeSandboxState.BUILD_FAILED, "in state 'build_failed'", False),
+        (_FakeSandboxState.DESTROYING, "being deleted; retry later", False),
+        (_FakeSandboxState.DESTROYED, "no longer exists", True),
+    ],
+)
+def test_unusable_states_block_start_and_stop(
+    fake_daytona: _FakeDaytonaState,
+    transition: str,
+    state: _FakeSandboxState,
+    message: str,
+    gone: bool,
+) -> None:
+    """Failed or deleting sandboxes get a diagnosis, and only definitive deletion is gone."""
+    launcher = DaytonaSandboxLauncher()
+    sandbox_id = launcher.provision("a")
+    sandbox = fake_daytona.sandboxes[sandbox_id]
+    sandbox.state = state
+    if state is _FakeSandboxState.ERROR:
+        sandbox.error_reason = "disk quota exceeded"
+
+    with pytest.raises(click.ClickException, match=message) as exc:
+        getattr(launcher, transition)(sandbox_id)
+
+    assert isinstance(exc.value, SandboxGoneError) is gone
+    assert sandbox.start_calls == []
+    assert sandbox.stop_calls == []
+    assert fake_daytona.deleted == []
+
+
+def test_stop_distinguishes_deleted_sandbox_from_provider_failure(
+    fake_daytona: _FakeDaytonaState,
+) -> None:
+    """A missing sandbox is gone; a provider outage keeps the binding for a retry."""
+    with pytest.raises(SandboxGoneError, match="dt-gone"):
+        DaytonaSandboxLauncher().stop("dt-gone")
+
+    fake_daytona.get_raises = _FakeDaytonaError("provider unavailable")
+    with pytest.raises(
+        click.ClickException,
+        match="Could not stop Daytona sandbox 'dt-unknown': provider unavailable",
+    ) as exc:
+        DaytonaSandboxLauncher().stop("dt-unknown")
 
     assert not isinstance(exc.value, SandboxGoneError)
 
@@ -801,10 +1138,11 @@ def test_keep_alive_disables_autostop(fake_daytona: _FakeDaytonaState) -> None:
     launcher = DaytonaSandboxLauncher()
     sandbox_id = launcher.provision("a")
 
-    launcher.keep_alive(sandbox_id)
+    assert launcher.keep_alive(sandbox_id) is None
 
     # 0 = disabled; any other value re-enables the idle reaper.
     assert fake_daytona.sandboxes[sandbox_id].autostop_intervals == [0]
+    assert fake_daytona.sandboxes[sandbox_id].activity_refreshes == 0
 
 
 def test_keep_alive_soft_fails_on_provider_rejection(
@@ -819,11 +1157,59 @@ def test_keep_alive_soft_fails_on_provider_rejection(
     sandbox_id = launcher.provision("a")
     fake_daytona.sandboxes[sandbox_id].autostop_raises = _FakeDaytonaError("nope")
 
-    launcher.keep_alive(sandbox_id)  # must not raise
+    # Must not raise; False tells the managed keepalive loop the call failed.
+    assert launcher.keep_alive(sandbox_id) is False
 
     # The warning names the failure so the user knows the idle-stop
     # risk exists; silence would hide it until the host vanished.
     assert "could not disable idle auto-stop" in capsys.readouterr().out
+
+
+def test_auto_stop_minutes_lets_idle_sandboxes_stop(fake_daytona: _FakeDaytonaState) -> None:
+    """
+    With ``auto_stop_minutes`` set, sandboxes are created with that idle
+    auto-stop, and keep_alive resets the idle timer instead of disabling it.
+    """
+    launcher = DaytonaSandboxLauncher(auto_stop_minutes=60)
+    sandbox_id = launcher.provision("a")
+
+    assert launcher.keep_alive(sandbox_id) is None
+
+    [create] = fake_daytona.create_calls
+    assert create.params.auto_stop_interval == 60
+    sandbox = fake_daytona.sandboxes[sandbox_id]
+    assert sandbox.activity_refreshes == 1
+    assert sandbox.autostop_intervals == []
+
+
+@pytest.mark.parametrize(("existing", "expected"), [(20, 60), (75, 75), (0, 0)])
+def test_keep_alive_protects_existing_auto_stop_after_cadence_change(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, existing: int, expected: int
+) -> None:
+    """A slower keepalive extends only positive timers below the new safety floor."""
+    monkeypatch.setenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", "1800")
+    launcher = DaytonaSandboxLauncher(auto_stop_minutes=90)
+    sandbox_id = launcher.provision("a")
+    # The provider's effective timer can differ from the launcher's cached handle.
+    sandbox = _FakeSandbox(sandbox_id)
+    sandbox.auto_stop_interval = existing
+    fake_daytona.sandboxes[sandbox_id] = sandbox
+
+    assert launcher.keep_alive(sandbox_id) is None
+    assert sandbox.auto_stop_interval == expected
+    assert sandbox.activity_refreshes == 1
+
+
+def test_auto_stop_keep_alive_soft_fails_on_refresh_rejection(
+    fake_daytona: _FakeDaytonaState, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A rejected activity refresh warns and reports ``False`` instead of raising."""
+    launcher = DaytonaSandboxLauncher(auto_stop_minutes=60)
+    sandbox_id = launcher.provision("a")
+    fake_daytona.sandboxes[sandbox_id].refresh_activity_raises = _FakeDaytonaError("nope")
+
+    assert launcher.keep_alive(sandbox_id) is False
+    assert "could not keep sandbox" in capsys.readouterr().out
 
 
 # ── put / wheel_install_command ─────────────────────────────

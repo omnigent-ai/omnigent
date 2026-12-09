@@ -22,8 +22,57 @@ test LOC; fewer lines alone do not establish adequate coverage.
 
 - Add a unit test for non-trivial functions, methods, and exported APIs. Add
   coverage when changed behavior needs it.
-- Run the relevant tests before submitting. Document unrelated pre-existing
-  failures in the PR description.
+- Standalone local tests are optional, not a prerequisite for every commit or
+  push. When a behavior change needs an additional local check, use only the
+  smallest directly relevant non-browser test. Follow the proportional rules
+  below for styling changes and document unrelated failures in the PR.
+
+## Stay focused and keep verification proportional
+
+- Complete the requested change directly. Do not add unsolicited cleanup,
+  unrelated refactors, documentation edits, audits, or adjacent behavior work.
+- For small, reversible UI styling changes (colors, opacity, blur, radius,
+  spacing, and shadows), do not automatically add or run tests, type checks,
+  builds, linters, browser checks, or other proactive verification.
+- For behavior changes that need verification, use the smallest directly
+  relevant local check. Do not expand into broad suites, viewport/scroll
+  investigations, or unrelated regression checks without a concrete need.
+- Do not repeat checks for successive styling tweaks after the shared
+  implementation has already been validated.
+- Follow explicit requests to stop or skip checks immediately. Required commit
+  and push hooks still run when committing or pushing; never bypass them.
+- During authorized PR fixes, commit and push each completed fix promptly after
+  the required hooks pass. Do not hold fixes locally while waiting for other CI
+  results or run extra local tests solely as a prerequisite to pushing.
+
+## Feature flags
+
+When adding or changing a feature flag, authors and reviewers must check that it:
+
+- Turns on and off live, without a restart. Read the flag at the point of use,
+  never cache it at startup, and stop background work when it turns off.
+  Work may start at the next natural trigger after it turns on.
+- Is safe in a mixed fleet of servers, runners and hosts on older and newer code.
+  No rollout or rollback step may assume every process has the new code.
+- Adds no load while off: no new loops, timers, polling, work on every request,
+  connect or message of a hot path, or work that fans out to everything a runner,
+  host or user owns; no pool, executor, concurrency or connection sizing, or
+  unbounded reads. The off path adds none of that load and keeps existing
+  protections. A bounded primary-key read on a path that already queries isn't
+  new load.
+- Is described in the PR body: name each flag and its default, what runs when
+  it is on (including frequency and queries per pass), and how the off path
+  and mixed-fleet behavior were checked.
+
+Only real load risks need a gate. Use one default-off check at a single choke
+point before any new load runs, and reuse an existing flag where one fits.
+Code behind an existing live default-off check before any I/O is already gated;
+a check that only says the feature might be on is not enough.
+No gate is needed for in-memory or text changes, or validation; error or status
+codes, or one-off startup queries; per-process client code; tests, docs or CI;
+or code that already does nothing while its feature is off.
+Schema changes roll out separately and need approval. State their deploy order;
+migrations cannot be flagged, but code using the new schema must be gated.
 
 ## Dependency changes
 
@@ -37,20 +86,68 @@ label yourself; a human maintainer adds it after checking the mirror.
 
 ## Committing
 
-Run the `pre-commit` hook before committing (`pre-commit run --all-files`, or
-let it run on staged files via `git commit`). Fix any issues it reports so the
-commit lands clean — CI runs the same checks.
+New text and filenames must follow the reference policy in
+`dev/lint/lint_reference_policy.py`. Use generic names and reserved example
+domains, including in tests and fixtures; do not add deployment-specific
+identifiers or access instructions. The local `reference-policy` hook checks
+staged changes and pushed commits; CI checks the branch diff. Push checks require
+a complete revision range and fail if it is unavailable. Do not add suppressions
+or expand exemptions to make a change pass.
+
+The `pre-commit` hooks are the local gate, and CI runs the same checks. They
+run on `git commit` and again on `git push` only after they are installed:
+`just ensure` does that (or `just hooks` on its own), once per clone. Worktrees
+share the clone's `.git`, so one install covers them all.
+
+- Never pass `--no-verify`. A hook failure is a finding to fix, not a gate to
+  skip; the push hook will fail on the same commits anyway.
+- Files written through shell heredocs or scripts are unformatted until a hook
+  or `just lint` touches them. Let the required formatting hooks validate them;
+  a duplicate standalone Prettier run is not required before pushing. If a
+  manual check is needed, read its exit code rather than grepping hook output.
+- To check by hand, `just lint` runs the hooks over staged files and
+  `just lint-all` over the whole tree. Fix what they report, re-stage, commit.
 
 ## Local development shortcuts
 
 Use `just` for common tasks; run `just --list` for grouped recipes.
 
-- `just ensure` — install/check prerequisites
+- `just ensure` — install/check prerequisites, including the git hooks
 - `just run-ios` / `just run-android` — build/run mobile apps
 - `just dev` / `just dev-mobile` — start the omnigent dev pod
+- `just dev ui` — run only this checkout's UI against an existing server
+  (`--server <url>`, `--prod` for the production build, `--https` for HTTP/2)
 - `just electron-dev` / `just electron-build` — Electron desktop shell
-- `just lint` / `just lint-all` — run pre-commit
+- `just lint` / `just lint-all` — run pre-commit; `just hooks` — install the git hooks
 - `just normalize-locks` — rewrite lockfile registries to PyPI/npmjs.org
+
+### Local development database
+
+- Always use the shared `~/.omnigent/chat.db` when starting or reusing a local
+  Omnigent development backend, unless the user explicitly requests isolated data.
+- Reuse a healthy backend using that database when available. Otherwise pass
+  `--database-uri "sqlite:///$HOME/.omnigent/chat.db"` explicitly to
+  `uv run --no-sync omnigent server`; do not let worktree-specific state or the
+  default `omnidev` pod select a separate database.
+- For `server --background`, set
+  `OMNIGENT_DATABASE_URI="sqlite:///$HOME/.omnigent/chat.db"` in the environment;
+  the background launcher does not forward the `--database-uri` option.
+- Point the frontend and host at the same backend, and verify the backend's
+  resolved database URI before reporting that the development servers are ready.
+- Automated tests retain their isolated databases.
+
+### No proactive browser-based verification
+
+- Do not run browser-based verification: no manual browser interaction,
+  Playwright or other browser E2E runs, browser screenshots, or recordings.
+  Only an explicit user request for browser verification in the current task
+  authorizes an exception. This prohibition takes precedence over browser-drive
+  guidance in feature maps and other repository documentation.
+- Standalone local tests, type checks, builds, and linters are optional. Prefer
+  required Git hooks and GitHub CI; use a focused non-browser local check only
+  when it is needed to diagnose or validate the requested change.
+- Reading CI logs and artifacts or updating existing browser-test source does
+  not authorize launching a local browser or rerunning browser tests locally.
 
 ## Pull requests
 
@@ -105,8 +202,23 @@ human, such as concrete manual behavior checks, rather than only listing unit
 test commands. Don't leave the user guessing how to confirm the work — tell
 them exactly what to do.
 
-To drive the app yourself and prove a user-facing change on every entry point a
-user can reach, start with `feature-map/README.md`, then read the relevant maps and linked skills.
+For web UI changes, give the user these commands to run themselves, from the
+checkout or worktree that has the change:
+
+- `just dev ui` (or `just dev ui --server <url>`) when only `web/` changed: it
+  runs this checkout's UI against a server they already use. Use `just dev`
+  when the server or host changed too. Add `--prod` when the behavior depends on
+  the production build (bundling, load performance) and `--https` when it
+  depends on HTTP/2 (for example, many streams to one origin).
+- For a flag listed in `OVERRIDABLE_UI_FEATURES`
+  (`web/src/lib/uiFeatureOverrides.ts`), tell them to turn it on for their
+  browser: ⌘K (Ctrl+K) → **Override UI feature flag…** → the flag → On. If that
+  command is missing, search ⌘K for **Enable feature preview: new QuickPick
+  command palette** first. Other flags need `OMNIGENT_FEATURES` on the server
+  (see `designs/FEATURE_FLAGS.md`).
+
+Use `feature-map/README.md` and the relevant maps as references for user-facing
+behavior, following the local-code-only verification preference above.
 
 ## Deprecating features
 

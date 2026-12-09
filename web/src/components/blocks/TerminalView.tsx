@@ -7,9 +7,19 @@
 // returned cleanup).
 
 import { Loader2Icon } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Button } from "@/components/ui/button";
+import { FileDropOverlay } from "@/components/FileDropOverlay";
+import { FindBar } from "@/components/FindBar";
 import { toast } from "sonner";
 import {
   isTerminalClipboardWritePending,
@@ -29,9 +39,32 @@ import {
   type TerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useDesktopHostId, useDesktopHostIdRead } from "@/lib/desktopHostId";
+import {
+  TERMINAL_FILE_DROP_LABEL,
+  TERMINAL_FILE_SEND_DROP_LABEL,
+  TERMINAL_LOCAL_PATH_DROP_LABEL,
+} from "@/lib/terminalFileInput";
+import { sendTerminalFile } from "@/lib/terminalFilesApi";
+import { hasTerminalLocalPathsBridge } from "@/lib/nativeBridge";
+import { terminalLocalPathsAvailable } from "@/lib/terminalLocalPaths";
+import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
+import { useTerminalFind } from "./useTerminalFind";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
-import { resolveInitialAttachUrl, watchDirectUpgrade, withAttachParams } from "@/lib/terminals";
+import { CLAUDE_TERMINAL_ID, registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
+import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
+import {
+  isTerminalLaunching,
+  resolveInitialAttachUrl,
+  subscribeTerminalLaunches,
+  terminalLaunchMode,
+  watchDirectUpgrade,
+  withAttachParams,
+} from "@/lib/terminals";
 import { getSessionHost, markHostKeyless, isHostKeyless } from "@/lib/sessionHost";
+import { noteTerminalInput } from "@/lib/terminalInputTimes";
 import {
   TerminalClipboardPrompt,
   type TerminalClipboardDecision,
@@ -45,7 +78,6 @@ import {
   isUnexpectedTerminalClose,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
-  terminalTheme,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
 
@@ -84,6 +116,9 @@ export const RECONNECT_BACKOFF_MS = [
  * plain reset-on-connect, a connect→drop hot loop would retry forever.
  */
 export const RECONNECT_STABLE_MS = 30_000;
+
+/** Closes an attach can get when it arrives before its shell exists. */
+const LAUNCH_REFUSAL_CODES: ReadonlySet<number> = new Set([4404, 4500]);
 
 function isReconnectableTerminalClose(code: number): boolean {
   return (
@@ -129,6 +164,8 @@ interface TerminalViewProps {
   resumeTarget?: "session" | "sandbox";
   /** Whether the optional resume action is currently in flight. */
   resumePending?: boolean;
+  /** When provided, the parent increments this after successful recovery to redial a closed bridge. */
+  resumeGeneration?: number;
   /**
    * False while the surface is mounted but hidden (a pre-warmed attach
    * kept alive behind the chat view). The session stays connected either
@@ -137,6 +174,11 @@ interface TerminalViewProps {
    * Default true.
    */
   active?: boolean;
+  /**
+   * Whether the terminal is on screen, holding the keyboard or not: a split's other panes
+   * are shown but not active. Drops bind to a shown terminal. Defaults to ``active``.
+   */
+  shown?: boolean;
   /**
    * Whether the terminal grabs keyboard focus when its WS connects. Defaults
    * to ``active`` — a foreground surface claims the keyboard as it comes up.
@@ -157,6 +199,24 @@ interface TerminalViewProps {
   directAttachUrl?: string;
 }
 
+/** Whether a session's host is this computer: null while the desktop shell hasn't said yet. */
+function hostIsThisMachine(
+  sessionHostId: string | null,
+  desktopHostId: string | null | undefined,
+): boolean | null {
+  // A session with no host is never this computer's to type paths for.
+  if (sessionHostId === null) return false;
+  if (desktopHostId === undefined) return null;
+  return sessionHostId === desktopHostId;
+}
+
+/** The drop cue's label: what a drop on this terminal does. */
+function terminalDropLabel(takesNoDrop: boolean, typesLocalPaths: boolean): string {
+  if (takesNoDrop) return TERMINAL_FILE_DROP_LABEL;
+  if (typesLocalPaths) return TERMINAL_LOCAL_PATH_DROP_LABEL;
+  return TERMINAL_FILE_SEND_DROP_LABEL;
+}
+
 export function TerminalView({
   sessionId,
   terminalId,
@@ -167,7 +227,9 @@ export function TerminalView({
   onResume,
   resumeTarget = "session",
   resumePending = false,
+  resumeGeneration,
   active = true,
+  shown = active,
   focusOnConnect = active,
   directAttachUrl,
 }: TerminalViewProps) {
@@ -188,6 +250,11 @@ export function TerminalView({
     return true;
   }, []);
   const [state, setState] = useState<ConnectionState>({ kind: "connecting" });
+  const commandDrafts = useContext(ShellCommandDraftContext);
+  const draftKey = `${sessionId}:${terminalId}`;
+  const draft = commandDrafts?.drafts[draftKey];
+  const pastedCommandRef = useRef<string | null>(null);
+  const setDraft = commandDrafts?.setDraft;
   const [connectAttempt, setConnectAttempt] = useState(0);
   const [resumeError, setResumeError] = useState<string | null>(null);
   const clipboardServerIdentity = getOmnigentServerIdentity();
@@ -265,18 +332,23 @@ export function TerminalView({
   // Consecutive re-dial attempts in the current outage. A ref, not
   // state: it only feeds the scheduling effect, never the render.
   const reconnectAttemptsRef = useRef(0);
+  // Whether the current attach was dialed while its shell's create was in
+  // flight (``await_launch``); such an attach gets one re-dial on 4404.
+  const dialedDuringLaunchRef = useRef(false);
   // Epoch ms when the current connection opened, or null while down.
   // Lets the close handler tell "stable connection finally dropped"
   // (reset the budget) from "re-dial died straight away" (burn it).
   const connectedAtRef = useRef<number | null>(null);
-  // A Settings change re-themes a live terminal through the setTheme effect below.
-  const isDark = useTerminalIsDark();
-  const terminalBackground = terminalTheme(isDark).background;
+  // A Settings or theme change re-themes a live terminal through the setTheme effect below.
+  const { isDark, colors: terminalColors } = useTerminalSurfaceColors();
+  const terminalBackground = terminalColors.background;
   // Stable ref so the theme-update effect can reach the live session
   // without adding isDark to the attachSession deps (which would
   // reconnect the WebSocket on every theme change).
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
+  const terminalColorsRef = useRef(terminalColors);
+  terminalColorsRef.current = terminalColors;
   const sessionRef = useRef<TerminalSession | null>(null);
   // Stable refs so callback prop changes never recreate the WS session.
   const onStateChangeRef = useRef(onStateChange);
@@ -287,8 +359,32 @@ export function TerminalView({
   onInputRef.current = onInput;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
   const focusOnConnectRef = useRef(focusOnConnect);
   focusOnConnectRef.current = focusOnConnect;
+  useEffect(() => {
+    if (draft === undefined || !setDraft || !active || readOnly) return;
+    if (state.kind === "closed" || state.kind === "error") {
+      setDraft(draftKey, null);
+      return;
+    }
+    const session = sessionRef.current;
+    if (state.kind !== "connected" || !session || pastedCommandRef.current === draftKey) return;
+    return session.pasteCommand(draft, (error) => {
+      pastedCommandRef.current = draftKey;
+      setDraft(draftKey, null);
+      if (error) toast.error(error);
+      else session.focus();
+    });
+  }, [draft, draftKey, setDraft, active, readOnly, state.kind]);
+  useEffect(() => {
+    const session = sessionRef.current;
+    if (readOnly || terminalId !== CLAUDE_TERMINAL_ID || state.kind !== "connected" || !session) {
+      return;
+    }
+    return registerClaudeDraftTerminal(sessionId, session);
+  }, [sessionId, terminalId, readOnly, state.kind]);
   // Track whether this terminal has already tried a keyless re-dial after a
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.
@@ -301,6 +397,18 @@ export function TerminalView({
   // otherwise holds a loopback socket open for its full timeout.
   const upgradeCtlRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const getFindTarget = useCallback(() => sessionRef.current, []);
+  const find = useTerminalFind({
+    root: rootRef,
+    getTarget: getFindTarget,
+    targetKey: `${connectAttempt}:${state.kind}`,
+    shown,
+    background: terminalBackground,
+  });
+  // A dropped or replaced connection closes find, so a reconnect behaves as it does with find shut.
+  const dismissFindRef = useRef(find.dismiss);
+  dismissFindRef.current = find.dismiss;
 
   useEffect(() => {
     clipboardMountedRef.current = true;
@@ -312,11 +420,15 @@ export function TerminalView({
 
   // Stable dispatcher: updates local state and notifies the parent.
   const notifyState = useCallback((next: ConnectionState) => {
+    if (next.kind === "closed" || next.kind === "error") dismissFindRef.current();
     setState(next);
     onStateChangeRef.current?.(next);
   }, []);
 
   const notifyActivity = useCallback(() => {
+    // Terminal output: the attach reached a live shell, so a later close is
+    // not a launch refusal.
+    dialedDuringLaunchRef.current = false;
     onActivityRef.current?.();
   }, []);
 
@@ -486,6 +598,7 @@ export function TerminalView({
   // arrived in React 19), so without this every remount would abandon
   // the previous session — xterm buffers, observers, and all.
   const disposeActiveSession = useCallback(() => {
+    dismissFindRef.current();
     sessionRef.current?.dispose();
     sessionRef.current = null;
   }, []);
@@ -511,12 +624,21 @@ export function TerminalView({
     setResumeError(null);
     try {
       await onResume();
-      disposeActiveSession();
-      setConnectAttempt((attempt) => attempt + 1);
+      if (resumeGeneration === undefined) {
+        disposeActiveSession();
+        setConnectAttempt((attempt) => attempt + 1);
+      }
     } catch (error) {
       setResumeError(resumeErrorText(error, resumeTarget));
     }
-  }, [onResume, disposeActiveSession, resumeTarget]);
+  }, [onResume, disposeActiveSession, resumeTarget, resumeGeneration]);
+
+  // A new shell whose create may be waking the runner opens its tab at once
+  // but attaches only once the create returns.
+  const launchMode = useSyncExternalStore(subscribeTerminalLaunches, () =>
+    terminalLaunchMode(terminalId),
+  );
+  const waitingForCreate = launchMode === "wait";
 
   const attachSession = useCallback(
     (node: HTMLDivElement | null) => {
@@ -537,6 +659,7 @@ export function TerminalView({
       // handshake. The session's WS ``open`` handler transitions us
       // to ``connected``.
       notifyState({ kind: "connecting" });
+      if (waitingForCreate) return;
 
       // Defer the actual session construction by one microtask so
       // React 19 StrictMode's synchronous attach → cleanup → attach
@@ -564,15 +687,25 @@ export function TerminalView({
         await Promise.resolve();
         if (superseded()) return;
         // Browser WebSockets carry the host ID in the query string so they
-        // reach the replica holding the runner tunnel. Hostless sessions
-        // and direct connections need no routing key.
-        const computedHostId = (() => {
-          if (!isHostRoutingEnabled()) return undefined;
-          if (isDatabricksWorkspace() && keylessRef.current) return undefined;
+        // reach the replica holding the runner tunnel. A host proven keyless
+        // dials unkeyed; a hostless session carries the client's own key.
+        const routing = ((): { hostId?: string; unkeyed?: boolean } => {
+          if (!isHostRoutingEnabled()) return {};
+          if (isDatabricksWorkspace() && keylessRef.current) return { unkeyed: true };
           const h = getSessionHost(sessionId);
-          return h && (!isDatabricksWorkspace() || !isHostKeyless(h)) ? h : undefined;
+          if (!h) return {};
+          return !isDatabricksWorkspace() || !isHostKeyless(h) ? { hostId: h } : { unkeyed: true };
         })();
-        const relayUrl = buildAttachUrl(sessionId, terminalId, readOnly, computedHostId);
+        const awaitLaunch = isTerminalLaunching(terminalId);
+        dialedDuringLaunchRef.current = awaitLaunch;
+        const relayUrl = buildAttachUrl(
+          sessionId,
+          terminalId,
+          readOnly,
+          routing.hostId,
+          awaitLaunch,
+          routing.unkeyed,
+        );
         const directUrl = directAttachUrl ? withAttachParams(directAttachUrl, readOnly) : undefined;
         // Never keep the user waiting on the direct path: this resolves
         // direct only when the loopback listener is already known
@@ -582,15 +715,23 @@ export function TerminalView({
         terminalSession = new TerminalSession(
           node,
           url,
-          notifyState,
+          // A session given up for a later attach, or this view unmounting, reports nothing more.
+          (next) => {
+            if (!superseded()) notifyState(next);
+          },
           isDarkRef.current,
           notifyActivity,
-          notifyInput,
+          // Typing makes an earlier "is this shell idle?" reading of this shell out of date.
+          () => {
+            noteTerminalInput(sessionId, terminalId);
+            notifyInput();
+          },
           !readOnly && activeRef.current,
           notifyClipboardRequest,
           focusOnConnectRef.current,
           terminalId === "terminal_codex_main",
           notifyFileLink,
+          terminalColorsRef.current,
         );
         sessionRef.current = terminalSession;
         // Relay-connected with a direct URL on offer: negotiate the
@@ -625,17 +766,123 @@ export function TerminalView({
       notifyClipboardRequest,
       notifyFileLink,
       disposeActiveSession,
+      waitingForCreate,
     ],
   );
 
   // Push theme changes into the live session without remounting.
   useEffect(() => {
-    sessionRef.current?.setTheme(isDark);
-  }, [isDark]);
+    sessionRef.current?.setTheme(isDark, terminalColors);
+  }, [isDark, terminalColors]);
 
   useEffect(() => {
     sessionRef.current?.setClipboardEnabled(!readOnly && active);
   }, [readOnly, active]);
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+
+  // The pane around the engine: where file pastes and drops are taken and the drop cue shows.
+  const serverInfo = useServerInfo();
+  const fileInputEnabled = isFeatureEnabled(serverInfo, "terminal_file_upload");
+  const [filePane, setFilePane] = useState<HTMLDivElement | null>(null);
+  // Null while the desktop shell is asked, so a drop then never sends a copy of a local file.
+  const [localPathsAvailable, setLocalPathsAvailable] = useState<boolean | null>(() =>
+    hasTerminalLocalPathsBridge() ? null : false,
+  );
+  useEffect(() => {
+    if (!fileInputEnabled) return;
+    let current = true;
+    void terminalLocalPathsAvailable().then((found) => {
+      if (current) setLocalPathsAvailable(found);
+    });
+    return () => {
+      current = false;
+    };
+  }, [fileInputEnabled]);
+  const desktopHostId = useDesktopHostId();
+  const desktopHostIdRef = useRef(desktopHostId);
+  desktopHostIdRef.current = desktopHostId;
+  const desktopHostIdRead = useDesktopHostIdRead();
+  const desktopHostIdReadRef = useRef(desktopHostIdRead);
+  desktopHostIdReadRef.current = desktopHostIdRead;
+  // A gesture binds to this session object, attach and host; anything else changing ends it.
+  const fileDropTarget = useCallback((): TerminalDropTarget | null => {
+    const session = sessionRef.current;
+    const sessionHostId = getSessionHost(sessionId) ?? null;
+    if (!session) return null;
+    // Shown is enough: a drop on a split's unfocused pane is meant for that pane.
+    if (!shownRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
+      return null;
+    }
+    const generation = attachGenerationRef.current;
+    return {
+      sessionHostId,
+      hostIsThisMachine: hostIsThisMachine(
+        sessionHostId,
+        desktopHostIdReadRef.current ? desktopHostIdRef.current : undefined,
+      ),
+      // Only this session's terminal: the server and its runner check that again.
+      send: (file, guard) => sendTerminalFile(sessionId, terminalId, file, guard),
+      isCurrent: () =>
+        shownRef.current &&
+        sessionRef.current === session &&
+        attachGenerationRef.current === generation &&
+        stateRef.current.kind === "connected" &&
+        !readOnlyRef.current &&
+        (getSessionHost(sessionId) ?? null) === sessionHostId,
+      type: (text, onResult) => {
+        session.pasteCommand(text, onResult);
+        // Dropping on a terminal moves the keyboard into it, as a native terminal does.
+        session.focus();
+      },
+    };
+  }, [sessionId, terminalId]);
+  const isFileDragActive = useTerminalFileInput({
+    pane: filePane,
+    enabled: fileInputEnabled,
+    readOnly,
+    noticeId: `terminal-files:${sessionId}:${terminalId}`,
+    localPathsAvailable,
+    dropTarget: fileDropTarget,
+  });
+  const sessionIsHere = hostIsThisMachine(
+    getSessionHost(sessionId) ?? null,
+    desktopHostIdRead ? desktopHostId : undefined,
+  );
+  const dropLabel = terminalDropLabel(
+    // Until the shell says whether it types paths, and if so which host is here, a drop is refused.
+    readOnly || localPathsAvailable === null || (localPathsAvailable && sessionIsHere === null),
+    localPathsAvailable === true && sessionIsHere === true,
+  );
+
+  // An early attach can be refused before its shell exists (4404 before
+  // registration, 4500 while the runner is being rebound). After the create
+  // succeeds, retry once without ``await_launch``. Deliberate closes (e.g.
+  // 4405 detached) and closes after the shell produced output are left alone.
+  const closedByOwnLaunch = state.kind === "closed" && LAUNCH_REFUSAL_CODES.has(state.code);
+  useEffect(() => {
+    if (!dialedDuringLaunchRef.current || launchMode !== null || !closedByOwnLaunch) return;
+    dialedDuringLaunchRef.current = false;
+    reconnectAttemptsRef.current = 0;
+    disposeActiveSession();
+    setConnectAttempt((attempt) => attempt + 1);
+  }, [launchMode, closedByOwnLaunch, disposeActiveSession]);
+  const refusedDuringLaunch = launchMode === "attach" && closedByOwnLaunch;
+  const previousResumeGeneration = useRef(resumeGeneration);
+  useEffect(() => {
+    if (previousResumeGeneration.current === resumeGeneration) return;
+    previousResumeGeneration.current = resumeGeneration;
+    if (resumeGeneration === undefined) return;
+    setResumeError(null);
+    const current = stateRef.current;
+    if (current.kind === "connected") return;
+    reconnectAttemptsRef.current = 0;
+    disposeActiveSession();
+    setConnectAttempt((attempt) => attempt + 1);
+  }, [resumeGeneration, disposeActiveSession]);
 
   // On the hidden→visible edge of a pre-warmed surface: focus the
   // terminal (the session's WS-open focus is a no-op while the element is
@@ -645,8 +892,6 @@ export function TerminalView({
   // immediately with a fresh budget. Reveal is a user signal, exactly
   // like the visibilitychange redial for frozen tabs. Deliberate closes
   // (4xxx) keep the dead-end overlay as ever.
-  const stateRef = useRef(state);
-  stateRef.current = state;
   const wasActiveRef = useRef(active);
   useEffect(() => {
     if (active && !wasActiveRef.current) {
@@ -754,6 +999,7 @@ export function TerminalView({
   // can't paint over body-portaled UI such as the header's session menu.
   return (
     <div
+      ref={rootRef}
       data-testid="terminal-view"
       data-state={state.kind}
       data-terminal-id={terminalId}
@@ -771,19 +1017,41 @@ export function TerminalView({
         />
       )}
       <div
+        ref={setFilePane}
         className="relative min-h-0 flex-1 overflow-hidden p-3"
         style={{ backgroundColor: terminalBackground }}
       >
         <div key={connectAttempt} ref={attachSession} className="h-full w-full overflow-hidden" />
+        {find.open && (
+          <FindBar
+            label="Find in terminal"
+            query={find.query}
+            onQueryChange={find.setQuery}
+            options={find.options}
+            onOptionsChange={find.setOptions}
+            status={find.status}
+            hasMatches={find.hasMatches}
+            onNext={find.next}
+            onPrevious={find.previous}
+            onClose={find.close}
+            focusRequest={find.focusRequest}
+            testIdPrefix="terminal-find"
+            className="absolute top-2 right-2 z-20 max-w-[calc(100%-1rem)]"
+          />
+        )}
         {state.kind !== "connected" && (
           <StatusOverlay
-            state={state}
+            state={refusedDuringLaunch ? { kind: "connecting" } : state}
+            startingShell={waitingForCreate || refusedDuringLaunch}
             reconnectPending={reconnectPending}
             onResume={onResume ? handleResume : undefined}
             resumeTarget={resumeTarget}
             resumePending={resumePending}
             resumeError={resumeError}
           />
+        )}
+        {isFileDragActive && filePane !== null && (
+          <FileDropOverlay container={filePane} label={dropLabel} />
         )}
       </div>
     </div>
@@ -792,6 +1060,7 @@ export function TerminalView({
 
 function StatusOverlay({
   state,
+  startingShell,
   reconnectPending,
   onResume,
   resumeTarget,
@@ -799,6 +1068,8 @@ function StatusOverlay({
   resumeError,
 }: {
   state: ConnectionState;
+  /** True while a new shell waits for its create before attaching. */
+  startingShell: boolean;
   /** True while an automatic re-dial is scheduled for a closed bridge. */
   reconnectPending: boolean;
   onResume?: () => void | Promise<void>;
@@ -813,7 +1084,7 @@ function StatusOverlay({
       {state.kind === "connecting" && (
         <span className="flex items-center gap-2">
           <Loader2Icon className="size-4 animate-spin" />
-          Connecting…
+          {startingShell ? "Starting shell…" : "Connecting…"}
         </span>
       )}
       {state.kind === "closed" && reconnectPending && (
@@ -872,6 +1143,9 @@ function resumeErrorText(error: unknown, target: string): string {
  *     e.g. ``"terminal_bash_s1"``.
  * :param readOnly: If true, requests a read-only attach. Forwarded
  *     to the server as ``?read_only=true``.
+ * :param hostId: The session's host_id, forwarded as ``?omnigent_slice_key=``.
+ * :param awaitLaunch: If true, the terminal's create request is still in
+ *     flight; ``?await_launch=true`` asks the server to wait for it.
  * :returns: The path-and-query portion of the WS URL, e.g.
  *     ``"/v1/sessions/.../resources/terminals/.../attach"``.
  */
@@ -880,6 +1154,7 @@ export function buildAttachPath(
   terminalId: string,
   readOnly: boolean,
   hostId?: string,
+  awaitLaunch = false,
 ): string {
   const path =
     `/v1/sessions/${encodeURIComponent(sessionId)}` +
@@ -893,6 +1168,7 @@ export function buildAttachPath(
   const params = new URLSearchParams();
   if (readOnly) params.set("read_only", "true");
   if (hostId) params.set("omnigent_slice_key", hostId);
+  if (awaitLaunch) params.set("await_launch", "true");
   const qs = params.toString();
   return qs ? `${path}?${qs}` : path;
 }
@@ -909,6 +1185,8 @@ export function buildAttachPath(
  * :param readOnly: If true, requests a read-only attach.
  * :param hostId: The session's host_id, forwarded as the routing key
  *     ``?omnigent_slice_key=``.
+ * :param awaitLaunch: Wait for a terminal whose create is still in flight.
+ * :param unkeyed: Dial without a routing key (a host whose tunnels connected without one).
  * :returns: The fully-qualified ``ws(s)://`` URL.
  */
 function buildAttachUrl(
@@ -916,8 +1194,15 @@ function buildAttachUrl(
   terminalId: string,
   readOnly: boolean,
   hostId?: string,
+  awaitLaunch = false,
+  unkeyed = false,
 ): string {
   // Delegates origin/prefix resolution to the embed host when present
   // (standalone falls back to the current page's origin).
-  return resolveWebSocketUrl(buildAttachPath(sessionId, terminalId, readOnly, hostId));
+  return resolveWebSocketUrl(
+    buildAttachPath(sessionId, terminalId, readOnly, hostId, awaitLaunch),
+    {
+      unkeyed,
+    },
+  );
 }

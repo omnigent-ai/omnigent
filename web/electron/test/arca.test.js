@@ -323,7 +323,7 @@ describe("arca binary resolution", () => {
 });
 
 describe("arca connect command", () => {
-  it("binds remote login and noninteractive startup to the same SPOG workspace", () => {
+  it("binds remote login and noninteractive startup to the same workspace", () => {
     const server = "https://account.databricks.com/omnigent?o=123&test=value";
     const args = buildLoginArgs(server);
     assert.deepEqual(args, [
@@ -388,10 +388,13 @@ describe("arca connect failures", () => {
     }
   });
   it("maps a timeout, sign-in, missing-CLI, and unreachable instance", () => {
-    assert.match(
-      describeConnectFailure({ code: null, stdout: "", stderr: "", timedOut: true }).error,
-      /timed out/i,
+    const timeout = describeConnectFailure({ code: null, stdout: "", stderr: "", timedOut: true });
+    assert.match(timeout.error, /timed out/i);
+    assert.equal(
+      timeout.errorMessage,
+      "Connecting to Arca timed out. The instance may still be starting.",
     );
+    assert.equal(timeout.errorAction, "Check `arca status` and try again.");
 
     const auth = describeConnectFailure({
       code: 1,
@@ -400,11 +403,22 @@ describe("arca connect failures", () => {
     });
     assert.equal(auth.authError, true);
     assert.match(auth.error, /isaac omni login/);
+    assert.equal(auth.errorMessage, "The Arca instance isn't signed in to this server.");
+    assert.equal(
+      auth.errorAction,
+      "Run `arca ssh` and sign in with `isaac omni login <server-url>`, then try again.",
+    );
 
-    assert.match(
-      describeConnectFailure({ code: 127, stdout: "", stderr: "bash: isaac: command not found" })
-        .error,
-      /isn't available on the Arca instance/,
+    const missingCli = describeConnectFailure({
+      code: 127,
+      stdout: "",
+      stderr: "bash: isaac: command not found",
+    });
+    assert.match(missingCli.error, /isn't available on the Arca instance/);
+    assert.equal(missingCli.errorMessage, "`isaac omni` isn't available on the Arca instance.");
+    assert.equal(
+      missingCli.errorAction,
+      "Check the isaac setup there (`arca ssh`, then `isaac omni --help`) and try again.",
     );
     assert.match(
       describeConnectFailure({ code: 1, stdout: "", stderr: "isaac: omni: command not found" })
@@ -412,13 +426,16 @@ describe("arca connect failures", () => {
       /isn't available on the Arca instance/,
     );
 
-    assert.match(
-      describeConnectFailure({
-        code: 1,
-        stdout: "",
-        stderr: "Error connecting to arca. The instance may be stopped or unreachable.",
-      }).error,
-      /arca stop && arca start/,
+    const unreachable = describeConnectFailure({
+      code: 1,
+      stdout: "",
+      stderr: "Error connecting to arca. The instance may be stopped or unreachable.",
+    });
+    assert.match(unreachable.error, /arca stop && arca start/);
+    assert.equal(unreachable.errorMessage, "Couldn't reach the Arca instance.");
+    assert.equal(
+      unreachable.errorAction,
+      "Try `arca stop && arca start` in a terminal, then connect again.",
     );
   });
 
@@ -489,6 +506,7 @@ describe("startArcaConnect / connectArcaHost", () => {
         spawn: (_file, args, opts) => {
           assert.equal(args[5], "login");
           assert.equal(opts.stdio[0], "ignore");
+          assert.equal(opts.detached, true);
           return child;
         },
         onOutput: (text) => chunks.push(text),
@@ -607,21 +625,61 @@ describe("startArcaConnect / connectArcaHost", () => {
     assert.match(result.error, /Arca instance/);
   });
 
-  it("cancel kills the child and resolves as canceled", async () => {
+  function connectionRun(options = {}) {
     let child;
     const run = startArcaConnect("https://srv.example.com", {
       resolveArcaPath: () => "/usr/local/bin/arca",
       spawn: () => {
         child = fakeConnectChild();
+        child.pid = options.pid;
         return child;
       },
+      ...options,
     });
+    return { run, child };
+  }
+
+  it("cancel kills the child and resolves as canceled", async () => {
+    const { run, child } = connectionRun();
     run.cancel();
     assert.equal(child.killed, true);
     child.emit("exit", null); // the kill lands
     const result = await run.promise;
     assert.equal(result.ok, false);
     assert.equal(result.canceled, true);
+  });
+
+  it("cancels the process group and escalates after the launcher exits", async () => {
+    const signals = [];
+    const chunks = [];
+    const { run, child } = connectionRun({
+      pid: 12345,
+      kill: (pid, signal) => signals.push([pid, signal]),
+      killGraceMs: 5,
+      onOutput: (text) => chunks.push(text),
+    });
+    run.cancel();
+    run.cancel();
+    assert.equal((await run.promise).canceled, true);
+    assert.deepEqual(signals, [[-12345, "SIGTERM"]]);
+    child.emit("exit", 0);
+    child.stdout.emit("data", "late output");
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    assert.deepEqual(signals, [
+      [-12345, "SIGTERM"],
+      [-12345, "SIGKILL"],
+    ]);
+    assert.deepEqual(chunks, []);
+  });
+
+  it("does not signal a completed connection when canceled later", async () => {
+    const { run, child } = connectionRun();
+    child.emit("exit", 0);
+    assert.equal((await run.promise).ok, true);
+    run.cancel();
+    assert.deepEqual(child.signals, []);
   });
 
   it("fails cleanly when arca is not installed", async () => {

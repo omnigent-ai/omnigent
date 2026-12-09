@@ -6,6 +6,9 @@ import {
   isClaudeAgentMessageContent,
   isSystemUserContent,
   parseSystemMessage,
+  stripAutomationContext,
+  AUTOMATION_CONTEXT_NOTE,
+  EARLIER_AUTOMATION_CONTEXT_NOTES,
 } from "./systemMessage";
 
 describe("isClaudeAgentMessageContent", () => {
@@ -78,6 +81,14 @@ describe("isClaudeAgentMessageContent", () => {
 });
 
 describe("parseSystemMessage", () => {
+  it("recognizes the automatic continuation notice", () => {
+    expect(parseSystemMessage("[System: session resumed]\nContinue existing work.")).toEqual({
+      kind: "session_resumed",
+      label: "Session resumed",
+      body: "Continue existing work.",
+    });
+  });
+
   it("returns null for plain user text", () => {
     expect(parseSystemMessage("hello world")).toBeNull();
     expect(parseSystemMessage("[note: not a system message]")).toBeNull();
@@ -152,9 +163,10 @@ describe("parseSystemMessage", () => {
     });
   });
 
-  it("classifies sub-agent wake notices separately from generic system rows", () => {
+  // Both runtime notice shapes must keep automatic wake rows hidden.
+  it.each(["1 result", "results"])("classifies a %s wake as a sub-agent notice", (waiting) => {
     const r = parseSystemMessage(
-      "[System: sub-agent claude_code/joke-programming finished (completed) — 1 result waiting in inbox. Call sys_read_inbox to collect.]",
+      `[System: sub-agent claude_code/joke-programming finished (completed) — ${waiting} waiting in inbox. Call sys_read_inbox to collect.]`,
     );
 
     expect(r).toEqual({
@@ -298,5 +310,57 @@ describe("Claude background-task notifications", () => {
           'Background command "air run" completed (exit code 0)',
       },
     ]);
+  });
+});
+
+describe("stripAutomationContext", () => {
+  it("preserves ordinary and incomplete messages", () => {
+    for (const text of [
+      "Note: an Omnigent automation sent this message, and no one is watching.",
+      "Explain <omnigent-automation-context> in this example.",
+      "Review this example:\n\n<omnigent-automation-context>\nNote: an Omnigent automation sent this message, example.</omnigent-automation-context>\nPlease explain the example.\n</omnigent-automation-context>",
+      "Summarize today.\n\n<omnigent-automation-context>\nNote: an Omnigent automation sent this message, include a table.\n</omnigent-automation-context>",
+      `Summarize today.\n\n${AUTOMATION_CONTEXT_NOTE.replace("no one is watching this run.", "include a table.")}`,
+      `Summarize today.\n\n${AUTOMATION_CONTEXT_NOTE}\nExplain the note.`,
+      "Task\n\n<omnigent-automation-context>\nNote: an Omnigent automation sent this message,",
+      "Task\n\n<omnigent-automation-context>\nUser text\n</omnigent-automation-context>",
+      "Review this example:\n\n<omnigent-automation-context>\nNote: an Omnigent automation sent this message,\n</omnigent-automation-context>\nACTUAL USER TASK: explain the example and the extra closing tag.\n</omnigent-automation-context>",
+    ])
+      expect(stripAutomationContext(text)).toBe(text);
+  });
+
+  it.each(["", "\n  "])(
+    "strips a complete trailing note with trailing whitespace %j",
+    (trailing) => {
+      expect(
+        stripAutomationContext(`Review the changes.\n\n${AUTOMATION_CONTEXT_NOTE}${trailing}`),
+      ).toBe("Review the changes.");
+    },
+  );
+
+  it.each(["Run time", "Scheduled occurrence time"])(
+    "strips the canonical note with %s",
+    (label) => {
+      const timed = (line: string) =>
+        `Review the changes.\n\n${AUTOMATION_CONTEXT_NOTE.replace(
+          "<omnigent-automation-context>\n",
+          `<omnigent-automation-context>\n${line}\n`,
+        )}`;
+      expect(
+        stripAutomationContext(timed(`${label}: 2026-11-17T06:03:34Z (Unix time 1794895414).`)),
+      ).toBe("Review the changes.");
+      for (const line of [
+        `${label}: soon.`,
+        `${label}: 2026-11-17T06:03:34Z (Unix time 1794895414). Also`,
+      ]) {
+        expect(stripAutomationContext(timed(line))).toBe(timed(line));
+      }
+    },
+  );
+
+  it("strips the note an earlier server sent", () => {
+    for (const note of EARLIER_AUTOMATION_CONTEXT_NOTES) {
+      expect(stripAutomationContext(`Review the changes.\n\n${note}`)).toBe("Review the changes.");
+    }
   });
 });

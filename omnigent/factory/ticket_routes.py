@@ -1,0 +1,623 @@
+"""Factory's board routes: a project's tickets, their activity, linked sessions and search,
+and what each person has read.
+
+The rules live in :mod:`omnigent.factory.tickets`. Each route passes the Factory gate
+at the least level its action needs, and the service checks the rest, such as who
+may give a sign-off or post a final update. Assignees are shown by their role's
+current name.
+"""
+
+# No ``from __future__ import annotations``: FastAPI must see the routes' dependency
+# annotations, which are local to the router factory, as real objects.
+import asyncio
+import time
+from collections.abc import Callable
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, Path, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+from omnigent.factory import gitlab_status, inbox, tickets
+from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
+from omnigent.factory.module import gate
+from omnigent.factory.ticket_card_status import enrich_ticket_page, name_linked_sessions
+from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
+from omnigent.factory.ticket_store import (
+    DELETE_BATCH,
+    EVENT_PAGE_MAX,
+    FILTER_COUNT_LANES_MAX,
+    OWNER_ID_MAX_CHARS,
+    RELATED_IDS_MAX,
+    TICKET_PAGE_MAX,
+)
+from omnigent.server import github_pr_status
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
+
+#: Default page of the ticket and activity listings.
+TICKET_PAGE = 50
+#: Limit each cleanup request to 5,000 rows while transactions stay small.
+DELETE_BATCHES_PER_REQUEST = 25
+#: Yield between transactions after about two seconds so requests stay short.
+DELETE_REQUEST_SECONDS = 2.0
+#: Latest ``completed_since`` the ticket list takes, in Unix seconds (year 9999).
+COMPLETED_SINCE_MAX = 253_402_300_799
+_ID_MAX_CHARS = 64
+_CURSOR_MAX_CHARS = 200
+#: A lanes cursor carries one base64url owner id: 256 characters of up to 4 UTF-8 bytes
+#: each encode to at most 1,366 characters, plus the cursor's group prefix.
+_LANE_CURSOR_MAX_CHARS = 1_400
+_QUERY_MAX_CHARS = 500
+_AUDIENCE = (
+    "Who it's for. Left out, a person's comment is for the human and an agent's for "
+    "agents; a final update is always for the human."
+)
+_FINAL = (
+    "Post the comment as the ticket's final update, for the human. Only for a ticket "
+    "in an end stage, or that this edit moves to one; needs Editor."
+)
+
+Audience = Literal["human", "agents"]
+Key = Annotated[str, Field(min_length=1, max_length=tickets.LABEL_KEY_MAX_CHARS)]
+Id = Annotated[str, Field(min_length=1, max_length=_ID_MAX_CHARS)]
+
+
+class Label(BaseModel):
+    """A ticket label; an ``assignee`` takes a role's name or id, or a person's email."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: Key
+    value: str = Field(default="", max_length=tickets.LABEL_VALUE_MAX_CHARS)
+
+
+class Output(BaseModel):
+    """A pull request the ticket's work opened, listed on the ticket with its live state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["pull_request"]
+    url: str = Field(min_length=1, max_length=OUTPUT_URL_MAX_CHARS)
+
+
+_OUTPUTS = "Pull requests to list on the ticket; add each one the work opens once."
+
+
+class TicketCreate(BaseModel):
+    """A new ticket; it starts in the project's first stage unless another is named."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=tickets.TITLE_MAX_CHARS)
+    description: str = Field(default="", max_length=tickets.DESCRIPTION_MAX_CHARS)
+    stage_id: Id | None = None
+    labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
+    related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    external_ref: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=OUTPUT_URL_MAX_CHARS,
+        description="Optional HTTP or HTTPS URL saved as a link on the new ticket.",
+    )
+
+
+class TicketEdit(BaseModel):
+    """Changes to a ticket, made at once; a field left out is kept."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=tickets.TITLE_MAX_CHARS)
+    description: str | None = Field(default=None, max_length=tickets.DESCRIPTION_MAX_CHARS)
+    stage_id: Id | None = None
+    add_labels: list[Label] = Field(
+        default_factory=list,
+        max_length=tickets.LABELS_MAX,
+        description="Labels to add, replacing same-key ones, applied to the labels as they are.",
+    )
+    remove_labels: list[Key] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
+    related_ids: list[Id] | None = Field(default=None, max_length=RELATED_IDS_MAX)
+    comment: str | None = Field(default=None, min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
+    audience: Audience | None = Field(default=None, description=_AUDIENCE)
+    final: StrictBool = Field(default=False, description=_FINAL)
+    outputs: list[Output] = Field(
+        default_factory=list, max_length=OUTPUTS_MAX, description=_OUTPUTS
+    )
+
+
+class TicketOwnerChange(BaseModel):
+    """A compare-and-set handoff, separate from ordinary Editor fields."""
+
+    model_config = ConfigDict(extra="forbid")
+    owner_id: str = Field(min_length=1, max_length=OWNER_ID_MAX_CHARS)
+    expected_owner_id: str | None = Field(max_length=OWNER_ID_MAX_CHARS)
+
+
+class CommentCreate(BaseModel):
+    """A comment on a ticket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
+    audience: Audience | None = Field(default=None, description=_AUDIENCE)
+    final: StrictBool = Field(default=False, description=_FINAL)
+    outputs: list[Output] = Field(
+        default_factory=list, max_length=OUTPUTS_MAX, description=_OUTPUTS
+    )
+
+
+class SeenMark(BaseModel):
+    """The latest activity position the person has read on a ticket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    position: int = Field(ge=0, le=2**31 - 1)
+
+
+class SessionLink(BaseModel):
+    """What a linked session did on the ticket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    involvement: str | None = Field(default=None, max_length=tickets.INVOLVEMENT_MAX_CHARS)
+
+
+TicketId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
+TicketNumberReference = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
+SessionId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
+Cursor = Annotated[str | None, Query(max_length=_CURSOR_MAX_CHARS)]
+StageFilter = Annotated[str | None, Query(max_length=_ID_MAX_CHARS)]
+NeedsFilter = Literal["you", "input"]
+_EMPTY_HINT = "; present but empty for tickets without one."
+OwnerFilter = Annotated[
+    str | None,
+    Query(
+        max_length=OWNER_ID_MAX_CHARS,
+        description="The exact user id responsible for the ticket" + _EMPTY_HINT,
+    ),
+]
+Group = Literal["owner", "kind"]
+LaneValues = Annotated[
+    list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]],
+    Query(alias="value", min_length=1, max_length=FILTER_COUNT_LANES_MAX),
+]
+
+
+def _listing(page: dict[str, Any]) -> dict[str, Any]:
+    return {"object": "list", "data": page["data"], "next_cursor": page["next_cursor"]}
+
+
+def create_ticket_router(access: FactoryAccess) -> APIRouter:
+    router = APIRouter(include_in_schema=False)
+    reader = Annotated[FactoryCaller, Depends(gate(access))]
+    person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
+    manager = Annotated[
+        FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
+    ]
+    editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
+    tickets_path = "/projects/{project_id}/tickets"
+    ticket_path = tickets_path + "/{ticket_id}"
+
+    async def run(
+        request: Request,
+        caller: FactoryCaller,
+        action: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        factory = factory_for(request, caller.project.user_id)
+        return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
+
+    @router.post(
+        tickets_path + ":delete-all",
+        description=(
+            "Preview or delete several short batches, for a human owner or Manager. "
+            "Repeat until remaining is zero before deleting a Factory project. "
+            f"Each transaction removes at most {DELETE_BATCH:,} rows; requests stop after "
+            f"{DELETE_BATCHES_PER_REQUEST} batches or about {DELETE_REQUEST_SECONDS:g} seconds. "
+            "dry_run never changes data."
+        ),
+    )
+    async def delete_all_tickets(
+        request: Request, project_id: str, dry_run: bool = False
+    ) -> dict[str, int]:
+        """Preview or delete several short batches, for a human owner or Manager.
+
+        Repeat until ``remaining`` is zero before DELETE of a Factory project.
+        Each transaction uses the ticket store's ``DELETE_BATCH`` row limit. Stop
+        after ``DELETE_BATCHES_PER_REQUEST`` batches or ``DELETE_REQUEST_SECONDS``
+        seconds, checked between transactions. Earlier batches stay committed if
+        a later one fails. ``dry_run`` never changes data.
+        """
+        caller = await require_project(request, project_id, access, cleanup=True)
+        factory = request.app.state.factory
+
+        def clear() -> dict[str, int]:
+            if "factory" not in caller.project.config:
+                return {"deleted": 0, "removed_rows": 0, "remaining": 0}
+            if dry_run:
+                return {
+                    "deleted": 0,
+                    "removed_rows": 0,
+                    "remaining": factory.tickets.count_project_tickets(project_id),
+                }
+            if caller.is_owner:
+                factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
+            started = time.monotonic()
+            progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
+            for _ in range(DELETE_BATCHES_PER_REQUEST):
+                batch = factory.tickets.delete_project_ticket_batch(project_id)
+                progress["deleted"] += batch["deleted"]
+                progress["removed_rows"] += batch["removed_rows"]
+                progress["remaining"] = batch["remaining"]
+                if batch["remaining"] == 0 or time.monotonic() - started >= DELETE_REQUEST_SECONDS:
+                    break
+            return progress
+
+        return await asyncio.to_thread(clear)
+
+    @router.get(tickets_path)
+    async def list_tickets(
+        request: Request,
+        caller: reader,
+        stage_id: StageFilter = None,
+        owner: OwnerFilter = None,
+        kind: Annotated[
+            str | None, Query(max_length=64, description="The indexed kind ID" + _EMPTY_HINT)
+        ] = None,
+        needs: NeedsFilter | None = None,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+        completed_since: int | None = Query(default=None, ge=0, le=COMPLETED_SINCE_MAX),
+    ) -> dict[str, Any]:
+        """The project's tickets, newest first, optionally in one stage.
+
+        *completed_since* (Unix seconds) keeps tickets that finished at or after it, a
+        bounded scan at a time. ``owner`` filters instead: given empty, it selects tickets
+        without an owner; otherwise it matches exactly. The two don't combine (400). A
+        cursor from a different owner or stage is refused (400), and an owner filter gets
+        409 where the database doesn't compare owner ids exactly.
+
+        ``needs=input`` selects open asks; ``needs=you`` selects asks routed to the
+        authenticated viewer, excluding their own questions. These combine with stage
+        and owner, but not completed_since. ``kind`` selects a kind lane; empty selects
+        No kind. Kind can combine with owner or needs through the same bounded scan.
+        Reads examine at most 500 candidates; an empty page can still have a continuation
+        cursor. Action cursors bind the viewer, filters and endpoint.
+        """
+        page = await run(
+            request,
+            caller,
+            tickets.list_tickets,
+            stage_id=stage_id,
+            owner=owner,
+            kind=kind,
+            after=after,
+            limit=limit,
+            completed_since=completed_since,
+            needs=needs,
+        )
+        factory = factory_for(request, caller.project.user_id)
+        page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
+        listing = _listing(page)
+        if kind is not None:
+            listing.update(group="kind", value=kind)
+        return listing
+
+    @router.post(tickets_path)
+    async def create_ticket(
+        request: Request, body: TicketCreate, caller: editor
+    ) -> dict[str, Any]:
+        """File a ticket, with any labels, related tickets or later stage (Editor)."""
+        fields = body.model_dump()
+        return await run(request, caller, tickets.create_ticket, **fields)
+
+    # Before the ticket routes, so these sub-paths aren't read as ticket ids.
+    @router.get(tickets_path + "/search")
+    async def search_tickets(
+        request: Request,
+        caller: reader,
+        q: str = Query(min_length=1, max_length=_QUERY_MAX_CHARS),
+        needs: NeedsFilter | None = None,
+        owner: OwnerFilter = None,
+        stage_id: StageFilter = None,
+        after: Cursor = None,
+        limit: int = Query(default=tickets.SEARCH_PAGE_DEFAULT, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """Tickets whose title or description holds every word of ``q``, newest first.
+
+        Each call reads a bounded window of tickets; ``next_cursor`` continues the search.
+        """
+        page = await run(
+            request,
+            caller,
+            tickets.search_tickets,
+            q,
+            needs=needs,
+            owner=owner,
+            stage_id=stage_id,
+            after=after,
+            limit=limit,
+        )
+        return _listing(page)
+
+    @router.get(tickets_path + "/summary")
+    async def ticket_summary(
+        request: Request,
+        caller: reader,
+        needs: NeedsFilter | None = None,
+        owner: OwnerFilter = None,
+        q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
+    ) -> dict[str, Any]:
+        """How many tickets each stage holds, counted up to a bound per stage, with the
+        delivered and cancelled totals of the end stages.
+
+        With ``needs``, ``owner`` or ``q``, all stages share a 500-candidate budget.
+        ``complete=true`` proves an exact count; ``count=100, more=true`` proves
+        at least 101 matches. Otherwise ``count=null, complete=false`` means unknown.
+        Unfiltered summaries retain their existing 500 cap per stage.
+        """
+        return await run(
+            request, caller, tickets.ticket_summary, needs=needs, owner=owner, query=q
+        )
+
+    @router.get(tickets_path + "/lanes")
+    async def ticket_lanes(
+        request: Request,
+        caller: reader,
+        group: Group,
+        after: Annotated[
+            str | None,
+            Query(
+                max_length=_LANE_CURSOR_MAX_CHARS,
+                description="A previous page's next_cursor, for the same group",
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        """One page of the board's lanes when it groups by ``group``: the values tickets
+        hold, ``next_cursor`` resuming past them, and on the last page an empty,
+        ``no_value`` lane for tickets without one. Owner lanes are refused (409) where the
+        database doesn't compare owner ids exactly."""
+        return await run(request, caller, tickets.ticket_lanes, group, after=after)
+
+    @router.get(tickets_path + "/counts")
+    async def ticket_counts(
+        request: Request,
+        caller: reader,
+        group: Group,
+        values: LaneValues,
+        needs: NeedsFilter | None = None,
+        owner: OwnerFilter = None,
+        q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
+    ) -> dict[str, Any]:
+        """How many tickets each ``value`` lane of ``group`` holds in each stage, counted
+        up to a bound per cell; an empty ``value`` counts tickets without one. Owner counts
+        are refused (409) where the database doesn't compare owner ids exactly.
+
+        ``needs``, ``owner`` and ``q`` use the same predicates as listing and search.
+        All requested cells share 500 candidates: counts are exact when complete,
+        capped at 100 only after 101 matches, or null when the total is unknown.
+        """
+        return await run(
+            request,
+            caller,
+            tickets.ticket_counts,
+            group,
+            values,
+            needs=needs,
+            owner=owner,
+            query=q,
+        )
+
+    @router.get(tickets_path + "/owner-candidates")
+    async def list_owner_candidates(
+        request: Request,
+        caller: manager,
+        after: str | None = Query(None, max_length=1024),
+        limit: int = Query(50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return await run(request, caller, tickets.owner_candidates, after=after, limit=limit)
+
+    @router.post(ticket_path + "/owner")
+    async def reassign_ticket_owner(
+        request: Request,
+        ticket_id: TicketId,
+        body: TicketOwnerChange,
+        caller: manager,
+    ) -> dict[str, Any]:
+        return await run(request, caller, tickets.reassign_owner, ticket_id, **body.model_dump())
+
+    @router.get(tickets_path + "/numbers/{ticket_ref}")
+    async def get_ticket_by_number(
+        request: Request, ticket_ref: TicketNumberReference, caller: reader
+    ) -> dict[str, Any]:
+        """Resolve a T-number only inside the already-authorized project."""
+        return await run(request, caller, tickets.get_ticket_by_number, ticket_ref)
+
+    @router.get(ticket_path)
+    async def get_ticket(request: Request, ticket_id: TicketId, caller: reader) -> dict[str, Any]:
+        """One ticket, with its open ask."""
+        return await run(request, caller, tickets.get_ticket, ticket_id)
+
+    @router.get(ticket_path + "/final-result")
+    async def final_result(
+        request: Request, ticket_id: TicketId, caller: reader
+    ) -> dict[str, Any]:
+        """The current completion's final update, or an explicit bounded-read status."""
+        return await run(request, caller, tickets.final_result, ticket_id)
+
+    @router.patch(ticket_path)
+    async def update_ticket(
+        request: Request, ticket_id: TicketId, body: TicketEdit, caller: editor
+    ) -> dict[str, Any]:
+        """Edit, move, label and comment on a ticket at once (Editor).
+
+        Sign-offs need their giver: ``product-ok``, ``risk-ok`` and ``push-ok`` a
+        Manager in person, ``owner-ok`` the owner in person, and ``approved`` the owner
+        or one of its reviewers.
+        """
+        fields = body.model_dump(exclude_unset=True)
+        return await run(request, caller, tickets.update_ticket, ticket_id, **fields)
+
+    @router.post(ticket_path + "/comments")
+    async def comment_on_ticket(
+        request: Request, ticket_id: TicketId, body: CommentCreate, caller: editor
+    ) -> dict[str, Any]:
+        """Comment on a ticket, or post its final update (Editor)."""
+        return await run(
+            request, caller, tickets.comment_on_ticket, ticket_id, **body.model_dump()
+        )
+
+    @router.get(ticket_path + "/events")
+    async def list_events(
+        request: Request,
+        ticket_id: TicketId,
+        caller: reader,
+        after: Cursor = None,
+        newest_first: bool = False,
+        since_position: int | None = Query(default=None, ge=0, le=2**31 - 1),
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """Activity in position order; *newest_first* pages backwards through older events."""
+        page = await run(
+            request,
+            caller,
+            tickets.list_events,
+            ticket_id,
+            after=after,
+            since_position=since_position,
+            limit=limit,
+            newest_first=newest_first,
+        )
+        return _listing(page)
+
+    @router.get(ticket_path + "/pull-requests")
+    async def list_pull_requests(
+        request: Request, ticket_id: TicketId, caller: reader, after: Cursor = None
+    ) -> dict[str, Any]:
+        """One page of the ticket's linked pull requests, newest first, without reading
+        GitHub; ``next_cursor`` continues with older ones."""
+        page = await run(request, caller, tickets.pull_requests, ticket_id, after=after)
+        return _listing(page)
+
+    @router.get(ticket_path + "/pull-requests/status")
+    async def pull_request_statuses(
+        request: Request, ticket_id: TicketId, caller: person, after: Cursor = None
+    ) -> dict[str, Any]:
+        """Live state and CI for a person, on the linked listing page at the same cursor.
+
+        GitHub uses the caller's connection or public reads; GitLab reads only public
+        MRs on configured instances. Neither provider receives the other's credentials.
+        """
+        linked = await run(request, caller, tickets.pull_requests, ticket_id, after=after)
+        urls = [pr["url"] for pr in linked["data"]]
+        github_urls = [url for url in urls if github_pr_status.is_github_pull_request(url)]
+
+        async def github() -> list[dict[str, Any]]:
+            if not github_urls:
+                return []
+            scope, token = await github_pr_status.viewer_credential(
+                request.app.state, caller.user_id
+            )
+            return await github_pr_status.pull_request_statuses(
+                github_urls, scope=scope, token=token
+            )
+
+        batches = await asyncio.gather(
+            github(), gitlab_status.pull_request_statuses(urls), return_exceptions=True
+        )
+        by_url = {
+            status["url"]: status
+            for batch in batches
+            if isinstance(batch, list)
+            for status in batch
+        }
+        for batch, provider_urls in zip(
+            batches, (github_urls, [url for url in urls if url not in github_urls]), strict=True
+        ):
+            if isinstance(batch, BaseException):
+                reason = "timeout" if isinstance(batch, TimeoutError) else "provider_error"
+                for url in provider_urls:
+                    by_url[url] = {"url": url, "availability": "unavailable", "reason": reason}
+        statuses = [by_url[url] for url in urls if url in by_url]
+        return {"object": "list", "data": statuses}
+
+    @router.get(ticket_path + "/sessions")
+    async def list_sessions(
+        request: Request,
+        ticket_id: TicketId,
+        caller: reader,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+        names: bool = False,
+    ) -> dict[str, Any]:
+        """The sessions linked to a ticket. *names* adds each one's card name and role id,
+        or null for a session the caller can't read."""
+        page = await run(
+            request, caller, tickets.list_sessions, ticket_id, after=after, limit=limit
+        )
+        if names:
+            factory = factory_for(request, caller.project.user_id)
+            page = await asyncio.to_thread(name_linked_sessions, factory, caller, access, page)
+        return _listing(page)
+
+    @router.put(ticket_path + "/sessions/{session_id}")
+    async def link_session(
+        request: Request,
+        ticket_id: TicketId,
+        session_id: SessionId,
+        body: SessionLink,
+        caller: editor,
+    ) -> dict[str, Any]:
+        """Link a session to a ticket, or change what it did there (Editor)."""
+        return await run(
+            request,
+            caller,
+            tickets.link_session,
+            ticket_id,
+            session_id,
+            involvement=body.involvement,
+        )
+
+    @router.delete(ticket_path + "/sessions/{session_id}")
+    async def unlink_session(
+        request: Request, ticket_id: TicketId, session_id: SessionId, caller: editor
+    ) -> dict[str, Any]:
+        """Unlink a session from a ticket (Editor)."""
+        removed = await run(request, caller, tickets.unlink_session, ticket_id, session_id)
+        return {"removed": removed}
+
+    @router.get(ticket_path + "/related")
+    async def related_tickets(
+        request: Request,
+        ticket_id: TicketId,
+        caller: reader,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """One page of the existing tickets a ticket lists as related."""
+        page = await run(
+            request, caller, tickets.related_tickets, ticket_id, after=after, limit=limit
+        )
+        return _listing(page)
+
+    @router.post(ticket_path + "/seen")
+    async def mark_seen(
+        request: Request, ticket_id: TicketId, body: SeenMark, caller: person
+    ) -> dict[str, Any]:
+        """Record that the caller, in person, has read a ticket up to ``position``."""
+        return await run(request, caller, inbox.mark_seen, ticket_id, body.position)
+
+    @router.get("/projects/{project_id}/read-state")
+    async def read_state(
+        request: Request,
+        caller: reader,
+        stage_id: StageFilter = None,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """Which of a page of the board's tickets have activity the caller hasn't read."""
+        page = await run(
+            request, caller, inbox.read_state, stage_id=stage_id, after=after, limit=limit
+        )
+        return _listing(page)
+
+    return router

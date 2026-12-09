@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import logging
 import math
 import os
 import secrets
+import ssl
 import time
 from builtins import ExceptionGroup
 from pathlib import Path
@@ -24,10 +26,23 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.entities import ProviderConnection
 from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
-from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
+from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, build_secret_cipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 _logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _bundled_tls_context() -> ssl.SSLContext:
+    """The bundled CA store changes only with the package, so one context serves every client."""
+    return httpx.create_ssl_context()
+
+
+async def _tls_context() -> ssl.SSLContext:
+    """A verifying context; an operator CA override is reread per client, off the event loop."""
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return await asyncio.to_thread(httpx.create_ssl_context)
+    return _bundled_tls_context()
 
 
 class McpUpstreamError(ConnectionError):
@@ -136,6 +151,10 @@ class McpRegistryConfig(BaseModel):
     def validate_catalog(self) -> McpRegistryConfig:
         if len({s.id for s in self.services}) != len(self.services):
             raise ValueError("MCP service ids must be unique")
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
+        if any(s.id == FACTORY_MCP_SERVICE for s in self.services):
+            raise ValueError(f"MCP service id {FACTORY_MCP_SERVICE!r} is reserved")
         if any(s.oauth for s in self.services) and not self.public_url:
             raise ValueError("public_url is required for OAuth callbacks")
         if self.public_url:
@@ -195,6 +214,17 @@ class McpRegistry:
         if service is None or not service.permits(user_id):
             raise ConnectionError("MCP service is unavailable for this user")
         return service
+
+    def connected(self, service: McpService, user_id: str, app_state: Any) -> bool:
+        """Whether *user_id* has the account *service* needs; blocking store read."""
+        if service.auth in {"github", "databricks"}:
+            store = getattr(app_state, f"{service.auth}_store", None)
+            return store is not None and store.get(user_id) is not None
+        if service.auth in {"oauth", "bearer"}:
+            return (
+                self.store is not None and self.store.get(user_id, f"mcp:{service.id}") is not None
+            )
+        return service.auth == "none"
 
     async def token(self, service: McpService, user_id: str, app_state: Any) -> str | None:
         if service.auth == "none":
@@ -322,9 +352,13 @@ class McpRegistry:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
             async with asyncio.timeout(service.timeout):
+                tls = await _tls_context()
                 async with (
                     httpx.AsyncClient(
-                        headers=headers, follow_redirects=False, timeout=service.timeout
+                        headers=headers,
+                        follow_redirects=False,
+                        timeout=service.timeout,
+                        verify=tls,
                     ) as client,
                     streamable_http_client(service.url, http_client=client) as (
                         read,
@@ -357,6 +391,18 @@ class McpRegistry:
                 failure.status_code,
             )
             raise failure from None
+
+
+def build_mcp_registry_from_env(db_uri: str) -> McpRegistry | None:
+    """Build the operator catalog named by ``OMNIGENT_MCP_REGISTRY``, or ``None`` when unset.
+
+    Invalid catalogs and missing ciphers raise so every server entrypoint fails at startup.
+    """
+    config = McpRegistryConfig.from_env()
+    if config is None:
+        return None
+    cipher = build_secret_cipher()
+    return McpRegistry(config, CredentialStore(db_uri, cipher) if cipher else None)
 
 
 class McpOAuthHooks:

@@ -26,7 +26,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from dev.lint import (
+    lint_floating_runner_image,
+    lint_plane_imports,
     lint_session_list_visibility,
+    lint_sleep_then_assert,
     lint_workspace_scoped_cache,
     lint_young_dependency_floor,
 )
@@ -41,12 +44,17 @@ class Rule:
     hint: str = ""
 
 
-# Registered rules, run in order. lint_workspace_scoped_cache is the first.
+# Registered rules, run in order.
 RULES: list[Rule] = [
     Rule(
         name=lint_workspace_scoped_cache.RULE_NAME,
         check=lint_workspace_scoped_cache.check,
         hint=lint_workspace_scoped_cache.HINT,
+    ),
+    Rule(
+        name=lint_plane_imports.RULE_NAME,
+        check=lint_plane_imports.check,
+        hint=lint_plane_imports.HINT,
     ),
     Rule(
         name=lint_session_list_visibility.RULE_NAME,
@@ -57,6 +65,16 @@ RULES: list[Rule] = [
         name=lint_young_dependency_floor.RULE_NAME,
         check=lint_young_dependency_floor.check,
         hint=lint_young_dependency_floor.HINT,
+    ),
+    Rule(
+        name=lint_floating_runner_image.RULE_NAME,
+        check=lint_floating_runner_image.check,
+        hint=lint_floating_runner_image.HINT,
+    ),
+    Rule(
+        name=lint_sleep_then_assert.RULE_NAME,
+        check=lint_sleep_then_assert.check,
+        hint=lint_sleep_then_assert.HINT,
     ),
 ]
 
