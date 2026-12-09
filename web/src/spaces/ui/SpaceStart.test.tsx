@@ -179,6 +179,14 @@ describe("New space", () => {
     );
   });
 
+  it("names the description's field and its section differently", () => {
+    renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: "New space" });
+    expect(within(dialog).getByRole("textbox", { name: "Describe the space" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("region", { name: "New space" })).toBeInTheDocument();
+    expect(within(dialog).queryByRole("region", { name: "Describe the space" })).toBeNull();
+  });
+
   it("says what a space is first", () => {
     renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />);
     const dialog = screen.getByRole("dialog", { name: "New space" });

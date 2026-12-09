@@ -1962,6 +1962,8 @@ class TestForwardLoopEdges:
         monkeypatch.setattr(fwd, "_post_conversation_item", _fake_item)
         monkeypatch.setattr(fwd, "_post_reasoning_item", _fake_item)
         monkeypatch.setattr(fwd, "_post_external_session_status", _fake_status)
+        client = _FakeAsyncClient()
+        monkeypatch.setattr(fwd.httpx, "AsyncClient", lambda **_kwargs: client)
 
     async def test_turn_ended_failed_posts_failed_edge(self, tmp_path: Path) -> None:
         rows = [_prompt_row(), _assistant_row("u1", "partial"), _turn_ended_row("failed")]

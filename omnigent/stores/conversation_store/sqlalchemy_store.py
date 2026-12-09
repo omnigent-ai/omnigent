@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -32,6 +33,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.selectable import Subquery
@@ -70,6 +72,7 @@ from omnigent.db.enum_codecs import (
 )
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
+    SchemaPolicy,
     _supports_fts5,
     build_search_snippet,
     delete_fts_by_conversation_ids,
@@ -84,6 +87,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
     shared_read_scope,
     strip_nul_bytes,
 )
@@ -136,12 +140,16 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     STARTUP_LABEL,
+    STUCK_LABEL_KEY,
+    STUCK_NOTIFIED_LABEL_KEY,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
     ConversationUpdateResult,
     CreatedSession,
     DailyCostState,
+    DeletedConversation,
+    DeliveryClaim,
     LoopSessionSupersededError,
     ProfileHostBinding,
     SessionActivity,
@@ -191,6 +199,12 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Runners show agents only the first 200 characters of an error body; this fits.
+FAMILY_FULL_MESSAGE = (
+    f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
+    "Archive finished sessions to free room; the oldest archived workers leave the family "
+    "automatically."
+)
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
@@ -748,6 +762,56 @@ def _fetch_labels(
     return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
 
 
+def _oldest_archived(labels_session: Session, member_ids: list[str], count: int) -> list[str]:
+    """Return the members archived longest ago, breaking timestamp ties by ID."""
+    if not member_ids:
+        return []
+    rows = (
+        labels_session.execute(
+            select(SqlConversation.id, SqlConversation.updated_at)
+            .where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id.in_(member_ids),
+                SqlConversation.archived.is_(True),
+            )
+            .with_for_update()
+        )
+        .tuples()
+        .all()
+    )
+    archived_at = dict(
+        labels_session.execute(
+            select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id.in_([row[0] for row in rows]),
+                SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+            )
+        )
+        .tuples()
+        .all()
+    )
+
+    def archived_since(row: tuple[str, int]) -> tuple[int, str]:
+        stamp = archived_at.get(row[0], "")
+        return (int(stamp) if stamp.isdigit() else row[1] or 0, row[0])
+
+    return [row[0] for row in sorted(rows, key=archived_since)[:count]]
+
+
+def _leave_family(session: Session, family_id: str, member_ids: list[str]) -> None:
+    """Detach archived members from a full family."""
+    session.execute(
+        update(SqlConversationMetadata)
+        .where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id.in_(member_ids),
+            SqlConversationMetadata.family_id == family_id,
+        )
+        .values(family_id=None)
+        .execution_options(synchronize_session=False)
+    )
+
+
 def _fetch_labels_bulk(
     session: Session,
     conversation_ids: list[str],
@@ -1037,7 +1101,11 @@ class SqlAlchemyConversationStore(ConversationStore):
     """
 
     def __init__(
-        self, storage_location: str, conversation_storage_location: str | None = None
+        self,
+        storage_location: str,
+        conversation_storage_location: str | None = None,
+        *,
+        schema_policy: SchemaPolicy = "create",
     ) -> None:
         """
         Initialize the SQLAlchemy conversation store.
@@ -1056,7 +1124,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Omnigent DB: agents, hosts, policies, files, user_daily_costs,
         # session_permissions, comments, omnigent_conversation_metadata,
         # session_journal_entries, session_journal_heads.
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.conversation_store",
@@ -1080,7 +1148,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         self._conv_engine = (
             self._engine
             if conv_uri == storage_location
-            else get_or_create_conversation_engine(conv_uri)
+            else get_or_create_conversation_engine(conv_uri, **schema_options(schema_policy))
         )
         self._conv_session = make_named_managed_session_maker(
             self._conv_engine,
@@ -1109,7 +1177,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if self._conv_engine.dialect.name == "sqlite"
             else cast(ColumnElement[Any], SqlConversation.id)
         )
-        ensure_fts_table(self._conv_engine)
+        ensure_fts_table(self._conv_engine, **schema_options(schema_policy))
 
     def _get_meta(self, conversation_id: str) -> SqlConversationMetadata | None:
         """
@@ -1529,6 +1597,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                 row, meta, _fetch_labels(session, conversation_id, keys=label_keys)
             )
 
+    def has_stored_conversation(self, conversation_id: str) -> bool:
+        """Read an AP primary key in the database id form emitted by delete hooks."""
+        with self._conv_session("select_stored_conversation_exists") as session:
+            return (
+                session.scalar(
+                    select(SqlConversation.id)
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id == conversation_id,
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+
     def find_conversation_by_external_session_id(
         self,
         external_session_id: str,
@@ -1815,7 +1898,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
         if not unique_ids:
             return result
-        rows = ap_sess.execute(
+        stmt = (
             select(SqlConversation.parent_conversation_id, SqlConversation.id)
             .where(SqlConversation.workspace_id == current_workspace_id())
             .where(SqlConversation.parent_conversation_id.in_(unique_ids))
@@ -1824,7 +1907,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 desc(SqlConversation.created_at),
                 desc(self._tiebreaker_col),
             )
-        ).all()
+        )
+        rows = ap_sess.execute(stmt).all()
         for parent_id, child_id in rows:
             if parent_id is not None:
                 result[parent_id].append(child_id)
@@ -1854,6 +1938,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).limit(limit)
                 ).all()
             ]
+
+    def list_project_conversation_ids_page(
+        self,
+        project_id: str,
+        *,
+        after: str | None = None,
+        include_after: bool = False,
+        limit: int = 128,
+    ) -> list[str]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        meta = SqlConversationMetadata
+        stmt = select(meta.id).where(
+            meta.workspace_id == current_workspace_id(), meta.project_id == project_id
+        )
+        if after is not None:
+            stmt = stmt.where(meta.id >= after if include_after else meta.id > after)
+        with self._session("list_project_conversation_ids_page") as session:
+            return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
 
     def list_side_chat_ids(
         self,
@@ -2011,7 +2114,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         return run_write_transaction(self._session_immediate, "set_session_todos", write)
 
     def _lock_session_family(self, session: Session, family_id: str) -> SqlPreference:
-        """Keep the family lock after its original session is deleted."""
+        """Keep the family lock after the member naming it is deleted."""
         # ponytail: one retained lock per family; reclaim only with
         # coordinated deletion and admission across split databases.
         from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -2124,10 +2227,21 @@ class SqlAlchemyConversationStore(ConversationStore):
         pin_key = pinned_label_key(user_id)
         family_pin_key = family_pinned_label_key(user_id)
 
+        def clear_departing_pins(labels_session: Session, leaving_ids: list[str]) -> None:
+            if leaving_ids:
+                labels_session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(leaving_ids),
+                        SqlConversationLabel.key == family_pin_key,
+                    )
+                )
+
         def copy_labels(
             labels_session: Session,
             member_ids: list[str],
             *,
+            leaving_ids: list[str],
             label_source_id: str,
             promote_pin: bool,
             project_id: str | None,
@@ -2140,6 +2254,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationLabel.key == family_pin_key,
                     )
                 )
+            clear_departing_pins(labels_session, leaving_ids)
             source_labels = _fetch_labels(
                 labels_session, label_source_id, keys=(PROJECT_LABEL_KEY, pin_key, family_pin_key)
             )
@@ -2170,6 +2285,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _upsert_prepared_labels(labels_session, member_id, updates, now_epoch())
 
         def write(session: Session) -> None:
+            leaving: list[str] = []
             lock_ids = {family_id}
             if move_existing:
                 lock_ids.update(
@@ -2223,15 +2339,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "This session ID is still used by another family",
                         code=ErrorCode.CONFLICT,
                     )
-                if len(set(members) | {source_id, session_id}) > MAX_SESSION_FAMILY_MEMBERS:
-                    raise OmnigentError(
-                        f"A family supports up to {MAX_SESSION_FAMILY_MEMBERS} sessions",
-                        code=ErrorCode.INVALID_INPUT,
+                overflow = len(set(members) | {source_id, session_id}) - MAX_SESSION_FAMILY_MEMBERS
+                if overflow > 0:
+                    # Keep the member naming the family: it is the representative's first choice.
+                    # The live source must also stay available for this admission.
+                    leaving = _oldest_archived(
+                        labels_session,
+                        [member for member in members if member not in (family_id, source_id)],
+                        overflow,
+                    )
+                    if len(leaving) < overflow:
+                        raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+                    if self._conv_engine is not self._engine:
+                        # The pin commit precedes detachment; a retry can safely clear it again.
+                        clear_departing_pins(labels_session, leaving)
+                    _leave_family(session, family_id, leaving)
+                    _logger.info(
+                        "Session family %s: %d archived member(s) left it to admit %s",
+                        family_id,
+                        len(leaving),
+                        session_id,
                     )
                 if self._conv_engine is self._engine:
                     copy_labels(
                         labels_session,
                         [source_id, session_id],
+                        leaving_ids=leaving,
                         label_source_id=source_id,
                         promote_pin=source_meta.family_id is None,
                         project_id=source_meta.project_id,
@@ -2244,7 +2377,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "create_sibling_membership", write)
         if self._conv_engine is not self._engine:
-            # Commit membership before moving pins in a separate database.
+            # Copy the admitted member's labels after membership commits in the other database.
             def finish_labels(session: Session) -> None:
                 family_lock = self._lock_session_family(session, family_id)
                 source_meta = session.get(
@@ -2260,6 +2393,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     copy_labels(
                         labels_session,
                         members if initialize_labels else [session_id],
+                        leaving_ids=[],
                         label_source_id=family_id
                         if initialize_labels and family_id in members
                         else source_id,
@@ -3050,6 +3184,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return set(rows)
 
     supports_session_recovery = True
+    atomic_label_cas = True
 
     def get_session_interruption_time(self, conversation_id: str) -> int | None:
         """Read the interruption error's write time without loading conversation data."""
@@ -3553,6 +3688,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         items: list[NewConversationItem],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -3568,6 +3705,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
+        if delivery_claim is not None and (
+            len(items) != 1 or items[0].stable_id != delivery_claim.completed
+        ):
+            raise ValueError("A delivery claim requires its single stable input")
         now = now_epoch()
 
         # Encode every item payload up front, in one batch, BEFORE opening the
@@ -3654,6 +3795,24 @@ class SqlAlchemyConversationStore(ConversationStore):
             # On PostgreSQL this is a row-level FOR UPDATE lock; on
             # SQLite the database-level lock already serializes.
             self._lock_conversation(session, conversation_id)
+            if delivery_claim is not None:
+                # Lock order: destination conversation, then worker receipt label.
+                # Re-pinning locks only the label; it never locks the destination.
+                changed = cast(
+                    "CursorResult[Any]",
+                    session.execute(
+                        update(SqlConversationLabel)
+                        .where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == delivery_claim.conversation_id,
+                            SqlConversationLabel.key == delivery_claim.label_key,
+                            SqlConversationLabel.value == delivery_claim.expected,
+                        )
+                        .values(value=delivery_claim.completed, updated_at=now_epoch())
+                    ),
+                )
+                if changed.rowcount == 0:
+                    raise OmnigentError("Delivery claim changed", code=ErrorCode.CONFLICT)
 
             # Idempotent-append probe: rows already stored under a stable id are
             # those items' result. Each id is a bind parameter, so probe in bounded
@@ -5214,6 +5373,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         _write_session_recovery(
                             ap_sess, conversation_id, replace(recovery, phase="stopped")
                         )
+                if archived:
+                    self._clear_stuck_tool_call_labels(conversation_id, session=ap_sess)
                 row.archived = archived
                 ap_changed = True
             if label_updates:
@@ -5557,6 +5718,42 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "clear_runner_liveness", write)
 
+    def _clear_stuck_tool_call_labels(
+        self, conversation_id: str, *, session: Session | None = None
+    ) -> None:
+        """Best-effort cleanup; a stale label is inert after the stored status changes."""
+        enabled = self.stuck_tool_call_cleanup_enabled
+        if enabled is None:
+            return
+
+        def clear(transaction: Session) -> None:
+            transaction.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_((STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY)),
+                )
+            )
+
+        try:
+            if not enabled():
+                return
+            if session is not None:
+                # A failed cleanup must not abort the surrounding archive transaction.
+                with session.begin_nested():
+                    clear(session)
+            else:
+                run_write_transaction(
+                    self._conv_session_immediate,
+                    "clear_stuck_tool_call_labels",
+                    clear,
+                    max_retries=0,
+                )
+        except Exception:
+            _logger.warning(
+                "Could not clear stuck-call labels for %s", conversation_id, exc_info=True
+            )
+
     def set_session_live_status(self, conversation_id: str, status: str) -> None:
         """
         Persist the relay-observed turn status for one session.
@@ -5582,6 +5779,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._session_immediate, "set_session_live_status", write)
+        if status != "running":
+            self._clear_stuck_tool_call_labels(conversation_id)
 
     def settle_intentionally_stopped_session(self, conversation_id: str, runner_id: str) -> bool:
         """Settle stop intent without overwriting a replacement runner or failure."""
@@ -5611,9 +5810,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return result.rowcount == 1
 
-        return run_write_transaction(
+        settled = run_write_transaction(
             self._session_immediate, "settle_intentionally_stopped_session", write
         )
+        if settled:
+            self._clear_stuck_tool_call_labels(conversation_id)
+        return settled
 
     def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
         """Settle a stale running row with one conditional update."""
@@ -5643,7 +5845,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return result.rowcount == 1
 
-        return run_write_transaction(self._session_immediate, "settle_orphaned_live_status", write)
+        settled = run_write_transaction(
+            self._session_immediate, "settle_orphaned_live_status", write
+        )
+        if settled:
+            self._clear_stuck_tool_call_labels(conversation_id)
+        return settled
 
     def set_pending_elicitation_count(self, conversation_id: str, count: int) -> None:
         """
@@ -7818,7 +8025,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
     async def delete_conversation(
-        self, conversation_id: str, *, preserve_host_binding: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        preserve_host_binding: str | None = None,
+        run_delete_hooks: bool = True,
     ) -> bool:
         """
         Delete a conversation and all of its descendants, cleaning up
@@ -7834,19 +8045,26 @@ class SqlAlchemyConversationStore(ConversationStore):
             e.g. ``"conv_abc123"``.
         :param preserve_host_binding: Keep the root's metadata reservation for
             same-host replacement. Creation consumes it under the host lock.
+        :param run_delete_hooks: Notify lifecycle hooks unless an internal create
+            failed or lost the role's compare-and-set.
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
+        :raises SQLAlchemyError: When deleting the conversation rows fails, which
+            leaves the conversation in place; a later cleanup failure is logged.
         """
-        # AP rows are deleted first so the conversation is immediately unreachable;
-        # Omnigent-side rows (metadata/comments/policies/permissions) are cleaned up
-        # second. A failure of the second transaction leaves orphaned Omnigent rows
-        # for a conversation that no longer exists — an acceptable best-effort tradeoff.
+        # Public deletion removes AP rows first so the conversation is immediately unreachable.
+        # Metadata and journal cleanup runs after deletion; failures are logged because the
+        # conversation is already gone.
         # Agent rows are never deleted here: agents outlive the sessions using them
         # and only an explicit agent removal deletes one.
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 
-        def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str]] | None:
+        notify_deleted = run_delete_hooks and bool(getattr(self, "_delete_hooks", ()))
+
+        def delete_ap(
+            ap_sess: Session,
+        ) -> tuple[list[str], dict[str, str], dict[str, dict[str, str]]] | None:
             row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if not row:
                 return None
@@ -7866,18 +8084,44 @@ class SqlAlchemyConversationStore(ConversationStore):
                 seen_ids.update(level_ids)
                 subtree_ids.extend(level_ids)
             # Keep origin capture in the same snapshot as the existing subtree deletion.
-            origin_task_ids = ap_sess.scalars(
-                select(SqlConversationLabel.value).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(subtree_ids),
-                    SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-                )
-            ).all()
-            retained_tasks = {
-                continued_sandbox_host_id(task_id, current_workspace_id()): task_id
-                for task_id in origin_task_ids
-                if task_id is not None
-            }
+            deleted_labels: dict[str, dict[str, str]] = {}
+            retained_tasks: dict[str, str] = {}
+            if notify_deleted:
+                for label_ids in batched(subtree_ids, _DELETE_LABEL_BATCH_SIZE):
+                    label_rows = ap_sess.execute(
+                        select(
+                            SqlConversationLabel.conversation_id,
+                            SqlConversationLabel.key,
+                            SqlConversationLabel.value,
+                        ).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id.in_(label_ids),
+                            SqlConversationLabel.key.in_(
+                                (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+                            ),
+                        )
+                    )
+                    for deleted_id, key, value in label_rows:
+                        if value is not None:
+                            if key == PROJECT_IDENTITY_LABEL_KEY:
+                                deleted_labels.setdefault(deleted_id, {})[key] = value
+                            if key == SCHEDULED_TASK_ORIGIN_LABEL_KEY:
+                                retained_tasks[
+                                    continued_sandbox_host_id(value, current_workspace_id())
+                                ] = value
+            else:
+                origin_task_ids = ap_sess.scalars(
+                    select(SqlConversationLabel.value).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(subtree_ids),
+                        SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+                    )
+                ).all()
+                retained_tasks = {
+                    continued_sandbox_host_id(task_id, current_workspace_id()): task_id
+                    for task_id in origin_task_ids
+                    if task_id is not None
+                }
             delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))
             ap_sess.execute(
                 delete(SqlConversationItem).where(
@@ -7899,18 +8143,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             ap_sess.delete(row)
-            return subtree_ids, retained_tasks
+            return subtree_ids, retained_tasks, deleted_labels
 
-        ap_result = run_write_transaction(
-            self._conv_session_immediate,
-            "delete_conversation_rows",
-            delete_ap,
-        )
-        if ap_result is None:
-            return False
-        subtree_ids, retained_tasks = ap_result
-
-        def delete_metadata(session: Session, batch_ids: tuple[str, ...]) -> None:
+        def delete_metadata(
+            session: Session,
+            batch_ids: tuple[str, ...],
+            retained_tasks: dict[str, str],
+            deleted_labels: dict[str, dict[str, str]],
+        ) -> list[DeletedConversation]:
             host_ids = session.scalars(
                 select(SqlConversationMetadata.host_id)
                 .where(
@@ -7929,6 +8169,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .order_by(SqlHost.host_id)
                 .with_for_update()
             ).all()
+            role_ids = [deleted_id for deleted_id in batch_ids if deleted_id in deleted_labels]
+            projects = (
+                dict(
+                    session.execute(
+                        select(
+                            SqlConversationMetadata.id, SqlConversationMetadata.project_id
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_(role_ids),
+                        )
+                    )
+                    .tuples()
+                    .all()
+                )
+                if role_ids
+                else {}
+            )
             session.execute(
                 delete(SqlComment).where(
                     SqlComment.workspace_id == current_workspace_id(),
@@ -7984,19 +8241,66 @@ class SqlAlchemyConversationStore(ConversationStore):
             session.flush()
             for host in hosts:
                 delete_unused_host_in_session(session, host)
-
-        for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
-            run_write_transaction(
-                self._session_immediate,
-                "delete_conversation_metadata",
-                lambda session, batch=batch_ids: delete_metadata(session, batch),
+            return (
+                [
+                    DeletedConversation(
+                        deleted_id, projects.get(deleted_id), deleted_labels.get(deleted_id, {})
+                    )
+                    for deleted_id in batch_ids
+                ]
+                if deleted_labels
+                else []
             )
-        self._delete_session_journals(subtree_ids)
+
+        def cleanup_metadata(
+            subtree_ids: list[str],
+            retained_tasks: dict[str, str],
+            deleted_labels: dict[str, dict[str, str]],
+            deleted_conversations: list[DeletedConversation],
+        ) -> None:
+            for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
+                deleted_conversations.extend(
+                    run_write_transaction(
+                        self._session_immediate,
+                        "delete_conversation_metadata",
+                        lambda session, batch=batch_ids: delete_metadata(
+                            session, batch, retained_tasks, deleted_labels
+                        ),
+                    )
+                )
+
+        ap_result = run_write_transaction(
+            self._conv_session_immediate,
+            "delete_conversation_rows",
+            delete_ap,
+        )
+        if ap_result is None:
+            return False
+        subtree_ids, retained_tasks, deleted_labels = ap_result
+        # Batches that committed before a failure still notify their hooks.
+        deleted_conversations: list[DeletedConversation] = []
+        try:
+            cleanup_metadata(subtree_ids, retained_tasks, deleted_labels, deleted_conversations)
+            self._delete_session_journals(subtree_ids)
+        except SQLAlchemyError:
+            _logger.exception(
+                "Deleted conversation %s but failed to clean up its remaining rows",
+                conversation_id,
+            )
+        if deleted_conversations:
+            from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+
+            # Once deletion commits, cancellation cannot turn its result into a failure.
+            await await_cleanup_task(
+                asyncio.create_task(
+                    asyncio.to_thread(self._notify_deleted, tuple(deleted_conversations))
+                )
+            )
 
         return True
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:
-        """Delete the sessions' journals, at most one batch of entries per transaction.
+        """Delete journals in bounded transactions.
 
         Heads go first, so an append racing the deletion finds its session gone.
         """

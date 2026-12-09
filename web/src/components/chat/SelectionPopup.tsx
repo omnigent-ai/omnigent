@@ -104,12 +104,15 @@ export function SelectionPopupActions({
   onReply,
   onAskInSideChat,
   onAddComment,
+  note,
 }: {
   position: { x: number; y: number };
   onReply: () => void;
   onAskInSideChat?: () => void;
   /** Comments on the selection, like a file's Add comment. */
   onAddComment?: () => void;
+  /** A line under the actions, for example that the selection was shortened. */
+  note?: string;
 }) {
   // Panel containment changes the fixed-position origin; use the viewport.
   return createPortal(
@@ -133,7 +136,7 @@ export function SelectionPopupActions({
         onClick={onReply}
       >
         <CornerUpLeftIcon className="size-3.5" />
-        Reply ↵
+        Reply
       </Button>
       {onAskInSideChat ? (
         <Button
@@ -160,6 +163,11 @@ export function SelectionPopupActions({
           <MessageSquarePlusIcon className="size-3.5" />
           Add comment
         </Button>
+      ) : null}
+      {note ? (
+        <p className="mt-1 rounded-md bg-popover px-2 py-1 text-xs text-muted-foreground shadow-md">
+          {note}
+        </p>
       ) : null}
     </div>,
     getEmbedRoot() ?? document.body,

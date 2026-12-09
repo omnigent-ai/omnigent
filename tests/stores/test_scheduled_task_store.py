@@ -3489,6 +3489,7 @@ def test_uninitialized_discovery_pages_across_workspaces(store):
 
 
 def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, monkeypatch):
+    # Bounded retries must each make progress without purging an unfinished dispatch claim.
     monkeypatch.setattr(store, "_cleanup_batch_size", 2)
     with workspace_scope(31):
         task = _due_task(store, "cleanup")
@@ -3501,6 +3502,13 @@ def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, mo
         )
         for index in range(7):
             store.create_run(_uid(f"old-{index}"), task.id, "succeeded", index)
+        assert store.delete(task.id, drain_history=False)
+        assert store.get(task.id).state == "deleted"
+        assert len(store.list_runs(task.id)[0]) == 6
+        assert store.get_run(run.id) == run
+        assert not store.delete(task.id, drain_history=False)
+        assert len(store.list_runs(task.id)[0]) == 4
+        assert store.get_run(run.id) == run
         original = store._purge_deleted_task_page
         pages = 0
 
@@ -3512,9 +3520,9 @@ def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, mo
             return original(task_id, after=after)
 
         monkeypatch.setattr(store, "_purge_deleted_task_page", fail_second_page)
-        assert store.delete(task.id)
+        assert not store.delete(task.id)
         assert store.get(task.id).state == "deleted"
-        assert len(store.list_runs(task.id)[0]) == 6
+        assert len(store.list_runs(task.id)[0]) == 2
     # The background retry crosses workspace boundaries, but preserves the live run.
     cursor = None
     for _ in range(10):

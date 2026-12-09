@@ -142,7 +142,8 @@ export function PdfDocumentViewer({
   onSetActiveSelection,
   canComment: canEdit,
   selectionActionContainer,
-}: Omit<PdfViewerProps, "conversationId"> & {
+}: Omit<PdfViewerProps, "conversationId" | "data"> & {
+  data: FileContentResponse | Blob;
   canComment: boolean;
   selectionActionContainer?: HTMLElement | null;
 }) {
@@ -171,12 +172,17 @@ export function PdfDocumentViewer({
   // so every load gets its own buffer. Memoized so the Document only reloads
   // when the file changes. A truncated PDF is a partial byte stream pdf.js can't
   // parse, so show the error/banner UI instead.
-  const pdfFile = useMemo(() => (data.truncated ? null : fileContentToBlob(data)), [data]);
+  const truncated = !(data instanceof Blob) && !!data.truncated;
+  const pdfFile = useMemo(() => {
+    if (data instanceof Blob) return data;
+    if (truncated) return null;
+    return fileContentToBlob(data);
+  }, [data, truncated]);
 
   useEffect(() => {
-    setErrored(!!data.truncated);
+    setErrored(truncated);
     setNumPages(0);
-  }, [data]);
+  }, [data, truncated]);
 
   // Measure the container so pages fit its width (minus padding) at scale 1.
   useEffect(() => {
@@ -318,11 +324,11 @@ export function PdfDocumentViewer({
 
   if (errored) {
     const body = centered(
-      data.truncated
+      truncated
         ? "PDF is too large to preview (truncated by the server)."
         : "Unable to render PDF.",
     );
-    if (!data.truncated) return body;
+    if (!truncated) return body;
     return (
       <div className="flex h-full flex-col">
         <TruncatedBanner />

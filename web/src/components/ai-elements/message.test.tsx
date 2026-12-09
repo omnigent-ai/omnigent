@@ -583,7 +583,6 @@ it("leaves Escape to the fullscreen diagram while a question waits", async () =>
           ]}
           onSubmit={vi.fn()}
           onReject={onReject}
-          keyboardActive
         />
       </>,
     );

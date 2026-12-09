@@ -16,6 +16,7 @@ which also moves the tickets of removed stages.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -206,6 +207,12 @@ class Stages(BaseModel):
     def view(self) -> dict[str, Any]:
         """The form the API and tools return, with each stage's outcome."""
         return self.model_dump(mode="json")
+
+
+def stage_settings_fingerprint(stages: Stages) -> str:
+    """Identify completion-relevant state; restoring identical settings restores this value."""
+    fields = sorted((stage.id, stage.is_complete) for stage in stages.stages)
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass(frozen=True)

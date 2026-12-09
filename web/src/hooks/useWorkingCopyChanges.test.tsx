@@ -17,6 +17,8 @@ const workspace = vi.hoisted(() => ({
   serveable: true as boolean | undefined,
   // Whether the last render asked the runner for its listing.
   runnerEnabled: undefined as boolean | undefined,
+  // Whether the session's host lists the working copy from snapshot commits.
+  snapshots: false,
 }));
 
 const sessionAccess = vi.hoisted(() => ({
@@ -103,7 +105,7 @@ function makeOwner(folder?: { repository: string; workspaceKey: string }) {
         listings.push({ resolve, signal, spec });
       }),
     watchRoute: (_target, onRoute) => {
-      queueMicrotask(() => onRoute({ state: "served" }));
+      queueMicrotask(() => onRoute({ state: "served", snapshots: workspace.snapshots }));
       return { stop: () => {}, ask: () => {} };
     },
     readIntent: intent.read,
@@ -143,6 +145,15 @@ function wrapperFor(client: QueryClient, owner?: WorkingCopyComparisonOwner) {
 /** The base command shown as chosen. */
 function checkedId(commands: { id: string; checked?: boolean }[]) {
   return commands.find((command) => command.checked)?.id;
+}
+
+/** The host answers the pending listing that it can't make the comparison, for good. */
+function answerProblem(reason: string) {
+  const pending = listings.at(-1);
+  expect(pending).toBeDefined();
+  act(() => {
+    pending!.resolve({ kind: "unavailable", problem: { reason, transient: false } });
+  });
 }
 
 function answerListing(paths: string[], id = "cmp_1") {
@@ -185,6 +196,7 @@ beforeEach(() => {
   workspace.environmentAvailable = true;
   workspace.environmentRoot = undefined;
   workspace.serveable = true;
+  workspace.snapshots = false;
   // A loaded session with permissions off, as in single-user mode.
   sessionAccess.session = { permissionLevel: null };
   installOwner();
@@ -239,21 +251,106 @@ describe("useWorkingCopyChanges", () => {
     expect(listings).toHaveLength(1);
   });
 
-  it("uses the last commit when the workspace spans several repositories", async () => {
-    workspace.head = {
-      ...workspace.head,
-      data: { available: true, data: [file("a/x.ts", { repository_root: "a" })] },
-    };
-    const { result } = renderHook(() => useWorkingCopyChanges(SESSION, { kind: "surface" }));
-    await waitFor(() => expect(listings).toHaveLength(1));
-    answerListing(["x.ts"]);
-    await waitFor(() =>
-      expect(result.current.comparison).toMatchObject({
-        base: "head",
-        note: "Branch point works for a single Git repository.",
-      }),
-    );
-  });
+  const SNAPSHOT_HOSTS = [
+    ["without snapshots", false],
+    ["where the host keeps snapshots", true],
+  ] as const;
+
+  // In Automatic, a workspace the host can't compare as one repository lists from the runner.
+  const RUNNER_FALLBACKS = [
+    {
+      holds: "sibling repositories",
+      runnerFiles: ["a/x.ts", "b/y.ts"],
+      // The workspace's root isn't a repository, so no host can list it.
+      hostAnswers: (_snapshots: boolean) => answerProblem("not_a_repository"),
+      note: undefined,
+    },
+    {
+      holds: "a nested repository",
+      runnerFiles: ["a/x.ts"],
+      // A snapshot host refuses with multiple_repositories; one without snapshots lists the
+      // root repository's own file.
+      hostAnswers: (snapshots: boolean) =>
+        snapshots ? answerProblem("multiple_repositories") : answerListing(["x.ts"]),
+      note: "Branch point works for a single Git repository.",
+    },
+  ];
+
+  it.each(
+    RUNNER_FALLBACKS.flatMap((fallback) =>
+      SNAPSHOT_HOSTS.map(
+        ([host, snapshots]) => [fallback.holds, host, snapshots, fallback] as const,
+      ),
+    ),
+  )(
+    "lists a workspace holding %s from the runner in Automatic, %s",
+    async (_holds, _host, snapshots, fallback) => {
+      workspace.snapshots = snapshots;
+      workspace.head = {
+        ...workspace.head,
+        data: {
+          available: true,
+          data: fallback.runnerFiles.map((path) =>
+            file(path, { repository_root: path.split("/")[0] }),
+          ),
+        },
+      };
+      const { result } = renderHook(() => useWorkingCopyChanges(SESSION, { kind: "surface" }));
+      await waitFor(() => expect(listings).toHaveLength(1));
+      fallback.hostAnswers(snapshots);
+      await waitFor(() => expect(result.current.comparison.base).toBe("head"));
+      if (fallback.note) expect(result.current.comparison).toMatchObject({ note: fallback.note });
+      expect(workspace.runnerEnabled).toBe(true);
+      expect(result.current.data?.data.map((entry) => entry.path)).toEqual(fallback.runnerFiles);
+    },
+  );
+
+  it.each(SNAPSHOT_HOSTS)(
+    "shows sibling repositories' uncommitted changes from the runner, %s",
+    async (_host, snapshots) => {
+      workspace.snapshots = snapshots;
+      // The last commit is listed only once the workspace is known.
+      workspace.environmentRoot = "/workspace";
+      writeWorkingCopyBaseIntent("head");
+      workspace.head = {
+        ...workspace.head,
+        data: {
+          available: true,
+          data: [
+            file("a/x.ts", { repository_root: "a" }),
+            file("b/y.ts", { repository_root: "b" }),
+          ],
+        },
+      };
+      const { result } = renderHook(() => useWorkingCopyChanges(SESSION, { kind: "surface" }));
+      if (snapshots) {
+        // A snapshot host is asked first; it can't list a workspace that isn't a repository.
+        await waitFor(() => expect(listings).toHaveLength(1));
+        expect(listings[0]!.spec).toEqual(LAST_COMMIT_SPEC);
+        answerProblem("not_a_repository");
+      }
+      await waitFor(() =>
+        expect(result.current.data?.data.map((entry) => entry.path)).toEqual(["a/x.ts", "b/y.ts"]),
+      );
+      // A host without snapshots is never asked for uncommitted changes.
+      expect(listings).toHaveLength(snapshots ? 1 : 0);
+      expect(result.current.comparison.base).toBe("head");
+      expect(workspace.runnerEnabled).toBe(true);
+    },
+  );
+
+  it.each(SNAPSHOT_HOSTS)(
+    "falls back to uncommitted changes in Automatic without a default branch, %s",
+    async (_host, snapshots) => {
+      workspace.snapshots = snapshots;
+      const { result } = renderHook(() => useWorkingCopyChanges(SESSION, { kind: "surface" }));
+      await waitFor(() => expect(listings).toHaveLength(1));
+      answerProblem("no_default_branch");
+      await waitFor(() => expect(result.current.comparison.base).toBe("head"));
+      expect(result.current.comparison).toMatchObject({ note: expect.any(String) });
+      expect(result.current.data?.data.map((entry) => entry.path)).toEqual(["edited.ts"]);
+    },
+  );
 
   it("reads nothing until the session's access is known, then lists for a viewer with files", async () => {
     sessionAccess.session = null;

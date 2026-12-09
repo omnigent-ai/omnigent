@@ -1076,7 +1076,7 @@ class SqlProjectTicket(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    # Maintained on ticket writes; ordinary reads defer these until filtered lanes ship.
+    # Owner is independent of requester; the remaining filter columns are derived on writes.
     # Owner ids compare exactly on MySQL too. Its default collation ignores case
     # and accents, so one owner filter or lane could match several people.
     owner_id: Mapped[str | None] = mapped_column(
@@ -1085,14 +1085,15 @@ class SqlProjectTicket(OmnigentBase):
         .with_variant(MySQLVarchar(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql")
         .evaluates_none(),
         nullable=True,
-        deferred=True,
-        deferred_raiseload=True,
     )
     assignee_id: Mapped[str | None] = mapped_column(
         Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
     kind: Mapped[str | None] = mapped_column(
         String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    number: Mapped[int | None] = mapped_column(
+        BigInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
 
     __table_args__ = (
@@ -1153,7 +1154,26 @@ class SqlProjectTicket(OmnigentBase):
             "created_at",
             "id",
         ),
+        Index(
+            "uq_project_tickets_number",
+            "workspace_id",
+            "project_id",
+            "number",
+            unique=True,
+        ),
     )
+
+
+class SqlProjectTicketCounter(OmnigentBase):
+    """The last committed ticket number allocated within one project."""
+
+    __tablename__ = "project_ticket_counters"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    last_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
 class SqlProjectTicketEvent(OmnigentBase):

@@ -51,6 +51,11 @@ PULL_REQUEST_FINDERS: frozenset[str] = frozenset(
 )
 
 
+# Streaming reads the server may stop on the host when their caller leaves; anything that
+# changes something runs on to its end. Every entry streams and isn't a pull request method.
+CANCELLABLE_STREAMS: frozenset[str] = frozenset({"ReadFile", "SearchText", "ReadBaseFile"})
+
+
 def _snake_case(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 

@@ -2308,3 +2308,24 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
     ]
 
     assert ancestor_ids_from_tree(tree, "a") == [], shape
+
+
+@pytest.mark.parametrize("initial", [None, "1"])
+def test_direct_specs_cannot_seed_the_session_cap(
+    conversation_store: SqlAlchemyConversationStore, initial: str | None
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+    key = TURN_LEVEL_CAP_LABEL
+
+    session = conversation_store.create_conversation()
+    spec = AgentSpec(
+        spec_version=1,
+        guardrails=GuardrailsSpec(labels={key: LabelDef(initial=initial)}),
+    )
+    with pytest.raises(OmnigentError, match="server-internal"):
+        build_policy_engine(
+            spec=spec, conversation_id=session.id, conversation_store=conversation_store
+        )
+    assert key not in conversation_store.get_conversation(session.id).labels

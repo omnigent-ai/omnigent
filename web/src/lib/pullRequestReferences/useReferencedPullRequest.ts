@@ -7,6 +7,7 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 
 import type { CodeHostPullRequest } from "@/lib/codeHosts";
 import { automaticReadsAllowed, useAutomaticReadsAllowed } from "@/lib/githubAutomaticReads";
+import { pullRequestKey } from "@/lib/pullRequestReference";
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { parsePullRequestLookup } from "@/hooks/usePullRequestPreview";
 import { readPullRequestLookupOnHost } from "@/lib/hostPullRequestReads";
@@ -40,7 +41,8 @@ export function keepsCachedReference(
   return incoming.kind === "failed" || cached.readAt >= incoming.readAt;
 }
 
-const FOUND_FRESH_MS = 5 * 60_000;
+/** How long a found answer stays fresh, after which the PR is read again. */
+export const FOUND_FRESH_MS = 5 * 60_000;
 const MISSING_FRESH_MS = 10 * 60_000;
 const FAILED_FRESH_MS = 30_000;
 
@@ -50,9 +52,12 @@ const LOOKUP_FRESH_MS: Record<ReferenceLookup["kind"], number> = {
   failed: FAILED_FRESH_MS,
 };
 
-/** The query key for `url` through `hostSession`'s host: each session's host answers for itself. */
+/**
+ * The query key for `url` through `hostSession`'s host: each session's host answers for itself,
+ * and one PR has one key however its link is written.
+ */
 export function referenceQueryKey(url: string, hostSession: string): readonly unknown[] {
-  return ["pull-request-reference", url, "through-host", hostSession];
+  return ["pull-request-reference", pullRequestKey(url), "through-host", hostSession];
 }
 
 async function lookUpOnHost(conversationId: string, url: string): Promise<ReferenceLookup> {

@@ -7,6 +7,8 @@ every value. A field the request sets itself always wins.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections.abc import Collection, Mapping
 from typing import Any
@@ -28,7 +30,7 @@ _FIELD_FOR_KEY = {
 _PERMISSION_FIELDS = frozenset({"permission_mode", "terminal_launch_args"})
 # The host a web client saves for a project that runs on sandboxes
 # (``SANDBOX_HOST_CHOICE`` in web/src/lib/hostPreferences.ts). It names no host.
-_SANDBOX_HOST_CHOICE = "__sandbox__"
+SANDBOX_HOST_CHOICE = "__sandbox__"
 # The project settings that place a session on a connected host.
 _PLACEMENT_KEYS = frozenset({"host_id", "workspace", "use_worktree", "base_branch"})
 
@@ -50,7 +52,7 @@ def with_project_defaults(
     if managed:
         config = {key: value for key, value in config.items() if key not in _PLACEMENT_KEYS}
     merged = {**config, **overrides}
-    if merged.get("host_id") == _SANDBOX_HOST_CHOICE:
+    if merged.get("host_id") == SANDBOX_HOST_CHOICE:
         del merged["host_id"]
     if merged.get("host_id") is None and "use_worktree" not in overrides:
         merged.pop("use_worktree", None)
@@ -92,3 +94,23 @@ def identity_create_fields(
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("An identity's sessions can't use a mode that skips approval")
     return fields
+
+
+def identity_start_key(
+    identity_id: str,
+    active_session_id: str | None,
+    fields: Mapping[str, Any],
+    *,
+    generated_worktree: bool = False,
+) -> str:
+    """Join only starts with the same binding and resolved launch settings."""
+    stable = dict(fields)
+    if generated_worktree and isinstance(stable.get("git"), dict):
+        stable["git"] = {
+            key: value for key, value in stable["git"].items() if key != "branch_name"
+        }
+    encoded = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(encoded).hexdigest()[:16]
+    return (
+        f"{identity_id}:{active_session_id if active_session_id is not None else 'none'}:{digest}"
+    )

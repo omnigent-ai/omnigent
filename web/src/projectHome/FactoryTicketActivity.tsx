@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -17,6 +18,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   factoryKeys,
   markTicketSeen,
+  type TicketReadPages,
   type ProjectIdentity,
   type TicketEvent,
   type TicketLabel,
@@ -40,6 +42,7 @@ import { apiRoleId, personLabel, personName } from "./factoryTicketLabels";
 import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
+import { FactoryTicketUnreadDivider } from "./FactoryTicketUnreadDivider";
 
 interface ProgrammaticScroll {
   scroller: HTMLElement | Window;
@@ -100,12 +103,14 @@ export function FactoryTicketActivity({
   projectId,
   ticketId,
   lastPosition,
+  firstUnreadPosition,
   viewerId = null,
   fileSessionId = null,
 }: {
   projectId: string;
   ticketId: string;
   lastPosition?: number;
+  firstUnreadPosition: number | null;
   viewerId?: string | null;
   /** A session the viewer can read, whose file viewer opens paths in comments. */
   fileSessionId?: string | null;
@@ -119,7 +124,10 @@ export function FactoryTicketActivity({
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
   const entries = query.events;
-  const grouped = useMemo(() => groupAgentNotes(entries), [entries]);
+  const grouped = useMemo(
+    () => groupAgentNotes(entries, firstUnreadPosition),
+    [entries, firstUnreadPosition],
+  );
   const labelsBefore = useMemo(() => labelsBeforeChanges(entries), [entries]);
   // Folds keep their keys as pages and updates extend them, so each stays one element.
   const [foldKeys, setFoldKeys] = useState<ReadonlyMap<string, string>>(new Map());
@@ -157,7 +165,7 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position);
+  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, viewerId);
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,
@@ -232,6 +240,7 @@ export function FactoryTicketActivity({
         {grouped.map((group) => {
           const renderEntry = (entry: TicketEvent) => (
             <ActivityEntry
+              projectId={projectId}
               key={entry.id}
               event={entry}
               labelsBefore={labelsBefore.get(entry.id)}
@@ -241,16 +250,27 @@ export function FactoryTicketActivity({
               current={entry.position === target}
             />
           );
-          return Array.isArray(group) ? (
-            <AgentNotesFold
-              key={nextFoldKeys.get(group[0].id)}
-              notes={group}
-              open={group.some((note) => openNotes.has(note.id))}
-              onOpenChange={(open) => setNotesOpen(group, open)}
-              renderEntry={renderEntry}
-            />
-          ) : (
-            renderEntry(group)
+          const firstEvent = Array.isArray(group) ? group[0] : group;
+          const groupKey = Array.isArray(group)
+            ? (nextFoldKeys.get(firstEvent.id) ?? firstEvent.id)
+            : firstEvent.id;
+          return (
+            <Fragment key={groupKey}>
+              <FactoryTicketUnreadDivider
+                firstUnreadPosition={firstUnreadPosition}
+                eventPosition={firstEvent.position}
+              />
+              {Array.isArray(group) ? (
+                <AgentNotesFold
+                  notes={group}
+                  open={group.some((note) => openNotes.has(note.id))}
+                  onOpenChange={(open) => setNotesOpen(group, open)}
+                  renderEntry={renderEntry}
+                />
+              ) : (
+                renderEntry(group)
+              )}
+            </Fragment>
           );
         })}
       </ol>
@@ -266,6 +286,7 @@ export function FactoryTicketActivity({
 }
 
 function ActivityEntry({
+  projectId,
   event,
   labelsBefore,
   roles,
@@ -273,6 +294,7 @@ function ActivityEntry({
   fileSessionId,
   current,
 }: {
+  projectId: string;
   event: TicketEvent;
   labelsBefore: readonly TicketLabel[] | undefined;
   roles: ReadonlyMap<string, ProjectIdentity>;
@@ -311,7 +333,9 @@ function ActivityEntry({
       {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
       {body !== null && (
         <div className="rounded-md bg-muted/40 p-2">
-          <FoldedTicketMarkdown sessionId={fileSessionId}>{body}</FoldedTicketMarkdown>
+          <FoldedTicketMarkdown sessionId={fileSessionId} projectId={projectId}>
+            {body}
+          </FoldedTicketMarkdown>
         </div>
       )}
     </li>
@@ -434,11 +458,16 @@ function ActivityPageLoader({
 }
 
 /** Mark only the rendered boundary read; a partial legacy page keeps the unread dot. */
-function useMarkSeen(projectId: string, ticketId: string, lastPosition: number | undefined) {
+function useMarkSeen(
+  projectId: string,
+  ticketId: string,
+  lastPosition: number | undefined,
+  viewerId: string | null,
+) {
   const queryClient = useQueryClient();
   useEffect(() => {
     if (lastPosition === undefined) return;
-    const laneKey = [...factoryKeys.board(projectId), "lane"];
+    const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition)
       .then(async ({ seen_position }) => {
         // A stale lane response must not restore a marker the server acknowledged.
@@ -451,21 +480,57 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
           queryKey: laneKey,
           predicate: (query) => interruptedKeys.has(query.queryHash),
         });
+        queryClient.setQueriesData<TicketReadPages>(
+          { queryKey: factoryKeys.boardReadState(projectId, viewerId) },
+          (pages) =>
+            pages &&
+            Object.fromEntries(
+              Object.entries(pages).map(([cursor, rows]) => [
+                cursor,
+                rows.map((row) => {
+                  if (row.ticket_id !== ticketId) return row;
+                  const effectiveSeen = Math.max(row.seen_position ?? -1, seen_position);
+                  return {
+                    ...row,
+                    seen_position: effectiveSeen,
+                    unread: row.last_position > effectiveSeen,
+                  };
+                }),
+              ]),
+            ),
+        );
         queryClient.setQueriesData<InfiniteData<LanePage>>(
           { queryKey: laneKey },
           (data) =>
             data && {
               ...data,
-              pages: data.pages.map((page) => ({
-                ...page,
-                unread: page.unread.filter(
-                  (id) =>
-                    id !== ticketId ||
-                    page.tickets.some(
-                      (ticket) => ticket.id === id && ticket.last_position > seen_position,
-                    ),
-                ),
-              })),
+              pages: data.pages.map((page) => {
+                const readState = page.readState?.find((row) => row.ticket_id === ticketId);
+                const ticketPosition = page.tickets.find(
+                  (ticket) => ticket.id === ticketId,
+                )?.last_position;
+                const effectiveSeen = Math.max(readState?.seen_position ?? -1, seen_position);
+                const effectiveLast = Math.max(
+                  readState?.last_position ?? -1,
+                  ticketPosition ?? -1,
+                );
+                return {
+                  ...page,
+                  readState: page.readState?.map((row) =>
+                    row.ticket_id === ticketId
+                      ? {
+                          ...row,
+                          last_position: effectiveLast,
+                          seen_position: effectiveSeen,
+                          unread: effectiveLast > effectiveSeen,
+                        }
+                      : row,
+                  ),
+                  unread: page.unread.filter(
+                    (id) => id !== ticketId || effectiveLast > effectiveSeen,
+                  ),
+                };
+              }),
             },
         );
         for (const { query, meta } of interrupted) {
@@ -478,5 +543,5 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
-  }, [projectId, ticketId, lastPosition, queryClient]);
+  }, [projectId, ticketId, lastPosition, queryClient, viewerId]);
 }
