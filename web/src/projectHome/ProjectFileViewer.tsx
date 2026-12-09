@@ -647,12 +647,31 @@ function ProjectDocumentBody({
     [client, projectId, onDirtyChange],
   );
   const [readRefused, setReadRefused] = useState(false);
+  const mime = mimeEssence(file.content_type);
+  // Project uploads are inert unless their served MIME explicitly supports a preview.
+  const textExtension: Record<string, string> = {
+    "text/markdown": "md",
+    "text/x-markdown": "md",
+    "text/csv": "csv",
+    "text/tab-separated-values": "tsv",
+    "application/json": "json",
+    "application/xml": "xml",
+  };
+  const extension =
+    mime === "text/plain" && /\.(md|markdown)$/i.test(file.filename)
+      ? "md"
+      : (textExtension[mime] ?? "txt");
+  const renderPath =
+    mime.startsWith("text/") || mime === "application/json" || mime === "application/xml"
+      ? `${file.id}.${extension}`
+      : file.filename;
   const scope = useMemo(
     () => ({
       projectId,
       portalContainer,
       file: liveFile,
       contentPresentation,
+      renderPath,
       level: readRefused ? 0 : level,
       owner,
       onReadDenied,
@@ -668,6 +687,7 @@ function ProjectDocumentBody({
       projectReadError,
       liveFile,
       contentPresentation,
+      renderPath,
       level,
       owner,
       onReadDenied,
@@ -719,24 +739,6 @@ function ProjectDocumentBody({
   );
   link.searchParams.set("artifact", file.id);
   if (file.ticket_id) link.searchParams.set("ticket", file.ticket_id);
-  const mime = mimeEssence(file.content_type);
-  // Project uploads are inert unless their served MIME explicitly supports a preview.
-  const textExtension: Record<string, string> = {
-    "text/markdown": "md",
-    "text/x-markdown": "md",
-    "text/csv": "csv",
-    "text/tab-separated-values": "tsv",
-    "application/json": "json",
-    "application/xml": "xml",
-  };
-  const extension =
-    mime === "text/plain" && /\.(md|markdown)$/i.test(file.filename)
-      ? "md"
-      : (textExtension[mime] ?? "txt");
-  const renderPath =
-    mime.startsWith("text/") || mime === "application/json" || mime === "application/xml"
-      ? `${file.id}.${extension}`
-      : file.filename;
   const supported =
     (mime.startsWith("text/") && mime !== "text/html") ||
     ["application/json", "application/xml", "application/pdf"].includes(mime) ||

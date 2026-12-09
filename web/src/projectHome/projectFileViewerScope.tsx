@@ -6,6 +6,8 @@ export interface ProjectFileScope {
   projectId: string;
   file: ProjectFile;
   contentPresentation?: FileContentResponse;
+  /** The active viewer's MIME-selected path, including a retained dirty presentation. */
+  renderPath?: string;
   level: number;
   owner: string;
   portalContainer?: HTMLElement | null;

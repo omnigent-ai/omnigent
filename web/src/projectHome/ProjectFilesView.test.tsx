@@ -2392,6 +2392,7 @@ describe("Factory files", () => {
     ["![Relative preview](diagrams/example.png)", "notes.markdown", "text/plain"],
     ["Large preview", "large.md", "text/markdown"],
     ["Small preview", "small.md", "text/markdown"],
+    ["Formatted duplicate", "notes.txt", "text/markdown"],
     [
       "[Related notes](/v1/projects/project/files/other/content)\n\n[Download notes](/v1/projects/project/files/other/content?download=1)",
       "notes.md",
@@ -2401,6 +2402,7 @@ describe("Factory files", () => {
     "keeps uploaded Markdown readable without remote image sources: %s (%s, %s)",
     async (image, filename, content_type) => {
       const projectLink = image.startsWith("[Related notes]");
+      const formattedDuplicate = filename === "notes.txt";
       const fetchRequest = vi.fn();
       vi.stubGlobal("fetch", fetchRequest);
       serve((path) => {
@@ -2422,9 +2424,15 @@ describe("Factory files", () => {
           return json(
             page([{ ...comment, start_index: 2, end_index: 14, anchor_content: "Shared notes" }]),
           );
+        if (formattedDuplicate && path.endsWith("/comments"))
+          return json(
+            page([{ ...comment, start_index: 2, end_index: 12, anchor_content: "key term" }]),
+          );
         if (path.endsWith("/content"))
           return new Response(
-            `# Shared notes\n\nKeep this text.\n\n${image}${filename === "large.md" ? " Plain paragraph.".repeat(18000) : ""}`,
+            formattedDuplicate
+              ? "**key** term\n\nkey term"
+              : `# Shared notes\n\nKeep this text.\n\n${image}${filename === "large.md" ? " Plain paragraph.".repeat(18000) : ""}`,
             {
               headers: { "Content-Type": content_type },
             },
@@ -2435,7 +2443,11 @@ describe("Factory files", () => {
         <ProjectFileViewer
           projectId="project"
           fileId="file"
-          level={image.includes("Relative preview") || projectLink ? LEVEL_EDIT : LEVEL_READ}
+          level={
+            image.includes("Relative preview") || projectLink || formattedDuplicate
+              ? LEVEL_EDIT
+              : LEVEL_READ
+          }
           onClose={() => {}}
           onDeleted={() => {}}
         />
@@ -2463,6 +2475,37 @@ describe("Factory files", () => {
         );
       }
       show(projectLink ? <HostedMarkdown /> : viewer);
+      if (formattedDuplicate) {
+        fireEvent.click(await screen.findByText("Review this"));
+        await waitFor(() => {
+          const paragraphs = screen.getByRole("dialog").querySelectorAll(".tiptap p");
+          expect(paragraphs).toHaveLength(2);
+          expect(
+            Array.from(
+              paragraphs[0].querySelectorAll('.md-comment-active[data-comment-id="comment"]'),
+            )
+              .map((node) => node.textContent)
+              .join(""),
+          ).toBe("key term");
+          expect(
+            paragraphs[1].querySelector('.md-comment-active[data-comment-id="comment"]'),
+          ).toBeNull();
+        });
+        fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
+          button: 0,
+          ctrlKey: false,
+        });
+        fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
+        await waitFor(() =>
+          expect(
+            screen.getByRole("dialog").querySelector('[data-line="1"] .bg-yellow-400\\/25'),
+          ).toHaveStyle({ left: "calc(0.75rem + 2ch)", width: "10ch" }),
+        );
+        expect(
+          screen.getByRole("dialog").querySelector('[data-line="3"] .bg-yellow-400\\/25'),
+        ).toBeNull();
+        return;
+      }
       if (filename === "large.md") await screen.findByRole("button", { name: /View mode:/ });
       else {
         expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();

@@ -144,7 +144,7 @@ export function useComments(sessionId: string | undefined, path?: string): FileC
         else if (comment === null) values.delete(id);
       }
       return [...values.values()]
-        .map((comment) => ({ ...comment, path: project!.file.filename }))
+        .map((comment) => ({ ...comment, path: project!.renderPath ?? project!.file.filename }))
         .sort(
           (left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id),
         );
