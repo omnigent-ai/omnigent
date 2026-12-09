@@ -1693,7 +1693,7 @@ function OwnershipProbe() {
 
 describe("Factory routing and opt-in", () => {
   it.each(["ordered", "scalar"] as const)(
-    "shows a missing reviewer across the board, setup and Team until it's repaired (%s)",
+    "shows and repairs a missing reviewer in setup and Team (%s)",
     async (mode) => {
       const ordered = mode === "ordered";
       const recorded = serve({
@@ -1705,19 +1705,14 @@ describe("Factory routing and opt-in", () => {
       });
       renderHome(true, true);
 
-      const boardStatus = await screen.findByRole("region", { name: "Agent review" });
       const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
-      expect(within(boardStatus).getByText("No reviewer set")).toBeInTheDocument();
-      expect(within(boardStatus).queryByRole("combobox")).not.toBeInTheDocument();
-      expect(within(setupStatus).getByText("No reviewer set")).toBeInTheDocument();
+      expect(await within(setupStatus).findByText("No reviewer set")).toBeInTheDocument();
 
-      // The Team panel the board's status points to shows the same reviewer status.
+      // Neither the board nor the Team panel repeats the reviewer status.
       fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
-      const teamStatus = await within(
-        await screen.findByRole("tabpanel", { name: "Team" }),
-      ).findByRole("region", { name: "Agent review" });
-      expect(within(teamStatus).getByText("No reviewer set")).toBeInTheDocument();
-      expect(within(teamStatus).queryByRole("combobox")).not.toBeInTheDocument();
+      const panel = await screen.findByRole("tabpanel", { name: "Team" });
+      await within(panel).findByRole("list", { name: "Team members" });
+      expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
       const initialDialog = await openTeam();
       pick(initialDialog, "Routing");
       expect(within(initialDialog).getByText("No reviewer set")).toBeInTheDocument();
@@ -1726,10 +1721,7 @@ describe("Factory routing and opt-in", () => {
       fireEvent.change(within(setupStatus).getByRole("combobox", { name: "Choose reviewer" }), {
         target: { value: REVIEWER_ID },
       });
-      // Once a reviewer is set, only setup still names it.
       expect(await within(setupStatus).findByText("Reviewer: Reviewer")).toBeInTheDocument();
-      await waitFor(() => expect(boardStatus).not.toBeInTheDocument());
-      expect(teamStatus).not.toBeInTheDocument();
       expect(writes(recorded).at(-1)).toEqual({
         method: "PUT",
         path: `${PROJECT}/factory/reviewer`,
@@ -1754,10 +1746,6 @@ describe("Factory routing and opt-in", () => {
 
     const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
     expect(await within(setupStatus).findByText("Project owner only")).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
-    const panel = await screen.findByRole("tabpanel", { name: "Team" });
-    await within(panel).findByRole("list", { name: "Team members" });
-    expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
     expect(
       within(setupStatus).queryByText("Automatic review handoffs need a configured role."),
     ).not.toBeInTheDocument();
@@ -1807,8 +1795,6 @@ describe("Factory routing and opt-in", () => {
 
     const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
     expect(await within(setupStatus).findByText("Reviewer: Reviewer")).toBeInTheDocument();
-    // A configured reviewer adds no line to the board.
-    expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
 
     failIdentityReads = true;
     await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
@@ -1817,7 +1803,6 @@ describe("Factory routing and opt-in", () => {
       "Reviewer details may be out of date.",
     );
     expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
 
     const readsBeforeRetry = recorded.filter(
       ({ method, path }) => method === "GET" && path.split("?")[0] === `${PROJECT}/identities`,
@@ -1849,15 +1834,13 @@ describe("Factory routing and opt-in", () => {
       });
       renderHome(true, true);
 
-      const boardStatus = await screen.findByRole("region", { name: "Agent review" });
       const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
-      const picker = within(setupStatus).getByRole("combobox", { name: "Choose reviewer" });
+      const picker = await within(setupStatus).findByRole("combobox", { name: "Choose reviewer" });
       fireEvent.change(picker, { target: { value: REVIEWER_ID } });
 
       expect(await within(setupStatus).findByRole("alert")).toHaveTextContent(
         "Reviewer selection was rejected",
       );
-      expect(within(boardStatus).getByText("No reviewer set")).toBeInTheDocument();
       expect(within(setupStatus).getByText("No reviewer set")).toBeInTheDocument();
       expect(picker).not.toBeDisabled();
     },

@@ -283,12 +283,9 @@ the header menu), and each place is a separate entry point.
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   For every automatic review project, Project settings shows **Reviewer setup**
-  with the configured reviewers or **No reviewer set**. When no reviewer is set,
-  the Board and the Team tool also show an **Agent review** warning once another
-  surface has loaded role details, without adding a role read to Board opening; a
-  configured reviewer adds no line to either. Project settings then offers
-  **Choose an existing role**; selecting one writes immediately through the
-  existing reviewer setting and clears the warnings.
+  with the configured reviewers or **No reviewer set**. When one is missing, it
+  offers **Choose an existing role**; selecting one writes immediately through
+  the existing reviewer setting.
   When Factory and beta storage are available, the owner also gets **Slack
   channels · Beta** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
