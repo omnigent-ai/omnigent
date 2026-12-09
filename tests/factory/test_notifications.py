@@ -29,6 +29,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, normalize_question
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -387,7 +388,9 @@ def _card_fence(label: str, source: str, text: str) -> str:
     )
 
 
-def _card_event(number: int, actor: EventActor) -> TicketEvent:
+def _card_event(
+    number: int, actor: EventActor, payload: dict[str, Any] | None = None
+) -> TicketEvent:
     return TicketEvent(
         0,
         "a" * 32,
@@ -396,7 +399,7 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
         number,
         "comment",
         actor,
-        {"text": f"Note {number}"},
+        payload or {"text": f"Note {number}"},
         1_800_000_001,
         NOTIFICATION_DIGEST_PENDING,
     )
@@ -485,11 +488,47 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
             ),
             id="batch",
         ),
+        # Sorted keys and default spacing: a cut comment that asks something starts
+        # `{"ask": true`, which is how the cards keep its "needs you" highlight.
+        pytest.param(
+            ticket_batch_turn(
+                [
+                    _card_event(
+                        4,
+                        EventActor(user_id="reader@example.com"),
+                        {
+                            "text": "Which window? Café",
+                            "final": False,
+                            "audience": "human",
+                            "ask": True,
+                        },
+                    )
+                ]
+            ),
+            "Ticket activity for you as the project's router. Read the tickets and triage the "
+            "work.\n"
+            + f"\nTicket `{'b' * 32}`: comment.\n"
+            + _card_fence(
+                "TICKET_EVENT",
+                "Ticket activity from reader@example.com",
+                '{"ask": true, "audience": "human", "final": false, "text": "Which window? Café"}',
+            ),
+            id="batch-ask-json",
+        ),
     ],
 )
 def test_routed_ticket_turns_keep_the_text_the_chat_cards_parse(turn: str, expected: str) -> None:
     """Guards the exact turn text the web's ticket cards parse; a Python-only diff hides that."""
     assert turn == expected
+
+
+def test_ask_questions_keep_the_cap_the_chat_cards_assume() -> None:
+    """The cards treat a 500-code-point question as capped when matching a cut snapshot to it.
+
+    That matching is in web/src/lib/ticketUpdateMessage.ts; change both together.
+    """
+    assert ASK_QUESTION_MAX_CHARS == 500
+    assert normalize_question("😀" * 501) == "😀" * 500
 
 
 @pytest.mark.asyncio
