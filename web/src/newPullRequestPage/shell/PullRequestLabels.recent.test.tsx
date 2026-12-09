@@ -1,7 +1,7 @@
 // The label picker's Recent group comes from this device, so it shows at once: while GitHub's
 // list of the repository's labels loads, and when that list can't be read.
 
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
@@ -102,5 +102,44 @@ it("keeps Recent usable when GitHub's list can't be read", async () => {
   expect(within(recent).getByRole("option", { name: /^automerge/ })).toHaveAttribute(
     "aria-checked",
     "true",
+  );
+});
+
+it("keeps the recent label highlighted by the keyboard once GitHub's list arrives", async () => {
+  const docs: PullRequestLabel = { name: "docs", color: "eeeeee", description: null };
+  // Most recent first: automerge, then bug.
+  recordRecentLabels(APP, [bug, automerge], recentLabelsOwner());
+  let answer!: (response: Response) => void;
+  stubFetch(
+    () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  );
+  renderLabels([]);
+  openPicker();
+  const recent = await screen.findByRole("group", { name: "Recent" });
+  const input = screen.getByPlaceholderText("Filter labels…");
+  act(() => input.focus());
+  const bugOption = () => within(recent).getByRole("option", { name: /^bug/ });
+  await waitFor(() =>
+    expect(within(recent).getByRole("option", { name: /^automerge/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    ),
+  );
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  await waitFor(() => expect(bugOption()).toHaveAttribute("aria-selected", "true"));
+
+  await act(async () =>
+    answer(json({ object: "list", data: [automerge, bug, docs], has_more: false })),
+  );
+  await waitFor(() => expect(screen.queryByText("Loading the rest of the labels…")).toBeNull());
+  expect(bugOption()).toHaveAttribute("aria-selected", "true");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(bugOption()).toHaveAttribute("aria-checked", "true");
+  expect(within(recent).getByRole("option", { name: /^automerge/ })).toHaveAttribute(
+    "aria-checked",
+    "false",
   );
 });

@@ -244,28 +244,25 @@ function PullRequestLabelPicker({
         <Command label="Filter labels">
           <CommandInput placeholder="Filter labels…" value={query} onValueChange={setQuery} />
           <CommandList>
-            {/* The labels added recently are on this device, so they show before GitHub's list. */}
+            {/* The labels added recently are on this device, so they show before GitHub's list.
+                Recent keeps one place in every state, so a label highlighted while the rest
+                load stays highlighted once they arrive. */}
+            {recentGroup}
             {repoLabels.isPending ? (
-              <>
-                {recentGroup}
-                <p
-                  role="status"
-                  className={
-                    recentGroup
-                      ? cn(PICKER_NOTE_CLASS, "text-muted-foreground")
-                      : "py-6 text-center text-ui text-muted-foreground"
-                  }
-                >
-                  {recentGroup ? "Loading the rest of the labels…" : "Loading labels…"}
-                </p>
-              </>
+              <p
+                role="status"
+                className={
+                  recentGroup
+                    ? cn(PICKER_NOTE_CLASS, "text-muted-foreground")
+                    : "py-6 text-center text-ui text-muted-foreground"
+                }
+              >
+                {recentGroup ? "Loading the rest of the labels…" : "Loading labels…"}
+              </p>
             ) : repoLabels.isError && !repoLabels.data ? (
-              <>
-                {recentGroup}
-                <p role="alert" className="px-2 py-6 text-center text-ui text-destructive">
-                  {repoLabels.error.message}
-                </p>
-              </>
+              <p role="alert" className="px-2 py-6 text-center text-ui text-destructive">
+                {repoLabels.error.message}
+              </p>
             ) : (
               <>
                 <CommandEmpty>
@@ -275,7 +272,6 @@ function PullRequestLabelPicker({
                       ? "No listed labels match."
                       : "No labels match."}
                 </CommandEmpty>
-                {recentGroup}
                 {groups.listed.length > 0 && (
                   <CommandGroup heading={groups.recent.length > 0 ? "All labels" : undefined}>
                     {groups.listed.map(option)}
