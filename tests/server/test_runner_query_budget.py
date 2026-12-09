@@ -1,10 +1,11 @@
-"""Idle runner connections must not create session-dependent database polling."""
+"""With delivery off, idle runners stay quiet and cancelled-input drains stay slow."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 from collections import Counter
@@ -36,8 +37,13 @@ from tests.budgets import budget
 from tests.server.helpers import build_agent_bundle
 from tests.server.integration.test_runner_tunnel_route import _connect_route, _send_hello
 
-# The idle scan backs off from 0.5 to 1 second; this window catches both repeats.
+# The scan backs off to 30 seconds (startup_inputs.py:879); catch its initial repeats.
 _STEADY_SECONDS = 2.0
+# startup_inputs.py:988–990 waits five seconds while off, or 0.25 seconds while on.
+_CANCELLED_OFF_POLL_SECONDS = 5.0
+_CANCELLED_ON_POLL_SECONDS = 0.25
+# sqlalchemy_store.py:1590–1597 reads conversation, metadata and labels; :3310 adds inputs.
+_READS_PER_DRAIN_PASS = 4
 # Read metadata, conversations, and labels for the binding list and batch refresh.
 _STARTUP_READS_PER_RUNNER = 6
 # Read the root's metadata, conversation, labels, agent, and child bindings.
@@ -192,27 +198,39 @@ async def test_idle_runner_query_budget(
                 timeout_s=budget(10),
                 interval_s=0.01,
             )
-            if cancelled_conversation is not None:
-                inputs = app.state.session_inputs
-                started = await inputs.deliver_pending(app, cancelled_conversation.id)
-                assert started == expect_polling
-                if started:
-                    # A receipt watch is armed after the cancelled drain's first database pass.
-                    await poll_until_async(
-                        lambda: any(
-                            key[1] == cancelled_conversation.id for key in inputs._receipt_watches
-                        ),
-                        timeout_s=budget(5),
-                        interval_s=0.01,
-                    )
+        # Starting and settling the drain is test setup, outside the reconnect budget.
+        if cancelled_conversation is not None:
+            inputs = app.state.session_inputs
+            started = await inputs.deliver_pending(app, cancelled_conversation.id)
+            assert started is True
+            if started:
+                # A receipt watch is armed after the cancelled drain's first database pass.
+                # startup_inputs.py:1328–1330 expires it after 600 seconds; do not wait for it.
+                await poll_until_async(
+                    lambda: any(
+                        key[1] == cancelled_conversation.id for key in inputs._receipt_watches
+                    ),
+                    timeout_s=budget(5),
+                    interval_s=0.01,
+                )
+        steady_seconds = (
+            _CANCELLED_OFF_POLL_SECONDS + 1
+            if cancelled_drain and not expect_polling
+            else _STEADY_SECONDS
+        )
         with recorded_statements(db_uri) as steady:
-            await asyncio.sleep(_STEADY_SECONDS)
+            await asyncio.sleep(steady_seconds)
         result = {
             "features": features,
             "cancelled_drain": cancelled_drain,
             "runners": runner_count,
             "idle_sessions": idle_session_count,
-            "seconds": _STEADY_SECONDS,
+            "seconds": steady_seconds,
+            "cancelled_poll_seconds": (
+                _CANCELLED_ON_POLL_SECONDS if expect_polling else _CANCELLED_OFF_POLL_SECONDS
+            )
+            if cancelled_drain
+            else None,
             "startup": _counts(startup),
             "steady": _counts(steady),
             "startup_shapes": dict(Counter(_statement_shape(sql) for sql in startup)),
@@ -226,7 +244,18 @@ async def test_idle_runner_query_budget(
         if expect_polling:
             assert result["steady"]["reads"] > _STEADY_READ_BUDGET, result
             return
-        assert result["steady"]["reads"] <= _STEADY_READ_BUDGET, result
+        if cancelled_drain:
+            # Plain defaults prove other steady reads are zero, so these belong to the drain.
+            assert (
+                _READS_PER_DRAIN_PASS
+                <= result["steady"]["reads"]
+                <= (
+                    _READS_PER_DRAIN_PASS
+                    * (math.ceil(steady_seconds / _CANCELLED_OFF_POLL_SECONDS) + 1)
+                )
+            ), result
+        else:
+            assert result["steady"]["reads"] <= _STEADY_READ_BUDGET, result
         assert result["startup"]["reads"] <= (
             _STARTUP_READS_PER_RUNNER * runner_count
             + _STARTUP_READS_PER_BOUND_SESSION * len(conversations)
