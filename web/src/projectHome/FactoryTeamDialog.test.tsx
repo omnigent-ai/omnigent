@@ -1844,11 +1844,14 @@ describe("Factory routing and opt-in", () => {
       const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
       expect(await within(setupStatus).findByText("No reviewer set")).toBeInTheDocument();
 
-      // Neither the board nor the Team panel repeats the reviewer status.
-      fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+      // The board doesn't repeat the reviewer status; Team is marked, and its panel says why.
+      fireEvent.click(await screen.findByRole("tab", { name: "Team: No reviewer set" }));
       const panel = await screen.findByRole("tabpanel", { name: "Team" });
       await within(panel).findByRole("list", { name: "Team members" });
       expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
+      expect(within(panel).getByRole("region", { name: "Needs attention" })).toHaveTextContent(
+        "No reviewer set",
+      );
       const initialDialog = await openTeam();
       pick(initialDialog, "Routing");
       expect(within(initialDialog).getByText("No reviewer set")).toBeInTheDocument();
@@ -1858,6 +1861,8 @@ describe("Factory routing and opt-in", () => {
         target: { value: REVIEWER_ID },
       });
       expect(await within(setupStatus).findByText("Reviewer: Reviewer")).toBeInTheDocument();
+      expect(await screen.findByRole("tab", { name: "Team" })).toBeInTheDocument();
+      expect(within(panel).queryByRole("region", { name: "Needs attention" })).toBeNull();
       expect(writes(recorded).at(-1)).toEqual({
         method: "PUT",
         path: `${PROJECT}/factory/reviewer`,

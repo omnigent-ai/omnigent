@@ -122,7 +122,8 @@ export const SETTINGS_NOTE =
   "Saved. Running sessions keep their current settings until they’re restarted.";
 
 const NEW_ROLE = "new";
-const ROUTING = "routing";
+/** As `initialSelection`, opens the dialog on Routing, where the router and reviewers are set. */
+export const TEAM_ROUTING = "routing";
 
 /** Ownership comes from the caller's own project listing, never their share level. */
 export interface TeamAccess {
@@ -148,7 +149,7 @@ export function FactoryTeamDialog({
   access: TeamAccess;
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
-  /** The member the dialog opens on; the Lead unless a member was chosen. */
+  /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
   initialSelection?: string;
   /** Whether this project has an automatic review handoff stage. */
   reviewWorkflow: boolean;
@@ -160,7 +161,7 @@ export function FactoryTeamDialog({
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
   const [selected, setSelected] = useState<string>(initialSelection);
-  const [routingOpen, setRoutingOpen] = useState(false);
+  const [routingOpen, setRoutingOpen] = useState(initialSelection === TEAM_ROUTING);
   const select = (id: string) => {
     setSelected(id);
     setRoutingOpen(false);
@@ -178,7 +179,7 @@ export function FactoryTeamDialog({
   // A missing selection, such as a deleted role, falls back to the Lead.
   const current = all.find((identity) => identity.id === selected) ?? lead;
   const editorPane = selected === NEW_ROLE && access.canManage ? NEW_ROLE : current?.id;
-  const pane = routingOpen ? ROUTING : editorPane;
+  const pane = routingOpen ? TEAM_ROUTING : editorPane;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
@@ -260,7 +261,7 @@ export function FactoryTeamDialog({
                 </div>
               )}
               <div className="mt-2 flex flex-col border-t border-border/60 pt-2">
-                <TeamNavItem active={pane === ROUTING} onClick={() => setRoutingOpen(true)}>
+                <TeamNavItem active={pane === TEAM_ROUTING} onClick={() => setRoutingOpen(true)}>
                   Routing
                   <ChevronRightIcon className="ml-auto" />
                 </TeamNavItem>
@@ -270,8 +271,8 @@ export function FactoryTeamDialog({
               {/* Kept mounted while hidden, so a write's error outlives a visit elsewhere. */}
               <section
                 aria-labelledby={routingLabel}
-                hidden={pane !== ROUTING}
-                className={cn("flex flex-col gap-2", pane !== ROUTING && "hidden")}
+                hidden={pane !== TEAM_ROUTING}
+                className={cn("flex flex-col gap-2", pane !== TEAM_ROUTING && "hidden")}
               >
                 <h3 id={routingLabel} className="text-base font-medium">
                   Routing

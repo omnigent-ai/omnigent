@@ -77,6 +77,8 @@ export function useFactoryProject(projectName: string): {
   initialStage?: FactoryStage;
   /** The caller's level on the project, as its Factory settings report it, once read. */
   permissionLevel: number | null;
+  /** Whether tickets go to a reviewer on entering a review stage, from the same read. */
+  reviewWorkflow: boolean;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
@@ -148,6 +150,7 @@ export function useFactoryProject(projectName: string): {
       canEditBoard(settings.data.permission_level),
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
+    reviewWorkflow: featureOn && !denied && (settings.data?.review_stage ?? null) !== null,
     pending:
       serverInfo === "loading" ||
       (featureOn &&

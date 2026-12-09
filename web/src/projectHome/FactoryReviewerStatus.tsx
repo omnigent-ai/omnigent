@@ -25,6 +25,27 @@ export function hasReviewWorkflow(reviewStage: string | null | undefined): boole
   return reviewStage !== null && reviewStage !== undefined;
 }
 
+/** For the owner, who alone sets reviewers: whether tickets enter review with nobody to review. */
+export function useReviewerSetupNeeded(
+  projectId: string | null,
+  owner: boolean,
+  reviewWorkflow: boolean,
+): boolean {
+  const enabled = projectId !== null && owner && reviewWorkflow;
+  const identities = useQuery({
+    queryKey: factoryKeys.identities(projectId ?? ""),
+    queryFn: () => listIdentities(projectId as string),
+    enabled,
+  });
+  const page = identities.data;
+  return (
+    enabled &&
+    page !== undefined &&
+    reviewerAssignmentSupported(page) &&
+    configuredReviewerIds(page).length === 0
+  );
+}
+
 function configuredReviewerText(identityIds: string[], names: string[]): string {
   return `${identityIds.length === 1 ? "Reviewer" : "Reviewers"}: ${names.join(", ")}`;
 }
