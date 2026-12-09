@@ -1,3 +1,4 @@
+// Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -3148,59 +3149,74 @@ describe("Sidebar tabs", () => {
     expect(within(archivedPinned).getByText("conv_shared")).toBeInTheDocument();
   });
 
-  it("keeps shared projects reachable through paging failures and recovery on Others", async () => {
-    projectsMock.push("Alpha");
-    mockConversations([
-      conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
-      conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
-    ]);
-    const first = { id: "a".repeat(32), name: "Shared planning" };
-    const second = { id: "b".repeat(32), name: "Shared delivery" };
-    let failedPage: string | null | undefined = null;
-    const originalFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
-      if (url.pathname !== "/v1/factory/shared-projects") return originalFetch(input, init);
-      const cursor = url.searchParams.get("after");
-      if (cursor === failedPage) return Response.json({ detail: "Unavailable" }, { status: 503 });
-      return Response.json({
-        object: "list",
-        data: cursor === null ? [first] : [second],
-        next_cursor: cursor === null ? "next-projects" : null,
+  it.each([503, 403])(
+    "keeps cached shared projects only for retryable paging failures on Others (HTTP %i)",
+    async (failureStatus) => {
+      projectsMock.push("Alpha");
+      mockConversations([
+        conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
+        conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+      ]);
+      const first = { id: "a".repeat(32), name: "Shared planning" };
+      const second = { id: "b".repeat(32), name: "Shared delivery" };
+      let failedPage: string | null | undefined = null;
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+        if (url.pathname !== "/v1/factory/shared-projects") return originalFetch(input, init);
+        const cursor = url.searchParams.get("after");
+        if (cursor === failedPage)
+          return Response.json({ detail: "Unavailable" }, { status: failureStatus });
+        return Response.json({
+          object: "list",
+          data: cursor === null ? [first] : [second],
+          next_cursor: cursor === null ? "next-projects" : null,
+        });
       });
-    });
-    onTestFinished(() => {
-      vi.stubGlobal("fetch", originalFetch);
-    });
-    renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, factory_available: true });
-    expect(screen.getByText("Projects")).toBeInTheDocument();
+      onTestFinished(() => {
+        vi.stubGlobal("fetch", originalFetch);
+      });
+      renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, factory_available: true });
+      expect(screen.getByText("Projects")).toBeInTheDocument();
 
-    showSharedTab();
-    expect(screen.getByText("Projects")).toBeInTheDocument();
-    expect(screen.queryByText("Alpha")).toBeNull();
-    expect(screen.getByText("conv_shared")).toBeInTheDocument();
-    const initialRetry = await screen.findByRole("button", { name: "Retry shared projects" });
-    failedPage = undefined;
-    fireEvent.click(initialRetry);
-    const firstLink = await screen.findByTitle(`Shared project: ${first.name}`);
-    expect(firstLink).toHaveAttribute("href", `/projects/Shared%20planning?projectId=${first.id}`);
-    failedPage = "next-projects";
-    fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
-    const retry = await screen.findByRole("button", { name: "Retry shared projects" });
-    failedPage = undefined;
-    fireEvent.click(retry);
-    await screen.findByTitle(`Shared project: ${first.name}`);
-    fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
-    expect(await screen.findByTitle(`Shared project: ${second.name}`)).toHaveAttribute(
-      "href",
-      `/projects/Shared%20delivery?projectId=${second.id}`,
-    );
-    expect(screen.getByTitle(`Shared project: ${first.name}`)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Show more projects" })).toBeNull();
-    selectSessionFilter("mine");
-    expect(screen.getByRole("button", { name: "Alpha" })).toBeInTheDocument();
-    expect(screen.queryByTitle(`Shared project: ${second.name}`)).toBeNull();
-  });
+      showSharedTab();
+      expect(screen.getByText("Projects")).toBeInTheDocument();
+      expect(screen.queryByText("Alpha")).toBeNull();
+      expect(screen.getByText("conv_shared")).toBeInTheDocument();
+      const initialRetry = await screen.findByRole("button", { name: "Retry shared projects" });
+      failedPage = undefined;
+      fireEvent.click(initialRetry);
+      const firstLink = await screen.findByTitle(`Shared project: ${first.name}`);
+      expect(firstLink).toHaveAttribute(
+        "href",
+        `/projects/Shared%20planning?projectId=${first.id}`,
+      );
+      failedPage = "next-projects";
+      fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+      const retry = await screen.findByRole("button", { name: "Retry shared projects" });
+      if (failureStatus === 503) {
+        expect(screen.getByTitle(`Shared project: ${first.name}`)).toHaveAttribute(
+          "href",
+          `/projects/Shared%20planning?projectId=${first.id}`,
+        );
+      } else {
+        expect(screen.queryByTitle(`Shared project: ${first.name}`)).toBeNull();
+      }
+      failedPage = undefined;
+      fireEvent.click(retry);
+      await screen.findByTitle(`Shared project: ${first.name}`);
+      fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+      expect(await screen.findByTitle(`Shared project: ${second.name}`)).toHaveAttribute(
+        "href",
+        `/projects/Shared%20delivery?projectId=${second.id}`,
+      );
+      expect(screen.getByTitle(`Shared project: ${first.name}`)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Show more projects" })).toBeNull();
+      selectSessionFilter("mine");
+      expect(screen.getByRole("button", { name: "Alpha" })).toBeInTheDocument();
+      expect(screen.queryByTitle(`Shared project: ${second.name}`)).toBeNull();
+    },
+  );
 
   it("keeps a shared session in the flat list on a project-name collision", () => {
     // Filing is owner-only (UNLIKE pins), so `projectGroups` membership is
