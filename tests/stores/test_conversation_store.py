@@ -1221,10 +1221,13 @@ def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
     reads = [
         statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
     ]
-    # The locking read, then the latest-activity-error fold's own label read.
-    assert len(reads) == 2, reads
-    assert "FROM conversations" in reads[0]
-    assert "conversation_labels" in reads[0]
+    # Only the locking read loads the row; it also carries the run labels.
+    row_reads = [read for read in reads if re.search(r"\bFROM conversations\b", read)]
+    assert len(row_reads) == 1, reads
+    assert "conversation_labels" in row_reads[0]
+    # The only multi-key label read left is the latest-activity-error fold's.
+    label_set_reads = [read for read in reads if re.search(r"key\W*\s+IN\s*\(", read)]
+    assert len(label_set_reads) == 1, reads
     labels = conversation_store.get_conversation(conversation.id).labels
     assert labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == ("run_1" if scheduled_run else None)
 
