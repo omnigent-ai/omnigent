@@ -15,11 +15,14 @@ from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_PROFILE_SETUP_FLOW,
     HostChromeProfileResetFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupConfigFrame,
+    HostChromeProfileSetupConfigResultFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupStatusFrame,
@@ -28,6 +31,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import _host_launch
@@ -60,6 +64,7 @@ def _app(
     *,
     routes_registry: HostRegistry | None = None,
     host_owner: str = _OWNER["x-test-user"],
+    deployment: ChromeBrowserProfileSetup | None = None,
 ) -> tuple[FastAPI, HostRegistry, str]:
     """The tunnel and setup routes; *routes_registry* puts the routes on another replica."""
     registry = HostRegistry()
@@ -78,6 +83,7 @@ def _app(
             host_store=hosts,
             auth_provider=_StubAuthProvider(),
             permission_store=permissions,
+            deployment_profile_setup=deployment,
         ),
         prefix="/v1",
     )
@@ -372,3 +378,94 @@ async def test_a_host_without_manual_sign_in_offers_none_and_refuses_a_start_pag
     assert response.json()["status"] == "not_supported"
     conn = registry.get(_HOST_ID)
     assert conn is not None and not conn.pending_chrome_profile_setup_starts
+
+
+_CONFIG_HOST = [*_MANUAL_SIGN_IN_HOST, CAP_CHROME_PROFILE_SETUP_CONFIG]
+_PROFILE_SETUP_PATH = f"/v1/hosts/{_HOST_ID}/chrome_browser/profile_setup"
+
+
+async def test_the_hosts_owner_reads_and_saves_its_profile_setup(db_uri: str) -> None:
+    app, registry, _session_id = _app(db_uri)
+    host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
+    saved = {
+        "setup_start_url": "https://sso.example.com/start",
+        "needs_setup_patterns": ["https://sso.example.com/signin"],
+        "needs_setup_match": "prefix",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for headers in (_VIEWER, _ADMIN):
+            assert (await client.get(_PROFILE_SETUP_PATH, headers=headers)).status_code == 403
+            refused = await client.put(
+                _PROFILE_SETUP_PATH, json={"profile_setup": saved}, headers=headers
+            )
+            assert refused.status_code == 403
+        invalid = await client.put(
+            _PROFILE_SETUP_PATH,
+            json={
+                "profile_setup": {
+                    "setup_start_url": "https://a.example.com/",
+                    "setup_done_pattern": "(",
+                }
+            },
+            headers=_OWNER,
+        )
+        assert invalid.status_code == 422
+        assert invalid.json()["status"] == "invalid"
+        assert "setup_done_pattern" in invalid.json()["error"]
+        conn = registry.get(_HOST_ID)
+        assert conn is not None and not conn.pending_chrome_profile_setup_configs
+
+        save = asyncio.create_task(
+            client.put(_PROFILE_SETUP_PATH, json={"profile_setup": saved}, headers=_OWNER)
+        )
+        sent = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+        normalized = {**saved, "setup_done_pattern": None, "first_setup_patterns": []}
+        assert (sent.save, sent.profile_setup) == (True, normalized)
+        await _reply(
+            host,
+            HostChromeProfileSetupConfigResultFrame(
+                request_id=sent.request_id, status="ok", profile_setup=normalized
+            ),
+        )
+        assert (await save).json() == {"status": "ok", "deployment": None, "saved": normalized}
+
+        read = asyncio.create_task(client.get(_PROFILE_SETUP_PATH, headers=_OWNER))
+        asked = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+        assert (asked.save, asked.profile_setup) == (False, None)
+        await _reply(
+            host,
+            HostChromeProfileSetupConfigResultFrame(
+                request_id=asked.request_id, status="failed", error="disk full"
+            ),
+        )
+        failed = await read
+        assert (failed.status_code, failed.json()["status"]) == (502, "failed")
+
+
+async def test_a_deployment_setting_is_read_only_and_old_hosts_are_not_supported(
+    db_uri: str,
+) -> None:
+    deployment = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+    app, registry, _session_id = _app(db_uri, deployment=deployment)
+    host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        read = asyncio.create_task(client.get(_PROFILE_SETUP_PATH, headers=_OWNER))
+        asked = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+        await _reply(
+            host, HostChromeProfileSetupConfigResultFrame(request_id=asked.request_id, status="ok")
+        )
+        assert (await read).json() == {
+            "status": "ok",
+            "deployment": deployment.to_json_object(),
+            "saved": None,
+        }
+        refused = await client.put(
+            _PROFILE_SETUP_PATH, json={"profile_setup": None}, headers=_OWNER
+        )
+        assert (refused.status_code, refused.json()["status"]) == (409, "set_by_deployment")
+
+    old_app, old_registry, _ = _app(db_uri)
+    _old = await _connect_host(old_app, old_registry, capabilities=_MANUAL_SIGN_IN_HOST)
+    async with AsyncClient(transport=ASGITransport(app=old_app), base_url="http://test") as client:
+        response = await client.get(_PROFILE_SETUP_PATH, headers=_OWNER)
+    assert (response.status_code, response.json()["status"]) == (409, "not_supported")

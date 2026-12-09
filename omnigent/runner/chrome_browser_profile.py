@@ -20,9 +20,10 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Any, Final, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from omnigent.runner.chrome_browser_state import (
     SETUP_FAILED,
@@ -43,14 +44,22 @@ _CHROME_MANAGED_PROFILE_NOTICE: Final[re.Pattern[str]] = re.compile(
 )
 
 ProfileStatusName = Literal["ready", "needs_setup", "setting_up", "setup_failed"]
+PatternSyntax = Literal["regex", "prefix"]
+_MATCH_FIELDS: Final[dict[str, str]] = {
+    "setup_done_match": "setup_done_pattern",
+    "needs_setup_match": "needs_setup_patterns",
+    "first_setup_match": "first_setup_patterns",
+}
 
 
 class ChromeBrowserProfileSetup(BaseModel):
     """Which pages mean the host's Chrome profile needs a managed sign-in.
 
-    Every pattern is a Python regular expression matched against the WHOLE page
-    URL with :func:`re.fullmatch`, so ``https://sso\\.example\\.com/.*`` does not
-    match ``https://sso.example.com.evil.test/``.
+    By default every pattern is a Python regular expression matched against the
+    WHOLE page URL with :func:`re.fullmatch`, so ``https://sso\\.example\\.com/.*``
+    does not match ``https://sso.example.com.evil.test/``. A field whose
+    ``*_match`` is ``"prefix"`` holds plain addresses instead, matched as prefixes
+    (:func:`address_prefix_matches`).
     """
 
     # Keys a newer version understands are kept, so passing the setting on keeps them.
@@ -64,20 +73,30 @@ class ChromeBrowserProfileSetup(BaseModel):
     """Full-match regexes meaning the profile needs setup, before or after setup."""
     first_setup_patterns: list[str] = []
     """Full-match regexes meaning "needs setup" only until setup has completed once."""
+    setup_done_match: PatternSyntax = "regex"
+    """How ``setup_done_pattern`` matches: a regex, or a plain address prefix."""
+    needs_setup_match: PatternSyntax = "regex"
+    """How ``needs_setup_patterns`` match."""
+    first_setup_match: PatternSyntax = "regex"
+    """How ``first_setup_patterns`` match."""
 
-    @field_validator("setup_done_pattern")
-    @classmethod
-    def _compile_done_pattern(cls, value: str | None) -> str | None:
-        if value is not None:
-            re.compile(value)
-        return value
-
-    @field_validator("needs_setup_patterns", "first_setup_patterns")
-    @classmethod
-    def _compile_patterns(cls, value: list[str]) -> list[str]:
-        for pattern in value:
-            re.compile(pattern)
-        return value
+    @model_validator(mode="after")
+    def _check_patterns(self) -> ChromeBrowserProfileSetup:
+        for match_field, patterns_field in _MATCH_FIELDS.items():
+            value = getattr(self, patterns_field)
+            patterns = [] if value is None else [value] if isinstance(value, str) else value
+            for pattern in patterns:
+                if getattr(self, match_field) == "regex":
+                    try:
+                        re.compile(pattern)
+                    # Huge repeat counts overflow, and deep nesting recurses too far.
+                    except (re.error, OverflowError, RecursionError) as exc:
+                        raise ValueError(
+                            f"{patterns_field} isn't a valid regular expression"
+                        ) from exc
+                elif not pattern.strip():
+                    raise ValueError(f"{patterns_field} has an empty address")
+        return self
 
     def needs_setup(self, url: str, *, setup_completed: bool) -> bool:
         """Whether a page at *url* means the profile needs setup.
@@ -86,9 +105,35 @@ class ChromeBrowserProfileSetup(BaseModel):
         :param setup_completed: Whether this profile has finished setup before;
             ``first_setup_patterns`` stop matching once it has.
         """
-        if _matches_any(self.needs_setup_patterns, url):
+        if _matches_any(self.needs_setup_patterns, url, self.needs_setup_match):
             return True
-        return not setup_completed and _matches_any(self.first_setup_patterns, url)
+        return not setup_completed and _matches_any(
+            self.first_setup_patterns, url, self.first_setup_match
+        )
+
+    def is_done_page(self, url: str) -> bool:
+        """Whether *url* is the page that loads only for a fully signed-in profile."""
+        done = self.setup_done_pattern
+        return done is not None and _matches_any([done], url, self.setup_done_match)
+
+    def to_json_object(self) -> dict[str, Any]:
+        """The setting as JSON, leaving out ``*_match`` keys still at their default.
+
+        A peer that predates them then sees exactly the keys it knows.
+        """
+        payload = self.model_dump(mode="json")
+        for match_field in _MATCH_FIELDS:
+            if payload.get(match_field) == "regex":
+                payload.pop(match_field)
+        return payload
+
+
+def profile_setup_error(exc: ValidationError) -> str:
+    """One line saying why a profile setup setting is invalid, to show its author."""
+    first = exc.errors()[0] if exc.errors() else {}
+    field = ".".join(str(part) for part in first.get("loc", ()))
+    message = str(first.get("msg", "invalid value")).removeprefix("Value error, ")
+    return f"{field}: {message}" if field else message
 
 
 @functools.cache
@@ -96,7 +141,28 @@ def _compiled(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-def _matches_any(patterns: Sequence[str], url: str) -> bool:
+def address_prefix_matches(prefix: str, url: str) -> bool:
+    """Whether *url* starts with the plain address *prefix*.
+
+    A prefix that is a bare origin, like ``https://sso.example.com``, must end at
+    the host, so it doesn't match ``https://sso.example.com.evil.test/``.
+    """
+    prefix = prefix.strip()
+    if not prefix or not url.startswith(prefix):
+        return False
+    rest = url[len(prefix) :]
+    if not rest:
+        return True
+    parts = urlsplit(prefix)
+    bare_origin = bool(parts.scheme and parts.netloc) and not (
+        parts.path or parts.query or parts.fragment or prefix.endswith(("?", "#"))
+    )
+    return not bare_origin or rest[0] in "/?#"
+
+
+def _matches_any(patterns: Sequence[str], url: str, syntax: PatternSyntax = "regex") -> bool:
+    if syntax == "prefix":
+        return any(address_prefix_matches(pattern, url) for pattern in patterns)
     return any(_compiled(pattern).fullmatch(url) for pattern in patterns)
 
 

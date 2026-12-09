@@ -44,6 +44,7 @@ from omnigent.host.frames import (
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelResultFrame,
     HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupConfigResultFrame,
     HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupSettingsFrame,
     HostChromeProfileSetupStatusResultFrame,
@@ -516,7 +517,7 @@ def create_host_tunnel_router(
                 conn.enqueue(
                     encode_host_frame(
                         HostChromeProfileSetupSettingsFrame(
-                            profile_setup=chrome_profile_setup.model_dump(mode="json")
+                            profile_setup=chrome_profile_setup.to_json_object()
                         )
                     )
                 )
@@ -1234,7 +1235,8 @@ async def _receive_loop(
             HostChromeProfileSetupResultFrame
             | HostChromeProfileSetupCancelResultFrame
             | HostChromeProfileSetupStatusResultFrame
-            | HostChromeProfileResetResultFrame,
+            | HostChromeProfileResetResultFrame
+            | HostChromeProfileSetupConfigResultFrame,
         ):
             if isinstance(frame, HostChromeProfileSetupResultFrame):
                 pending = conn.pending_chrome_profile_setup_starts
@@ -1242,6 +1244,8 @@ async def _receive_loop(
                 pending = conn.pending_chrome_profile_setup_cancels
             elif isinstance(frame, HostChromeProfileSetupStatusResultFrame):
                 pending = conn.pending_chrome_profile_setup_statuses
+            elif isinstance(frame, HostChromeProfileSetupConfigResultFrame):
+                pending = conn.pending_chrome_profile_setup_configs
             else:
                 pending = conn.pending_chrome_profile_resets
             chrome_future = pending.pop(frame.request_id, None)

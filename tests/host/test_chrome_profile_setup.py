@@ -67,6 +67,11 @@ _SETTING = ChromeBrowserProfileSetup(
     setup_done_pattern=r"https://done\.example\.com/.*",
 )
 _NO_DONE_PAGE = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+_PREFIX_DONE_PAGE = ChromeBrowserProfileSetup(
+    setup_start_url="https://sso.example.com/start",
+    setup_done_pattern="https://done.example.com",
+    setup_done_match="prefix",
+)
 
 
 class _Clock:
@@ -212,6 +217,8 @@ async def test_setup_signs_in_relaunches_on_the_same_port_and_reopens_session_ta
         ("done_in_first_profile", _SETTING, REASON_WINDOW_CLOSED, None),
         ("switch_without_account", _SETTING, REASON_NOT_SIGNED_IN, None),
         ("sign_in_then_close", _NO_DONE_PAGE, None, "Default"),
+        # A plain-address done page ends setup like its regex form.
+        ("switch_profile", _PREFIX_DONE_PAGE, None, "Profile 1"),
         ("die", _SETTING, REASON_CHROME_EXITED, None),
     ],
 )

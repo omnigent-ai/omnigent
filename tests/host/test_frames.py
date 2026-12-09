@@ -3333,6 +3333,23 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         ),
         lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
         lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),
+        lambda frames: frames.HostChromeProfileSetupConfigFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupConfigFrame(
+            request_id="r1",
+            save=True,
+            profile_setup={
+                "setup_start_url": "https://sso.example.com/",
+                "needs_setup_match": "prefix",
+            },
+        ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1", status="invalid", error="setup_start_url: Field required"
+        ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1",
+            status="ok",
+            profile_setup={"setup_start_url": "https://a.example.com/"},
+        ),
     ],
 )
 def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., object]) -> None:

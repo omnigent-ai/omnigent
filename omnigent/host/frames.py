@@ -116,6 +116,9 @@ CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
 # The host's setup takes a ``start_url`` and runs without a profile setup
 # setting, and its setup status says whether it can open the sign-in window:
 CAP_CHROME_MANUAL_SIGN_IN = "chrome_manual_sign_in"
+# The host reads and saves its own profile setup setting
+# (``host.chrome_profile_setup_config``), which its runners use when the server sends none:
+CAP_CHROME_PROFILE_SETUP_CONFIG = "chrome_profile_setup_config"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -143,6 +146,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
     CAP_CHROME_MANUAL_SIGN_IN,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
@@ -334,6 +338,8 @@ class HostFrameKind(str, Enum):
     CHROME_PROFILE_SETUP_STATUS_RESULT = "host.chrome_profile_setup_status_result"
     CHROME_PROFILE_RESET = "host.chrome_profile_reset"
     CHROME_PROFILE_RESET_RESULT = "host.chrome_profile_reset_result"
+    CHROME_PROFILE_SETUP_CONFIG = "host.chrome_profile_setup_config"
+    CHROME_PROFILE_SETUP_CONFIG_RESULT = "host.chrome_profile_setup_config_result"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -1892,6 +1898,34 @@ class HostChromeProfileResetResultFrame:
     error: str | None = None
 
 
+@dataclass
+class HostChromeProfileSetupConfigFrame:
+    """Server → host: read the host's saved profile setup setting, or save one.
+
+    :param save: Replace the saved setting with *profile_setup*; read it otherwise.
+    :param profile_setup: The ``ChromeBrowserProfileSetup`` fields to save, or
+        ``None`` to remove the saved setting.
+    """
+
+    request_id: str
+    save: bool = False
+    profile_setup: _JsonObject | None = None
+
+
+@dataclass
+class HostChromeProfileSetupConfigResultFrame:
+    """Host → server: the saved setting after the read or save.
+
+    :param status: ``"ok"``, ``"invalid"`` (the setting to save was rejected) or ``"failed"``.
+    :param profile_setup: The saved setting, or ``None`` when there is none.
+    """
+
+    request_id: str
+    status: str
+    profile_setup: _JsonObject | None = None
+    error: str | None = None
+
+
 HostFrame = (
     HostRecoverSessionsFrame
     | HostHelloFrame
@@ -1973,6 +2007,8 @@ HostFrame = (
     | HostChromeProfileSetupStatusResultFrame
     | HostChromeProfileResetFrame
     | HostChromeProfileResetResultFrame
+    | HostChromeProfileSetupConfigFrame
+    | HostChromeProfileSetupConfigResultFrame
 )
 
 
@@ -2875,6 +2911,25 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "error": frame.error,
             }
         )
+    if isinstance(frame, HostChromeProfileSetupConfigFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CONFIG.value,
+                "request_id": frame.request_id,
+                "save": frame.save,
+                "profile_setup": frame.profile_setup,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupConfigResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CONFIG_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "profile_setup": frame.profile_setup,
+                "error": frame.error,
+            }
+        )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
 
 
@@ -3431,6 +3486,19 @@ def _decode_known_host_frame(
             return HostChromeProfileResetResultFrame(
                 request_id=_required_str(msg, "request_id"),
                 status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CONFIG:
+            return HostChromeProfileSetupConfigFrame(
+                request_id=_required_str(msg, "request_id"),
+                save=_optional_bool(msg, "save"),
+                profile_setup=_optional_profile_setup(msg),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CONFIG_RESULT:
+            return HostChromeProfileSetupConfigResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                profile_setup=_optional_profile_setup(msg),
                 error=_optional_nullable_str(msg, "error"),
             )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
@@ -4432,6 +4500,17 @@ def _optional_bool(msg: _JsonObject, key: str) -> bool:
     if not isinstance(val, bool):
         raise ValueError(f"frame field must be a bool: {key!r}")
     return val
+
+
+def _optional_profile_setup(msg: _JsonObject) -> _JsonObject | None:
+    """Extract an optional ``profile_setup`` object.
+
+    :raises ValueError: If the field is present and not an object.
+    """
+    value = msg.get("profile_setup")
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("'profile_setup' must be an object")
+    return value
 
 
 def _optional_str_list(msg: _JsonObject, key: str) -> list[str]:

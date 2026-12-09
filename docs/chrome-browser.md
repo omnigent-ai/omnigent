@@ -247,9 +247,10 @@ host can open the window.
 
 ### Telling the tab which pages need a signed-in profile
 
-A deployment can tell the tab which pages mean the profile isn't signed in, so
-it says "This browser needs to be signed in to open this page." instead of
-showing a sign-in page that cannot succeed. The setting is JSON:
+A deployment, or a host's owner, can tell the tab which pages mean the profile
+isn't signed in, so it says "This browser needs to be signed in to open this
+page." instead of showing a sign-in page that cannot succeed. The setting is
+JSON:
 
 ```json
 {
@@ -271,7 +272,24 @@ showing a sign-in page that cannot succeed. The setting is JSON:
 
 Patterns are Python regular expressions matched against the whole page
 address (`re.fullmatch`), so escape dots and end with `.*` to allow a query
-string. Patterns run against every page address the tab shows, so keep them
+string. To give plain addresses instead, set the field's match to `"prefix"`:
+`setup_done_match`, `needs_setup_match` or `first_setup_match`. A page then
+matches when its address starts with the given one, and an address that is
+just an origin, like `https://sso.example.com`, matches only pages on that
+host, not `https://sso.example.com.evil.test/`. Without a match key a field is a
+regular expression, as before:
+
+```json
+{
+  "setup_start_url": "https://sso.example.com/start",
+  "setup_done_pattern": "https://app.example.com/home",
+  "setup_done_match": "prefix",
+  "needs_setup_patterns": ["https://sso.example.com/signin"],
+  "needs_setup_match": "prefix"
+}
+```
+
+ Patterns run against every page address the tab shows, so keep them
 simple and avoid ones that backtrack heavily, such as nested repeats like
 `(a+)+`. While a setting is present, Chrome's own managed-profile prompt
 (`chrome://managed-user-profile-notice`) is recognized too; without one, the tab
@@ -286,6 +304,25 @@ itself:
 ```bash
 export OMNIGENT_CHROME_BROWSER_PROFILE_SETUP='{"setup_start_url": "https://sso.example.com/start"}'
 ```
+
+#### Set it for one host in Settings
+
+The host's owner can also save a setting on the host itself: **Settings** >
+**General** > **Chrome browser** > **Advanced: profile setup**, with the host
+picked under **Machine**. It has a **Sign-in start page**, a **Signed in when
+this page loads** address and a **Needs sign-in** list, one address per line.
+Addresses are prefixes; tick the box under a field to give regular expressions
+instead. Clearing every field and saving removes the setting. The host saves it
+under `host:` in its `config.yaml` as `chrome_browser_profile_setup`, keeps
+`first_setup_patterns` and any other key it holds, and uses it for sessions
+started afterwards, without a restart. Only the host's owner can see or change
+it, and a host whose Omnigent predates it says it is too old.
+
+The server's value wins over the host's saved one, which wins over the host's
+`OMNIGENT_CHROME_BROWSER_PROFILE_SETUP`. While the server sends one, Settings
+shows it read-only with "Set by your deployment". Settings calls
+`GET` and `PUT /v1/hosts/{host_id}/chrome_browser/profile_setup`
+(`{"profile_setup": {...}}`, or `null` to remove it).
 
 When both are set, the server's value wins. The server reads its variable when
 it starts, so restart it after changing the value; the new value then reaches

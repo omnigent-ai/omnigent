@@ -52,6 +52,7 @@ from omnigent.host.frames import (
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
     HostChromeProfileResetFrame,
+    HostChromeProfileSetupConfigFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupSettingsFrame,
     HostChromeProfileSetupStatusFrame,
@@ -1402,6 +1403,86 @@ async def test_launch_passes_the_chrome_profile_setup_with_the_server_value_winn
         _cleanup_host(host)
 
     assert spawned_env.get("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP") == expected
+
+
+async def test_a_saved_chrome_profile_setup_reaches_later_runners_between_server_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saving takes effect without a restart; the server's value beats it, it beats the env."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", _HOST_PROFILE_SETUP)
+    host = _make_host_process()
+    host._auth_token_factory = lambda: "host-bootstrap-bearer"
+    host._auth_token_factory_resolved = True
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    saved = {
+        "setup_start_url": "https://saved.example.com/start",
+        "needs_setup_patterns": ["https://sso.example.com/signin"],
+        "needs_setup_match": "prefix",
+    }
+    original_popen = subprocess.Popen
+
+    async def launched_with() -> str | None:
+        spawned_env: dict[str, str] = {}
+
+        def fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            spawned_env.update(kwargs["env"])  # type: ignore[arg-type]
+            return original_popen(
+                ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=fake_popen):
+            result = await host._handle_launch(
+                HostLaunchRunnerFrame(
+                    request_id=f"req_{len(host._runners)}",
+                    binding_token=f"tok_{len(host._runners)}",
+                    workspace=str(workspace),
+                )
+            )
+        assert result.status == "launched", result.error
+        return spawned_env.get("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP")
+
+    try:
+        assert await launched_with() == _HOST_PROFILE_SETUP
+        stored = await host._handle_chrome_profile_setup_config(
+            HostChromeProfileSetupConfigFrame(request_id="r1", save=True, profile_setup=saved)
+        )
+        assert stored.status == "ok"
+        expected = {**saved, "setup_done_pattern": None, "first_setup_patterns": []}
+        assert stored.profile_setup == expected
+        assert json.loads(await launched_with() or "null") == expected
+        current = host._current_chrome_profile_setup()
+        assert current is not None and current.setup_start_url == "https://saved.example.com/start"
+        # A fresh host process reads it back from config.yaml.
+        fresh = _make_host_process()
+        try:
+            reread = await fresh._handle_chrome_profile_setup_config(
+                HostChromeProfileSetupConfigFrame(request_id="r2")
+            )
+        finally:
+            _cleanup_host(fresh)
+        assert reread.profile_setup == expected
+
+        await host._dispatch_host_frame(  # type: ignore[arg-type]
+            None, HostChromeProfileSetupSettingsFrame(profile_setup=_SERVER_PROFILE_SETUP)
+        )
+        assert await launched_with() == json.dumps(_SERVER_PROFILE_SETUP)
+        host._chrome_profile_setup_json = None
+
+        invalid = await host._handle_chrome_profile_setup_config(
+            HostChromeProfileSetupConfigFrame(
+                request_id="r3", save=True, profile_setup={"setup_done_pattern": "("}
+            )
+        )
+        assert invalid.status == "invalid" and invalid.error
+        cleared = await host._handle_chrome_profile_setup_config(
+            HostChromeProfileSetupConfigFrame(request_id="r4", save=True, profile_setup=None)
+        )
+        assert (cleared.status, cleared.profile_setup) == ("ok", None)
+        assert await launched_with() == _HOST_PROFILE_SETUP
+    finally:
+        _cleanup_host(host)
 
 
 @_FORWARDS_SESSION_ENV
