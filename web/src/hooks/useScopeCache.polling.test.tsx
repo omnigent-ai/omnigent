@@ -38,6 +38,7 @@ class BrowserSocket {
 
 let client: QueryClient;
 let requests: URL[];
+let listStatus: number;
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={client}>{children}</QueryClientProvider>
 );
@@ -46,8 +47,11 @@ beforeEach(async () => {
   vi.useFakeTimers();
   localStorage.clear();
   focusManager.setFocused(true);
-  client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  client = new QueryClient({
+    defaultOptions: { queries: { retry: false, retryDelay: 0, gcTime: Infinity } },
+  });
   requests = [];
+  listStatus = 200;
   vi.stubGlobal("WebSocket", BrowserSocket);
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
@@ -55,6 +59,8 @@ beforeEach(async () => {
     if (url.pathname === "/v1/me") return Response.json({ user_id: "alice" });
     if (url.pathname === "/v1/sessions") {
       requests.push(url);
+      if (listStatus !== 200)
+        return Response.json({ detail: "List unavailable" }, { status: listStatus });
       const shared = url.searchParams.get("visibility") === "shared";
       return Response.json(
         sessionRowsPage([
@@ -81,6 +87,27 @@ afterEach(() => {
   localStorage.clear();
 });
 
+async function connect() {
+  await act(async () => {
+    sessionUpdatesSocket.start();
+  });
+  await act(async () => {
+    BrowserSocket.latest.open();
+  });
+  return BrowserSocket.latest;
+}
+
+async function advance(duration: number) {
+  // Heartbeats keep this a connected interval instead of a watchdog outage.
+  for (let elapsed = 0; elapsed < duration; elapsed += 30_000) {
+    BrowserSocket.latest.heartbeat();
+    // oxlint-disable-next-line no-await-in-loop
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(Math.min(30_000, duration - elapsed));
+    });
+  }
+}
+
 // Each scope must stop its old HTTP cadence while push is live, then recover after a drop.
 it.each([
   ["mine", 60_000],
@@ -88,24 +115,8 @@ it.each([
 ] as const)(
   "reconciles %s slowly while connected and restores its %i ms fallback after a drop",
   async (scope, interval) => {
-    await act(async () => {
-      sessionUpdatesSocket.start();
-    });
-    const socket = BrowserSocket.latest;
-    await act(async () => {
-      socket.open();
-    });
+    const socket = await connect();
     const { result } = renderHook(() => useScopeCache(scope, interval), { wrapper });
-    const advance = async (duration: number) => {
-      // Heartbeats keep this a genuinely connected interval, rather than a watchdog outage.
-      for (let elapsed = 0; elapsed < duration; elapsed += 30_000) {
-        socket.heartbeat();
-        // oxlint-disable-next-line no-await-in-loop
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(Math.min(30_000, duration - elapsed));
-        });
-      }
-    };
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
@@ -124,6 +135,58 @@ it.each([
       await vi.advanceTimersByTimeAsync(interval);
     });
     expect(requests).toHaveLength(beforeDrop + 1);
+    await act(async () => {
+      BrowserSocket.latest.open();
+    });
+    await advance(interval);
+    expect(requests).toHaveLength(beforeDrop + 1);
+    await advance(300_000 - interval);
+    expect(requests).toHaveLength(beforeDrop + 2);
     expect(result.current.data?.pages[0].data.map((row) => row.id)).toEqual(["session"]);
   },
 );
+
+// A live socket cannot repair denied HTTP access or an exhausted list-fetch retry.
+it.each([
+  ["mine", 60_000, 403, false],
+  ["shared", 180_000, 503, false],
+  ["mine", 60_000, 403, true],
+  ["shared", 180_000, 503, true],
+] as const)(
+  "recovers %s at %i ms after HTTP %i (retained data: %s)",
+  async (scope, interval, status, retained) => {
+    await connect();
+    listStatus = retained ? 200 : status;
+    const { result } = renderHook(() => useScopeCache(scope, interval), { wrapper });
+    await advance(100);
+    if (retained) {
+      expect(result.current.isSuccess).toBe(true);
+      listStatus = status;
+      await act(async () => {
+        void result.current.refetch();
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      await advance(1);
+    }
+    expect(result.current.isError).toBe(true);
+    const failedRequests = requests.length;
+    listStatus = 200;
+    await advance(interval + 1);
+    expect(requests).toHaveLength(failedRequests + 1);
+    expect(result.current.isSuccess).toBe(true);
+    expect(result.current.data?.pages[0].data.map((row) => row.id)).toEqual(["session"]);
+    // Recovery re-enables the floor instead of leaving a fast connected poll behind.
+    await advance(interval);
+    expect(requests).toHaveLength(failedRequests + 1);
+    await advance(300_000 - interval);
+    expect(requests).toHaveLength(failedRequests + 2);
+  },
+);
+
+// Disabled polling must survive a connected socket and a successful initial fetch.
+it.each([false, 0] as const)("keeps polling disabled with interval %s", async (interval) => {
+  await connect();
+  renderHook(() => useScopeCache("mine", interval), { wrapper });
+  await advance(300_001);
+  expect(requests).toHaveLength(1);
+});

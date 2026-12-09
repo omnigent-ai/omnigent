@@ -41,10 +41,6 @@ export function useScopeCache(
 ) {
   const client = useQueryClient();
   const streamConnected = useSessionUpdatesConnected();
-  const refetchIntervalMs =
-    streamConnected && refreshIntervalMs !== false && refreshIntervalMs > 0
-      ? Math.max(refreshIntervalMs, CONNECTED_REFETCH_INTERVAL_MS)
-      : refreshIntervalMs;
   const queryKey = useMemo(
     () => [
       "conversations",
@@ -95,7 +91,17 @@ export function useScopeCache(
     select: filterData,
     retry: retryListFetch,
     staleTime: enabled ? 30_000 : "static",
-    refetchInterval: enabled ? refetchIntervalMs : false,
+    refetchInterval: (current) => {
+      if (!enabled) return false;
+      // Push cannot repair a failed list fetch; retain its normal recovery cadence.
+      return streamConnected &&
+        current.state.status === "success" &&
+        current.state.fetchFailureCount === 0 &&
+        refreshIntervalMs !== false &&
+        refreshIntervalMs > 0
+        ? Math.max(refreshIntervalMs, CONNECTED_REFETCH_INTERVAL_MS)
+        : refreshIntervalMs;
+    },
     enabled,
   });
   // Only the viewer's own list is saved, and its copy is offered only once the
