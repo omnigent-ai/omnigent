@@ -6225,7 +6225,9 @@ def test_fork_item_chunks_respect_byte_budget(
             # Dialects hand the binds over positionally (SQLite) or as one
             # named-parameter dict per execution (MySQL); either way the
             # values carry the wire bytes to re-estimate.
-            statements.append(list(parameters.values() if isinstance(parameters, dict) else parameters))
+            statements.append(
+                list(parameters.values() if isinstance(parameters, dict) else parameters)
+            )
 
     event.listen(conversation_store._conv_engine, "before_cursor_execute", record_insert)
     try:
