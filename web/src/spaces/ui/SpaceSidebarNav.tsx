@@ -60,7 +60,8 @@ function PinnedSpaceSessionState({
       // so they line up with the session rows' markers below.
       data-marker={sessionState.kind === "awaiting" ? "tag" : "dot"}
       className={cn(
-        "-translate-y-1/2 pointer-events-none absolute top-1/2 right-1 flex h-5 items-center",
+        // 10px in from a session row's own inset, which the list below adds around its rows.
+        "-translate-y-1/2 pointer-events-none absolute top-1/2 right-3.5 flex h-5 items-center",
         sessionState.kind !== "awaiting" && "w-6 justify-center",
       )}
     >
@@ -94,7 +95,7 @@ function PinnedSpaceRow({
           SIDEBAR_ROW,
           "w-full justify-start border-0 pl-8 font-normal text-muted-foreground mobile-touch-target",
           // Room for the session's state after the name, as a session's row leaves.
-          "group-has-[[data-marker=dot]]/pin:pr-8 group-has-[[data-marker=tag]]/pin:pr-29",
+          "group-has-[[data-marker=dot]]/pin:pr-10.5 group-has-[[data-marker=tag]]/pin:pr-31.5",
           SIDEBAR_HOVER_HIGHLIGHT,
           current &&
             "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)] hover:bg-[var(--sidebar-active)] hover:text-[var(--sidebar-active-foreground)]",
