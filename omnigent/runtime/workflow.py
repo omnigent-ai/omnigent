@@ -1607,7 +1607,7 @@ def _apply_codex_provider_env(
     env: dict[str, str],
     spec: AgentSpec,
     provider: ProviderEntry | None,
-) -> None:
+) -> OSEnvSpec | None:
     """Set the ``HARNESS_CODEX_*`` routing a Codex launch on *provider* uses.
 
     :param env: The spawn-env dict being built (mutated in place).
@@ -1627,7 +1627,7 @@ def _apply_codex_provider_env(
         # default model_provider. (Gateway mode never reaches here: it resolves a
         # provider above, and the executor rejects a double pin.)
         env["HARNESS_CODEX_MODEL_PROVIDER"] = "openai"
-    _bind_codex_gateway_credential(env, spec, provider)
+    return _bind_codex_gateway_credential(env, spec, provider)
 
 
 def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
@@ -1642,7 +1642,7 @@ def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
 
 def _bind_codex_gateway_credential(
     env: dict[str, str], spec: AgentSpec, provider: ProviderEntry | None = None
-) -> None:
+) -> OSEnvSpec | None:
     """Use a host-bound placeholder for an explicitly brokered Codex gateway."""
     from omnigent.inner.datamodel import (
         CredentialProxyEntry,
@@ -1717,7 +1717,7 @@ def _bind_codex_gateway_credential(
             pending_managed_binding = True
         reserved_bindings = [binding]
     if not locked and not reserved_bindings:
-        return
+        return spec.os_env
     if not base_url:
         raise HarnessConfigurationError(
             "Codex gateway credential_proxy requires a gateway HTTPS provider",
@@ -1791,14 +1791,19 @@ def _bind_codex_gateway_credential(
         )
     if pending_managed_binding:
         assert sandbox is not None
-        if sandbox.credential_proxy is None:
-            sandbox.credential_proxy = CredentialProxySpec(entries=[binding])
-        else:
-            sandbox.credential_proxy.entries.append(binding)
+        proxy = CredentialProxySpec(
+            entries=[
+                *(sandbox.credential_proxy.entries if sandbox.credential_proxy else []),
+                binding,
+            ]
+        )
+        sandbox = replace(sandbox, credential_proxy=proxy)
     env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] = BROKERED_CODEX_AUTH_COMMAND
     env["HARNESS_CODEX_BROKERED_GATEWAY"] = "true"
     env["HARNESS_CODEX_ENABLE_WEB_SEARCH"] = "false"
     env["HARNESS_CODEX_DISABLE_NATIVE_TOOLS"] = "true"
+    assert spec.os_env is not None
+    return replace(spec.os_env, sandbox=sandbox)
 
 
 def _apply_codex_tool_switches(env: dict[str, str], spec: AgentSpec) -> None:
@@ -1872,7 +1877,7 @@ def _build_codex_spawn_env(
     # :func:`_resolve_provider_for_build`. Otherwise the existing path is
     # unchanged.
     provider = _resolve_provider_for_build(spec, harness_type="codex", for_launch=True)
-    _apply_codex_provider_env(env, spec, provider)
+    effective_os_env = _apply_codex_provider_env(env, spec, provider)
     _apply_codex_tool_switches(env, spec)
     # Skills bridge — same shape as the claude-sdk variant. Always
     # set so the harness wrap doesn't fall back to its ``"all"``
@@ -1887,7 +1892,7 @@ def _build_codex_spawn_env(
         env["HARNESS_CODEX_CWD"] = str(cwd)
     if workdir is not None:
         env["HARNESS_CODEX_BUNDLE_DIR"] = str(workdir)
-    os_env_payload = _serialize_os_env(spec.os_env)
+    os_env_payload = _serialize_os_env(effective_os_env)
     if os_env_payload is not None:
         env["HARNESS_CODEX_OS_ENV"] = os_env_payload
     # Phase 1f: thread the spec's RetryPolicy through to the

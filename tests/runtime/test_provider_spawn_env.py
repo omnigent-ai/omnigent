@@ -406,27 +406,25 @@ def _brokered_codex_spec(
 
 
 def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> None:
-    _write_config(
-        config_home,
-        {
-            "providers": {
-                "cyber": {
-                    "kind": "gateway",
-                    "default": "openai",
-                    "openai": {
-                        "base_url": "https://gateway.example.com/cyber/v1",
-                        "wire_api": "responses",
-                        "auth": {
-                            "type": "databricks",
-                            "workspace_host": "https://workspace.example.com",
-                            "profile": "security-profile",
-                        },
-                        "models": {"default": "gpt-security"},
+    provider_config = {
+        "providers": {
+            "cyber": {
+                "kind": "gateway",
+                "default": "openai",
+                "openai": {
+                    "base_url": "https://gateway.example.com/cyber/v1",
+                    "wire_api": "responses",
+                    "auth": {
+                        "type": "databricks",
+                        "workspace_host": "https://workspace.example.com",
+                        "profile": "security-profile",
                     },
-                }
+                    "models": {"default": "gpt-security"},
+                },
             }
-        },
-    )
+        }
+    }
+    _write_config(config_home, provider_config)
     sandbox = OSEnvSandboxSpec(
         type="darwin_seatbelt",
         egress_rules=["POST gateway.example.com/cyber/v1/responses"],
@@ -448,12 +446,25 @@ def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> N
     assert serialized_source["kind"] == "databricks_profile"
     assert serialized_source["databricks_profile"] == "security-profile"
     assert "token" not in serialized_source
-    assert sandbox.credential_proxy is not None
-    binding = sandbox.credential_proxy.entries[0]
-    assert binding.host == "gateway.example.com"
-    assert binding.source.kind == "databricks_profile"
-    assert binding.source.databricks_profile == "security-profile"
-    assert binding.source.workspace_host == "https://workspace.example.com"
+    assert sandbox.credential_proxy is None
+    binding = serialized_policy["sandbox"]["credential_proxy"]["entries"][0]
+    assert binding["host"] == "gateway.example.com"
+    assert binding["source"]["kind"] == "databricks_profile"
+    assert binding["source"]["databricks_profile"] == "security-profile"
+    assert binding["source"]["workspace_host"] == "https://workspace.example.com"
+
+    auth = provider_config["providers"]["cyber"]["openai"]["auth"]
+    auth["workspace_host"] = "https://other-workspace.example.com"
+    auth["profile"] = "other-profile"
+    _write_config(config_home, provider_config)
+    changed_policy = json.loads(_build_codex_spawn_env(spec)["HARNESS_CODEX_OS_ENV"])
+    changed_source = changed_policy["sandbox"]["credential_proxy"]["entries"][0]["source"]
+    assert changed_source["databricks_profile"] == "other-profile"
+    assert changed_source["workspace_host"] == "https://other-workspace.example.com"
+    assert sandbox.credential_proxy is None
+    auth["workspace_host"] = "https://workspace.example.com"
+    auth["profile"] = "security-profile"
+    _write_config(config_home, provider_config)
 
     from omnigent.inner.os_env_serialization import decode_sandbox_spec
 

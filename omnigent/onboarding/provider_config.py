@@ -758,17 +758,19 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
         auth_type = auth_raw.get("type")
         workspace_host = auth_raw.get("workspace_host")
         profile = auth_raw.get("profile")
-        parsed_workspace = urlparse(workspace_host) if isinstance(workspace_host, str) else None
         if auth_type != "databricks":
             raise OmnigentError(
                 f"{prefix}.auth.type must be 'databricks'.", code=ErrorCode.INVALID_INPUT
             )
         try:
+            parsed_workspace = (
+                urlparse(workspace_host) if isinstance(workspace_host, str) else None
+            )
             valid_workspace = (
                 parsed_workspace is not None
                 and parsed_workspace.scheme.lower() == "https"
                 and bool(parsed_workspace.hostname)
-                and parsed_workspace.username is None
+                and "@" not in parsed_workspace.netloc
                 and parsed_workspace.port in (None, 443)
                 and parsed_workspace.path in ("", "/")
                 and not parsed_workspace.query
