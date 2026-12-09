@@ -17,6 +17,8 @@ import pytest
 import pytest_rerunfailures
 
 CAPTURE_OPTIONS = ("tracing", "video", "screenshot")
+# pytest-rerunfailures' option dests, which are also its flaky marker's kwargs.
+_RERUN_FILTERS = ("only_rerun", "rerun_except")
 
 _CONFIGURED_KEY = pytest.StashKey[dict[str, str]]()
 
@@ -32,18 +34,28 @@ def records_attempt(attempt: int, reruns: int) -> bool:
 
 
 def effective_reruns(item: pytest.Item) -> int:
-    """Return how many retries pytest-rerunfailures allows ``item``.
+    """Return how many retries pytest-rerunfailures is sure to give ``item`` after a failure.
 
     Counts ``--reruns`` and ``@pytest.mark.flaky(reruns=...)`` the way the
-    plugin does, and is 0 when the plugin is disabled or the marker's
-    ``condition`` rules retries out.
+    plugin does. It is 0 when the plugin is disabled, when the marker's
+    ``condition`` rules retries out, or when a rerun filter is set, because the
+    filter decides from the failure itself whether to retry it.
     """
     # Registered as "rerunfailures" by its entry point, or by module name via -p.
     if not item.config.pluginmanager.is_registered(pytest_rerunfailures):
         return 0
-    if not pytest_rerunfailures.get_reruns_condition(item):
+    if _has_rerun_filter(item) or not pytest_rerunfailures.get_reruns_condition(item):
         return 0
     return pytest_rerunfailures.get_reruns_count(item) or 0
+
+
+def _has_rerun_filter(item: pytest.Item) -> bool:
+    """Whether ``--only-rerun``, ``--rerun-except`` or the marker's equivalents apply."""
+    marker = item.get_closest_marker("flaky")
+    marker_kwargs = marker.kwargs if marker is not None else {}
+    return any(
+        getattr(item.config.option, name, None) or name in marker_kwargs for name in _RERUN_FILTERS
+    )
 
 
 def start_attempt(item: pytest.Item) -> None:

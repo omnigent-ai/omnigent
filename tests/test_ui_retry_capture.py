@@ -22,10 +22,8 @@ _CAPTURE_ARGS = (
     "--screenshot=only-on-failure",
 )
 
-# Each attempt logs the capture options it ran with. The first test is a first
-# attempt that can be retried, so it also checks that pytest-playwright's API
-# request tracing is still set up from the configured --tracing.
-_JOURNEYS = """
+# Each attempt logs the capture options it ran with.
+_ATTEMPT_LOG = """
 import json
 import os
 from pathlib import Path
@@ -48,7 +46,13 @@ def _attempt(request, api_request_contexts, failing_attempts=0):
         log.write(json.dumps(record) + "\\n")
     if attempt <= failing_attempts:
         pytest.fail(f"attempt {attempt} fails")
+"""
 
+# The first test is a first attempt that can be retried, so it also checks that
+# pytest-playwright's API request tracing is still set up from the configured --tracing.
+_JOURNEYS = (
+    _ATTEMPT_LOG
+    + """
 
 def test_retried_by_the_command_line(request, _pw_api_request_contexts):
     _attempt(request, _pw_api_request_contexts, failing_attempts=1)
@@ -68,6 +72,7 @@ def test_not_retried_by_its_condition(request, _pw_api_request_contexts):
 def test_not_retried_by_its_marker(request, _pw_api_request_contexts):
     _attempt(request, _pw_api_request_contexts)
 """
+)
 
 
 @pytest.mark.parametrize(
@@ -88,7 +93,7 @@ def test_only_a_retryable_first_attempt_skips_recording(
 
 
 def _run_journeys(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, *args: str
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, journeys: str, *args: str
 ) -> tuple[pytest.RunResult, dict[str, list[dict]]]:
     """Run the journeys under the E2E UI conftest; return each test's attempts in order."""
     root = str(Path(__file__).resolve().parents[1])
@@ -98,7 +103,7 @@ def _run_journeys(
     monkeypatch.setenv("CAPTURE_LOG", str(log))
     monkeypatch.delenv("OMNIGENT_E2E_RECORD_DIR", raising=False)
     pytester.makeconftest('pytest_plugins = ["tests.e2e_ui.conftest"]\n')
-    pytester.makepyfile(_JOURNEYS)
+    pytester.makepyfile(journeys)
     result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider", *_CAPTURE_ARGS, *args)
     attempts: dict[str, list[dict]] = {}
     for line in log.read_text().splitlines():
@@ -117,7 +122,7 @@ def test_retried_tests_record_only_on_their_retries(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result, attempts = _run_journeys(
-        pytester, monkeypatch, "-p", "pytest_rerunfailures", "--reruns=1"
+        pytester, monkeypatch, _JOURNEYS, "-p", "pytest_rerunfailures", "--reruns=1"
     )
 
     assert _outcomes(result) == {"passed": 4, "rerun": 3}
@@ -148,7 +153,7 @@ def test_retried_tests_record_only_on_their_retries(
 def test_tests_without_a_retry_record_on_their_only_attempt(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
 ) -> None:
-    result, attempts = _run_journeys(pytester, monkeypatch, *args)
+    result, attempts = _run_journeys(pytester, monkeypatch, _JOURNEYS, *args)
 
     assert attempts["test_retried_by_the_command_line"] == [
         {"attempt": 1, "options": _CONFIGURED, "api_request_tracing": True},
@@ -166,3 +171,40 @@ def test_tests_without_a_retry_record_on_their_only_attempt(
         assert attempts["test_retried_twice_by_its_marker"] == [
             {"attempt": 1, "options": _CONFIGURED, "api_request_tracing": True},
         ]
+
+
+@pytest.mark.parametrize(
+    ("marker", "args"),
+    [
+        ("", ("--only-rerun=AssertionError",)),
+        ("", ("--rerun-except=Failed",)),
+        ('@pytest.mark.flaky(reruns=1, only_rerun="AssertionError")', ()),
+        ('@pytest.mark.flaky(reruns=1, rerun_except="Failed")', ()),
+    ],
+    ids=["only-rerun-option", "rerun-except-option", "only-rerun-marker", "rerun-except-marker"],
+)
+def test_a_rerun_filter_makes_the_first_attempt_record(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    marker: str,
+    args: tuple[str, ...],
+) -> None:
+    journey = (
+        _ATTEMPT_LOG
+        + f"""
+
+{marker}
+def test_filtered(request, _pw_api_request_contexts):
+    _attempt(request, _pw_api_request_contexts, failing_attempts=1)
+"""
+    )
+
+    result, attempts = _run_journeys(
+        pytester, monkeypatch, journey, "-p", "pytest_rerunfailures", "--reruns=1", *args
+    )
+
+    # The filter does not retry the Failed error, so the first attempt is final.
+    assert _outcomes(result) == {"failed": 1}
+    assert attempts == {
+        "test_filtered": [{"attempt": 1, "options": _CONFIGURED, "api_request_tracing": True}],
+    }
