@@ -49,6 +49,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent, create_test_session
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
@@ -513,6 +514,16 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
         original_wake(worker)
 
     monkeypatch.setattr(FactoryNotifications, "wake", record_wake)
+    finished_passes: list[FactoryNotifications] = []
+    original_run_pass = FactoryNotifications.run_pass
+
+    async def record_run_pass(worker: FactoryNotifications) -> bool:
+        try:
+            return await original_run_pass(worker)
+        finally:
+            finished_passes.append(worker)
+
+    monkeypatch.setattr(FactoryNotifications, "run_pass", record_run_pass)
     app = _app(db_uri, tmp_path, features)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
@@ -527,6 +538,8 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
             conversation = conversations.get_conversation(session_id)
             assert conversation is not None
             wakes.clear()
+            # The worker's startup pass reads the outbox too; let it finish before recording.
+            await poll_until_async(lambda: finished_passes, interval_s=0.01)
             with recorded_statements(db_uri) as statements:
                 await session_hooks.notify_stored_turn_end(
                     session_id,
