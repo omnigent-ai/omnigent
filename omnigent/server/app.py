@@ -2693,6 +2693,8 @@ def create_app(
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
+            if factory_inputs is not None:
+                factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(enabled=factory_background_open)
             if app.state.factory is not None

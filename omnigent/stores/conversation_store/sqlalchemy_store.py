@@ -3412,6 +3412,26 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
+    def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        if not session_ids:
+            return []
+        if len(session_ids) > 200:
+            raise ValueError("at most 200 session ids are allowed")
+        query = (
+            select(SqlConversationItem.conversation_id)
+            .where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id.in_(session_ids),
+                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                SqlConversationItem.status.in_(
+                    [encode_item_status("in_progress"), encode_item_status("incomplete")]
+                ),
+            )
+            .distinct()
+        )
+        with self._conv_session("sessions_with_pending_inputs") as session:
+            return list(session.scalars(query))
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,

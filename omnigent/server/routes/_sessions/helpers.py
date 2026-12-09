@@ -5621,6 +5621,10 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
+    if status in ("running", "waiting"):
+        from omnigent.server.startup_inputs import forget_factory_idle
+
+        forget_factory_idle(session_id)
     if previous_status != status:
         _session_last_applied_intake[session_id] = max(
             _session_last_applied_intake.get(session_id, 0), status_intake
