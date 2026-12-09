@@ -500,6 +500,10 @@ export function useSessionStart(scope: string) {
     setPendingRepoUrl,
     repoUrlPending,
     agents,
+    /** The agents a session can start with, in picker order. */
+    agentList,
+    /** Whether the deployment restricts the picker to exactly those agents. */
+    curated: curation.restrictToAgentNames.size > 0,
     agent,
     harnesses,
     composedAgents,

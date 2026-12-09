@@ -35,7 +35,11 @@ def _spaces(base: str) -> list[dict]:
 
 
 def stub_one_online_host(page: Page) -> None:
-    """Answers the host list with one online host, whose directories are not listed."""
+    """Answers the host list with one online host the viewer last used ``_WORKSPACE`` on."""
+    recent = json.dumps({_HOST_ID: [_WORKSPACE]})
+    page.add_init_script(
+        f"localStorage.setItem('omnigent:recent-workspaces', {json.dumps(recent)});"
+    )
     page.route(
         lambda url: urlparse(url).path == "/v1/hosts",
         lambda route: _fulfill_json(
@@ -71,17 +75,19 @@ def answer_session_create(page: Page, base: str, session_id: str) -> list[dict]:
 
 
 def build_from_new_space(page: Page, base: str, description: str) -> None:
-    """Opens New space, describes the space, picks its directory and presses Build."""
+    """Opens New space, describes the space and presses Build with what its pickers start on."""
     page.goto(f"{base}/space")
     page.get_by_test_id("new-space-button").click()
     dialog = page.get_by_role("dialog", name="New space")
     dialog.get_by_role("textbox", name="Describe the space").fill(description)
-    # The host and agent start chosen; the session's directory is the viewer's to name.
-    expect(dialog.get_by_test_id("space-build-host")).to_contain_text("e2e-host", timeout=_UI_MS)
-    expect(dialog.get_by_test_id("space-build-agent")).to_have_text(
-        re.compile(r"\S"), timeout=_UI_MS
+    # The composer's pickers start on the online host, its last directory and an agent.
+    expect(dialog.get_by_test_id("space-build-host")).to_have_accessible_name(
+        "Host: e2e-host, Online", timeout=_UI_MS
     )
-    dialog.get_by_placeholder("Type a path or browse…").fill(_WORKSPACE)
+    expect(dialog.get_by_test_id("space-build-workspace")).to_have_accessible_name(
+        f"Working directory: {_WORKSPACE}", timeout=_UI_MS
+    )
+    expect(dialog.get_by_test_id("new-chat-landing-agent-select")).to_be_enabled(timeout=_UI_MS)
     dialog.get_by_role("button", name="Build").click()
 
 

@@ -39,8 +39,12 @@ export interface SpaceDescribeFormProps {
   onDescriptionChange?: (description: string) => void;
   /** Caps how tall the description grows, where the form shares a dialog with the templates. */
   compact?: boolean;
-  /** More to choose before Build, shown between the suggestions and the buttons. */
-  settings?: ReactNode;
+  /**
+   * Where the build runs and with what, as the new-session composer shows them: `bar` docks
+   * above the description, `pickers` sit under it beside Build, and `notices` say what is
+   * still missing.
+   */
+  composer?: { bar: ReactNode; pickers: ReactNode; notices?: ReactNode };
   /** Why Build can't run yet, beyond an empty description; shown beside the buttons. */
   buildBlockedReason?: string | null;
 }
@@ -55,7 +59,7 @@ export function SpaceDescribeForm({
   initialDescription = "",
   onDescriptionChange,
   compact = false,
-  settings,
+  composer,
   buildBlockedReason = null,
 }: SpaceDescribeFormProps) {
   const [description, setDescriptionState] = useState(initialDescription);
@@ -79,6 +83,39 @@ export function SpaceDescribeForm({
       setBuilding(false);
     }
   };
+  const descriptionField = (className: string) => (
+    <Textarea
+      aria-label="Describe the space"
+      aria-describedby={explanationId}
+      // The form is the reason its dialog or tab opened.
+      autoFocus
+      rows={4}
+      value={description}
+      placeholder={SPACE_DESCRIPTION_PLACEHOLDER}
+      disabled={building}
+      componentId="spaces.describe.description"
+      className={cn("resize-none", className)}
+      onChange={(event) => setDescription(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          void build();
+        }
+      }}
+    />
+  );
+  const buildButton = (
+    <Button
+      type="button"
+      loading={building}
+      disabled={!description.trim() || buildBlockedReason !== null}
+      title={buildBlockedReason ?? undefined}
+      componentId="spaces.describe.build"
+      onClick={() => void build()}
+    >
+      Build
+    </Button>
+  );
   return (
     <section
       aria-labelledby={heading ? headingId : undefined}
@@ -95,25 +132,28 @@ export function SpaceDescribeForm({
           {explanation}
         </p>
       </div>
-      <Textarea
-        aria-label="Describe the space"
-        aria-describedby={explanationId}
-        // The form is the reason its dialog or tab opened.
-        autoFocus
-        rows={4}
-        value={description}
-        placeholder={SPACE_DESCRIPTION_PLACEHOLDER}
-        disabled={building}
-        componentId="spaces.describe.description"
-        className={cn("min-h-24 resize-none", compact ? "max-h-48" : "max-h-72")}
-        onChange={(event) => setDescription(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-            event.preventDefault();
-            void build();
-          }
-        }}
-      />
+      {composer ? (
+        // Build is under way: what it starts with can't change any more.
+        <fieldset disabled={building} className="flex min-w-0 flex-col">
+          {composer.bar}
+          <div className="relative z-10 flex flex-col rounded-2xl border border-border bg-background transition-shadow focus-within:shadow-[var(--composer-shadow)]">
+            {descriptionField(
+              cn(
+                "min-h-20 rounded-2xl border-0 px-3 pt-3 pb-1 focus-visible:ring-0 disabled:bg-transparent dark:disabled:bg-transparent",
+                compact ? "max-h-40" : "max-h-72",
+              ),
+            )}
+            <div className="flex min-w-0 items-center gap-1 px-2 pb-2">
+              {composer.pickers}
+              <span className="min-w-2 flex-1" />
+              {buildButton}
+            </div>
+          </div>
+        </fieldset>
+      ) : (
+        descriptionField(cn("min-h-24", compact ? "max-h-48" : "max-h-72"))
+      )}
+      {composer?.notices}
       <div className="flex flex-wrap gap-1.5" aria-label="Suggestions">
         {SPACE_SUGGESTIONS.map((suggestion) => (
           <Button
@@ -129,12 +169,6 @@ export function SpaceDescribeForm({
           </Button>
         ))}
       </div>
-      {settings && (
-        // Build is under way: what it starts with can't change any more.
-        <fieldset disabled={building} className="flex min-w-0 flex-col gap-3">
-          {settings}
-        </fieldset>
-      )}
       <div className="flex items-center gap-2">
         {/* A keyboard hint, so touch screens leave it out. */}
         <span className="flex min-w-0 flex-1 items-center gap-1 text-sm text-muted-foreground max-md:invisible pointer-coarse:invisible">
@@ -147,16 +181,7 @@ export function SpaceDescribeForm({
             Cancel
           </Button>
         )}
-        <Button
-          type="button"
-          loading={building}
-          disabled={!description.trim() || buildBlockedReason !== null}
-          title={buildBlockedReason ?? undefined}
-          componentId="spaces.describe.build"
-          onClick={() => void build()}
-        >
-          Build
-        </Button>
+        {!composer && buildButton}
       </div>
       {error !== undefined && <SpaceErrorNotice title={errorTitle} error={error} />}
     </section>

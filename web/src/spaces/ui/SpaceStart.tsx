@@ -6,20 +6,25 @@ import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
-import { SessionStartFields, useSessionStart } from "@/components/sessionStart/SessionStartFields";
+import {
+  SessionStartNotices,
+  SessionStartPickers,
+  SessionStartWorkspaceBar,
+} from "@/components/sessionStart/SessionStartControls";
+import { useSessionStart } from "@/components/sessionStart/SessionStartFields";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link, useNavigate } from "@/lib/routing";
-import { type Space, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
+import { type Space, createSpace, deleteSpace, discardUnbuiltSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
-import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
-import { markSpaceSessionPending, openSpaceInSession } from "@/spaces/host/spaceSession";
+import { spaceBoardNewSessionUrl, spaceBoardPath, spaceSessionUrl } from "@/spaces/host/spacePages";
+import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import type { SpaceTemplate } from "@/spaces/templates/spaceTemplates";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
 import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
 import { invalidateSpaces } from "./spaceQueries";
-import { rememberUnbuiltSpace } from "./useAdoptStartedSpaceSession";
+import { adoptSpaceBuildSession, rememberUnbuiltSpace } from "./useAdoptStartedSpaceSession";
 
 // Names what New space last started a session with, kept apart from other dialogs' choices.
 const SPACE_BUILD_SCOPE = "space-build";
@@ -92,8 +97,9 @@ function SpaceStartContent({
         invalidateSpaces(queryClient);
         return;
       }
-      // The list refreshes once the space is gone, never showing it.
-      void deleteSpace(abandoned.space.id)
+      // Only while nothing was built from it: another tab may have resumed it meanwhile. The
+      // list refreshes once the space is gone, never showing it.
+      void discardUnbuiltSpace(abandoned.space.id)
         .catch(() => undefined)
         .finally(() => invalidateSpaces(queryClient));
     },
@@ -153,12 +159,14 @@ function SpaceStartContent({
     unfinished.current = null;
     invalidateSpaces(queryClient);
     try {
-      // Shown beside the session, which becomes the space's session, then opened there. A page
-      // left meanwhile still opens it: the session sends its build message as it opens.
-      await openSpaceInSession(space.id, sessionId, (url) => navigate(appPathFromUrl(url)));
+      // Shown beside the session, which becomes the space's session. A link that fails is
+      // tried again once the session shows.
+      await adoptSpaceBuildSession(space.id, sessionId);
     } finally {
       setLaunching(false);
     }
+    // A page left meanwhile still opens it: the session sends its build message as it opens.
+    navigate(appPathFromUrl(spaceSessionUrl(sessionId)));
     // A New space opened since is another one's to close.
     if (!dismissed.current) onLeave?.();
   };
@@ -190,13 +198,11 @@ function SpaceStartContent({
         errorTitle="Couldn’t start building the space"
         compact={compact}
         buildBlockedReason={start.ready ? null : "Choose where the session runs and its agent."}
-        settings={
-          <SessionStartFields
-            start={start}
-            componentIdPrefix="spaces.new"
-            testIdPrefix="space-build"
-          />
-        }
+        composer={{
+          bar: <SessionStartWorkspaceBar start={start} testIdPrefix="space-build" />,
+          pickers: <SessionStartPickers start={start} testIdPrefix="space-build" />,
+          notices: <SessionStartNotices start={start} testIdPrefix="space-build" />,
+        }}
       />
       {/* A Build's session is starting: New space goes there, so nothing else starts here. */}
       <fieldset disabled={launchingNow} className="flex min-w-0 flex-col gap-3">
