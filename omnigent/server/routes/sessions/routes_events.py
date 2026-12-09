@@ -395,6 +395,13 @@ _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str,
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
 # already on the SSE-event logger), so the envelope is suppressed for them.
+_STREAM_DELTA_EVENT_TYPES = frozenset(
+    {
+        _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
+        _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE,
+        _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
+    }
+)
 _TRANSIENT_AUDIT_EVENT_TYPES = frozenset(
     {
         _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
@@ -1168,6 +1175,7 @@ def register_events_routes(
         session_id: str,
         *,
         external_transcript: bool = False,
+        label_keys: tuple[str, ...] | None = None,
     ) -> tuple[str | None, Any]:
         """Authorize event writes, reserving transcripts for owners and bound runners."""
         user_id = (
@@ -1192,10 +1200,17 @@ def register_events_routes(
             LEVEL_OWNER if external_transcript else LEVEL_EDIT,
             permission_store,
             conversation_store,
+            label_keys=label_keys,
         )
         conv = access.conversation or conv
         if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            conv = (
+                await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if label_keys is None
+                else await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id, label_keys=label_keys
+                )
+            )
             if conv is None:
                 raise _session_not_found()
         if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
@@ -1203,6 +1218,19 @@ def register_events_routes(
                 "session is not bound to this runner", code=ErrorCode.FORBIDDEN
             )
         return user_id, conv
+
+    async def _delta_run_authorization(
+        request: Request | _RunnerEventContext,
+        session_id: str,
+        event: SessionEventInput,
+        previous: tuple[str | None, Any] | None,
+    ) -> tuple[str | None, Any] | None:
+        """Reuse access only within one consecutive run of transient deltas."""
+        if event.type not in _STREAM_DELTA_EVENT_TYPES:
+            return None
+        if previous is not None:
+            return previous
+        return await _authorized_conversation(request, session_id, label_keys=())
 
     @event_router.post("/sessions/{session_id}/recovery/admit", include_in_schema=False)
     async def admit_recovery_turn(
@@ -1287,7 +1315,11 @@ def register_events_routes(
                 acks: list[dict[str, bool | str]] = []
                 for batchable, run in itertools.groupby(body, key=_is_batchable_external_item):
                     if not batchable:
+                        delta_authorization = None
                         for event in run:
+                            delta_authorization = await _delta_run_authorization(
+                                request, session_id, event, delta_authorization
+                            )
                             acks.append(
                                 await _post_event_impl(
                                     request,
@@ -1297,6 +1329,7 @@ def register_events_routes(
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
                                     scope_checked=True,
+                                    delta_authorization=delta_authorization,
                                 )
                             )
                         continue
@@ -1330,6 +1363,7 @@ def register_events_routes(
         if len(batch.events) > 32 or len(encode_frame(batch).encode("utf-8")) > 256 * 1024:
             return EventAckFrame(batch.id, 0, "event batch exceeds count or size limit")
         request = _RunnerEventContext(app, headers, owner, runner_id)
+        delta_authorization = None
         for index, payload in enumerate(batch.events):
             event_type = payload.get("type")
             if event_type not in _RUNNER_EVENT_TYPES:
@@ -1340,7 +1374,12 @@ def register_events_routes(
                     return EventAckFrame(batch.id, index, "source_id required for tunnel replay")
             try:
                 body = SessionEventInput.model_validate(payload)
-                await _post_event_impl(request, batch.session_id, body)
+                delta_authorization = await _delta_run_authorization(
+                    request, batch.session_id, body, delta_authorization
+                )
+                await _post_event_impl(
+                    request, batch.session_id, body, delta_authorization=delta_authorization
+                )
             except _RunnerNotBoundError:
                 # The session moved to another runner, which mirrors its own
                 # transcript. Acknowledge this runner's late events as handled:
@@ -1496,6 +1535,7 @@ def register_events_routes(
         *,
         scope_checked: bool = False,
         manager_alias: bool = False,
+        delta_authorization: tuple[str | None, Any] | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1592,15 +1632,23 @@ def register_events_routes(
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
-        user_id, conv = await _authorized_conversation(
-            request,
-            session_id,
-            external_transcript=body.type
-            in (
-                _EXTERNAL_CONVERSATION_ITEM_TYPE,
-                _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
-            ),
-        )
+        if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
+            user_id, conv = delta_authorization
+            if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
+                raise _RunnerNotBoundError(
+                    "session is not bound to this runner", code=ErrorCode.FORBIDDEN
+                )
+        else:
+            user_id, conv = await _authorized_conversation(
+                request,
+                session_id,
+                external_transcript=body.type
+                in (
+                    _EXTERNAL_CONVERSATION_ITEM_TYPE,
+                    _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
+                ),
+                label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
+            )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
         from omnigent.server.session_journal import require_current_workflow_run

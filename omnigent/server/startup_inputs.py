@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import weakref
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -15,7 +16,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from starlette.datastructures import Headers
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.account_authority import account_authority_scope
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities.conversation import (
     Conversation,
     ConversationItem,
@@ -261,6 +263,14 @@ def session_inputs(app: Any) -> ManagedStartupInputs | None:
     return getattr(app.state, "session_inputs", None) or getattr(app.state, "startup_inputs", None)
 
 
+def forget_factory_idle(session_id: str) -> None:
+    """Remove a session starting a turn or being archived from local idle sets."""
+    key = (current_workspace_id(), session_id)
+    for service in _services:
+        if key in service._factory_idle and service._factory_idle_loop is not None:
+            service._factory_idle_loop.call_soon_threadsafe(service._forget_factory_idle, key)
+
+
 async def deliver_turn(
     app: Any,
     inputs: ManagedStartupInputs,
@@ -390,6 +400,97 @@ class ManagedStartupInputs:
         # Sessions whose capped input waited on a continuation's closure: when to try
         # again and the current back-off, doubling up to a minute.
         self._closed_retries: dict[tuple[int, str], tuple[float, float]] = {}
+        self._factory_idle: OrderedDict[tuple[int, str], str] = OrderedDict()
+        self._factory_idle_loop: asyncio.AbstractEventLoop | None = None
+        self._factory_idle_task: asyncio.Task[None] | None = None
+        self._factory_idle_unsubscribe: Callable[[], None] = lambda: None
+
+    def start_factory_idle_drain(self, app: Any) -> None:
+        """Join gated turn ends without starting a task or timer until a session idles."""
+        from omnigent.factory.runtime import SessionTurnEnd
+
+        runtime = app.state.factory
+        if runtime is None:
+            return
+        self._factory_idle_loop = asyncio.get_running_loop()
+
+        def remember(event: SessionTurnEnd) -> None:
+            if self._factory_idle_loop is not None:
+                self._factory_idle_loop.call_soon_threadsafe(
+                    self.remember_factory_idle, app, event.conversation
+                )
+
+        self._factory_idle_unsubscribe = runtime.on_turn_end(
+            remember, enabled=lambda: True, eligible=runtime.background_enabled
+        )
+
+    def remember_factory_idle(self, app: Any, conversation: Conversation) -> None:
+        """Remember an already gated Factory session, also for future role keep-alives.
+
+        Keep the newest 1,000 entries per pod; evicted sessions rejoin at their next turn end.
+        """
+        if self._factory_idle_loop is None:
+            return
+        if not app.state.factory.background_enabled() or not self.drains_here(app, conversation):
+            return
+        if conversation.runner_id is None:
+            return
+        key = (current_workspace_id(), conversation.id)
+        self._factory_idle[key] = conversation.runner_id
+        self._factory_idle.move_to_end(key)
+        if len(self._factory_idle) > 1000:
+            self._factory_idle.popitem(last=False)
+        if self._factory_idle_task is None or self._factory_idle_task.done():
+            with account_authority_scope(None, None):
+                self._factory_idle_task = asyncio.create_task(
+                    self._serve_factory_idle(app), name="factory-idle-inputs"
+                )
+
+    async def drain_factory_idle_once(self, app: Any) -> None:
+        """Read one bounded pending-input index batch per workspace, then reuse delivery."""
+        from omnigent.server.routes._sessions.common import _session_status_cache
+
+        if not app.state.factory.background_enabled():
+            self._factory_idle.clear()
+            if self._factory_idle_task is not None:
+                self._factory_idle_task.cancel()
+                self._factory_idle_task = None
+            return
+        workspaces: dict[int, list[str]] = {}
+        for key, runner_id in list(self._factory_idle.items()):
+            with workspace_scope(key[0]):
+                if not app.state.tunnel_registry.get(runner_id):
+                    self._factory_idle.pop(key, None)
+                elif _session_status_cache.get(key[1]) not in ("running", "waiting"):
+                    workspaces.setdefault(key[0], []).append(key[1])
+        for workspace_id, session_ids in workspaces.items():
+            with workspace_scope(workspace_id):
+                for offset in range(0, len(session_ids), 200):
+                    if not app.state.factory.background_enabled():
+                        self._factory_idle.clear()
+                        return
+                    pending = await asyncio.to_thread(
+                        self.conversations.sessions_with_pending_inputs,
+                        session_ids[offset : offset + 200],
+                    )
+                    for session_id in pending:
+                        if (workspace_id, session_id) in self._factory_idle:
+                            if not await self.deliver_pending(app, session_id):
+                                self._factory_idle.pop((workspace_id, session_id), None)
+
+    def _forget_factory_idle(self, key: tuple[int, str]) -> None:
+        self._factory_idle.pop(key, None)
+        if not self._factory_idle and self._factory_idle_task is not None:
+            self._factory_idle_task.cancel()
+            self._factory_idle_task = None
+
+    async def _serve_factory_idle(self, app: Any) -> None:
+        while self._factory_idle:
+            await asyncio.sleep(15)
+            try:
+                await self.drain_factory_idle_once(app)
+            except Exception:
+                _logger.exception("Unable to drain idle Factory sessions")
 
     async def enqueue(
         self,
@@ -1432,7 +1533,11 @@ class ManagedStartupInputs:
             _publish_status(session_id, "failed", failure_origin="startup_input_failed")
 
     async def shutdown(self) -> None:
+        self._factory_idle_unsubscribe()
+        self._factory_idle_loop = None
+        self._factory_idle.clear()
         tasks = [
+            *([self._factory_idle_task] if self._factory_idle_task is not None else []),
             *(task for _, task, _ in self._workers.values()),
             *(task for _, task in self._runner_workers.values()),
             *(task for task, _ in self._drains.values()),

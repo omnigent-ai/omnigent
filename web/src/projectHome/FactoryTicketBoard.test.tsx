@@ -32,6 +32,7 @@ import {
   useCardStatus,
 } from "./FactoryTicketCardStatus";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
+import { approvedText } from "./factoryTicketLabels";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { FactoryTicketBoard } from "./FactoryTicketBoard";
@@ -7017,6 +7018,30 @@ describe("Factory board retained state", () => {
       "Needs your input",
       mine,
     );
+  });
+
+  it("shows the approved sign-off as a green check chip with a plain tooltip", async () => {
+    const approved = { key: "approved", value: "3b43db945c30db7ca5a70c28f6f883e00d226014" };
+    const kind = { key: "kind", value: "ux" };
+    const compact = render(
+      <TicketLabelChips compact labels={[approved, kind]} ask={undefined} viewerId={null} />,
+    );
+    const chip = screen.getByRole("img", { name: "Approved at 3b43db9" });
+    expect(chip).toHaveClass("bg-success/15", "text-success");
+    expect(chip.querySelector("svg")).toHaveClass("lucide-circle-check");
+    expect(screen.getByRole("img", { name: "kind: ux" })).toHaveClass("text-muted-foreground");
+    fireEvent.pointerMove(chip, { pointerType: "mouse" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Approved at 3b43db9");
+    compact.unmount();
+    render(<TicketLabelChips labels={[approved, kind]} ask={undefined} viewerId={null} />);
+    const badge = screen.getByTestId("factory-label-approved");
+    expect(badge).toHaveTextContent("Approved at 3b43db9");
+    expect(badge).toHaveAttribute("title", `Approved at ${approved.value}`);
+    expect(badge).toHaveClass("bg-success/15", "text-success");
+    expect(badge.querySelector("svg")).toHaveClass("lucide-circle-check");
+    expect(screen.getByText("kind: ux")).not.toHaveClass("text-success");
+    expect(approvedText({ key: "approved", value: "" })).toBe("Approved");
+    expect(approvedText({ key: "approved", value: "release 2" })).toBe("Approved: release 2");
   });
 
   it("keeps tooltip touch events separate from enclosing actions", async () => {

@@ -752,6 +752,8 @@ def _fetch_labels(
     :returns: Mapping from label key to value (string-typed).
         Empty dict when no rows match.
     """
+    if keys == ():
+        return {}
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
         statement = select(SqlConversationLabel.key, SqlConversationLabel.value).where(
             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -1697,7 +1699,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Fetch a conversation by its unique ID.
 
-        Issues three queries: the conversation row (which carries the agent
+        Issues up to three queries: the conversation row (which carries the agent
         binding + per-session override blob), the Omnigent-DB metadata row, and
         a label fetch on ``conversation_labels``. They run inside a
         :func:`shared_read_scope` so the whole read costs one pool checkout per
@@ -1708,6 +1710,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
+            An empty tuple skips the label query.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
@@ -3411,6 +3414,26 @@ class SqlAlchemyConversationStore(ConversationStore):
             query = query.where(SqlConversationMetadata.id > after)
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
+
+    def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        if not session_ids:
+            return []
+        if len(session_ids) > 200:
+            raise ValueError("at most 200 session ids are allowed")
+        query = (
+            select(SqlConversationItem.conversation_id)
+            .where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id.in_(session_ids),
+                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                SqlConversationItem.status.in_(
+                    [encode_item_status("in_progress"), encode_item_status("incomplete")]
+                ),
+            )
+            .distinct()
+        )
+        with self._conv_session("sessions_with_pending_inputs") as session:
+            return list(session.scalars(query))
 
     def list_pending_inputs_page(
         self,

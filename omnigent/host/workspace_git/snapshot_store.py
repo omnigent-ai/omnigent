@@ -365,6 +365,8 @@ class SnapshotStore:
     path: Path
     config_digest: str
     exclude_digest: str | None
+    # A checkout can keep this record after eviction and a rebuild at the same path.
+    retired: bool = False
 
     @property
     def index(self) -> Path:
@@ -372,6 +374,8 @@ class SnapshotStore:
 
     def intact(self) -> bool:
         """Whether the store is as the host left it; see the module docstring."""
+        if self.retired:
+            return False
         if not _real_chain(self.path.parent, self.path):
             return False
         for name in ("objects", "refs", "info", "hooks"):
@@ -499,6 +503,8 @@ class SnapshotStores:
     def _claim(self, top_level: Path) -> Path:
         """Take ``top_level``'s store out for deletion; the caller holds the lock."""
         store = self._stores.pop(top_level, None)
+        if store is not None:
+            store.retired = True
         path = store.path if store is not None else self.path_for(top_level)
         self._removing[path] += 1
         return path

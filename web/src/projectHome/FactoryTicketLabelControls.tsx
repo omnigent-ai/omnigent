@@ -4,7 +4,7 @@
 
 import { useId, useState, type FormEvent } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
-import { HandIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
+import { CircleCheckIcon, HandIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -30,9 +30,11 @@ import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { askAudience, askNeedsViewer } from "./factoryTicketDecision";
 import {
+  APPROVED_LABEL,
   ASSIGNEE_LABEL,
   NEEDS_HUMAN_LABEL,
   apiRoleId,
+  approvedText,
   assigneeEdit,
   assigneeIsRole,
   defaultAssigneeRoleId,
@@ -52,7 +54,10 @@ const UNASSIGNED = "__unassigned__";
 const LABEL_ICONS = new Map<string, typeof TagIcon>([
   [NEEDS_HUMAN_LABEL, HandIcon],
   [ASSIGNEE_LABEL, UserRoundIcon],
+  [APPROVED_LABEL, CircleCheckIcon],
 ]);
+/** The approved sign-off's green tint, on cards and in the panel. */
+const APPROVED_TINT = "bg-success/15 text-success";
 
 /** A ticket edit the panel runs, which refreshes the ticket and the board when it lands. */
 export type TicketEditWrite = UseMutationResult<unknown, Error, TicketEdit>;
@@ -110,6 +115,19 @@ function LabelChip({
           {label.value}
           {label.retired && " (retired)"}
         </span>
+      </Badge>
+    );
+  }
+  if (label.key === APPROVED_LABEL) {
+    return (
+      <Badge
+        variant="secondary"
+        data-testid="factory-label-approved"
+        title={isCommitSha(label.value) ? `Approved at ${label.value}` : undefined}
+        className={cn("max-w-full", APPROVED_TINT)}
+      >
+        <CircleCheckIcon aria-hidden />
+        <span className="truncate">{approvedText(label)}</span>
       </Badge>
     );
   }
@@ -173,10 +191,10 @@ function CompactLabel({
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
 }) {
-  const text =
-    label.key === NEEDS_HUMAN_LABEL
-      ? `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`
-      : `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
+  let text = `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
+  if (label.key === NEEDS_HUMAN_LABEL)
+    text = `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`;
+  else if (label.key === APPROVED_LABEL) text = approvedText(label);
   const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
   return (
     <TooltipProvider delayDuration={0}>
@@ -185,7 +203,10 @@ function CompactLabel({
           <span
             role="img"
             aria-label={text}
-            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
+            className={cn(
+              "inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1",
+              label.key === APPROVED_LABEL ? APPROVED_TINT : "bg-muted/60 text-muted-foreground",
+            )}
           >
             <Icon aria-hidden className="size-3.5 shrink-0" />
             <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
