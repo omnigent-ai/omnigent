@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import {
   factoryKeys,
@@ -460,7 +460,13 @@ function captureSessionFrames() {
   };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  vi.stubGlobal(
+    "fetch",
+    async () => new Response(JSON.stringify({ features: { reduced_ui_polling: true } })),
+  );
+  const info = await resolveServerInfo();
+  info.features = { ...info.features, reduced_ui_polling: true };
   identity.known = true;
   identity.owner = null;
   for (const listener of identity.listeners) listener();

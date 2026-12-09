@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { fetchConversationById, sessionReadSucceeded } from "@/hooks/useOpenSessionRow";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
 import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import {
   factoryKeys,
@@ -29,7 +30,7 @@ import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
 
-/** How often an open ticket rereads session status while the socket is down. */
+/** How often an open ticket rereads session status while HTTP polling is active. */
 const SESSION_STATUS_REFRESH_MS = 30_000;
 const LEAD_INVOLVEMENT = "Coordinates work and handles questions";
 
@@ -56,18 +57,20 @@ export function rolesBySession(page: IdentityPage | undefined): Map<string, Proj
  * access still follows.
  */
 export function useTicketSessionRow(sessionId: string | null) {
+  const reducedPolling = useReducedUiPolling();
   const queryClient = useQueryClient();
   const connected = useSessionUpdatesConnected();
   const streamedIds = useContext(StreamedSessionIdsContext);
   const query = useQuery({
     queryKey: ["conversation-backfill", sessionId],
-    meta: { sessionUpdates: true },
+    meta: { sessionUpdates: reducedPolling === true },
     queryFn: () => fetchConversationById(sessionId!, queryClient),
     initialData: () => (sessionId ? findCachedListRow(queryClient, sessionId) : undefined),
     initialDataUpdatedAt: 0,
     staleTime: SESSION_STATUS_REFRESH_MS,
     // The server caps its watch-set; an omitted card still needs the HTTP fallback.
     refetchInterval: (sessionQuery) =>
+      reducedPolling &&
       connected &&
       sessionId !== null &&
       streamedIds.has(sessionId) &&
@@ -77,7 +80,7 @@ export function useTicketSessionRow(sessionId: string | null) {
         ? false
         : SESSION_STATUS_REFRESH_MS,
     retry: false,
-    enabled: sessionId !== null,
+    enabled: sessionId !== null && reducedPolling !== undefined,
   });
   return { query, denied: sessionDenied(query.data, query.error) };
 }
@@ -88,12 +91,21 @@ function sessionDenied(row: unknown, error: unknown): boolean {
 }
 
 /**
- * Whether the shared session query has read a row the viewer can open.
+ * Whether the selected session query has read a row the viewer can open.
  * A list row used as initial data is stale until that read succeeds.
  */
 export function useSessionReadable(sessionId: string | null): boolean {
+  const reducedPolling = useReducedUiPolling();
   const queryClient = useQueryClient();
-  const { query } = useTicketSessionRow(sessionId);
+  const { query } = useTicketSessionRow(reducedPolling ? sessionId : null);
+  const legacy = useQuery({
+    queryKey: ["factory", "session-readable", sessionId],
+    queryFn: async () => (await fetchConversationById(sessionId!, queryClient)) !== null,
+    staleTime: SESSION_STATUS_REFRESH_MS,
+    refetchInterval: SESSION_STATUS_REFRESH_MS,
+    retry: false,
+    enabled: reducedPolling === false && sessionId !== null,
+  });
   const readable = useSyncExternalStore(
     (notify) =>
       queryClient.getQueryCache().subscribe((event) => {
@@ -106,7 +118,9 @@ export function useSessionReadable(sessionId: string | null): boolean {
     () => sessionReadSucceeded(queryClient, sessionId),
     () => false,
   );
-  return readable && Boolean(query.data);
+  return reducedPolling
+    ? readable && Boolean(query.data)
+    : legacy.data === true && !sessionDenied(undefined, legacy.error);
 }
 
 /** One card on a ticket: a session, the role it works as, and what it did here. */

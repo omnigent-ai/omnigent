@@ -35,6 +35,7 @@ import {
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import {
   isSessionArchiving,
@@ -381,6 +382,7 @@ function removeIdsFromCache(queryClient: QueryClient, ids: string[]): Set<string
  * @param children - The app subtree.
  */
 export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+  const reducedPolling = useReducedUiPolling();
   const queryClient = useQueryClient();
   const [streamedIds, setStreamedIds] = useState<ReadonlySet<string>>(new Set());
   // Retain card-only exclusions until a local list, route or child list names the id.
@@ -457,6 +459,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       .findAll({ queryKey: ["conversation-backfill"] })) {
       const id = query.queryKey[1];
       if (
+        reducedPolling &&
         query.meta?.sessionUpdates &&
         query.isActive() &&
         typeof id === "string" &&
@@ -483,7 +486,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       }
     }
     sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
-  }, [queryClient]);
+  }, [queryClient, reducedPolling]);
 
   // Navigating to an off-sidebar child changes the open session without
   // touching the conversations cache, so the cache subscription below

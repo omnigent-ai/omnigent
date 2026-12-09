@@ -15,6 +15,12 @@ import {
 } from "@/lib/sessionListCache";
 import { FactoryTicketRoles, useSessionReadable } from "./FactoryTicketRoles";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
+import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
+
+async function pollingPolicy(enabled: boolean) {
+  const info = await resolveServerInfo();
+  info.features = { ...info.features, reduced_ui_polling: enabled };
+}
 
 // Only the browser transport is replaced; the socket, cache and components run together.
 class CardSocket {
@@ -64,12 +70,15 @@ afterEach(() => {
 async function cardSocketJourney(
   initialReadFails: boolean,
   insertAfterUnmount?: "list" | "discovery",
+  reducedPolling = true,
 ) {
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", CardSocket);
   const requests: string[] = [];
   let failRead = initialReadFails;
   let status = "idle";
+  const coldOff = !reducedPolling && getCachedServerInfo() === null;
+  let finishInfo!: (response: Response) => void;
   const row = () => ({
     id: "card-session",
     created_at: 1,
@@ -81,6 +90,13 @@ async function cardSocketJourney(
   vi.stubGlobal("fetch", async (input: string | Request) => {
     const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
     requests.push(url.pathname);
+    if (url.pathname === "/v1/info") {
+      return coldOff
+        ? new Promise<Response>((resolve) => {
+            finishInfo = resolve;
+          })
+        : new Response(JSON.stringify({ features: { reduced_ui_polling: reducedPolling } }));
+    }
     if (url.pathname === "/v1/sessions/card-session" && failRead) {
       return new Response("{}", { status: 503 });
     }
@@ -118,6 +134,8 @@ async function cardSocketJourney(
             : {};
     return new Response(JSON.stringify(body));
   });
+  const boot = resolveServerInfo();
+  if (!coldOff) await pollingPolicy(reducedPolling);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const sidebarKey = ["conversations", "", false];
   client.setQueryData<ConversationsInfiniteData>(sidebarKey, {
@@ -174,6 +192,16 @@ async function cardSocketJourney(
     );
   }
   const view = render(<App readable={initialReadFails} />);
+  if (coldOff) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_010);
+    });
+    expect(requests.filter((path) => path === "/v1/sessions/card-session")).toHaveLength(0);
+    await act(async () => {
+      finishInfo(new Response(JSON.stringify({ features: { reduced_ui_polling: false } })));
+      await boot;
+    });
+  }
   if (insertAfterUnmount) {
     await act(async () => {
       CardSocket.instances.at(-1)!.open();
@@ -255,12 +283,38 @@ async function cardSocketJourney(
   }
   await act(async () => {
     socket.open();
-    socket.emit({ type: "snapshot", items: [row()] });
+    socket.emit({
+      type: "snapshot",
+      items: reducedPolling ? [row()] : [{ ...row(), id: "sidebar-session" }],
+    });
   });
   expect.soft(sidebarIds()).toEqual(expectedSidebarIds);
   expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
   const reads = () => requests.filter((path) => path === "/v1/sessions/card-session").length;
   const seedReads = reads();
+  if (!reducedPolling) {
+    expect(initialReadFails).toBe(false);
+    expect(seedReads).toBe(1);
+    expect(socket.sent.at(-1)?.session_ids).not.toContain("card-session");
+    view.rerender(<App readable />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(reads()).toBe(2);
+    expect(client.getQueryData(["factory", "session-readable", "card-session"])).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads()).toBe(6);
+    expect(socket.sent.every((watch) => !watch.session_ids.includes("card-session"))).toBe(true);
+    view.unmount();
+    client.clear();
+    return;
+  }
   if (initialReadFails) {
     failRead = false;
     expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
@@ -332,6 +386,9 @@ async function cardSocketJourney(
   client.clear();
 }
 
+it("keeps main's polling and separate readability with the flag off on a cold load", () =>
+  cardSocketJourney(false, undefined, false));
+
 it.each([false, true])(
   "streams cards and preserves the fallback (initial read fails: %s)",
   (initialReadFails) => cardSocketJourney(initialReadFails),
@@ -401,6 +458,7 @@ it("keeps file context denied through optimistic mute and rollback until a GET s
       </>
     );
   }
+  await pollingPolicy(true);
   const view = render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -490,6 +548,7 @@ it("ignores a cancelled older success after a newer denial and keeps polling", a
       </QueryClientProvider>
     );
   }
+  await pollingPolicy(true);
   const view = render(<App />);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);
