@@ -137,6 +137,8 @@ class WebSocketLimits:
 
 
 NO_WEBSOCKET_LIMITS = WebSocketLimits()
+_SECTION_KEYS = frozenset({"websocket"})
+_ENDPOINT_KEYS = frozenset({"max_message_bytes", "messages_per_second", "burst"})
 
 
 def _optional_number(raw: Mapping[str, Any], key: str, cast: type) -> Any:
@@ -150,24 +152,37 @@ def _optional_number(raw: Mapping[str, Any], key: str, cast: type) -> Any:
     return cast(value)
 
 
+def _reject_unknown_keys(raw: Mapping[str, Any], allowed: frozenset[str], where: str) -> None:
+    """Fail on misspelled keys, which would otherwise leave a limit silently off."""
+    unknown = sorted(str(key) for key in raw if key not in allowed)
+    if unknown:
+        raise ValueError(f"unknown key(s) {unknown} in {where}; expected {sorted(allowed)}")
+
+
 def websocket_limits_from_config(config: Mapping[str, Any]) -> WebSocketLimits:
     """Parse ``traffic_limits.websocket`` from a server config.
 
     :param config: The whole server config mapping.
     :returns: The configured limits, or :data:`NO_WEBSOCKET_LIMITS` when the
         block is absent.
-    :raises ValueError: If the block is malformed or names an unknown endpoint.
+    :raises ValueError: If the block is malformed, names an unknown endpoint or
+        key, or sets ``burst`` without ``messages_per_second``.
     """
     section = config.get(TRAFFIC_LIMITS_CONFIG_KEY) or {}
     if not isinstance(section, Mapping):
         raise ValueError(f"{TRAFFIC_LIMITS_CONFIG_KEY} must be a mapping")
+    _reject_unknown_keys(section, _SECTION_KEYS, TRAFFIC_LIMITS_CONFIG_KEY)
     raw_endpoints = section.get("websocket") or {}
     if not isinstance(raw_endpoints, Mapping):
         raise ValueError(f"{TRAFFIC_LIMITS_CONFIG_KEY}.websocket must be a mapping")
     endpoints: dict[str, WebSocketMessageLimit] = {}
     for name, raw in raw_endpoints.items():
+        where = f"{TRAFFIC_LIMITS_CONFIG_KEY}.websocket.{name}"
         if not isinstance(raw, Mapping):
-            raise ValueError(f"{TRAFFIC_LIMITS_CONFIG_KEY}.websocket.{name} must be a mapping")
+            raise ValueError(f"{where} must be a mapping")
+        _reject_unknown_keys(raw, _ENDPOINT_KEYS, where)
+        if raw.get("burst") is not None and raw.get("messages_per_second") is None:
+            raise ValueError(f"{where}.burst needs messages_per_second")
         endpoints[str(name)] = WebSocketMessageLimit(
             max_message_bytes=_optional_number(raw, "max_message_bytes", int),
             messages_per_second=_optional_number(raw, "messages_per_second", float),

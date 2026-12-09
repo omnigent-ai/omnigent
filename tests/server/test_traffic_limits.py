@@ -84,6 +84,9 @@ def test_config_parses_endpoint_limits() -> None:
         {"burst": 2.5},
         {"max_message_bytes": True},
         {"max_message_bytes": 0},
+        {"messages_per_sec": 5, "burst": 10},
+        {"max_message_size": 1000},
+        {"burst": 10},
     ],
 )
 def test_config_rejects_invalid_values(endpoint_config: dict[str, object]) -> None:
@@ -93,10 +96,15 @@ def test_config_rejects_invalid_values(endpoint_config: dict[str, object]) -> No
         )
 
 
+def test_config_rejects_unknown_section_key() -> None:
+    with pytest.raises(ValueError, match="unknown key"):
+        websocket_limits_from_config({"traffic_limits": {"websockets": {}}})
+
+
 def test_config_rejects_unknown_endpoint() -> None:
     with pytest.raises(ValueError, match="unknown WebSocket endpoint"):
         websocket_limits_from_config(
-            {"traffic_limits": {"websocket": {"session_updates": {"burst": 5}}}}
+            {"traffic_limits": {"websocket": {"session_updates": {"messages_per_second": 5}}}}
         )
 
 
