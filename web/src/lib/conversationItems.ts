@@ -43,6 +43,8 @@ export interface MessageItem extends BaseItem {
   stream_message_id?: string;
   /** Assistant-only harness label as stored, e.g. Codex `commentary`; may be newer than this client. */
   phase?: string;
+  /** A user-role turn the server sent on its own, its kind, e.g. `setup_update`. Server-set only. */
+  automatic?: string;
 }
 
 /** Codex `MessagePhase`: progress narration vs. (partial or final) answer text. */

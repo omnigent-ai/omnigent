@@ -1709,12 +1709,21 @@ describe("chatStore — switchTo", () => {
       itemId: "item_update",
       itemType: "message",
       clearedPendingId: "pending_update",
-      data: { role: "user", content: [{ type: "input_text", text: "Automatic ticket update." }] },
+      data: {
+        role: "user",
+        content: [{ type: "input_text", text: "Automatic ticket update." }],
+        automatic: "ticket_update",
+      },
     });
     expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
       "pending_queued",
       "pending_plain",
     ]);
+    // The server's mark rides onto the live block, as it does from history.
+    expect(useChatStore.getState().blocks.at(-1)).toMatchObject({
+      ctx: { itemId: "item_update" },
+      automatic: "ticket_update",
+    });
     handleSessionEvent({
       type: "session_input_consumed",
       itemId: "item_queued",

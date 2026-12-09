@@ -254,6 +254,8 @@ export interface UserMessageBlock {
    * Absent on blocks hydrated from history (`items`), which mount fresh.
    */
   stableKey?: string;
+  /** Kind of the server's own turn, e.g. `setup_update`; absent for a person's or agent's. */
+  automatic?: string;
 }
 
 // ── Tool calls ───────────────────────────────────────────

@@ -193,6 +193,8 @@ export type Bubble =
       shellCommand?: string;
       /** Human author email, when known. */
       createdBy?: string;
+      /** Kind of the server's own turn, e.g. `setup_update`, which shows as a system update. */
+      automatic?: string;
       /** Epoch seconds of this message, when known — server-stamped from
        *  history, client-stamped while live. Display-only. */
       createdAtS?: number;
@@ -926,6 +928,9 @@ function walkBubbles(
         content:
           b.type === "user_message" ? b.content : [{ type: "input_text", text: `!${b.input}` }],
         ...(b.type === "terminal_command" ? { shellCommand: b.input } : {}),
+        ...(b.type === "user_message" && b.automatic !== undefined
+          ? { automatic: b.automatic }
+          : {}),
         ...(b.ctx.createdBy !== undefined ? { createdBy: b.ctx.createdBy } : {}),
         // Server stamp on cold load, client stamp while live — display
         // only, so either clock is correct here.

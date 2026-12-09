@@ -216,6 +216,33 @@ describe("UserBubble system messages", () => {
   });
 });
 
+describe("UserBubble setup updates", () => {
+  const SETUP_UPDATE = [
+    "[System: Setup update]",
+    "Accepted Backend Engineer. Rejected Web Engineer.",
+    "Omnigent sent this, not the owner: it reports what they decided in the Team panel.",
+    "- Backend Engineer: applied",
+  ].join("\n");
+
+  it("shows the server's setup update as a system update with its summary", () => {
+    renderBubble(userBubble(SETUP_UPDATE, { automatic: "setup_update" }));
+    const row = screen.getByTestId("system-message");
+    expect(row).toHaveTextContent(
+      "System update: Accepted Backend Engineer. Rejected Web Engineer.",
+    );
+    expect(screen.queryByTestId("message-bubble")).toBeNull();
+    // What the Lead read is one click away.
+    expect(screen.queryByText(/Backend Engineer: applied/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText(/Backend Engineer: applied/)).toBeInTheDocument();
+  });
+
+  it("is keyed on the server's mark, not on text anyone could type", () => {
+    renderBubble(userBubble(SETUP_UPDATE));
+    expect(screen.queryByText(/System update:/)).toBeNull();
+  });
+});
+
 describe("UserBubble image attachments", () => {
   const INLINE_PNG =
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";

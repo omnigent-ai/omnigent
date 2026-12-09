@@ -122,6 +122,7 @@ from omnigent.server.schemas import (
     UpdateProjectShareRequest,
 )
 from omnigent.server.session_orchestration import require_named_source_private
+from omnigent.server.setup_notices import SETUP_UPDATE, setup_update_text
 from omnigent.server.slack_responder import channel_is_members_only
 from omnigent.server.stale_runner_refresh import TextChange, recycle_stale_sessions_soon
 from omnigent.server.usage_events import record_usage_event
@@ -611,6 +612,26 @@ def role_summary_line(instructions: str) -> str:
     return sentence if len(sentence) <= 200 else f"{sentence[:199].rstrip()}…"
 
 
+def _part_label(result: dict[str, Any]) -> str:
+    return result["name"] if result["item"] == "role" else f"the {result['item']}"
+
+
+def _listed(labels: list[str]) -> str:
+    """``"A"``, ``"A and B"`` or ``"A, B and C"``."""
+    return labels[0] if len(labels) == 1 else f"{', '.join(labels[:-1])} and {labels[-1]}"
+
+
+def setup_outcome_summary(results: list[dict[str, Any]]) -> str:
+    """The setup update's one-line summary, e.g. ``"Accepted QA and the mandate."``."""
+    applied = [_part_label(result) for result in results if result["status"] == "applied"]
+    missed = [_part_label(result) for result in results if result["status"] in ("failed", "stale")]
+    sentences = [
+        *([f"Accepted {_listed(applied)}."] if applied else []),
+        *([f"Couldn't apply {_listed(missed)}."] if missed else []),
+    ]
+    return " ".join(sentences) or "Applied nothing."
+
+
 def setup_outcome_text(results: list[dict[str, Any]], *, live: bool = False) -> str:
     """What the proposing Lead hears after the owner applies its setup, one line per item.
 
@@ -639,7 +660,7 @@ def setup_outcome_text(results: list[dict[str, Any]], *, live: bool = False) -> 
         else ""
     )
     if live:
-        return (
+        detail = (
             "The project owner accepted parts of your setup proposal in the Team panel:\n"
             + "\n".join(lines)
             + "\nWhat was applied is in effect now, so leave it out of your next update."
@@ -647,15 +668,17 @@ def setup_outcome_text(results: list[dict[str, Any]], *, live: bool = False) -> 
             + " For anything stale or failed, say why and propose it again if it's still "
             "wanted. Acknowledge it in one line, then carry on with the setup."
         )
-    return (
-        "The project owner applied your setup proposal. Each part:\n"
-        + "\n".join(lines)
-        + "\n"
-        + owner_wording.strip()
-        + ("\n" if owner_wording else "")
-        + "Tell them in chat what is now set up. For anything stale or failed, say why and "
-        "propose it again if it's still wanted. Then offer to file the first tickets."
-    )
+    else:
+        detail = (
+            "The project owner applied your setup proposal. Each part:\n"
+            + "\n".join(lines)
+            + "\n"
+            + owner_wording.strip()
+            + ("\n" if owner_wording else "")
+            + "Tell them in chat what is now set up. For anything stale or failed, say why "
+            "and propose it again if it's still wanted. Then offer to file the first tickets."
+        )
+    return setup_update_text(setup_outcome_summary(results), detail)
 
 
 # The project description, as the Lead's setup snapshot carries it.
@@ -665,15 +688,27 @@ SETUP_SNAPSHOT_DESCRIPTION_MAX_CHARS = 1_200
 SETUP_ALREADY_DECIDED = "Those parts of the setup were already accepted or rejected"
 
 
-def setup_rejected_text(items: list[str], note: str | None) -> str:
-    """What the proposing Lead hears when the owner rejects parts of its setup."""
-    said = f' Their note: "{note.strip()}".' if note and note.strip() else ""
-    return (
+def setup_rejected_text(roles: list[str], parts: list[str], note: str | None) -> str:
+    """What the proposing Lead hears when the owner rejects roles and parts of its setup."""
+    said = ""
+    if note and note.strip():
+        said = f' Their note: "{note.strip()}"' + ("" if note.strip()[-1] in ".!?" else ".")
+    items = [*roles, *parts]
+    return setup_update_text(
+        f"Rejected {_listed([*roles, *(f'the {part}' for part in parts)])}.",
         f"The project owner rejected from your setup proposal: {', '.join(items)}.{said} "
         "Leave these out of your next update unless the owner asks for them again, and fix "
         "any pending part that mentions a rejected role. Ask what they'd like instead if it "
-        "isn't clear, then carry on with the setup."
+        "isn't clear, then carry on with the setup.",
     )
+
+
+SETUP_DISMISSED_TEXT = setup_update_text(
+    "Ended the setup.",
+    "The project owner dismissed your setup proposal, ending the setup. Anything "
+    "still waiting was dropped without being applied; what they accepted earlier "
+    "stays. Ask them in chat what they'd like to change before proposing again.",
+)
 
 
 def create_projects_router(
@@ -1630,7 +1665,14 @@ def create_projects_router(
             targets = [proposal.session_id, choose_router(project, identities).session_id]
             for target in dict.fromkeys(filter(None, targets)):
                 if await notifications.deliver_to_session(
-                    request.app, project, target, stable_id=stable_id, text=text
+                    request.app,
+                    project,
+                    target,
+                    stable_id=stable_id,
+                    text=text,
+                    # Shown as a system update; it waits with the owner's messages
+                    # and never expires, since nothing else carries the decision.
+                    automatic=SETUP_UPDATE,
                 ):
                     return True
         except Exception:
@@ -2417,7 +2459,7 @@ def create_projects_router(
                     *({"item": part} for part in taken_parts),
                 ],
             ),
-            setup_rejected_text(rejected, body.note),
+            setup_rejected_text([role.name for role in taken.roles], taken_parts, body.note),
         )
         return {"id": pending.id, "rejected": rejected, "notified": notified}
 
@@ -2439,9 +2481,7 @@ def create_projects_router(
             project,
             proposal,
             "dismissed",
-            "The project owner dismissed your setup proposal, ending the setup. Anything "
-            "still waiting was dropped without being applied; what they accepted earlier "
-            "stays. Ask them in chat what they'd like to change before proposing again.",
+            SETUP_DISMISSED_TEXT,
         )
         return {"id": proposal.id, "dismissed": True}
 

@@ -37,6 +37,7 @@ from omnigent.server.scheduled.telemetry import scheduled_run_scope
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.session_delivery import deliver_to_session
 from omnigent.server.session_queue_limits import check_room
+from omnigent.server.setup_notices import SETUP_UPDATE, combine_setup_updates, setup_update_text
 from omnigent.server.startup_inputs import (
     _RECEIPT_HOLD_S,
     _RECEIPT_TIMEOUT_S,
@@ -44,10 +45,12 @@ from omnigent.server.startup_inputs import (
     _UNCONFIRMED_INPUT_NOTE,
     AUTOMATIC_TTL_ENV,
     EXPIRED_AUTOMATIC_LABEL,
+    EXPIRED_KINDS_LABEL,
     SENT_AT_LABEL,
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
+    catch_up_message,
     wake_startup_worker,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -2530,3 +2533,167 @@ async def test_a_typed_message_goes_out_before_peer_and_automatic_ones_queued_ea
         delivered.append(deliver.data.content[-1]["text"])  # type: ignore[union-attr]
         queued = [item for item in queued if item is not deliver]
     assert delivered == ["Typed", "From a worker", "Digest", "Later digest"]
+
+
+async def test_setup_updates_wait_out_a_prompt_then_go_out_as_one_system_update(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner's setup decisions never go stale, wait out an open prompt and combine."""
+    env = startup_env
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration.wake_startup_worker", lambda *_: None
+    )
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    host_id = uuid4().hex
+    env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+    env.conv_store.set_runner_id(session_id, uuid4().hex)
+    connection = _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+    sent: list[str] = []
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        sent.append(event.data["content"][-1]["text"])
+        # As the native route does: the echo is matched against what was sent.
+        pending_id = pending_inputs.record(
+            session_id, event.data["content"], stable_id=event.data["stable_id"]
+        )
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    prompts = {"open": 0}
+    monkeypatch.setattr(
+        "omnigent.server.startup_inputs.pending_elicitations.count_for",
+        lambda _session_id: prompts["open"],
+    )
+
+    async def enqueue(text: str, automatic: str | None = None) -> None:
+        await startup.enqueue(
+            session_id,
+            SessionEventInput.model_validate(
+                {
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                }
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            automatic=automatic,
+        )
+
+    async def recover() -> None:
+        await startup._recover_session(env.app, session_id, connection)
+        await asyncio.gather(*startup._deliveries.values())
+
+    async def echo(text: str, **extra: Any) -> dict[str, Any]:
+        response = await env.client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                        **extra,
+                    },
+                    "response_id": "resp_claude_echo",
+                },
+            },
+        )
+        assert response.status_code in (200, 201, 202), response.text
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        return next(
+            item
+            for item in reversed(items)
+            if item.get("role") == "user" and item["content"][-1]["text"] == text
+        )
+
+    accepted = setup_update_text("Accepted QA.", "- QA: applied")
+    rejected = setup_update_text("Rejected the mandate.", "Leave it out.")
+    try:
+        await recover()
+        assert sent == [_TEXT]
+        await echo(_TEXT)
+        # A question card is open: the decisions wait on the server, a typed message doesn't.
+        prompts["open"] = 1
+        await enqueue(accepted, automatic=SETUP_UPDATE)
+        await enqueue(rejected, automatic=SETUP_UPDATE)
+        await enqueue("Typed by owner")
+        await recover()
+        assert sent[1:] == ["Typed by owner"]
+        await echo("Typed by owner")
+        await recover()
+        assert sent[1:] == ["Typed by owner"]
+
+        # Once it's answered, both go out as one update, however long they waited.
+        prompts["open"] = 0
+        monkeypatch.setenv(AUTOMATIC_TTL_ENV, "0")
+        await recover()
+        combined = combine_setup_updates([accepted, rejected])
+        assert sent[2:] == [combined]
+        assert combined.startswith("[System: Setup update]\nAccepted QA. Rejected the mandate.\n")
+        [waiting] = env.conv_store.list_pending_inputs(session_id)
+        assert waiting.status == "incomplete"
+        # The delivered turn is marked as the server's, from the saved input it replaced.
+        assert (await echo(combined))["automatic"] == "setup_update"
+        assert env.conv_store.list_pending_inputs(session_id) == []
+
+        # A decision keeps its place before the owner's later message.
+        await enqueue(accepted, automatic=SETUP_UPDATE)
+        await enqueue("Typed again")
+        await recover()
+        assert sent[3:] == [accepted]
+        await echo(accepted)
+        await recover()
+        assert sent[4:] == ["Typed again"]
+        # Nobody else can mark their own message as a system update.
+        assert "automatic" not in await echo("Typed again", automatic="setup_update")
+        assert "automatic" not in await echo("Typed in the terminal", automatic="setup_update")
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+async def test_a_lost_setup_update_tells_the_lead_to_re_read_the_setup(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A setup update sent but never echoed still counts, so the catch-up says how to re-read."""
+    env = startup_env
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+    await deliver_to_session(
+        env.app,
+        startup,
+        session_id,
+        setup_update_text("Accepted QA.", "- QA: applied"),
+        user_id=None,
+        stable_id=uuid4().hex,
+        automatic=SETUP_UPDATE,
+    )
+    [update] = [
+        item
+        for item in env.conv_store.list_pending_inputs(session_id)
+        if item.data.startup_options.automatic == SETUP_UPDATE
+    ]
+
+    async def dispatch(context: StartupInputContext, session_id: str, _: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        return {"queued": True, "pending_id": "pending"}
+
+    startup.dispatch = dispatch
+    await startup._deliver(env.app, session_id, update)
+    await asyncio.gather(*startup._receipt_watches.values())
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv.labels[EXPIRED_AUTOMATIC_LABEL].endswith(":1")
+    assert conv.labels[EXPIRED_KINDS_LABEL] == SETUP_UPDATE
+    assert update.id not in {item.id for item in env.conv_store.list_pending_inputs(session_id)}
+    note = catch_up_message(
+        since=0, count=1, now=60, on_board=True, kinds=frozenset({SETUP_UPDATE})
+    )
+    assert "Some were setup updates" in note and "sys_project_setup_propose" in note
+    assert "setup" not in catch_up_message(since=0, count=1, now=60, on_board=True)

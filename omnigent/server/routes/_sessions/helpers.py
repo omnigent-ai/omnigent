@@ -8464,6 +8464,9 @@ def _build_new_item(
         ) from exc
     if isinstance(data, MessageData) and data.role == "user" and not data.is_meta:
         data = data.model_copy(update={"user_authored": True})
+    if isinstance(data, MessageData) and data.automatic is not None:
+        # Only the server marks a turn automatic, from the saved input it delivers.
+        data = data.model_copy(update={"automatic": None})
     return NewConversationItem(
         type=body.type,
         response_id=response_id,

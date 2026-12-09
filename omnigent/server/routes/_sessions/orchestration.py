@@ -450,6 +450,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
     automatic_kind,
+    delivered_automatic,
     input_content,
     late_native_receipt,
     restore_pending_inputs,
@@ -471,6 +472,7 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
+    PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -3877,6 +3879,10 @@ async def _persist_external_conversation_item_unlocked(
             cleared_pending_id = drained.pending_id
     if drained is not None:
         item = item.model_copy(update={"replaces_pending_id": drained.stable_id})
+    if isinstance(item.data, MessageData) and item.data.role == "user":
+        item = await _with_delivered_automatic(
+            conversation_store, session_id, conv, item, late_receipt or drained
+        )
     # Build the batch: skipped entries first (their positions must precede
     # the matched item to match broadcast order), then the anchor. Each
     # skipped entry gets a pair of items (user message + error) with stable
@@ -4022,6 +4028,36 @@ async def _persist_external_conversation_item_unlocked(
     )
     await record_claude_subagent_return(session_id, persisted, conversation_store)
     return persisted.id
+
+
+async def _with_delivered_automatic(
+    conversation_store: ConversationStore,
+    session_id: str,
+    conv: Conversation,
+    item: NewConversationItem,
+    receipt_of: ConversationItem | pending_inputs.DrainedInput | None,
+) -> NewConversationItem:
+    """
+    *item* marked with the automatic kind of the saved input it delivers, if any.
+
+    Only that saved input can mark it, never the forwarder's own payload, so nobody
+    can make a message they sent look like the server's.
+    """
+    saved = receipt_of if isinstance(receipt_of, ConversationItem) else None
+    if (
+        isinstance(receipt_of, pending_inputs.DrainedInput)
+        and receipt_of.stable_id is not None
+        and STARTUP_LABEL in conv.labels
+    ):
+        found = await asyncio.to_thread(
+            conversation_store.get_item, session_id, receipt_of.stable_id
+        )
+        if found is not None and found.response_id == PENDING_INPUT_RESPONSE_ID:
+            saved = found
+    kind = delivered_automatic(saved)
+    if not isinstance(item.data, MessageData) or item.data.automatic == kind:
+        return item
+    return item.model_copy(update={"data": item.data.model_copy(update={"automatic": kind})})
 
 
 def _new_external_conversation_item(
@@ -8480,6 +8516,9 @@ async def _forward_event_to_runner(
     # A web send is persisted under its client stable id (see _web_send_stable_id).
     item = _build_new_item(body, turn_id, created_by=created_by, adopt_stable_id=True)
     item = item.model_copy(update={"replaces_pending_id": startup_input_id})
+    if startup_input_id is not None:
+        saved = await asyncio.to_thread(conversation_store.get_item, session_id, startup_input_id)
+        item = await _with_delivered_automatic(conversation_store, session_id, conv, item, saved)
 
     async def persist_input() -> list[ConversationItem]:
         persisted = await asyncio.to_thread(

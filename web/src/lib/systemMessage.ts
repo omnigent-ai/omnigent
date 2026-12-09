@@ -210,6 +210,35 @@ export function isSystemUserContent(content: MessageContentBlock[]): boolean {
   return parseSystemMessage(text) !== null;
 }
 
+/** Kind the server marks on the setup updates it sends a project's Lead. */
+export const SETUP_UPDATE_KIND = "setup_update";
+const SETUP_UPDATE_HEADER = "[System: Setup update]\n";
+
+/**
+ * The setup update a user-role message carries, as its system-update row.
+ *
+ * Keyed on the server-set ``automatic`` kind, not on the text, which anyone could type.
+ *
+ * :param automatic: The message's server-set kind, e.g. ``"setup_update"``.
+ * :param text: Its text: ``"[System: Setup update]"``, a one-line summary, then the detail.
+ * :returns: ``{kind: "generic", label: "Accepted QA.", body: "…"}``, or ``null`` for any
+ *     other message.
+ */
+export function parseSetupUpdate(
+  automatic: string | undefined,
+  text: string,
+): ParsedSystemMessage | null {
+  if (automatic !== SETUP_UPDATE_KIND) return null;
+  const rest = text.startsWith(SETUP_UPDATE_HEADER) ? text.slice(SETUP_UPDATE_HEADER.length) : text;
+  const newline = rest.indexOf("\n");
+  const summary = (newline === -1 ? rest : rest.slice(0, newline)).trim();
+  return {
+    kind: "generic",
+    label: summary || "The setup changed",
+    body: newline === -1 ? "" : rest.slice(newline + 1),
+  };
+}
+
 /**
  * Whether ``text`` is the ``<task-notification>`` block Claude Code injects as
  * a user-role entry when a background task finishes.

@@ -69,6 +69,18 @@ describe("automaticInputKind", () => {
 });
 
 describe("foldBackgroundTurns", () => {
+  it("keeps the owner's setup update and the Lead's reply to it in view", () => {
+    const setupUpdate: Bubble = {
+      ...user("su", "[System: Setup update]\nAccepted QA.\n- QA: applied"),
+      automatic: "setup_update",
+    } as Bubble;
+    expect(automaticInputKind(setupUpdate)).toBeNull();
+    const bubbles = [ticketUpdate("t1"), assistant("r1"), setupUpdate, assistant("r2")];
+    const folded = foldBackgroundTurns(bubbles);
+    expect(folded.slice(1)).toEqual([setupUpdate, bubbles[3]]);
+    expect(folded[0]!.kind).toBe("background_updates");
+  });
+
   it("folds consecutive automatic turns between a person's turns into one row", () => {
     const bubbles = [
       user("h1", "Start the work"),

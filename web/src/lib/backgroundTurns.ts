@@ -7,7 +7,7 @@
 import { isTextBlock } from "./blocks";
 import type { Bubble, RenderItem } from "./renderItems";
 import { splitSessionMessageOrigin } from "./sessionMessageOrigin";
-import { isSystemUserContent, stripAutomationContext } from "./systemMessage";
+import { isSystemUserContent, SETUP_UPDATE_KIND, stripAutomationContext } from "./systemMessage";
 
 /** Openings of the server's ticket notifications (``ticket_batch_message``). */
 const TICKET_UPDATE_PREFIXES = [
@@ -43,6 +43,8 @@ function userText(bubble: UserBubble): string {
 /** What started *bubble*, when no person wrote it; null for a person's message. */
 export function automaticInputKind(bubble: Bubble): AutomaticInputKind | null {
   if (bubble.kind !== "user" || bubble.shellCommand !== undefined) return null;
+  // The owner's own setup decision: it stays in view with the Lead's reply to it.
+  if (bubble.automatic === SETUP_UPDATE_KIND) return null;
   const text = userText(bubble);
   // A ticket update still queued for a busy agent folds like a delivered one.
   if (TICKET_UPDATE_PREFIXES.some((prefix) => text.startsWith(prefix))) return "ticket_update";

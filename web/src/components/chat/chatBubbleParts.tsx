@@ -66,6 +66,7 @@ import { TicketUpdateCards } from "@/components/chat/TicketUpdateCards";
 import { parseTicketUpdateMessage } from "@/lib/ticketUpdateMessage";
 import {
   isSystemUserContent,
+  parseSetupUpdate,
   parseSystemMessage,
   stripAutomationContext,
 } from "@/lib/systemMessage";
@@ -1143,6 +1144,10 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const visibleText = isCollapsed
     ? omitIncompleteLocalReviewComment(sliceByCodePoint(renderedText, COLLAPSE_THRESHOLD))
     : renderedText;
+  // The server's setup update reports the owner's decision to the Lead: a system update,
+  // marked by the server rather than recognized from its text.
+  const setupUpdate = isShellCommand ? null : parseSetupUpdate(bubble.automatic, text);
+  if (setupUpdate) return <SystemMessageView message={setupUpdate} heading="System update:" />;
   // Runtime-injected `[System: ...]` notifications ride in on role=user. When
   // the content is a pure system marker, swap in a muted centered indicator.
   // Another session's message is never one: it keeps its sender attribution.

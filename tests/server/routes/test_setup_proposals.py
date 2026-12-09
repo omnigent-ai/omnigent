@@ -16,6 +16,7 @@ from omnigent.entities.project import (
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.setup_notices import SETUP_UPDATE_SOURCE
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SLACK_RESPONDER_LABEL_KEY,
@@ -547,8 +548,12 @@ async def test_the_proposing_lead_hears_what_the_owner_did(
     delivered: list[dict[str, Any]] = []
 
     class RecordingNotifications:
-        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
-            delivered.append({"session": session_id, "stable_id": stable_id, "text": text})
+        async def deliver_to_session(
+            self, app, project, session_id, *, stable_id, text, automatic=None
+        ):
+            delivered.append(
+                {"session": session_id, "stable_id": stable_id, "text": text, "kind": automatic}
+            )
             return True
 
     monkeypatch.setattr(
@@ -571,6 +576,10 @@ async def test_the_proposing_lead_hears_what_the_owner_did(
     applied, dismissed = (entry["text"] for entry in delivered)
     assert "accepted parts of your setup proposal" in applied and "- PM: applied" in applied
     assert "dismissed your setup proposal" in dismissed
+    # A system update the chat shows as one, and the Lead reads as Omnigent's, not the owner's.
+    assert [entry["kind"] for entry in delivered] == ["setup_update", "setup_update"]
+    assert applied.startswith(f"[System: Setup update]\nAccepted PM.\n{SETUP_UPDATE_SOURCE}\n")
+    assert dismissed.startswith("[System: Setup update]\nEnded the setup.\n")
     # Each outcome has its own stable ID, so a retried delivery can't repeat it.
     assert len({entry["stable_id"] for entry in delivered}) == 2
     assert all(len(entry["stable_id"]) == 32 for entry in delivered)
@@ -606,7 +615,9 @@ async def test_the_outcome_reaches_the_router_when_the_proposer_is_gone(
     tried: list[str] = []
 
     class LeadGone:
-        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+        async def deliver_to_session(
+            self, app, project, session_id, *, stable_id, text, automatic=None
+        ):
             tried.append(session_id)
             # The proposing Lead session was rolled over, so nothing drains it.
             return session_id != lead
@@ -627,7 +638,9 @@ async def test_apply_reports_when_no_session_could_be_told(
     multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
 ) -> None:
     class NoOneListening:
-        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+        async def deliver_to_session(
+            self, app, project, session_id, *, stable_id, text, automatic=None
+        ):
             return False
 
     monkeypatch.setattr(
@@ -651,7 +664,9 @@ async def test_the_lead_keeps_a_live_setup_the_owner_decides_part_by_part(
     delivered: list[dict[str, str]] = []
 
     class RecordingNotifications:
-        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+        async def deliver_to_session(
+            self, app, project, session_id, *, stable_id, text, automatic=None
+        ):
             delivered.append({"stable_id": stable_id, "text": text})
             return True
 
@@ -723,6 +738,7 @@ async def test_the_lead_keeps_a_live_setup_the_owner_decides_part_by_part(
     assert (
         'rejected from your setup proposal: QA, mandate. Their note: "No QA yet."' in rejected_text
     )
+    assert rejected_text.startswith("[System: Setup update]\nRejected QA and the mandate.\n")
     assert len({entry["stable_id"] for entry in delivered}) == 2
 
     with_parts = await _propose(client, project, project["lead"], done=True, roles=[_role("Ops")])
@@ -766,7 +782,9 @@ async def test_a_decision_that_loses_a_race_reports_only_what_it_removed(
     delivered: list[str] = []
 
     class RecordingNotifications:
-        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+        async def deliver_to_session(
+            self, app, project, session_id, *, stable_id, text, automatic=None
+        ):
             delivered.append(text)
             return True
 
@@ -978,7 +996,9 @@ async def test_the_owner_edits_parts_before_accepting_and_the_lead_hears_it(
     delivered: list[str] = []
 
     class RecordingNotifications:
-        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+        async def deliver_to_session(
+            self, app, project, session_id, *, stable_id, text, automatic=None
+        ):
             delivered.append(text)
             return True
 

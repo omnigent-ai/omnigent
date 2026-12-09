@@ -27,6 +27,8 @@ const KIND_ICON: Record<
 
 interface SystemMessageViewProps {
   message: ParsedSystemMessage;
+  /** The row's bold lead-in, e.g. "System update:". */
+  heading?: string;
 }
 
 /**
@@ -39,7 +41,7 @@ interface SystemMessageViewProps {
  * in history so the parent agent drains its inbox, but the web UI hides them
  * because the Agents rail already owns that status.
  */
-export function SystemMessageView({ message }: SystemMessageViewProps) {
+export function SystemMessageView({ message, heading = "System:" }: SystemMessageViewProps) {
   const [open, setOpen] = useState(false);
   if (message.kind === "subagent_wake" || message.kind === "session_resumed") return null;
   const Icon = KIND_ICON[message.kind];
@@ -60,7 +62,7 @@ export function SystemMessageView({ message }: SystemMessageViewProps) {
         >
           <Icon className="size-3.5 shrink-0" />
           <span>
-            <strong className="font-semibold">System:</strong> {message.label}
+            <strong className="font-semibold">{heading}</strong> {message.label}
           </span>
           <ChevronRightIcon
             className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")}
@@ -70,7 +72,7 @@ export function SystemMessageView({ message }: SystemMessageViewProps) {
         <div className="flex items-center gap-1.5 px-1.5 py-0.5">
           <Icon className="size-3.5 shrink-0" />
           <span>
-            <strong className="font-semibold">System:</strong> {message.label}
+            <strong className="font-semibold">{heading}</strong> {message.label}
           </span>
         </div>
       )}

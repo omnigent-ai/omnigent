@@ -27,7 +27,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runtime import pending_inputs
+from omnigent.runtime import pending_elicitations, pending_inputs
 from omnigent.server import session_queue_stats
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.scheduled.telemetry import (
@@ -39,6 +39,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
+from omnigent.server.setup_notices import SETUP_UPDATE, combine_setup_updates
 from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     ConversationNotFoundError,
@@ -89,7 +90,18 @@ AUTOMATIC_TTL_ENV = "OMNIGENT_AUTOMATIC_MESSAGE_TTL_SECONDS"
 _DEFAULT_AUTOMATIC_TTL_S = 720.0
 # "<oldest expired created_at>:<count>" while automatic turns expired unseen.
 EXPIRED_AUTOMATIC_LABEL = "omnigent.expired_automatic"
+# Comma-separated kinds among those expired turns, e.g. "setup_update,ticket_update".
+EXPIRED_KINDS_LABEL = "omnigent.expired_automatic_kinds"
 CATCH_UP = "catch_up"
+# Automatic turns that report a person's own decision. Nothing else carries it, so it
+# never goes stale, and it keeps its place among that person's messages.
+DECISION_KINDS = frozenset({SETUP_UPDATE})
+# Automatic turns of these kinds still waiting together go out as one combined turn.
+_COMBINED_KINDS: dict[str, Callable[[list[str]], str]] = {SETUP_UPDATE: combine_setup_updates}
+# How long one waits on the server while the agent shows a question or permission
+# prompt, so those made meanwhile combine; after that it goes to the harness, which
+# holds it until the prompt is answered.
+_DIALOG_HOLD_S = 15 * 60.0
 
 
 def _automatic_ttl_s() -> float:
@@ -121,6 +133,24 @@ def automatic_kind(item: ConversationItem, session_id: str) -> str | None:
     return "scheduled_prompt" if options.scheduled_run is not None else None
 
 
+def _goes_stale(kind: str | None) -> bool:
+    """Whether an automatic turn of *kind* expires once it has waited too long."""
+    return kind is not None and kind != CATCH_UP and kind not in DECISION_KINDS
+
+
+def delivered_automatic(saved: ConversationItem | None) -> str | None:
+    """
+    The automatic kind a delivered turn carries over from its saved input, if any.
+
+    Only kinds the server named, e.g. ``"setup_update"``; a scheduled run's prompt is
+    the person's own words and isn't one.
+    """
+    if saved is None or not isinstance(saved.data, MessageData):
+        return None
+    options = saved.data.startup_options
+    return options.automatic if options is not None else None
+
+
 def peer_sender(item: ConversationItem) -> str | None:
     """The session that sent a saved peer message, or None for anyone else's input."""
     options = item.data.startup_options if isinstance(item.data, MessageData) else None
@@ -146,8 +176,18 @@ def _expired_ledger(conv: Conversation | None) -> tuple[int, int] | None:
     return since, count
 
 
-def catch_up_message(*, since: int, count: int, now: float, on_board: bool) -> str:
-    """The one turn that replaces automatic messages this session never received."""
+def _expired_kinds(conv: Conversation | None) -> frozenset[str]:
+    raw = conv.labels.get(EXPIRED_KINDS_LABEL) if conv is not None else None
+    return frozenset(kind for kind in (raw or "").split(",") if kind)
+
+
+def catch_up_message(
+    *, since: int, count: int, now: float, on_board: bool, kinds: frozenset[str] = frozenset()
+) -> str:
+    """The one turn that replaces automatic messages this session never received.
+
+    :param kinds: The expired turns' kinds, when known, e.g. ``{"setup_update"}``.
+    """
     minutes = max(1, round((now - since) / 60))
     started = time.strftime("%H:%M UTC", time.gmtime(since))
     plural = "" if count == 1 else "s"
@@ -160,6 +200,13 @@ def catch_up_message(*, since: int, count: int, now: float, on_board: bool) -> s
             f"Re-read the board for tickets that changed since {started} before acting."
             if on_board
             else "Check anything those updates would have covered before acting."
+        )
+        + (
+            " Some were setup updates about the owner's decisions: what they accepted is "
+            "applied already. Call sys_project_setup_propose with nothing in it to see what "
+            "still waits for them, and check the team before proposing again."
+            if SETUP_UPDATE in kinds
+            else ""
         )
     )
 
@@ -195,6 +242,15 @@ def counts_saved_inputs(conv: Conversation) -> bool:
 def initial_input_id(session_id: str) -> str:
     """Stable identity for a create request's first input."""
     return uuid5(NAMESPACE_URL, f"initial-input:{session_id}").hex
+
+
+def _input_text(item: ConversationItem) -> str:
+    """The text of a saved input, without its attachments."""
+    return "".join(
+        str(block.get("text", ""))
+        for block in input_content(item)
+        if block.get("type") == "input_text"
+    )
 
 
 def input_content(item: ConversationItem) -> list[dict[str, Any]]:
@@ -870,9 +926,7 @@ class ManagedStartupInputs:
             ):
                 return
             kind = automatic_kind(current, session_id)
-            if kind not in (None, CATCH_UP) and time.time() - current.created_at > (
-                _automatic_ttl_s()
-            ):
+            if _goes_stale(kind) and time.time() - current.created_at > _automatic_ttl_s():
                 # Stale automatic turns are replaced by one catch-up note.
                 catch_up = await self._expire_stale(session_id)
                 return
@@ -899,6 +953,15 @@ class ManagedStartupInputs:
                 model_override=options.model_override if options else None,
                 tools=options.tools if options else None,
             )
+            combine = _COMBINED_KINDS.get(kind or "")
+            merged = await self._waiting_with(session_id, current) if combine else []
+            if combine and merged:
+                text = combine([_input_text(row) for row in (current, *merged)])
+                event = event.model_copy(
+                    update={
+                        "data": {**event.data, "content": [{"type": "input_text", "text": text}]}
+                    }
+                )
             log_delivery(
                 "scheduled_run_prompt_dispatch_started",
                 session_id=session_id,
@@ -915,6 +978,8 @@ class ManagedStartupInputs:
                     session_queue_stats.input_class(automatic_kind(item, session_id)),
                     "taken",
                 )
+                # Only once the combined turn is sent: a crash before this repeats them.
+                await self._drop_merged(session_id, merged)
                 log_prompt_sent(session_id, input_id=item.id, dispatch_id=dispatch_id)
                 start_fire_stage("post_delivery", session_id=session_id)
                 if not response.get("pending_id") and not response.get("item_id"):
@@ -952,9 +1017,8 @@ class ManagedStartupInputs:
                     },
                 )
                 if kind == CATCH_UP:
-                    await asyncio.to_thread(
-                        self.conversations.delete_label, session_id, EXPIRED_AUTOMATIC_LABEL
-                    )
+                    for label in (EXPIRED_AUTOMATIC_LABEL, EXPIRED_KINDS_LABEL):
+                        await asyncio.to_thread(self.conversations.delete_label, session_id, label)
                 else:
                     catch_up = True
         except asyncio.CancelledError:
@@ -1023,6 +1087,48 @@ class ManagedStartupInputs:
                 except Exception:
                     _logger.exception("Unable to send a catch-up note to session %s", session_id)
 
+    async def _waiting_with(
+        self, session_id: str, current: ConversationItem
+    ) -> list[ConversationItem]:
+        """
+        Queued inputs of *current*'s automatic kind that can go out combined with it.
+
+        Those after it in the queue, up to a person's next message, which keeps its
+        place between them; other sessions' and other automatic inputs go later anyway.
+        """
+        kind = automatic_kind(current, session_id)
+        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        later = False
+        waiting: list[ConversationItem] = []
+        for row in items:
+            if row.id == current.id:
+                later = True
+                continue
+            if not later or row.status != "in_progress":
+                continue
+            row_kind = automatic_kind(row, session_id)
+            if row_kind == kind:
+                waiting.append(row)
+            elif is_person_input(row, session_id):
+                break
+        return waiting
+
+    async def _drop_merged(self, session_id: str, merged: list[ConversationItem]) -> None:
+        """Remove inputs a combined turn carried, now that it has been sent."""
+        for row in merged:
+            if await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                row.id,
+                expected="in_progress",
+                status=None,
+            ):
+                session_queue_stats.record(
+                    session_id,
+                    session_queue_stats.input_class(automatic_kind(row, session_id)),
+                    "merged",
+                )
+
     async def _waits_out_session_move(self, session_id: str, exc: Exception) -> bool:
         """Whether *exc* refused delivery only while ``/clear`` moves the session.
 
@@ -1070,16 +1176,19 @@ class ManagedStartupInputs:
         """The saved input to deliver next, else the submitted one it waits on.
 
         A person's message goes before another session's, and both before automatic
-        ones; each kind keeps its own order. Failed inputs wait for an explicit retry
-        and hold nothing back. A submitted input awaiting its echo holds back the ones
-        behind it for :data:`_RECEIPT_HOLD_S`; after that they go out in order while its
-        receipt watch carries on.
+        ones; each kind keeps its own order. An automatic turn reporting the person's
+        own decision keeps its place among their messages, and a combined kind waits
+        while the agent shows a question or permission prompt. Failed inputs wait for
+        an explicit retry and hold nothing back. A submitted input awaiting its echo
+        holds back the ones behind it for :data:`_RECEIPT_HOLD_S`; after that they go
+        out in order while its receipt watch carries on.
         """
         session_queue_stats.record_queue_depth(
             conv.id, sum(1 for item in items if item.status != "failed")
         )
         first_peer = None
         first_automatic = None
+        dialog_open = pending_elicitations.count_for(conv.id) > 0
         for item in items:
             if item.status == "failed":
                 continue
@@ -1089,7 +1198,15 @@ class ManagedStartupInputs:
                 self._watch_receipt(conv, item)
                 continue
             # A person's message goes first, then another session's, then automatic ones.
-            if automatic_kind(item, conv.id) is not None:
+            kind = automatic_kind(item, conv.id)
+            if (
+                dialog_open
+                and kind in _COMBINED_KINDS
+                and time.time() - item.created_at < _DIALOG_HOLD_S
+            ):
+                # Waits for the prompt's answer, then goes out with any made meanwhile.
+                continue
+            if kind is not None and kind not in DECISION_KINDS:
                 first_automatic = first_automatic or item
             elif peer_sender(item) is not None and item.id != initial_input_id(conv.id):
                 first_peer = first_peer or item
@@ -1199,9 +1316,11 @@ class ManagedStartupInputs:
         if conv is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
             return
         current = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
-        if current is not None and automatic_kind(current, session_id) is not None:
+        kind = automatic_kind(current, session_id) if current is not None else None
+        if current is not None and kind is not None:
+            # The agent may have it; a decision is still counted, so the catch-up says so.
             if await self._expire_automatic(
-                session_id, current, expected="incomplete", counted=False
+                session_id, current, expected="incomplete", counted=kind in DECISION_KINDS
             ):
                 pending_inputs.resolve(session_id, pending_id)
                 if conv.host_id is not None:
@@ -1266,11 +1385,15 @@ class ManagedStartupInputs:
             return True
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         since, count = _expired_ledger(conv) or (item.created_at, 0)
+        kinds = _expired_kinds(conv) | {kind} if kind else _expired_kinds(conv)
         with contextlib.suppress(ConversationNotFoundError):
             await asyncio.to_thread(
                 self.conversations.set_labels,
                 session_id,
-                {EXPIRED_AUTOMATIC_LABEL: f"{min(since, item.created_at)}:{count + 1}"},
+                {
+                    EXPIRED_AUTOMATIC_LABEL: f"{min(since, item.created_at)}:{count + 1}",
+                    EXPIRED_KINDS_LABEL: ",".join(sorted(kinds)),
+                },
             )
         return True
 
@@ -1280,11 +1403,7 @@ class ManagedStartupInputs:
         expired = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             kind = automatic_kind(item, session_id)
-            if (
-                item.status == "in_progress"
-                and kind not in (None, CATCH_UP)
-                and item.created_at < before
-            ):
+            if item.status == "in_progress" and _goes_stale(kind) and item.created_at < before:
                 expired |= await self._expire_automatic(session_id, item, expected="in_progress")
         return expired
 
@@ -1302,7 +1421,11 @@ class ManagedStartupInputs:
 
         text = system_turn(
             catch_up_message(
-                since=since, count=count, now=time.time(), on_board=conv.project_id is not None
+                since=since,
+                count=count,
+                now=time.time(),
+                on_board=conv.project_id is not None,
+                kinds=_expired_kinds(conv),
             ),
             "Catch-up",
         )
@@ -1435,9 +1558,13 @@ class ManagedStartupInputs:
             if item.id == keep or item.status not in ("in_progress", "incomplete"):
                 continue
             sent = item.status == "incomplete"
-            if automatic_kind(item, session_id) is not None:
+            kind = automatic_kind(item, session_id)
+            if kind is not None:
                 await self._expire_automatic(
-                    session_id, item, expected=item.status, counted=not sent
+                    session_id,
+                    item,
+                    expected=item.status,
+                    counted=not sent or kind in DECISION_KINDS,
                 )
                 continue
             if not await asyncio.to_thread(

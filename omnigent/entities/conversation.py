@@ -395,6 +395,10 @@ class MessageData(BaseModel):
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
         Stored as given so clients can act on values added later; ``None``
         when unset, not a string, or longer than 64 characters.
+    :param automatic: For a user-role turn the server sent on its own, its kind,
+        e.g. ``"setup_update"``, so clients can show it as a system update rather
+        than a person's message. Only the server sets it, from the saved input the
+        delivered turn replaced; a client's value is dropped.
     """
 
     role: Literal["user", "assistant"]
@@ -407,6 +411,7 @@ class MessageData(BaseModel):
     interrupted: bool = Field(default=False, exclude_if=lambda value: value is False)
     stream_message_id: str | None = None
     phase: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    automatic: str | None = Field(default=None, exclude_if=lambda value: value is None)
     startup_options: StartupInputOptions | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

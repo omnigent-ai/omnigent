@@ -796,6 +796,102 @@
         "title": "AnsweringRoleBody",
         "type": "object"
       },
+      "ApplySetupRequest": {
+        "additionalProperties": false,
+        "description": "Which parts of a pending setup the owner applies, with any persona edits.",
+        "properties": {
+          "description": {
+            "default": true,
+            "description": "Apply the proposed description.",
+            "title": "Description",
+            "type": "boolean"
+          },
+          "description_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The owner's edited description, applied instead.",
+            "title": "Description Text"
+          },
+          "instructions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The owner's edited persona for a role, by role name.",
+            "maxProperties": 20,
+            "title": "Instructions",
+            "type": "object"
+          },
+          "mandate": {
+            "default": true,
+            "description": "Apply the proposed mandate.",
+            "title": "Mandate",
+            "type": "boolean"
+          },
+          "mandate_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The owner's edited mandate, applied instead.",
+            "title": "Mandate Text"
+          },
+          "names": {
+            "additionalProperties": {
+              "maxLength": 60,
+              "type": "string"
+            },
+            "description": "The owner's new name for a role, by its proposed name.",
+            "maxProperties": 20,
+            "title": "Names",
+            "type": "object"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Names of the roles to hire; `None` hires every proposed role.",
+            "title": "Roles"
+          },
+          "stages": {
+            "default": true,
+            "description": "Apply the proposed stages.",
+            "title": "Stages",
+            "type": "boolean"
+          },
+          "stages_document": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UpdateTicketStages"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The owner's edited stages, applied instead."
+          }
+        },
+        "title": "ApplySetupRequest",
+        "type": "object"
+      },
       "AudienceBody": {
         "additionalProperties": false,
         "description": "Whether only project members are in the linked Slack channel.",
@@ -4919,6 +5015,58 @@
         "title": "ImportSessionResponse",
         "type": "object"
       },
+      "ImportSetupRequest": {
+        "additionalProperties": false,
+        "description": "Copy another project's team into a setup proposal the owner then reviews.",
+        "properties": {
+          "description": {
+            "default": false,
+            "description": "Copy its description, replacing this project's.",
+            "title": "Description",
+            "type": "boolean"
+          },
+          "mandate": {
+            "default": false,
+            "description": "Copy its mandate, replacing this project's.",
+            "title": "Mandate",
+            "type": "boolean"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Names of its roles to copy; `None` copies every role this team lacks.",
+            "title": "Roles"
+          },
+          "source_project_id": {
+            "description": "The project to copy from; the caller must own it or be a member.",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Source Project Id",
+            "type": "string"
+          },
+          "stages": {
+            "default": true,
+            "description": "Copy its board stages; only onto a board with no tickets.",
+            "title": "Stages",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "source_project_id"
+        ],
+        "title": "ImportSetupRequest",
+        "type": "object"
+      },
       "ImportedSessionRef": {
         "description": "One freshly imported session: its new id plus display title.\n\n`title` is `None` when the session has no native title and no first user\nmessage to synthesize from; the UI falls back to a placeholder. Also the\nshape of each `{\"event\": \"session\", ...}` line the\n`/imports/local/stream` endpoint emits.",
         "properties": {
@@ -6374,6 +6522,18 @@
       "MessageData": {
         "description": "Data for a message item (user or assistant).\n\n**Parameters**\n\n- `agent` \u2014 Agent name (required for assistant messages, absent for user). Serialized as `\"model\"` in JSON.",
         "properties": {
+          "automatic": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a user-role turn the server sent on its own, its kind, e.g. `\"setup_update\"`, so clients can show it as a system update rather than a person's message. Only the server sets it, from the saved input the delivered turn replaced; a client's value is dropped.",
+            "title": "Automatic"
+          },
           "content": {
             "description": "Heterogeneous content blocks, e.g. `[{\"type\": \"input_text\", \"text\": \"Hello\"}]`.",
             "items": {
@@ -9881,6 +10041,74 @@
         "title": "ProposeMandateRequest",
         "type": "object"
       },
+      "ProposeSetupRequest": {
+        "additionalProperties": false,
+        "description": "A whole project setup for the owner to apply: roles plus optional parts.",
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The complete new description; omit to leave it.",
+            "title": "Description"
+          },
+          "done": {
+            "default": false,
+            "description": "Close the Lead's setup once the owner decided every part; send no parts.",
+            "title": "Done",
+            "type": "boolean"
+          },
+          "mandate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The complete new mandate; omit to leave it.",
+            "title": "Mandate"
+          },
+          "reason": {
+            "description": "Why, in plain language, e.g. `\"From your setup interview.\"`.",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "roles": {
+            "description": "New roles to hire, in order; the project mustn't have them yet.",
+            "items": {
+              "$ref": "#/components/schemas/SetupRoleRequest"
+            },
+            "maxItems": 20,
+            "title": "Roles",
+            "type": "array"
+          },
+          "stages": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UpdateTicketStages"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The complete new board stages, as for a stage edit; omit to leave them."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "ProposeSetupRequest",
+        "type": "object"
+      },
       "PullRequestCommentAnchor": {
         "description": "Immutable PR coordinates for a session-only review comment.",
         "properties": {
@@ -10357,6 +10585,54 @@
           "recorded"
         ],
         "title": "RecordedLineStats",
+        "type": "object"
+      },
+      "RejectSetupRequest": {
+        "additionalProperties": false,
+        "description": "Which parts of a pending setup the owner rejects, with an optional note for the Lead.",
+        "properties": {
+          "description": {
+            "default": false,
+            "description": "Reject the proposed description.",
+            "title": "Description",
+            "type": "boolean"
+          },
+          "mandate": {
+            "default": false,
+            "description": "Reject the proposed mandate.",
+            "title": "Mandate",
+            "type": "boolean"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why, passed to the Lead, e.g. `\"We don't need QA yet.\"`.",
+            "title": "Note"
+          },
+          "roles": {
+            "description": "Names of proposed roles to reject.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Roles",
+            "type": "array"
+          },
+          "stages": {
+            "default": false,
+            "description": "Reject the proposed stages.",
+            "title": "Stages",
+            "type": "boolean"
+          }
+        },
+        "title": "RejectSetupRequest",
         "type": "object"
       },
       "RelayAck": {
@@ -11754,6 +12030,11 @@
           "project_memory": {
             "default": false,
             "title": "Project Memory",
+            "type": "boolean"
+          },
+          "project_setup_proposals": {
+            "default": false,
+            "title": "Project Setup Proposals",
             "type": "boolean"
           },
           "project_ticket_agent_involvement": {
@@ -18756,6 +19037,50 @@
           "owner_id"
         ],
         "title": "SetTicketOwner",
+        "type": "object"
+      },
+      "SetupRoleRequest": {
+        "additionalProperties": false,
+        "description": "One role in a proposed project setup.",
+        "properties": {
+          "instructions": {
+            "description": "Its complete persona (at most 8,000 bytes).",
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "description": "Its role name, unique in the project, e.g. `\"Backend Engineer\"`.",
+            "maxLength": 60,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectRoleScope"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it owns and doesn't, if known."
+          },
+          "summary": {
+            "description": "One line on what it owns, shown on the owner's review.",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "summary",
+          "instructions"
+        ],
+        "title": "SetupRoleRequest",
         "type": "object"
       },
       "ShareProjectRequest": {
@@ -29128,6 +29453,341 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/setup/proposals": {
+      "get": {
+        "description": "The project's pending setup proposal, as a list of zero or one.\n\nEach part it would replace is flagged in `stale` once that part changes.",
+        "operationId": "list_setup_proposals_v1_projects__project_id__setup_proposals_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Setup Proposals V1 Projects  Project Id  Setup Proposals Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Setup Proposals",
+        "tags": [
+          "projects"
+        ]
+      },
+      "post": {
+        "description": "Queue the Lead's setup for the owner, replacing any pending one. Lead or router only.\n\nThe owner accepts or rejects it part by part. One with nothing in it opens the setup,\nso the Team panel shows it under way; `done` closes it once nothing waits.\nNothing changes until the owner accepts a part. Roles must be new to the project.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for a person or any agent but the Lead or router, 409 for a role the project already has or closing while parts wait, 400 for an invalid proposal.",
+        "operationId": "propose_setup_v1_projects__project_id__setup_proposals_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposeSetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Propose Setup V1 Projects  Project Id  Setup Proposals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Propose Setup",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/setup/proposals/import": {
+      "post": {
+        "description": "Copy another project's team into this one's setup proposal. Owner only, in person.\n\nNothing changes until the owner applies the proposal. Roles this team already has\nare left out and listed in `skipped_roles`; stages copy only onto an empty board,\nand are listed in `skipped_parts` otherwise.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent or member, 404 for a source the caller can't see, 400 for this project as its own source, a role the source lacks, or nothing left to copy.",
+        "operationId": "import_setup_v1_projects__project_id__setup_proposals_import_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportSetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Import Setup V1 Projects  Project Id  Setup Proposals Import Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Import Setup",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/setup/proposals/{proposal_id}": {
+      "delete": {
+        "description": "Drop a pending setup without changing anything. Owner only, in person.",
+        "operationId": "dismiss_setup_v1_projects__project_id__setup_proposals__proposal_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Dismiss Setup V1 Projects  Project Id  Setup Proposals  Proposal Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Dismiss Setup",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/setup/proposals/{proposal_id}/apply": {
+      "post": {
+        "description": "Apply the chosen parts of a pending setup. Owner only, in person.\n\nA chosen part whose text changed since it was proposed refuses the whole apply\n(409), leaving the proposal pending. Otherwise the proposal is consumed and\neach part is applied in turn; one failing doesn't stop the rest, and every\npart's outcome is reported (`applied`, `skipped`, `stale` or `failed`).",
+        "operationId": "apply_setup_v1_projects__project_id__setup_proposals__proposal_id__apply_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplySetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Apply Setup V1 Projects  Project Id  Setup Proposals  Proposal Id  Apply Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Apply Setup",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/setup/proposals/{proposal_id}/reject": {
+      "post": {
+        "description": "Drop some parts of a pending setup and tell the Lead. Owner only, in person.\n\nThe rest stays pending; an owner's import with nothing left is dropped.",
+        "operationId": "reject_setup_v1_projects__project_id__setup_proposals__proposal_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RejectSetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Reject Setup V1 Projects  Project Id  Setup Proposals  Proposal Id  Reject Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Setup",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/shares": {
       "get": {
         "description": "List the users a project is shared with; any member may read it.\n\n`viewer_role` is the caller's own role: `owner`, `manager` or `member`.",
@@ -30173,6 +30833,51 @@
           }
         },
         "summary": "Project Status Trends",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/team-pack": {
+      "get": {
+        "description": "A project's copyable team for its owner or members, or another project's Lead.\n\nAn agent may read it only as the Lead (or router) of the project it works in, for\nthe person it runs as. What it reads is untrusted text for a proposal the owner reviews.",
+        "operationId": "read_team_pack_v1_projects__project_id__team_pack_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Read Team Pack V1 Projects  Project Id  Team Pack Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Team Pack",
         "tags": [
           "projects"
         ]

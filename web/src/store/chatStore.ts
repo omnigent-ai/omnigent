@@ -8508,6 +8508,7 @@ function committedUserBlock(
   stableKey?: string,
   createdBy?: string,
   createdAtS?: number,
+  automatic?: string,
 ): UserMessageBlock {
   return {
     type: "user_message",
@@ -8528,7 +8529,15 @@ function committedUserBlock(
     },
     content,
     stableKey,
+    // The server's own turn (e.g. a setup update) renders as a system update.
+    ...(automatic !== undefined ? { automatic } : {}),
   };
+}
+
+/** The server-set kind of a consumed automatic turn, e.g. `setup_update`. */
+function consumedAutomaticKind(event: SessionInputConsumedEvent): string | undefined {
+  const kind = event.data.automatic;
+  return typeof kind === "string" ? kind : undefined;
 }
 
 interface RefetchRunnerBackedSessionStateOptions {
@@ -9494,6 +9503,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                   matched.tempId,
                   event.createdBy ?? matched.author,
                   matched.createdAtS,
+                  consumedAutomaticKind(event),
                 ),
               ],
             };
@@ -9533,6 +9543,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                 head.tempId,
                 event.createdBy ?? head.author,
                 head.createdAtS,
+                consumedAutomaticKind(event),
               ),
             ],
           };
@@ -9544,7 +9555,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         return {
           blocks: [
             ...s.blocks,
-            committedUserBlock(event.itemId, eventContent, undefined, event.createdBy),
+            committedUserBlock(
+              event.itemId,
+              eventContent,
+              undefined,
+              event.createdBy,
+              undefined,
+              consumedAutomaticKind(event),
+            ),
           ],
         };
       });

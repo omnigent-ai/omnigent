@@ -105,6 +105,20 @@ describe("itemsToBlocks — flat shape", () => {
     ]);
   });
 
+  it("keeps the server's mark on a turn it sent, such as a setup update", () => {
+    const blocks = itemsToBlocks([
+      {
+        ...userMessage("resp_1", "[System: Setup update]\nAccepted QA."),
+        automatic: "setup_update",
+      },
+      userMessage("resp_2", "Thanks", "msg_person"),
+    ]);
+    expect((blocks as UserMessageBlock[]).map((block) => block.automatic)).toEqual([
+      "setup_update",
+      undefined,
+    ]);
+  });
+
   it("hides a Claude subagent task notification between real messages", () => {
     const items: ConversationItem[] = [
       userMessage("resp_before", "visible before", "msg_before"),
