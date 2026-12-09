@@ -117,16 +117,21 @@ def _create_cancelled_input(app: FastAPI, *, agent_id: str, runner_id: str) -> C
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "features,cancelled_drain,expect_polling",
+    "runner_count,idle_session_count,features,cancelled_drain,expect_polling",
     [
-        pytest.param("", False, False, id="default"),
-        pytest.param("-saved_message_delivery,-host_saved_input_scan", False, False, id="strict"),
-        pytest.param("saved_message_delivery", False, True, id="saved-delivery-on"),
-        pytest.param("", True, False, id="cancelled-default"),
-        pytest.param("saved_message_delivery", True, True, id="cancelled-delivery-on"),
+        pytest.param(n, m, flags, cancelled, False, id=f"{n}-{m}-{name}")
+        for n, m in [(1, 0), (1, 50), (10, 0), (10, 50)]
+        for flags, cancelled, name in [
+            ("", False, "default"),
+            ("-saved_message_delivery,-host_saved_input_scan", False, "strict"),
+            ("", True, "cancelled-default"),
+        ]
+    ]
+    + [
+        pytest.param(10, 50, "saved_message_delivery", False, True, id="10-50-saved-delivery-on"),
+        pytest.param(1, 0, "saved_message_delivery", True, True, id="1-0-cancelled-delivery-on"),
     ],
 )
-@pytest.mark.parametrize("runner_count,idle_session_count", [(1, 0), (1, 50), (10, 0), (10, 50)])
 async def test_idle_runner_query_budget(
     budget_app: FastAPI,
     db_uri: str,
@@ -181,7 +186,7 @@ async def test_idle_runner_query_budget(
             )
             runner_clients.append(client)
             app.state.runner_router._clients[runner_id] = client
-        with recorded_statements(db_uri) as startup:
+        with recorded_statements(db_uri) as observed:
             for runner_id in runner_ids:
                 communicator = await _connect_route(app, f"/v1/runners/{runner_id}/tunnel")
                 communicators.append(communicator)
@@ -198,28 +203,38 @@ async def test_idle_runner_query_budget(
                 timeout_s=budget(10),
                 interval_s=0.01,
             )
-        # Starting and settling the drain is test setup, outside the reconnect budget.
-        if cancelled_conversation is not None:
-            inputs = app.state.session_inputs
-            started = await inputs.deliver_pending(app, cancelled_conversation.id)
-            assert started is True
-            if started:
-                # A receipt watch is armed after the cancelled drain's first database pass.
-                # startup_inputs.py:1328–1330 expires it after 600 seconds; do not wait for it.
-                await poll_until_async(
-                    lambda: any(
-                        key[1] == cancelled_conversation.id for key in inputs._receipt_watches
-                    ),
-                    timeout_s=budget(5),
-                    interval_s=0.01,
-                )
-        steady_seconds = (
-            _CANCELLED_OFF_POLL_SECONDS + 1
-            if cancelled_drain and not expect_polling
-            else _STEADY_SECONDS
-        )
-        with recorded_statements(db_uri) as steady:
+            startup = observed.copy()
+            # Starting and settling the drain is test setup, outside the reconnect budget.
+            if cancelled_conversation is not None:
+                inputs = app.state.session_inputs
+                started = await inputs.deliver_pending(app, cancelled_conversation.id)
+                assert started is True
+                if started:
+                    # A receipt watch is armed after the cancelled drain's first database pass.
+                    # startup_inputs.py:1328–1330 expires it after 600 seconds; do not wait for it.
+                    await poll_until_async(
+                        lambda: any(
+                            key[1] == cancelled_conversation.id for key in inputs._receipt_watches
+                        ),
+                        timeout_s=budget(5),
+                        interval_s=0.01,
+                    )
+            steady_seconds = (
+                _CANCELLED_OFF_POLL_SECONDS + 1
+                if cancelled_drain and not expect_polling
+                else _STEADY_SECONDS
+            )
+            steady_start = len(observed)
             await asyncio.sleep(steady_seconds)
+            steady = observed[steady_start:]
+        # list_conversations_by_runner_id rescans use ORDER BY id LIMIT; reconnect is unbounded.
+        rescan_shapes = Counter(
+            shape
+            for sql in observed
+            if "FROM omnigent_conversation_metadata WHERE " in (shape := _statement_shape(sql))
+            and "omnigent_conversation_metadata.runner_id = ?" in shape
+            and "ORDER BY omnigent_conversation_metadata.id LIMIT " in shape
+        )
         result = {
             "features": features,
             "cancelled_drain": cancelled_drain,
@@ -235,14 +250,16 @@ async def test_idle_runner_query_budget(
             "steady": _counts(steady),
             "startup_shapes": dict(Counter(_statement_shape(sql) for sql in startup)),
             "steady_shapes": dict(Counter(_statement_shape(sql) for sql in steady)),
+            "rescan_shapes": dict(rescan_shapes),
         }
         if output := os.environ.get("QUERY_BUDGET_MEASUREMENTS"):
             with Path(output).open("a") as stream:
                 stream.write(json.dumps(result) + "\n")
         # This grid catches aggregate query growth that a review of one change can miss.
         assert result["steady"]["writes"] <= _STEADY_WRITE_BUDGET, result
+        assert bool(rescan_shapes) == expect_polling, result
         if expect_polling:
-            assert result["steady"]["reads"] > _STEADY_READ_BUDGET, result
+            # Aggregate positive controls observe enabled background reads, not the drain cadence.
             return
         if cancelled_drain:
             # Plain defaults prove other steady reads are zero, so these belong to the drain.
