@@ -455,7 +455,7 @@ class InProcessRoleSessions:
                     entry.task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)
                     )
-                else:
+                elif not request.automatic:
                     entry.shared = True
             if (
                 joined

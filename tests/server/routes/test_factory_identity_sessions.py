@@ -4689,6 +4689,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "deferred-http-gate",
         "deferred-http-pending",
         "deferred-http-revoke",
+        "deferred-http-retry-revoke",
         "deferred-http-joiner",
         "public-start-metadata",
         "live-config-full",
@@ -5173,6 +5174,8 @@ async def test_factory_role_keepalive_gates(
             from tests._helpers.polling import poll_until_async
             from tests.server.routes.test_factory_identity_routes import _alice_host
 
+            clock = [factory._monotonic()]
+            monkeypatch.setattr(factory, "_monotonic", lambda: clock[0])
             factory.wake_role_sessions(pid)
             await keeper.run_pass()
             store = factory.conversation_store
@@ -5238,6 +5241,10 @@ async def test_factory_role_keepalive_gates(
                     await asyncio.wait_for(recovery, 5)
                     assert worktrees, (keeper._retry, len(requests), factory.project(pid).config)
                     assert factory._role_finishers
+                    if gate == "deferred-http-retry-revoke":
+                        clock[0] = max(state.not_before for state in keeper._retry.values()) + 1
+                        factory.wake_role_sessions(pid)
+                        await keeper.run_pass()
                     if gate == "deferred-http-gate":
                         app.state.factory_background_gate = lambda: False
                     elif gate == "deferred-http-pending":
@@ -5291,7 +5298,7 @@ async def test_factory_role_keepalive_gates(
                         for item in store.list_conversations(include_archived=True).data
                         if item.id not in before
                     ]
-                    if gate == "deferred-http-revoke":
+                    if gate in {"deferred-http-revoke", "deferred-http-retry-revoke"}:
                         assert candidate.archived
                         assert (
                             factory.identities.get_identity(pid, _role).active_session_id
@@ -5301,6 +5308,7 @@ async def test_factory_role_keepalive_gates(
                         await poll_until_async(
                             lambda: candidate.runner_id in stopped_runners, timeout_s=5
                         )
+                        assert len(requests) == 1
                     elif gate == "deferred-http-joiner":
                         assert not candidate.archived
                         assert (

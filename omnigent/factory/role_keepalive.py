@@ -294,6 +294,8 @@ class FactoryRoleKeepalive:
                 or (not ALL_ROLES and not identity.is_lead)
             ):
                 continue
+            if self.runtime.role_start_pending(project_id, identity.id):
+                continue
             request = Request(
                 {"type": "http", "app": self.app, "headers": [], "method": "POST", "path": "/"}
             )
