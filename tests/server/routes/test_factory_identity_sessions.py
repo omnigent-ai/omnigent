@@ -190,6 +190,18 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
 
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    defaults = await client.patch(
+        f"/v1/projects/{project_id}/factory/session-defaults",
+        json={
+            "model": "example-model",
+            "effort": "high",
+            "expected": {"model": None, "effort": None},
+        },
+        headers=AS_BOB,
+    )
+    assert defaults.status_code == 200, defaults.text
+
     response = await client.post(
         "/v1/sessions",
         json={"project_id": project_id, "project_identity_id": identity_id},
@@ -197,6 +209,12 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     )
     assert response.status_code == 201, response.text
     session = response.json()
+    assert session["model_override"] == "example-model"
+    assert session["reasoning_effort"] == "high"
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(session["id"])
+    assert stored is not None and stored.host_id is None
+    owner_grant = SqlAlchemyPermissionStore(db_uri).get(ALICE, session["id"])
+    assert owner_grant is not None and owner_grant.level == LEVEL_OWNER
     # The identity's overrides beat the project's defaults.
     assert (session["agent_id"], session["workspace"]) == (IDENTITY_AGENT_ID, "/work/reviewer")
     assert session["labels"][PROJECT_IDENTITY_LABEL_KEY] == identity_id

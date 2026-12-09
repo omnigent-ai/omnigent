@@ -187,6 +187,7 @@ from omnigent.server.routes.sessions import (
     CLIENT_SESSION_EVENT_TYPES,
     SessionLiveness,
     announce_hosts_changed,
+    announce_projects_changed,
     create_sessions_router,
     set_relay_host_offline_probe,
     set_server_host_registry,
@@ -5288,6 +5289,7 @@ def create_app(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            announce_projects_changed=announce_projects_changed,
         ),
     )
     # Each beta route answers 404 while Factory is off for the caller or the project.
