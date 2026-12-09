@@ -768,6 +768,78 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["clear", "rewind", "native"])
+async def test_a_cleared_worker_of_a_roles_side_chat_keeps_its_limits(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    """A worker a role's side chat started stays limited after a /clear, which forks drop."""
+    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+    from omnigent.factory.runtime import RoleSideChatRefused
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+    from tests.server.integration._session_continuation import (
+        continue_session,
+        create_placed_session,
+        install_live_runner,
+    )
+
+    app, client = client_for("factory")
+    project_id = await _create_project(client)
+    app.state.factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+    identity = app.state.factory.identities.create_identity(
+        project_id, actor_user_id=None, name="Reviewer"
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    executor = {"config": {"harness": "claude-sdk", "permission_mode": "default"}}
+    role_id, side_id, worker_id = [
+        await create_placed_session(client, store, host=False, executor=executor) for _ in range(3)
+    ]
+    approval = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+    store.set_labels(role_id, {**approval, PROJECT_IDENTITY_LABEL_KEY: identity.id})
+    store.set_labels(side_id, {**approval, SIDE_CHAT_SOURCE_LABEL_KEY: role_id})
+    store.set_labels(worker_id, {**approval, CREATED_BY_SESSION_LABEL_KEY: side_id})
+    store.set_conversation_project(worker_id, project_id)
+    store.update_conversation(
+        worker_id,
+        harness_override="claude-native" if command == "native" else "claude-sdk",
+        terminal_launch_args=[],
+    )
+    worker = store.get_conversation(worker_id)
+    assert worker is not None
+    async with install_live_runner(app, monkeypatch):
+        if command == "native":
+            token = f"runner-{uuid.uuid4().hex}"
+            store.replace_runner_id(worker_id, token_bound_runner_id(token))
+            response = await client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": worker.agent_id,
+                    "labels": {ROLE_CONTINUATION_SOURCE_LABEL_KEY: worker_id, **worker.labels},
+                },
+                headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+            )
+        else:
+            response = await continue_session(client, store, worker_id, command)
+    assert response.is_success, response.text
+    successor = store.get_conversation(
+        response.json()["id" if command == "native" else "session_id"]
+    )
+    assert successor is not None
+    assert successor.labels[CREATED_BY_SESSION_LABEL_KEY] == side_id
+    with pytest.raises(RoleSideChatRefused):
+        app.state.factory.require_coordination(successor.id, "Editing stages")
+    app.state.factory.require_message_target(successor.id, role_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["clear", "rewind", "native"])
 @pytest.mark.parametrize(
     "identity_state",
     ["live", "deleted_identity", "deleted_project", "globally_disabled", "stale", "pending"],
@@ -789,7 +861,6 @@ async def test_role_continuations_detach_only_deleted_identities(
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
-        ROLE_CONTINUED_FROM_LABEL_KEY,
     )
     from tests.server.integration._session_continuation import (
         continue_session,
@@ -876,9 +947,6 @@ async def test_role_continuations_detach_only_deleted_identities(
     )
     assert successor is not None
     assert successor.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
-    # It links to the session it replaced, whose lineage still lets it coordinate.
-    assert successor.labels[ROLE_CONTINUED_FROM_LABEL_KEY] == source_id
-    app.state.factory.require_coordination(successor.id, "Editing stages")
     assert successor.project_id == (None if identity_state == "deleted_project" else project_id)
     if filed_peer is not None:
         assert response.json()["project_id"] is None

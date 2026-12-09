@@ -237,7 +237,6 @@ async def authorize_role_continuation(
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
-        ROLE_CONTINUED_FROM_LABEL_KEY,
     )
     from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
 
@@ -286,7 +285,6 @@ async def authorize_role_continuation(
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
-        ROLE_CONTINUED_FROM_LABEL_KEY,
         _TURN_LEVEL_CAP_LABEL,
         *(PROFILE_LABEL_KEYS if has_level_cap(source.labels) else ()),
     ):

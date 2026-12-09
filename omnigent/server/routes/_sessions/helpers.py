@@ -12094,7 +12094,6 @@ def _reject_server_reserved_label_seed(
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
         LOOP_TIMER_LABEL_PREFIX,
-        ROLE_CONTINUED_FROM_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -12158,8 +12157,6 @@ def _reject_server_reserved_label_seed(
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
-        # A replacement's role lineage; clearing it would lift the source's restrictions.
-        ROLE_CONTINUED_FROM_LABEL_KEY,
     ):
         if key in labels:
             raise OmnigentError(

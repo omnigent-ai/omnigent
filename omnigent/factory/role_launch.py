@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import (
@@ -13,15 +13,34 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
 )
+
+if TYPE_CHECKING:
+    from omnigent.entities import Conversation
 
 ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
 _DEFAULT_MODES = {"claude-native": "default", "codex-native": "approve-for-me"}
+
+
+def continuation_creator(source: Conversation) -> str | None:
+    """The creator a role-restricted replacement of *source* (a ``/clear``) records.
+
+    The replacement has no parent or side-chat link of its own, so its creator keeps
+    *source*'s lineage: *source*'s creator, else *source* when it's a side chat, else
+    its execution parent. Each is fixed, so repeated clears don't lengthen the lineage.
+    """
+    if CREATED_BY_SESSION_LABEL_KEY in source.labels:
+        return source.labels[CREATED_BY_SESSION_LABEL_KEY]
+    if source.side_chat_parent_id or SIDE_CHAT_SOURCE_LABEL_KEY in source.labels:
+        return source.id
+    return source.parent_conversation_id
 
 
 def role_requires_approval(labels: Mapping[str, Any]) -> bool:

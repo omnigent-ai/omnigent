@@ -6235,10 +6235,14 @@ def register_core_routes(
         if continuation_cap is not None:
             extra_labels[_TURN_LEVEL_CAP_LABEL] = str(continuation_cap)
         if continue_source and approval_required:
-            from omnigent.stores.conversation_store import ROLE_CONTINUED_FROM_LABEL_KEY
+            from omnigent.factory.role_launch import continuation_creator
+            from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 
-            # The replacement keeps its source's lineage, and so its role restrictions.
-            extra_labels[ROLE_CONTINUED_FROM_LABEL_KEY] = source_id
+            # Forks drop the creator, but a replacement keeps its source's lineage,
+            # and so a role's restrictions.
+            creator = continuation_creator(source)
+            if creator is not None:
+                extra_labels[CREATED_BY_SESSION_LABEL_KEY] = creator
 
         # Side chats use the source for shared-runner routing and stay hidden
         # from the sidebar while appearing in the Workspace rail.
