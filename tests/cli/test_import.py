@@ -267,35 +267,6 @@ def test_import_command_names_and_files_the_imported_session(tmp_path: Path) -> 
     assert payload["project_id"] == "proj_1"
 
 
-@respx.mock
-def test_import_command_files_every_batch_session_into_the_project(tmp_path: Path) -> None:
-    """``--project`` applies to each session of a ``--last`` batch."""
-    for modified_at, session_id in enumerate(
-        ("a1b2c3d4-1234-5678-9abc-def01234567e", "a1b2c3d4-1234-5678-9abc-def01234567f"),
-        start=1,
-    ):
-        _write_claude_transcript(
-            tmp_path, session_id, text=f"prompt {modified_at}", modified_at=modified_at
-        )
-    route = respx.post(f"{_BASE}/v1/imports").mock(
-        return_value=httpx.Response(
-            201, json={"session_id": "conv_filed", "status": "imported", "item_count": 1}
-        )
-    )
-
-    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
-        result = CliRunner().invoke(
-            cli,
-            ["import", "--harness", "claude", "--last", "2", "--project", "proj_1"],
-            env={"HOME": str(tmp_path)},
-        )
-
-    assert result.exit_code == 0, result.output
-    payloads = [json.loads(call.request.content) for call in route.calls]
-    assert [payload["project_id"] for payload in payloads] == ["proj_1", "proj_1"]
-    assert [payload["title"] for payload in payloads] == [None, None]
-
-
 def test_import_command_title_requires_a_single_session() -> None:
     """One title can't name every session of a batch."""
     result = CliRunner().invoke(
@@ -511,7 +482,7 @@ def test_import_command_reports_opencode_discovery_failure() -> None:
 def test_import_command_imports_last_sessions_oldest_first_and_skips_duplicates(
     tmp_path: Path,
 ) -> None:
-    """A batch preserves source recency and treats duplicate imports as skips."""
+    """A batch preserves source recency, files each session, and treats duplicates as skips."""
     session_ids = (
         "a1b2c3d4-1234-5678-9abc-def012345671",
         "a1b2c3d4-1234-5678-9abc-def012345672",
@@ -540,14 +511,16 @@ def test_import_command_imports_last_sessions_oldest_first_and_skips_duplicates(
     with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
         result = CliRunner().invoke(
             cli,
-            ["import", "--harness", "claude", "--last", "2"],
+            ["import", "--harness", "claude", "--last", "2", "--project", "proj_1"],
             env={"HOME": str(tmp_path)},
         )
 
     assert result.exit_code == 0, result.output
+    payloads = [json.loads(call.request.content) for call in route.calls]
     # Both most-recent sessions were posted (order-independent under concurrency).
-    posted = {json.loads(call.request.content)["external_session_id"] for call in route.calls}
-    assert posted == set(session_ids[1:])
+    assert {payload["external_session_id"] for payload in payloads} == set(session_ids[1:])
+    assert [payload["project_id"] for payload in payloads] == ["proj_1", "proj_1"]
+    assert [payload["title"] for payload in payloads] == [None, None]
     # Reported oldest-first regardless of which worker finished first.
     assert result.output.index(session_ids[1]) < result.output.index(session_ids[2])
     assert "Imported: 1" in result.output
