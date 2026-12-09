@@ -23,7 +23,8 @@ _CAPTURE_ARGS = (
 )
 
 # Loads the E2E UI conftest and logs the capture options each attempt sees, one
-# JSON line per point: while the teardown report is made, and once the attempt
+# JSON line per point: before the attempt starts (what the previous attempt or
+# test left behind), while the teardown report is made, and once the attempt
 # has finished.
 _CONFTEST = """
 import json
@@ -33,20 +34,35 @@ from pathlib import Path
 pytest_plugins = ["tests.e2e_ui.conftest"]
 
 LOG = Path(os.environ["CAPTURE_LOG"])
+_CONFIG = []
+_STARTS = {}
 _FINISHED = {}
 
 
-def log(item, point, **details):
-    option = item.config.option
+def write(config, test, attempt, point, **details):
+    option = config.option
     record = {
-        "test": item.name,
-        "attempt": getattr(item, "execution_count", 1),
+        "test": test,
+        "attempt": attempt,
         "point": point,
         "options": [option.tracing, option.video, option.screenshot],
         **details,
     }
     with LOG.open("a") as handle:
         handle.write(json.dumps(record) + "\\n")
+
+
+def log(item, point, **details):
+    write(item.config, item.name, getattr(item, "execution_count", 1), point, **details)
+
+
+def pytest_configure(config):
+    _CONFIG.append(config)
+
+
+def pytest_runtest_logstart(nodeid, location):
+    attempt = _STARTS[nodeid] = _STARTS.get(nodeid, 0) + 1
+    write(_CONFIG[0], nodeid.split("::")[-1], attempt, "start")
 
 
 def pytest_runtest_makereport(item, call):
@@ -117,6 +133,39 @@ def test_not_retried_by_its_marker(failing):
 """
 )
 
+# The first attempt fails in setup or in teardown instead of in the test, and a
+# later test that cannot be retried runs after both.
+_PHASE_FAILURES = (
+    _ATTEMPT
+    + """
+
+@pytest.fixture
+def setup_fails_once(request):
+    if request.node.execution_count == 1:
+        raise RuntimeError("setup fails on the first attempt")
+
+
+@pytest.fixture
+def teardown_fails_once(request):
+    yield
+    if request.node.execution_count == 1:
+        raise RuntimeError("teardown fails on the first attempt")
+
+
+def test_setup_fails_once(failing, setup_fails_once):
+    failing(0)
+
+
+def test_teardown_fails_once(failing, teardown_fails_once):
+    failing(0)
+
+
+@pytest.mark.flaky(reruns=0)
+def test_later_test_cannot_be_retried(failing):
+    failing(0)
+"""
+)
+
 
 @pytest.mark.parametrize(
     ("attempt", "reruns", "expected"),
@@ -139,6 +188,7 @@ def _attempt(records: bool) -> dict:
     """What one attempt logs when it records artifacts, or when it does not."""
     options = _CONFIGURED if records else _OFF
     return {
+        "start": _CONFIGURED,
         "setup": options,
         "teardown": options,
         "teardown report": options,
@@ -192,6 +242,32 @@ def test_retried_tests_record_only_on_their_retries(
         "test_retried_twice_by_its_marker": [_attempt(False), _attempt(True), _attempt(True)],
         "test_not_retried_by_its_condition": [_attempt(True)],
         "test_not_retried_by_its_marker": [_attempt(True)],
+    }
+
+
+def test_setup_and_teardown_failures_are_retried_and_restore_the_options(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, attempts = _run_journeys(
+        pytester,
+        monkeypatch,
+        _PHASE_FAILURES,
+        "-p",
+        "pytest_rerunfailures",
+        "--reruns=1",
+        "--rerun-show-tracebacks",
+    )
+
+    result.stdout.fnmatch_lines(["*RuntimeError: setup fails on the first attempt*"])
+    result.stdout.fnmatch_lines(["*RuntimeError: teardown fails on the first attempt*"])
+    assert _outcomes(result)["rerun"] == 2
+    assert "failed" not in _outcomes(result)
+    # Each failing first attempt ran without recording and still ended with the
+    # configured options, which its retry and the later test start from.
+    assert attempts == {
+        "test_setup_fails_once": [_attempt(False), _attempt(True)],
+        "test_teardown_fails_once": [_attempt(False), _attempt(True)],
+        "test_later_test_cannot_be_retried": [_attempt(True)],
     }
 
 
