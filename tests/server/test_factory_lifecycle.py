@@ -768,13 +768,18 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["clear", "rewind", "native"])
+@pytest.mark.parametrize("cleared", ["worker", "side_chat"])
 async def test_a_cleared_worker_of_a_roles_side_chat_keeps_its_limits(
     client_for: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
+    cleared: str,
 ) -> None:
-    """A worker a role's side chat started stays limited after a /clear, which forks drop."""
+    """A worker a role's side chat started stays limited after a /clear, which forks drop.
+
+    The side chat itself can't be cleared, so its replacement never needs the role.
+    """
     from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
     from omnigent.factory.runtime import RoleSideChatRefused
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
@@ -782,6 +787,7 @@ async def test_a_cleared_worker_of_a_roles_side_chat_keeps_its_limits(
         CREATED_BY_SESSION_LABEL_KEY,
         PROJECT_IDENTITY_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
     )
     from tests.server.integration._session_continuation import (
@@ -803,30 +809,43 @@ async def test_a_cleared_worker_of_a_roles_side_chat_keeps_its_limits(
     ]
     approval = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
     store.set_labels(role_id, {**approval, PROJECT_IDENTITY_LABEL_KEY: identity.id})
-    store.set_labels(side_id, {**approval, SIDE_CHAT_SOURCE_LABEL_KEY: role_id})
+    store.set_labels(
+        side_id, {**approval, SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: role_id}
+    )
     store.set_labels(worker_id, {**approval, CREATED_BY_SESSION_LABEL_KEY: side_id})
-    store.set_conversation_project(worker_id, project_id)
+    source_id = worker_id if cleared == "worker" else side_id
+    store.set_conversation_project(source_id, project_id)
     store.update_conversation(
-        worker_id,
+        source_id,
         harness_override="claude-native" if command == "native" else "claude-sdk",
         terminal_launch_args=[],
     )
-    worker = store.get_conversation(worker_id)
-    assert worker is not None
+    source = store.get_conversation(source_id)
+    assert source is not None
+    before = {row.id for row in store.list_conversations(limit=100).data}
     async with install_live_runner(app, monkeypatch):
         if command == "native":
             token = f"runner-{uuid.uuid4().hex}"
-            store.replace_runner_id(worker_id, token_bound_runner_id(token))
+            store.replace_runner_id(source_id, token_bound_runner_id(token))
             response = await client.post(
                 "/v1/sessions",
                 json={
-                    "agent_id": worker.agent_id,
-                    "labels": {ROLE_CONTINUATION_SOURCE_LABEL_KEY: worker_id, **worker.labels},
+                    "agent_id": source.agent_id,
+                    "labels": {ROLE_CONTINUATION_SOURCE_LABEL_KEY: source_id, **source.labels},
                 },
                 headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
             )
         else:
-            response = await continue_session(client, store, worker_id, command)
+            response = await continue_session(client, store, source_id, command)
+    if cleared == "side_chat":
+        assert response.status_code == 400, response.text
+        # The server's commands refuse a side chat; a native client copies its source label.
+        assert (
+            "isn't available in a side chat" in response.text
+            or SIDE_CHAT_SOURCE_LABEL_KEY in response.text
+        ), response.text
+        assert {row.id for row in store.list_conversations(limit=100).data} == before
+        return
     assert response.is_success, response.text
     successor = store.get_conversation(
         response.json()["id" if command == "native" else "session_id"]
