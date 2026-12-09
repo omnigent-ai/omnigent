@@ -10,6 +10,8 @@ these tests run without the optional SDK installed. Mirrors
 from __future__ import annotations
 
 import json
+import traceback
+from pathlib import Path
 
 import pytest
 
@@ -131,6 +133,25 @@ def test_gateway_without_resolvable_host_fails_with_guidance(
     monkeypatch.setattr(databricks_executor, "_databricks_gateway_host", lambda profile=None: None)
     with pytest.raises(RuntimeError, match="databricks auth login"):
         ch._resolve_gateway_config()
+
+
+def test_gateway_with_malformed_databrickscfg_does_not_leak_its_contents(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A parse error must not surface the offending (possibly credential) line."""
+    marker = "synthetic-secret-marker-0123"
+    cfg = tmp_path / ".databrickscfg"
+    cfg.write_text(f"[ws]\nhost = https://workspace.example.com\n{marker}\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HARNESS_COPILOT_GATEWAY", "true")
+    monkeypatch.setenv("HARNESS_COPILOT_DATABRICKS_PROFILE", "ws")
+    with pytest.raises(RuntimeError, match="could not be read") as excinfo:
+        ch._resolve_gateway_config()
+    err = excinfo.value
+    assert marker not in str(err)
+    assert err.__cause__ is None and err.__context__ is None
+    assert marker not in "".join(traceback.format_exception(err))
 
 
 def test_build_executor_threads_gateway(monkeypatch: pytest.MonkeyPatch) -> None:

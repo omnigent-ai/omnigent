@@ -109,7 +109,8 @@ def _resolve_gateway_config() -> CopilotGatewayConfig | None:
     """Return the Databricks gateway transport from env, or ``None`` for GitHub.
 
     :raises RuntimeError: If the gateway is requested but no workspace host
-        can be resolved for the profile.
+        can be resolved for the profile, or the Databricks config file cannot
+        be parsed (reported without the parser's text, which may hold credentials).
     """
     if (_env_value(_ENV_GATEWAY) or "").lower() not in ("1", "true", "yes"):
         return None
@@ -119,7 +120,19 @@ def _resolve_gateway_config() -> CopilotGatewayConfig | None:
     )
 
     profile = _env_value(_ENV_GATEWAY_PROFILE)
-    host = _databricks_gateway_host(profile)
+    config_unreadable = False
+    host: str | None = None
+    try:
+        host = _databricks_gateway_host(profile)
+    except Exception:  # noqa: BLE001 - parser errors can embed raw config lines (credentials).
+        config_unreadable = True
+    if config_unreadable:
+        # Raised outside the handler so neither the original text nor a chained
+        # exception can reach session output.
+        raise RuntimeError(
+            "Copilot is configured for the Databricks gateway, but the Databricks config "
+            "file could not be read; check its syntax (run `databricks auth profiles`) and retry"
+        )
     if not host:
         target = f"profile {profile!r}" if profile else "the default Databricks profile"
         raise RuntimeError(

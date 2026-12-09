@@ -27,6 +27,7 @@ open on both axes.
 
 from __future__ import annotations
 
+import configparser
 import logging
 import os
 import subprocess
@@ -621,6 +622,48 @@ def _claude_code_login_configured() -> bool:
         return False
 
 
+def _databricks_section_usable(section: configparser.SectionProxy) -> bool:
+    """Whether one config section names a workspace plus usable auth material."""
+    if not section.get("host", "").strip():
+        return False
+    has_pat = bool(section.get("token", "").strip())
+    has_oauth = bool(
+        section.get("client_id", "").strip() and section.get("client_secret", "").strip()
+    )
+    has_basic = bool(section.get("username", "").strip() and section.get("password", "").strip())
+    auth_type = section.get("auth_type", "").strip().lower()
+    if not auth_type:
+        if has_pat or has_oauth or has_basic:
+            return True
+        return False
+    # An explicit auth_type selects ONE method; require that method's
+    # locally stored material rather than trusting the declaration.
+    if auth_type == "pat":
+        if has_pat:
+            return True
+        return False
+    if auth_type == "basic":
+        if has_basic:
+            return True
+        return False
+    if auth_type in ("oauth-m2m", "oauth"):
+        if has_oauth:
+            return True
+        return False
+    if auth_type == "azure-client-secret":
+        if (
+            section.get("azure_client_id", "").strip()
+            and section.get("azure_client_secret", "").strip()
+            and section.get("azure_tenant_id", "").strip()
+        ):
+            return True
+        return False
+    # Externally resolved methods (databricks-cli, external-browser,
+    # metadata-service, github-oidc, azure-cli, …) keep their material
+    # outside this file; the declaration is the local signal.
+    return True
+
+
 def _databricks_file_credentialed_profile(path: str) -> str | None:
     """Return the first locally usable Databricks profile in a config file.
 
@@ -643,8 +686,6 @@ def _databricks_file_credentialed_profile(path: str) -> str | None:
     :returns: The matching profile name, or ``None`` when none carries a
         workspace host plus authentication material.
     """
-    import configparser
-
     try:
         if not os.path.exists(path):
             return None
@@ -653,48 +694,14 @@ def _databricks_file_credentialed_profile(path: str) -> str | None:
         section_names = list(parser.sections())
         if parser.defaults():
             section_names.append(parser.default_section)
+        # An explicit ambient selector names the profile the SDK/CLI will use, so
+        # report it (when usable) ahead of the first credentialed section.
+        selected = os.environ.get("DATABRICKS_CONFIG_PROFILE", "").strip()
+        if selected and selected in section_names and _databricks_section_usable(parser[selected]):
+            return selected
         for name in section_names:
-            section = parser[name]
-            if not section.get("host", "").strip():
-                continue
-            has_pat = bool(section.get("token", "").strip())
-            has_oauth = bool(
-                section.get("client_id", "").strip() and section.get("client_secret", "").strip()
-            )
-            has_basic = bool(
-                section.get("username", "").strip() and section.get("password", "").strip()
-            )
-            auth_type = section.get("auth_type", "").strip().lower()
-            if not auth_type:
-                if has_pat or has_oauth or has_basic:
-                    return name
-                continue
-            # An explicit auth_type selects ONE method; require that method's
-            # locally stored material rather than trusting the declaration.
-            if auth_type == "pat":
-                if has_pat:
-                    return name
-                continue
-            if auth_type == "basic":
-                if has_basic:
-                    return name
-                continue
-            if auth_type in ("oauth-m2m", "oauth"):
-                if has_oauth:
-                    return name
-                continue
-            if auth_type == "azure-client-secret":
-                if (
-                    section.get("azure_client_id", "").strip()
-                    and section.get("azure_client_secret", "").strip()
-                    and section.get("azure_tenant_id", "").strip()
-                ):
-                    return name
-                continue
-            # Externally resolved methods (databricks-cli, external-browser,
-            # metadata-service, github-oidc, azure-cli, …) keep their material
-            # outside this file; the declaration is the local signal.
-            return name
+            if _databricks_section_usable(parser[name]):
+                return name
         return None
     except Exception as exc:
         # Log only the exception class: configparser errors can embed the

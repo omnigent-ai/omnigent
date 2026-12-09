@@ -33,6 +33,8 @@ from omnigent.spec.types import (
     ProviderAuth,
 )
 
+_REAL_CREDENTIAL_SOURCE = harness_readiness._databricks_credential_source
+
 
 @pytest.fixture(autouse=True)
 def _isolate_global_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
@@ -422,3 +424,32 @@ def test_unset_model_with_environment_credentials_forwards_no_profile(
     env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
     assert env["HARNESS_COPILOT_GATEWAY"] == "true"
     assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == ""
+
+
+@pytest.mark.parametrize(
+    ("selector", "expected_profile"), [("team-b", "team-b"), (None, "team-a")]
+)
+def test_ambient_fallback_honors_databricks_config_profile_over_first_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str | None,
+    expected_profile: str,
+) -> None:
+    # A real two-profile config: A is first, B is selected by the ambient selector.
+    cfg = tmp_path / "databrickscfg"
+    cfg.write_text(
+        "[team-a]\nhost = https://a.example.com\ntoken = synthetic-a\n\n"
+        "[team-b]\nhost = https://b.example.com\ntoken = synthetic-b\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+    for var in ("DATABRICKS_HOST", "DATABRICKS_TOKEN", "DATABRICKS_CONFIG_PROFILE"):
+        monkeypatch.delenv(var, raising=False)
+    if selector is not None:
+        monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", selector)
+    monkeypatch.setattr(
+        harness_readiness, "_databricks_credential_source", _REAL_CREDENTIAL_SOURCE
+    )
+    _use_catalog_default(monkeypatch, "databricks-catalog-default")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == "true"
+    assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == expected_profile
