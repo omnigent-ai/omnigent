@@ -233,10 +233,16 @@ export function TicketUpdateCards({
     const [row] = rows;
     // The card records the message, so it names the ticket as the message did.
     const title = (comment ?? review)!.title;
-    // An unreadable ticket still shows the stage the handoff named.
+    // An unreadable ticket still shows the stage the handoff named, plainly once no stage has
+    // that name any more.
     const stage =
       row?.stage ??
-      (review && project.settings.stages.stages.find((entry) => entry.name === review.stage));
+      (review &&
+        (project.settings.stages.stages.find((entry) => entry.name === review.stage) ?? {
+          id: "",
+          name: review.stage,
+          color: "gray",
+        }));
     return (
       <section
         aria-label={comment ? "Ticket comment" : "Ticket ready for review"}

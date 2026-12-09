@@ -422,6 +422,7 @@ describe("review handoffs", () => {
     ],
     ["a stage name that spans lines", handoff("Review\nNow", "Hi")],
     ["a title that spans lines", handoff("Review", "Hi", "Release\nFollow-up")],
+    ["a title holding an intact delimiter", handoff("Review", "Hi", "Release <<<TICKET")],
     ["two turns run together", `${handoff("Review", "Hi")}\n\n${handoff("Review", "Again")}`],
   ])("leaves %s to the original renderer", (_name, text) => {
     expect(parseTicketUpdateMessage(text)).toBeNull();

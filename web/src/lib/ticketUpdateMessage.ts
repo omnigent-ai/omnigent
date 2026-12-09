@@ -79,7 +79,8 @@ const RELAY_TURN = new RegExp(
 const REVIEW_THEN =
   "Read it and its activity with omnigent_factory__ticket_get and omnigent_factory__ticket_events, review the work it hands over, and post your findings as one comment with omnigent_factory__ticket_comment.";
 // `review_turn`: a ticket entering the review stage, handed to the Reviewer. The stage name and
-// the title each take one line.
+// the title each take one line; the format can't mark where a title with a blank line ends, so
+// such a title reads as its first line.
 const REVIEW_TURN = new RegExp(
   "^Ticket `(?<ticketId>[0-9a-f]{32})` entered the review stage, so it's yours to review\\.\n\n" +
     `\\[The stage name as people wrote it\\. ${escapeRegExp(UNTRUSTED)}\\]\n<<<STAGE\n(?<stage>[^\n]*)\nSTAGE>>>\n\n` +
@@ -108,8 +109,8 @@ function parseCommentTurn(text: string): TicketUpdateMessage | null {
 function parseReviewTurn(text: string): TicketUpdateMessage | null {
   const groups = REVIEW_TURN.exec(text)?.groups;
   // As with comments, an intact delimiter in quoted text means two turns ran together.
-  if (!groups || /<<<(?:STAGE|TICKET)|(?:STAGE|TICKET)>>>/.test(groups.stage! + groups.text!))
-    return null;
+  const quoted = [groups?.stage, groups?.title, groups?.text].join("\n");
+  if (!groups || /<<<(?:STAGE|TICKET)|(?:STAGE|TICKET)>>>/.test(quoted)) return null;
   const ticketId = groups.ticketId!;
   return {
     events: [{ ticketId, kind: "review", payload: { stage: groups.stage! } }],
