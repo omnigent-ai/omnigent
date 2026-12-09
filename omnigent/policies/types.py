@@ -325,6 +325,12 @@ class PolicyResult:
         """
         return self.deciding_policies[0] if self.deciding_policies else None
 
+    def _reason_text(self) -> str:
+        """The reason as text; a stored policy may return a non-string such as ``7``."""
+        if self.reason is None:
+            return ""
+        return (self.reason if isinstance(self.reason, str) else str(self.reason)).strip()
+
     @property
     def denial_reason(self) -> str:
         """User-facing denial text that names the deciding policy.
@@ -335,7 +341,7 @@ class PolicyResult:
         generic ``"Denied by policy."`` default is not repeated.
         """
         name = self.deciding_policy
-        reason = (self.reason or "").strip()
+        reason = self._reason_text()
         if not name:
             return reason or "Denied by policy"
         if not reason or reason.rstrip(".") == "Denied by policy":
@@ -351,7 +357,7 @@ class PolicyResult:
         """
         if self.deciding_policy:
             return self.denial_reason
-        return f"Denied by policy: {self.reason or 'no reason given'}"
+        return f"Denied by policy: {self._reason_text() or 'no reason given'}"
 
 
 @dataclass(frozen=True)

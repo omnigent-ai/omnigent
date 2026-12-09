@@ -42,3 +42,16 @@ def test_denial_message_always_starts_with_denied_by_policy() -> None:
     assert _deny("nope").denial_message == "Denied by policy 'block_shell': nope"
     assert _deny("nope", policy=None).denial_message == "Denied by policy: nope"
     assert _deny(None, policy=None).denial_message == "Denied by policy: no reason given"
+
+
+def test_non_string_reason_is_normalized() -> None:
+    result = PolicyResult(
+        action=PolicyAction.DENY,
+        reason=7,  # type: ignore[arg-type]  # a stored policy may return a non-string
+        deciding_policies=["block_shell"],
+    )
+    assert result.denial_reason == "Denied by policy 'block_shell': 7"
+    assert result.denial_message == "Denied by policy 'block_shell': 7"
+    unnamed = PolicyResult(action=PolicyAction.DENY, reason=7)  # type: ignore[arg-type]
+    assert unnamed.denial_reason == "7"
+    assert unnamed.denial_message == "Denied by policy: 7"

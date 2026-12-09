@@ -610,7 +610,8 @@ async def test_relay_teardown_clears_stranded_deny_marker(db_uri: str) -> None:
         session_stream.close(session_id)
 
 
-async def test_output_policy_deny_names_the_deciding_policy() -> None:
+@pytest.mark.parametrize(("reason", "shown"), [("tripwire hit", "tripwire hit"), (7, "7")])
+async def test_output_policy_deny_names_the_deciding_policy(reason: object, shown: str) -> None:
     """The output-policy verdict and sentinel body name the policy that denied."""
     from types import SimpleNamespace
 
@@ -622,7 +623,7 @@ async def test_output_policy_deny_names_the_deciding_policy() -> None:
         async def evaluate(self, ctx: Any) -> PolicyResult:
             return PolicyResult(
                 action=PolicyAction.DENY,
-                reason="tripwire hit",
+                reason=reason,  # type: ignore[arg-type]
                 deciding_policies=["output_gate"],
             )
 
@@ -642,5 +643,7 @@ async def test_output_policy_deny_names_the_deciding_policy() -> None:
         verdict = await _evaluate_output_policy("s1", None, body, None, None, None)  # type: ignore[arg-type]
 
     assert verdict is not None
-    assert verdict["reason"] == "Denied by policy 'output_gate': tripwire hit"
-    assert "[Denied by policy 'output_gate': tripwire hit]" in str(verdict["_denied_body"])
+    assert verdict["reason"] == f"Denied by policy 'output_gate': {shown}"
+    denied_body = str(verdict["_denied_body"])
+    assert f"[Denied by policy 'output_gate': {shown}]" in denied_body
+    assert "secret" not in denied_body  # the original output is not persisted

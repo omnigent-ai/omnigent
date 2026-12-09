@@ -151,7 +151,7 @@ _CEL_POLICY_HANDLER = "omnigent.policies.builtins.cel.cel_policy"
 
 
 def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
-    """Dry-run CEL policies in the agent and all sub-agents.
+    """Dry-run CEL policies in the agent and all sub-agents within one bundle-wide budget.
 
     Applies the check that session-policy creation uses
     (:func:`omnigent.policies.registry.validate_factory_params`) to
@@ -161,6 +161,14 @@ def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
     event type; for evaluation failures it does not echo the expression
     (a compile error does include the offending text).
     """
+    from omnigent.policies.builtins.cel import bundle_validation_budget
+
+    with bundle_validation_budget():
+        _dry_run_cel_policies(spec)
+
+
+def _dry_run_cel_policies(spec: AgentSpec) -> None:
+    """Dry-run *spec*'s CEL policies, then its sub-agents', sharing the active budget."""
     from omnigent.policies.registry import resolve_function_policy, validate_factory_params
     from omnigent.spec.types import FunctionPolicySpec
 
@@ -187,7 +195,7 @@ def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
         if error is not None:
             raise OmnigentError(f"{invalid}{error}", code=ErrorCode.INVALID_INPUT)
     for sub in spec.sub_agents:
-        _reject_uploaded_invalid_policy_params(sub)
+        _dry_run_cel_policies(sub)
 
 
 def validate_agent_bundle(

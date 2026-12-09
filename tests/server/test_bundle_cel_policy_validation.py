@@ -177,3 +177,75 @@ def test_unexpected_validator_error_is_named_and_not_echoed(
     assert raised.value.code == ErrorCode.INVALID_INPUT
     assert "block_rm" in str(raised.value)
     assert "secret detail" not in str(raised.value)
+
+
+_HEAVY = (
+    "["
+    + ",".join(map(str, range(30)))
+    + "].map(a, ["
+    + ",".join(map(str, range(10)))
+    + '].map(b, a + b)).size() >= {n} && event.type == "request" ? null : null'
+)
+
+
+def _many_policies_bundle(expressions: list[str], *, child: bool = False) -> bytes:
+    policies = {
+        f"p{i}": _policy(expression, handler_syntax=False)
+        for i, expression in enumerate(expressions)
+    }
+    config: dict[str, object] = {
+        "spec_version": 1,
+        "name": "review_agent",
+        "prompt": "hello",
+        "executor": {"type": "omnigent", "config": {"harness": "claude-sdk"}},
+    }
+    if not child:
+        config["guardrails"] = {"policies": policies}
+        return _make_bundle_bytes({"config.yaml": yaml.safe_dump(config)})
+    config["tools"] = {"agents": ["child_agent"]}
+    child_config = dict(config, name="child_agent", guardrails={"policies": policies})
+    child_config.pop("tools")
+    return _make_bundle_bytes(
+        {
+            "config.yaml": yaml.safe_dump(config),
+            "agents/child_agent/config.yaml": yaml.safe_dump(child_config),
+        }
+    )
+
+
+@pytest.mark.parametrize("child", [False, True])
+def test_many_expensive_valid_policies_exhaust_the_bundle_budget(child: bool) -> None:
+    import time
+
+    bundle = _many_policies_bundle([_HEAVY.format(n=-i - 1) for i in range(40)], child=child)
+    started = time.monotonic()
+    with pytest.raises(OmnigentError, match="total CEL validation budget") as raised:
+        validate_agent_bundle(bundle, validate_policy_params=True)
+    assert raised.value.code == ErrorCode.INVALID_INPUT
+    assert "'p" in str(raised.value)  # names the policy where the budget ran out
+    assert time.monotonic() - started < 30  # 40 maxed policies took ~10s unbounded
+
+
+def test_one_expensive_policy_still_passes() -> None:
+    spec = validate_agent_bundle(
+        _many_policies_bundle([_HEAVY.format(n=0)]), validate_policy_params=True
+    )
+    assert spec.name == "review_agent"
+
+
+def test_realistic_bundle_of_guarded_policies_uploads() -> None:
+    expressions = [
+        f'event.type == "tool_call" && event.target == "Tool{i}" '
+        f'&& event.data.arguments.command == "rm {i}" ? {{"result": "DENY"}} : null'
+        for i in range(15)
+    ]
+    spec = validate_agent_bundle(_many_policies_bundle(expressions), validate_policy_params=True)
+    assert spec.name == "review_agent"
+
+
+def test_session_policy_validation_keeps_a_fresh_budget_per_call() -> None:
+    from omnigent.policies.registry import validate_factory_params
+
+    params = {"expression": _HEAVY.format(n=0)}
+    results = [validate_factory_params(_CEL, params) for _ in range(6)]
+    assert results == [None] * 6  # six near-limit validations: no shared budget outside a bundle
