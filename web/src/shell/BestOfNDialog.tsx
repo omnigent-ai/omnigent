@@ -26,7 +26,6 @@ import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAge
 import { useKeepBestOfNAttempt, type Conversation } from "@/hooks/useConversations";
 import { useGridSessions } from "@/grid/GridSessionsContext";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
-import { readDefaultBaseBranch } from "@/lib/baseBranchPreferences";
 import {
   BEST_OF_N_MAX_ATTEMPTS,
   BEST_OF_N_MIN_ATTEMPTS,
@@ -40,7 +39,6 @@ import { isFeatureEnabled, pickerCuration, type ServerInfo } from "@/lib/capabil
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate } from "@/lib/routing";
 import { ApiError, fetchFirstUserPrompt, getSessionSlim } from "@/lib/sessionsApi";
-import { splitWorktreePath } from "@/lib/worktreePaths";
 
 /** Whether a session can start a best-of-N run: an owned, active session on a host workspace. */
 export function canStartBestOfN(
@@ -152,17 +150,14 @@ export function BestOfNDialog({
   const [promptTouched, setPromptTouched] = useState(false);
   // Null until the user edits the attempts; until then they follow the defaults.
   const [editedAttempts, setEditedAttempts] = useState<AttemptRow[] | null>(null);
-  // A worktree session's own branch, so attempts build on its committed work.
-  const [baseBranch, setBaseBranch] = useState(
-    () =>
-      conversation.git_branch ??
-      splitWorktreePath(conversation.workspace ?? "")?.branchDir ??
-      readDefaultBaseBranch() ??
-      "",
-  );
+  // Attempts build on the source's committed work: its recorded branch, else
+  // (blank) whatever its checkout has checked out.
+  const [baseBranch, setBaseBranch] = useState(() => conversation.git_branch ?? "");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const repository = bestOfNRepository(conversation.workspace ?? "");
+  const workspace = conversation.workspace ?? "";
+  const sourceCheckout = workspace.replace(/\/+$/, "") || workspace;
+  const repository = bestOfNRepository(sourceCheckout);
 
   // Prefill the task with the session's first prompt unless the user has typed.
   useEffect(() => {
@@ -206,7 +201,7 @@ export function BestOfNDialog({
       const result = await launchBestOfN({
         sourceSessionId: conversation.id,
         hostId: conversation.host_id,
-        repository,
+        sourceCheckout,
         baseBranch,
         prompt: prompt.trim(),
         attempts: chosenAgents.map((agent) => ({ agent })),
@@ -317,7 +312,7 @@ export function BestOfNDialog({
               id={baseBranchId}
               value={baseBranch}
               onChange={(event) => setBaseBranch(event.target.value)}
-              placeholder="The repository's current branch"
+              placeholder="This session's current commit"
               disabled={submitting}
               data-testid="best-of-n-base-branch"
             />

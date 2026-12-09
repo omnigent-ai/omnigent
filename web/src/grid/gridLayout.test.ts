@@ -84,19 +84,6 @@ describe("session grid layouts", () => {
       ["d", "2 / 2 / span 1 / span 1"],
     ]);
     for (const ids of [
-      ["a", "b"],
-      ["a", "b", "c"],
-      ["a", "b", "c", "d"],
-    ]) {
-      const grid = { id: ids.join(""), run: "g1", layout: gridLayoutForSessions(ids)! };
-      expect(parseSessionGrids(JSON.stringify([grid]))).toEqual([grid]);
-    }
-    // A run tag must be a non-empty string.
-    for (const run of ["", 7, null]) {
-      const grid = { id: "bad", run, layout: gridLayoutForSessions(["a", "b"])! };
-      expect(parseSessionGrids(JSON.stringify([grid]))).toEqual([]);
-    }
-    for (const ids of [
       [],
       ["a"],
       ["a", "b", "c", "d", "e"],
@@ -110,6 +97,15 @@ describe("session grid layouts", () => {
   it("reads valid local grids and rejects corrupt, duplicate and out-of-bounds layouts", () => {
     const grid = { id: "saved", name: "My work", layout: splitGrid("a", "a", "b", "right")! };
     expect(parseSessionGrids(JSON.stringify([grid, grid]))).toEqual([grid]);
+    // A best-of-N run's grid keeps its run tag.
+    for (const ids of [
+      ["a", "b"],
+      ["a", "b", "c"],
+      ["a", "b", "c", "d"],
+    ]) {
+      const run = { id: ids.join(""), run: "g1", layout: gridLayoutForSessions(ids)! };
+      expect(parseSessionGrids(JSON.stringify([run]))).toEqual([run]);
+    }
     for (const raw of [
       null,
       "not json",
@@ -121,6 +117,8 @@ describe("session grid layouts", () => {
       JSON.stringify([{ id: "bad", layout: { axis: "columns", children: ["a", "a"] } }]),
       JSON.stringify([{ id: "bad", layout: { axis: "columns", children: [grid.layout, "c"] } }]),
       JSON.stringify([{ id: "bad", layout: { axis: "rows", children: ["temp:a", "b"] } }]),
+      // A run tag must be a non-empty string.
+      ...["", 7, null].map((run) => JSON.stringify([{ ...grid, run }])),
     ])
       expect(parseSessionGrids(raw)).toEqual([]);
   });

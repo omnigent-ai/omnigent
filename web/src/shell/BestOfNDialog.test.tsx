@@ -13,6 +13,7 @@ import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useKeepBestOfNAttempt } from "@/hooks/useConversations";
 import { useGridSessions } from "@/grid/GridSessionsContext";
+import { writeDefaultBaseBranch } from "@/lib/baseBranchPreferences";
 import { launchBestOfN } from "@/lib/bestOfN";
 import { ApiError, fetchFirstUserPrompt, getSessionSlim } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
@@ -51,8 +52,9 @@ const source = {
   id: "conv_source",
   title: "Fix login",
   host_id: "host_1",
-  workspace: "/Users/a/proj-worktrees/login",
+  workspace: "/Users/a/proj-worktrees/feature-login",
   agent_id: "ag_codex",
+  git_branch: "feature/login",
 };
 const openGrid = vi.fn();
 const deleteRunGrids = vi.fn();
@@ -139,7 +141,7 @@ describe("BestOfNDialog", () => {
     expect(screen.getByTestId("best-of-n-attempt-1")).toHaveTextContent("Claude Code");
     expect(screen.getByText("New worktrees of /Users/a/proj")).toBeVisible();
     // A worktree source's branch is the default base, so attempts build on its commits.
-    expect(screen.getByTestId("best-of-n-base-branch")).toHaveValue("login");
+    expect(screen.getByTestId("best-of-n-base-branch")).toHaveValue("feature/login");
     expect(screen.getByRole("dialog")).toHaveTextContent("open side by side in a grid");
 
     fireEvent.click(screen.getByTestId("best-of-n-add-attempt"));
@@ -154,7 +156,7 @@ describe("BestOfNDialog", () => {
     expect(launchBestOfN).toHaveBeenCalledWith({
       sourceSessionId: "conv_source",
       hostId: "host_1",
-      repository: "/Users/a/proj",
+      sourceCheckout: "/Users/a/proj-worktrees/feature-login",
       baseBranch: "main",
       prompt: "Fix the login redirect",
       attempts: [{ agent: codex }, { agent: claude }, { agent: polly }],
@@ -177,6 +179,7 @@ describe("BestOfNDialog", () => {
   });
 
   it("opens the first attempt when no grid can be saved", async () => {
+    writeDefaultBaseBranch("main");
     openGrid.mockReturnValue(false);
     vi.mocked(useGridSessions).mockReturnValue(null);
     vi.mocked(launchBestOfN).mockResolvedValue({
@@ -187,18 +190,25 @@ describe("BestOfNDialog", () => {
     render(
       wrap(
         <BestOfNDialog
-          conversation={{ ...source, workspace: "/repo", git_branch: null }}
+          conversation={{ ...source, git_branch: null }}
           open
           onOpenChange={vi.fn()}
         />,
       ),
     );
     expect(screen.getByRole("dialog")).toHaveTextContent("appear under this session");
+    // Without a recorded branch, attempts start at the source checkout's commit,
+    // never at a ref guessed from the worktree's directory name or the global default.
     expect(screen.getByTestId("best-of-n-base-branch")).toHaveValue("");
     await waitFor(() => expect(screen.getByTestId("best-of-n-start")).toBeEnabled());
     fireEvent.click(screen.getByTestId("best-of-n-start"));
     await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/c/conv_a"));
-    expect(launchBestOfN).toHaveBeenCalledWith(expect.objectContaining({ baseBranch: "" }));
+    expect(launchBestOfN).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceCheckout: "/Users/a/proj-worktrees/feature-login",
+        baseBranch: "",
+      }),
+    );
   });
 
   it("stays open with the error when no attempt starts", async () => {

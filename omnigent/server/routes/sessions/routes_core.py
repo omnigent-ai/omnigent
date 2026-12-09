@@ -4535,6 +4535,7 @@ def register_core_routes(
             permission_store,
         )
         canonical: dict[str, str] = {}
+        resolved: dict[str, Conversation] = {}
         for requested_id in [session_id, *body.archive_session_ids]:
             access = await _require_access_and_level(
                 user_id, requested_id, LEVEL_OWNER, permission_store, conversation_store
@@ -4545,12 +4546,13 @@ def register_core_routes(
             if conversation is None:
                 raise _session_not_found()
             canonical[requested_id] = conversation.id
-        kept_id = canonical[session_id]
+            resolved[requested_id] = conversation
+        kept = resolved[session_id]
+        kept_id = kept.id
         archive_ids = list(dict.fromkeys(canonical[cid] for cid in body.archive_session_ids))
         # The run's other listed attempts the caller owns, e.g. already archived
         # ones, record the decision too, so every attempt confirms against one value.
-        kept = await asyncio.to_thread(conversation_store.get_conversation, kept_id)
-        listed = (kept.labels if kept is not None else {}).get(BEST_OF_N_ATTEMPTS_LABEL_KEY, "")
+        listed = kept.labels.get(BEST_OF_N_ATTEMPTS_LABEL_KEY, "")
         peer_ids = []
         for raw_id in dict.fromkeys(raw.strip() for raw in listed.split(",")[:16]):
             peer_id = parse_uuid(raw_id)

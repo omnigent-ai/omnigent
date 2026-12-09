@@ -1130,12 +1130,16 @@ export async function fetchRewindPrompts(
   return { prompts, olderCursor: cursor };
 }
 
+/** Pages of 100 messages {@link fetchFirstUserPrompt} reads before giving up. */
+export const FIRST_USER_PROMPT_PAGE_BUDGET = 5;
+
 /**
  * The text of a session's first user prompt, or `null` when it has none.
  *
  * Reads message items oldest first (`GET /v1/sessions/{id}/items?type=message`),
- * page by page until a user prompt with text turns up or the history ends.
- * Hidden context messages are skipped, like {@link fetchRewindPrompts}.
+ * page by page until a user prompt with text turns up, the history ends, or
+ * {@link FIRST_USER_PROMPT_PAGE_BUDGET} pages were read. Hidden context
+ * messages are skipped, like {@link fetchRewindPrompts}.
  *
  * @param sessionId - Session to read, e.g. "conv_abc".
  * @param signal - Aborts the requests.
@@ -1147,7 +1151,7 @@ export async function fetchFirstUserPrompt(
   let cursor: string | null = null;
   // Each page needs the previous page's cursor.
   /* oxlint-disable no-await-in-loop */
-  for (;;) {
+  for (let page = 0; page < FIRST_USER_PROMPT_PAGE_BUDGET; page++) {
     const params = new URLSearchParams({ limit: "100", order: "asc", type: "message" });
     if (cursor) params.set("after", cursor);
     const res = await authenticatedFetch(
@@ -1167,6 +1171,7 @@ export async function fetchFirstUserPrompt(
     cursor = body.last_id;
   }
   /* oxlint-enable no-await-in-loop */
+  return null;
 }
 
 /** A file the chosen `/rewind` prompt attached, as the rewound session holds it. */

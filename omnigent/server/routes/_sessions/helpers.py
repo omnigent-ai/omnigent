@@ -12264,6 +12264,10 @@ def _reject_server_reserved_label_seed(
                 code=ErrorCode.INVALID_INPUT,
             )
         del labels[BEST_OF_N_KEPT_LABEL_KEY]
+    if BEST_OF_N_GROUP_LABEL_KEY in labels and at_creation and not creating_nested_session:
+        # Native /clear on an older host copies its source's labels; the
+        # replacement doesn't join the source's run.
+        del labels[BEST_OF_N_GROUP_LABEL_KEY]
     if BEST_OF_N_GROUP_LABEL_KEY in labels:
         if not creating_nested_session:
             raise OmnigentError(

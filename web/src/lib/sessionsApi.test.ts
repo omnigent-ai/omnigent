@@ -18,6 +18,7 @@ import {
   createSideChat,
   exportSessionTranscript,
   fetchFirstUserPrompt,
+  FIRST_USER_PROMPT_PAGE_BUDGET,
   keepBestOfNAttempt,
   fetchRewindPrompts,
   fetchSessionItemsPage,
@@ -1920,6 +1921,21 @@ describe("fetchFirstUserPrompt", () => {
     fetchMock.mockResolvedValueOnce(stuck()).mockResolvedValueOnce(stuck());
     expect(await fetchFirstUserPrompt("sess_1")).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up after a bounded number of pages without a prompt", async () => {
+    let page = 0;
+    fetchMock.mockImplementation(async () => {
+      page += 1;
+      return mockJsonResponse({
+        object: "list",
+        data: [{ id: `m${page}`, type: "message", role: "assistant", content: [] }],
+        last_id: `m${page}`,
+        has_more: true,
+      });
+    });
+    expect(await fetchFirstUserPrompt("sess_1")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(FIRST_USER_PROMPT_PAGE_BUDGET);
   });
 });
 

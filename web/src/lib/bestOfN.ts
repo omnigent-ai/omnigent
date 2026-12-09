@@ -84,9 +84,9 @@ export interface BestOfNLaunchInput {
   /** The owned session the run starts from; attempts join its family. */
   sourceSessionId: string;
   hostId: string;
-  /** Repository each attempt's worktree is created from. */
-  repository: string;
-  /** Ref every worktree branches from; blank uses the repository's current HEAD. */
+  /** The source session's checkout; each attempt's worktree is a new worktree of its repository. */
+  sourceCheckout: string;
+  /** Ref every worktree branches from; blank uses the source checkout's current commit. */
   baseBranch?: string;
   prompt: string;
   /** One entry per attempt; the same agent may appear more than once. */
@@ -131,7 +131,7 @@ export async function launchBestOfN(input: BestOfNLaunchInput): Promise<BestOfNL
         ...launchOptions,
         siblingSourceId: input.sourceSessionId,
         hostId: input.hostId,
-        workspace: input.repository,
+        workspace: input.sourceCheckout,
         git: { branchName: bestOfNBranchName(groupId, index, names[index]), baseBranch },
         title: `Attempt ${index + 1} · ${names[index]}`,
         labels: {

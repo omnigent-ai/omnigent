@@ -76,7 +76,7 @@ describe("launchBestOfN", () => {
     const result = await launchBestOfN({
       sourceSessionId: "conv_source",
       hostId: "host_1",
-      repository: "/repo",
+      sourceCheckout: "/repo",
       baseBranch: "  main ",
       prompt: "Fix the flaky test",
       attempts: [
@@ -150,7 +150,7 @@ describe("launchBestOfN", () => {
     const result = await launchBestOfN({
       sourceSessionId: "conv_source",
       hostId: "host_1",
-      repository: "/repo",
+      sourceCheckout: "/repo",
       prompt: "Task",
       attempts: [claude, codex, polly, cursor].map((agent) => ({ agent })),
     });
@@ -171,7 +171,7 @@ describe("launchBestOfN", () => {
       "conv_ag_polly",
       "conv_ag_cursor",
     ]);
-    // Only created attempts are linked, and a blank base branch uses the repository's HEAD.
+    // Only created attempts are linked, and a blank base branch uses the source's commit.
     expect(updateSession).toHaveBeenCalledTimes(3);
     for (const id of result.sessionIds)
       expect(updateSession).toHaveBeenCalledWith(id, {
@@ -208,7 +208,7 @@ describe("launchBestOfN ordering", () => {
     await launchBestOfN({
       sourceSessionId: "conv_source",
       hostId: "host_1",
-      repository: "/repo",
+      sourceCheckout: "/repo",
       prompt: "Task",
       attempts: [claude, codex, polly].map((agent) => ({ agent })),
     });

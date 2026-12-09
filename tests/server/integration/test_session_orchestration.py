@@ -23,6 +23,7 @@ from omnigent.server.pull_request_viewers import OWNER_ONLY_CHANGES_MESSAGE
 from omnigent.server.sharing_settings import write_peer_session_messaging_override
 from omnigent.stores.conversation_store import (
     BEST_OF_N_GROUP_LABEL_KEY,
+    BEST_OF_N_KEPT_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
@@ -4588,15 +4589,12 @@ async def test_best_of_n_attempt_keeps_the_run_it_was_created_in(
     bundled_labels = store.get_conversation(bundled.json()["session_id"]).labels
     assert bundled_labels[BEST_OF_N_GROUP_LABEL_KEY] == "1a2b3c4d"
 
-    # Only a nested session's creation names a run, and only with a run id.
+    # A nested session names a run only with a run id, and only from its owner.
     sessions_before = {row.id for row in store.list_conversations().data}
-    not_nested = {k: v for k, v in attempt_request.items() if k != "sibling_source_id"}
     malformed = {**attempt_request, "labels": {BEST_OF_N_GROUP_LABEL_KEY: "feature"}}
-    for refused in (not_nested, malformed):
-        response = await auth_client.post("/v1/sessions", json=refused)
-        assert response.status_code == 400, response.text
-        assert BEST_OF_N_GROUP_LABEL_KEY in response.text
-    # Another user can neither join the owner's source nor label a session of their own.
+    response = await auth_client.post("/v1/sessions", json=malformed)
+    assert response.status_code == 400, response.text
+    assert BEST_OF_N_GROUP_LABEL_KEY in response.text
     bob = {"X-Forwarded-Email": "bob"}
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
@@ -4604,6 +4602,16 @@ async def test_best_of_n_attempt_keeps_the_run_it_was_created_in(
     permissions.grant("bob", attempt_id, LEVEL_EDIT)
     joined = await auth_client.post("/v1/sessions", json=attempt_request, headers=bob)
     assert joined.status_code == 403, joined.text
+    assert {row.id for row in store.list_conversations().data} == sessions_before
+    assert len(worktrees) == 1
+
+    # Other creations drop copied membership, as an older host's native /clear
+    # replacement copies its source's labels without naming a source.
+    not_nested = {
+        k: v for k, v in attempt_request.items() if k not in ("sibling_source_id", "git")
+    }
+    not_nested["labels"] = {**attempt_request["labels"], BEST_OF_N_KEPT_LABEL_KEY: attempt_id}
+    replacement = await auth_client.post("/v1/sessions", json=not_nested)
     own = await auth_client.post(
         "/v1/sessions",
         data={"metadata": json.dumps({"labels": attempt_request["labels"]})},
@@ -4612,9 +4620,12 @@ async def test_best_of_n_attempt_keeps_the_run_it_was_created_in(
         },
         headers=bob,
     )
-    assert own.status_code == 400 and BEST_OF_N_GROUP_LABEL_KEY in own.text, own.text
-    assert {row.id for row in store.list_conversations().data} == sessions_before
-    assert len(worktrees) == 1
+    for created_elsewhere, session_key in ((replacement, "id"), (own, "session_id")):
+        assert created_elsewhere.status_code == 201, created_elsewhere.text
+        labels = store.get_conversation(created_elsewhere.json()[session_key]).labels
+        assert BEST_OF_N_GROUP_LABEL_KEY not in labels
+        assert BEST_OF_N_KEPT_LABEL_KEY not in labels
+        assert labels["omnigent.ui"] == "terminal"
 
     # Afterwards nobody adds, changes or clears it, whatever their access.
     for headers in ({}, bob):
