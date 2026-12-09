@@ -81,8 +81,8 @@ def test_config_parses_endpoint_limits() -> None:
         {"messages_per_second": 0},
         {"messages_per_second": -1},
         {"messages_per_second": "fast"},
-        {"burst": 0},
-        {"burst": 2.5},
+        {"messages_per_second": 5, "burst": 0},
+        {"messages_per_second": 5, "burst": 2.5},
         {"max_message_bytes": True},
         {"max_message_bytes": 0},
         {"messages_per_sec": 5, "burst": 10},
@@ -244,6 +244,40 @@ def test_limiter_sends_one_close_and_nothing_after_it(clock: _Clock) -> None:
         "websocket.close",
     ]
     assert sent[-1]["code"] == WS_CLOSE_TRY_AGAIN_LATER
+
+
+def test_failed_close_write_still_delivers_the_disconnect(clock: _Clock) -> None:
+    sent: list[dict[str, object]] = []
+    events: list[str] = []
+    inbound = iter(
+        [{"type": "websocket.connect"}] + [{"type": "websocket.receive", "text": "frame"}] * 3
+    )
+
+    async def handler(scope: object, receive: object, send: object) -> None:
+        await receive()  # type: ignore[operator]
+        await send({"type": "websocket.accept"})  # type: ignore[operator]
+        while True:
+            message = await receive()  # type: ignore[operator]
+            if message["type"] != "websocket.receive":
+                events.append(f"disconnect:{message.get('code')}")
+                await send({"type": "websocket.send", "text": "late"})  # type: ignore[operator]
+                return
+            await send({"type": "websocket.send", "text": "reply"})  # type: ignore[operator]
+
+    async def receive() -> dict[str, object]:
+        return next(inbound)
+
+    async def send(message: dict[str, object]) -> None:
+        if message["type"] == "websocket.close":
+            raise OSError("transport closed")
+        sent.append(message)
+
+    limits = _limits(sessions_updates=WebSocketMessageLimit(messages_per_second=1, burst=2))
+    middleware = WebSocketMessageLimitsMiddleware(handler, limits)  # type: ignore[arg-type]
+    scope = {"type": "websocket", "path": "/v1/sessions/updates", "root_path": ""}
+    asyncio.run(middleware(scope, receive, send))  # type: ignore[arg-type]
+    assert events == [f"disconnect:{WS_CLOSE_TRY_AGAIN_LATER}"]
+    assert [m["type"] for m in sent] == ["websocket.accept", "websocket.send", "websocket.send"]
 
 
 def test_rate_limit_refills_over_time(clock: _Clock) -> None:
