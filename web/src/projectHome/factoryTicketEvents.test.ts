@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TicketEvent } from "@/lib/factoryApi";
-import { askingComments } from "./factoryTicketEvents";
+import { askingComments, groupAgentNotes } from "./factoryTicketEvents";
 
 const PERSON = "owner@example.com";
 
@@ -27,6 +27,19 @@ const question = (position: number, text: string) => [
   event(position, "comment", { text, audience: "human", ask: true }),
   event(position + 1, "ask", { reason: "question", question: text.trim().slice(0, 500) }),
 ];
+
+describe("groupAgentNotes", () => {
+  it("keeps a question written for agents in view while plain agent notes fold", () => {
+    const agent = { session_id: "worker" };
+    const events = [
+      event(1, "comment", { text: "Checked the logs", audience: "agents" }, agent),
+      event(2, "comment", { text: "Which window?", audience: "agents", ask: true }, agent),
+      event(3, "ask", { reason: "question", question: "Which window?" }, agent),
+      event(4, "comment", { text: "Retrying", audience: "agents" }, agent),
+    ];
+    expect(groupAgentNotes(events)).toEqual([[events[0]], events[1], events[2], [events[3]]]);
+  });
+});
 
 describe("askingComments", () => {
   it("pairs a question comment with the ask its write raised, even when the ask is capped", () => {

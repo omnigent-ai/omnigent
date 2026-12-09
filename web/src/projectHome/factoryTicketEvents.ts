@@ -4,12 +4,16 @@
 import type { TicketEvent, TicketLabel } from "@/lib/factoryApi";
 import { ASSIGNEE_LABEL, NEEDS_HUMAN_LABEL, labelText } from "./factoryTicketLabels";
 
-/** A note an agent session wrote for other agents; the timeline folds each run of them. */
+/**
+ * A note an agent session wrote for other agents; the timeline folds each run of them. A
+ * comment that asks a question stays in view, whoever it's written for.
+ */
 export function isAgentNote(event: TicketEvent): boolean {
   return (
     event.session_id !== null &&
     (event.kind === "comment" || event.kind === "execution") &&
-    event.payload.audience === "agents"
+    event.payload.audience === "agents" &&
+    event.payload.ask !== true
   );
 }
 

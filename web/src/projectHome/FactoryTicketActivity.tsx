@@ -127,18 +127,26 @@ export function FactoryTicketActivity({
   const entries = query.events;
   // A question shows once: its comment, worded as the ask it raised.
   const askFor = useMemo(() => askingComments(entries), [entries]);
-  const shownEntries = useMemo(() => {
-    const folded = new Set(Array.from(askFor.values(), (ask) => ask.id));
-    return entries.filter((entry) => !folded.has(entry.id));
+  const [shownEntries, commentAt] = useMemo(() => {
+    const folded = new Set<string>();
+    const at = new Map<number, number>();
+    for (const entry of entries) {
+      const ask = askFor.get(entry.id);
+      if (ask === undefined) continue;
+      folded.add(ask.id);
+      at.set(ask.position, entry.position);
+    }
+    return [entries.filter((entry) => !folded.has(entry.id)), at] as const;
   }, [entries, askFor]);
-  const shownTarget =
-    target === null
+  // A link or the unread boundary at a folded ask lands on the comment that shows it.
+  const shownTarget = target === null ? null : (commentAt.get(target) ?? target);
+  const shownUnread =
+    firstUnreadPosition === null
       ? null
-      : (shownEntries.find((entry) => askFor.get(entry.id)?.position === target)?.position ??
-        target);
+      : (commentAt.get(firstUnreadPosition) ?? firstUnreadPosition);
   const grouped = useMemo(
-    () => groupAgentNotes(shownEntries, firstUnreadPosition),
-    [shownEntries, firstUnreadPosition],
+    () => groupAgentNotes(shownEntries, shownUnread),
+    [shownEntries, shownUnread],
   );
   const labelsBefore = useMemo(() => labelsBeforeChanges(entries), [entries]);
   // Folds keep their keys as pages and updates extend them, so each stays one element.
@@ -273,7 +281,7 @@ export function FactoryTicketActivity({
           return (
             <Fragment key={groupKey}>
               <FactoryTicketUnreadDivider
-                firstUnreadPosition={firstUnreadPosition}
+                firstUnreadPosition={shownUnread}
                 eventPosition={firstEvent.position}
               />
               {Array.isArray(group) ? (
