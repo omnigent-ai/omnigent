@@ -11,11 +11,12 @@ import {
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { MessageSquareIcon } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
+import { TicketCardAgents, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
@@ -287,34 +288,41 @@ export function TicketCard({
           <span className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
-          {ticket.requested_by && (
-            <span
-              className="flex min-w-0 items-center gap-1"
-              title={`Requested by ${ticket.requested_by}`}
-            >
-              <FactoryAvatar
-                name={personName(ticket.requested_by)}
-                colorKey={ticket.requested_by}
-              />
-              <span className="sr-only">Requested by </span>
-              <span className="truncate">{personName(ticket.requested_by)}</span>
+          {ticket.owner_id && <TicketOwner ownerId={ticket.owner_id} />}
+        </span>
+        <span className="flex shrink-0 items-center gap-2">
+          <TicketCardAgents ticketId={ticket.id} status={ticket.card_status} />
+          {ticket.comment_count > 0 && (
+            <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
+              {desktopPresentation ? (
+                <>
+                  <MessageSquareIcon aria-hidden className="size-3.5" />
+                  <span aria-hidden>{ticket.comment_count}</span>
+                  <span className="sr-only">{commentLabel}</span>
+                </>
+              ) : (
+                commentLabel
+              )}
             </span>
           )}
         </span>
-        {ticket.comment_count > 0 && (
-          <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
-            {desktopPresentation ? (
-              <>
-                <MessageSquareIcon aria-hidden className="size-3.5" />
-                <span aria-hidden>{ticket.comment_count}</span>
-                <span className="sr-only">{commentLabel}</span>
-              </>
-            ) : (
-              commentLabel
-            )}
-          </span>
-        )}
       </span>
     </Link>
+  );
+}
+
+/** The ticket's owner, as a small avatar; the name is in its tooltip. */
+function TicketOwner({ ownerId }: { ownerId: string }) {
+  const label = `Owner: ${personName(ownerId)}`;
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <FactoryAvatar small name={personName(ownerId)} colorKey={ownerId} />
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
+      <span className="sr-only">{label}</span>
+    </TooltipProvider>
   );
 }

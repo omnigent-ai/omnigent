@@ -9,6 +9,7 @@ import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
@@ -24,7 +25,12 @@ import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpd
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
-import { CardStatusProvider, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
+import {
+  agentTooltipNames,
+  CardStatusProvider,
+  TicketCardStatusLine,
+  useCardStatus,
+} from "./FactoryTicketCardStatus";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
@@ -9239,6 +9245,159 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   }
   await checkBetaGate();
 });
+
+// Names move into tooltips, so each must stay reachable on hover and for screen readers.
+it("draws the owner and linked agents as small avatars named in tooltips", async () => {
+  const roleId = "0123456789abcdef0123456789abcdef";
+  const agent = (session_id: string, name: string | null, identity_id: string | null = null) => ({
+    session_id,
+    name,
+    identity_id,
+    state: "idle",
+    last_update: null,
+    raised_ask: false,
+    can_respond: false,
+  });
+  const link = (session_id: string, name: string | null) => ({
+    session_id,
+    involvement: null,
+    name,
+    identity_id: null,
+  });
+  const allNames: Reply = [
+    200,
+    {
+      data: [
+        link("role", "Builder"),
+        link("named", "Claude Code"),
+        link("hidden", null),
+        link("later", "Reviewer"),
+        link("private", null),
+      ],
+      next_cursor: null,
+    },
+  ];
+  let releaseNames: (() => void) | undefined;
+  serve({
+    owned: true,
+    level: LEVEL_READ,
+    betaAvailable: true,
+    override: (method, path, _body, url) => {
+      if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/sessions`) {
+        if (url.searchParams.get("names") !== "true") return;
+        return new Promise((resolve) => {
+          releaseNames = () => resolve(allNames);
+        });
+      }
+      if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
+      const card_status = {
+        observed_at: Math.floor(Date.now() / 1000),
+        wait: null,
+        agents: [
+          agent("role", "Builder", roleId),
+          agent("named", "Claude Code"),
+          agent("hidden", null),
+        ],
+        agents_total: 5,
+        agents_total_capped: false,
+      };
+      const open = url.searchParams.get("stage_id") === "open";
+      const owned = ticket({ card_status, owner_id: "lee.park@example.com" });
+      return [200, { data: open ? [owned] : [], next_cursor: null }];
+    },
+  });
+  renderHome(true);
+  const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+  // The owner, not the requester, is the card's one person.
+  expect(card).toHaveAccessibleName(/Owner: Lee Park/);
+  expect(card).not.toHaveAccessibleName(/Requested by/);
+  expect(card).toHaveAccessibleName(/5 agents/);
+  expect(within(card).queryByText("Lee Park")).toBeNull();
+  expect(within(card).queryByText("5 agents")).toBeNull();
+  const chips = within(card).getByTestId("factory-card-agents");
+  expect(
+    within(chips)
+      .getAllByTestId("factory-avatar")
+      .map((chip) => chip.textContent),
+  ).toEqual(["B", "CC"]);
+  // A role's chip takes the role's color, as its avatar does everywhere else.
+  expect(within(chips).getByText("B")).toHaveStyle({ backgroundColor: userColor(roleId) });
+  expect(within(chips).getByText("CC")).toHaveStyle({ backgroundColor: userColor("Claude Code") });
+  const hover = async (target: HTMLElement, text: string) => {
+    fireEvent.pointerMove(target, { pointerType: "mouse" });
+    await waitFor(() =>
+      expect(screen.getAllByRole("tooltip").map((tooltip) => tooltip.textContent)).toContain(text),
+    );
+    fireEvent.pointerLeave(target, { pointerType: "mouse" });
+  };
+  expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+3");
+  // One tooltip names the whole group: the card's names at once, then every readable one.
+  const tooltips = () => screen.queryAllByRole("tooltip").map((tooltip) => tooltip.textContent);
+  expect(releaseNames).toBeUndefined();
+  fireEvent.pointerMove(chips, { pointerType: "mouse" });
+  await waitFor(() => expect(tooltips()).toContain("5 agentsBuilderClaude Code3 more"));
+  await waitFor(() => expect(releaseNames).toBeDefined());
+  await act(async () => releaseNames!());
+  await waitFor(() =>
+    expect(tooltips()).toContain("5 agentsBuilderClaude CodeReviewer2 more you can't open"),
+  );
+  fireEvent.pointerLeave(chips, { pointerType: "mouse" });
+  const people = within(card)
+    .getAllByTestId("factory-avatar")
+    .filter((avatar) => !chips.contains(avatar));
+  expect(people.map((avatar) => avatar.textContent)).toEqual(["LP"]);
+  await hover(people[0], "Owner: Lee Park");
+});
+
+// The card's names and a count stand until a current server names the rest; a loading or
+// failed read has no rows, and an older server's rows have no names. A current read decides
+// each session it lists, and the count covers only sessions neither one shows.
+it.each([
+  ["before the read lands or when it fails", undefined, ["Builder", "Tester"], 0, 2],
+  [
+    "from a current server",
+    [named("role", "Builder"), named("later", "Reviewer"), named("private", null)],
+    ["Builder", "Tester", "Reviewer"],
+    1,
+    0,
+  ],
+  [
+    "from an older server",
+    [
+      { session_id: "role", involvement: null },
+      { session_id: "later", involvement: null },
+    ],
+    ["Builder", "Tester"],
+    0,
+    2,
+  ],
+  [
+    "that renamed or hid a card's session",
+    [named("role", "Lead builder"), named("test", null), named("later", "Reviewer")],
+    ["Lead builder", "Reviewer"],
+    1,
+    1,
+  ],
+  [
+    "whose page misses the card's sessions",
+    [named("later", "Reviewer")],
+    ["Builder", "Tester", "Reviewer"],
+    0,
+    1,
+  ],
+] as const)("lists agent tooltip names %s", (_case, rows, names, closed, unread) => {
+  const known = [
+    { session_id: "role", name: "Builder" },
+    { session_id: "test", name: "Tester" },
+  ];
+  const result = agentTooltipNames(known, rows, 4);
+  expect(result.names.map((agent) => agent.name)).toEqual(names);
+  expect(result).toMatchObject({ closed, unread });
+});
+
+function named(session_id: string, name: string | null) {
+  return { session_id, involvement: null, name, identity_id: null };
+}
 
 describe("Rules contents", () => {
   const rows = [

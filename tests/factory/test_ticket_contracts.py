@@ -1671,6 +1671,6 @@ def test_card_agent_interpretation(
         archived=archived,
         background_work_running=background,
     )
-    agent = _agent(session.id, {session.id: session}, {session.id}, {}, None, now)
+    agent = _agent(session.id, {session.id: session}, {session.id}, {}, {}, None, now)
     assert agent["state"] == expected and agent["can_respond"] is respond
     assert agent["name"] == "Builder" and agent["last_update"] == now - 60
