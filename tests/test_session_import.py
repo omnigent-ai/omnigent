@@ -1012,6 +1012,109 @@ def test_load_claude_session_trims_at_real_two_mb_threshold(tmp_path: Path) -> N
     assert any("question after compaction marker" in text for text in texts)
 
 
+def _claude_message_texts(imported: LocalSessionImport) -> list[str]:
+    """Text of every imported message item, in order."""
+    return [
+        block["text"]
+        for item in imported.items
+        if item.type == "message"
+        for block in item.data.model_dump().get("content", [])
+        if isinstance(block, dict) and "text" in block
+    ]
+
+
+def _claude_cold_resume_texts(imported: LocalSessionImport, *, cwd: Path) -> list[str]:
+    """Message texts a cold resume writes into Claude's transcript from the imported items."""
+    from omnigent.harnesses.claude_native.main import (
+        _claude_transcript_records_from_session_items,
+    )
+
+    stored_items = [
+        {
+            "id": f"item_{index}",
+            "type": item.type,
+            "response_id": item.response_id,
+            **item.data.model_dump(mode="json", exclude_none=True),
+        }
+        for index, item in enumerate(imported.items)
+    ]
+    records = _claude_transcript_records_from_session_items(
+        stored_items,
+        session_id="conv_import",
+        external_session_id=imported.external_session_id,
+        cwd=cwd,
+        bridge_dir=cwd,
+    )
+    texts: list[str] = []
+    for record in records:
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            texts.extend(
+                block["text"]
+                for block in content
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            )
+    return texts
+
+
+def test_load_claude_session_full_history_keeps_every_turn_and_resumes_from_the_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``full_history`` keeps a large transcript whole and records its compaction.
+
+    The summary becomes a compaction item instead of a message, so a cold resume
+    starts from it, exactly as the default trimmed import would.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    _write_claude_transcript_with_compaction(tmp_path, session_id)
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "message",
+        "compaction",
+        "message",
+        "message",
+    ]
+    assert imported.items[2].data.model_dump()["summary"] == "summary of the conversation so far"
+    assert _claude_message_texts(imported) == [
+        "first question before compaction",
+        "early reply",
+        "follow-up after compaction",
+        "later reply",
+    ]
+    trimmed = load_claude_session(session_id, claude_home=tmp_path)
+    assert _claude_cold_resume_texts(imported, cwd=tmp_path) == _claude_cold_resume_texts(
+        trimmed, cwd=tmp_path
+    )
+    assert _claude_cold_resume_texts(imported, cwd=tmp_path) == [
+        "summary of the conversation so far",
+        "follow-up after compaction",
+        "later reply",
+    ]
+
+
+def test_load_claude_session_full_history_trims_to_the_last_compaction_above_the_item_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the import's item cap, a full-history import keeps its last compaction onward."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    _write_claude_transcript_with_compaction(tmp_path, session_id)
+    monkeypatch.setattr(local_import, "MAX_IMPORT_ITEMS", 4)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == ["compaction", "message", "message"]
+    assert _claude_message_texts(imported) == ["follow-up after compaction", "later reply"]
+
+
 def test_load_claude_session_titles_from_user_message_not_compaction_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

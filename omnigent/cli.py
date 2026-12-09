@@ -7528,6 +7528,12 @@ def _import_rejected_as_too_large(response: httpx.Response) -> bool:
     help="Don't bind the imported chat to this machine; use for transcripts copied "
     "from another machine.",
 )
+@click.option(
+    "--full-history",
+    is_flag=True,
+    help="Import a large Claude Code chat whole instead of from its last compaction. "
+    "Its compactions are kept, so a resume still starts from the latest summary.",
+)
 def import_session_command(
     harness: str,
     source_session_id: str | None,
@@ -7535,6 +7541,7 @@ def import_session_command(
     server: str | None,
     force: bool,
     no_host: bool,
+    full_history: bool,
 ) -> None:
     """Import chats from supported local coding harnesses.
 
@@ -7553,6 +7560,7 @@ def import_session_command(
       omnigent import --harness qwen --session <session-id>
       omnigent import --harness claude --last 10
       omnigent import --harness claude --session <session-id> --force
+      omnigent import --harness claude --session <session-id> --full-history
     """
     import httpx
 
@@ -7628,7 +7636,7 @@ def import_session_command(
         # Each target carries its own harness so an "all" batch can span them.
         current_source, sid = target
         try:
-            imported = load_local_session(current_source, sid)
+            imported = load_local_session(current_source, sid, full_history=full_history)
         except SessionImportNotFoundError as exc:
             return _SessionImportResult(sid, "load_error", message=str(exc), raw_exc=exc)
         except (OSError, TypeError, ValueError) as exc:

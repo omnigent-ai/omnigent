@@ -581,12 +581,51 @@ def _claude_import_item_data(item: ClaudeTranscriptItem) -> dict[str, object]:
     return data
 
 
+_CLAUDE_COMPACTION_FALLBACK_SUMMARY = (
+    "[Claude Code compaction — context was compacted in the terminal]"
+)
+
+
+def _claude_compaction_item(item: ClaudeTranscriptItem) -> NewConversationItem:
+    """Carry a compaction summary as a compaction item, as a live claude-native session does.
+
+    The summary is the item's compacted context, so a resumed import starts from it
+    instead of replaying the history it replaced.
+    """
+    content = item.data.get("content")
+    blocks = content if isinstance(content, list) else []
+    summary = "\n".join(
+        block["text"]
+        for block in blocks
+        if isinstance(block, dict) and isinstance(block.get("text"), str) and block["text"]
+    ).strip()
+    return NewConversationItem(
+        type="compaction",
+        response_id=item.response_id,
+        data=parse_item_data(
+            "compaction",
+            {
+                "summary": summary or _CLAUDE_COMPACTION_FALLBACK_SUMMARY,
+                # Placeholder; the import route anchors it to the item stored before it.
+                "last_item_id": "claude:compaction",
+                "token_count": 0,
+                "compacted_messages": [{"type": "message", **item.data}],
+            },
+        ),
+    )
+
+
 def load_claude_session(
     session_id: str,
     *,
     claude_home: Path | None = None,
+    full_history: bool = False,
 ) -> LocalSessionImport:
-    """Load one Claude Code parent session from its local JSONL transcript."""
+    """Load one Claude Code parent session from its local JSONL transcript.
+
+    With ``full_history``, nothing is trimmed and each compaction summary becomes a
+    compaction item, as Codex imports keep theirs.
+    """
     configured_home = os.environ.get("CLAUDE_CONFIG_DIR")
     home = claude_home or (Path(configured_home).expanduser() if configured_home else None)
     root = (home or Path.home() / ".claude") / "projects"
@@ -605,20 +644,24 @@ def load_claude_session(
         agent_name="claude-native-ui",
         legacy_agent_messages=True,
     )
-    # A large transcript has almost certainly compacted; import only what the
-    # agent would still see (from the last compaction boundary). See
+    # A large transcript has almost certainly compacted; by default import only what
+    # the agent would still see (from the last compaction boundary). See
     # docs/session-compaction.md.
     source_items: Sequence[ClaudeTranscriptItem] = parsed.items
-    if _exceeds_compaction_trim_size(transcript_path):
+    if not full_history and _exceeds_compaction_trim_size(transcript_path):
         source_items = _items_from_last_compaction(parsed.items)
-    items = tuple(
-        NewConversationItem(
+    items = [
+        _claude_compaction_item(item)
+        if full_history and item.is_compact_summary
+        else NewConversationItem(
             type=item.item_type,
             response_id=item.response_id,
             data=parse_item_data(item.item_type, _claude_import_item_data(item)),
         )
         for item in source_items
-    )
+    ]
+    if full_history:
+        items = _items_within_import_cap(items)
     if not items:
         raise SessionImportNotFoundError(
             f"Claude Code session {session_id!r} has no importable history"
@@ -627,7 +670,7 @@ def load_claude_session(
         source="claude",
         external_session_id=session_id,
         workspace=_claude_workspace(transcript_path),
-        items=items,
+        items=tuple(items),
         native_title=_claude_native_title(transcript_path),
     )
 
@@ -1053,7 +1096,7 @@ def _import_items_json_chars(items: Sequence[NewConversationItem]) -> int:
     return 2 + sum(sizes) + 2 * max(len(sizes) - 1, 0)
 
 
-def _codex_items_within_import_cap(
+def _items_within_import_cap(
     items: list[NewConversationItem],
 ) -> list[NewConversationItem]:
     """Trim an import too large to send whole to its last compaction onward.
@@ -1101,7 +1144,7 @@ def load_codex_session(
     items, workspace = _codex_items_from_records(
         chain(inherited, [] if first is None else [first], own_records)
     )
-    items = _codex_items_within_import_cap(items)
+    items = _items_within_import_cap(items)
     if not items:
         raise SessionImportNotFoundError(f"Codex session {session_id!r} has no importable history")
     return LocalSessionImport(
@@ -1913,10 +1956,15 @@ def load_opencode_session(session_id: str) -> LocalSessionImport:
     )
 
 
-def load_local_session(source: ImportSource, session_id: str) -> LocalSessionImport:
-    """Load one local session from the selected first-party harness."""
+def load_local_session(
+    source: ImportSource, session_id: str, *, full_history: bool = False
+) -> LocalSessionImport:
+    """Load one local session from the selected first-party harness.
+
+    ``full_history`` keeps a large Claude Code session whole; other harnesses ignore it.
+    """
     if source == "claude":
-        return load_claude_session(session_id)
+        return load_claude_session(session_id, full_history=full_history)
     if source == "codex":
         return load_codex_session(session_id)
     if source == "qwen":

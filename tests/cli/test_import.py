@@ -230,6 +230,37 @@ def test_import_command_sends_force_override(tmp_path: Path) -> None:
     assert "conv_replaced" in result.output
 
 
+@pytest.mark.parametrize("full_history", [False, True])
+@respx.mock
+def test_import_command_passes_full_history_to_the_loader(
+    tmp_path: Path, full_history: bool
+) -> None:
+    """``--full-history`` asks the loader for the untrimmed session; it's off by default."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def01234567b"
+    _write_claude_transcript(tmp_path, session_id, text="keep everything")
+    respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_whole", "status": "imported", "item_count": 1}
+        )
+    )
+    from omnigent.session_import import local as local_import
+
+    load = MagicMock(wraps=local_import.load_local_session)
+    flag = ["--full-history"] if full_history else []
+    with (
+        patch("omnigent.cli._resolve_attach_server", return_value=_BASE),
+        patch("omnigent.session_import.local.load_local_session", load),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--session", session_id, *flag],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    load.assert_called_once_with("claude", session_id, full_history=full_history)
+
+
 @respx.mock
 def test_import_command_binds_local_host_when_configured(tmp_path: Path) -> None:
     """A machine that is itself a host binds the imported session to it."""
@@ -649,7 +680,7 @@ def test_import_command_all_harnesses_spans_sources() -> None:
     def fake_across(*, limit: int) -> list[tuple[str, str]]:
         return [("codex", "x1"), ("claude", "c1")]
 
-    def fake_load(source: str, session_id: str) -> LocalSessionImport:
+    def fake_load(source: str, session_id: str, *, full_history: bool) -> LocalSessionImport:
         item = NewConversationItem(
             type="message",
             response_id="r1",
