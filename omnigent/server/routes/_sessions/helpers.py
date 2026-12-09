@@ -44,7 +44,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
-from omnigent.db.utils import generate_task_id
+from omnigent.db.utils import generate_task_id, is_transient_database_error
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import (
@@ -10688,6 +10688,28 @@ def _extract_user_text_from_event(body: SessionEventInput) -> str:
     return "\n".join(parts)
 
 
+def _policy_evaluation_error_reason(exc: BaseException) -> str:
+    """
+    Return the deny reason for input refused because its policy check raised.
+
+    The reason follows the ``[Denied by policy: `` sentinel prefix, so it does not
+    repeat it. It names only the exception class: the message may hold private details.
+
+    :param exc: The exception the policy evaluation raised.
+    :returns: A reason such as ``"the policy check could not run because of a
+        temporary database error; please try again in a moment (policy evaluation
+        error: OperationalError)."``
+    """
+    if is_transient_database_error(exc):
+        problem = "a temporary database error; please try again in a moment"
+    else:
+        problem = "a server error; please try again, or contact an administrator if it persists"
+    return (
+        f"the policy check could not run because of {problem} "
+        f"(policy evaluation error: {type(exc).__name__})."
+    )
+
+
 def _publish_policy_deny(session_id: str, reason: str) -> None:
     """
     Publish the ``[Denied by policy: ...]`` sentinel on the session stream.
@@ -13929,6 +13951,7 @@ __all__ = [
     "_persist_session_status_error_labels",
     "_persist_stored_session_bundle",
     "_pin_claude_permission_launch_args",
+    "_policy_evaluation_error_reason",
     "_policy_notice_from_ensure_response",
     "_poll_request_disconnect",
     "_presentation_labels_for_agent",

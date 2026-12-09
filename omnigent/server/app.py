@@ -42,6 +42,7 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.db.utils import is_transient_database_error
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -964,6 +965,13 @@ def _error_audit_extra(
         phase=phase,
         **attributes,
     )
+
+
+def _internal_error_message(exc: BaseException) -> str:
+    """Return the 500 message, with a retry hint for a temporary database error."""
+    if is_transient_database_error(exc):
+        return "A temporary database error occurred. Please try again in a moment."
+    return "An internal error occurred."
 
 
 def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[str, Any]:
@@ -4078,7 +4086,7 @@ def create_app(
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,
-                    "message": "An internal error occurred.",
+                    "message": _internal_error_message(exc),
                 },
             },
         )
@@ -4174,7 +4182,7 @@ def create_app(
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,
-                    "message": "An internal error occurred.",
+                    "message": _internal_error_message(exc),
                 },
             },
         )

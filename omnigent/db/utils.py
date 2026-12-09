@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, make_url
-from sqlalchemy.exc import DBAPIError, NoSuchModuleError
+from sqlalchemy.exc import DBAPIError, NoSuchModuleError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 if TYPE_CHECKING:
     from alembic.config import Config
@@ -717,8 +718,6 @@ def run_migrations_with_retry(
 
         engine_factory = sqlalchemy.create_engine
 
-    from sqlalchemy.exc import OperationalError
-
     for attempt in range(1, max_attempts + 1):
         engine = engine_factory(db_uri)
         try:
@@ -1351,6 +1350,41 @@ def _is_serialization_failure(exc: DBAPIError) -> bool:
     return (
         getattr(original, "sqlstate", None) == "40001"
         or getattr(original, "pgcode", None) == "40001"
+    )
+
+
+# MySQL: too many connections, user connection limit, cannot connect, server gone or lost.
+_TRANSIENT_MYSQL_ERROR_CODES = frozenset({1040, 1203, 2002, 2003, 2006, 2013})
+# SQLSTATE: connection exception class, too many connections, server shutting down or starting.
+_TRANSIENT_SQLSTATE_PREFIXES = ("08", "53300", "57P01", "57P02", "57P03")
+_SQLITE_BUSY = 5
+
+
+def is_transient_database_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` is a connection-level database failure that a retry may clear.
+
+    Covers a database that refused, dropped or could not accept the connection (for
+    example, its connection limit was reached), a busy SQLite database, and a local
+    pool that timed out waiting for a connection. Other driver errors, such as a
+    missing table or denied access, are not transient. Neither is a failed Postgres
+    connection attempt without a SQLSTATE: psycopg reports refused connections and
+    failed logins the same way.
+    """
+    if isinstance(exc, PoolTimeoutError):
+        return True
+    if not isinstance(exc, DBAPIError):
+        return False
+    if exc.connection_invalidated:
+        return True
+    original = exc.orig
+    args = getattr(original, "args", ())
+    mysql_code = args[0] if args and isinstance(args[0], int) else None
+    sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+    sqlite_code = getattr(original, "sqlite_errorcode", None)
+    return (
+        mysql_code in _TRANSIENT_MYSQL_ERROR_CODES
+        or (isinstance(sqlstate, str) and sqlstate.startswith(_TRANSIENT_SQLSTATE_PREFIXES))
+        or (isinstance(sqlite_code, int) and (sqlite_code & 0xFF) == _SQLITE_BUSY)
     )
 
 

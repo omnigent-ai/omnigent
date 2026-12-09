@@ -465,6 +465,7 @@ from omnigent.server.routes._sessions.helpers import (
     _persist_policy_deny_sentinel as _persist_policy_deny_sentinel,
     _persist_session_status_error_labels as _persist_session_status_error_labels,
     _persist_stored_session_bundle as _persist_stored_session_bundle,
+    _policy_evaluation_error_reason as _policy_evaluation_error_reason,
     _policy_notice_from_ensure_response as _policy_notice_from_ensure_response,
     _presentation_labels_for_agent_impl as _presentation_labels_for_agent_impl,
     _priced_cost_for_display as _priced_cost_for_display,
