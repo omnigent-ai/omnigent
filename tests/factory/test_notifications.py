@@ -36,6 +36,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.notifications import FactoryNotifications, TurnActor, turn_level
 from omnigent.factory.responder import (
     ASKER,
+    ASSIGNEE,
     LATEST,
     MENTIONED,
     MENTIONED_AWAY,
@@ -352,6 +353,16 @@ _CARD_TICKET = Ticket(
     updated_at=1_800_000_001,
 )
 _CARD_SESSION = "c" * 32
+# Each reason a comment turn can give, which the cards accept only as written.
+_CARD_REASONS = (
+    "They @mentioned you.",
+    "It follows up on the question you asked on this ticket.",
+    "It follows your latest comment on this ticket.",
+    "You're the ticket's assignee.",
+    "You're working on this ticket.",
+    "No agent on the ticket could take it, so it comes to you as the project's router.",
+    "The roles they @mentioned aren't running, so it comes to you as the project's router.",
+)
 _CARD_REPLY = (
     "Read the ticket with omnigent_factory__ticket_get, then reply on it with "
     "omnigent_factory__ticket_comment in plain words for them, and act on it if it asks "
@@ -386,7 +397,7 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
     [
         pytest.param(
             comment_turn(_CARD_TICKET, "reader@example.com", "Ship it today.", ASKER),
-            f"reader@example.com commented on ticket `{'b' * 32}`. {ASKER}\n\n"
+            f"reader@example.com commented on ticket `{'b' * 32}`. {_CARD_REASONS[1]}\n\n"
             + _card_fence(
                 "TICKET_COMMENT",
                 "Ticket comment from reader@example.com",
@@ -397,7 +408,7 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
         ),
         pytest.param(
             comment_turn(_CARD_TICKET, None, "Looks good", MENTIONED),
-            f"The project owner commented on ticket `{'b' * 32}`. {MENTIONED}\n\n"
+            f"The project owner commented on ticket `{'b' * 32}`. {_CARD_REASONS[0]}\n\n"
             + _card_fence(
                 "TICKET_COMMENT",
                 "Ticket comment from The project owner",
@@ -405,6 +416,11 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
             )
             + f"\n\nOnly you were asked to answer it. {_CARD_REPLY}",
             id="comment-owner",
+        ),
+        pytest.param(
+            "\n".join((MENTIONED, ASKER, LATEST, ASSIGNEE, WORKER, ROUTER, MENTIONED_AWAY)),
+            "\n".join(_CARD_REASONS),
+            id="comment-reasons",
         ),
         *(
             pytest.param(
