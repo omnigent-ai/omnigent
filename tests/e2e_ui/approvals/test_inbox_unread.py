@@ -1,14 +1,16 @@
-"""E2E: live agent replies appear in the Inbox as unread rows.
+"""E2E: a session with an unseen reply stays out of the Inbox and its badge.
 
-Verifies the tabs filter them, the selected tab persists across reloads, a
-long reply's hover card stays inside a short window and scrolls to its end, a
-reply typed into the row reaches the agent and its answer re-lights the row,
-and "Mark as read" and "Open session" both clear the row.
+The sidebar's unread dot is where a finished session's new output shows. The
+Inbox and its badge are kept for items that need the user: here an unread
+reply leaves both empty, while a pending approval beside it is listed and
+counted until it is answered.
 """
 
 from __future__ import annotations
 
+import contextlib
 import re
+import threading
 import time
 import uuid
 
@@ -16,22 +18,23 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
-from tests.e2e_ui.conftest import configure_mock_llm
-from tests.e2e_ui.sessions._sidebar_helpers import mark_other_sessions_read
-
-_UNREAD_ROW = '[data-testid="inbox-unread"]'
-_FIRST_REPLY = "Refactor finished: 3 files changed, all tests green."
-_FIRST_REPLY_END = "End of the refactor report."
-_FIRST_REPLY_FULL = "\n\n".join(
-    [
-        _FIRST_REPLY,
-        *(f"Step {n}: checked module {n} and its tests." for n in range(1, 31)),
-        _FIRST_REPLY_END,
-    ]
+from tests.e2e_ui.approvals.test_inbox_approval import (
+    _assert_allow,
+    _park_in_thread,
+    _pending_elicitations,
 )
-_SECOND_REPLY = "Follow-up done: added the missing migration."
-_ANSWER_TO_INBOX_REPLY = "Re-ran the suite: 214 passed."
+from tests.e2e_ui.conftest import configure_mock_llm
+from tests.e2e_ui.sessions._sidebar_helpers import (
+    mark_other_sessions_read,
+    sidebar_row,
+    unread_dot,
+)
+
+_REPLY = "Refactor finished: 3 files changed, all tests green."
 _TURN_TIMEOUT_MS = 60_000
+_ANY_BADGE = re.compile(r"inbox items? waiting")
+# Pause on each state the recording shows so it can be read.
+_HOLD_MS = 3_000
 
 
 def _send_user_message(base_url: str, session_id: str, text: str) -> None:
@@ -56,114 +59,109 @@ def _wait_for_next_second() -> None:
     time.sleep(1.1)
 
 
-def _assert_full_reply_card_fits_window(page: Page, row: Locator) -> None:
-    """Hover the cut preview and check the whole reply can be read inside the window.
-
-    :param page: Inbox page with ``row`` expanded.
-    :param row: Unread row whose latest reply is longer than its preview.
-    """
-    preview = row.locator('[data-slot="hover-card-trigger"]')
-    box = preview.bounding_box()
-    assert box is not None
-    viewport = page.viewport_size
-    assert viewport is not None
-    # Centre the preview so neither side has room for the card's 60vh cap.
-    page.set_viewport_size(
-        {"width": viewport["width"], "height": round(2 * box["y"] + box["height"])}
-    )
-    preview.hover()
-    card = page.locator('[data-slot="hover-card-content"]')
-    expect(card).to_contain_text(_FIRST_REPLY_END)
-    expect(card).to_be_in_viewport(ratio=1)
-    card.hover()
-    page.mouse.wheel(0, 10_000)
-    expect(card.get_by_text(_FIRST_REPLY_END)).to_be_in_viewport(ratio=1)
-    page.mouse.move(0, 0)
-    expect(card).to_be_hidden()
-    page.set_viewport_size(viewport)
+def _queue_reply(mock_llm_server_url: str) -> str:
+    """Script the agent's reply and return the marker that triggers it."""
+    marker = f"inbox-unread-{uuid.uuid4().hex[:8]}"
+    # Several copies so a title-generation call matching the prompt can't drain the queue.
+    configure_mock_llm(mock_llm_server_url, [{"text": _REPLY}] * 3, match=marker)
+    return marker
 
 
-def test_unseen_reply_surfaces_in_inbox_until_read(
+def _reply_lands_unread(page: Page, base_url: str, session_id: str, marker: str) -> Locator:
+    """Send a message from another client and wait for the sidebar's unread dot."""
+    _wait_for_next_second()
+    _send_user_message(base_url, session_id, f"Summarize the refactor. Marker: {marker}")
+    dot = unread_dot(sidebar_row(page, session_id))
+    expect(dot).to_be_visible(timeout=_TURN_TIMEOUT_MS)
+    return dot
+
+
+def test_unread_reply_stays_out_of_inbox_and_badge(
     pytestconfig: pytest.Config,
-    page: Page,
+    request: pytest.FixtureRequest,
     seeded_session: tuple[str, str],
     mock_llm_server_url: str,
 ) -> None:
-    """A reply that lands off-screen is listed as unread, filtered, and cleared."""
+    """A reply that lands off-screen lights the sidebar dot but not the Inbox."""
     base_url, session_id = seeded_session
-    first_marker = f"inbox-unread-{uuid.uuid4().hex[:8]}"
-    second_marker = f"inbox-unread-{uuid.uuid4().hex[:8]}"
-    reply_marker = f"inbox-unread-{uuid.uuid4().hex[:8]}"
-    # Several copies per marker so a title-generation call matching the same
-    # prompt can't drain the queue before the agent's turn.
-    configure_mock_llm(mock_llm_server_url, [{"text": _FIRST_REPLY_FULL}] * 3, match=first_marker)
-    configure_mock_llm(mock_llm_server_url, [{"text": _SECOND_REPLY}] * 3, match=second_marker)
-    configure_mock_llm(
-        mock_llm_server_url, [{"text": _ANSWER_TO_INBOX_REPLY}] * 3, match=reply_marker
-    )
-
+    marker = _queue_reply(mock_llm_server_url)
     # Each worker's tests share a server; only this session may count as unread.
     mark_other_sessions_read(pytestconfig, base_url, keep_id=session_id)
+
+    page: Page = request.getfixturevalue("page")
     page.goto(f"{base_url}/inbox")
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
 
-    _wait_for_next_second()
-    _send_user_message(base_url, session_id, f"Summarize the refactor. Marker: {first_marker}")
+    dot = _reply_lands_unread(page, base_url, session_id, marker)
+    page.wait_for_timeout(_HOLD_MS)
+    expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
+    expect(page.get_by_test_id("inbox-item")).to_have_count(0)
+    expect(page.get_by_text("Nothing waiting on you")).to_be_visible()
+    expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
 
-    row = page.locator(_UNREAD_ROW)
-    expect(row).to_be_visible(timeout=_TURN_TIMEOUT_MS)
-    expect(row).to_have_attribute("data-kind", "done")
-    expect(row).to_contain_text(_FIRST_REPLY, timeout=15_000)
-    expect(page.get_by_title("1 unread")).to_be_visible()
-
-    # It raised no approval, so "Awaiting response" leaves it out.
-    page.get_by_role("tab", name="Awaiting response").click()
-    expect(row).to_have_count(0)
-    expect(page.get_by_text("No approvals waiting")).to_be_visible()
     page.get_by_role("tab", name="Unread").click()
-    expect(row).to_be_visible()
-
-    row.locator("button[aria-expanded]").click()
-    expect(row).to_have_attribute("data-expanded", "true")
-    _assert_full_reply_card_fits_window(page, row)
-    row.get_by_role("button", name="Mark as read").click()
-    expect(row).to_have_count(0)
     expect(page.get_by_text("You’re all caught up")).to_be_visible()
+    expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
+    page.wait_for_timeout(_HOLD_MS)
 
-    # The tab choice and the read state both survive a reload.
+    # After a reload the session is still unread, and still not in the Inbox.
     page.reload()
     expect(page.get_by_role("tab", name="Unread")).to_have_attribute(
         "aria-selected", "true", timeout=30_000
     )
     expect(page.get_by_text("You’re all caught up")).to_be_visible(timeout=30_000)
-    expect(row).to_have_count(0)
+    expect(dot).to_be_visible(timeout=30_000)
+    expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
+    page.wait_for_timeout(_HOLD_MS)
 
-    # A new reply re-lights the row.
-    _wait_for_next_second()
-    _send_user_message(base_url, session_id, f"Add the migration too. Marker: {second_marker}")
-    expect(row).to_be_visible(timeout=_TURN_TIMEOUT_MS)
-    expect(row).to_contain_text(_SECOND_REPLY, timeout=15_000)
 
-    # Answering from the row runs a turn, and its answer re-lights the row.
-    row.locator("button[aria-expanded]").click()
-    inbox_reply = f"Re-run the suite. Marker: {reply_marker}"
-    row.get_by_role("textbox", name=re.compile(r"^Reply to ")).fill(inbox_reply)
-    row.get_by_role("button", name="Send").click()
-    expect(page.get_by_test_id("toast").filter(has_text="Reply sent to")).to_be_visible()
-    expect(row).to_contain_text(_ANSWER_TO_INBOX_REPLY, timeout=_TURN_TIMEOUT_MS)
+def test_pending_approval_counts_beside_an_unread_session(
+    pytestconfig: pytest.Config,
+    request: pytest.FixtureRequest,
+    seeded_session_pair: tuple[str, str, str],
+    mock_llm_server_url: str,
+) -> None:
+    """Only the approval is listed and counted; answering it empties the Inbox and badge."""
+    base_url, unread_id, approval_id = seeded_session_pair
+    marker = _queue_reply(mock_llm_server_url)
+    mark_other_sessions_read(pytestconfig, base_url, keep_id=unread_id)
 
-    # Opening the session is reading it.
-    row.get_by_role("link", name="Open session").click()
-    expect(page).to_have_url(re.compile(rf"/c/{re.escape(session_id)}"))
-    bubbles = page.locator('[data-testid="message-bubble"]')
-    expect(bubbles.filter(has_text=inbox_reply)).to_be_visible(timeout=30_000)
-    expect(
-        page.locator('[data-testid="message-bubble"][data-role="assistant"]').filter(
-            has_text=_ANSWER_TO_INBOX_REPLY
-        )
-    ).to_be_visible(timeout=30_000)
+    page: Page = request.getfixturevalue("page")
+    page.goto(f"{base_url}/inbox")
+    expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
+    dot = _reply_lands_unread(page, base_url, unread_id, marker)
+    expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
+    page.wait_for_timeout(_HOLD_MS)
 
-    page.locator('a[href="/inbox"]').first.click()
-    expect(page).to_have_url(re.compile(r"/inbox$"))
-    expect(page.get_by_text("You’re all caught up")).to_be_visible(timeout=30_000)
-    expect(row).to_have_count(0)
+    workers: list[threading.Thread] = []
+    try:
+        sink = _park_in_thread(base_url, approval_id, f"elicit_claude_{uuid.uuid4().hex}", workers)
+        card = page.locator('[data-testid="approval-card"][data-state="pending"]')
+        expect(card).to_be_visible(timeout=30_000)
+        expect(page.get_by_test_id("inbox-item")).to_have_count(1)
+        expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
+        expect(page.get_by_label("1 inbox item waiting")).to_be_visible()
+        page.get_by_role("tab", name="Awaiting response").click()
+        expect(card).to_be_visible()
+        page.wait_for_timeout(_HOLD_MS)
+
+        card.get_by_role("button", name="Approve", exact=True).click()
+        _assert_allow(sink, "inbox approval")
+        expect(page.get_by_test_id("inbox-item")).to_have_count(0, timeout=30_000)
+        expect(page.get_by_label(_ANY_BADGE)).to_have_count(0, timeout=30_000)
+        expect(page.get_by_text("No approvals waiting")).to_be_visible()
+        expect(dot).to_be_visible()
+        page.wait_for_timeout(_HOLD_MS)
+    finally:
+        for pending in _pending_elicitations(base_url, approval_id):
+            elicitation_id = pending.get("elicitation_id")
+            if not elicitation_id:
+                continue
+            with contextlib.suppress(Exception):
+                httpx.post(
+                    f"{base_url}/v1/sessions/{approval_id}/elicitations/{elicitation_id}/resolve",
+                    json={"action": "decline"},
+                    timeout=10.0,
+                )
+        for worker in workers:
+            worker.join(timeout=5)

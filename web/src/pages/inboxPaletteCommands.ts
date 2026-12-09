@@ -1,5 +1,5 @@
 // With quick_pick_palette on, ⌘K offers the Inbox's actions: its tabs as a setting, and each
-// visible card's open, mark-read and reply actions, run by the same handlers as the card's buttons.
+// visible card's open and mark-read actions, run by the same handlers as the card's buttons.
 
 import {
   CheckIcon,
@@ -7,28 +7,20 @@ import {
   FilterIcon,
   type LucideIcon,
   MessageSquareIcon,
-  MessageSquareReplyIcon,
 } from "lucide-react";
 import { useMemo, useRef } from "react";
 
 import type { InboxFilter } from "@/lib/inboxFilterPreferences";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { useQuickPickPaletteCommands } from "@/shell/screenCommands/useQuickPickPaletteCommands";
-import {
-  AVAILABLE,
-  type CommandAvailability,
-  type PaletteCommand,
-  unavailableBecause,
-} from "@/store/paletteCommands";
+import { AVAILABLE, type CommandAvailability, type PaletteCommand } from "@/store/paletteCommands";
 import { settingCommand } from "@/store/paletteSettings";
 
 import type { InboxEntry } from "./InboxPage";
 
 export const INBOX_FILTER_SETTING_LABEL = "Inbox filter";
-/** Why an unread card's actions wait, as its buttons do while a reply sends. */
-export const REPLY_SENDING_REASON = "Wait for the reply to send.";
 
-export type InboxCardActionKind = "open" | "mark-read" | "reply";
+export type InboxCardActionKind = "open" | "mark-read";
 
 export interface InboxCardAction {
   /** Stable for the action, its card, the session and the card's version, so a stale ⌘K row does nothing. */
@@ -41,32 +33,20 @@ export interface InboxCardAction {
   href?: string;
   /** The card it acts on. */
   entry: InboxEntry;
-  /** It focuses something on the page once ⌘K has closed. */
-  movesFocus?: boolean;
 }
 
 export interface InboxCardContext {
   /** The automation page exists, so a failure opens it rather than the list. */
   taskDetailsEnabled: boolean;
-  /** A reply to this session is on its way. */
-  replySending: (sessionId: string) => boolean;
-  /** The card shows its reply field: the viewer can edit the session and no answer is pending. */
-  canReply: (sessionId: string) => boolean;
 }
 
 const ICONS: Record<InboxCardActionKind, LucideIcon> = {
   open: ExternalLinkIcon,
   "mark-read": CheckIcon,
-  reply: MessageSquareReplyIcon,
 };
 
-function actionId(
-  kind: InboxCardActionKind,
-  entry: InboxEntry,
-  target: string,
-  version: number | null = null,
-): string {
-  return `inbox-${kind}:${JSON.stringify([entry.key, target, version])}`;
+function actionId(kind: InboxCardActionKind, entry: InboxEntry, target: string): string {
+  return `inbox-${kind}:${JSON.stringify([entry.key, target])}`;
 }
 
 /** The card's ⌘K actions, as its buttons offer them; suggestions offer none here. */
@@ -131,73 +111,23 @@ export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): 
         },
       ];
     }
-    case "unread": {
-      const sessionId = entry.item.row.id;
-      const title = conversationDisplayLabel(entry.item.row);
-      const availability = context.replySending(sessionId)
-        ? unavailableBecause(REPLY_SENDING_REASON)
-        : AVAILABLE;
-      const actions: InboxCardAction[] = [
-        {
-          // Versioned, so a row listed before newer output can't mark that output read.
-          id: actionId("open", entry, sessionId, entry.item.row.updated_at),
-          kind: "open",
-          label: `Open “${title}”`,
-          keywords: ["inbox", "unread", "session", title],
-          availability,
-          href: `/c/${sessionId}`,
-          entry,
-        },
-        {
-          id: actionId("mark-read", entry, sessionId, entry.item.row.updated_at),
-          kind: "mark-read",
-          label: `Mark “${title}” as read`,
-          keywords: ["inbox", "unread", "read", "seen", title],
-          availability,
-          entry,
-        },
-      ];
-      if (context.canReply(sessionId)) {
-        actions.push({
-          id: actionId("reply", entry, sessionId, entry.item.row.updated_at),
-          kind: "reply",
-          label: `Reply to “${title}”…`,
-          keywords: ["inbox", "unread", "reply", "message", "send", "answer", title],
-          availability,
-          entry,
-          movesFocus: true,
-        });
-      }
-      return actions;
-    }
   }
 }
 
 export interface InboxPaletteHandlers {
   chooseFilter: (filter: InboxFilter) => void;
   navigate: (href: string) => void;
-  /** The unread card's Mark as read, which also drops its toggle and reply state. */
-  markUnreadRead: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
   markAutomationRead: (runId: string) => void;
-  /** Expands the unread card and focuses its reply field. */
-  replyTo: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
 }
 
 /** Run `action` as the card's button does. */
 export function runInboxCardAction(action: InboxCardAction, handlers: InboxPaletteHandlers): void {
   const { entry } = action;
-  if (action.kind === "reply") {
-    if (entry.kind === "unread") handlers.replyTo(entry);
-    return;
-  }
   if (action.kind === "open") {
-    // Opening an unread session is reading it, as the card's Open session does.
-    if (entry.kind === "unread") handlers.markUnreadRead(entry);
     if (action.href) handlers.navigate(action.href);
     return;
   }
-  if (entry.kind === "unread") handlers.markUnreadRead(entry);
-  else if (entry.kind === "automation") handlers.markAutomationRead(entry.item.runId);
+  if (entry.kind === "automation") handlers.markAutomationRead(entry.item.runId);
 }
 
 export interface InboxPaletteState extends InboxCardContext {
@@ -236,7 +166,6 @@ export function inboxPaletteCommands(
       icon: action.entry.kind === "comment" ? MessageSquareIcon : ICONS[action.kind],
       keywords: [...action.keywords],
       availability: action.availability,
-      movesFocus: action.movesFocus,
       run: () => {
         // A row accepted after its card changed or left does nothing.
         const current = latestActions.current.find(({ id }) => id === action.id);
@@ -252,13 +181,7 @@ function inboxSignature(state: InboxPaletteState, actions: readonly InboxCardAct
   return JSON.stringify([
     state.filter,
     state.tabs,
-    actions.map(({ id, label, availability, href, movesFocus }) => [
-      id,
-      label,
-      availability,
-      href ?? "",
-      movesFocus === true,
-    ]),
+    actions.map(({ id, label, availability, href }) => [id, label, availability, href ?? ""]),
   ]);
 }
 
