@@ -20,6 +20,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 
 
 def _input(message="saved prompt", **kwargs):
@@ -471,6 +472,27 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
                     nodes.extend(node.get("Plans", []))
             elif "conversation_items.id >=" not in statement:
                 assert "Sort" not in plan and "TEMP B-TREE" not in plan, plan
+
+
+def test_flag_off_settlement_keeps_the_original_statement_budget(db_uri):
+    # Startup completion must not add per-session queries while delivery changes are off.
+    store = SqlAlchemyConversationStore(db_uri)
+    store.saved_message_delivery_enabled = lambda: False
+    conversation = store.create_conversation(labels={STARTUP_LABEL: "ready"})
+    submitted, queued = store.append(
+        conversation.id, [_input().model_copy(update={"status": "incomplete"}), _input()]
+    )
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        assert store.settle_pending_inputs(conversation.id, cancel=True) == [submitted.id]
+    data_statements = [
+        statement
+        for statement in statements
+        if statement.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ]
+    assert len(data_statements) == 5, data_statements
+    assert store.get_item(conversation.id, queued.id) is None
+    assert store.list_pending_inputs(conversation.id) == [submitted]
+    assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
 
 
 @pytest.mark.parametrize("operation", ["retry", "settle", "cancel"])
