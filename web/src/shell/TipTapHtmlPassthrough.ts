@@ -9,10 +9,10 @@
 // source in an attr, and serialises it back byte-for-byte. Rendering is
 // deliberately conservative — the raw HTML is never injected into the DOM
 // (a shared session could otherwise smuggle active content through a
-// workspace file). Instead:
-//   - `<summary>` blocks render their text as a dim disclosure line
-//   - everything else (comments, bare open/close wrapper tags) renders as a
-//     zero-height placeholder
+// workspace file). Instead the block renders only its visible text, one line
+// per HTML line break, with `<summary>` lines as a dim disclosure line. Blocks
+// with no visible text (comments, bare open/close wrapper tags) render as a
+// zero-height placeholder.
 //
 // One deliberate exception: blocks containing `<img` are NOT claimed — they
 // fall through to the default HTML parsing so images keep rendering through
@@ -24,8 +24,52 @@ import { Node, type MarkdownParseResult } from "@tiptap/core";
 /** Matches a block whose raw HTML includes an <img …> tag (any case). */
 const CONTAINS_IMG = /<img[\s>]/i;
 
-/** Extracts the inner text of the first <summary> element, if present. */
-const SUMMARY_TEXT = /<summary[^>]*>([^<]*)<\/summary>/i;
+/** Elements whose content a browser never shows as text. */
+const NON_TEXT_ELEMENTS = new Set(["SCRIPT", "STYLE"]);
+
+/** Elements a browser lays out on their own line. */
+const LINE_ELEMENTS = new Set([
+  ...["ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "CENTER", "DD", "DETAILS", "DIV", "DL", "DT"],
+  ...["FIGCAPTION", "FIGURE", "FOOTER", "H1", "H2", "H3", "H4", "H5", "H6", "HEADER", "HR"],
+  ...["LI", "OL", "P", "PRE", "SECTION", "SUMMARY", "TABLE", "TR", "UL"],
+]);
+
+interface VisibleLine {
+  text: string;
+  summary: boolean;
+}
+
+/** The text a browser would show for raw HTML, parsed in an inert document. */
+function visibleHtmlLines(raw: string): VisibleLine[] {
+  const lines: VisibleLine[] = [];
+  let pending = "";
+  let pendingIsSummary = false;
+  const endLine = () => {
+    const text = pending.replace(/\s+/g, " ").trim();
+    if (text) lines.push({ text, summary: pendingIsSummary });
+    pending = "";
+    pendingIsSummary = false;
+  };
+  const visit = (node: ChildNode, inSummary: boolean) => {
+    if (node instanceof Text) {
+      pending += node.data;
+      pendingIsSummary ||= inSummary;
+      return;
+    }
+    if (!(node instanceof Element) || NON_TEXT_ELEMENTS.has(node.tagName)) return;
+    const ownLine = LINE_ELEMENTS.has(node.tagName);
+    if (ownLine || node.tagName === "BR") endLine();
+    if (node.tagName === "TD" || node.tagName === "TH") pending += " ";
+    const childrenInSummary = inSummary || node.tagName === "SUMMARY";
+    node.childNodes.forEach((child) => visit(child, childrenInSummary));
+    if (ownLine) endLine();
+  };
+  new DOMParser()
+    .parseFromString(raw, "text/html")
+    .body.childNodes.forEach((child) => visit(child, false));
+  endLine();
+  return lines;
+}
 
 export const HtmlPassthrough = Node.create({
   name: "htmlPassthrough",
@@ -49,17 +93,20 @@ export const HtmlPassthrough = Node.create({
   },
 
   renderHTML({ node }) {
-    const raw: string = node.attrs.raw ?? "";
-    const summary = SUMMARY_TEXT.exec(raw);
-    if (summary) {
-      return [
-        "div",
-        { "data-html-passthrough": "summary", class: "md-html-passthrough-summary" },
-        // Text only — the raw HTML itself is never injected.
-        `▸ ${summary[1].trim()}`,
-      ];
+    const lines = visibleHtmlLines(node.attrs.raw ?? "");
+    if (lines.length === 0) {
+      return ["div", { "data-html-passthrough": "hidden", class: "md-html-passthrough-hidden" }];
     }
-    return ["div", { "data-html-passthrough": "hidden", class: "md-html-passthrough-hidden" }];
+    return [
+      "div",
+      { "data-html-passthrough": "text", class: "md-html-passthrough-text" },
+      // Text only — the raw HTML itself is never injected.
+      ...lines.map((line) =>
+        line.summary
+          ? ["div", { class: "md-html-passthrough-summary" }, `▸ ${line.text}`]
+          : ["div", {}, line.text],
+      ),
+    ];
   },
 
   parseMarkdown: (token, helpers) => {
