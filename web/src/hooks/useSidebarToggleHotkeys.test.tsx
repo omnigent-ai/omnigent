@@ -7,6 +7,8 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { RUN_IN_BACKGROUND_KEY_OWNER } from "@/components/chat/runInBackground";
+
 import { useSidebarToggleHotkeys } from "./useSidebarToggleHotkeys";
 
 /** Dispatch a keydown that reaches window from body (default: Ctrl+Alt+[). */
@@ -246,10 +248,19 @@ describe("useSidebarToggleHotkeys in the desktop app", () => {
     expect(onToggleRight).toHaveBeenCalledTimes(1);
   });
 
-  it("leaves Ctrl+B to a terminal off macOS, where tmux uses it", () => {
+  it.each([
+    [
+      "a terminal off macOS, where tmux uses it",
+      (owner: HTMLElement) => (owner.className = "xterm"),
+    ],
+    [
+      "a composer that runs a task in the background with it",
+      (owner: HTMLElement) => owner.setAttribute(RUN_IN_BACKGROUND_KEY_OWNER, ""),
+    ],
+  ])("leaves Ctrl+B to %s", (_owner, markOwner) => {
     const { onToggleLeft, onToggleRight } = setupNative(false);
     const terminal = document.createElement("div");
-    terminal.className = "xterm";
+    markOwner(terminal);
     const input = document.createElement("textarea");
     terminal.append(input);
     document.body.append(terminal);

@@ -13,6 +13,7 @@
 
 import { useEffect, useRef } from "react";
 
+import { RUN_IN_BACKGROUND_KEY_OWNER } from "@/components/chat/runInBackground";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { isNativeShell } from "@/lib/nativeBridge";
 import { matchesShortcut } from "@/lib/shortcuts/registry";
@@ -46,8 +47,9 @@ export function sidebarToggleSide(
   if (native) {
     if (side === "right") return side;
     if (focused?.closest(RICH_TEXT_SELECTOR)) return null;
-    // Ctrl+B is the tmux prefix in a terminal off macOS.
-    if (!isMac && focused?.closest(".xterm")) return null;
+    // Ctrl+B is the tmux prefix in a terminal off macOS, and runs a task in the background
+    // from a composer that claims it.
+    if (!isMac && focused?.closest(`.xterm, [${RUN_IN_BACKGROUND_KEY_OWNER}]`)) return null;
     return side;
   }
   // Monaco folds with ⌘⌥[ / ⌘⌥] on macOS (Ctrl+Shift elsewhere).

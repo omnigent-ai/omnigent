@@ -312,6 +312,7 @@ class NativeControls:
     handle_claude_native_permission_mode_change: Callable[
         [str, str | None], Coroutine[Any, Any, Response]
     ]
+    handle_claude_native_run_in_background: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_compact: Callable[[str], Coroutine[Any, Any, Response]]
     handle_codex_native_approval_mode_change: Callable[[str, str], Coroutine[Any, Any, Response]]
@@ -1242,6 +1243,37 @@ def build_native_controls(
         except (RuntimeError, ValueError):
             # Nothing to recover: the pane overlay closes on the next inject.
             return Response(status_code=204)
+        return Response(status_code=200)
+
+    async def _handle_claude_native_run_in_background(conv_id: str) -> Response:
+        """
+        Move a claude-native session's running tasks to the background from Chat.
+
+        Sends Claude Code's own Ctrl+B to the pane, as the terminal view does.
+        A pane with nothing running ignores the key, so it needs no guard.
+        """
+        from omnigent.harnesses.claude_native.bridge import (
+            bridge_dir_for_bridge_id,
+            inject_run_in_background,
+        )
+
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        try:
+            await asyncio.to_thread(inject_run_in_background, bridge_dir, timeout_s=1.0)
+        except (RuntimeError, OSError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_run_in_background_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="claude-native run in background"
+                    ),
+                },
+            )
         return Response(status_code=200)
 
     async def _prepare_claude_native_pane_for_injection(
@@ -2648,6 +2680,7 @@ def build_native_controls(
         handle_claude_native_effort_change=_handle_claude_native_effort_change,
         handle_claude_native_model_change=_handle_claude_native_model_change,
         handle_claude_native_permission_mode_change=_handle_claude_native_permission_mode_change,
+        handle_claude_native_run_in_background=_handle_claude_native_run_in_background,
         handle_claude_sdk_clear=_handle_claude_sdk_clear,
         handle_claude_sdk_compact=_handle_claude_sdk_compact,
         handle_codex_native_approval_mode_change=_handle_codex_native_approval_mode_change,

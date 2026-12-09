@@ -2049,6 +2049,14 @@ export function interrupt(sessionId: string, responseId?: string): Promise<PostE
 }
 
 /**
+ * Move a running Claude Code native task (such as a shell command) to the background, as
+ * Ctrl+B does in its terminal. The turn continues while the task keeps running.
+ */
+export function runInBackground(sessionId: string): Promise<PostEventResponse> {
+  return postEvent(sessionId, { type: "run_in_background", data: {} });
+}
+
+/**
  * Terminate a live session without deleting its conversation. The
  * transcript stays viewable; only the running process is stopped.
  * Owner-only server-side. For claude-native sessions the bound runner
