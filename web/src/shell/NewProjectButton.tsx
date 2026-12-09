@@ -228,6 +228,7 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runOnPicked = useRef(false);
   const [sourceMode, setSourceMode] = useState<ProjectSource>("folder");
   const [workspace, setWorkspace] = useState<WorkspaceSelection | null>(null);
+  const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false);
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
         projectName: string;
@@ -301,6 +302,10 @@ export const NewProjectButton = memo(function NewProjectButton({
   const folderCreationDisabled = isPending || (!hostsLoading && hostTarget === null);
 
   useEffect(() => {
+    if (open && workingDirectoryRequired) setWorkingDirectoryOpen(true);
+  }, [open, workingDirectoryRequired]);
+
+  useEffect(() => {
     if (open && runOn === null && hostId !== null) {
       setRunOn(hostId);
     }
@@ -315,6 +320,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
+    setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
     setCreateWorkspaceFolder(false);
@@ -536,6 +542,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
+    setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
     setCreateWorkspaceFolder(false);
@@ -860,7 +867,7 @@ export const NewProjectButton = memo(function NewProjectButton({
             </div>
           )}
           {folderMode && (
-            <Collapsible>
+            <Collapsible open={workingDirectoryOpen} onOpenChange={setWorkingDirectoryOpen}>
               <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-1 rounded-sm text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
                 <span className="font-medium text-ui">
                   Working directory{" "}
