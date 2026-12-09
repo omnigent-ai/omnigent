@@ -16,6 +16,16 @@ vi.mock("@/lib/sandboxProfilesApi", async (importOriginal) => ({
   fetchSandboxProfiles: vi.fn(),
 }));
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
+import type * as VoicePreferencesModule from "@/lib/voicePreferences";
+
+vi.mock("@/lib/voicePreferences", async (importOriginal) => {
+  const voice = await importOriginal<typeof VoicePreferencesModule>();
+  return {
+    ...voice,
+    useVoiceInputReady: () => true,
+    useVoicePreferences: () => voice.DEFAULT_VOICE_PREFERENCES,
+  };
+});
 
 vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
   ...(await importOriginal<typeof SandboxModelOptionsModule>()),
