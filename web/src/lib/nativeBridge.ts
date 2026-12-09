@@ -306,6 +306,13 @@ interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
       sourceIsArcaHost?: boolean;
     },
   ) => Promise<BrowserNavigationResult>;
+  /** Step a browser view's own page history; resolves where it can step next. */
+  browserGoBack?: (conversationId: string) => Promise<BrowserPageStepResult>;
+  browserGoForward?: (conversationId: string) => Promise<BrowserPageStepResult>;
+  /** Subscribe to a browser view's back/forward state as its page navigates. */
+  onBrowserNavState?: (
+    callback: (state: { conversationId: string } & BrowserPageNavState) => void,
+  ) => () => void;
   /**
    * Hide/show the active embedded browser view while a DOM overlay is open.
    * The native view paints above the renderer, so this is how overlays
@@ -951,6 +958,49 @@ export function floatingComposerBridge(): FloatingComposerBridge | undefined {
  */
 export function supportsBrowser(): boolean {
   return typeof electronApi()?.browserOpenOrNavigate === "function";
+}
+
+/** Whether a browser view's page can step back or forward in its own history. */
+export interface BrowserPageNavState {
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+/** What a page history step resolves: whether it went, and where it can step next. */
+export interface BrowserPageStepResult {
+  ok: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+}
+
+/**
+ * Whether the shell can step a browser page's own history from outside its pane and say
+ * where it can step: both step calls and the back/forward events. False on older shells.
+ */
+export function supportsBrowserPageSteps(): boolean {
+  const electron = electronApi();
+  return (
+    supportsBrowser() &&
+    typeof electron?.browserGoBack === "function" &&
+    typeof electron.browserGoForward === "function" &&
+    typeof electron.onBrowserNavState === "function"
+  );
+}
+
+/** Step `viewId`'s page back or forward; null where the shell can't or the call failed. */
+export async function stepBrowserPage(
+  viewId: string,
+  direction: "back" | "forward",
+): Promise<BrowserPageStepResult | null> {
+  if (!supportsBrowserPageSteps()) return null;
+  const electron = electronApi();
+  const step = direction === "back" ? electron?.browserGoBack : electron?.browserGoForward;
+  try {
+    return (await step?.(viewId)) ?? null;
+  } catch (err) {
+    console.warn("[nativeBridge] browser page step failed:", err);
+    return null;
+  }
 }
 
 /** Subscribe to recent-session key events forwarded from an embedded Browser page. */

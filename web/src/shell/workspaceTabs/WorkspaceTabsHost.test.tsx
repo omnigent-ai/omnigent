@@ -8,6 +8,11 @@ import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as HotkeysModule from "@/lib/hotkeys";
 import type * as IdentityModule from "@/lib/identity";
 import type { TerminalInfo } from "@/lib/terminals";
+import {
+  publishBrowserPageHistory,
+  resetBrowserPageHistoryForTests,
+} from "@/lib/browserPageHistory";
+import { browserViewId } from "@/lib/browserTabs";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
 import { WorkspaceTabsHost, type WorkspaceTabsHostProps } from "./WorkspaceTabsHost";
@@ -220,6 +225,78 @@ describe("WorkspaceTabsHost", () => {
     expect(
       registeredPaletteCommands().some((row) => row.id === "workspace:conv_host:history:back"),
     ).toBe(true);
+  });
+
+  describe("Back and Forward on a browser tab", () => {
+    /** Files, then a browser tab, so the workspace's Back lands on Files. */
+    async function onBrowserTab() {
+      const { store } = workspaceTabsSession("conv_host");
+      await act(() => store.open({ place: { kind: "files" } }, { opener: "user" }));
+      await act(() =>
+        store.open(
+          { place: { kind: "web", url: "https://example.com/two" } },
+          { opener: "user", disposition: "new" },
+        ),
+      );
+      const tab = store.selectedTab()!;
+      if (tab.binding?.kind !== "browser-view") throw new Error("no browser tab");
+      return { store, viewId: browserViewId("conv_host", tab.binding.viewKey) };
+    }
+    function shell(overrides: Record<string, unknown> = {}) {
+      const bridge = {
+        kind: "electron",
+        browserOpenOrNavigate: vi.fn(),
+        browserGoBack: vi
+          .fn()
+          .mockResolvedValue({ ok: true, canGoBack: false, canGoForward: true }),
+        browserGoForward: vi.fn().mockResolvedValue({ ok: true }),
+        onBrowserNavState: () => () => {},
+        ...overrides,
+      };
+      (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop = bridge;
+      return bridge;
+    }
+    const backLabel = () =>
+      captured.panel?.historyCommands?.find((command) => command.direction === "back")?.menuLabel;
+    afterEach(() => resetBrowserPageHistoryForTests());
+
+    it("step the page while it can go that way, then the workspace", async () => {
+      const bridge = shell();
+      const { store, viewId } = await onBrowserTab();
+      publishBrowserPageHistory(viewId, { canGoBack: true, canGoForward: false });
+      const { onReveal } = host();
+      expect(backLabel()).toBe("Back to the previous page");
+
+      await act(async () => captured.panel!.onHistoryGo!("back"));
+      expect(bridge.browserGoBack).toHaveBeenCalledWith(viewId);
+      expect(onReveal).toHaveBeenCalled();
+      expect(store.selectedTab()?.place.kind).toBe("web");
+      // At the page's first entry, Back is the workspace's again.
+      await vi.waitFor(() => expect(backLabel()).toBe("Back to Files"));
+      await act(async () => captured.panel!.onHistoryGo!("back"));
+      await vi.waitFor(() => expect(store.selectedTab()?.place.kind).toBe("files"));
+      expect(bridge.browserGoBack).toHaveBeenCalledTimes(1);
+    });
+
+    it("step the workspace on an older shell, whatever the page reported", async () => {
+      const bridge = shell({ onBrowserNavState: undefined });
+      const { store, viewId } = await onBrowserTab();
+      publishBrowserPageHistory(viewId, { canGoBack: true, canGoForward: true });
+      host();
+      expect(backLabel()).toBe("Back to Files");
+      await act(async () => captured.panel!.onHistoryGo!("back"));
+      await vi.waitFor(() => expect(store.selectedTab()?.place.kind).toBe("files"));
+      expect(bridge.browserGoBack).not.toHaveBeenCalled();
+    });
+
+    it("step the workspace from a page that hasn't said where it can go", async () => {
+      const bridge = shell();
+      const { store } = await onBrowserTab();
+      host();
+      await act(async () => captured.panel!.onHistoryGo!("back"));
+      await vi.waitFor(() => expect(store.selectedTab()?.place.kind).toBe("files"));
+      expect(bridge.browserGoBack).not.toHaveBeenCalled();
+    });
   });
 
   describe("a focused browser page's app chords", () => {

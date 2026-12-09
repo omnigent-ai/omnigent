@@ -53,12 +53,14 @@ import {
   CHROME_COOKIE_ALL_SITES_SCOPE,
   getDesktopFeatures,
   supportsBrowser,
+  supportsBrowserPageSteps,
   supportsDesktopCommands,
   type BrowserHostOptions,
   type ChromeCookieImportResult,
   type ChromeCookiePreviewResult,
 } from "@/lib/nativeBridge";
 import { readSavedBrowserPage } from "@/lib/browserTabPages";
+import { forgetBrowserPageHistory, publishBrowserPageHistory } from "@/lib/browserPageHistory";
 import { browserViewOwnerId } from "@/lib/browserTabs";
 import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
 import { resolveIdentity, subscribeIdentity } from "@/lib/identity";
@@ -234,6 +236,11 @@ export interface BrowserPaneProps {
   /** Take keyboard focus once, in the address bar or the page, then call `onFocused`. */
   focus?: "address" | "page" | null;
   onFocused?: () => void;
+  /**
+   * Back and Forward around the pane step this page's own history, so it shows no ‹ › of
+   * its own. Only on a shell that can step a page from outside it; elsewhere it keeps them.
+   */
+  historyOutside?: boolean;
 }
 
 /**
@@ -247,6 +254,7 @@ export function BrowserPane({
   active = true,
   focus = null,
   onFocused,
+  historyOutside = false,
 }: BrowserPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
@@ -279,12 +287,25 @@ export function BrowserPane({
   );
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
+  // What the shell said about the page's history, for the arrows here and around the pane.
+  const reportNavState = useCallback(
+    (back: boolean, forward: boolean) => {
+      setCanGoBack(back);
+      setCanGoForward(forward);
+      publishBrowserPageHistory(conversationId, { canGoBack: back, canGoForward: forward });
+    },
+    [conversationId],
+  );
+  // A pane that unmounts or shows another view stops vouching for this one's history.
+  useEffect(() => () => forgetBrowserPageHistory(conversationId), [conversationId]);
   // Design-mode toggle: on, the main process injects the in-page picker; submit
   // routing lives in AppShell. This flag only drives the button + enable/disable IPC.
   const [designMode, setDesignMode] = useState(false);
   const designModeRef = useRef(false);
   // The design tools replace design mode, unless the shell predates them or they can't load.
   const hasDesignTools = useHasDesktopDesignTools();
+  // The arrows around the pane step this page only where the shell can do it from there.
+  const pageArrowsOutside = historyOutside && supportsBrowserPageSteps();
   // "Import cookies from Chrome" needs BOTH an optional bridge method (older
   // shells predate it) and the shell's desktop feature flag (macOS only).
   const [cookieImportSupported, setCookieImportSupported] = useState(false);
@@ -349,7 +370,10 @@ export function BrowserPane({
       const url = fresh ? r.url : undefined;
       if (url) setPageUrl(url);
       if (!urlEditingRef.current && url) setCurrentUrl(url);
-      if (fresh) {
+      // Older shells' probes say only that the view exists, which reports no history.
+      if (fresh && typeof r.canGoBack === "boolean" && typeof r.canGoForward === "boolean") {
+        reportNavState(r.canGoBack, r.canGoForward);
+      } else if (fresh) {
         setCanGoBack(!!r.canGoBack);
         setCanGoForward(!!r.canGoForward);
       }
@@ -367,6 +391,7 @@ export function BrowserPane({
       setPageUrl("");
       setCanGoBack(false);
       setCanGoForward(false);
+      forgetBrowserPageHistory(conversationId);
     });
     return () => {
       cancelled = true;
@@ -374,7 +399,7 @@ export function BrowserPane({
       unsubCreated?.();
       unsubClosed?.();
     };
-  }, [conversationId, browserSupported]);
+  }, [conversationId, browserSupported, reportNavState]);
 
   // Live-track the real URL + back/forward via did-navigate listeners (redirects,
   // link clicks, agent nav all keep the bar honest), but never stomp the input
@@ -392,14 +417,13 @@ export function BrowserPane({
     });
     const unsubNav = bridge.onBrowserNavState?.((payload) => {
       if (payload.conversationId !== conversationId) return;
-      setCanGoBack(payload.canGoBack);
-      setCanGoForward(payload.canGoForward);
+      reportNavState(payload.canGoBack, payload.canGoForward);
     });
     return () => {
       unsubUrl?.();
       unsubNav?.();
     };
-  }, [conversationId, browserSupported]);
+  }, [conversationId, browserSupported, reportNavState]);
 
   // ── Toolbar handlers ─────────────────────────────────────────────────────
 
@@ -443,22 +467,16 @@ export function BrowserPane({
   const handleBack = useCallback(() => {
     const bridge = getBridge();
     void bridge?.browserGoBack?.(conversationId).then((r) => {
-      if (r?.ok) {
-        setCanGoBack(!!r.canGoBack);
-        setCanGoForward(!!r.canGoForward);
-      }
+      if (r?.ok) reportNavState(!!r.canGoBack, !!r.canGoForward);
     });
-  }, [conversationId]);
+  }, [conversationId, reportNavState]);
 
   const handleForward = useCallback(() => {
     const bridge = getBridge();
     void bridge?.browserGoForward?.(conversationId).then((r) => {
-      if (r?.ok) {
-        setCanGoBack(!!r.canGoBack);
-        setCanGoForward(!!r.canGoForward);
-      }
+      if (r?.ok) reportNavState(!!r.canGoBack, !!r.canGoForward);
     });
-  }, [conversationId]);
+  }, [conversationId, reportNavState]);
 
   const handleReload = useCallback(() => {
     if (!hasView) {
@@ -795,26 +813,30 @@ export function BrowserPane({
         ref={toolbarRef}
         className="flex shrink-0 items-center gap-1 border-border border-b bg-card px-2 py-1.5"
       >
-        <button
-          type="button"
-          onClick={handleBack}
-          disabled={!canGoBack}
-          aria-label="Go back"
-          title={chord("Back", [MOD_KEY, "["])}
-          className="flex size-6 items-center justify-center rounded text-foreground hover:bg-muted disabled:pointer-events-none disabled:opacity-40"
-        >
-          <ChevronLeftIcon className="size-4" />
-        </button>
-        <button
-          type="button"
-          onClick={handleForward}
-          disabled={!canGoForward}
-          aria-label="Go forward"
-          title={chord("Forward", [MOD_KEY, "]"])}
-          className="flex size-6 items-center justify-center rounded text-foreground hover:bg-muted disabled:pointer-events-none disabled:opacity-40"
-        >
-          <ChevronRightIcon className="size-4" />
-        </button>
+        {!pageArrowsOutside && (
+          <>
+            <button
+              type="button"
+              onClick={handleBack}
+              disabled={!canGoBack}
+              aria-label="Go back"
+              title={chord("Back", [MOD_KEY, "["])}
+              className="flex size-6 items-center justify-center rounded text-foreground hover:bg-muted disabled:pointer-events-none disabled:opacity-40"
+            >
+              <ChevronLeftIcon className="size-4" />
+            </button>
+            <button
+              type="button"
+              onClick={handleForward}
+              disabled={!canGoForward}
+              aria-label="Go forward"
+              title={chord("Forward", [MOD_KEY, "]"])}
+              className="flex size-6 items-center justify-center rounded text-foreground hover:bg-muted disabled:pointer-events-none disabled:opacity-40"
+            >
+              <ChevronRightIcon className="size-4" />
+            </button>
+          </>
+        )}
         <button
           type="button"
           onClick={handleReload}

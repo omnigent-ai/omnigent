@@ -12,6 +12,7 @@ import type * as NativeBridge from "@/lib/nativeBridge";
 import type * as Identity from "@/lib/identity";
 import { resolveIdentity } from "@/lib/identity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readBrowserPageHistory, resetBrowserPageHistoryForTests } from "@/lib/browserPageHistory";
 import { resetBrowserViewAttachmentForTests } from "@/lib/browserViewAttachment";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
@@ -125,6 +126,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   resetBrowserViewAttachmentForTests();
+  resetBrowserPageHistoryForTests();
   resetDesktopCommandsForTests();
   desktop.enabled = false;
   vi.clearAllMocks();
@@ -650,7 +652,11 @@ describe("BrowserPane toolbar navigation + URL bar", () => {
 
   /** Render the pane, activate a view (so toolbar buttons enable), and return
    *  the bridge + handles to the captured event callbacks. */
-  async function renderActive(conversationId: string, overrides: Record<string, unknown> = {}) {
+  async function renderActive(
+    conversationId: string,
+    overrides: Record<string, unknown> = {},
+    paneProps: { historyOutside?: boolean } = {},
+  ) {
     let fireCreated: ((p: { conversationId: string }) => void) | undefined;
     let fireUrl: ((p: { conversationId: string; url: string }) => void) | undefined;
     let fireNav:
@@ -675,12 +681,86 @@ describe("BrowserPane toolbar navigation + URL bar", () => {
       ),
       ...overrides,
     });
-    render(<BrowserPane conversationId={conversationId} />);
+    render(<BrowserPane conversationId={conversationId} {...paneProps} />);
     await screen.findByRole("textbox", { name: /address bar/i });
     fireCreated?.({ conversationId });
     await waitFor(() => expect(screen.getByRole("button", { name: /reload/i })).not.toBeDisabled());
     return { bridge, fireUrl: () => fireUrl, fireNav: () => fireNav };
   }
+
+  it("leaves its ‹ › to the arrows around it on a shell that steps pages from there", async () => {
+    const { fireNav } = await renderActive(
+      "browser-tab:conv_outside:one",
+      { kind: "electron" },
+      { historyOutside: true },
+    );
+    expect(screen.queryByRole("button", { name: "Go back" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Go forward" })).toBeNull();
+    expect(screen.getByRole("button", { name: /reload/i })).toBeInTheDocument();
+    // The arrows around it read what the shell says about the page.
+    act(() =>
+      fireNav()?.({
+        conversationId: "browser-tab:conv_outside:one",
+        canGoBack: true,
+        canGoForward: false,
+      }),
+    );
+    expect(readBrowserPageHistory("browser-tab:conv_outside:one")).toEqual({
+      canGoBack: true,
+      canGoForward: false,
+    });
+  });
+
+  it("keeps its ‹ › on a shell that can't step pages from outside it", async () => {
+    // An older shell: the browser, but no back/forward events.
+    await renderActive(
+      "browser-tab:conv_older:one",
+      { kind: "electron", onBrowserNavState: undefined },
+      { historyOutside: true },
+    );
+    expect(screen.getByRole("button", { name: "Go back" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Go forward" })).toBeInTheDocument();
+  });
+
+  it("keeps its ‹ › where nothing around it steps the page", async () => {
+    await renderActive("browser-tab:conv_classic:one", { kind: "electron" });
+    expect(screen.getByRole("button", { name: "Go back" })).toBeInTheDocument();
+  });
+
+  it("reports no page history from an older shell's probe that only says the view exists", async () => {
+    installBridge({
+      kind: "electron",
+      browserHasView: vi.fn().mockResolvedValue({ exists: true, url: "https://example.com/" }),
+    });
+    render(<BrowserPane conversationId="browser-tab:conv_probe:one" historyOutside />);
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com/",
+      ),
+    );
+    expect(readBrowserPageHistory("browser-tab:conv_probe:one")).toBeUndefined();
+  });
+
+  it("forgets the page's history once its view closes", async () => {
+    let fireClosed: ((p: { conversationId: string }) => void) | undefined;
+    const { fireNav } = await renderActive("browser-tab:conv_closed:one", {
+      kind: "electron",
+      onBrowserViewClosed: vi.fn((cb: (p: { conversationId: string }) => void) => {
+        fireClosed = cb;
+        return () => {};
+      }),
+    });
+    act(() =>
+      fireNav()?.({
+        conversationId: "browser-tab:conv_closed:one",
+        canGoBack: true,
+        canGoForward: true,
+      }),
+    );
+    expect(readBrowserPageHistory("browser-tab:conv_closed:one")).toBeDefined();
+    act(() => fireClosed?.({ conversationId: "browser-tab:conv_closed:one" }));
+    expect(readBrowserPageHistory("browser-tab:conv_closed:one")).toBeUndefined();
+  });
 
   it("resolves the current host on address-bar navigation after the session moves", async () => {
     getSessionSlim

@@ -11,12 +11,15 @@ import {
 } from "@/hooks/useBrowserForwardedChords";
 
 import { useDeleteTerminal } from "@/hooks/useTerminals";
+import { stepBrowserPageHistory, useBrowserPageHistory } from "@/lib/browserPageHistory";
+import { supportsBrowserPageSteps } from "@/lib/nativeBridge";
 import { useValueAfterDeferredRender } from "@/hooks/useValueAfterDeferredRender";
 import type { TerminalInfo } from "@/lib/terminals";
 
 import { CloseShellDialog } from "../CloseShellDialog";
 import type { WorkspaceHistoryDirection } from "../workspaceCommands/model";
 import { useWorkspaceHistoryCommands } from "../workspaceCommands/useWorkspaceHistoryCommands";
+import { selectedBrowserViewId, stepsPage, withPageSteps } from "./browserPageSteps";
 import { CloseShellsDialog } from "./CloseShellsDialog";
 import { useAgentsTabAcrossTree } from "./useAgentsTabAcrossTree";
 import { useTabsShellClose } from "./useTabsShellClose";
@@ -30,6 +33,21 @@ const NO_FORWARDED_SHORTCUTS: readonly [] = [];
 function useCanReopenTab(conversationId: string): boolean {
   const { store } = useMemo(() => workspaceTabsSession(conversationId), [conversationId]);
   return useSyncExternalStore(store.subscribe, () => store.snapshot().canReopen);
+}
+
+const noSubscription = () => () => {};
+
+/** The browser view `conversationId`'s selected tab shows; null for none or another tab. */
+function useSelectedBrowserViewId(conversationId: string | null): string | null {
+  const store = useMemo(
+    () => (conversationId === null ? null : workspaceTabsSession(conversationId).store),
+    [conversationId],
+  );
+  return useSyncExternalStore(store?.subscribe ?? noSubscription, () =>
+    store && conversationId !== null
+      ? selectedBrowserViewId(conversationId, store.snapshot())
+      : null,
+  );
 }
 
 export type WorkspaceTabsHostProps = Omit<
@@ -75,17 +93,29 @@ export function WorkspaceTabsHost({
   const historySessionId = bindsHistory ? conversationId : null;
   const history = useWorkspaceHistory(historySessionId);
   const { go: goInHistory } = history;
+  // On a browser tab, Back and Forward step its page first, where the shell can.
+  const pageViewId = useSelectedBrowserViewId(historySessionId);
+  const page = useBrowserPageHistory(pageViewId);
+  const shellStepsPages = supportsBrowserPageSteps();
+  const facts = useMemo(
+    () => withPageSteps(history.facts, page, shellStepsPages),
+    [history.facts, page, shellStepsPages],
+  );
   // Back and Forward work while the sidebar is closed, opening it first.
   const go = useCallback(
     (direction: WorkspaceHistoryDirection) => {
       onReveal?.();
+      if (pageViewId !== null && stepsPage(direction, page, shellStepsPages)) {
+        void stepBrowserPageHistory(pageViewId, direction);
+        return;
+      }
       goInHistory(direction);
     },
-    [onReveal, goInHistory],
+    [onReveal, goInHistory, pageViewId, page, shellStepsPages],
   );
   const historyCommands = useWorkspaceHistoryCommands({
     conversationId: historySessionId,
-    facts: history.facts,
+    facts,
     go,
   });
   // A focused browser page hands its app chords to the sidebar that binds history, one per window.
