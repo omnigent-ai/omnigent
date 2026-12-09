@@ -1801,10 +1801,6 @@ def _bind_codex_gateway_credential(
             "and the exact POST Responses egress rule",
         )
     if pending_managed_binding:
-        if sandbox is None:
-            raise HarnessConfigurationError(
-                "Databricks custom-gateway auth requires an active Codex sandbox"
-            )
         proxy = CredentialProxySpec(
             entries=[
                 *(sandbox.credential_proxy.entries if sandbox.credential_proxy else []),

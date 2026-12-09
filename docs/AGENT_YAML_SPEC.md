@@ -921,6 +921,8 @@ Structured Databricks authentication is mutually exclusive with `api_key`,
 `workspace_host`; ambient Databricks, Azure, Google, and OIDC credential
 selectors prevent launch. The trusted parent mints and refreshes the token and
 sends it only to the configured gateway's exact `POST .../responses` route.
+The host synthesizes this managed binding for each launch; it is not persisted
+in the agent spec.
 
 Non-Databricks gateways can instead use a renewable protected file or Unix
 socket source. This binding must come from trusted agent configuration; the

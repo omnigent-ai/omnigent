@@ -98,6 +98,15 @@ _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
 )
 
 
+def _databricks_ambient_overrides(profile: str) -> list[str]:
+    return sorted(
+        name
+        for name in _DATABRICKS_AMBIENT_AUTH_ENV
+        if os.environ.get(name)
+        and not (name == "DATABRICKS_CONFIG_PROFILE" and os.environ[name] == profile)
+    )
+
+
 class CredentialSourceUnavailable(ValueError):
     """A credential source could not supply the requested token."""
 
@@ -325,15 +334,7 @@ def prepare_credential_proxy_runtime(
                 )
             # The SDK reads process-global environment variables, not the
             # source-specific parent environment used by other proxy types.
-            ambient_overrides = sorted(
-                name
-                for name in _DATABRICKS_AMBIENT_AUTH_ENV
-                if os.environ.get(name)
-                and not (
-                    name == "DATABRICKS_CONFIG_PROFILE"
-                    and os.environ[name] == source.databricks_profile
-                )
-            )
+            ambient_overrides = _databricks_ambient_overrides(source.databricks_profile)
             if ambient_overrides:
                 raise OmnigentError(
                     "Databricks profile authentication rejects ambient credential overrides: "
@@ -641,6 +642,13 @@ class DatabricksProfileTokenProvider:
         :returns: A live workspace bearer token.
         :raises OmnigentError: If authentication fails.
         """
+        ambient_overrides = _databricks_ambient_overrides(self.profile)
+        if ambient_overrides:
+            raise OmnigentError(
+                "Databricks profile authentication rejects ambient credential overrides: "
+                + ", ".join(ambient_overrides),
+                code=ErrorCode.INVALID_INPUT,
+            )
         with self._lock:
             now = self._clock()
             if self._token is not None and now < self._next_refresh:

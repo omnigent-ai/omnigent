@@ -425,6 +425,21 @@ def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> N
         }
     }
     _write_config(config_home, provider_config)
+    unlocked = _make_spec(
+        harness="codex",
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="darwin_seatbelt")),
+    )
+    unlocked.executor.config.update(web_search=False, disable_native_tools=True)
+    with pytest.raises(HarnessConfigurationError, match="broker_gateway: true"):
+        _build_codex_spawn_env(unlocked)
+
+    no_sandbox = _make_spec(harness="codex")
+    no_sandbox.executor.config.update(
+        web_search=False, disable_native_tools=True, broker_gateway=True
+    )
+    with pytest.raises(HarnessConfigurationError, match="active Codex sandbox"):
+        _build_codex_spawn_env(no_sandbox)
+
     sandbox = OSEnvSandboxSpec(
         type="darwin_seatbelt",
         egress_rules=["POST gateway.example.com/cyber/v1/responses"],
