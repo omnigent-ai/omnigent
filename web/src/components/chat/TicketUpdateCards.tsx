@@ -232,7 +232,8 @@ export function TicketUpdateCards({
   const comment = message.comment;
   if (comment) {
     const [row] = rows;
-    const title = row?.ticket?.title ?? comment.title;
+    // The card records the message, so it names the ticket as the message did.
+    const title = comment.title;
     return (
       <section
         aria-label="Ticket comment"

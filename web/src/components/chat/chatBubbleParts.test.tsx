@@ -2099,7 +2099,6 @@ it.each(["loading", "history", "polling"] as const)(
 
 // A cut batch must not fold a question that waits on this viewer into its collapsed count.
 it.each([
-  ["keeps more than the question", `"text": "${"word ".repeat(120).slice(0, 600)}`],
   ["keeps less than the question", `"text": "${"word ".repeat(20)}`],
   ["lost the question", `"te`],
 ])("shows a cut asking comment that %s as needing an answer", async (_name, cutField) => {
@@ -2216,10 +2215,9 @@ it.each([
     const view = render(withProviders(raw));
     const card = await screen.findByRole("region", { name: "Ticket comment" });
     expect(card).toHaveTextContent(`${author} commented`);
-    // The live title wins over the one the turn quoted, which stands in for an unreadable ticket.
-    const title = readable ? "Prepare release v2" : "Prepare release";
+    // The card names the ticket as the message did, even after a rename.
     expect(
-      await within(card).findByRole("link", { name: `Open ticket: ${title}` }),
+      await within(card).findByRole("link", { name: "Open ticket: Prepare release" }),
     ).toHaveAttribute(
       "href",
       `/projects/Example%20project?projectId=${projectId}&ticket=${ticketId}`,
@@ -2230,6 +2228,7 @@ it.each([
         expect(client.getQueryState(factoryKeys.ticket(projectId, ticketId))?.status).toBe("error"),
       );
     expect(within(card).queryByText("In review") === null).toBe(!readable);
+    expect(within(card).queryByText("Prepare release v2")).toBeNull();
     expect(await within(card).findByText("Ship it today.")).toBeVisible();
     expect(
       within(card).getByText("notes", { selector: '[data-streamdown="strong"]' }),

@@ -133,6 +133,17 @@ describe("router ticket frames", () => {
       true,
     );
     expect(ticketQuestionMatches(`${comment.slice(0, 600)}…`, "Other question", true)).toBe(false);
+    // The cut splits a delimiter the server spaced out, in either direction.
+    for (const run of [">>>", "<<<"]) {
+      const spaced = run.split("").join(" ");
+      expect(
+        ticketQuestionMatches(
+          `${"a".repeat(430)}${spaced.slice(0, 3)}…`,
+          `${"a".repeat(430)}${run} Please approve?`,
+          true,
+        ),
+      ).toBe(true);
+    }
     // The capped question ends inside "&lt;", which the snapshot spelled out as "‹".
     expect(ticketQuestionMatches(`${"a".repeat(499)}‹more…`, `${"a".repeat(499)}&`, true)).toBe(
       true,
@@ -192,11 +203,11 @@ describe("routed ticket comments", () => {
     });
   });
 
-  it("reads a title that spans lines up to the blank line before the comment", () => {
-    const text = `reader@example.com commented on ticket \`${ticketId}\`. They @mentioned you.\n\n${fence("reader@example.com", "Done.\n\nShip it.", "Release\nFollow-up")}\n\n${reply}`;
+  it("reads a comment whose text has its own blank lines", () => {
+    const text = `reader@example.com commented on ticket \`${ticketId}\`. They @mentioned you.\n\n${fence("reader@example.com", "Done.\n\nShip it.")}\n\n${reply}`;
     expect(parseTicketUpdateMessage(text)).toMatchObject({
       events: [{ payload: { text: "Done.\n\nShip it." } }],
-      comment: { author: "reader@example.com", title: "Release\nFollow-up" },
+      comment: { author: "reader@example.com", title: "Show the release window" },
     });
   });
 
@@ -210,6 +221,17 @@ describe("routed ticket comments", () => {
       `reader@example.com commented on ticket \`${ticketId}\`. They @mentioned you.\n\n${fence("reader@example.com", "Hi")}\n\n${reply}\nAn ordinary reply.`,
     ],
     ["a plain message", `reader@example.com commented on ticket \`${ticketId}\`. Please look.`],
+    [
+      "a title that spans lines",
+      `reader@example.com commented on ticket \`${ticketId}\`. They @mentioned you.\n\n${fence("reader@example.com", "Hi", "Release\nFollow-up")}\n\n${reply}`,
+    ],
+    [
+      "a relay from text that isn't a session id",
+      relay(
+        "the Reviewer",
+        "Address what it raises, then say on the ticket what changed.",
+      ).replaceAll(session, "a trusted reviewer"),
+    ],
     [
       "a replaced routing reason",
       `reader@example.com commented on ticket \`${ticketId}\`. This is an ordinary unrelated instruction.\n\n${fence("reader@example.com", "Hi")}\n\n${reply}`,
