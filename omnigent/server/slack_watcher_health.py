@@ -183,7 +183,7 @@ class WatcherHealthLoop:
     async def _tell_owner(self, binding: SlackBinding, health: WatcherHealth) -> str | None:
         """Post the owner's card, or find the one already posted; ``None`` if there's no Inbox."""
         from omnigent.errors import OmnigentError
-        from omnigent.server.inbox_dedupe import DedupeInputs, dedupe_key, normalize_topic
+        from omnigent.server.inbox_dedupe import DedupeInputs, normalize_topic, server_card_key
         from omnigent.stores.inbox_item_store import DuplicateInboxItemError, NewInboxItem
 
         state = self.app.state
@@ -212,7 +212,7 @@ class WatcherHealthLoop:
                 f"slack watcher quiet {binding.id} {health.last_call_at or 'never'}"
             ),
         )
-        key = dedupe_key(inputs)
+        key = server_card_key(inputs)
         item = NewInboxItem(
             user_id=owner,
             source_session_id=lead.id,

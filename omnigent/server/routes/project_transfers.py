@@ -180,7 +180,7 @@ def create_project_transfers_router(
         """Post a plain notice to *user_id*'s Inbox; skipped without a source session."""
         if inbox_item_store is None or source is None:
             return
-        from omnigent.server.inbox_dedupe import DedupeInputs, dedupe_key, normalize_topic
+        from omnigent.server.inbox_dedupe import DedupeInputs, normalize_topic, server_card_key
         from omnigent.stores.inbox_item_store import DuplicateInboxItemError, NewInboxItem
 
         inputs = DedupeInputs(kind="info", primary_link=None, topic=normalize_topic(topic))
@@ -199,7 +199,7 @@ def create_project_transfers_router(
             media=[],
             primary_link=None,
             topic=inputs.topic,
-            dedupe_key=dedupe_key(inputs),
+            dedupe_key=server_card_key(inputs),
         )
         try:
             await asyncio.to_thread(inbox_item_store.create, item)

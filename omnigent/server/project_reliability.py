@@ -1337,7 +1337,7 @@ class ReliabilityLoop:
         """Put a notice in the project owner's Inbox, once per *topic*; best effort."""
         from omnigent.errors import OmnigentError
         from omnigent.server.auth import RESERVED_USER_LOCAL
-        from omnigent.server.inbox_dedupe import DedupeInputs, dedupe_key, normalize_topic
+        from omnigent.server.inbox_dedupe import DedupeInputs, normalize_topic, server_card_key
         from omnigent.stores.inbox_item_store import DuplicateInboxItemError, NewInboxItem
 
         store = getattr(self.app.state, "inbox_item_store", None)
@@ -1364,7 +1364,7 @@ class ReliabilityLoop:
             media=[],
             primary_link=None,
             topic=inputs.topic,
-            dedupe_key=dedupe_key(inputs),
+            dedupe_key=server_card_key(inputs),
         )
         try:
             await asyncio.to_thread(store.create, item)
