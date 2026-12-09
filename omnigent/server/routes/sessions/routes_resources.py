@@ -49,6 +49,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.session_prs import ASSOCIATION_REPLY
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -3952,7 +3953,8 @@ def register_resources_routes(
                 extra={"session_id": session_id},
             )
             return _marked_read_only(info)
-        if pull_request_refresher is not None:
+        # A reply with only the session's links read no PR states.
+        if pull_request_refresher is not None and info.get("reply") != ASSOCIATION_REPLY:
             pull_request_refresher.note_read(session_id, requested_at)
         return _marked_read_only(server_prs.answer(info, stored))
 
@@ -4040,12 +4042,16 @@ def register_resources_routes(
         action: str,
         *,
         store_unlink: bool = False,
+        associations_only: bool = False,
     ) -> dict[str, Any]:
         """Link or unlink a PR in the runner's or host's session registry, and store the result.
 
         Linking checks the session has room before the host is asked to link the PR.
 
         :param store_unlink: Record a ``remove`` on the server once the host accepts it.
+        :param associations_only: Ask for only the session's links back, which a link reads
+            with its access check and an unlink with no provider call. An older runner or host
+            ignores it and answers with a full read.
         :raises OmnigentError: ``RUNNER_UNAVAILABLE`` when neither can answer.
         :raises HTTPException: 409 when the session has no room for another PR.
         """
@@ -4061,7 +4067,13 @@ def register_resources_routes(
                     extra={"session_id": session_id},
                 )
         params = await _github_params(
-            session_id, {"url": url, "action": action, "session_id": session_id}
+            session_id,
+            {
+                "url": url,
+                "action": action,
+                "session_id": session_id,
+                **({"reply": ASSOCIATION_REPLY} if associations_only else {}),
+            },
         )
         requested_at = time.time()
         try:
@@ -4185,7 +4197,9 @@ def register_resources_routes(
             )
         await asyncio.to_thread(pull_request_store.remove, session_id, url)
         try:
-            await _update_host_pull_requests(session_id, conv, url, "remove")
+            await _update_host_pull_requests(
+                session_id, conv, url, "remove", associations_only=True
+            )
         except OmnigentError as exc:
             # The client re-addresses to the replica holding the host; repeating is safe.
             if exc.code == ErrorCode.WRONG_REPLICA:
@@ -4376,7 +4390,9 @@ def register_resources_routes(
         provider account, and the server records an unlink once the host accepts
         it. ``DELETE /pull-requests`` unlinks while they are offline.
 
-        :param request: JSON body with ``url`` and ``action`` (``attach`` or ``remove``).
+        :param request: JSON body with ``url``, ``action`` (``attach`` or ``remove``) and an
+            optional ``reply`` of ``"association"``, which answers with only the session's
+            links. The orchestrated route, which agents call, always answers that way.
         :param session_id: Session/conversation identifier.
         :returns: The refreshed ``session.github.info`` object.
         """
@@ -4405,8 +4421,14 @@ def register_resources_routes(
         if not isinstance(body, dict) or not isinstance(body.get("url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
         action = body.get("action", "attach")
+        orchestrated = ORCHESTRATION_SOURCE_HEADER in request.headers
         return await _update_host_pull_requests(
-            session_id, conv, body["url"], action, store_unlink=action == "remove"
+            session_id,
+            conv,
+            body["url"],
+            action,
+            store_unlink=action == "remove",
+            associations_only=orchestrated or body.get("reply") == ASSOCIATION_REPLY,
         )
 
     @router.post(

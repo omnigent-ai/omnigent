@@ -35,7 +35,7 @@ import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { canManageShares } from "@/lib/factoryApi";
+import { canManageShares, type FactoryStage } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
@@ -55,7 +55,6 @@ import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
-import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { teamAccess } from "./FactoryTeamDialog";
 import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
 
@@ -157,8 +156,16 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
 /** The header's right-hand actions; phones add the project actions as the session page's icon buttons. */
 export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const { projectId, pending, error, canEdit, canCreateSession, owner, betaAvailable } =
-    useFactoryProject(projectName);
+  const {
+    projectId,
+    pending,
+    error,
+    canEdit,
+    canCreateSession,
+    owner,
+    betaAvailable,
+    initialStage,
+  } = useFactoryProject(projectName);
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
@@ -186,6 +193,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
           projectName={projectName}
           owner={owner}
           betaAvailable={betaAvailable === true}
+          initialStage={initialStage}
           compact={isMobile}
         />
       )}
@@ -200,35 +208,25 @@ function FactoryHeaderConnections({
   projectName,
   owner,
   betaAvailable,
+  initialStage,
   compact,
 }: {
   projectId: string;
   projectName: string;
   owner: boolean;
   betaAvailable: boolean;
+  initialStage: FactoryStage | undefined;
   compact: boolean;
 }) {
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  if (settingsOpen && (!owner || !betaAvailable)) setSettingsOpen(false);
   return (
-    <>
-      <FactoryConnectionsMenu
-        projectId={projectId}
-        projectName={projectName}
-        owner={owner}
-        slackAvailable={betaAvailable}
-        compact={compact}
-        onOpenSlackSettings={() => setSettingsOpen(true)}
-      />
-      {settingsOpen && owner && betaAvailable && (
-        <ProjectSettingsDialog
-          open
-          projectId={projectId}
-          projectName={projectName}
-          onOpenChange={setSettingsOpen}
-        />
-      )}
-    </>
+    <FactoryConnectionsMenu
+      projectId={projectId}
+      projectName={projectName}
+      owner={owner}
+      initialStage={initialStage}
+      slackAvailable={betaAvailable}
+      compact={compact}
+    />
   );
 }
 

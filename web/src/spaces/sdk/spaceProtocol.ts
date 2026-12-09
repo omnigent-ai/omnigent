@@ -347,12 +347,18 @@ export interface SpacePendingInputItem {
   since: number;
 }
 
-/** The sessions waiting for the viewer's answer changed, after `sessions.v1.pendingInput` subscribed. */
+/**
+ * The sessions waiting for the viewer's answer changed, after `sessions.v1.pendingInput` subscribed.
+ * `answered` names the sessions among the previous report's that the viewer answered (the host's
+ * sidebar still lists them with nothing waiting). A session that left for any other reason, such
+ * as scrolling out of the loaded window, is not named.
+ */
 export interface SpacePendingInputEventMessage {
   v: typeof SPACE_PROTOCOL_VERSION;
   kind: "event";
   event: "sessions.pendingInput";
   items: SpacePendingInputItem[];
+  answered: string[];
 }
 
 /**
@@ -365,6 +371,17 @@ export interface SpacePendingInputClosedMessage {
   event: "sessions.pendingInputClosed";
   token: string;
   answered: boolean;
+}
+
+/**
+ * Sent after `sessions.pendingInputClosed` once the space has had a chance to redraw and the host
+ * confirmed focus remained in the space frame: asks the SDK to restore focus to the opener.
+ */
+export interface SpacePendingInputFocusMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.pendingInputFocus";
+  token: string;
 }
 
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;
@@ -392,6 +409,7 @@ export type SpaceHostMessage =
   | SpaceAgentStartingMessage
   | SpacePendingInputEventMessage
   | SpacePendingInputClosedMessage
+  | SpacePendingInputFocusMessage
   | SpaceSessionsConsentMessage
   | SpaceThemeMessage;
 

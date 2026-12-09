@@ -81,6 +81,7 @@ import {
   availableProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
+import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -256,8 +257,14 @@ function FactoryProjectHome({
     rowWidth > 0 &&
     rowWidth < BOARD_MIN_WIDTH_PX + TICKET_MIN_WIDTH_PX + FACTORY_PROJECT_TOOL_MIN_WIDTH_PX;
   // An expanded ticket already stands in the board's place, so it fits beside the tool.
-  const toolCoversTicket =
+  const toolWouldCover =
     ticketId !== null && selectedTool !== null && (phone || (narrowRow && !expanded));
+  // The tool covers only the ticket already open; one opened over it is the latest choice,
+  // so it shows and the tool closes.
+  const [ticketBeforeTool, setTicketBeforeTool] = useState(ticketId);
+  if (!toolWouldCover && ticketBeforeTool !== ticketId) setTicketBeforeTool(ticketId);
+  const ticketOpenedOverTool = toolWouldCover && ticketId !== ticketBeforeTool;
+  const toolCoversTicket = toolWouldCover && !ticketOpenedOverTool;
   // Before the row is measured the tool may yet cover the ticket, so its activity waits.
   const toolMayCoverTicket =
     toolCoversTicket || (ticketId !== null && selectedTool !== null && !expanded && rowWidth === 0);
@@ -344,6 +351,12 @@ function FactoryProjectHome({
     const next = withLegacyFilesTool(searchParams);
     if (next) replaceSearchParams(next);
   }, [searchParams, replaceSearchParams]);
+  useLayoutEffect(() => {
+    if (!ticketOpenedOverTool) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_TOOL_PARAM);
+    replaceSearchParams(next);
+  }, [ticketOpenedOverTool, searchParams, replaceSearchParams]);
   const toolTabs = useRef<HTMLDivElement>(null);
   // Closing a tool focuses its tab first, so focus doesn't drop out with the panel.
   // The URL may still say view=files until the rewrite above lands, so tool changes start from it.
@@ -485,6 +498,7 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
+  const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   return (
     <FactoryProjectToolsRail
       boardAndTicketRef={boardAndTicketRef}
@@ -517,6 +531,8 @@ function FactoryProjectHome({
         ) : (
           <FactoryTeamPanel
             projectId={projectId}
+            owner={owner}
+            reviewWorkflow={reviewWorkflow}
             focusOnOpen={loadedTool !== "team"}
             onClose={closeTool}
             onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}
@@ -615,7 +631,18 @@ function FactoryProjectHome({
                   />
                 ) : null
               }
-              connectionsButton={null}
+              reviewerStatus={
+                reviewWorkflow ? (
+                  <FactoryReviewerStatus
+                    projectId={projectId}
+                    owner={owner}
+                    reviewWorkflow
+                    label="Agent review"
+                    compact
+                    fetchIdentities={false}
+                  />
+                ) : null
+              }
               overlayClearance={overlayClearance}
             />
           </TicketCardRelationsProvider>
@@ -700,6 +727,7 @@ function FactoryProjectHome({
           access={teamAccess(owner, level)}
           betaAvailable={settings.data.beta_available === true}
           initialSelection={teamDialogMember}
+          reviewWorkflow={reviewWorkflow}
           onClose={() => setTeamDialogMember(null)}
         />
       )}
@@ -752,7 +780,7 @@ const TICKET_MIN_WIDTH_PX = 360;
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
-  connectionsButton,
+  reviewerStatus,
   betaViews,
   viewNavigation,
   summaryOpen,
@@ -779,7 +807,7 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
-  connectionsButton?: ReactNode;
+  reviewerStatus?: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -981,7 +1009,7 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {connectionsButton}
+      {reviewerStatus && <div className="order-last basis-full">{reviewerStatus}</div>}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">

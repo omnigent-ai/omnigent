@@ -133,7 +133,8 @@ function rgbToHex({ r, g, b }: Rgb): string {
   return `#${channel(r)}${channel(g)}${channel(b)}`;
 }
 
-function mix(first: string, second: string, secondWeight: number): string {
+/** `first` blended toward `second` by `secondWeight` (0 to 1); both are `#rrggbb`. */
+export function mixHexColors(first: string, second: string, secondWeight: number): string {
   const firstRgb = hexToRgb(first);
   const secondRgb = hexToRgb(second);
   const weight = clamp(secondWeight, 0, 1);
@@ -170,7 +171,7 @@ function ensureContrast(color: string, backgrounds: string[], toward: string): s
   let result = toward;
   for (let index = 0; index < 12; index += 1) {
     const weight = (lower + upper) / 2;
-    const candidate = mix(color, toward, weight);
+    const candidate = mixHexColors(color, toward, weight);
     if (passes(candidate)) {
       result = candidate;
       upper = weight;
@@ -272,26 +273,26 @@ function setAlpha(color: string, alpha: number): string {
 function generateCustomTheme(theme: CustomTheme): GeneratedCustomTheme {
   const normalized = normalizeTheme(theme) ?? DEFAULT_CUSTOM_THEME;
   const contrast = normalized.contrast / 100;
-  const lightBackground = mix(normalized.tint, "#fffdff", 0.79 - contrast * 0.15);
+  const lightBackground = mixHexColors(normalized.tint, "#fffdff", 0.79 - contrast * 0.15);
   const darkBackground = normalized.darkTint;
 
-  const lightCard = mix(lightBackground, "#ffffff", 0.72 + contrast * 0.16);
-  const darkCard = mix(darkBackground, "#ffffff", 0.05 + contrast * 0.08);
-  const lightForeground = mix(normalized.tint, "#111318", 0.91 + contrast * 0.05);
-  const darkForeground = mix(normalized.darkTint, "#ffffff", 0.86 + contrast * 0.08);
-  const lightBorder = mix(lightBackground, lightForeground, 0.08 + contrast * 0.08);
-  const darkBorder = mix(darkBackground, darkForeground, 0.1 + contrast * 0.08);
-  const lightMuted = mix(lightBackground, lightForeground, 0.04 + contrast * 0.05);
-  const darkMuted = mix(darkBackground, darkForeground, 0.07 + contrast * 0.06);
-  const lightSidebar = mix(lightBackground, lightCard, 0.42);
-  const darkSidebar = mix(darkBackground, darkCard, 0.34);
+  const lightCard = mixHexColors(lightBackground, "#ffffff", 0.72 + contrast * 0.16);
+  const darkCard = mixHexColors(darkBackground, "#ffffff", 0.05 + contrast * 0.08);
+  const lightForeground = mixHexColors(normalized.tint, "#111318", 0.91 + contrast * 0.05);
+  const darkForeground = mixHexColors(normalized.darkTint, "#ffffff", 0.86 + contrast * 0.08);
+  const lightBorder = mixHexColors(lightBackground, lightForeground, 0.08 + contrast * 0.08);
+  const darkBorder = mixHexColors(darkBackground, darkForeground, 0.1 + contrast * 0.08);
+  const lightMuted = mixHexColors(lightBackground, lightForeground, 0.04 + contrast * 0.05);
+  const darkMuted = mixHexColors(darkBackground, darkForeground, 0.07 + contrast * 0.06);
+  const lightSidebar = mixHexColors(lightBackground, lightCard, 0.42);
+  const darkSidebar = mixHexColors(darkBackground, darkCard, 0.34);
   const lightMutedForeground = ensureContrast(
-    mix(lightForeground, lightBackground, 0.45 - contrast * 0.12),
+    mixHexColors(lightForeground, lightBackground, 0.45 - contrast * 0.12),
     [lightBackground, lightCard, lightMuted],
     lightForeground,
   );
   const darkMutedForeground = ensureContrast(
-    mix(darkForeground, darkBackground, 0.34 - contrast * 0.08),
+    mixHexColors(darkForeground, darkBackground, 0.34 - contrast * 0.08),
     [darkBackground, darkCard, darkMuted],
     darkForeground,
   );
@@ -307,10 +308,10 @@ function generateCustomTheme(theme: CustomTheme): GeneratedCustomTheme {
       secondary: lightMuted,
       muted: lightMuted,
       mutedForeground: lightMutedForeground,
-      codeBackground: mix(lightBackground, lightForeground, 0.05 + contrast * 0.05),
-      accent: mix(lightBackground, normalized.accent, 0.09 + contrast * 0.06),
+      codeBackground: mixHexColors(lightBackground, lightForeground, 0.05 + contrast * 0.05),
+      accent: mixHexColors(lightBackground, normalized.accent, 0.09 + contrast * 0.06),
       border: lightBorder,
-      borderStrong: mix(lightBackground, lightForeground, 0.18 + contrast * 0.12),
+      borderStrong: mixHexColors(lightBackground, lightForeground, 0.18 + contrast * 0.12),
       sidebar: lightSidebar,
     },
     dark: {
@@ -323,10 +324,10 @@ function generateCustomTheme(theme: CustomTheme): GeneratedCustomTheme {
       secondary: darkMuted,
       muted: darkMuted,
       mutedForeground: darkMutedForeground,
-      codeBackground: mix(darkBackground, "#000000", 0.16 + contrast * 0.08),
-      accent: mix(darkBackground, normalized.accent, 0.14 + contrast * 0.08),
+      codeBackground: mixHexColors(darkBackground, "#000000", 0.16 + contrast * 0.08),
+      accent: mixHexColors(darkBackground, normalized.accent, 0.14 + contrast * 0.08),
       border: darkBorder,
-      borderStrong: mix(darkBackground, darkForeground, 0.2 + contrast * 0.12),
+      borderStrong: mixHexColors(darkBackground, darkForeground, 0.2 + contrast * 0.12),
       sidebar: darkSidebar,
     },
   };
