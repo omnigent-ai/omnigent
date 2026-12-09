@@ -42,15 +42,8 @@ export function FactoryIdentityPlacement({
   if (refusalStatus === 401 || refusalStatus === 403) {
     return <p role="status">Manager access is required to change this role's placement.</p>;
   }
-  if (placement.isError)
-    return (
-      <div className="flex items-center gap-2">
-        <p role="status">Couldn't load placement.</p>
-        <Button type="button" variant="outline" size="sm" onClick={() => placement.refetch()}>
-          Retry
-        </Button>
-      </div>
-    );
+  if (placement.isError && !placement.data)
+    return <PlacementLoadError retry={() => placement.refetch()} />;
   if (!placement.data) return <p>Loading placement choices…</p>;
   return (
     <>
@@ -65,6 +58,7 @@ export function FactoryIdentityPlacement({
         projectId={projectId}
         identityId={identityId}
         view={placement.data}
+        loadError={placement.isError}
         reload={async () => (await placement.refetch()).isSuccess}
         refuse={setRefused}
         onUnsavedChange={onUnsavedChange}
@@ -78,10 +72,22 @@ export function FactoryIdentityPlacement({
   );
 }
 
+function PlacementLoadError({ retry }: { retry: () => Promise<unknown> }) {
+  return (
+    <div className="flex items-center gap-2">
+      <p role="status">Couldn't load placement.</p>
+      <Button type="button" variant="outline" size="sm" onClick={() => retry()}>
+        Retry
+      </Button>
+    </div>
+  );
+}
+
 function PlacementForm({
   projectId,
   identityId,
   view,
+  loadError,
   reload,
   refuse,
   onSaved,
@@ -90,6 +96,7 @@ function PlacementForm({
   projectId: string;
   identityId: string;
   view: IdentityPlacementView;
+  loadError: boolean;
   reload: () => Promise<boolean>;
   refuse: (status: number) => void;
   onSaved: () => Promise<unknown>;
@@ -123,6 +130,14 @@ function PlacementForm({
     onUnsavedChange(dirty);
   }, [dirty, onUnsavedChange]);
   useEffect(() => () => onUnsavedChange(false), [onUnsavedChange]);
+  async function reloadDraft() {
+    if (await reload()) {
+      setPlacement("");
+      setAgent("");
+      setConflict(false);
+      setMessage("");
+    }
+  }
   async function loadMore(kind: "agent" | "identity") {
     const after = kind === "agent" ? agentNextAfter : identityNextAfter;
     if (!after) return;
@@ -173,6 +188,7 @@ function PlacementForm({
   }
   return (
     <section aria-label="Role placement" className="space-y-3 border-t pt-3">
+      {loadError && <PlacementLoadError retry={reloadDraft} />}
       <p>
         Choose settings the owner already set up. Saving starts nothing and leaves running sessions
         alone.
@@ -258,19 +274,7 @@ function PlacementForm({
         Save placement and agent
       </Button>
       {conflict && (
-        <Button
-          type="button"
-          variant="outline"
-          onClick={async () => {
-            if (await reload()) {
-              setPlacement("");
-              setAgent("");
-              setConflict(false);
-              setMessage("");
-            }
-          }}
-          disabled={busy}
-        >
+        <Button type="button" variant="outline" onClick={reloadDraft} disabled={busy}>
           Reload role placement
         </Button>
       )}

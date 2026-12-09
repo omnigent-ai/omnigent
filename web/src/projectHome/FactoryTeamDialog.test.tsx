@@ -991,7 +991,8 @@ describe("the Factory Team", () => {
   it.each([200, 403, 404])(
     "repairs placement with paged choices and stale reload, server status %s",
     async (status) => {
-      const path = `${PROJECT}/factory/identities/${REVIEWER_ID}/placement`;
+      const identityId = status === 200 ? "orchestrator" : REVIEWER_ID;
+      const path = `${PROJECT}/factory/identities/${identityId}/placement`;
       const expected = {
         host_id: "lost",
         workspace: "/old",
@@ -1003,6 +1004,7 @@ describe("the Factory Team", () => {
       let stale = true;
       let saved = false;
       let loadFailed = false;
+      let reloadFailed = false;
       const savedValues = {
         ...expected,
         host_id: "source-host",
@@ -1045,6 +1047,10 @@ describe("the Factory Team", () => {
             if (status === 200 && !loadFailed) {
               loadFailed = true;
               return [503, { detail: "Temporary failure" }];
+            }
+            if (status === 200 && !stale && !reloadFailed) {
+              reloadFailed = true;
+              return [503, { detail: "Temporary reload failure" }];
             }
             if (saved)
               return [
@@ -1125,7 +1131,7 @@ describe("the Factory Team", () => {
       renderHome();
       const dialog = await openTeam({ unfold: false });
       expect(recorded.some((call) => call.path.endsWith("/placement"))).toBe(false);
-      pick(dialog, "Reviewer");
+      pick(dialog, status === 200 ? "Lead" : "Reviewer");
       if (status === 404) {
         expect(
           await within(dialog).findByText(/This server doesn't support role placement editing yet/),
@@ -1145,6 +1151,9 @@ describe("the Factory Team", () => {
         within(select).getByRole("option", { name: /Project computer.*offline/ }),
       ).toBeInTheDocument();
       fireEvent.change(select, { target: { value: "0" } });
+      const start =
+        status === 200 ? within(dialog).getByRole("button", { name: "Start session" }) : null;
+      if (start) expect(start).toBeDisabled();
       fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
       expect(
         await within(dialog).findByText(/Reload the current values before saving again/),
@@ -1154,9 +1163,24 @@ describe("the Factory Team", () => {
       ).toBeDisabled();
       stale = false;
       fireEvent.click(within(dialog).getByRole("button", { name: "Reload role placement" }));
+      if (start) {
+        await within(dialog).findByText("Couldn't load placement.");
+        expect(select).toBeInTheDocument();
+        expect(select).toHaveValue("0");
+        expect(start).toBeDisabled();
+        expect(
+          within(dialog).getByRole("button", { name: "Reload role placement" }),
+        ).toBeInTheDocument();
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+        expect(start).toBeDisabled();
+      }
       await waitFor(() =>
         expect(within(dialog).queryByRole("button", { name: "Reload role placement" })).toBeNull(),
       );
+      if (start) {
+        expect(within(dialog).queryByText("Couldn't load placement.")).toBeNull();
+        await waitFor(() => expect(start).toBeEnabled());
+      }
       expect(within(dialog).getByText("/new")).toBeInTheDocument();
       expect(within(dialog).queryByRole("option", { name: "Later agent" })).toBeNull();
       fireEvent.click(within(dialog).getByRole("button", { name: "Load more agents" }));
