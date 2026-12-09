@@ -28,6 +28,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import now_epoch
@@ -40,12 +41,14 @@ from omnigent.entities.assistant_mail import (
     OverdueReply,
 )
 from omnigent.server.assistant_sessions import AssistantSessions, NoAssistantSessions
+from omnigent.server.assistant_settings import notifications_settings, valid_timezone
 from omnigent.server.assistant_suggestions import (
     SWEEP_EVERY_SECONDS as SUGGESTIONS_SWEEP_SECONDS,
 )
 from omnigent.server.assistant_suggestions import AssistantSuggestions
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.assistant_mail_store import AssistantMailStore
+from omnigent.stores.assistant_profile_store import AssistantProfileStore
 
 _logger = logging.getLogger(__name__)
 
@@ -150,8 +153,23 @@ def doorbell_event() -> SessionEventInput:
     )
 
 
-def _when(epoch_seconds: int) -> str:
-    return f"{datetime.fromtimestamp(epoch_seconds, UTC):%Y-%m-%d %H:%M} UTC"
+def notice_time(epoch_seconds: int, zone: ZoneInfo | None, *, now: int) -> str:
+    """A notice's clock time, like ``7:51 PM``, in the person's zone, else marked UTC.
+
+    A time on another day than *now* gets its date, like ``Dec 8, 7:51 PM``.
+    """
+    moment = datetime.fromtimestamp(epoch_seconds, zone or UTC)
+    text = moment.strftime("%I:%M %p").lstrip("0")
+    if moment.date() != datetime.fromtimestamp(now, zone or UTC).date():
+        text = f"{moment:%b} {moment.day}, {text}"
+    return text if zone is not None else f"{text} UTC"
+
+
+def _session_named(target: AssistantMail | None, *, start: bool) -> str:
+    """How a notice names the session Otto wrote to: its title, else a description."""
+    if target is not None and target.sender.name:
+        return f"{'The' if start else 'the'} session “{target.sender.name}”"
+    return "The session Otto messaged" if start else "another session"
 
 
 def refused_notice_text(target_session_id: str, reason: str, detail: str | None) -> str:
@@ -166,23 +184,29 @@ def refused_notice_text(target_session_id: str, reason: str, detail: str | None)
     return f"{what} Nothing was resent. Offer the person a resend if it still matters."
 
 
-def undelivered_notice_text(target_session_id: str, pending_id: str) -> str:
-    """The relay's "not delivered" notice for one of the assistant's sends."""
+def undelivered_notice_text(send: AssistantMail | None, zone: ZoneInfo | None, now: int) -> str:
+    """The relay's "not delivered" notice for one of the assistant's sends.
+
+    Written for the person; the thread, session and pending ID are the row's own fields.
+    """
+    sent = f" from {notice_time(send.created_at, zone, now=now)}" if send is not None else ""
     return (
-        f"Your message to session {target_session_id} (pending_id {pending_id}) was queued, "
-        "but that session's agent never received it. Nothing was resent. Offer the person a "
-        "resend if it still matters."
+        f"Otto's message{sent} to {_session_named(send, start=False)} never reached its "
+        "agent, and Otto didn't resend it."
     )
 
 
-def overdue_notice_text(send: AssistantMail) -> str:
-    """The "no reply yet" notice for a send whose deadline passed."""
-    target = send.sender.name or f"session {send.sender.session_id}"
-    due = f", due by {_when(send.reply_by)}" if send.reply_by else ""
-    return (
-        f"No reply yet from {target} to your message of {_when(send.created_at)}{due} "
-        f"(thread {send.thread_id}). Nothing was resent."
-    )
+def overdue_notice_text(send: AssistantMail, zone: ZoneInfo | None, now: int) -> str:
+    """The "no reply yet" notice for a send whose deadline passed.
+
+    Written for the person; the thread and session are the row's own fields.
+    """
+    sent = notice_time(send.created_at, zone, now=now)
+    text = f"{_session_named(send, start=True)} hasn't replied to Otto's message from {sent}."
+    if send.reply_by:
+        due = notice_time(send.reply_by, zone, now=now)
+        return f"{text} It was due by {due}, and Otto didn't resend it."
+    return f"{text} Otto didn't resend it."
 
 
 class AssistantMailbox:
@@ -196,6 +220,7 @@ class AssistantMailbox:
         ring: Ring,
         is_busy: IsBusy,
         session_host: SessionHost | None = None,
+        profiles: AssistantProfileStore | None = None,
         clock: Callable[[], int] = now_epoch,
     ) -> None:
         """
@@ -204,6 +229,7 @@ class AssistantMailbox:
         :param ring: Sends the doorbell to a session.
         :param is_busy: Whether a session is busy and must not be rung yet.
         :param session_host: The host a session runs on, for ringing when it reconnects.
+        :param profiles: Otto's settings, for the time zone notices are written in.
         :param clock: Unix epoch seconds; tests pass a fake.
         """
         self.store = store
@@ -211,6 +237,7 @@ class AssistantMailbox:
         self._ring = ring
         self._is_busy = is_busy
         self._session_host = session_host
+        self._profiles = profiles
         self._clock = clock
         self._task: asyncio.Task[None] | None = None
         # Writes each person's morning brief and nudges; set once its sources are wired.
@@ -220,6 +247,14 @@ class AssistantMailbox:
     @property
     def sessions(self) -> AssistantSessions:
         return self._sessions() or NoAssistantSessions()
+
+    def owner_zone(self, owner: str) -> ZoneInfo | None:
+        """The time zone *owner* set for Otto, or ``None`` when unset or unreadable."""
+        if self._profiles is None:
+            return None
+        settings = notifications_settings(self._profiles.get_settings(owner))
+        name = settings["quiet_hours"].get("timezone")
+        return ZoneInfo(name) if valid_timezone(name) else None
 
     # ── Writes from the rest of the server ─────────────
 
@@ -285,13 +320,17 @@ class AssistantMailbox:
         self, owner: str, *, target_session_id: str, pending_id: str
     ) -> InboundResult:
         """Write the notice for a queued send the relay settled as never delivered."""
-        return await asyncio.to_thread(
-            self.store.notice_undelivered,
-            owner,
-            pending_id=pending_id,
-            target_session_id=target_session_id,
-            text=undelivered_notice_text(target_session_id, pending_id),
-        )
+
+        def write() -> InboundResult:
+            zone, now = self.owner_zone(owner), self._clock()
+            return self.store.notice_undelivered(
+                owner,
+                pending_id=pending_id,
+                target_session_id=target_session_id,
+                text_for=lambda send: undelivered_notice_text(send, zone, now),
+            )
+
+        return await asyncio.to_thread(write)
 
     async def mark_told(self, owner: str, seqs: Sequence[int]) -> int:
         """Record that the assistant told the person about these mail rows.
@@ -477,14 +516,18 @@ class AssistantMailbox:
         )
 
     async def _notice_overdue(self, reply: OverdueReply) -> None:
-        with workspace_scope(reply.workspace_id):
-            await asyncio.to_thread(
-                self.store.notice_overdue,
-                reply.owner_user_id,
+        def write() -> None:
+            owner = reply.owner_user_id
+            zone, now = self.owner_zone(owner), self._clock()
+            self.store.notice_overdue(
+                owner,
                 reply.seq,
                 observed_due_at=reply.reply_due_at,
-                text_for=overdue_notice_text,
+                text_for=lambda send: overdue_notice_text(send, zone, now),
             )
+
+        with workspace_scope(reply.workspace_id):
+            await asyncio.to_thread(write)
 
 
 def make_session_busy_check(

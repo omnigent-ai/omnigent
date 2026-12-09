@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, func, select, update
@@ -769,12 +769,20 @@ class AssistantMailStore:
         run_write_transaction(self._write_session, "settle_mail_send", write)
 
     def notice_undelivered(
-        self, owner: str, *, pending_id: str, target_session_id: str, text: str
+        self,
+        owner: str,
+        *,
+        pending_id: str,
+        target_session_id: str,
+        text_for: Callable[[AssistantMail | None], str],
     ) -> InboundResult:
         """Save the notice for a send the relay settled as never delivered.
 
         The notice joins the send's thread and closes its reply deadline. It's written
         once per *pending_id*.
+
+        :param text_for: Builds the notice's text from the send, or ``None`` when no send
+            was recorded for *pending_id*.
         """
         now = self._clock()
 
@@ -795,7 +803,11 @@ class AssistantMailStore:
                 kind="notice",
                 thread_id=send.thread_id if send is not None else _new_thread_id(),
                 counterpart_session_id=target_session_id,
-                content={"text": text, "reason": "undelivered", "pending_id": pending_id},
+                content={
+                    "text": text_for(_to_mail(send) if send is not None else None),
+                    "reason": "undelivered",
+                    "pending_id": pending_id,
+                },
                 now=now,
                 dedupe_key=key,
             )
@@ -1016,6 +1028,23 @@ class AssistantMailStore:
                 .limit(limit)
             )
             return [_to_mail(row) for row in rows]
+
+    def sent_to(self, owner: str, session_ids: Collection[str]) -> set[str]:
+        """Which of *session_ids* the owner's assistant has sent a message to."""
+        if not session_ids:
+            return set()
+        with self._session("select_mail_send_targets") as session:
+            targets = session.scalars(
+                select(SqlAssistantMail.counterpart_session_id)
+                .where(
+                    SqlAssistantMail.workspace_id == current_workspace_id(),
+                    SqlAssistantMail.owner_user_id == owner,
+                    SqlAssistantMail.counterpart_session_id.in_(sorted(session_ids)),
+                    SqlAssistantMail.kind == _SENT,
+                )
+                .distinct()
+            )
+            return {target for target in targets if target is not None}
 
     # ── Doorbell ──────────────────────────────────────
 

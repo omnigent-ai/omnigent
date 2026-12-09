@@ -44,6 +44,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
+from omnigent.server.assistant_sessions import assistant_owner_id, assistant_sessions
 from omnigent.server.assistant_source import (
     assistant_reaches_project,
     assistant_source,
@@ -797,6 +798,10 @@ class AgentSessionScope:
         checked: set[tuple[str, SessionOperation]] = set()
         for event in events:
             event_type = event.type
+            if event_type == "session_message" and self._replies_to_assistant(
+                connection, session_id
+            ):
+                continue
             operation: SessionOperation = (
                 "own"
                 if event_type in _RUNNER_SESSION_EVENT_TYPES
@@ -813,6 +818,39 @@ class AgentSessionScope:
                 if (target, operation) not in checked:
                     self.require(connection, target, operation)
                     checked.add((target, operation))
+
+    def _replies_to_assistant(self, connection: HTTPConnection, session_id: str) -> bool:
+        """Whether a scoped agent's session message for *session_id* is a reply to Otto.
+
+        The route puts it in the owner's mailbox and never in Otto's session, so it needs
+        no change access there. Only sessions Otto has written to may reply.
+
+        :raises OmnigentError: The target is the caller's Otto, which hasn't written to
+            the sending session.
+        """
+        cache: dict[str, Any] = {}
+        target = self._get(session_id, cache)
+        if target is None:
+            return False
+        app = connection.app
+        owner = assistant_sessions(app).owner_of(target.id, include_former=True)
+        mailbox = getattr(app.state, "assistant_mailbox", None)
+        if (
+            owner is None
+            or mailbox is None
+            or owner != assistant_owner_id(self._auth_provider, self._owner(connection))
+        ):
+            return False
+        source = self.source(connection, cache)
+        if source is None or source.unresolved or not source.sessions:
+            return False
+        senders = {sender_id for sender_id, _ in source.sessions}
+        if mailbox.store.sent_to(owner, senders) != senders:
+            raise OmnigentError(
+                "A project's agent can message Otto only to reply to a message Otto sent it",
+                code=ErrorCode.FORBIDDEN,
+            )
+        return True
 
     def assistant_write_refused(self, connection: HTTPConnection, project_id: str) -> bool:
         """Whether a verified Otto request would change a project its owner can't reach.

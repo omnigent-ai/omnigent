@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -23,6 +25,7 @@ from omnigent.server.assistant_mailbox import (
     UNREACHABLE_PROBE_SECONDS,
     AssistantMailbox,
     make_runner_ring,
+    notice_time,
 )
 from omnigent.server.assistant_sessions import NoAssistantSessions
 from omnigent.stores.assistant_mail_store import MESSAGE_DEBOUNCE_SECONDS, AssistantMailStore
@@ -265,9 +268,115 @@ async def test_a_missed_reply_deadline_writes_one_notice_and_rings(
     await mailbox.tick()
     (notice,) = _take(store).mail
     assert (notice.kind, notice.reason, notice.thread_id) == ("notice", "no_reply", send.thread_id)
-    assert notice.text.startswith("No reply yet from acme Lead")
-    assert "Nothing was resent" in notice.text
+    # Without a time zone set for Otto, the times are marked UTC.
+    assert notice.text == (
+        "The session “acme Lead” hasn't replied to Otto's message from 3:33 AM UTC. "
+        "It was due by 4:33 AM UTC, and Otto didn't resend it."
+    )
     assert bell.rings == [(_OTTO, _OWNER)]
+
+
+@dataclass
+class _Profiles:
+    """Otto's settings, with only the time zone set."""
+
+    timezone: str | None
+
+    def get_settings(self, owner_user_id: str) -> dict[str, Any]:
+        del owner_user_id
+        return {"notifications": {"quiet_hours": {"timezone": self.timezone}}}
+
+
+# 11:51 UTC on 2026-12-08, which is 7:51 PM in UTC+8.
+_SENT_AT = int(datetime(2026, 12, 8, 11, 51, tzinfo=UTC).timestamp())
+
+
+def _zoned_mailbox(
+    store: AssistantMailStore, bell: _Bell, clock: _Clock, timezone: str | None
+) -> AssistantMailbox:
+    return AssistantMailbox(
+        store,
+        sessions=lambda: _Sessions(),
+        ring=bell.ring,
+        is_busy=bell.is_busy,
+        profiles=cast(Any, _Profiles(timezone)),
+        clock=clock,
+    )
+
+
+async def test_a_no_reply_notice_reads_plainly_in_ottos_time_zone(
+    store: AssistantMailStore, bell: _Bell, clock: _Clock
+) -> None:
+    clock.now = _SENT_AT
+    send = store.record_send(
+        _OWNER,
+        target_session_id=_LEAD,
+        text="Sweep Slack",
+        person_spoke_at=None,
+        expects_reply=True,
+        reply_within=1800,
+        target=MailSender(session_id=_LEAD, name="Lead"),
+    )
+    clock.now += 1800
+
+    await _zoned_mailbox(store, bell, clock, "Asia/Shanghai").tick()
+
+    (notice,) = _take(store).mail
+    assert notice.text == (
+        "The session “Lead” hasn't replied to Otto's message from 7:51 PM. "
+        "It was due by 8:21 PM, and Otto didn't resend it."
+    )
+    # Otto finds the thread and the session in the row's fields, not in the text.
+    assert (notice.thread_id, notice.sender.session_id) == (send.thread_id, _LEAD)
+    assert send.thread_id not in notice.text and _LEAD not in notice.text
+
+
+async def test_an_undelivered_notice_reads_plainly_and_keeps_its_ids_in_fields(
+    store: AssistantMailStore, bell: _Bell, clock: _Clock
+) -> None:
+    clock.now = _SENT_AT
+    send = store.record_send(
+        _OWNER,
+        target_session_id=_LEAD,
+        text="Sweep Slack",
+        person_spoke_at=None,
+        target=MailSender(session_id=_LEAD, name="Lead"),
+    )
+    store.settle_send(_OWNER, send.seq, delivery="queued", pending_id="pending_1")
+    clock.now += 600
+
+    mailbox = _zoned_mailbox(store, bell, clock, "Asia/Shanghai")
+    await mailbox.notice_undelivered(_OWNER, target_session_id=_LEAD, pending_id="pending_1")
+    await mailbox.notice_undelivered(_OWNER, target_session_id=_LEAD, pending_id="pending_2")
+
+    known, unknown = _take(store).mail
+    assert known.text == (
+        "Otto's message from 7:51 PM to the session “Lead” never reached its agent, "
+        "and Otto didn't resend it."
+    )
+    assert (known.thread_id, known.pending_id) == (send.thread_id, "pending_1")
+    assert "pending_1" not in known.text and _LEAD not in known.text
+    # A send the mailbox has no record of is still named plainly.
+    assert unknown.text == (
+        "Otto's message to another session never reached its agent, and Otto didn't resend it."
+    )
+
+
+@pytest.mark.parametrize(
+    ("at", "timezone", "expected"),
+    [
+        (_SENT_AT, "Asia/Shanghai", "7:51 PM"),
+        (_SENT_AT, None, "11:51 AM UTC"),
+        # Another day than the notice's gets its date.
+        (_SENT_AT - 86_400, "Asia/Shanghai", "Dec 7, 7:51 PM"),
+        (_SENT_AT + 6 * 3600, "Asia/Shanghai", "Dec 9, 1:51 AM"),
+    ],
+)
+def test_notice_times_are_the_persons_clock_with_a_date_on_another_day(
+    at: int, timezone: str | None, expected: str
+) -> None:
+    zone = ZoneInfo(timezone) if timezone else None
+    assert notice_time(at, zone, now=_SENT_AT) == expected
 
 
 async def test_held_messages_do_not_ring(

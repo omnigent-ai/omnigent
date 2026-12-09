@@ -5312,6 +5312,7 @@ def create_app(
             ),
             is_busy=assistant_busy,
             session_host=make_session_host(conversation_store),
+            profiles=assistant_profile_store,
         )
         # Only a deployment that offers Otto runs its mailbox. Everything else reads it
         # from here, so while Otto is off nothing rings, sweeps or takes mail.

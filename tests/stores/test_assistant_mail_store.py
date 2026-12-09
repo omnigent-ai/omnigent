@@ -288,10 +288,16 @@ def test_an_undelivered_notice_joins_the_send_and_is_written_once(
     store.settle_send(_OWNER, send.seq, delivery="queued", pending_id="pending_" + "a" * 32)
 
     notice = store.notice_undelivered(
-        _OWNER, pending_id="pending_" + "a" * 32, target_session_id=_LEAD, text="lost"
+        _OWNER,
+        pending_id="pending_" + "a" * 32,
+        target_session_id=_LEAD,
+        text_for=lambda _send: "lost",
     )
     again = store.notice_undelivered(
-        _OWNER, pending_id="pending_" + "a" * 32, target_session_id=_LEAD, text="lost"
+        _OWNER,
+        pending_id="pending_" + "a" * 32,
+        target_session_id=_LEAD,
+        text_for=lambda _send: "lost",
     )
 
     assert notice.thread_id == send.thread_id and again.deduplicated
