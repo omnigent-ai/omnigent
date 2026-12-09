@@ -90,6 +90,9 @@ def _describe_connect_error(exc: BaseException) -> str:
     """Name the connect failure itself, not the MCP client's one-task exception group."""
     while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
         exc = exc.exceptions[0]
+    # Its message quotes the rejected request bytes, which can be a configured header value.
+    if isinstance(exc, httpx.LocalProtocolError):
+        return "LocalProtocolError: invalid HTTP request; check this server's URL and headers"
     return redact_log_text(f"{type(exc).__name__}: {exc}")
 
 

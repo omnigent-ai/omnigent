@@ -6132,7 +6132,17 @@ describe("Composer MCP status command", () => {
     setComposerState({ boundAgentId: "agent_native", sessionHarness: "claude-native" });
     render(
       <MemoryRouter>
-        <Composer {...composerProps({ agents: [] })} />
+        <Composer
+          {...composerProps({
+            agents: [
+              {
+                id: "agent_native",
+                name: "Native agent",
+                mcp_servers: [{ name: "kb", transport: "http" }],
+              },
+            ],
+          })}
+        />
       </MemoryRouter>,
     );
     fireEvent.change(textarea(), { target: { value: "/mcp" } });

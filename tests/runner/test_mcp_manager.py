@@ -224,6 +224,29 @@ async def test_partial_failure_surfaces_healthy_servers(
 
 
 @pytest.mark.asyncio
+async def test_failed_connect_does_not_report_a_rejected_header_value(
+    patch_connection: dict[str, Any],
+) -> None:
+    """The HTTP client quotes a header value it rejects, so that message is not reported."""
+    header_value = b"synthetic-key-0123456789\n"
+    patch_connection["__raise_for__"]["bad"] = ExceptionGroup(
+        "unhandled errors in a TaskGroup",
+        [httpx.LocalProtocolError(f"Illegal header value {header_value!r}")],
+    )
+    spec = _make_spec(_make_config("bad"))
+    manager = RunnerMcpManager()
+    try:
+        result = await manager.schemas_for(spec)
+        statuses = manager.server_statuses(spec)
+    finally:
+        await manager.shutdown()
+
+    reported = "LocalProtocolError: invalid HTTP request; check this server's URL and headers"
+    assert result.failures == {"bad": reported}
+    assert statuses == [{"name": "bad", "status": "failed", "error": reported}]
+
+
+@pytest.mark.asyncio
 async def test_pool_reuses_connection_for_same_spec(
     patch_connection: dict[str, Any],
     connection_metrics: InMemoryMetricReader,
