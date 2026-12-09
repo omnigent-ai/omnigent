@@ -422,6 +422,11 @@ class SnapshotStores:
             with self._lock:
                 self._in_use.discard(top_level)
 
+    def current(self, top_level: Path) -> SnapshotStore | None:
+        """The store kept for ``top_level`` now; evicting, forgetting or remaking replaces it."""
+        with self._lock:
+            return self._stores.get(top_level)
+
     def path_for(self, top_level: Path) -> Path:
         """A checkout's store, keyed by its discovered top level."""
         key = hashlib.sha256(os.fsencode(str(top_level))).hexdigest()[:24]

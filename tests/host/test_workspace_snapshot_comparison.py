@@ -30,7 +30,13 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     NestedRepositoryHandling,
     ReadBaseFileRequest,
 )
-from omnigent.host.workspace_git import snapshot_capture, snapshot_store, snapshots, working_copy
+from omnigent.host.workspace_git import (
+    snapshot_capture,
+    snapshot_store,
+    snapshot_subscriptions,
+    snapshots,
+    working_copy,
+)
 from omnigent.host.workspace_git.comparison import list_branch_commits
 from omnigent.host.workspace_git.runner import Deadline, GitRepository
 from omnigent.host.workspace_git.working_copy import list_working_copy_changes, read_base_file
@@ -232,6 +238,7 @@ async def test_a_snapshot_whose_objects_went_missing_falls_back_to_committed_cha
     assert [file.path for file in recaptured.files] == ["later.txt", "new.txt"]
 
 
+@pytest.mark.parametrize("recapture", ["read", "capture request"])
 @pytest.mark.parametrize(
     "rebuild_before_reads",
     [False, True],
@@ -242,8 +249,13 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     rebuild_before_reads: bool,
+    recapture: str,
 ) -> None:
-    """An evicted store stays pending even if it was rebuilt before the checkout was read."""
+    """Visiting more checkouts than the host keeps stores for, then coming back.
+
+    An evicted store stays pending even if it was rebuilt before the checkout was read. The
+    recapture starts from a read of the checkout, or from a request for a capture.
+    """
     monkeypatch.setattr(snapshot_store, "MAX_STORES", 1)
     first = _repository(tmp_path / "first")
     (first / "new.txt").write_text("new\n")
@@ -270,20 +282,31 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
 
     monkeypatch.setattr(snapshot_store.SnapshotStores, "store_for", held)
 
-    if rebuild_before_reads:
-        # Read commits first: _changes' missing-object fallback would hide the stale record.
-        listed = await list_branch_commits(first, _commits_request())
+    if recapture == "read":
+        if rebuild_before_reads:
+            # Read commits first: _changes' missing-object fallback would hide the stale record.
+            first_listed = await list_branch_commits(first, _commits_request())
+            assert not first_listed.working_copy.commit
         returning = await _changes(first)
-        await asyncio.wait_for(remade.wait(), 30)
+        assert not returning.base.snapshot.commit and list(returning.files) == []
     else:
-        returning = await _changes(first)
-        await asyncio.wait_for(remade.wait(), 30)
-        listed = await list_branch_commits(first, _commits_request())
+        # Seconds after the last capture, which a request would otherwise answer with.
+        manager = snapshots.working_copy_snapshots()
+        assert manager is not None
+        repository = await GitRepository.discover(first, Deadline(10))
+        assert repository is not None
+        handle = await manager.request_capture(repository, first)
+        answer = await asyncio.wait_for(anext(handle.updates()), 15)
+        handle.close()  # the capture runs on without its caller
+        # A capture runs: the last one's snapshot went with its store.
+        assert answer.phase is not snapshot_subscriptions.CapturePhase.DONE, answer
+    await asyncio.wait_for(remade.wait(), 30)
+    listed = await list_branch_commits(first, _commits_request())
     again = await _changes(first)
 
-    for snapshot in (returning.base.snapshot, listed.working_copy, again.base.snapshot):
+    for snapshot in (listed.working_copy, again.base.snapshot):
         assert not snapshot.commit and snapshot.captured_at_unix == 0 and snapshot.capturing
-    assert list(returning.files) == list(again.files) == []
+    assert list(again.files) == []
     release.set()
     recaptured = await _captured(first)
     assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0

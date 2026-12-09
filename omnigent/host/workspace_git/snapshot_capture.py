@@ -603,7 +603,7 @@ class WorkingCopySnapshots:
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
         if self._closed:  # shut down during the check: the store may be gone
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
-        if self._reusable(state):
+        if self._reusable(state, checkout.top_level):
             # A capture finished seconds ago: answer with it, without running Git.
             return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
         index_state = _index_state(checkout.git_directory)
@@ -637,20 +637,27 @@ class WorkingCopySnapshots:
             if now - state.last_bypass < RETRY_BYPASS_INTERVAL_S:
                 return _answer(CapturePhase.FAILED, problem=state.last_problem)
             state.last_bypass = now
-        elif self._reusable(state):
+        elif self._reusable(state, checkout.top_level):
             return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
         self._start(state, checkout, workspace)
         return self._subscribe(state, Subscription(index_state, head, joined=False))
 
-    def _reusable(self, state: _Checkout) -> bool:
+    def _reusable(self, state: _Checkout, top_level: Path) -> bool:
         """Whether an asked-for capture answers with the last one: idle, current and recent."""
         now = self._clock()
+        snapshot = state.snapshot
         return (
             not state.running()
             and now >= state.retry_after
             and state.finished_at is not None
             and not state.stale
             and now - state.finished_at < REUSE_WITHIN_S
+            # A snapshot's commit is only there while its store is the one kept for it.
+            and (
+                snapshot is None
+                or snapshot.commit is None
+                or self._stores.current(top_level) is state.store_record
+            )
         )
 
     def _subscribe(self, state: _Checkout, subscription: Subscription) -> CaptureHandle:
@@ -698,9 +705,12 @@ class WorkingCopySnapshots:
         state = self._checkouts.get(checkout.top_level)
         if state is None or state.store is None or state.store_record is None:
             return None
-        if not await asyncio.to_thread(state.store_record.intact):
-            # Dropped now, not when the next capture makes the store again: one made again at
-            # the same path would pass this check without the snapshot's objects.
+        # By identity first: a store made again at the same path passes the old record's check
+        # without the snapshot's objects, whoever started the capture making it.
+        record = state.store_record
+        if self._stores.current(checkout.top_level) is not record or not await asyncio.to_thread(
+            record.intact
+        ):
             state.stale = True
             state.drop_snapshot()
             return None
