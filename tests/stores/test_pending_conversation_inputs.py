@@ -16,6 +16,7 @@ from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     STARTUP_LABEL,
+    PendingInputState,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -229,6 +230,121 @@ def test_host_pagination_and_workspace_isolation(db_uri):
             {"host": bytes.fromhex(host_id), "after": bytes.fromhex(ids[0])},
         ).all()
     assert "ix_conversation_metadata_host_id" in str(plan)
+
+
+def test_saved_input_and_its_startup_label_commit_together(db_uri):
+    store = SqlAlchemyConversationStore(db_uri)
+    fresh, launching, failing = (store.create_conversation().id for _ in range(3))
+    store.set_labels(launching, {STARTUP_LABEL: "pending"})
+    store.set_labels(failing, {STARTUP_LABEL: "failed"})
+    for session_id in (fresh, launching, failing):
+        store.append(session_id, [_input()])
+    assert store.get_labels(fresh, (STARTUP_LABEL,)) == {STARTUP_LABEL: "ready"}
+    assert store.get_labels(launching, (STARTUP_LABEL,)) == {STARTUP_LABEL: "pending"}
+    assert store.get_labels(failing, (STARTUP_LABEL,)) == {STARTUP_LABEL: "failed"}
+
+    # A save that fails after its label was written leaves neither behind.
+    crashed = store.create_conversation().id
+
+    def fail_item_insert(_conn, _cursor, statement, *_args):
+        if statement.upper().startswith("INSERT INTO CONVERSATION_ITEMS"):
+            raise RuntimeError("storage failure")
+
+    engine = store._conv_engine
+    event.listen(engine, "before_cursor_execute", fail_item_insert)
+    try:
+        with pytest.raises(Exception, match="storage failure"):
+            store.append(crashed, [_input()])
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_item_insert)
+    assert store.list_pending_inputs(crashed) == []
+    assert store.get_labels(crashed, (STARTUP_LABEL,)) == {}
+
+
+def test_saved_inputs_racing_settlement_always_keep_the_label(db_uri):
+    """Every saved input stays findable by its label, whichever of a save and a
+    settlement (finish or cancel) commits first."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    for round_index in range(8):
+        cancel = round_index % 2 == 1
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            saves = [pool.submit(store.append, session_id, [_input()]) for _ in range(2)]
+            settled = pool.submit(store.settle_pending_inputs, session_id, cancel=cancel)
+            for future in [*saves, settled]:
+                future.result()
+        if store.list_pending_inputs(session_id):
+            assert STARTUP_LABEL in store.get_labels(session_id, (STARTUP_LABEL,))
+        store.settle_pending_inputs(session_id, cancel=True)
+        assert store.list_pending_inputs(session_id) == []
+        assert store.get_labels(session_id, (STARTUP_LABEL,)) == {}
+
+
+@pytest.mark.parametrize("separate_labels", [False, True], ids=["shared", "separate"])
+def test_host_startup_pages_select_sessions_with_startup_work(db_uri, tmp_path, separate_labels):
+    from omnigent.server.managed_hosts import MOVE_CLAIM_RUNNER_ID_PREFIX
+
+    store = SqlAlchemyConversationStore(
+        db_uri,
+        conversation_storage_location=(
+            f"sqlite:///{tmp_path / 'conversations.db'}" if separate_labels else None
+        ),
+    )
+    host_id = uuid4().hex
+
+    def host_session() -> str:
+        session_id = store.create_conversation().id
+        store.set_host_id(session_id, host_id, "/tmp/workspace")
+        return session_id
+
+    idle, saved, failed, cancelled, counted, reported, moving, lookalike = (
+        host_session() for _ in range(8)
+    )
+    store.append(saved, [_input()])
+    store.set_labels(failed, {STARTUP_LABEL: "failed"})
+    store.set_labels(cancelled, {STARTUP_LABEL: "cancelled"})
+    assert store.replace_automatic_expiry(counted, expected=None, value='{"c":1}')
+    assert store.replace_automatic_expiry(reported, expected=None, value=uuid4().hex)
+    store.set_runner_id(moving, f"{MOVE_CLAIM_RUNNER_ID_PREFIX}{uuid4().hex[:20]}")
+    # "_" in the claim prefix must not match any character.
+    store.set_runner_id(lookalike, f"runnerXtokenXmoveX{uuid4().hex[:20]}")
+    elsewhere = store.create_conversation().id
+    store.set_host_id(elsewhere, uuid4().hex, "/tmp/workspace")
+    store.append(elsewhere, [_input()])
+    expected = sorted([saved, cancelled, counted, moving])
+
+    def startup_page(after, limit):
+        return store.list_host_startup_conversation_ids(
+            host_id, move_claim_prefix=MOVE_CLAIM_RUNNER_ID_PREFIX, after=after, limit=limit
+        )
+
+    assert startup_page(None, 200) == (expected, None)
+    # Pages chain by cursor; one that labels live apart from may select none.
+    selected, after = startup_page(None, 3)
+    while after is not None:
+        ids, after = startup_page(after, 3)
+        selected += ids
+    assert selected == expected
+    assert idle in store.list_host_conversation_ids(host_id)
+
+
+def test_batched_pending_states_match_each_sessions_inputs(db_uri):
+    store = SqlAlchemyConversationStore(db_uri)
+    busy, quiet, empty = (store.create_conversation().id for _ in range(3))
+    first, second, _third = store.append(busy, [_input(), _input(), _input()])
+    store.transition_pending_input(busy, first.id, expected="in_progress", status="incomplete")
+    store.transition_pending_input(busy, second.id, expected="in_progress", status="failed")
+    store.append(quiet, [_input()])
+    states = store.list_pending_input_states([busy, quiet, empty, busy])
+    assert states == {
+        session_id: [
+            PendingInputState(item.id, item.status)
+            for item in store.list_pending_inputs(session_id)
+        ]
+        for session_id in (busy, quiet)
+    }
+    assert [state.status for state in states[busy]] == ["incomplete", "failed", "in_progress"]
+    assert store.list_pending_input_states([]) == {}
 
 
 @pytest.mark.asyncio

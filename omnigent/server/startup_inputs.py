@@ -54,6 +54,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     ConversationStore,
     DeliveryClaim,
+    PendingInputState,
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
@@ -83,6 +84,11 @@ _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
 )
+# Sessions a host worker reads per page.
+_HOST_PAGE_SIZE = 32
+# How often a host worker visits every session, not only labelled ones, in case
+# a saved input lost its startup label (e.g. a label deleted by hand).
+_FULL_SWEEP_INTERVAL_S = 600.0
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
@@ -196,6 +202,14 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
             conv = await asyncio.to_thread(store.get_conversation, session_id)
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
                 pending_inputs.mark_interrupted(session_id, [pending_id])
+
+
+@dataclass(frozen=True)
+class _HostPage:
+    """One page of a host's sessions and their saved inputs, each read in one batch."""
+
+    conversations: dict[str, Conversation]
+    pending: dict[str, list[PendingInputState]]
 
 
 @dataclass
@@ -934,22 +948,30 @@ class ManagedStartupInputs:
         async def serve() -> None:
             after = None
             delay = 0.25
+            # The first scan visits every session, then one does every interval.
+            next_sweep = 0.0
+            sweeping = True
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
                 busy = False
                 try:
                     housekeeping_enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
-                    ids = await asyncio.to_thread(
-                        self.conversations.list_host_conversation_ids, host_id, after=after
+                    if after is None:
+                        sweeping = time.monotonic() >= next_sweep
+                    scanned = await self._scan_host_page(
+                        app,
+                        connection,
+                        after,
+                        sweep=sweeping,
+                        housekeeping_enabled=housekeeping_enabled,
                     )
-                    for session_id in ids:
-                        if self.hosts.get(host_id) is not connection:
-                            return
-                        busy |= await self._recover_session(
-                            app, session_id, connection, housekeeping_enabled=housekeeping_enabled
-                        )
-                    after = ids[-1] if len(ids) == 32 else None
+                    if scanned is None:
+                        return
+                    busy, next_after = scanned
+                    if sweeping and next_after is None:
+                        next_sweep = time.monotonic() + _FULL_SWEEP_INTERVAL_S
+                    after = next_after
                     delay = 0.25 if busy or after else min(delay * 2, 30.0)
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
@@ -1167,6 +1189,56 @@ class ManagedStartupInputs:
             if self._drains.get(key, (None, None))[1] is wake:
                 self._drains.pop(key, None)
 
+    async def _scan_host_page(
+        self,
+        app: Any,
+        connection: HostConnection,
+        after: str | None,
+        *,
+        sweep: bool,
+        housekeeping_enabled: bool,
+    ) -> tuple[bool, str | None] | None:
+        """
+        Advance one page of the host's sessions, read in batches.
+
+        A sweep visits every session; otherwise only those with startup work,
+        which a saved input's label marks from the moment it is saved.
+
+        :returns: Whether work is in flight and the next page's cursor, or
+            ``None`` once *connection* no longer serves the host.
+        """
+        from omnigent.server.managed_hosts import MOVE_CLAIM_RUNNER_ID_PREFIX
+
+        host_id = connection.host_id
+        if sweep:
+            ids = await asyncio.to_thread(
+                self.conversations.list_host_conversation_ids,
+                host_id,
+                after=after,
+                limit=_HOST_PAGE_SIZE,
+            )
+            next_after = ids[-1] if len(ids) == _HOST_PAGE_SIZE else None
+        else:
+            ids, next_after = await asyncio.to_thread(
+                self.conversations.list_host_startup_conversation_ids,
+                host_id,
+                move_claim_prefix=MOVE_CLAIM_RUNNER_ID_PREFIX,
+                after=after,
+                limit=_HOST_PAGE_SIZE,
+            )
+        page = _HostPage(
+            await asyncio.to_thread(self.conversations.get_conversations, ids),
+            await asyncio.to_thread(self.conversations.list_pending_input_states, ids),
+        )
+        busy = False
+        for session_id in ids:
+            if self.hosts.get(host_id) is not connection:
+                return None
+            busy |= await self._recover_session(
+                app, session_id, connection, housekeeping_enabled=housekeeping_enabled, page=page
+            )
+        return busy, next_after
+
     async def _recover_session(
         self,
         app: Any,
@@ -1174,9 +1246,19 @@ class ManagedStartupInputs:
         connection: HostConnection,
         *,
         housekeeping_enabled: bool | None = None,
+        page: _HostPage | None = None,
     ) -> bool:
-        """Advance one session's startup here; return whether work is in flight."""
-        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        """Advance one session's startup here; return whether work is in flight.
+
+        :param page: The session's page, read in batches by the host worker. Its
+            saved inputs were read before this session's catch-up, so a note that
+            catch-up saves waits for the next pass.
+        """
+        conv = (
+            page.conversations.get(session_id)
+            if page is not None
+            else await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        )
         if conv is None or conv.host_id != connection.host_id:
             return False
         from omnigent.server.managed_hosts import is_move_claim, move_claim_is_live
@@ -1191,7 +1273,11 @@ class ManagedStartupInputs:
             return False
         if state != "cancelled":
             await self._housekeeping(app, session_id, enabled=housekeeping_enabled)
-        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        items: list[ConversationItem] | list[PendingInputState] = (
+            page.pending.get(session_id, [])
+            if page is not None
+            else await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        )
         if state == "cancelled":
             interrupted = [item for item in items if item.status == "incomplete"]
             if interrupted:
@@ -1211,10 +1297,17 @@ class ManagedStartupInputs:
                 # A continuation closed the queue; its back-off decides the next try.
                 return False
             if head.status == "in_progress" and key not in self._deliveries:
-                task = asyncio.create_task(
-                    self._deliver(app, session_id, head), name=f"startup-input-{session_id}"
+                # A batched page holds no payloads; read the one to deliver.
+                item = (
+                    head
+                    if isinstance(head, ConversationItem)
+                    else await asyncio.to_thread(self.conversations.get_item, session_id, head.id)
                 )
-                self._deliveries[key] = task
+                if item is not None:
+                    task = asyncio.create_task(
+                        self._deliver(app, session_id, item), name=f"startup-input-{session_id}"
+                    )
+                    self._deliveries[key] = task
             elif head.status == "incomplete":
                 self._watch_receipt(session_id, head.id)
             return head.status == "in_progress"

@@ -20,7 +20,12 @@ from fastapi import FastAPI
 from starlette.datastructures import Headers
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
+from omnigent.entities.conversation import (
+    ConversationItem,
+    ErrorData,
+    MessageData,
+    NewConversationItem,
+)
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
@@ -49,6 +54,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
     RecordingRunner,
@@ -1892,6 +1898,66 @@ async def test_input_saved_while_startup_finishes_is_still_delivered(
     assert await startup._recover_session(env.app, session_id, connection) is True
     await asyncio.sleep(0)
     assert delivered == [saved.id]
+
+
+async def test_host_scan_visits_only_labelled_sessions_from_batched_pages(
+    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle host costs one query a scan; saved input is found, with its payload,
+    and one whose label was lost is left to the periodic full sweep."""
+    env = startup_env
+    host_id = uuid4().hex
+    connection = _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+
+    async def bound_session() -> str:
+        session_id = await _create(env, initial_input=None)
+        env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+        env.conv_store.set_runner_id(session_id, uuid4().hex)
+        assert await startup._recover_session(env.app, session_id, connection) is False
+        return session_id
+
+    for _ in range(3):
+        await bound_session()
+
+    async def scan(*, sweep: bool) -> tuple[bool, str | None] | None:
+        return await startup._scan_host_page(
+            env.app, connection, None, sweep=sweep, housekeeping_enabled=True
+        )
+
+    with recorded_statements(db_uri) as statements:
+        assert await scan(sweep=False) == (False, None)
+    # SQLite sets connection pragmas on checkout; the scan itself is one query.
+    queries = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert len(queries) == 1, queries
+
+    delivered: list[ConversationItem] = []
+
+    async def deliver(_app: Any, _session_id: str, item: ConversationItem) -> None:
+        delivered.append(item)
+
+    monkeypatch.setattr(startup, "_deliver", deliver)
+    saved_session, unlabelled_session = await bound_session(), await bound_session()
+    saved, unlabelled = [
+        await startup.enqueue(
+            session_id,
+            SessionEventInput.model_validate(_INPUT),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+        )
+        for session_id in (saved_session, unlabelled_session)
+    ]
+    env.conv_store.delete_label(unlabelled_session, STARTUP_LABEL)
+    assert await scan(sweep=False) == (True, None)
+    await asyncio.sleep(0)
+    assert [item.id for item in delivered] == [saved.id]
+    assert isinstance(delivered[0].data, MessageData) and _TEXT in json.dumps(
+        delivered[0].data.content
+    )
+    assert await scan(sweep=True) == (True, None)
+    await asyncio.sleep(0)
+    assert [item.id for item in delivered] == [saved.id, unlabelled.id]
 
 
 async def _listed_status(env: _Env, session_id: str) -> str:
