@@ -6853,6 +6853,20 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)
 
+    def list_host_ids_for_runner(self, runner_id: str) -> set[str]:
+        """Read the runner's host ids from metadata alone, through the runner index."""
+        with self._session("list_runner_host_ids") as session:
+            rows = session.execute(
+                select(SqlConversationMetadata.host_id)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.runner_id == runner_id,
+                    SqlConversationMetadata.host_id.is_not(None),
+                )
+                .distinct()
+            ).scalars()
+            return {host_id for host_id in rows if host_id is not None}
+
     def list_conversations_by_runner_id(
         self,
         runner_id: str,
