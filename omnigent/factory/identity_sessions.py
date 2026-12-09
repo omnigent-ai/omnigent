@@ -16,6 +16,7 @@ replaces a live identity session; this route resumes it.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from typing import Annotated, Any
@@ -242,6 +243,7 @@ async def start_identity_session(
             started_by=caller.user_id if manager_start or router_start else None,
             starter_authority=starter_authority,
             router_start=router_start,
+            router_check=is_live_router if router_start else None,
         )
 
 
@@ -254,6 +256,7 @@ async def _start_identity_session(
     started_by: str | None = None,
     starter_authority: RoleSessionAuthority | None = None,
     router_start: bool = False,
+    router_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Resume the identity's live session, or start one.
 
@@ -282,6 +285,11 @@ async def _start_identity_session(
     project = caller.project
 
     async def require_starter_access() -> None:
+        if router_check is not None and not await asyncio.to_thread(router_check):
+            raise OmnigentError(
+                "Only the project owner or current router can start this identity's session",
+                code=ErrorCode.FORBIDDEN,
+            )
         if started_by is not None and not router_start:
             level = await asyncio.to_thread(factory.project_level, project, started_by)
             if level is None or level < LEVEL_MANAGE:

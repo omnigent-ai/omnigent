@@ -280,7 +280,8 @@ def require_orchestration_source(
 
     def project_message_allowed(root: Conversation, chain: Sequence[Conversation]) -> bool:
         if not root.project_id or any(
-            session.labels.get(SIDE_CHAT_LABEL_KEY) == "1" for session in chain
+            session.side_chat_parent_id or session.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+            for session in chain
         ):
             return False
         try:

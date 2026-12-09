@@ -533,28 +533,44 @@ async def test_the_live_router_cannot_refresh_revoked_request_authority(
     )
 
 
-@pytest.mark.parametrize("source_kind", ["non-router", "former-router"])
+@pytest.mark.parametrize(
+    "source_kind",
+    ["non-router", "former-router", "replaced-during-start", "replaced-during-wake"],
+)
 async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
     client_for: Any,  # noqa: F811
     db_uri: str,
     source_kind: str,
 ) -> None:
+    """Reject stale router grants, including replacement after the start snapshot."""
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     _share(db_uri, project_id, LEVEL_MANAGE)
     source = _agent_in(db_uri, project_id)
-    if source_kind == "former-router":
-        identities = SqlAlchemyProjectIdentityStore(db_uri)
-        conversations = SqlAlchemyConversationStore(db_uri)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    router_identity_id = None
+    current_id = source[ORCHESTRATION_SOURCE_HEADER]
+    expected_target = None
+    if source_kind != "non-router":
         lead = await _start(client, project_id, "orchestrator")
         assert lead.status_code == 200, lead.text
         former_id = lead.json()["session_id"]
-        current_id = source[ORCHESTRATION_SOURCE_HEADER]
         lead_identity = identities.get_identity(project_id, "orchestrator")
         assert lead_identity is not None
+        router_identity_id = lead_identity.id
         conversations.set_labels(current_id, {PROJECT_IDENTITY_LABEL_KEY: lead_identity.id})
-        identities.set_active_session(project_id, lead_identity.id, current_id)
+        if source_kind == "former-router":
+            identities.set_active_session(project_id, lead_identity.id, current_id)
+        if source_kind == "replaced-during-wake":
+            target = await _start(client, project_id, identity_id)
+            assert target.status_code == 200, target.text
+            expected_target = target.json()["session_id"]
         token = f"runner-{uuid.uuid4().hex}"
         conversations.set_runner_id(former_id, token_bound_runner_id(token))
         source = {
@@ -563,16 +579,40 @@ async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
             RUNNER_TUNNEL_TOKEN_HEADER: token,
         }
     _as(db_uri, source, BOB)
+    before = {
+        session.id
+        for session in conversations.list_conversations(limit=100, include_archived=True).data
+    }
+    replaced = False
 
-    failed, output = await _call(client, source, "identity_session", identity_id=identity_id)
+    def replace_after_snapshot(_session):
+        nonlocal replaced
+        if (
+            source_kind.startswith("replaced-during-")
+            and not replaced
+            and (current_query_name() or "").endswith(".prepare_project_identity_session")
+        ):
+            replaced = True
+            assert router_identity_id is not None
+            identities.set_active_session(project_id, router_identity_id, current_id)
+
+    sa.event.listen(sa.orm.Session, "after_commit", replace_after_snapshot)
+    try:
+        failed, output = await _call(client, source, "identity_session", identity_id=identity_id)
+    finally:
+        sa.event.remove(sa.orm.Session, "after_commit", replace_after_snapshot)
 
     assert failed and "Only the project owner" in output, output
-    assert (
-        SqlAlchemyProjectIdentityStore(db_uri)
-        .get_identity(project_id, identity_id)
-        .active_session_id
-        is None
-    )
+    assert identities.get_identity(project_id, identity_id).active_session_id == expected_target
+    assert {
+        session.id
+        for session in conversations.list_conversations(limit=100, include_archived=True).data
+    } == before
+    if source_kind.startswith("replaced-during-"):
+        assert router_identity_id is not None
+        assert (
+            identities.get_identity(project_id, router_identity_id).active_session_id == current_id
+        )
 
 
 @pytest.mark.parametrize("features", ["", "factory"], ids=["deployment-off", "project-off"])

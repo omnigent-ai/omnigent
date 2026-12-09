@@ -96,6 +96,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
         "direct-edit-share",
         "side-chat",
         "side-chat-child",
+        "native-side-chat-child",
         "sibling-launch",
     ],
 )
@@ -136,6 +137,16 @@ async def test_shared_factory_project_messages_keep_private_boundaries(
     elif restriction == "direct-edit-share":
         app.state.permission_store.ensure_user("outsider@example.com")
         app.state.permission_store.grant("outsider@example.com", source_id, LEVEL_EDIT)
+    elif restriction == "native-side-chat-child":
+        child = store.create_conversation(
+            title="Native side chat",
+            parent_conversation_id=source_id,
+            agent_id=source.agent_id,
+            runner_id=source.runner_id,
+            project_id=source.project_id,
+            side_chat_parent_id=source_id,
+        )
+        headers = {**headers, ORCHESTRATION_SOURCE_HEADER: child.id}
     elif restriction.startswith("side-chat"):
         side_headers = _agent_in(db_uri, source.project_id)
         side_id = side_headers[ORCHESTRATION_SOURCE_HEADER]
