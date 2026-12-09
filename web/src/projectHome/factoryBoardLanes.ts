@@ -3,10 +3,10 @@
 
 import { useState } from "react";
 
-/** An open lane's narrowest width (min-w-52), a strip (w-12) and the gap between lanes (gap-3), in px. */
+/** An open lane's narrowest width (min-w-52), a strip (w-12) and the gap between lanes (gap-4), in px. */
 export const LANE_MIN_PX = 208;
 export const LANE_STRIP_PX = 48;
-export const LANE_GAP_PX = 12;
+export const LANE_GAP_PX = 16;
 /** The lane row's padding on each side (px-4). */
 export const BOARD_PADDING_PX = 16;
 /** Below this the board doesn't fit lanes to its width; two open lanes need at least this. */

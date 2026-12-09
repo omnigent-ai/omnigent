@@ -18,6 +18,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   factoryKeys,
   markTicketSeen,
+  type TicketReadPages,
   type ProjectIdentity,
   type TicketEvent,
   type TicketLabel,
@@ -164,7 +165,7 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position);
+  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, viewerId);
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,
@@ -235,10 +236,14 @@ export function FactoryTicketActivity({
             This activity item is unavailable.
           </p>
         )}
-      <ol ref={listRef} className="flex flex-col gap-3 text-sm">
+      <ol
+        ref={listRef}
+        className="relative flex flex-col gap-3 text-sm before:absolute before:inset-y-3 before:left-3 before:border-l before:border-border"
+      >
         {grouped.map((group) => {
           const renderEntry = (entry: TicketEvent) => (
             <ActivityEntry
+              projectId={projectId}
               key={entry.id}
               event={entry}
               labelsBefore={labelsBefore.get(entry.id)}
@@ -284,6 +289,7 @@ export function FactoryTicketActivity({
 }
 
 function ActivityEntry({
+  projectId,
   event,
   labelsBefore,
   roles,
@@ -291,6 +297,7 @@ function ActivityEntry({
   fileSessionId,
   current,
 }: {
+  projectId: string;
   event: TicketEvent;
   labelsBefore: readonly TicketLabel[] | undefined;
   roles: ReadonlyMap<string, ProjectIdentity>;
@@ -305,33 +312,51 @@ function ActivityEntry({
     <li
       data-testid="factory-ticket-event"
       data-ticket-event-position={event.position}
-      className="flex scroll-mt-4 flex-col gap-1"
+      className="relative flex scroll-mt-4 items-start gap-3"
       aria-current={current ? "true" : undefined}
     >
-      <span className="flex items-start gap-1.5 text-muted-foreground">
+      <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-background [&>[data-slot=avatar]]:size-6">
         {actor.avatar}
-        <span className="min-w-0 flex-1 wrap-anywhere">
-          <span className="text-foreground" title={actor.title}>
-            {actor.name}
-          </span>{" "}
-          {eventSummary(event, labelsBefore)}
-          {tag && (
-            <>
-              {" "}
-              <Badge variant="secondary" className="align-middle">
-                {tag}
-              </Badge>
-            </>
-          )}{" "}
-          · <SessionUpdatedLabel updatedAt={event.created_at} />
-        </span>
+        {event.session_id && (
+          <span
+            role="img"
+            aria-label="Agent"
+            className="absolute -right-1 -bottom-1 rounded-full border bg-background p-0.5"
+          >
+            <BotIcon aria-hidden className="size-2" />
+          </span>
+        )}
       </span>
-      {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
-      {body !== null && (
-        <div className="rounded-md bg-muted/40 p-2">
-          <FoldedTicketMarkdown sessionId={fileSessionId}>{body}</FoldedTicketMarkdown>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex items-start justify-between gap-3 text-muted-foreground">
+          <span className="min-w-0 wrap-anywhere">
+            <span className="text-foreground" title={actor.title}>
+              {actor.name}
+            </span>
+            {event.session_id && event.user_id && (
+              <span title={event.user_id}>, for {personLabel(event.user_id, viewerId)}</span>
+            )}{" "}
+            {eventSummary(event, labelsBefore)}
+            {tag && (
+              <>
+                {" "}
+                <Badge variant="secondary" className="align-middle">
+                  {tag}
+                </Badge>
+              </>
+            )}
+          </span>
+          <span className="shrink-0 whitespace-nowrap text-right text-xs">
+            <SessionUpdatedLabel updatedAt={event.created_at} />
+          </span>
         </div>
-      )}
+        {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
+        {body !== null && (
+          <FoldedTicketMarkdown sessionId={fileSessionId} projectId={projectId}>
+            {body}
+          </FoldedTicketMarkdown>
+        )}
+      </div>
     </li>
   );
 }
@@ -351,8 +376,10 @@ function AgentNotesFold({
   const label = `${notes.length} agent ${notes.length === 1 ? "note" : "notes"}`;
   return (
     <>
-      <li className="flex items-center gap-1.5 text-muted-foreground">
-        <BotIcon aria-hidden className="size-3.5" />
+      <li className="relative flex items-center gap-3 text-muted-foreground">
+        <span className="z-10 flex size-6 shrink-0 items-center justify-center bg-background">
+          <BotIcon aria-hidden className="size-3.5" />
+        </span>
         <Button
           type="button"
           variant="link"
@@ -452,11 +479,16 @@ function ActivityPageLoader({
 }
 
 /** Mark only the rendered boundary read; a partial legacy page keeps the unread dot. */
-function useMarkSeen(projectId: string, ticketId: string, lastPosition: number | undefined) {
+function useMarkSeen(
+  projectId: string,
+  ticketId: string,
+  lastPosition: number | undefined,
+  viewerId: string | null,
+) {
   const queryClient = useQueryClient();
   useEffect(() => {
     if (lastPosition === undefined) return;
-    const laneKey = [...factoryKeys.board(projectId), "lane"];
+    const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition)
       .then(async ({ seen_position }) => {
         // A stale lane response must not restore a marker the server acknowledged.
@@ -469,6 +501,25 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
           queryKey: laneKey,
           predicate: (query) => interruptedKeys.has(query.queryHash),
         });
+        queryClient.setQueriesData<TicketReadPages>(
+          { queryKey: factoryKeys.boardReadState(projectId, viewerId) },
+          (pages) =>
+            pages &&
+            Object.fromEntries(
+              Object.entries(pages).map(([cursor, rows]) => [
+                cursor,
+                rows.map((row) => {
+                  if (row.ticket_id !== ticketId) return row;
+                  const effectiveSeen = Math.max(row.seen_position ?? -1, seen_position);
+                  return {
+                    ...row,
+                    seen_position: effectiveSeen,
+                    unread: row.last_position > effectiveSeen,
+                  };
+                }),
+              ]),
+            ),
+        );
         queryClient.setQueriesData<InfiniteData<LanePage>>(
           { queryKey: laneKey },
           (data) =>
@@ -513,5 +564,5 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
-  }, [projectId, ticketId, lastPosition, queryClient]);
+  }, [projectId, ticketId, lastPosition, queryClient, viewerId]);
 }

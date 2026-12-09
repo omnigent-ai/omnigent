@@ -1427,11 +1427,11 @@ describe("ChatPage warm switch", () => {
     window.getSelection()?.removeAllRanges();
     window.getSelection()?.addRange(range);
     fireEvent(document, new Event("selectionchange"));
-    expect(screen.getByRole("button", { name: "Reply ↵" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reply" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
 
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
     expect(transcriptNode()).toBe(surface);
   });
 });
@@ -1533,7 +1533,9 @@ describe("warm switch panel mask", () => {
     ).not.toBeNull();
     browserSetActive.mockClear();
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-    expect(browserSetActive).toHaveBeenCalledWith(null);
+    // Detached once the switch's change settles, before the next paint.
+    await waitFor(() => expect(browserSetActive).toHaveBeenCalledWith(null));
+    expect(browserSetActive).not.toHaveBeenCalledWith("browser-tab:conv_a:docs");
     expect(document.querySelector("[data-native-browser-view]")).toBeNull();
   });
 

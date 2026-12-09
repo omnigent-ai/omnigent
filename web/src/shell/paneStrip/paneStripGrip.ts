@@ -1,23 +1,18 @@
-// Where on a movable pane's toolbar a press lands: the band around its move handle, which moves
-// the pane, or the rest of the blank space, where a double-click maximizes it. A toolbar too
-// narrow for both moves from anywhere, and a double-click anywhere maximizes.
+// Where on a movable pane's toolbar a press lands: its title, the grip that moves the pane, or
+// the rest of the blank space, where a double-click maximizes it. A compact toolbar's grip is
+// its icon alone.
 
-/** The band around the handle, centred on the toolbar, that moves the pane. */
-export const PANE_GRIP_BAND_PX = 120;
-/** The narrowest toolbar that splits its blank space into the band and the rest. */
-export const PANE_GRIP_MIN_ROW_PX = PANE_GRIP_BAND_PX * 3;
+/** The toolbar's title, its icon and name: the grip a movable pane is dragged by. */
+export const PANE_STRIP_GRIP_ATTRIBUTE = "data-pane-strip-grip";
 
-/** `grip`: the band around the handle. `row`: the rest. `whole`: a narrow row, both at once. */
+/** `grip`: the title. `row`: the rest. `whole`: a row that moves from anywhere, both at once. */
 export type PaneStripZone = "grip" | "row" | "whole";
 
-/** The zone of a toolbar spanning `row` that a pointer at `clientX` is over. */
-export function paneStripZone(
-  row: { left: number; width: number },
-  clientX: number,
-): PaneStripZone {
-  if (row.width < PANE_GRIP_MIN_ROW_PX) return "whole";
-  const centre = row.left + row.width / 2;
-  return Math.abs(clientX - centre) <= PANE_GRIP_BAND_PX / 2 ? "grip" : "row";
+/** The zone of a row whose title is its grip that a pointer over `target` is in. */
+export function paneStripZone(target: EventTarget | null): PaneStripZone {
+  return target instanceof Element && target.closest(`[${PANE_STRIP_GRIP_ATTRIBUTE}]`) !== null
+    ? "grip"
+    : "row";
 }
 
 /** Whether a press in `zone` moves the pane. */

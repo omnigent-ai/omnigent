@@ -44,6 +44,11 @@ export interface Space {
    * servers omit it, and then no space is a draft.
    */
   draft?: SpaceDraft | null;
+  /**
+   * The newest revision of a template that nothing has published yet, shown to a viewer who may
+   * publish it. Null otherwise; older servers omit it.
+   */
+  pending_revision_id?: string | null;
 }
 
 export interface SpaceDraft {
@@ -270,6 +275,11 @@ function parseSpace(value: unknown): Space {
       : isRecord(value.draft) && typeof value.draft.description === "string"
         ? { draft: { description: value.draft.description } }
         : {}),
+    ...(value.pending_revision_id === null
+      ? { pending_revision_id: null }
+      : typeof value.pending_revision_id === "string"
+        ? { pending_revision_id: value.pending_revision_id }
+        : {}),
   };
 }
 
@@ -403,19 +413,28 @@ export async function listSharedSpaces(signal?: AbortSignal): Promise<SharedSpac
   return items.map(parseSharedSpace);
 }
 
-/** A space shared with the viewer as a template only: they can make their own from it. */
-/** A template shared with the viewer, by the ID its link carries. */
+/** Sample records by collection, as a template or a revision starts with. */
+export type SpaceRecordDefaults = Record<string, { id: string; value: unknown }[]>;
+
+/** A template the viewer can make a space from, by the ID its link carries. */
 export interface SpaceTemplateShare {
   /** The template's ID, its space's code scope; its link is `/space/template/<id>`. */
   id: string;
   name: string;
   /** The owner's display name. */
   owner_email: string;
+  /** `"owner"` for the viewer's own template. Older servers omit it. */
+  shared_via?: "owner" | "user" | "group" | "opened";
 }
 
 /** A template opened by its link: what it is, read from its published code alone. */
 export interface SpaceTemplateSummary extends SpaceTemplateShare {
   capabilities: string[];
+  /** The template's page, for its preview; older servers omit it. */
+  html: string | null;
+  sdk_version: number;
+  /** The sample records a space made from it starts with, for its preview. */
+  collection_defaults: SpaceRecordDefaults;
   collections: string[];
   /** How many records each collection starts with in a space made from it. */
   default_records: Record<string, number>;
@@ -426,12 +445,19 @@ function parseTemplateShare(item: unknown): SpaceTemplateShare | null {
   if (!isRecord(item) || typeof item.name !== "string" || typeof item.owner_email !== "string") {
     return null;
   }
-  return typeof item.template_id === "string"
-    ? { id: item.template_id, name: item.name, owner_email: item.owner_email }
-    : null;
+  if (typeof item.template_id !== "string") return null;
+  const via = item.shared_via;
+  return {
+    id: item.template_id,
+    name: item.name,
+    owner_email: item.owner_email,
+    ...(via === "owner" || via === "user" || via === "group" || via === "opened"
+      ? { shared_via: via }
+      : {}),
+  };
 }
 
-/** Every template shared with the viewer, for New space. */
+/** The viewer's own templates and those shared with them, for New space. */
 export async function listSpaceTemplateShares(signal?: AbortSignal): Promise<SpaceTemplateShare[]> {
   const { items } = await everyPage(`${SPACES_PATH}/templates`, {}, signal, "space templates");
   return items.flatMap((item) => {
@@ -464,29 +490,72 @@ export async function getSpaceTemplate(
       ),
     ),
     guide: typeof revision.guide === "string" ? revision.guide : null,
+    html: typeof revision.html === "string" ? revision.html : null,
+    sdk_version: typeof revision.sdk_version === "number" ? revision.sdk_version : 1,
+    collection_defaults: parseRecordDefaults(revision.collection_defaults),
+  };
+}
+
+/** Sample records by collection, keeping the entries that are a record with an ID. */
+function parseRecordDefaults(value: unknown): SpaceRecordDefaults {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).map(([collection, records]) => [
+      collection,
+      Array.isArray(records)
+        ? records.flatMap((record) =>
+            isRecord(record) && typeof record.id === "string"
+              ? [{ id: record.id, value: record.value }]
+              : [],
+          )
+        : [],
+    ]),
+  );
+}
+
+/**
+ * A revision of a space the viewer may publish, with its page and sample records. Used for a
+ * template draft's preview.
+ */
+export async function getSpaceRevision(
+  appId: string,
+  revisionId: string,
+  signal?: AbortSignal,
+): Promise<SpaceContent & { collection_defaults: SpaceRecordDefaults }> {
+  const body = await spaceRequest(appPath(appId, `/revisions/${encodeURIComponent(revisionId)}`), {
+    signal,
+  });
+  if (!isRecord(body) || typeof body.revision_id !== "string" || typeof body.html !== "string") {
+    throw malformed("revision");
+  }
+  return {
+    revision_id: body.revision_id,
+    html: body.html,
+    sdk_version: typeof body.sdk_version === "number" ? body.sdk_version : 1,
+    capabilities: Array.isArray(body.capabilities)
+      ? body.capabilities.filter((item): item is string => typeof item === "string")
+      : [],
+    collection_defaults: parseRecordDefaults(body.collection_defaults),
   };
 }
 
 /**
  * Makes a space the viewer owns from a template: its published code, with the records it
- * defines as defaults. Resolves the new space.
+ * defines as defaults unless `sampleData` is false. Resolves the new space. Servers from before
+ * `sampleData` ignore it and always start with the sample records.
  */
-export async function createSpaceFromTemplate(templateId: string, name?: string): Promise<Space> {
+export async function createSpaceFromTemplate(
+  templateId: string,
+  options: { name?: string; sampleData?: boolean } = {},
+): Promise<Space> {
   const path = `${SPACES_PATH}/templates/${encodeURIComponent(templateId)}/use`;
+  const body: Record<string, unknown> = {};
+  if (options.name !== undefined) body.name = options.name;
+  if (options.sampleData !== undefined) body.sample_data = options.sampleData;
   return parseSpace(
     await spaceRequest(path, {
       method: "POST",
-      body: JSON.stringify(name === undefined ? {} : { name }),
-    }),
-  );
-}
-
-/** Shares the space as a space or as a template; refused while anyone has access. */
-export async function setSpaceShareMode(appId: string, mode: SpaceShareMode): Promise<Space> {
-  return parseSpace(
-    await spaceRequest(`${appPath(appId)}/share-mode`, {
-      method: "PUT",
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(body),
     }),
   );
 }
@@ -699,6 +768,20 @@ export async function recordSpaceActionDelivery(
   await spaceRequest(appPath(appId, `/actions/${encodeURIComponent(actionId)}/delivery`), {
     method: "POST",
     body: JSON.stringify({ session_id: sessionId }),
+  });
+}
+
+/**
+ * Sends one in-frame error report for the space. Only enumerated values go out; the server
+ * accepts nothing else and records the report with no content.
+ */
+export async function reportSpaceFrameError(
+  appId: string,
+  report: { category: string; detail?: string },
+): Promise<void> {
+  await spaceRequest(appPath(appId, "/frame-errors"), {
+    method: "POST",
+    body: JSON.stringify(report),
   });
 }
 

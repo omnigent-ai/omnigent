@@ -14,8 +14,6 @@ from omnigent.server.feature_flags import (
     FeatureDefinition,
     FeatureFlags,
     FeatureIntent,
-    factory_enabled,
-    factory_may_be_enabled,
     harness_install_enabled,
     resolve_effective_features,
     resolve_feature_flags,
@@ -33,6 +31,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.CLAUDE_OSC_STATUS,
             Feature.CODEX_PLAN_AT_LAUNCH,
             Feature.GRID_SESSIONS_DISPLAY_UI,
+            Feature.HOST_SAVED_INPUT_SCAN,
             Feature.PEER_SESSION_MESSAGING,
             Feature.PROJECT_KANBAN,
             Feature.PROJECT_REPOSITORY_CREATION,
@@ -40,6 +39,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SESSION_ORCHESTRATION,
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
+            Feature.SPACE_SHARING,
             Feature.USER_INBOX,
             Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
@@ -74,10 +74,14 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_api_server_access": False,
         "floating_composer": False,
         "sidebar_saved_views": False,
+        "chrome_browser": False,
         "floating_panes": False,
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
+        "pull_request_open_in_omnigent": False,
         "factory": False,
+        "terminal_theme_colors": False,
+        "terminal_file_upload": False,
     }
 
 
@@ -93,6 +97,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
         "harness_install",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -100,6 +105,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "usage_page",
         "user_inbox",
         "workflows",
@@ -122,6 +128,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "automations_v2",
         "claude_osc_status",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -129,6 +136,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -144,6 +152,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -151,6 +160,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "usage_page",
         "user_inbox",
         "workflows",
@@ -168,6 +178,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -175,6 +186,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -230,6 +242,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
@@ -237,6 +250,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "space_sharing",
         "user_inbox",
         "workflows",
         "workspace_content_search",
@@ -278,6 +292,26 @@ def test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2() -
 
     assert flags.enabled(Feature.PULL_REQUESTS_V2)
     assert flags.frontend_dict()["pull_requests_v2"] is True
+
+
+def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_THEME_COLORS)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_theme_colors"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_theme_colors"})
+
+    assert flags.enabled(Feature.TERMINAL_THEME_COLORS)
+    assert flags.frontend_dict()["terminal_theme_colors"] is True
+
+
+def test_terminal_file_upload_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_FILE_UPLOAD)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_file_upload"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_file_upload"})
+
+    assert flags.enabled(Feature.TERMINAL_FILE_UPLOAD)
+    assert flags.frontend_dict()["terminal_file_upload"] is True
 
 
 def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:
@@ -323,6 +357,24 @@ def test_floating_panes_follows_workspace_sidebar_v2_unless_named(
     # explicit value equal to the sidebar's too; only a difference shows an explicit one.
     page = flags.frontend_dict()
     assert (page["floating_panes"] == page["workspace_sidebar_v2"]) is page_sees_equal
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("pull_requests_v2", True),
+        ("pull_requests_v2,-pull_request_open_in_omnigent", False),
+        ("pull_request_open_in_omnigent", True),
+    ],
+)
+def test_pull_request_open_in_omnigent_follows_pull_requests_v2_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.PULL_REQUEST_OPEN_IN_OMNIGENT) is enabled
+    assert flags.frontend_dict()["pull_request_open_in_omnigent"] is enabled
 
 
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
@@ -371,6 +423,26 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: "sibling_sessions"})
     assert flags.enabled_features == resolve_feature_flags({}).enabled_features
     assert flags.frontend_dict()["sibling_sessions"] is True
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled", "intent"),
+    [
+        ("", False, FeatureIntent.AUTOMATIC),
+        ("factory", True, FeatureIntent.AUTOMATIC),
+        ("factory,-factory_digest_writes", False, FeatureIntent.OFF),
+        ("factory_digest_writes", True, FeatureIntent.ON),
+        ("factory,-factory", False, FeatureIntent.AUTOMATIC),
+    ],
+)
+def test_digest_writes_follow_factory_unless_explicitly_overridden(
+    override: str, enabled: bool, intent: FeatureIntent
+) -> None:
+    """The deployment policy keeps explicit intents distinct from inherited defaults."""
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+    assert flags.enabled(Feature.FACTORY_DIGEST_WRITES) is enabled
+    assert flags.intent(Feature.FACTORY_DIGEST_WRITES) is intent
+    assert "factory_digest_writes" not in flags.frontend_dict()
 
 
 @pytest.mark.parametrize(
@@ -497,37 +569,8 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
 
 
-def test_factory_is_off_by_default_and_frontend_visible() -> None:
-    flags = resolve_feature_flags({})
-
-    assert not flags.enabled(Feature.FACTORY)
-    assert not factory_enabled(flags)
-    assert not factory_may_be_enabled(flags)
-    assert flags.frontend_dict()["factory"] is False
-
-
-@pytest.mark.parametrize(
-    ("override", "enabled"),
-    [("factory", True), ("factory,-factory", False), ("-factory", False)],
-)
-def test_factory_resolves_from_the_environment(override: str, enabled: bool) -> None:
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
-
-    assert flags.enabled(Feature.FACTORY) is enabled
-    assert factory_enabled(flags) is enabled
-    assert factory_may_be_enabled(flags) is enabled
-    assert flags.frontend_dict()["factory"] is enabled
-
-
-def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
-    class Failing(FeatureFlags):
-        def enabled(self, feature: Feature) -> bool:
-            raise RuntimeError("rollout service unavailable")
-
-        def may_be_enabled(self, feature: Feature) -> bool:
-            raise RuntimeError("rollout service unavailable")
-
-    with caplog.at_level(logging.WARNING):
-        assert not factory_enabled(Failing())
-        assert not factory_may_be_enabled(Failing())
-    assert "factory gate failed" in caplog.text
+def test_space_sharing_is_on_by_default_and_backend_only() -> None:
+    assert resolve_feature_flags({}).enabled(Feature.SPACE_SHARING)
+    disabled = resolve_feature_flags({FEATURES_ENV_VAR: "-space_sharing"})
+    assert not disabled.enabled(Feature.SPACE_SHARING)
+    assert "space_sharing" not in disabled.frontend_dict()

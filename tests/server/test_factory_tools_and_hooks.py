@@ -50,6 +50,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import create_test_agent, create_test_session
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 
@@ -507,12 +508,20 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
 ) -> None:
     wakes: list[FactoryNotifications] = []
     original_wake = FactoryNotifications.wake
+    startup_complete = asyncio.Event()
+    original_run_pass = FactoryNotifications.run_pass
+
+    async def record_pass(worker: FactoryNotifications) -> bool:
+        result = await original_run_pass(worker)
+        startup_complete.set()
+        return result
 
     def record_wake(worker: FactoryNotifications) -> None:
         wakes.append(worker)
         original_wake(worker)
 
     monkeypatch.setattr(FactoryNotifications, "wake", record_wake)
+    monkeypatch.setattr(FactoryNotifications, "run_pass", record_pass)
     app = _app(db_uri, tmp_path, features)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
@@ -526,6 +535,9 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
             conversations.set_conversation_project(session_id, project)
             conversation = conversations.get_conversation(session_id)
             assert conversation is not None
+            # The worker's own startup scan must finish before counting the hook's SQL.
+            if app.state.factory is not None:
+                await asyncio.wait_for(startup_complete.wait(), timeout=budget(1))
             wakes.clear()
             with recorded_statements(db_uri) as statements:
                 await session_hooks.notify_stored_turn_end(
@@ -557,6 +569,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         NOTIFICATION_BATCH_PENDING,
         NOTIFICATION_PENDING,
         NOTIFICATION_QUEUED,
+        NOTIFICATION_ROUTER_PENDING,
         EventActor,
         notification_batch,
     )
@@ -689,9 +702,11 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         )
         assert through_interface is not None
         await worker.run_pass()
+        unanswered = delivered[-1]
+        # An unanswered router delivery retains its retryable claim, excluding a new pair.
         assert (
             factory.tickets.notification_event(through_interface).notification_state
-            == NOTIFICATION_PENDING
+            == NOTIFICATION_ROUTER_PENDING
         )
         outcome[0] = True
         retry_interface = FactoryNotifications(
@@ -702,6 +717,10 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             factory.tickets.notification_event(through_interface).notification_state
             == NOTIFICATION_QUEUED
         )
+        assert delivered[-1] == unanswered
+        accepted = list(delivered)
+        await retry_interface.run_pass()
+        assert delivered == accepted
 
         # Keep the adapter's retry contract here; real capacity is tested at the service layer.
         app.state.turn_delivery = default_delivery
@@ -739,3 +758,55 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         assert settled.notification_state == NOTIFICATION_QUEUED
         saved = store.get_item(session.id, batch.input_id)
         assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
+
+        # A lost HTTP acknowledgement must not settle the real outbox event.
+        from omnigent.planes.http_client import HttpTurnDelivery
+
+        def timeout(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Reply lost", request=request)
+
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.MockTransport(timeout)
+        ) as remote:
+            app.state.turn_delivery = remote
+            unconfirmed = factory.tickets.create_ticket(
+                project_id,
+                title="Unconfirmed remote input",
+                description="",
+                stage_id="open",
+                actor=EventActor(None),
+                payload={"title": "Unconfirmed remote input"},
+            )
+            await retry.run_pass()
+            [pending] = factory.tickets.list_events(project_id, unconfirmed.id).items
+            assert pending.notification_state == NOTIFICATION_BATCH_PENDING
+
+        # Owner eligibility must survive the real HTTP boundary, not just a timeout fake.
+        from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+
+        internal = create_session_plane_app(app, auth=SharedTokenAuth("test-plane-token"))
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.ASGITransport(app=internal)
+        ) as remote:
+            scoped = TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                stable_id="2" * 32,
+                text="Owner-scoped delivery",
+                user_id=None,
+            )
+            assert await remote.deliver(session.id, scoped) is True
+            assert store.get_item(session.id, scoped.stable_id) is not None
+            factory.settings.update(project_id, actor_user_id=None, changes={"enabled": False})
+            refused = scoped.model_copy(update={"stable_id": "3" * 32})
+            assert await remote.deliver(session.id, refused) is False
+            assert store.get_item(session.id, refused.stable_id) is None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+            ) as raw:
+                response = await raw.post(
+                    f"/internal/v1/sessions/{session.id}/turns",
+                    headers={"X-Omnigent-Plane-Token": "test-plane-token"},
+                    json=refused.model_dump(),
+                )
+                assert response.status_code == 404 and response.json()["code"] == "gone"

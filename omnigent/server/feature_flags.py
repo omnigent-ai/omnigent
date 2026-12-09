@@ -28,6 +28,7 @@ class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
     SANDBOX_PROFILES = "sandbox_profiles"
+    DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
@@ -71,12 +72,23 @@ class Feature(StrEnum):
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
+    CHROME_BROWSER = "chrome_browser"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
+    SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
+    PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
+    FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
+    TERMINAL_THEME_COLORS = "terminal_theme_colors"
+    TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
+    SERVING_CAPACITY = "serving_capacity"
+    SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
 
 
 class FeatureIntent(StrEnum):
@@ -102,6 +114,47 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
+        description="Check and reactivate registered Daytona snapshots before sandbox creation",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.HOST_SAVED_INPUT_SCAN,
+        description=(
+            "Turning this off pauses saved-input delivery through the host path, "
+            "including newly saved inputs, until it is turned back on"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SERVING_CAPACITY,
+        description=(
+            "Share identical in-flight polling reads and let automations wait "
+            "for a reconnecting host"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SAVED_MESSAGE_DELIVERY,
+        description=(
+            "Use the newer saved-message delivery: bounded recovery, receipts, retries "
+            "and session-status handling"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.CODEX_PLAN_AT_LAUNCH,
         description="Start Codex in Plan mode with host compatibility checks",
@@ -431,6 +484,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.27.0",
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_SHARING,
+        description=(
+            "Sharing spaces and their templates with people and groups. Off refuses new grants "
+            "and hides template links; existing grants, listing and revoking still work"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.QUICK_PICK_PALETTE,
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
@@ -455,6 +519,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.28.0",
     ),
     FeatureDefinition(
+        feature=Feature.CHROME_BROWSER,
+        description="Show a Chrome running on the session's host live in the workspace",
+        owner="server",
+        review_by_release="0.28.0",
+    ),
+    FeatureDefinition(
         feature=Feature.FLOATING_PANES,
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
@@ -474,11 +544,38 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.29.0",
     ),
     FeatureDefinition(
+        feature=Feature.PULL_REQUEST_OPEN_IN_OMNIGENT,
+        description="Open a pull request link in the chat's workspace sidebar on a plain click",
+        owner="web",
+        review_by_release="0.29.0",
+        follows=Feature.PULL_REQUESTS_V2,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,
         description=(
-            "Reserve Factory ticket digests only after every reader sharing the database "
-            "hides notification_batch metadata. Keep compatible readers during rollback "
-            "until writers are fenced and all manifests are removed"
+            "Reserve ticket digests by default when Factory is enabled. Opt out while any "
+            "reader sharing the database predates the compatible reader floor"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+        follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_OWNER_HANDOFFS,
+        description=(
+            "Allow ticket ownership handoffs only after every writer sharing the database "
+            "preserves independent owners; retain that writer floor during rollback"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_FORWARDED_TURN_CAPS,
+        description=(
+            "Cap Slack-forwarded Factory turns at Editor until their own end events. "
+            "Read for the whole deployment, with no user"
         ),
         owner="server",
         review_by_release="0.30.0",
@@ -489,6 +586,28 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_THEME_COLORS,
+        description="Color terminal panes from the active theme, including custom themes",
+        owner="web",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_FILE_UPLOAD,
+        description="Take files pasted or dropped on a terminal instead of losing them",
+        owner="web",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKING_COPY_SNAPSHOT,
+        description=(
+            "Capture each checkout's uncommitted work as a commit in a host-private Git store, "
+            "and serve the Diffs page's working-copy comparisons from it"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
     ),
 )
 

@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { factoryKeys, listTicketEvents, type Ticket } from "@/lib/factoryApi";
+import {
+  factoryFilesUnsupported,
+  factoryKeys,
+  listTicketEvents,
+  type Ticket,
+} from "@/lib/factoryApi";
 import { readActivityPage, type ActivityData } from "./ticketActivityPages";
 import { useTicketActivityPush } from "./useTicketActivityPush";
+import { ticketFinalResultKey } from "@/lib/factoryTicketResults";
 
 /** Pages keep their history boundaries while the newest end gains committed events. */
 export function useFactoryTicketActivity(projectId: string, ticketId: string) {
@@ -80,6 +86,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
         queryKey: factoryKeys.ticket(projectId, ticketId),
         exact: true,
       });
+      void client.invalidateQueries({ queryKey: ticketFinalResultKey(projectId, ticketId) });
     }
   }, [latest, client, projectId, ticketId, push.removed]);
   // New outputs refresh file and pull-request listings; older pages are already listed.
@@ -102,6 +109,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
         factoryKeys.ticketPullRequests(projectId, ticketId),
         factoryKeys.ticketAttachments(projectId, ticketId),
       ]) {
+        if (factoryFilesUnsupported(client.getQueryState(listingKey)?.error)) continue;
         void client.invalidateQueries({ queryKey: listingKey, exact: true });
       }
     }

@@ -107,6 +107,7 @@ export type WorkspaceTabAction =
   | "close-tab"
   | "reopen"
   | "close-others"
+  | "switch-app"
   | "move-left"
   | "move-right"
   | "toggle-pin"
@@ -383,6 +384,8 @@ export interface WorkspaceTabListFacts {
   groupCloseCounts?: Readonly<Record<WorkspaceTabGroupCloseAction, number>>;
   /** Why the selected tab can't show as a pane beside the chat; absent when it can. */
   selectedPaneRefusal?: string;
+  /** Why the selected tab can't go back to the New tab page's apps; absent when it can. */
+  selectedSwitchAppRefusal?: string;
 }
 
 export const SIDEBAR_CLOSED_REASON = "The workspace sidebar is closed.";
@@ -396,7 +399,15 @@ export const TAB_NOT_CLOSABLE_REASON = "You need edit access to close this shell
 export const NO_TABS_REASON = "No workspace tabs are open.";
 export const SEARCH_TABS_LABEL = "Search tabs…";
 export const PINNED_EDGE_REASON = "Pinned tabs stay before the other tabs.";
-export const OPEN_AS_PANE_LABEL = "Open as Pane";
+export const MOVE_OUT_OF_SIDEBAR_LABEL = "Move out of sidebar";
+/** Swaps a tab for a New tab in its spot, from its menu; ⌘K names the tab it acts on. */
+export const SWITCH_APP_LABEL = "Switch app";
+export const SWITCH_APP_COMMAND_LABEL = `${SWITCH_APP_LABEL} in workspace tab`;
+export const PINNED_SWITCH_APP_REASON = "Pinned tabs keep their app. Unpin this tab to switch it.";
+export const UNSUPPORTED_SWITCH_APP_REASON =
+  "This tab needs a newer version of Omnigent, so this version can't switch its app.";
+export const FULL_STRIP_SWITCH_APP_REASON =
+  "The sidebar holds as many tabs as it can, so Reopen couldn't bring this tab back. Close a tab first.";
 
 /** Each group close: its ⌘K label, its heading's label, and why it can't run with none to close. */
 const GROUP_CLOSES: Record<
@@ -428,6 +439,13 @@ const GROUP_CLOSES: Record<
     none: "No page tabs can close.",
   },
 };
+
+/** An action on the selected tab: unavailable with no tab selected, or with why it can't run. */
+function selectedTabAvailability(selected: boolean, refusal?: string): CommandAvailability {
+  if (!selected) return unavailableBecause(NO_TAB_REASON);
+  if (refusal) return unavailableBecause(refusal);
+  return AVAILABLE;
+}
 
 /**
  * New tab, reopen, close others, move left or right, and search the open tabs, for "+"'s menu,
@@ -476,13 +494,7 @@ export function workspaceTabActionCommands(
       "Close workspace tab",
       facts.selectedLabel ? closeTabLabel(facts.selectedLabel) : "Close tab",
       ["close", "current", ...(facts.selectedLabel ? [facts.selectedLabel] : [])],
-      onScreen(
-        !selected
-          ? unavailableBecause(NO_TAB_REASON)
-          : facts.selectedCloseRefusal
-            ? unavailableBecause(facts.selectedCloseRefusal)
-            : AVAILABLE,
-      ),
+      onScreen(selectedTabAvailability(selected, facts.selectedCloseRefusal)),
       "workspace.closeTab",
     ),
     command(
@@ -502,6 +514,14 @@ export function workspaceTabActionCommands(
       onScreen(
         selected && facts.tabCount > 1 ? AVAILABLE : unavailableBecause(NO_OTHER_TABS_REASON),
       ),
+    ),
+    // The tab closes as Close does, so Reopen closed tab brings it back; a New tab takes its spot.
+    command(
+      "switch-app",
+      SWITCH_APP_COMMAND_LABEL,
+      SWITCH_APP_LABEL,
+      ["switch", "app", "apps", "home", "new tab", "start"],
+      onScreen(selectedTabAvailability(selected, facts.selectedSwitchAppRefusal)),
     ),
     command(
       "move-left",
@@ -530,13 +550,7 @@ export function workspaceTabActionCommands(
       facts.selectedPinned ? "Unpin workspace tab" : "Pin workspace tab",
       facts.selectedPinned ? "Unpin tab" : "Pin tab",
       ["pin", "unpin", "keep", "icon"],
-      onScreen(
-        !selected
-          ? unavailableBecause(NO_TAB_REASON)
-          : facts.selectedPinRefusal
-            ? unavailableBecause(facts.selectedPinRefusal)
-            : AVAILABLE,
-      ),
+      onScreen(selectedTabAvailability(selected, facts.selectedPinRefusal)),
     ),
     // It opens from the strip's tab list, so it waits for the sidebar like the strip's actions.
     command(
@@ -560,14 +574,10 @@ export function workspaceTabActionCommands(
     // Shown beside the chat and terminals, the tab leaves the sidebar until its pane closes.
     command(
       "open-as-pane",
-      "Open workspace tab as pane",
-      OPEN_AS_PANE_LABEL,
-      ["pane", "split", "beside", "side by side", "window"],
-      !selected
-        ? unavailableBecause(NO_TAB_REASON)
-        : facts.selectedPaneRefusal
-          ? unavailableBecause(facts.selectedPaneRefusal)
-          : AVAILABLE,
+      "Move workspace tab out of sidebar",
+      MOVE_OUT_OF_SIDEBAR_LABEL,
+      ["move", "sidebar", "pane", "open as pane", "split", "beside", "side by side", "window"],
+      selectedTabAvailability(selected, facts.selectedPaneRefusal),
     ),
   ];
 }

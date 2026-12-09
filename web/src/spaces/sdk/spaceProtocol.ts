@@ -10,6 +10,8 @@ export const SPACE_HELLO_MESSAGE_TYPE = "omnigentSpace:hello";
 export const SPACE_CONNECT_MESSAGE_TYPE = "omnigentSpace:connect";
 /** Sent by the frame as its document is about to leave the page; the host stops the frame. */
 export const SPACE_LEAVING_MESSAGE_TYPE = "omnigentSpace:leaving";
+/** Sent by the frame to report an error in its own document; carries enumerated values only. */
+export const SPACE_REPORT_MESSAGE_TYPE = "omnigentSpace:report";
 
 /**
  * Budgets enforced by both sides. The server is the authorization boundary; these only
@@ -38,6 +40,8 @@ export const SPACE_LIMITS = {
   maxIdentifierLength: 64,
   /** Characters an app may put in a New session prompt; the prompt travels in the page URL. */
   maxSessionPromptLength: 6000,
+  /** Maximum character length of an external URL passed to `navigation.v1.openUrl`. */
+  maxExternalUrlLength: 4096,
   maxOperationIdLength: 128,
   maxJsonDepth: 16,
   maxJsonNodes: 16_384,
@@ -74,6 +78,7 @@ export const SPACE_NAVIGATION_METHODS = [
   "navigation.v1.newSession",
   "navigation.v1.openSession",
   "navigation.v1.newAutomation",
+  "navigation.v1.openUrl",
 ] as const;
 
 /**
@@ -122,6 +127,7 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
   "navigation.v1.newSession": null,
   "navigation.v1.openSession": null,
   "navigation.v1.newAutomation": null,
+  "navigation.v1.openUrl": null,
   "agent.v1.request": null,
   "agent.v1.progress": null,
   "ui.v1.selection": null,
@@ -135,6 +141,7 @@ export const SPACE_MUTATING_METHODS: ReadonlySet<SpaceMethod> = new Set<SpaceMet
   "navigation.v1.newSession",
   "navigation.v1.openSession",
   "navigation.v1.newAutomation",
+  "navigation.v1.openUrl",
   "agent.v1.request",
 ]);
 
@@ -177,6 +184,46 @@ export const SPACE_ERROR_CODES: ReadonlySet<string> = new Set<SpaceErrorCode>([
   "DISPOSED",
   "INTERNAL",
 ]);
+
+/**
+ * In-frame errors a frame or its host reports to the server. Each category lists the details it
+ * may carry; a category with none takes no detail. The server accepts exactly these values, so
+ * a report never carries content. Keep `server` in `omnigent/spaces/frame_errors.py` in step.
+ */
+export const SPACE_FRAME_ERROR_DETAILS = {
+  /** An uncaught error or rejected promise in the frame's script, by its error name. */
+  script_error: ["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "other"],
+  /** A Content Security Policy violation in the frame, by the directive it broke. */
+  policy_blocked: [
+    "default-src",
+    "script-src",
+    "style-src",
+    "img-src",
+    "font-src",
+    "media-src",
+    "connect-src",
+    "frame-src",
+    "child-src",
+    "worker-src",
+    "object-src",
+    "form-action",
+    "manifest-src",
+    "base-uri",
+    "other",
+  ],
+  /** A data call the server refused or failed, by its error code. */
+  rpc_failed: [...SPACE_ERROR_CODES, "other"],
+  /** The frame's revision was replaced while it ran. */
+  revision_changed: ["REVISION_CHANGED"],
+  /** The frame never said hello, so its SDK never connected. */
+  connect_timeout: [],
+  /** The viewer declined to let the space read their sessions. */
+  consent_declined: ["sessions_read"],
+  /** The host closed the frame's port after too many invalid messages. */
+  protocol_violations: ["protocol_violations"],
+} as const satisfies Record<string, readonly string[]>;
+
+export type SpaceFrameErrorCategory = keyof typeof SPACE_FRAME_ERROR_DETAILS;
 
 /**
  * Codes as they travel to the frame. A well-formed code the web app does not know yet is
@@ -300,12 +347,18 @@ export interface SpacePendingInputItem {
   since: number;
 }
 
-/** The sessions waiting for the viewer's answer changed, after `sessions.v1.pendingInput` subscribed. */
+/**
+ * The sessions waiting for the viewer's answer changed, after `sessions.v1.pendingInput` subscribed.
+ * `answered` names the sessions among the previous report's that the viewer answered (the host's
+ * sidebar still lists them with nothing waiting). A session that left for any other reason, such
+ * as scrolling out of the loaded window, is not named.
+ */
 export interface SpacePendingInputEventMessage {
   v: typeof SPACE_PROTOCOL_VERSION;
   kind: "event";
   event: "sessions.pendingInput";
   items: SpacePendingInputItem[];
+  answered: string[];
 }
 
 /**
@@ -320,6 +373,17 @@ export interface SpacePendingInputClosedMessage {
   answered: boolean;
 }
 
+/**
+ * Sent after `sessions.pendingInputClosed` once the space has had a chance to redraw and the host
+ * confirmed focus remained in the space frame: asks the SDK to restore focus to the opener.
+ */
+export interface SpacePendingInputFocusMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.pendingInputFocus";
+  token: string;
+}
+
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;
 export interface SpaceThemeMessage {
   v: typeof SPACE_PROTOCOL_VERSION;
@@ -328,12 +392,25 @@ export interface SpaceThemeMessage {
   theme: SpaceTheme;
 }
 
+/**
+ * The viewer's decision on letting the space see their sessions is open (`pending`) or made. While
+ * it is open, the deadlines of the frame's `sessions.v1.*` calls do not run: they wait for the viewer.
+ */
+export interface SpaceSessionsConsentMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.consent";
+  pending: boolean;
+}
+
 export type SpaceHostMessage =
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage
   | SpacePendingInputEventMessage
   | SpacePendingInputClosedMessage
+  | SpacePendingInputFocusMessage
+  | SpaceSessionsConsentMessage
   | SpaceThemeMessage;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;

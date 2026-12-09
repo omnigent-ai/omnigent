@@ -105,7 +105,7 @@ describe("the space's name", () => {
 });
 
 describe("Pin", () => {
-  it("pins the space to the viewer's sidebar, then offers to unpin it", async () => {
+  it("pins the space to the viewer's sidebar, and shows the pin as pressed", async () => {
     vi.mocked(pinSpace).mockResolvedValue({
       pinned: [{ id: "board", name: "Launch board" }],
       hasOwned: true,
@@ -116,10 +116,10 @@ describe("Pin", () => {
     await waitFor(() => expect(pin).toBeEnabled());
     fireEvent.click(pin);
     await waitFor(() => expect(pinSpace).toHaveBeenCalledWith("board", true));
-    const unpin = await screen.findByRole("button", { name: "Unpin from sidebar" });
-    expect(unpin).toHaveAttribute("aria-pressed", "true");
+    const pinned = await screen.findByRole("button", { name: "Pin to sidebar" });
+    expect(pinned).toHaveAttribute("aria-pressed", "true");
     // A filled pin, not a crossed-out one, shows it is pinned.
-    expect(unpin.querySelector("svg")).toHaveClass("fill-current");
+    expect(pinned.querySelector("svg")).toHaveClass("fill-current");
   });
 });
 
@@ -197,6 +197,21 @@ describe("Share and the ⋯ menu", () => {
       info: { ...SPACES_INFO, space_sharing: false, space_template_links: false },
     });
     expect(screen.queryByRole("button", { name: "Share space" })).toBeNull();
+    openMenu();
+    expect(await screen.findByRole("menuitem", { name: "Delete space" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
+  });
+
+  it("offers no Share in the bar or the menu while space sharing is off", async () => {
+    const info = { ...SPACES_INFO, space_sharing: false, space_template_links: false };
+    const { unmount } = renderWithSpaces(
+      <SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu={false} />,
+      { info },
+    );
+    expect(screen.queryByRole("button", { name: "Share space" })).toBeNull();
+    unmount();
+
+    renderWithSpaces(<SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu />, { info });
     openMenu();
     expect(await screen.findByRole("menuitem", { name: "Delete space" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();

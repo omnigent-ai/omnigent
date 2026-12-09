@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
@@ -46,6 +46,10 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.file_lifecycle import FILES_DELETING
+from omnigent.factory.helper_limit import (
+    MAX_CONCURRENT_HELPERS_SETTING,
+    validate_max_concurrent_helpers,
+)
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     IDENTITY_MAX_COUNT,
@@ -82,6 +86,11 @@ from omnigent.factory.ticket_store import (
     move_locked_ticket,
     parse_id,
 )
+from omnigent.factory.work_rules import (
+    WORK_RULES_SETTING,
+    check_work_rules_change,
+    validate_work_rules,
+)
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
@@ -107,8 +116,11 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         "mandate": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         RETIRED_SETTING: LEVEL_MANAGE,
+        MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
 )
+#: Setting naming the Space shown in the project's Home tab (owner-only).
+HOME_SPACE_SETTING = "home_space_id"
 #: The settings a write may name. Keys a newer server stored are kept, but only that
 #: server writes them; ``stages`` changes through
 #: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
@@ -118,11 +130,14 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "mandate",
         "board_readers",
         "landing",
+        HOME_SPACE_SETTING,
+        WORK_RULES_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
         EXTRA_REVIEWERS_SETTING,
         RETIRED_SETTING,
         REVIEW_STAGE_SETTING,
+        MAX_CONCURRENT_HELPERS_SETTING,
     }
 )
 #: Largest mandate, in UTF-8 bytes.
@@ -135,6 +150,8 @@ PROJECT_MANDATE_MAX_STORED = 40_000
 MAX_BOARD_READERS = 20
 _PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
 _STAGE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+# Matches SpaceStore's SPACE_ID_PATTERN without importing session-plane stores.
+_SPACE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -153,7 +170,7 @@ class FactorySettingsSnapshot:
 
     @cached_property
     def _lead_exists(self) -> bool:
-        return self.identities.get_identity(self.project_id, LEAD_IDENTITY_UUID) is not None
+        return self.identities.identity_exists(self.project_id, LEAD_IDENTITY_UUID)
 
 
 def factory_turned_on(snapshot: FactorySettingsSnapshot) -> bool:
@@ -261,6 +278,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
         raise _invalid("enabled must be true or false")
     if key == "mandate":
         return validate_mandate(value)
+    if key == WORK_RULES_SETTING:
+        return validate_work_rules(value).document()
     if key == REVIEWER_SETTING:
         if not isinstance(value, str) or not _PROJECT_ID.fullmatch(value):
             raise _invalid(f"{REVIEWER_SETTING} must be an identity id")
@@ -268,6 +287,10 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
+    if key == HOME_SPACE_SETTING and not (isinstance(value, str) and _SPACE_ID.fullmatch(value)):
+        raise _invalid("home_space_id must be a space id")
+    if key == MAX_CONCURRENT_HELPERS_SETTING:
+        return validate_max_concurrent_helpers(value)
     return value
 
 
@@ -421,6 +444,45 @@ class SqlAlchemyFactorySettingsStore:
                 )
             )
 
+    def update_session_defaults(
+        self,
+        project_id: str,
+        *,
+        actor_user_id: str | None,
+        expected: Mapping[str, str | None],
+        changes: Mapping[str, str | None],
+        authorize: Callable[[Project, Session], None],
+    ) -> tuple[Project, bool]:
+        """Compare and set only model and effort under the project's write lock."""
+        if set(changes) - {"model", "effort"}:
+            raise _invalid("Only model and effort can change on this route")
+
+        def write(session: Session) -> tuple[Project, bool]:
+            require_active_account(session, actor_user_id)
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if row is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            project = project_entity(row)
+            authorize(project, session)
+            current = {key: project.config.get(key) for key in ("model", "effort")}
+            if current != dict(expected):
+                return project, False
+            config = dict(project.config)
+            for key, value in changes.items():
+                if value is None:
+                    config.pop(key, None)
+                else:
+                    config[key] = value
+            encoded = encode_config(config)
+            if row.config != encoded:
+                row.config = encoded
+                row.updated_at = now_epoch()
+            return project_entity(row), True
+
+        return run_write_transaction(self._session, "update_session_defaults", write)
+
     def update(
         self,
         project_id: str,
@@ -428,6 +490,7 @@ class SqlAlchemyFactorySettingsStore:
         actor_user_id: str | None,
         changes: Mapping[str, Any],
         actor_level: int | None = None,
+        expected_config: Mapping[str, Any] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
@@ -469,6 +532,11 @@ class SqlAlchemyFactorySettingsStore:
                 return None
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
+            if expected_config is not None and config != expected_config:
+                raise OmnigentError(
+                    "Project settings changed; reload and try again",
+                    code=ErrorCode.CONFLICT,
+                )
             settings = factory_settings(config)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
@@ -488,6 +556,8 @@ class SqlAlchemyFactorySettingsStore:
                     )
                 # Discard keys an older server could have accepted before owner opt-in.
                 settings = {}
+            if WORK_RULES_SETTING in checked:
+                check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():

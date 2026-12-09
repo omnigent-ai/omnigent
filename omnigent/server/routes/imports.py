@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from omnigent.db.utils import builtin_agent_id, generate_item_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import CompactionData, NewConversationItem, parse_item_data
+from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -367,6 +367,22 @@ def create_imports_router(
     """Create the local-session import router."""
     router = APIRouter()
 
+    def _find_existing_session(
+        source: ImportSource, external_session_id: str
+    ) -> Conversation | None:
+        """The session that already wraps *external_session_id*, preferring its import.
+
+        A forced import deletes the session it replaces only after the import lands, so
+        a failed delete leaves both carrying the id, and the store returns the older one.
+        The import's id is derived from the source session, so look it up first.
+        """
+        imported = conversation_store.get_conversation(
+            _import_conversation_id(source, external_session_id)
+        )
+        if imported is not None:
+            return imported
+        return conversation_store.find_conversation_by_external_session_id(external_session_id)
+
     async def _persist_import(
         *,
         source: ImportSource,
@@ -517,8 +533,7 @@ def create_imports_router(
         user_id = require_user(request, auth_provider)
         items = [item.to_item() for item in body.items]
         existing = await asyncio.to_thread(
-            conversation_store.find_conversation_by_external_session_id,
-            body.external_session_id,
+            _find_existing_session, body.source, body.external_session_id
         )
         if existing is not None:
             await require_session_scope(request, existing.id)

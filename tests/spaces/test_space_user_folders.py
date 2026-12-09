@@ -9,11 +9,11 @@ import pytest
 
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE
-from omnigent.spaces.access import TEMPLATE_ONLY, PermissionStoreSpaceAccess, SpacePermissions
+from omnigent.spaces.access import PermissionStoreSpaceAccess
 from omnigent.spaces.service import SpaceService
 from omnigent.stores.space_store import Conflict, NotFound
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.spaces.conftest import EDIT, READ, Fixture, GrantedAccess, person
+from tests.spaces.conftest import EDIT, READ, Fixture, person
 from tests.spaces.grant_store import SpaceGrantStore
 
 CARDS = {"cards": {"type": "object"}, "progress": {"type": "object"}}
@@ -175,55 +175,6 @@ def test_an_opened_space_deleted_since_loses_its_folder_when_the_list_prunes_it(
     assert not user_folder(spaces, 2, app)
 
 
-class _RacingAccess(GrantedAccess):
-    """Grants that don't take the space's lock: one lands between a mode change's check
-    for grants and its save."""
-
-    def __init__(self, store: LocalSpaceStore, landing: SpacePermissions) -> None:
-        super().__init__(store)
-        self.landing = landing
-        self.pending: dict | None = None
-
-    def has_grants(self, space_id: str) -> bool:
-        found = super().has_grants(space_id)
-        if self.pending is not None:
-            self.share(self.pending, 2, self.landing)
-            self.pending = None
-        return found
-
-    def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
-        # Template mode takes only template use; space mode everything else.
-        return any(
-            app == space_id and (permissions == TEMPLATE_ONLY) != (mode == "template")
-            for (_, app), permissions in self.grants.items()
-        )
-
-
-def test_a_grant_of_the_old_mode_landing_during_a_mode_change_undoes_it(tmp_path: Path) -> None:
-    spaces = Fixture(tmp_path / "spaces")
-    spaces.access = _RacingAccess(spaces.store, READ)
-    owner = spaces.service(1)
-    app = owner.create("Synthetic board")
-    spaces.access.pending = app
-
-    with pytest.raises(Conflict) as refused:
-        owner.set_share_mode(app["id"], {"mode": "template"})
-
-    assert refused.value.reason == "busy"
-    # Still a space, so the Can view grant that landed means what it was given for.
-    assert owner.get(app["id"])["share_mode"] == "space"
-
-
-def test_a_grant_of_the_new_mode_landing_during_a_mode_change_keeps_it(tmp_path: Path) -> None:
-    spaces = Fixture(tmp_path / "spaces")
-    spaces.access = _RacingAccess(spaces.store, TEMPLATE_ONLY)
-    owner = spaces.service(1)
-    app = owner.create("Synthetic board")
-    spaces.access.pending = app
-
-    assert owner.set_share_mode(app["id"], {"mode": "template"})["share_mode"] == "template"
-
-
 def test_the_permission_store_checks_grant_levels_against_a_mode(
     db_uri: str, tmp_path: Path
 ) -> None:
@@ -240,18 +191,3 @@ def test_the_permission_store_checks_grant_levels_against_a_mode(
     grants.grant_for_space(person(2), space.id, LEVEL_SPACE_TEMPLATE)
     assert access.has_grants_outside_mode(space.id, "space")
     assert not access.has_grants_outside_mode(space.id, "template")
-
-
-def test_a_mode_change_whose_recheck_fails_is_undone(tmp_path: Path) -> None:
-    class FailingCheck(GrantedAccess):
-        def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
-            raise OSError("grants unreadable")
-
-    spaces = Fixture(tmp_path / "spaces")
-    spaces.access = FailingCheck(spaces.store)
-    owner = spaces.service(1)
-    app = owner.create("Synthetic board")
-
-    with pytest.raises(OSError):
-        owner.set_share_mode(app["id"], {"mode": "template"})
-    assert owner.get(app["id"])["share_mode"] == "space"

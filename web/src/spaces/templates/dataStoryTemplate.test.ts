@@ -35,7 +35,10 @@ const IDEAS = {
       question: "How did weekly signups change after the launch?",
       why: "Two sessions queried signups by week.",
       effort: "quick",
-      sources: [{ name: "signups", kind: "table" }],
+      sources: [
+        { name: "signups", kind: "table" },
+        { name: "signup events", kind: "table", detail: "one row per signup" },
+      ],
       sessions: [{ id: "s1", title: "Launch metrics", quote: "signups are **up**" }],
     },
     { id: "latency", title: "Slow dashboards", question: "Which dashboards are slowest?" },
@@ -216,6 +219,50 @@ describe("data story template", () => {
     expect(requests).toEqual([{ action: "find_stories", params: { window_days: 7 } }]);
   });
 
+  it("lets the viewer describe a story directly from the empty state without scanning", async () => {
+    const { load, requests, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load();
+
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    expect(byId("empty-custom").hidden).toBe(false);
+
+    const field = byId("empty-custom-text") as HTMLInputElement;
+    field.value = "Weekly active users by plan since September";
+    byId("empty-custom-go").click();
+
+    await waitFor(() => expect(byId("building").hidden).toBe(false));
+    expect(byId("empty").hidden).toBe(true);
+    expect(byId("building-what").textContent).toBe("“Weekly active users by plan since September”");
+    expect(field.value).toBe("");
+    expect(requests).toEqual([
+      {
+        action: "build_story",
+        params: { request: "Weekly active users by plan since September" },
+      },
+    ]);
+  });
+
+  it("submits the empty-state story input on Enter and hides it for read-only viewers", async () => {
+    const { load, requests, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load();
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+
+    const field = byId("empty-custom-text") as HTMLInputElement;
+    field.value = "Latency by region";
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(requests).toEqual([{ action: "build_story", params: { request: "Latency by region" } }]);
+
+    document.body.replaceChildren();
+    const readOnly = startStory({ canAct: false });
+    await waitFor(() => expect(readOnly.ready()).toBe(true));
+    readOnly.load();
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    expect(byId("empty-custom").hidden).toBe(true);
+  });
+
   it("shows the search's progress in the empty state", async () => {
     const { load, emitActions, ready } = startStory();
     await waitFor(() => expect(ready()).toBe(true));
@@ -241,6 +288,13 @@ describe("data story template", () => {
     // Quotes come from session messages, so their Markdown marks are dropped.
     expect(cards[0].textContent).toContain("Launch metrics: “signups are up”");
     expect(cards[0].textContent).toContain("Quick");
+    // A chip shows its source's name, and its tooltip the full name, with the detail when there is one.
+    const chips = [...cards[0].querySelectorAll(".chip")];
+    expect(chips.map((chip) => chip.getAttribute("title"))).toEqual([
+      null,
+      "signups",
+      "signup events: one row per signup",
+    ]);
 
     (cards[0].querySelector("button.build") as HTMLButtonElement).click();
     const field = byId("custom-text") as HTMLInputElement;
@@ -408,6 +462,120 @@ describe("data story template", () => {
     );
     const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
     expect(chart.getAttribute("viewBox")?.split(" ")[2]).toBe(String(drawn));
+  });
+
+  it("labels a chart's axes with its x_label, y_label and unit", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: { ...WEEKLY, x_label: "Week", y_label: "Signups", unit: "users" },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    expect(chart.textContent).toContain("Week");
+    expect(chart.textContent).toContain("Signups");
+    // Every value axis tick carries the unit.
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks).toHaveLength(3);
+    for (const tick of ticks) expect(tick).toMatch(/\d users$/);
+  });
+
+  it("keeps a narrow chart's plot wide when its tick labels are long", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    measureAs(byId("view"), 1004);
+    measureAs(byId("column"), 310);
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: {
+          ...WEEKLY,
+          y_label: "Response time",
+          unit: "milliseconds/request",
+          series: [
+            {
+              name: "Latency",
+              points: [
+                { x: "Sep 1", y: 1e22 },
+                { x: "Sep 8", y: 2e22 },
+              ],
+            },
+          ],
+          annotations: [],
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    expect(chart.getAttribute("viewBox")?.split(" ")[2]).toBe("280");
+    for (const grid of chart.querySelectorAll("line.grid")) {
+      // The left margin is capped at 40% of the width, so the plot keeps the rest.
+      expect(Number(grid.getAttribute("x1"))).toBeLessThanOrEqual(0.4 * 280);
+      expect(Number(grid.getAttribute("x1"))).toBeGreaterThanOrEqual(0);
+      expect(Number(grid.getAttribute("x2"))).toBeGreaterThan(Number(grid.getAttribute("x1")));
+    }
+    const dots = [...chart.querySelectorAll("circle.dot")].map((dot) =>
+      Number(dot.getAttribute("cx")),
+    );
+    expect(dots).toHaveLength(2);
+    expect(dots[1]).toBeGreaterThan(dots[0]);
+    // Ticks keep the magnitude in exponent form, and the unit moves to the axis title.
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks.length).toBeGreaterThan(0);
+    for (const tick of ticks) expect(tick).toMatch(/e\d+$/);
+    expect(chart.querySelector("text[transform]")?.textContent).toBe("(milliseconds/request)");
+  });
+
+  it("writes every tick in one form when the unit fits on some but not all", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    measureAs(byId("view"), 1004);
+    measureAs(byId("column"), 310);
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: {
+          ...WEEKLY,
+          y_label: "Rate",
+          unit: "requests/s",
+          series: [
+            {
+              name: "Requests",
+              points: [
+                { x: "Sep 1", y: 0 },
+                { x: "Sep 8", y: 5000 },
+              ],
+            },
+          ],
+          annotations: [],
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks).toHaveLength(3);
+    // The unit is not on any tick, so it is on none, and the axis title carries it.
+    for (const tick of ticks) expect(tick).not.toContain("/s");
+    expect(chart.querySelector("text[transform]")?.textContent).toBe("Rate (requests/s)");
   });
 
   it.each([
