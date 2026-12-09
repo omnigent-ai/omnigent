@@ -76,7 +76,11 @@ together in Comments.
   PR, is full, or its host can't check the link. While the link has keyboard
   focus, ⌘K offers the same actions. A side chat's link goes to the side
   chat's own session. A GitHub Enterprise link gets the menu only where the
-  session already has a PR on that host.
+  session already has a PR on that host. While its reply is still streaming in,
+  a PR link stays as it was written: a click opens GitHub, and it has no menu,
+  ⌘K actions, card, status or lookup. It gets them as the same element once the
+  reply finishes, so a link focused meanwhile keeps its focus and ⌘K then acts
+  on it.
 - `chat-link-card`: With `pull_requests_v2`, where the session's host can look
   PRs up, a GitHub PR link in chat, a side chat's included, takes the PR's state
   color and icon once it's read, and hovering or focusing it opens a card with
@@ -235,8 +239,9 @@ it and the Pull Requests tab shows the PR.
 
 `chat-link-card`: `web/src/shell/pullRequestReferences/ChatPullRequestReferenceScope.test.tsx`
 covers the read through the session's host, side chats, session switches, the flag, a
-host that can't look PRs up, the card's action and a PR the session already knows,
-`web/src/lib/pullRequestReferences/sessionLookups.test.ts` covers those seeds, and
+host that can't look PRs up, the card's action, a PR the session already knows and a
+link whose reply is still streaming, `web/src/lib/pullRequestReferences/sessionLookups.test.ts`
+covers those seeds, and
 `tests/e2e_ui/github/test_new_pull_request_page.py::test_a_chat_pull_request_link_shows_its_hover_card`
 hovers an agent's PR link on a real host, checks the card and its Open on GitHub action,
 and checks a PR link in a table keeps its column. Manually, with

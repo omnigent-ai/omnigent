@@ -30,7 +30,7 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { MessageResponse } from "@/components/ai-elements/message";
+import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
 import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
@@ -709,6 +709,8 @@ function WithChatPullRequestMenu({
   const sessionId = scopedConversationId ?? viewerConversationId;
   const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
   const referenceScope = usePullRequestReferenceScope();
+  // A URL still streaming in may name another PR once it's whole, so its PR behavior waits.
+  const active = !useIsStreamingText();
   // One identity per link while its text streams in, so a focused link's ⌘K target holds still.
   const pullRequest = useMemo(() => {
     if (!pullRequestsV2) return null;
@@ -718,7 +720,7 @@ function WithChatPullRequestMenu({
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
   if (!reference || !referenceScope?.hostSession || typeof href !== "string") {
     return (
-      <ChatPullRequestPlainLink sessionId={sessionId} pullRequest={pullRequest}>
+      <ChatPullRequestPlainLink sessionId={sessionId} pullRequest={pullRequest} active={active}>
         {children}
       </ChatPullRequestPlainLink>
     );
@@ -730,6 +732,7 @@ function WithChatPullRequestMenu({
       pullRequest={pullRequest}
       href={href}
       reference={reference}
+      active={active}
     />
   );
 }
@@ -750,13 +753,16 @@ function openedFirst(
 function ChatPullRequestPlainLink({
   sessionId,
   pullRequest,
+  active,
   children,
 }: {
   sessionId: string;
   pullRequest: CodeHostPullRequest;
+  /** False while its reply streams in, which leaves the link as written. */
+  active: boolean;
   children: React.ReactElement<React.ComponentProps<"a">>;
 }) {
-  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
   const click = usePullRequestClickDescription(behavior, pullRequest, children.props.title);
   return (
     <>
@@ -784,15 +790,18 @@ function ChatPullRequestReferenceLink({
   pullRequest,
   href,
   reference,
+  active,
 }: {
   sessionId: string;
   hostSession: string;
   pullRequest: CodeHostPullRequest;
   href: string;
   reference: ChatPullRequestReferenceLook;
+  /** False while its reply streams in: nothing is read, and it shows neither status nor card. */
+  active: boolean;
 }) {
   const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
-  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
   const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
   return (
     <>
@@ -809,6 +818,7 @@ function ChatPullRequestReferenceLink({
         plain={{ ...reference.plain, title: click.title }}
         wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
         cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
+        settled={active}
       >
         {reference.written}
       </PullRequestReferenceLink>

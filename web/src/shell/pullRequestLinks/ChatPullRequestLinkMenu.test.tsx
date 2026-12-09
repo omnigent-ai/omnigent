@@ -107,7 +107,7 @@ import { pullRequestPanelViewKey } from "../pullRequestPanelView";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
 import { referenceQueryKey } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
-import { focusedPullRequestLinkStore } from "./linkRequests";
+import { type FocusedPullRequestLink, focusedPullRequestLinkStore } from "./linkRequests";
 import { ALREADY_LINKED_REASON, LINK_PENDING_REASON } from "./model";
 import { PullRequestLinkHost } from "./PullRequestLinkHost";
 import { resetPullRequestIntentsForTests } from "@/store/sessionPullRequestIntents";
@@ -807,7 +807,7 @@ describe("a chat PR link on a GitHub Enterprise host", () => {
 });
 
 describe("a focused chat PR link in ⌘K", () => {
-  it("keeps the same target while the reply around it streams in", () => {
+  it("offers nothing while the reply around it streams in, then the same link again", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const chat = (text: string) => (
       <QueryClientProvider client={client}>
@@ -820,18 +820,23 @@ describe("a focused chat PR link in ⌘K", () => {
     act(() => githubLink().focus());
     const focused = focusedPullRequestLinkStore.getState().target;
     expect(focused?.url).toBe(GITHUB_PR);
-    let updates = 0;
-    const unsubscribe = focusedPullRequestLinkStore.subscribe(() => {
-      updates += 1;
+    const seen: (FocusedPullRequestLink | null)[] = [];
+    const unsubscribe = focusedPullRequestLinkStore.subscribe((focusedLink) => {
+      seen.push(focusedLink.target);
     });
     try {
       view.rerender(chat(`${MESSAGE} More text is streaming`));
       view.rerender(chat(`${MESSAGE} More text is streaming in.`));
+      // Once it settles, the link, still focused, is ⌘K's target again with no new focus event.
+      await waitFor(() => expect(focusedPullRequestLinkStore.getState().target).toEqual(focused));
     } finally {
       unsubscribe();
     }
-    expect(updates).toBe(0);
-    expect(focusedPullRequestLinkStore.getState().target).toBe(focused);
+    expect(githubLink()).toHaveFocus();
+    // While the text was still coming in, ⌘K had no actions for the link, whose URL may change,
+    // and nothing else ever took its place.
+    expect(seen).toContain(null);
+    expect(seen.every((target) => target === null || target.url === GITHUB_PR)).toBe(true);
   });
 
   const linkCommand = () =>
