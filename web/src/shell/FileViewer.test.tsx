@@ -272,8 +272,8 @@ describe("FileViewer video and download toolbar", () => {
     },
   );
   it.each([
-    [180, true],
-    [220, false],
+    [136, true],
+    [160, false],
   ])("includes Download when measuring toolbar overflow at %ipx", (width, collapsed) => {
     installCollapsedToolbar();
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(width);
@@ -3024,7 +3024,7 @@ describe("FileViewer view-settings menu", () => {
     expect(revealFile).toHaveBeenCalledWith("this-mac", "/repo/file1.py");
   });
 
-  it("opens the file in each editor from the ⋯ menu, after Copy link and Download", async () => {
+  it("opens the file in each editor from the ⋯ menu, after Copy link", async () => {
     const openEditor = vi.fn();
     vi.stubGlobal("open", openEditor);
     vi.stubGlobal("omnigentDesktop", {
@@ -3046,8 +3046,9 @@ describe("FileViewer view-settings menu", () => {
       expect(items).toContain(label);
       return items.indexOf(label);
     };
-    expect(at("Download file")).toBeGreaterThan(at("Copy link to file"));
-    expect(at("Open in VS Code")).toBeGreaterThan(at("Download file"));
+    // Download stays a toolbar button, so it isn't in the menu.
+    expect(items).not.toContain("Download file");
+    expect(at("Open in VS Code")).toBeGreaterThan(at("Copy link to file"));
     expect(at("Open in Cursor")).toBeGreaterThan(at("Open in VS Code"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Open in VS Code" }));
     expect(openEditor).toHaveBeenLastCalledWith(
