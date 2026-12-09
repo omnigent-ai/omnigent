@@ -1079,6 +1079,38 @@ describe("quick-archive owner gate", () => {
 });
 
 describe("session row hover flyout", () => {
+  it("swaps straight to the next row's flyout while one is open", () => {
+    mockConversations([CONV, { ...CONV, id: "conv_2", title: "Other Session" }]);
+    renderSidebar();
+    vi.useFakeTimers();
+    try {
+      const first = screen.getByRole("link", { name: /My Session/ });
+      const second = screen.getByRole("link", { name: /Other Session/ });
+      fireEvent.pointerEnter(first, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.getByTestId("session-tooltip-content")).toHaveTextContent("My Session");
+
+      fireEvent.pointerLeave(first, { pointerType: "mouse", relatedTarget: second });
+      fireEvent.pointerEnter(second, { pointerType: "mouse", relatedTarget: first });
+      act(() => vi.advanceTimersByTime(0));
+      const flyouts = screen.getAllByTestId("session-tooltip-content");
+      expect(flyouts).toHaveLength(1);
+      expect(flyouts[0]).toHaveTextContent("Other Session");
+
+      // Once no flyout is open, the next hover waits the full delay again.
+      fireEvent.pointerLeave(second, { pointerType: "mouse", relatedTarget: document.body });
+      act(() => vi.advanceTimersByTime(150));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      fireEvent.pointerEnter(first, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(999));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByTestId("session-tooltip-content")).toHaveTextContent("My Session");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["regular", "pinned"] as const)(
     "stays open over actions and across the gap on a %s row",
     (surface) => {

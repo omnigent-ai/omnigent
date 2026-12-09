@@ -6774,6 +6774,10 @@ function SessionTooltipContent({
 // Browsers pair clicks within ~500ms; the margin absorbs event-loop delay.
 const DOUBLE_CLICK_PAIR_WINDOW_MS = 750;
 
+// Closes the session flyout that is open now. While one is open, hovering another
+// row swaps to it without the hover delay, like Radix tooltips' skip delay.
+let closeOpenSessionFlyout: (() => void) | null = null;
+
 function ConversationRowImpl({
   conversation,
   familyIndented = false,
@@ -6904,6 +6908,15 @@ function ConversationRowImpl({
       setFlyoutOpen(false);
     }
   }, [isMobile, isEditing, cancelHoverOpen]);
+  useEffect(() => {
+    if (!flyoutOpen) return;
+    const close = () => setFlyoutOpen(false);
+    closeOpenSessionFlyout?.();
+    closeOpenSessionFlyout = close;
+    return () => {
+      if (closeOpenSessionFlyout === close) closeOpenSessionFlyout = null;
+    };
+  }, [flyoutOpen]);
   useEffect(
     () => () => {
       cancelHoverOpen();
@@ -7483,10 +7496,13 @@ function ConversationRowImpl({
           event.currentTarget.contains(event.target as Node)
         ) {
           cancelHoverOpen();
-          hoverOpenTimer.current = window.setTimeout(() => {
-            hoverOpenTimer.current = null;
-            setFlyoutOpen(true);
-          }, hoverOpenDelay);
+          hoverOpenTimer.current = window.setTimeout(
+            () => {
+              hoverOpenTimer.current = null;
+              setFlyoutOpen(true);
+            },
+            closeOpenSessionFlyout ? 0 : hoverOpenDelay,
+          );
         }
       }}
       onPointerLeave={cancelHoverOpen}
