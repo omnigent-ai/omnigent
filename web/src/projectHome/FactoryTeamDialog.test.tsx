@@ -1693,7 +1693,7 @@ function OwnershipProbe() {
 
 describe("Factory routing and opt-in", () => {
   it.each(["ordered", "scalar"] as const)(
-    "shows and repairs a missing reviewer across the board, setup and Team (%s)",
+    "shows a missing reviewer across the board, setup and Team until it's repaired (%s)",
     async (mode) => {
       const ordered = mode === "ordered";
       const recorded = serve({
@@ -1726,12 +1726,10 @@ describe("Factory routing and opt-in", () => {
       fireEvent.change(within(setupStatus).getByRole("combobox", { name: "Choose reviewer" }), {
         target: { value: REVIEWER_ID },
       });
-      await waitFor(() =>
-        expect(within(boardStatus).queryByText("No reviewer set")).not.toBeInTheDocument(),
-      );
-      expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
-      expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
-      expect(within(teamStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+      // Once a reviewer is set, only setup still names it.
+      expect(await within(setupStatus).findByText("Reviewer: Reviewer")).toBeInTheDocument();
+      await waitFor(() => expect(boardStatus).not.toBeInTheDocument());
+      expect(teamStatus).not.toBeInTheDocument();
       expect(writes(recorded).at(-1)).toEqual({
         method: "PUT",
         path: `${PROJECT}/factory/reviewer`,
@@ -1794,7 +1792,7 @@ describe("Factory routing and opt-in", () => {
     expect(writes(recorded)).toEqual([]);
   });
 
-  it("keeps cached reviewer details visible when refresh fails and retries from setup only", async () => {
+  it("keeps cached reviewer details visible in setup when refresh fails", async () => {
     let failIdentityReads = false;
     const recorded = serve({
       owned: true,
@@ -1807,10 +1805,10 @@ describe("Factory routing and opt-in", () => {
     });
     const client = renderHome(true, true);
 
-    const boardStatus = await screen.findByRole("region", { name: "Agent review" });
     const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
-    expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
-    expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+    expect(await within(setupStatus).findByText("Reviewer: Reviewer")).toBeInTheDocument();
+    // A configured reviewer adds no line to the board.
+    expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
 
     failIdentityReads = true;
     await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
@@ -1819,10 +1817,7 @@ describe("Factory routing and opt-in", () => {
       "Reviewer details may be out of date.",
     );
     expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
-    expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
-    expect(
-      within(boardStatus).queryByRole("button", { name: "Try again" }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
 
     const readsBeforeRetry = recorded.filter(
       ({ method, path }) => method === "GET" && path.split("?")[0] === `${PROJECT}/identities`,

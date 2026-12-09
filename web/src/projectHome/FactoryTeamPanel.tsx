@@ -25,7 +25,7 @@ export function FactoryTeamPanel({
 }: {
   projectId: string;
   owner: boolean;
-  /** Whether the project hands tickets to a reviewer automatically, whose status shows here. */
+  /** Whether the project hands tickets to a reviewer automatically, so a missing one shows here. */
   reviewWorkflow: boolean;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
@@ -85,6 +85,7 @@ export function FactoryTeamPanel({
             owner={owner}
             reviewWorkflow
             label="Agent review"
+            warningOnly
           />
         )}
         <Button variant="outline" size="sm" className="self-start" onClick={() => onEditTeam()}>

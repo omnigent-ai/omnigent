@@ -628,6 +628,7 @@ function FactoryProjectHome({
                     label="Agent review"
                     compact
                     fetchIdentities={false}
+                    warningOnly
                   />
                 ) : null
               }
@@ -997,7 +998,7 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {reviewerStatus && <div className="order-last basis-full">{reviewerStatus}</div>}
+      {reviewerStatus && <div className="order-last basis-full empty:hidden">{reviewerStatus}</div>}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">

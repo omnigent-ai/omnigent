@@ -39,6 +39,7 @@ export function FactoryReviewerStatus({
   label,
   compact = false,
   fetchIdentities = true,
+  warningOnly = false,
 }: {
   projectId: string;
   owner: boolean;
@@ -47,6 +48,8 @@ export function FactoryReviewerStatus({
   label: string;
   compact?: boolean;
   fetchIdentities?: boolean;
+  /** Shows nothing unless the review workflow has no reviewer. */
+  warningOnly?: boolean;
 }) {
   const queryClient = useQueryClient();
   const { cacheAssignment, cacheReviewers, refresh } = useTeamCache(projectId);
@@ -83,6 +86,8 @@ export function FactoryReviewerStatus({
     (id) => page?.data.find((identity) => identity.id === id)?.name ?? id,
   );
   const available = page?.data.filter((identity) => !identity.retired) ?? [];
+  const missing = reviewWorkflow && page !== undefined && supported && identityIds.length === 0;
+  if (warningOnly && !missing) return null;
 
   if (!fetchIdentities && page === undefined) {
     return (
