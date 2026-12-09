@@ -75,7 +75,7 @@ function entryActor(
     if (role) {
       return {
         name: role.name,
-        avatar: <FactoryAvatar name={role.name} colorKey={apiRoleId(role.id)} />,
+        avatar: <FactoryAvatar small name={role.name} colorKey={apiRoleId(role.id)} />,
       };
     }
     return {
@@ -92,7 +92,11 @@ function entryActor(
   return {
     name: name[0].toUpperCase() + name.slice(1),
     avatar: (
-      <FactoryAvatar name={userId ? personName(userId) : "You"} colorKey={userId ?? undefined} />
+      <FactoryAvatar
+        small
+        name={userId ? personName(userId) : "You"}
+        colorKey={userId ?? undefined}
+      />
     ),
     title: userId ?? undefined,
   };
