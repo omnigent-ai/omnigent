@@ -5903,6 +5903,14 @@ export async function retryConversationLoad(id: string): Promise<void> {
   await bindStream(id, entrySetter(entry), entryGetter(entry), true);
 }
 
+/** Load again every open conversation whose load was rate limited, once the limit lifts. */
+export function retryRateLimitedConversationLoads(): void {
+  for (const id of conversationRegistry.ids()) {
+    const error = conversationRegistry.peek(id)?.getState().conversationLoadError;
+    if (error instanceof ApiError && error.status === 429) void retryConversationLoad(id);
+  }
+}
+
 /**
  * Start the session SSE stream, kick off the pump in the background
  * once the stream connects, then fetch metadata plus the most recent

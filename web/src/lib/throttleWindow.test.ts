@@ -1,15 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { observeServerResponse } from "./serverRestart";
 import {
+  RATE_LIMITED_AFTER_REFUSALS,
   RATE_LIMIT_BASE_MS,
   RATE_LIMIT_MAX_MS,
   RATE_LIMIT_WAIT_JITTER,
   RETRY_AFTER_MAX_MS,
   closeReasonRetryAfterMs,
+  isPageRateLimited,
   noteAnswered,
   noteRateLimited,
+  rateLimitRemainingMs,
   rateLimitWaitMs,
   resetRateLimitWindowForTests,
+  subscribePageRateLimit,
 } from "./throttleWindow";
 
 describe("the page's rate-limit window", () => {
@@ -126,6 +130,53 @@ describe("the page's rate-limit window", () => {
       controller.signal,
     );
     expect(rateLimitWaitMs()).toBe(0);
+  });
+});
+
+describe("whether the page is rate limited", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetRateLimitWindowForTests();
+  });
+
+  afterEach(() => {
+    resetRateLimitWindowForTests();
+    vi.useRealTimers();
+  });
+
+  it("turns on after 429s in a row and off at the next success, telling listeners once each", () => {
+    const heard: boolean[] = [];
+    subscribePageRateLimit((limited) => heard.push(limited));
+    for (let refusal = 1; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
+      noteRateLimited(null);
+    expect(isPageRateLimited()).toBe(false);
+    noteRateLimited(5_000);
+    noteRateLimited(5_000);
+    expect(isPageRateLimited()).toBe(true);
+    expect(rateLimitRemainingMs()).toBe(5_000);
+
+    noteAnswered();
+    noteAnswered();
+    expect(isPageRateLimited()).toBe(false);
+    expect(heard).toEqual([true, false]);
+  });
+
+  it("ignores scattered 429s between successes", () => {
+    for (let round = 0; round < 5; round += 1) {
+      noteRateLimited(null);
+      noteRateLimited(null);
+      noteAnswered();
+    }
+    expect(isPageRateLimited()).toBe(false);
+  });
+
+  it("stops telling a listener that unsubscribed", () => {
+    const heard: boolean[] = [];
+    const unsubscribe = subscribePageRateLimit((limited) => heard.push(limited));
+    unsubscribe();
+    for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
+      noteRateLimited(null);
+    expect(heard).toEqual([]);
   });
 });
 

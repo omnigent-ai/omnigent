@@ -3,6 +3,7 @@
 // each time a retry is turned away again and starts over after a success.
 // Query retries and stream and socket reconnects wait it out, so the page's
 // panels back off together instead of each on its own short clock.
+// Three 429s in a row mark the page rate limited until a request gets through.
 
 /** First backoff after a 429, before jitter. */
 export const RATE_LIMIT_BASE_MS = 1_000;
@@ -12,10 +13,16 @@ export const RATE_LIMIT_MAX_MS = 30_000;
 export const RETRY_AFTER_MAX_MS = 60_000;
 /** Extra wait added on top of the window, as a fraction of what remains. */
 export const RATE_LIMIT_WAIT_JITTER = 0.25;
+/** 429s in a row, with no success between them, before the page counts as rate limited. */
+export const RATE_LIMITED_AFTER_REFUSALS = 3;
 
 let limitedUntil = 0;
 // 429s that each came after the previous window passed.
 let refusals = 0;
+// Every 429 since the last success; a scattered 429 among successes isn't a limit.
+let refusalsInARow = 0;
+let pageRateLimited = false;
+const rateLimitListeners = new Set<(rateLimited: boolean) => void>();
 
 const IMF_FIXDATE =
   /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
@@ -72,12 +79,43 @@ export function noteRateLimited(retryAfterMs: number | null): void {
   // A short hint (a proxy's `Retry-After: 1`) can't undercut the backoff.
   const hintMs = retryAfterMs !== null ? Math.min(retryAfterMs, RETRY_AFTER_MAX_MS) : 0;
   limitedUntil = Math.max(limitedUntil, now + Math.max(hintMs, backoffMs));
+  refusalsInARow += 1;
+  if (refusalsInARow >= RATE_LIMITED_AFTER_REFUSALS) setPageRateLimited(true);
 }
 
-/** A request got through, so a 429 after the window starts the backoff over. */
+/** A request got through: the limit has lifted, and a 429 after the window starts over. */
 export function noteAnswered(): void {
   // A success inside the window can be a request sent before the limit hit.
   if (Date.now() >= limitedUntil) refusals = 0;
+  refusalsInARow = 0;
+  setPageRateLimited(false);
+}
+
+function setPageRateLimited(rateLimited: boolean): void {
+  if (pageRateLimited === rateLimited) return;
+  pageRateLimited = rateLimited;
+  for (const listener of rateLimitListeners) listener(rateLimited);
+}
+
+/** Whether the page's requests keep being refused with 429. */
+export function isPageRateLimited(): boolean {
+  return pageRateLimited;
+}
+
+/**
+ * Hear when the page becomes rate limited, and when a request gets through again.
+ *
+ * @param listener - Called with `true` once 429s keep coming, then `false` on the next success.
+ * @returns Unsubscribe.
+ */
+export function subscribePageRateLimit(listener: (rateLimited: boolean) => void): () => void {
+  rateLimitListeners.add(listener);
+  return () => rateLimitListeners.delete(listener);
+}
+
+/** What's left of the window, without jitter, for showing when the next retry comes. */
+export function rateLimitRemainingMs(): number {
+  return Math.max(0, limitedUntil - Date.now());
 }
 
 /**
@@ -95,4 +133,7 @@ export function rateLimitWaitMs(): number {
 export function resetRateLimitWindowForTests(): void {
   limitedUntil = 0;
   refusals = 0;
+  refusalsInARow = 0;
+  pageRateLimited = false;
+  rateLimitListeners.clear();
 }
