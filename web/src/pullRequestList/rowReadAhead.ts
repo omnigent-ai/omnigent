@@ -172,7 +172,7 @@ export function resetRowReadAheadForTests(): void {
 }
 
 /** What one rest did: read the row's Changes ahead, or why it didn't. */
-export type RowReadAheadOutcome = "started" | "capped";
+export type RowReadAheadOutcome = "started" | "capped" | "held";
 
 /**
  * The console line a bug report carries for one read-ahead: closed values only, never the

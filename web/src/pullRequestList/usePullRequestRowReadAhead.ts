@@ -1,8 +1,5 @@
-// Reads a Pull Requests list row's Changes ahead while the user rests on it: its changed files
-// and patch at the head its own read answered, under the keys its page reads, so opening it
-// finds them. Through the session's host, which shows the page no GitHub budget, so it's
-// bounded by count: one row at a time, a few a minute, and the host's queue, which holds every
-// read ahead after one fails, a minute at first and longer each time.
+// Prefetch a rested list row's Changes into its page's cache through the shared read-ahead queue,
+// one row at a time and a few a minute, since the session's host shows no GitHub budget.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
@@ -14,6 +11,7 @@ import {
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import {
   changesReadsAhead,
+  hostReadAheadHolds,
   stackWarmupHostOf,
   stackWarmupQueueFor,
 } from "@/pullRequestPage/usePullRequestStackWarmup";
@@ -92,14 +90,33 @@ export function usePullRequestRowReadAhead({
         });
         if (!readSession) return null;
         const holdKey = stackWarmupHostOf(now.context, url);
+        const { head_sha: head, base_sha: base } = entry!.pr!;
+        // Asked again as each read is sent: a row unlinked, closed or pushed to since is dropped.
+        const admit = () => {
+          const later = latest.current;
+          const row = later.entryFor(url);
+          return (
+            later.enabled &&
+            later.ownRow(url) &&
+            rowReadsAhead(row) === true &&
+            row!.pr!.head_sha === head &&
+            row!.pr!.base_sha === base
+          );
+        };
         const wanted = changesReadsAhead(queryClient, {
           member: url,
           rank: 0,
           holdKey,
           readSession,
           revision: pullRequestPatchRevision(entry!.pr),
+          admit,
         }).filter((read) => !read.settled());
         if (wanted.length === 0) return null;
+        // While the host is held after a failure nothing would be sent, so the allowance is kept.
+        if (hostReadAheadHolds.heldUntil(holdKey) !== null) {
+          console.info(formatRowReadAhead({ trigger, outcome: "held", reads: 0 }));
+          return null;
+        }
         if (!takeRowReadAhead(Date.now())) {
           console.info(formatRowReadAhead({ trigger, outcome: "capped", reads: 0 }));
           return null;

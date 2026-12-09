@@ -235,30 +235,7 @@ describe("usePullRequestRowReadAhead", () => {
     expect(lines).toEqual([]);
   });
 
-  it("reads one row ahead in the window: a rest in another list lets go of the first row's unsent reads", async () => {
-    let answerFiles: () => void = () => {};
-    const filesHeld = new Promise<void>((resolve) => {
-      answerFiles = resolve;
-    });
-    stubHost((kind, prUrl) => (kind === "files" && prUrl === OPEN ? filesHeld : undefined));
-    render(
-      <QueryClientProvider client={client}>
-        <ListRows name="a" entries={[entry(OPEN)]} />
-        <ListRows name="b" entries={[entry(OTHER)]} />
-      </QueryClientProvider>,
-    );
-    act(() => lists.a!.pointerEnter(OPEN));
-    await vi.waitFor(() => expect(askedFor).toContain(`files:${OPEN}`));
-    // The other list's row rests while the first row's files are still out.
-    act(() => lists.b!.pointerEnter(OTHER));
-    await settle();
-    answerFiles();
-    await settle();
-    expect(askedFor).toContain(`files:${OTHER}`);
-    expect(askedFor).not.toContain(`patch:${OPEN}`);
-  });
-
-  it("lets a row another list took the window from read ahead again on its next rest", async () => {
+  it("reads one row ahead in the window, and lets a row another list took it from read again", async () => {
     let answerFiles: () => void = () => {};
     const filesHeld = new Promise<void>((resolve) => {
       answerFiles = resolve;
@@ -272,10 +249,12 @@ describe("usePullRequestRowReadAhead", () => {
     );
     act(() => lists.a!.focus(OPEN));
     await vi.waitFor(() => expect(askedFor).toContain(`files:${OPEN}`));
+    // The other list's row rests while the first row's files are still out.
     act(() => lists.b!.pointerEnter(OTHER));
     await settle();
     answerFiles();
     await settle();
+    expect(askedFor).toContain(`files:${OTHER}`);
     expect(askedFor).not.toContain(`patch:${OPEN}`);
     // Back on the first row: it reads the patch the other list's rest cancelled.
     act(() => lists.a!.pointerEnter(OPEN));
@@ -286,7 +265,7 @@ describe("usePullRequestRowReadAhead", () => {
     );
   });
 
-  it("counts the window's allowance across lists", async () => {
+  it("counts the window's allowance across lists, and says when it's used", async () => {
     const asked = stubHost();
     for (let index = 0; index < ROW_READ_AHEAD_PER_MINUTE - 1; index += 1) {
       takeRowReadAhead(Date.now());
@@ -308,18 +287,6 @@ describe("usePullRequestRowReadAhead", () => {
     expect(asked.toSorted()).toEqual(["files", "patch"]);
   });
 
-  it("reads nothing once the window's allowance is used, and says so", async () => {
-    const asked = stubHost();
-    for (let index = 0; index < ROW_READ_AHEAD_PER_MINUTE; index += 1) takeRowReadAhead(Date.now());
-    renderList({ entries: [entry(OPEN)] });
-    act(() => readAhead!.pointerEnter(OPEN));
-    await settle(300);
-    expect(asked).toEqual([]);
-    expect(lines).toEqual([
-      "[omnigent] pull request row read ahead trigger=pointer outcome=capped reads=0",
-    ]);
-  });
-
   it("offers no read-ahead while the session's host can't answer", () => {
     stubHost();
     renderList({ entries: [entry(OPEN)], hostAvailable: false });
@@ -337,7 +304,7 @@ describe("usePullRequestRowReadAhead", () => {
     }
   });
 
-  it("holds the host's reads ahead after one fails, so the next row's wait", async () => {
+  it("holds the host's reads ahead after one fails, and keeps the allowance while held", async () => {
     const asked: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -357,12 +324,46 @@ describe("usePullRequestRowReadAhead", () => {
     act(() => readAhead!.pointerLeave(OPEN));
     act(() => readAhead!.pointerEnter(OTHER));
     await settle();
-    // Started, but held: nothing more goes to the host until the hold ends.
+    // Held: nothing goes to the host, and the rest takes none of the window's allowance.
     expect(lines.at(-1)).toBe(
-      "[omnigent] pull request row read ahead trigger=pointer outcome=started reads=2",
+      "[omnigent] pull request row read ahead trigger=pointer outcome=held reads=0",
     );
     expect(asked.filter((request) => request.endsWith(`:${OTHER}`))).toEqual([]);
+    for (let index = 0; index < ROW_READ_AHEAD_PER_MINUTE - 1; index += 1) {
+      expect(takeRowReadAhead(Date.now())).toBe(true);
+    }
   });
+
+  it.each(["unlinked", "pushed"] as const)(
+    "drops a row's unsent reads once it's %s since its rest began",
+    async (change) => {
+      let answerFiles: () => void = () => {};
+      const filesHeld = new Promise<void>((resolve) => {
+        answerFiles = resolve;
+      });
+      stubHost((kind) => (kind === "files" ? filesHeld : undefined));
+      const view = renderList({ entries: [entry(OPEN)] });
+      act(() => readAhead!.pointerEnter(OPEN));
+      await vi.waitFor(() => expect(askedFor).toEqual([`files:${OPEN}`]));
+      // While the files are out and the patch waits its turn, the session unlinks the row or
+      // its head moves.
+      const pushed = entry(OPEN, {
+        pr: { url: OPEN, state: "OPEN", head_sha: "c".repeat(40), base_sha: BASE },
+      } as Partial<PullRequestListEntry>);
+      view.rerender(
+        <QueryClientProvider client={client}>
+          {change === "unlinked" ? (
+            <ListRows entries={[entry(OPEN)]} ownRow={() => false} />
+          ) : (
+            <ListRows entries={[pushed]} />
+          )}
+        </QueryClientProvider>,
+      );
+      answerFiles();
+      await settle();
+      expect(askedFor).toEqual([`files:${OPEN}`]);
+    },
+  );
 });
 
 describe("rowReadsAhead", () => {

@@ -561,6 +561,10 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
     if (before) rowReadAhead?.pointerLeave(before);
     if (url) rowReadAhead?.pointerEnter(url);
   };
+  // Read-ahead coming back, e.g. the host reconnecting, picks up a pointer still on its row.
+  useEffect(() => {
+    if (rowReadAhead && pointerRow.current) rowReadAhead.pointerEnter(pointerRow.current);
+  }, [rowReadAhead]);
   // The keyboard rests on the active row only while the list has focus.
   const keyboardRestOn = useCallback(
     (url: string | undefined) => {
