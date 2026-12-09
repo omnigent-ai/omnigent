@@ -13,6 +13,7 @@ import {
   promoteSessionDraft,
   setSessionDraft,
 } from "@/lib/sessionDrafts";
+import { latestActivityErrorState } from "@/lib/sessionError";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import {
   clearUnsentSends,
@@ -1257,6 +1258,37 @@ describe("chatStore — send (first-send ordering)", () => {
       message: "The runner didn't come online in time. Please try again.",
       code: "runner_unavailable",
     });
+  });
+
+  it("answers a throttled send (429) with a notice, not an error, and restores the draft", async () => {
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+      status: "idle",
+      sessionStatus: "idle",
+      blocks: [],
+      pendingUserMessages: [],
+    });
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+        return mockResponse(
+          { error: { code: "rate_limited", message: "Too many requests" } },
+          { ok: false, status: 429 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    await useChatStore.getState().send("hi", "agent_xyz");
+
+    const state = useChatStore.getState();
+    const message = "Rate limited: not sent. Try again shortly.";
+    expect(state.blocks.filter((b) => b.type === "error")).toEqual([
+      expect.objectContaining({ level: "info", title: message, message, code: "rate_limited" }),
+    ]);
+    expect(latestActivityErrorState(state.blocks)).toBeNull();
+    expect(state.failedSendDraft).toMatchObject({ conversationId: "conv_existing", text: "hi" });
+    expect(state.status).toBe("idle");
   });
 
   it("holds a send whose host is offline and sends it once released", async () => {

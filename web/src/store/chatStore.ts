@@ -3521,7 +3521,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       queryClient?.invalidateQueries({ queryKey: ["conversations"] });
     } catch (err) {
       if (initialDraft && !initialDispatched && !initialSendPending()) return;
-      const { message, code } = describeSendFailure(err);
+      const { message, code, throttled } = describeSendFailure(err);
       endProgress();
       // A stop counts only when the upload itself was aborted: a press during the cleanup of a
       // real failure must not replace that failure's reason.
@@ -3771,6 +3771,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ? null
           : {
               ...makeClientErrorBlock(message, code),
+              // Throttling leaves the session healthy: a notice, so its row shows no error.
+              ...(throttled ? { level: "info" as const, title: message } : {}),
               ...(serverRefused
                 ? {}
                 : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
