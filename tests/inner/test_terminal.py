@@ -9,6 +9,7 @@ import logging
 import os
 import shlex
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -3956,21 +3957,36 @@ def test_reap_orphaned_terminals_reaps_only_dead_owner_dirs(
     assert unmarked_dir.exists()
 
 
-@pytest.mark.parametrize("socket_parent", [".", "control"], ids=["legacy", "isolated"])
+@pytest.mark.parametrize(
+    ("socket_parent", "candidate_kind", "expected_reaped"),
+    [
+        pytest.param(".", "socket", 1, id="legacy"),
+        pytest.param("control", "socket", 1, id="isolated"),
+        pytest.param(".", "symlink", 0, id="legacy-symlink"),
+        pytest.param("control", "symlink", 1, id="isolated-legacy-symlink"),
+        pytest.param(".", "file", 0, id="legacy-file"),
+        pytest.param("control", "legacy-socket", 1, id="isolated-legacy-socket"),
+    ],
+)
 def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
-    tmp_path: Path,
+    short_tmp_parent: Path,
     monkeypatch: pytest.MonkeyPatch,
     socket_parent: str,
+    candidate_kind: str,
+    expected_reaped: int,
 ) -> None:
     """
-    A dead-owner instance with a socket gets ``tmux kill-server``.
+    Guard socket provenance across layouts, including planted legacy paths after socket removal.
 
     Removing the dir alone leaves the detached tmux server running on
     the unlinked socket — the actual resource leak — so the sweep must
     issue ``kill-server`` against that socket before deleting.
 
-    :param tmp_path: Fake temp root the sweep scans.
+    :param short_tmp_parent: Short fake temp root that fits Unix socket paths.
     :param monkeypatch: Pytest monkeypatch fixture.
+    :param socket_parent: Persistent socket layout of the instance.
+    :param candidate_kind: Socket or untrusted replacement to place in the instance.
+    :param expected_reaped: Number of instance directories safe to remove.
     :returns: None.
     """
     kill_calls: list[list[str]] = []
@@ -3980,29 +3996,41 @@ def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
         kill_calls.append(list(argv))
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: short_tmp_parent)
     monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
     monkeypatch.setattr(
         terminal_mod,
         "subprocess",
         SimpleNamespace(run=_record_run, TimeoutExpired=TimeoutError),
     )
-    dead_dir = _write_instance_dir(tmp_path, "omnigent-terminal-dead2", _dead_pid())
+    dead_dir = _write_instance_dir(short_tmp_parent, "omnigent-terminal-dead2", _dead_pid())
     socket_path = dead_dir / socket_parent / "tmux.sock"
     socket_path.parent.mkdir(exist_ok=True)
-    socket_path.touch()
+    with socket.socket(socket.AF_UNIX) as server:
+        if candidate_kind == "socket":
+            server.bind(str(socket_path))
+        elif candidate_kind == "file":
+            socket_path.touch()
+        else:
+            candidate_path = dead_dir / "tmux.sock"
+            if candidate_kind == "symlink":
+                peer_socket = short_tmp_parent / "peer.sock"
+                server.bind(str(peer_socket))
+                candidate_path.symlink_to(peer_socket)
+            else:
+                server.bind(str(candidate_path))
 
-    reaped = terminal_mod.reap_orphaned_terminals()
+        reaped = terminal_mod.reap_orphaned_terminals()
 
-    assert reaped == 1
-    assert not dead_dir.exists()
-    # kill-server targeted exactly this instance's socket; a missing
-    # call means the tmux server (the real leak) survives dir removal.
-    assert kill_calls == [["tmux", "-S", str(socket_path), "kill-server"]]
+    assert reaped == expected_reaped
+    assert dead_dir.exists() is (expected_reaped == 0)
+    assert kill_calls == (
+        [["tmux", "-S", str(socket_path), "kill-server"]] if candidate_kind == "socket" else []
+    )
 
 
 def test_reap_orphaned_terminals_logs_what_it_killed(
-    tmp_path: Path,
+    short_tmp_parent: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -4012,12 +4040,12 @@ def test_reap_orphaned_terminals_logs_what_it_killed(
     "no server running on <socket>" exit, so a reaped terminal can be
     tied to the session it failed rather than read as an unexplained loss.
 
-    :param tmp_path: Fake temp root the sweep scans.
+    :param short_tmp_parent: Short fake temp root that fits Unix socket paths.
     :param monkeypatch: Pytest monkeypatch fixture.
     :param caplog: Captures emitted log records.
     :returns: None.
     """
-    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: short_tmp_parent)
     monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
     monkeypatch.setattr(
         terminal_mod,
@@ -4027,12 +4055,12 @@ def test_reap_orphaned_terminals_logs_what_it_killed(
         ),
     )
     dead_pid = _dead_pid()
-    dead_dir = _write_instance_dir(tmp_path, "omnigent-terminal-dead3", dead_pid)
+    dead_dir = _write_instance_dir(short_tmp_parent, "omnigent-terminal-dead3", dead_pid)
     socket_path = dead_dir / "tmux.sock"
-    socket_path.touch()
-
-    with caplog.at_level(logging.WARNING, logger=terminal_mod.logger.name):
-        assert terminal_mod.reap_orphaned_terminals() == 1
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(socket_path))
+        with caplog.at_level(logging.WARNING, logger=terminal_mod.logger.name):
+            assert terminal_mod.reap_orphaned_terminals() == 1
 
     reap_logs = [r.getMessage() for r in caplog.records if "orphan sweep reaped" in r.getMessage()]
     assert len(reap_logs) == 1

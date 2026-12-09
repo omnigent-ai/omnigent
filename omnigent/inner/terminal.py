@@ -1047,9 +1047,18 @@ def reap_orphaned_terminals() -> int:
         claim = owner_claim.read_owner_claim(entry)
         if claim is None or not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
             continue
-        isolated_socket = entry / "control" / "tmux.sock"
-        socket_path = isolated_socket if isolated_socket.exists() else entry / "tmux.sock"
-        had_socket = socket_path.exists()
+        control_dir = entry / "control"
+        socket_path = (control_dir if control_dir.is_dir() else entry) / "tmux.sock"
+        try:
+            socket_info = socket_path.lstat()
+        except FileNotFoundError:
+            had_socket = False
+        except OSError:
+            continue
+        else:
+            if not stat.S_ISSOCK(socket_info.st_mode):
+                continue
+            had_socket = True
         if had_socket:
             try:
                 result = subprocess.run(
