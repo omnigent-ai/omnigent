@@ -33,7 +33,11 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.data_controls import app_data_controls, omit_item_outputs
+from omnigent.server.data_controls import (
+    app_data_controls,
+    omit_item_outputs,
+    omit_session_outputs,
+)
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -279,7 +283,8 @@ def register_items_routes(
         The first line is the session snapshot ``GET /sessions/{id}`` returns,
         with ``"record_type": "session_meta"`` and ``outputs_omitted``; each
         further line is one item from ``GET /sessions/{id}/items``. When
-        outputs are left out, tool outputs are replaced with a placeholder.
+        outputs are left out, tool outputs and captured error text, in the
+        items and the session line alike, are replaced with a placeholder.
 
         :param session_id: Session to export, e.g. ``"conv_abc123"``.
         :param export_format: ``"jsonl"``.
@@ -309,9 +314,10 @@ def register_items_routes(
             viewer_id=user_id,
             request=request,
         )
+        session = jsonable_encoder(snapshot)
         meta: dict[str, Any] = {
             "record_type": "session_meta",
-            **jsonable_encoder(snapshot),
+            **(session if include_outputs else omit_session_outputs(session)),
             "outputs_omitted": not include_outputs,
         }
 

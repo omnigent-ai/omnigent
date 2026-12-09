@@ -19,6 +19,7 @@ An invalid value fails startup: a typo must not silently leave a control off.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import os
 import re
@@ -67,6 +68,82 @@ _ERROR_TEXT_KEYS = ("cause", "remediation")
 _ERROR_ID = re.compile(r"\bError ID: (err_[0-9a-f]{32})\b")
 # What an item of a type neither set names keeps when outputs are left out.
 _ENVELOPE_KEYS = ("id", "type", "status", "response_id", "created_at", "created_by")
+#: Session snapshot fields an output-free export keeps as they are: ids,
+#: settings, counters and the user's own queued messages.
+OUTPUT_FREE_SESSION_KEYS = frozenset(
+    {
+        "active_response_id",
+        "agent_id",
+        "agent_name",
+        "archived",
+        "background_agents",
+        "background_task_count",
+        "background_tasks",
+        "context_window",
+        "cost_control_mode_override",
+        "created_at",
+        "external_session_id",
+        "failed_inputs",
+        "family",
+        "git_branch",
+        "harness",
+        "host_id",
+        "host_online",
+        "host_resumable",
+        "id",
+        "inference_configured",
+        "kind",
+        "last_total_tokens",
+        "llm_model",
+        "model_options",
+        "model_override",
+        "native_usage_baseline",
+        "parent_session_id",
+        "pending_inputs",
+        "permission_level",
+        "project_id",
+        "reasoning_effort",
+        "root_conversation_id",
+        "runner_id",
+        "runner_online",
+        "sandbox_profile",
+        "share_workspace_files",
+        "side_chat_allowed",
+        "side_chat_parent_id",
+        "side_chat_settings_supported",
+        "status",
+        "sub_agent_name",
+        "subagent_routing_override",
+        "terminal_launch_args",
+        "terminal_pending",
+        "title",
+        "todos",
+        "total_cost_usd",
+        "updated_at",
+        "usage_by_model",
+        "usage_included",
+        "workspace",
+    }
+)
+# Session snapshot fields :func:`omit_session_outputs` rewrites or clears, with
+# the empty value each is cleared to: error text and approval prompts can quote
+# what a CLI, terminal or MCP server printed.
+_CLEARED_SESSION_FIELDS: Mapping[str, Any] = {
+    "items": [],
+    "labels": {},
+    "last_task_error": None,
+    "inference_error": None,
+    "mcp_startup": None,
+    "pending_elicitations": [],
+    "sandbox_status": None,
+}
+#: Session snapshot fields an output-free export rewrites or clears.
+OUTPUT_SESSION_KEYS = frozenset(_CLEARED_SESSION_FIELDS)
+# The runner-owned labels behind ``last_task_error``.
+_LAST_TASK_ERROR_LABEL_PREFIX = "omnigent.last_task_error_"
+_LAST_TASK_ERROR_MESSAGE_LABEL = f"{_LAST_TASK_ERROR_LABEL_PREFIX}message"
+# ``last_task_error`` fields (and their label suffixes) that identify the failure.
+_LAST_TASK_ERROR_IDENTITY_KEYS = ("code", "title", "agent_name", "item_id", "runner_id")
 
 
 class IncludeOutputs(str, Enum):
@@ -243,16 +320,61 @@ def omit_item_outputs(item: Mapping[str, Any]) -> dict[str, Any]:
     elif item_type == "slash_command" and item.get("output") is not None:
         stripped["output"] = OUTPUT_OMITTED
     elif item_type == "error":
-        message = item.get("message")
-        # The runner appends the real ID last; quoted output may hold older ones.
-        error_ids = _ERROR_ID.findall(message) if isinstance(message, str) else []
-        stripped["message"] = (
-            f"{OUTPUT_OMITTED} Error ID: {error_ids[-1]}." if error_ids else OUTPUT_OMITTED
-        )
+        stripped["message"] = _omit_error_message(item.get("message"))
         for key in _ERROR_TEXT_KEYS:
             if key in stripped:
                 stripped[key] = None
     return stripped
+
+
+def _omit_error_message(message: object) -> str:
+    """Replace an error message, keeping the error ID support matches to the runner log."""
+    # The runner appends the real ID last; quoted output may hold older ones.
+    error_ids = _ERROR_ID.findall(message) if isinstance(message, str) else []
+    return f"{OUTPUT_OMITTED} Error ID: {error_ids[-1]}." if error_ids else OUTPUT_OMITTED
+
+
+def omit_session_outputs(session: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of a session snapshot fit for an export that leaves outputs out.
+
+    The last task error keeps its code, title and error ID, in the structured
+    field and in the labels it is stored as, but loses the message, cause and
+    remediation, which can quote CLI stderr or terminal output. Live startup
+    errors, approval prompts and items are cleared. A field this module doesn't
+    know is dropped, so a new one fails closed; other labels are kept, as they
+    hold settings and identifiers rather than output.
+
+    :param session: A ``SessionResponse`` as JSON-compatible data.
+    :returns: The snapshot without captured output.
+    """
+    kept = {key: value for key, value in session.items() if key in OUTPUT_FREE_SESSION_KEYS}
+    # Cleared rather than removed, so the record keeps the snapshot's shape.
+    kept.update(
+        {key: copy.copy(value) for key, value in _CLEARED_SESSION_FIELDS.items() if key in session}
+    )
+    labels = session.get("labels")
+    if isinstance(labels, Mapping):
+        kept["labels"] = {
+            key: _omit_label_output(key, value)
+            for key, value in labels.items()
+            if not key.startswith(_LAST_TASK_ERROR_LABEL_PREFIX)
+            or key == _LAST_TASK_ERROR_MESSAGE_LABEL
+            or key.removeprefix(_LAST_TASK_ERROR_LABEL_PREFIX) in _LAST_TASK_ERROR_IDENTITY_KEYS
+        }
+    error = session.get("last_task_error")
+    if isinstance(error, Mapping):
+        kept["last_task_error"] = {
+            **{key: error[key] for key in _LAST_TASK_ERROR_IDENTITY_KEYS if key in error},
+            "message": _omit_error_message(error.get("message")),
+        }
+    return kept
+
+
+def _omit_label_output(key: str, value: Any) -> Any:
+    # An empty message label means "no error"; keep it so it still reads that way.
+    if key == _LAST_TASK_ERROR_MESSAGE_LABEL and value:
+        return _omit_error_message(value)
+    return value
 
 
 # ``(?<![\w-])`` keeps ``data-src=`` from counting as a source attribute.

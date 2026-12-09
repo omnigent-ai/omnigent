@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,10 @@ from omnigent.server.data_controls import (
     CONTENT_SECURITY_POLICY_ENV,
     INCLUDE_OUTPUTS_ENV,
     OUTPUT_FREE_ITEM_TYPES,
+    OUTPUT_FREE_SESSION_KEYS,
     OUTPUT_ITEM_TYPES,
     OUTPUT_OMITTED,
+    OUTPUT_SESSION_KEYS,
     ContentSecurityPolicyMode,
     DataControls,
     IncludeOutputs,
@@ -27,6 +30,7 @@ from omnigent.server.data_controls import (
     inline_script_hashes,
     load_data_controls,
     omit_item_outputs,
+    omit_session_outputs,
 )
 from omnigent.server.server_config import ServerConfigError
 
@@ -280,8 +284,16 @@ async def test_omit_item_outputs_drops_claude_sdk_cli_stderr() -> None:
     assert "stderr secret" in str(failure.value)
 
     exported = omit_item_outputs(_error_item(str(failure.value)))
+    # The status relay also stores the failure on the session, which exports first.
+    session = omit_session_outputs(
+        {
+            "labels": {"omnigent.last_task_error_message": str(failure.value)},
+            "last_task_error": {"code": "executor_error", "message": str(failure.value)},
+        }
+    )
 
     assert exported["message"] == OUTPUT_OMITTED
+    assert "stderr secret" not in json.dumps(session)
 
 
 @pytest.mark.parametrize(
@@ -316,6 +328,88 @@ def test_every_item_type_has_an_export_decision() -> None:
     """A new item type must be classified before it can carry outputs into exports."""
     assert set(ITEM_TYPE_TO_DATA_CLS) == OUTPUT_FREE_ITEM_TYPES | OUTPUT_ITEM_TYPES
     assert not OUTPUT_FREE_ITEM_TYPES & OUTPUT_ITEM_TYPES
+
+
+def test_omit_session_outputs() -> None:
+    """The session line keeps ids and settings but none of the captured error text."""
+    error_id = f"err_{'d' * 32}"
+    message = f"Pi exited; last output: secret Error ID: {error_id}"
+    session: dict[str, Any] = {
+        "id": "conv_1",
+        "agent_id": "agent_1",
+        "title": "Count rows",
+        "workspace": "/repo",
+        "items": [{"type": "function_call_output", "output": "secret"}],
+        "labels": {
+            "team": "data",
+            "omnigent.last_task_error_code": "native_start_failed",
+            "omnigent.last_task_error_title": "Pi exited during launch",
+            "omnigent.last_task_error_message": message,
+            "omnigent.last_task_error_cause": "secret",
+            "omnigent.last_task_error_remediation": "secret",
+            "omnigent.last_task_error_future_text": "secret",
+            "omnigent.last_task_error_runner_id": "runner_1",
+        },
+        "last_task_error": {
+            "code": "native_start_failed",
+            "title": "Pi exited during launch",
+            "agent_name": "analyst",
+            "item_id": "msg_1",
+            "message": message,
+            "cause": "secret",
+            "remediation": "secret",
+        },
+        "inference_error": "secret",
+        "mcp_startup": {"files": {"status": "failed", "error": "secret"}},
+        "sandbox_status": {"stage": "failed", "error": "secret"},
+        "pending_elicitations": [{"message": "secret"}],
+        "future_field": "secret",
+    }
+    original = copy.deepcopy(session)
+
+    assert omit_session_outputs(session) == {
+        "id": "conv_1",
+        "agent_id": "agent_1",
+        "title": "Count rows",
+        "workspace": "/repo",
+        "items": [],
+        "labels": {
+            "team": "data",
+            "omnigent.last_task_error_code": "native_start_failed",
+            "omnigent.last_task_error_title": "Pi exited during launch",
+            "omnigent.last_task_error_message": f"{OUTPUT_OMITTED} Error ID: {error_id}.",
+            "omnigent.last_task_error_runner_id": "runner_1",
+        },
+        "last_task_error": {
+            "code": "native_start_failed",
+            "title": "Pi exited during launch",
+            "agent_name": "analyst",
+            "item_id": "msg_1",
+            "message": f"{OUTPUT_OMITTED} Error ID: {error_id}.",
+        },
+        "inference_error": None,
+        "mcp_startup": None,
+        "sandbox_status": None,
+        "pending_elicitations": [],
+    }
+    assert session == original
+
+
+def test_omit_session_outputs_keeps_a_cleared_error_cleared() -> None:
+    session = {"labels": {"omnigent.last_task_error_message": ""}, "last_task_error": None}
+    assert omit_session_outputs(session) == session
+
+
+def test_every_session_field_has_an_export_decision() -> None:
+    """A new snapshot field must be classified before an output-free export carries it."""
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.schemas import SessionResponse
+
+    assert set(SessionResponse.model_fields) == OUTPUT_FREE_SESSION_KEYS | OUTPUT_SESSION_KEYS
+    assert not OUTPUT_FREE_SESSION_KEYS & OUTPUT_SESSION_KEYS
+    error_labels = [value for name, value in vars(common).items() if "_LAST_TASK_ERROR_" in name]
+    assert error_labels
+    assert all(label.startswith("omnigent.last_task_error_") for label in error_labels)
 
 
 def test_inline_script_hashes_cover_only_inline_scripts() -> None:

@@ -15,9 +15,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MessageSquarePlusIcon } from "lucide-react";
 import type { Comment } from "@/hooks/useComments";
 import { useCanEdit } from "@/hooks/usePermissions";
-import { dataControls } from "@/lib/capabilities";
-import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useIsEmbedded } from "@/lib/embedded";
 import { getEmbedRoot, getOmnigentHtmlPreviewFrame } from "@/lib/host";
 import { randomUUID } from "@/lib/randomUUID";
 import { type ActiveSelection, HTML_PREVIEW_SANDBOX } from "./codeViewerHelpers";
@@ -37,7 +34,7 @@ import {
 import { TruncatedBanner } from "./TruncatedBanner";
 import { getSavedScrollTop, saveScrollTop } from "./useScrollRestore";
 
-// Force a file asset: a data: URL would be blocked by the embed's script-src CSP.
+// Force a file asset: a data: URL would be blocked by a script-src CSP.
 const HTML_COMMENT_BRIDGE_RUNTIME_URL = new URL(
   "./htmlCommentBridgeRuntime.js?no-inline",
   import.meta.url,
@@ -104,13 +101,11 @@ export function HtmlCommentViewer({
   onSetActiveSelection,
 }: HtmlCommentViewerProps) {
   const canEdit = useCanEdit(conversationId);
-  const isEmbedded = useIsEmbedded();
   const HtmlPreviewFrame = getOmnigentHtmlPreviewFrame();
-  // Only the default srcdoc frame inherits the host CSP (the embed's, or the
-  // server's opt-in policy). Isolated host frames use the inline bridge to
-  // avoid cross-origin requests back to the host.
-  const underPolicy = dataControls(useServerInfo()).contentSecurityPolicy !== "off";
-  const loadBridgeExternally = (isEmbedded || underPolicy) && !HtmlPreviewFrame;
+  // The default srcdoc frame inherits any host CSP (an embed's, or the server's
+  // opt-in policy, even before /v1/info answers), which blocks an inline script.
+  // Isolated host frames use the inline bridge to avoid requests back to the host.
+  const loadBridgeExternally = !HtmlPreviewFrame;
 
   // A fresh nonce + srcDoc per content load. The nonce key remounts either frame,
   // re-running the bridge and clearing stale highlights; the frame reopens at the

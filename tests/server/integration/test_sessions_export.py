@@ -9,8 +9,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.runtime import get_conversation_store
 from omnigent.server.data_controls import OUTPUT_OMITTED, DataControls, IncludeOutputs
+from omnigent.server.routes._sessions.helpers import _persist_session_status_error_labels
 from omnigent.server.routes.sessions import routes_items
+from omnigent.server.schemas import ErrorDetail
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -53,6 +56,26 @@ async def _session(client: httpx.AsyncClient) -> str:
     return created.json()["id"]
 
 
+# What a native startup failure quoted from the terminal before it exited.
+_CAPTURED_OUTPUT = "EXPORT_OUTPUT_MARKER"
+_ERROR_ID = f"err_{'c' * 32}"
+
+
+async def _fail_with_captured_output(session_id: str) -> None:
+    """Record a startup failure whose text quotes terminal output, as the status relay does."""
+    await _persist_session_status_error_labels(
+        session_id,
+        ErrorDetail(
+            code="native_start_failed",
+            title="Pi exited during launch",
+            message=f"Pi exited.\nLast output:\n{_CAPTURED_OUTPUT}\nError ID: {_ERROR_ID}",
+            cause=f"Pi printed {_CAPTURED_OUTPUT}",
+            remediation=f"Check {_CAPTURED_OUTPUT}",
+        ),
+        get_conversation_store(),
+    )
+
+
 async def _export(
     client: httpx.AsyncClient, session_id: str, **params: str
 ) -> tuple[httpx.Response, list[dict[str, Any]]]:
@@ -66,6 +89,7 @@ async def _export(
 async def test_exports_the_transcript_the_session_api_serves(client: httpx.AsyncClient) -> None:
     """The export is the session snapshot plus every item, as the old client-built file was."""
     session_id = await _session(client)
+    await _fail_with_captured_output(session_id)
 
     response, lines = await _export(client, session_id)
 
@@ -78,6 +102,10 @@ async def test_exports_the_transcript_the_session_api_serves(client: httpx.Async
     assert meta["record_type"] == "session_meta"
     assert meta["id"] == session_id
     assert meta["outputs_omitted"] is False
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert meta["last_task_error"] == snapshot["last_task_error"]
+    assert meta["labels"] == snapshot["labels"]
+    assert _CAPTURED_OUTPUT in meta["last_task_error"]["cause"]
     items = (await client.get(f"/v1/sessions/{session_id}/items", params={"limit": 100})).json()
     assert records == [{"record_type": "item", **item} for item in items["data"]]
     assert records[2]["output"] == "1501 sales.csv"
@@ -102,17 +130,30 @@ async def test_leaves_tool_outputs_out(
     """Outputs are replaced whenever the request or the deployment says so."""
     app.state.data_controls = DataControls(include_outputs=include_outputs)
     session_id = await _session(client)
+    await _fail_with_captured_output(session_id)
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert _CAPTURED_OUTPUT in snapshot["last_task_error"]["message"]
 
-    _response, (meta, *records) = await _export(client, session_id, outputs=requested)
+    response, (meta, *records) = await _export(client, session_id, outputs=requested)
 
     assert meta["outputs_omitted"] is omitted
+    # The session line keeps what failed and its error ID, not what it printed.
+    assert meta["last_task_error"] == {
+        "code": snapshot["last_task_error"]["code"],
+        "title": "Pi exited during launch",
+        "message": f"{OUTPUT_OMITTED} Error ID: {_ERROR_ID}.",
+    }
+    assert meta["labels"]["omnigent.last_task_error_code"] == "native_start_failed"
+    assert _CAPTURED_OUTPUT not in response.text
+    # The session API itself still shows the full diagnostics.
+    assert (await client.get(f"/v1/sessions/{session_id}")).json() == snapshot
     assert [record["type"] for record in records] == [item["type"] for item in _ITEMS]
     assert records[2]["call_id"] == "call_1"
     assert records[2]["output"] == OUTPUT_OMITTED
     # What the agent ran and said stays; only what the tool returned goes.
     assert json.loads(records[1]["arguments"]) == {"command": "wc -l sales.csv"}
     assert records[3]["content"][0]["text"] == "1,500 rows plus a header."
-    assert "1501 sales.csv" not in "\n".join(json.dumps(record) for record in records)
+    assert "1501 sales.csv" not in response.text
 
 
 async def test_info_reports_the_data_controls(app: FastAPI, client: httpx.AsyncClient) -> None:

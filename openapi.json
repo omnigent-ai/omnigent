@@ -22836,7 +22836,7 @@
     },
     "/v1/sessions/{session_id}/export": {
       "get": {
-        "description": "Download a session as the JSONL transcript `omnigent session import` reads.\n\nThe first line is the session snapshot `GET /sessions/{id}` returns,\nwith `\"record_type\": \"session_meta\"` and `outputs_omitted`; each\nfurther line is one item from `GET /sessions/{id}/items`. When\noutputs are left out, tool outputs are replaced with a placeholder.\n\n**Parameters**\n\n- `export_format` \u2014 `\"jsonl\"`.\n\n**Returns:** The transcript as a `.jsonl` attachment.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 without READ; 404 when no session exists.",
+        "description": "Download a session as the JSONL transcript `omnigent session import` reads.\n\nThe first line is the session snapshot `GET /sessions/{id}` returns,\nwith `\"record_type\": \"session_meta\"` and `outputs_omitted`; each\nfurther line is one item from `GET /sessions/{id}/items`. When\noutputs are left out, tool outputs and captured error text, in the\nitems and the session line alike, are replaced with a placeholder.\n\n**Parameters**\n\n- `export_format` \u2014 `\"jsonl\"`.\n\n**Returns:** The transcript as a `.jsonl` attachment.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 without READ; 404 when no session exists.",
         "operationId": "export_session_v1_sessions__session_id__export_get",
         "parameters": [
           {

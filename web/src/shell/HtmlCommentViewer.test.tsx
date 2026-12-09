@@ -137,12 +137,12 @@ describe("HtmlCommentViewer", () => {
     expect(sandbox).not.toContain("allow-same-origin");
   });
 
-  it("injects the bridge inline in standalone mode without a network fetch", () => {
+  it("loads the bridge from a file in standalone mode", () => {
     const { container } = renderViewer("<html><head></head><body><p>doc</p></body></html>");
     const iframe = container.querySelector('iframe[title="HTML preview"]') as HTMLIFrameElement;
     const srcDoc = iframe.getAttribute("srcdoc") ?? "";
-    expect(srcDoc).toContain("<script data-omni-nonce=");
-    expect(srcDoc).not.toContain("htmlCommentBridgeRuntime.js");
+    expect(srcDoc).toContain("<script src=");
+    expect(srcDoc).toContain("htmlCommentBridgeRuntime.js");
     expect(srcDoc).toContain("omni-html-comment");
     expect(srcDoc).toContain('<base target="_blank">');
   });
@@ -163,32 +163,39 @@ describe("HtmlCommentViewer", () => {
     expect(srcDoc).not.toContain("new Function");
   });
 
-  it.each(["enforce", "report-only"] as const)(
-    "loads the bridge from a file when the server sends a %s policy",
-    (contentSecurityPolicy) => {
-      const { container } = render(
-        <CapabilitiesProvider
-          info={{
-            ...FALLBACK_SERVER_INFO,
-            data_controls: { ...DEFAULT_DATA_CONTROLS, contentSecurityPolicy },
-          }}
-        >
-          <HtmlCommentViewer
-            conversationId="conv_1"
-            scrollKey={null}
-            content="<html><head></head><body><p>doc</p></body></html>"
-            truncated={false}
-            comments={[]}
-            activeSelection={null}
-            onSetActiveSelection={() => {}}
-          />
-        </CapabilitiesProvider>,
-      );
-      const iframe = container.querySelector('iframe[title="HTML preview"]') as HTMLIFrameElement;
-      // The srcdoc frame inherits the policy, which blocks an inline bridge script.
-      expect(iframe.getAttribute("srcdoc")).toContain("htmlCommentBridgeRuntime.js");
-    },
-  );
+  // A failed /v1/info probe reports no policy even when the page carries one.
+  it.each([
+    ["the server sends an enforced policy", "enforce"],
+    ["the server sends a report-only policy", "report-only"],
+    ["the capabilities probe is loading", "loading"],
+    ["the capabilities probe failed", "failed"],
+  ] as const)("loads the bridge from a file when %s", (_case, probe) => {
+    const info =
+      probe === "loading"
+        ? "loading"
+        : probe === "failed"
+          ? FALLBACK_SERVER_INFO
+          : {
+              ...FALLBACK_SERVER_INFO,
+              data_controls: { ...DEFAULT_DATA_CONTROLS, contentSecurityPolicy: probe },
+            };
+    const { container } = render(
+      <CapabilitiesProvider info={info}>
+        <HtmlCommentViewer
+          conversationId="conv_1"
+          scrollKey={null}
+          content="<html><head></head><body><p>doc</p></body></html>"
+          truncated={false}
+          comments={[]}
+          activeSelection={null}
+          onSetActiveSelection={() => {}}
+        />
+      </CapabilitiesProvider>,
+    );
+    const iframe = container.querySelector('iframe[title="HTML preview"]') as HTMLIFrameElement;
+    // The srcdoc frame inherits any policy the page carries, which blocks inline scripts.
+    expect(iframe.getAttribute("srcdoc")).toContain("htmlCommentBridgeRuntime.js");
+  });
 
   it("starts the diagnostic timer only after the iframe loads", () => {
     vi.useFakeTimers();
@@ -207,8 +214,6 @@ describe("HtmlCommentViewer", () => {
     expect(warn).toHaveBeenCalledWith(
       "HTML comment bridge did not become ready; comments are unavailable.",
     );
-    const srcDoc = iframe.getAttribute("srcdoc") ?? "";
-    expect(srcDoc).not.toContain("htmlCommentBridgeRuntime.js");
   });
 
   it("shows the truncated banner only when truncated", () => {
