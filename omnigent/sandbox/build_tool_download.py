@@ -91,19 +91,19 @@ class FilteredReleaseSource:
                 if parsed.query:
                     target += "?" + parsed.query
                 connection.request("GET", target, headers={"Accept-Encoding": "identity"})
-                response = connection.getresponse()
-                if response.status in {301, 302, 303, 307, 308}:
-                    location = response.getheader("Location")
-                    if not location:
-                        raise DownloadError("Release redirect has no location")
-                    url = urljoin(url, location)
-                    continue
-                if response.status != 200:
-                    raise DownloadError(
-                        f"Filtered release request returned HTTP {response.status}"
-                    )
-                yield _Body(response)
-                return
+                with connection.getresponse() as response:
+                    if response.status in {301, 302, 303, 307, 308}:
+                        location = response.getheader("Location")
+                        if not location:
+                            raise DownloadError("Release redirect has no location")
+                        url = urljoin(url, location)
+                        continue
+                    if response.status != 200:
+                        raise DownloadError(
+                            f"Filtered release request returned HTTP {response.status}"
+                        )
+                    yield _Body(response)
+                    return
             finally:
                 connection.close()
         raise DownloadError("Release redirect limit exceeded")

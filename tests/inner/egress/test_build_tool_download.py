@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import http.client
 import sys
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from omnigent.inner.egress.certs import HostCertCache
 from omnigent.inner.egress.proxy import EgressProxy
 from omnigent.inner.egress.rules import parse_rules
 from omnigent.sandbox.build_tool_download import DownloadError, FilteredReleaseSource
+from omnigent.sandbox.build_tools import CacheError, ToolFile, ToolRelease, prepare_tool_cache
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="Build-tool transport targets Linux"
@@ -21,7 +24,8 @@ pytestmark = pytest.mark.skipif(
 
 # A real TLS origin and proxy prove policy enforcement even with NO_PROXY=*.
 @pytest.mark.parametrize(
-    "case", ["allowed", "blocked-redirect", "http-redirect", "loop", "bad-auth", "no-proxy"]
+    "case",
+    ["allowed", "blocked-redirect", "http-redirect", "loop", "bad-auth", "no-proxy", "oversized"],
 )
 async def test_release_transport_policy(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -77,13 +81,43 @@ async def test_release_transport_policy(
         "wrong" if case == "bad-auth" else "release-token",
         timeout=3,
     )
+    responses: list[http.client.HTTPResponse] = []
+    getresponse = http.client.HTTPConnection.getresponse
+
+    def observe_response(connection: http.client.HTTPConnection) -> http.client.HTTPResponse:
+        response = getresponse(connection)
+        responses.append(response)
+        return response
+
+    # Observe the real external HTTP response, retaining it to expose a leaked owner.
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", observe_response)
 
     def fetch() -> bytes:
         with source.open(f"https://localhost:{port}/{case}") as body:
             return b"".join(iter(lambda: body.read(1024), b""))
 
     try:
-        if case == "allowed":
+        if case == "oversized":
+            digest = hashlib.sha256(b"p").hexdigest()
+            release = ToolRelease(
+                "test",
+                f"https://localhost:{port}/oversized",
+                1,
+                digest,
+                (ToolFile("tool", None, 1, digest),),
+            )
+            with pytest.raises(CacheError, match="exceeds its pinned length") as retained:
+                await asyncio.to_thread(
+                    prepare_tool_cache,
+                    tmp_path / "cache",
+                    source,
+                    write_paths=[],
+                    releases=(release,),
+                )
+            # Keep the consumer exception/traceback alive; EOF and GC must not close it for us.
+            assert retained.value.__traceback__ is not None
+            assert responses and all(response.closed for response in responses)
+        elif case == "allowed":
             assert await asyncio.to_thread(fetch) == b"pinned"
         else:
             with pytest.raises((DownloadError, OSError)) as error:
