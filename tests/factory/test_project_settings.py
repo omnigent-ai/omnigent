@@ -402,7 +402,10 @@ def test_concurrent_generic_config_save_keeps_the_owners_factory_setting(
 
     saved = projects.get(project_id, user_id=OWNER)
     assert saved is not None
-    assert saved.config == {"model": "m2", "factory": {"enabled": enabled}}
+    assert saved.config == {
+        "model": "m2",
+        "factory": {"enabled": enabled, "auto_start_roles": [LEAD_IDENTITY_UUID]},
+    }
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     if enabled:
         assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
@@ -702,7 +705,11 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert factory_turned_on(settings.snapshot(project))
     off = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": False})
     assert off is not None and not factory_turned_on(settings.snapshot(off))
-    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    settings.set_role_auto_start(
+        project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER, allowed=False
+    )
+    reenabled = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    assert auto_start_roles(reenabled.config["factory"]) == {LEAD_IDENTITY_UUID}
     assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
     assert settings.update(uuid.uuid4().hex, actor_user_id=OWNER, changes={}) is None
     assert settings.update("not-an-id", actor_user_id=OWNER, changes={}) is None

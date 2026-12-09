@@ -376,7 +376,9 @@ from omnigent.util.reasoning_effort import (
     validate_effort,
 )
 from omnigent.util.session_lifecycle import (
+    RUNNER_CRASH_SEAL_LABEL_KEY,
     labels_with_closed_status,
+    runner_crash_seal,
     title_without_closed_marker,
 )
 from omnigent.version import VERSION
@@ -5954,6 +5956,9 @@ async def _persist_session_status_error_labels(
         or error.code in ("runner_process_crash", "runner_failed_to_start")
     ):
         updates["omnigent.last_task_error_host_id"] = reporting_host_id or ""
+    updates[RUNNER_CRASH_SEAL_LABEL_KEY] = (
+        runner_crash_seal(session_id, updates) if reporting_host_id is not None else ""
+    )
     try:
         await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001
@@ -12063,16 +12068,9 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
-    if any(
-        key in labels
-        for key in (
-            "omnigent.last_task_error_code",
-            "omnigent.last_task_error_runner_id",
-            "omnigent.last_task_error_host_id",
-        )
-    ):
+    if RUNNER_CRASH_SEAL_LABEL_KEY in labels:
         raise OmnigentError(
-            "Session failure evidence is server-owned", code=ErrorCode.INVALID_INPUT
+            "Runner crash verification is server-owned", code=ErrorCode.INVALID_INPUT
         )
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 

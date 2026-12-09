@@ -4264,9 +4264,15 @@ def test_runner_host_lookup_is_bounded(
     from omnigent.db.db_models import workspace_scope
 
     hosts = [f"{value:032x}" for value in range(1, host_count + 1)]
+    parent = conversation_store.create_conversation(runner_id="runner-parent")
+    conversation_store.set_host_id(parent.id, "f" * 32, "/workspace")
     for host_id in [None, *hosts]:
         for _ in range(sessions_per_host):
-            conv = conversation_store.create_conversation(runner_id="runner-target")
+            conv = conversation_store.create_conversation(
+                runner_id="runner-target",
+                kind="sub_agent" if host_id is None else "default",
+                parent_conversation_id=parent.id if host_id is None else None,
+            )
             if host_id is not None:
                 conversation_store.set_host_id(conv.id, host_id, "/workspace")
     other = conversation_store.create_conversation(runner_id="runner-other")
@@ -4299,6 +4305,18 @@ def test_runner_host_lookup_is_bounded(
                 )
                 assert "ix_conversation_metadata_runner_id" in plan, plan
                 assert "TEMP B-TREE" not in plan, plan
+
+    if host_count == 0:
+        with recorded_statements(
+            engines=[conversation_store._engine, conversation_store._conv_engine]
+        ) as inherited:
+            assert conversation_store.get_runner_host_ids(
+                "runner-target", include_inherited=True
+            ) == ["f" * 32]
+        assert (
+            sum(statement.lstrip().upper().startswith("SELECT") for statement in inherited)
+            <= 2 + 17 * 3
+        )
 
 
 @pytest.mark.parametrize("row_count", [10_000, 10_001])

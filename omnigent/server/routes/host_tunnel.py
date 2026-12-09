@@ -175,6 +175,7 @@ def create_host_tunnel_router(
     host_store: HostStore,
     *,
     conversation_store: ConversationStore | None = None,
+    factory_gate: Callable[[], bool] | None = None,
     auth_provider: AuthProvider | None = None,
     on_host_connect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_disconnect: Callable[[str, str | None], Awaitable[None]] | None = None,
@@ -590,6 +591,7 @@ def create_host_tunnel_router(
                         on_session_recovery,
                         on_host_readiness_change=on_host_readiness_change,
                         conversation_store=conversation_store,
+                        factory_gate=factory_gate,
                     ),
                     name=f"host-receive:{host_id}",
                 )
@@ -914,6 +916,7 @@ async def _receive_loop(
     | None = None,
     on_host_readiness_change: Callable[[str, str | None], Awaitable[None]] | None = None,
     conversation_store: ConversationStore | None = None,
+    factory_gate: Callable[[], bool] | None = None,
 ) -> None:
     """Receive host frames and route results to pending futures.
 
@@ -1080,10 +1083,12 @@ async def _receive_loop(
             continue
 
         if isinstance(frame, HostRunnerExitedFrame):
-            if conversation_store is not None:
+            if factory_gate is not None and factory_gate() and conversation_store is not None:
                 try:
                     host_ids = await asyncio.to_thread(
-                        conversation_store.get_runner_host_ids, frame.runner_id
+                        conversation_store.get_runner_host_ids,
+                        frame.runner_id,
+                        include_inherited=True,
                     )
                 except Exception:
                     _logger.exception(

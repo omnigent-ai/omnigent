@@ -34,7 +34,12 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.planes.http_client import HttpRoleSessions
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
-from omnigent.util.session_lifecycle import ARCHIVE_UNDO_GRACE_SECONDS, is_session_closed
+from omnigent.util.session_lifecycle import (
+    ARCHIVE_UNDO_GRACE_SECONDS,
+    RUNNER_CRASH_SEAL_LABEL_KEY,
+    is_session_closed,
+    runner_crash_seal,
+)
 
 _logger = logging.getLogger(__name__)
 ALL_ROLES = True
@@ -297,6 +302,11 @@ class FactoryRoleKeepalive:
                 if identity.active_session_id
                 else None
             )
+            if session is not None and (
+                session.project_id != project.id
+                or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
+            ):
+                session = None
             crash = self._crashed.get(state_key)
             if crash is not None and (
                 session is None or crash != (session.id, session.runner_id, session.host_id)
@@ -311,6 +321,8 @@ class FactoryRoleKeepalive:
                 and session.labels.get("omnigent.last_task_error_runner_id") == session.runner_id
                 and session.host_id is not None
                 and session.labels.get("omnigent.last_task_error_host_id") == session.host_id
+                and session.labels.get(RUNNER_CRASH_SEAL_LABEL_KEY)
+                == runner_crash_seal(session.id, session.labels)
             ):
                 crashed = session.id
                 self.ended(session, crashed=True)

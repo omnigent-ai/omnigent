@@ -6288,8 +6288,31 @@ class SqlAlchemyConversationStore(ConversationStore):
             statuses.append((session_id, decoded))
         return statuses
 
-    def get_runner_host_ids(self, runner_id: str) -> list[str]:
+    def get_runner_host_ids(self, runner_id: str, *, include_inherited: bool = False) -> list[str]:
         """Resolve direct and inherited hosts through a bounded runner-index scan."""
+        if not include_inherited:
+            with self._session("resolve_runner_host") as session:
+                direct_rows = (
+                    session.execute(
+                        select(SqlConversationMetadata.host_id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.runner_id == runner_id,
+                        )
+                        .order_by(SqlConversationMetadata.id)
+                        .limit(_RUNNER_HOST_LOOKUP_LIMIT + 1)
+                    )
+                    .scalars()
+                    .all()
+                )
+            direct_hosts = sorted({host_id for host_id in direct_rows if host_id is not None})
+            if len(direct_hosts) > 1:
+                return direct_hosts[:2]
+            if len(direct_rows) > _RUNNER_HOST_LOOKUP_LIMIT:
+                raise ValueError(
+                    "Runner host lookup exceeds the safety limit; launch a new runner"
+                )
+            return direct_hosts
         from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
 
         with self._session("resolve_runner_host") as session:
@@ -6312,11 +6335,52 @@ class SqlAlchemyConversationStore(ConversationStore):
         if len(rows) > _RUNNER_HOST_LOOKUP_LIMIT:
             raise ValueError("Runner host lookup exceeds the safety limit; launch a new runner")
 
+        remaining_reads = 17
+        inherited_cache: dict[str, Conversation | None] = {}
+        bindings = {conversation_id: (host_id, kind) for conversation_id, host_id, kind in rows}
+        if any(
+            host_id is None and kind == encode_conversation_kind("sub_agent")
+            for _, host_id, kind in rows
+        ):
+            with self._conv_session("resolve_runner_parent_links") as session:
+                parent_rows = session.execute(
+                    select(
+                        SqlConversation.id,
+                        SqlConversation.created_at,
+                        SqlConversation.updated_at,
+                        SqlConversation.parent_conversation_id,
+                        SqlConversation.root_conversation_id,
+                    ).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(bindings),
+                    )
+                ).all()
+            for conversation_id, created_at, updated_at, parent_id, root_id in parent_rows:
+                host_id, kind = bindings[conversation_id]
+                if host_id is not None or kind == encode_conversation_kind("sub_agent"):
+                    inherited_cache[conversation_id] = Conversation(
+                        id=conversation_id,
+                        created_at=created_at,
+                        updated_at=updated_at,
+                        root_conversation_id=root_id,
+                        parent_conversation_id=parent_id,
+                        kind="sub_agent" if parent_id is not None else "default",
+                        runner_id=runner_id,
+                        host_id=host_id,
+                    )
+
         def read_stored_conversation(conversation_id: str) -> Conversation | None:
+            nonlocal remaining_reads
+            if conversation_id in inherited_cache:
+                return inherited_cache[conversation_id]
+            if remaining_reads == 0:
+                raise ValueError("Runner inherited-host lookup exceeds its shared read budget")
+            remaining_reads -= 1
             # Metadata and ancestor pointers use storage IDs, even in public-ID adapters.
-            return SqlAlchemyConversationStore.get_conversation(
+            inherited_cache[conversation_id] = SqlAlchemyConversationStore.get_conversation(
                 self, conversation_id, label_keys=ROUTING_LABEL_KEYS
             )
+            return inherited_cache[conversation_id]
 
         effective_hosts = set(host_ids)
         for conversation_id, host_id, kind in rows:

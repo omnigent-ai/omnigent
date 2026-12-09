@@ -84,7 +84,12 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
@@ -628,11 +633,20 @@ async def _require_archive_teardown_replica(
     host_store = getattr(request.app.state, "host_store", None)
     if host_registry is None or host_store is None:
         return
-    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id, label_keys=())
+    conv = await asyncio.to_thread(
+        conversation_store.get_conversation,
+        session_id,
+        label_keys=ROUTING_LABEL_KEYS,
+    )
     if conv is None or conv.runner_id is None:
         return
     # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
-    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store, label_keys=())
+    owner = await asyncio.to_thread(
+        routing_host_session,
+        conv,
+        conversation_store,
+        label_keys=ROUTING_LABEL_KEYS,
+    )
     if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
     host_id = owner.host_id
@@ -4461,7 +4475,12 @@ def register_core_routes(
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store, label_keys=()
+            user_id,
+            session_id,
+            LEVEL_OWNER,
+            permission_store,
+            conversation_store,
+            label_keys=(),
         )
         await _require_archive_teardown_replica(request, session_id, conversation_store)
         if not await _set_session_archived(
@@ -5622,7 +5641,12 @@ def register_core_routes(
                 and factory is not None
                 and not request_from_agent(request)
             ):
-                await asyncio.to_thread(factory.forget_auto_start_for_session, conv, user_id)
+                try:
+                    await asyncio.to_thread(factory.forget_auto_start_for_session, conv, user_id)
+                except Exception:
+                    _logger.exception(
+                        "Could not pause automatic starts after archiving %s", session_id
+                    )
         # Some labels are cleared by DELETE, not by upserting an empty value:
         # the project membership (empty = "remove from project") and the pinned
         # flag (empty = "unpin"). Split any empty-valued clear keys out before

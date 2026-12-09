@@ -551,6 +551,7 @@ class SqlAlchemyFactorySettingsStore:
                 SqlProjectIdentity,
                 (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
             )
+            turning_on = enabled is True and (lead is None or settings.get("enabled") is not True)
             if lead is None:
                 if enabled is not True:
                     raise OmnigentError(
@@ -582,7 +583,7 @@ class SqlAlchemyFactorySettingsStore:
                 RETIRED_SETTING,
             } & checked.keys():
                 _check_identity_settings(session, project_id, settings)
-            if enabled is True:
+            if turning_on:
                 insert_lead_if_missing(session, project_id)
                 present = set(identity_ids(session, project_id))
                 grants = (auto_start_roles(settings) & present) | {LEAD_IDENTITY_UUID}
@@ -664,6 +665,8 @@ class SqlAlchemyFactorySettingsStore:
                 )
             config = decode_config(row.config)
             settings = factory_settings(config)
+            if not allowed and identity not in auto_start_roles(settings):
+                return project_entity(row)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
                     "Project deletion is in progress; retry deletion before changing settings",
@@ -676,6 +679,8 @@ class SqlAlchemyFactorySettingsStore:
                 with_for_update=True,
             )
             if role is None:
+                if not allowed:
+                    return project_entity(row)
                 raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
             if not allowed and role.active_session_id != expected:
                 return project_entity(row)

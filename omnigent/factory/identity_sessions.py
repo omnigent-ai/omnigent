@@ -56,7 +56,11 @@ from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_LABEL,
     browser_agent_tools_creation_labels,
 )
-from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
+from omnigent.util.session_lifecycle import (
+    CLOSED_LABEL_KEY,
+    RUNNER_CRASH_SEAL_LABEL_KEY,
+    is_session_closed,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -70,6 +74,7 @@ ROLE_LIFECYCLE_LABEL_KEYS = (
     "omnigent.last_task_error_code",
     "omnigent.last_task_error_runner_id",
     "omnigent.last_task_error_host_id",
+    RUNNER_CRASH_SEAL_LABEL_KEY,
 )
 
 
@@ -527,6 +532,8 @@ async def _start_identity_session(
         host_id is not None
         and existing is not None
         and not existing.archived
+        and existing.project_id == project.id
+        and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
         and await asyncio.to_thread(unplaced_native_role_session, factory, existing)
     ):
         archived = await request.app.state.session_archive(
@@ -592,9 +599,25 @@ async def _start_identity_session(
     # Artifact reads can block on remote storage. Only database revalidation belongs
     # inside the start snapshot transaction, after the selected artifact has been checked.
     validated = await asyncio.to_thread(resolve_settings)
+    sdk_tool_start = False
+    if not automatic and caller.source_session_id is not None and not saved_host and validated:
+        from omnigent.harness_aliases import is_native_harness
+        from omnigent.runtime.agent_cache import resolve_agent_harness
+
+        agent = validated[1]
+        if agent is not None:
+            harness = await asyncio.to_thread(
+                resolve_agent_harness,
+                agent,
+                validated[0].fields.get("harness_override"),
+                factory.agent_cache,
+            )
+            sdk_tool_start = bool(harness) and harness != "auto" and not is_native_harness(harness)
     placement = (
         {"host_id": host_id, "host_type": "external"}
-        if host_id and not isinstance(request.app.state.role_sessions, HttpRoleSessions)
+        if host_id
+        and not sdk_tool_start
+        and not isinstance(request.app.state.role_sessions, HttpRoleSessions)
         else {}
     )
     client_surface = resolve_session_surface(request.headers)

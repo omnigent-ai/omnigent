@@ -14,7 +14,8 @@ from pathlib import Path
 from filelock import FileLock
 
 from omnigent.debug_logging import debug_event
-from omnigent.entities import LoadedAgent
+from omnigent.entities import Agent, LoadedAgent
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.server.auth import local_single_user_enabled
 from omnigent.spec import AgentSpec, _reject_unregistered_spec_policy_handlers
 from omnigent.spec import load as load_spec
@@ -24,6 +25,32 @@ _logger = logging.getLogger(__name__)
 
 # Written into each published directory: the bundle location it was extracted from.
 _LOCATION_MARKER = ".omnigent-bundle-location"
+
+
+def resolve_agent_harness(
+    agent: Agent,
+    harness_override: str | None,
+    agent_cache: AgentCache | None,
+) -> str | None:
+    """Resolve a session's effective harness before creating its row."""
+    from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+
+    native_agent = native_coding_agent_for_agent_name(agent.name)
+    if native_agent is not None:
+        return native_agent.harness
+    if harness_override:
+        return canonicalize_harness(harness_override) or harness_override
+    if agent_cache is None:
+        return None
+    try:
+        loaded = agent_cache.load(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+    except (KeyError, AttributeError, ValueError, ImportError, OSError):
+        _logger.debug("create-time routing: agent %r failed to load", agent.name, exc_info=True)
+        return None
+    harness = loaded.spec.executor.config.get("harness") or loaded.spec.executor.type
+    return canonicalize_harness(harness) or None
 
 
 def _cleanup_staging_dir(path: Path) -> None:

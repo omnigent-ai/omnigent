@@ -96,6 +96,34 @@ for Claude working-status acceptance and kill-switch verification.
 
 ## Rollout and rollback
 
+Factory role recovery uses the existing `factory` flag (default off). Its shared
+background gate stops discovery, retries and launches before database work when
+disabled. A normal notification tick runs every 30 seconds (5 seconds during
+digest batching), and explicit availability changes can wake it sooner. Each
+pass considers one project, up to 20 roles and at most two starts; the idle pass
+costs about 5–6 queries. Role lifecycle reads project only their finite label
+set; a relaunch reads one selected session's complete launch configuration.
+
+Runner-exit authentication uses the live Factory background gate before its added
+host lookup and ancestry work, preserving embedded owner-scoped deployments.
+Ordinary runner host lookups retain the single indexed query. The opted-in lookup
+adds one bounded parent-pointer query and at most 17 external conversation reads
+shared across all children (three SELECTs each), with cached same-runner nodes and
+ancestors and a maximum inheritance depth of 16. Exhausting the budget rejects
+that report rather than trusting an incomplete binding. Factory-off
+statement-count tests cover the unchanged lookup
+and inactive recovery hooks. The Team dialog polls every five seconds only while
+a role is starting, stopping once the start settles; explicit Start also refreshes
+its identity query on success.
+
+Crash recovery trusts only evidence carrying the server-owned
+`omnigent.runner_crash_seal`, bound to the session, runner, host and error code.
+Client create and PATCH requests cannot write that new key. Existing error-label
+keys retain their normal create and PATCH behavior, including with Factory off;
+the seal is hidden from viewer snapshots so older native clients can still copy
+their labels when rotating sessions. These checks are query-free validation,
+not background work, and do not introduce another flag.
+
 Nested agents are enabled by default. Set `OMNIGENT_FEATURES=-sibling_sessions`
 to disable them. Both `features.sibling_sessions` and the `sibling_sessions`
 capability in `/v1/info` report the same value. Embedded deployments can pass a

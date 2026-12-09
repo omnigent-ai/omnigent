@@ -1484,6 +1484,50 @@ describe("the Factory Team", () => {
     },
   );
 
+  it("refreshes a starting role until it is running, then stops polling", async () => {
+    let reads = 0;
+    let running = false;
+    serve({
+      owned: true,
+      override: (method, path) => {
+        if (method !== "GET" || path !== `${PROJECT}/identities`) return undefined;
+        reads += 1;
+        return [
+          200,
+          {
+            object: "list",
+            next_cursor: null,
+            data: [
+              {
+                ...LEAD,
+                active_session_id: running ? LIVE_SESSION : null,
+                ...(!running && { session_start: { state: "starting" } }),
+              },
+            ],
+            router_identity_id: "orchestrator",
+            reviewer_identity_id: null,
+          },
+        ];
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    expect(await within(dialog).findByText("Starting session…")).toBeVisible();
+    running = true;
+    await waitFor(
+      () => expect(within(dialog).getByRole("button", { name: "Open session" })).toBeVisible(),
+      { timeout: 7_000 },
+    );
+    const settledReads = reads;
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 5_200);
+        }),
+    );
+    expect(reads).toBe(settledReads);
+  }, 15_000);
+
   it("opens the Lead's live session instead of starting another", async () => {
     const recorded = serve({
       owned: true,

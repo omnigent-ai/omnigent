@@ -363,7 +363,7 @@ _SHARDED_HOST_ID = "c1b2c3d4e5f61234567890abcdef0123"
     [
         *(
             (target, host_state, status)
-            for target in ("host_bound", "inherited_host")
+            for target in ("host_bound", "inherited_host", "side_chat")
             for host_state, status in (
                 ("on_other_replica", 400),
                 ("on_this_replica", 200),
@@ -404,14 +404,17 @@ async def test_sharded_archive_requires_the_host_replica(
         parent = conv_store.get_conversation(parent_id)
         assert parent is not None
         child = conv_store.create_conversation(
-            kind="sub_agent",
+            kind="default" if target == "side_chat" else "sub_agent",
             title="worker",
-            parent_conversation_id=parent_id,
+            parent_conversation_id=None if target == "side_chat" else parent_id,
             agent_id=parent.agent_id,
             runner_id=runner_id
-            if target == "inherited_host"
+            if target in ("inherited_host", "side_chat")
             else "e1b2c3d4e5f61234567890abcdef0123",
             sub_agent_name="worker",
+            labels={"omnigent.side_chat": "1", "omnigent.side_chat.source_id": parent_id}
+            if target == "side_chat"
+            else None,
         )
         assert child.host_id is None
         session_id = child.id

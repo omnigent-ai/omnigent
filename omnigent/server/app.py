@@ -5947,6 +5947,9 @@ def create_app(
         :param error: Human-readable cause from the daemon (exit code +
             log tail), e.g. ``"runner process exited with code 1 ..."``.
         """
+        factory_on = deployment_gate_enabled(
+            app.state.factory_background_gate, "factory_background_gate"
+        )
         from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
         from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
         from omnigent.server.routes.host_tunnel import log_runner_exited
@@ -5969,19 +5972,20 @@ def create_app(
             affected = await asyncio.to_thread(
                 conversation_store.list_conversations_by_runner_id, runner_id
             )
-            # Independently running children may inherit their parent's host.
-            verified = []
-            for conv in affected:
-                owner = await asyncio.to_thread(
-                    routing_host_session,
-                    conv,
-                    conversation_store,
-                    max_ancestor_reads=16,
-                    label_keys=ROUTING_LABEL_KEYS,
-                )
-                if owner is None or owner.host_id in (None, host_id):
-                    verified.append(conv)
-            affected = verified
+            if factory_on:
+                # Independently running children may inherit their parent's host.
+                verified = []
+                for conv in affected:
+                    owner = await asyncio.to_thread(
+                        routing_host_session,
+                        conv,
+                        conversation_store,
+                        max_ancestor_reads=16,
+                        label_keys=ROUTING_LABEL_KEYS,
+                    )
+                    if owner is None or owner.host_id in (None, host_id):
+                        verified.append(conv)
+                affected = verified
         except Exception:
             # Never lose the crash event to a failed session lookup.
             log_runner_exited(host_id, runner_id, error)
@@ -5997,10 +6001,10 @@ def create_app(
             fail_idle_top_level=not runner_ran,
             host_session_recoverer=host_session_recoverer,
             interrupted_at=int(time.time()),
-            reporting_host_id=host_id,
+            reporting_host_id=host_id if factory_on else None,
         )
 
-        if app.state.factory is not None:
+        if factory_on and app.state.factory is not None:
             for session in affected:
                 app.state.factory.role_session_ended(session, crashed=True)
 
@@ -6448,6 +6452,9 @@ def create_app(
                 host_registry,
                 host_store,
                 conversation_store=conversation_store,
+                factory_gate=lambda: deployment_gate_enabled(
+                    app.state.factory_background_gate, "factory_background_gate"
+                ),
                 auth_provider=auth_provider,
                 runner_exit_reports=runner_exit_reports,
                 on_runner_exited=_on_runner_exited,

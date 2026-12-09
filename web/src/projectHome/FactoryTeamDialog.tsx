@@ -157,7 +157,10 @@ export function FactoryTeamDialog({
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
-    refetchInterval: 5_000,
+    refetchInterval: (query) =>
+      query.state.data?.data.some((identity) => identity.session_start?.state === "starting")
+        ? 5_000
+        : false,
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
   const [selected, setSelected] = useState<string>(initialSelection);

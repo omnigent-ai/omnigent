@@ -2819,6 +2819,17 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
     assert (await client.post(retire, json={"reason": "Done"}, headers=HEADERS)).status_code == 200
     assert (await _start(client, project_id, identity_id, agent)).status_code == 400
 
+    assert factory.identities.delete_identity(project_id, identity_id, actor_user_id=ALICE)
+    surviving = successor.json()["session_id"]
+    archived = await client.patch(
+        f"/v1/sessions/{surviving}",
+        json={"archived": True, "title": "Archived after role deletion"},
+        headers=HEADERS,
+    )
+    assert archived.status_code == 200, archived.text
+    saved = conversations.get_conversation(surviving)
+    assert saved.archived and saved.title == "Archived after role deletion"
+
 
 async def test_session_create_holds_identity_starts_to_the_same_rules(
     client_for: Any, db_uri: str
@@ -4584,6 +4595,7 @@ async def test_first_run_team_keeps_role_sessions_alive(
     "gate",
     [
         "factory-off",
+        "factory-off-hooks",
         "background-off",
         "project-off",
         "remote-host",
@@ -4658,6 +4670,27 @@ async def test_factory_role_keepalive_gates(
             return
         if gate != "remote-host":
             host_id = _online_host(app, monkeypatch)
+        if gate.startswith("factory-off-"):
+            session = factory.conversation_store.create_conversation(
+                project_id=pid,
+                host_id=host_id,
+                workspace="/workspace",
+                agent_id=NATIVE_AGENT_ID,
+                labels={PROJECT_IDENTITY_LABEL_KEY: _role},
+            )
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+            before_tasks = asyncio.all_tasks()
+            with recorded_statements(db_uri) as queries:
+                factory.role_owner_available(ALICE)
+                factory.role_session_ended(session, crashed=True)
+                factory.wake_role_sessions(pid, reset=True)
+                await keeper.run_pass()
+                assert queries == []
+            assert not (asyncio.all_tasks() - before_tasks)
+            assert not keeper._pending and not keeper._retry and not keeper._crashed
+            assert not factory._role_finishers
+            assert not factory.conversation_store.get_conversation(session.id).archived
+            return
         if gate == "factory-off":
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
         elif gate == "background-off":
@@ -4970,6 +5003,44 @@ async def test_factory_role_keepalive_gates(
             assert store.get_conversation(old_lead.id).archived
             assert placed.agent_id == NATIVE_AGENT_ID and placed.host_id == host_id
             assert placed.workspace == "/home/alice"
+            moved_project = SqlAlchemyProjectStore(db_uri).create(
+                uuid.uuid4().hex, "Moved sessions", ALICE
+            )
+            for destination in (None, moved_project.id, pid):
+                role = factory.identities.create_identity(
+                    pid, actor_user_id=ALICE, name=f"Moved {destination}"
+                )
+                stale = store.create_conversation(
+                    project_id=pid,
+                    agent_id=NATIVE_AGENT_ID,
+                    labels={PROJECT_IDENTITY_LABEL_KEY: role.id},
+                )
+                app.state.permission_store.grant(ALICE, stale.id, LEVEL_OWNER)
+                factory.identities.set_active_session(pid, role.id, stale.id)
+                before_move = store.get_conversation(stale.id)
+                if destination == pid:
+                    store.set_labels(stale.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+                else:
+                    assert store.set_conversation_project(stale.id, destination)
+                assert (
+                    store.archive_conversation_if_runner(stale.id, expected_runner=before_move)
+                    is None
+                )
+                if destination == moved_project.id:
+                    factory.settings.set_role_auto_start(
+                        pid, role.id, actor_user_id=ALICE, allowed=True
+                    )
+                    factory.wake_role_sessions(pid)
+                    for _ in range(3):
+                        await keeper.run_pass()
+                    assert (
+                        factory.identities.get_identity(pid, role.id).active_session_id != stale.id
+                    )
+                explicit = await _start(client, pid, role.id)
+                assert explicit.status_code == 200, explicit.text
+                assert explicit.json()["session_id"] != stale.id
+                assert not store.get_conversation(stale.id).archived
+                assert store.get_conversation(stale.id).project_id == destination
             return
         if gate == "crash-interleaving":
             # SQL-boundary recovery after the reconciler's read must win over archival.
@@ -5169,14 +5240,11 @@ async def test_factory_role_keepalive_gates(
             assert original
             # Recovery evidence is server-owned even when a collaborator can edit the session.
             from omnigent.server.auth import LEVEL_EDIT
+            from omnigent.util.session_lifecycle import RUNNER_CRASH_SEAL_LABEL_KEY
 
             app.state.permission_store.grant(BOB, original, LEVEL_EDIT)
             before_labels = factory.conversation_store.get_conversation(original).labels
-            for key, value in (
-                ("omnigent.last_task_error_code", "runner_process_crash"),
-                ("omnigent.last_task_error_runner_id", "forged-runner"),
-                ("omnigent.last_task_error_host_id", host_id),
-            ):
+            for key, value in ((RUNNER_CRASH_SEAL_LABEL_KEY, "forged"),):
                 forged = await client.patch(
                     f"/v1/sessions/{original}", json={"labels": {key: value}}, headers=AS_BOB
                 )
@@ -5546,7 +5614,12 @@ async def test_factory_role_keepalive_gates(
                 assert factory.conversation_store.replace_runner_id(
                     original, runner, expected_runner_id=None
                 )
-            for unverified_host in (None, replacement_host):
+            from omnigent.util.session_lifecycle import (
+                RUNNER_CRASH_SEAL_LABEL_KEY,
+                runner_crash_seal,
+            )
+
+            for unverified_host in (None, replacement_host, host_id):
                 factory.conversation_store.set_labels(
                     original,
                     {
@@ -5566,14 +5639,37 @@ async def test_factory_role_keepalive_gates(
                 await keeper.run_pass()
                 assert not factory.conversation_store.get_conversation(original).archived
                 assert factory.identities.get_identity(pid, _role).active_session_id == original
+            verified_labels = {
+                "omnigent.last_task_error_code": "runner_process_crash",
+                "omnigent.last_task_error_runner_id": runner,
+                "omnigent.last_task_error_host_id": host_id,
+            }
+            verified_labels[RUNNER_CRASH_SEAL_LABEL_KEY] = runner_crash_seal(
+                original, verified_labels
+            )
+            factory.conversation_store.set_labels(original, verified_labels)
+            from omnigent.server.routes.sessions import _persist_session_status_error_labels
+
+            await _persist_session_status_error_labels(original, None, factory.conversation_store)
             factory.conversation_store.set_labels(
                 original,
                 {
-                    "omnigent.last_task_error_code": "runner_process_crash",
-                    "omnigent.last_task_error_runner_id": runner,
-                    "omnigent.last_task_error_host_id": host_id,
+                    key: value
+                    for key, value in verified_labels.items()
+                    if key != RUNNER_CRASH_SEAL_LABEL_KEY
                 },
             )
+            factory.wake_role_sessions(pid, reset=True)
+            await keeper.run_pass()
+            assert not factory.conversation_store.get_conversation(original).archived
+            factory.conversation_store.set_labels(original, verified_labels)
+            factory.conversation_store.set_labels(
+                original, {"omnigent.last_task_error_code": "runner_failed_to_start"}
+            )
+            factory.wake_role_sessions(pid, reset=True)
+            await keeper.run_pass()
+            assert not factory.conversation_store.get_conversation(original).archived
+            factory.conversation_store.set_labels(original, verified_labels)
             factory.wake_role_sessions(pid, reset=True)
             try:
                 await keeper.run_pass()
