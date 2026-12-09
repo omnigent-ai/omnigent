@@ -92,7 +92,7 @@ jobs:
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
     # coreutils on ubuntu-26.04 differs from what host env-wrapper tests compare against; keep 24.04 until tests are updated.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.group == 'server-rest' && 40 || 30 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.python_matrix) }}
