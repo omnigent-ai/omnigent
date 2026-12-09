@@ -64,14 +64,16 @@ async def test_http_upload_rejects_unguarded_cel_policy(
         "install": "/v1/agents",
     }[route]
 
-    async def upload(expression: str) -> httpx.Response:
+    async def upload(expression: str, name: str = "existing") -> httpx.Response:
         return await client.request(
             "PUT" if route == "replace" else "POST",
             path,
             data={"metadata": json.dumps({"parent_session_id": session_id})}
             if route == "create"
             else {},
-            files={"bundle": ("agent.tar.gz", cel_bundle(expression), "application/gzip")},
+            files={
+                "bundle": ("agent.tar.gz", cel_bundle(expression, name=name), "application/gzip")
+            },
         )
 
     rejected = await upload('event.data.arguments.command == "rm" ? {"result": "DENY"} : null')
@@ -82,6 +84,8 @@ async def test_http_upload_rejects_unguarded_cel_policy(
     else:
         unchanged = await client.get(f"/v1/sessions/{session_id}/agent")
         assert unchanged.json()["id"] == agent["id"]
-    # The guarded form is not refused by the policy check (replace also needs a matching name).
-    accepted = await upload(GUARDED)
-    assert "block_rm" not in accepted.text or accepted.status_code < 400
+    # Positive control: the guarded form is accepted by the same route.
+    accepted = await upload(GUARDED, name="guarded" if route != "replace" else "existing")
+    assert accepted.status_code == {"create": 201, "replace": 200, "install": 200}[route], (
+        accepted.text
+    )

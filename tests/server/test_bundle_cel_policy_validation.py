@@ -27,10 +27,10 @@ def _policy(expression: str, *, handler_syntax: bool) -> dict[str, object]:
     }
 
 
-def cel_bundle(expression: str, shape: str = "directory") -> bytes:
+def cel_bundle(expression: str, shape: str = "directory", *, name: str = "review_agent") -> bytes:
     """Build a bundle declaring policy ``block_rm`` in the given representation."""
     policy = {"block_rm": _policy(expression, handler_syntax=shape.endswith("_handler"))}
-    config: dict[str, object] = {"name": "review_agent", "prompt": "hello"}
+    config: dict[str, object] = {"name": name, "prompt": "hello"}
     if shape.startswith("single_file"):
         config["executor"] = {"harness": "claude-sdk"}
         config["policies"] = policy
@@ -78,11 +78,35 @@ def test_syntax_error_rejected(shape: str, match: str) -> None:
 
 
 def test_trusted_load_skips_dry_run() -> None:
-    spec = validate_agent_bundle(cel_bundle(_UNGUARDED), enforce_handler_allowlist=False)
+    spec = validate_agent_bundle(
+        cel_bundle(_UNGUARDED), enforce_handler_allowlist=False, validate_policy_params=True
+    )
     assert spec.name == "review_agent"
 
 
 def test_stored_bundle_reread_does_not_dry_run() -> None:
     """Re-reading a stored bundle (edits, redaction) must not start failing."""
     spec = validate_agent_bundle(cel_bundle(_UNGUARDED))
+    assert spec.name == "review_agent"
+
+
+@pytest.mark.parametrize("shape", ["function", "handler"])
+def test_non_cel_policy_arguments_are_not_dry_run(shape: str) -> None:
+    """Only CEL policies are checked: other factories keep accepting their documented arguments."""
+    handler = "omnigent.policies.builtins.github.github_policy"
+    arguments = {"deny_reason": "GitHub access is blocked."}
+    policy: dict[str, object] = (
+        {"type": "function", "function": {"path": handler, "arguments": arguments}}
+        if shape == "function"
+        else {"type": "function", "handler": handler, "factory_params": arguments}
+    )
+    config = {
+        "spec_version": 1,
+        "name": "review_agent",
+        "prompt": "hello",
+        "executor": {"type": "omnigent", "config": {"harness": "claude-sdk"}},
+        "guardrails": {"policies": {"gh": policy}},
+    }
+    bundle = _make_bundle_bytes({"config.yaml": yaml.safe_dump(config)})
+    spec = validate_agent_bundle(bundle, validate_policy_params=True)
     assert spec.name == "review_agent"

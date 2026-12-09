@@ -147,14 +147,19 @@ def _reject_uploaded_escaping_sandbox_grants(spec: AgentSpec) -> None:
         _reject_uploaded_escaping_sandbox_grants(sub)
 
 
-def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
-    """Dry-run registered policy factory params in the agent and all sub-agents.
+_CEL_POLICY_HANDLER = "omnigent.policies.builtins.cel.cel_policy"
 
-    Applies the same check that session-policy creation uses
-    (:func:`omnigent.policies.registry.validate_factory_params`), so a
-    ``cel_policy`` that cannot evaluate on some event type is rejected at
-    upload instead of silently abstaining at runtime. The error names the
-    policy and the failing event type, and never echoes the expression.
+
+def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
+    """Dry-run CEL policies in the agent and all sub-agents.
+
+    Applies the check that session-policy creation uses
+    (:func:`omnigent.policies.registry.validate_factory_params`) to
+    ``cel_policy``, so an expression that cannot evaluate on some event type is
+    rejected at upload instead of silently abstaining at runtime. Other
+    handlers are not checked here. The error names the policy and the failing
+    event type; for evaluation failures it does not echo the expression
+    (a compile error does include the offending text).
     """
     from omnigent.policies.registry import resolve_function_policy, validate_factory_params
     from omnigent.spec.types import FunctionPolicySpec
@@ -164,7 +169,7 @@ def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
         if not isinstance(policy, FunctionPolicySpec) or policy.function is None:
             continue
         handler, params = resolve_function_policy(policy.function.path, policy.function.arguments)
-        if params is None:
+        if handler != _CEL_POLICY_HANDLER or params is None:
             continue
         error = validate_factory_params(handler, dict(params))
         if error is not None:
@@ -203,11 +208,10 @@ def validate_agent_bundle(
         call it. HTTP entry points always enforce this, including local
         single-user servers. ``False`` is for direct trusted in-process callers.
     :param validate_policy_params: When ``True`` (only with
-        *enforce_handler_allowlist*), also dry-run each registered policy's
-        factory params, e.g. reject a ``cel_policy`` that raises on some event
-        type. Set by the upload / create / install entry points. It stays off
-        when an already stored bundle is re-read (edits, redaction), so a bundle
-        stored before this check existed keeps working.
+        *enforce_handler_allowlist*), also dry-run ``cel_policy`` expressions,
+        rejecting one that raises on some event type. Set by the upload / create /
+        install entry points. It stays off when an already stored bundle is re-read
+        (edits, redaction), so a bundle stored before this check existed keeps working.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy
