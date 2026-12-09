@@ -1,6 +1,7 @@
 import {
   BellIcon,
   BellOffIcon,
+  ClockIcon,
   Columns3Icon,
   FolderIcon,
   HouseIcon,
@@ -58,6 +59,7 @@ import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { teamAccess } from "./FactoryTeamDialog";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
 
 interface ProjectComposerState {
   open: boolean;
@@ -321,6 +323,7 @@ function ProjectHomeActionsMenu({
   );
   const factory = useFactoryProject(projectName);
   const spacesEnabled = useSpacesEnabled();
+  const unavailableTools = useUnavailableProjectTools();
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
   const homeSpaceProjectId =
@@ -435,7 +438,7 @@ function ProjectHomeActionsMenu({
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
-          {/* Phones have no tool rail, so the menu opens the Files and Team tools. */}
+          {/* Phones have no tool rail, so the menu opens the project's tools full-screen. */}
           {isMobile && factory.projectId !== null && (
             <>
               <DropdownMenuItem
@@ -460,6 +463,18 @@ function ProjectHomeActionsMenu({
                 <UsersIcon className="size-3.5" />
                 Team
               </DropdownMenuItem>
+              {!unavailableTools.has("automations") && (
+                <DropdownMenuItem
+                  className={itemClass}
+                  onSelect={() => {
+                    opening.current = "tool";
+                    replaceSearchParams(projectToolSearch(searchParams, "automations"));
+                  }}
+                >
+                  <ClockIcon className="size-3.5" />
+                  Automations
+                </DropdownMenuItem>
+              )}
             </>
           )}
           {ownerActions && (

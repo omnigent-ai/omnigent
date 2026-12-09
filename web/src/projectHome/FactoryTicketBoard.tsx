@@ -80,6 +80,7 @@ import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProject
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
+import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
   FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
   FactoryProjectToolsRail,
@@ -245,8 +246,10 @@ function FactoryProjectHome({
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
   // An old view=files link names the Files tool until the rewrite below replaces it.
+  const unavailableTools = useUnavailableProjectTools();
   const requestedTool = availableProjectTool(
     searchParams.get(PROJECT_TOOL_PARAM) ?? (searchParams.get("view") === "files" ? "files" : null),
+    unavailableTools,
   );
   const selectedTool =
     requestedTool === "files" && (ticketId !== null || composerOpen) ? null : requestedTool;
@@ -541,6 +544,7 @@ function FactoryProjectHome({
       ticketPanelWidthPx={toolCoversTicket ? undefined : resize.panelWidth}
       // Covering the ticket, the tool takes Escape before a covered chat's approval can.
       coversTicket={toolCoversTicket}
+      unavailableTools={unavailableTools}
       renderTool={(tool) =>
         tool === "files" ? (
           <ProjectFilesView
@@ -549,6 +553,14 @@ function FactoryProjectHome({
             projectName={projectName}
             canEdit={canEditBoard(level)}
             level={level}
+            onClose={closeTool}
+          />
+        ) : tool === "automations" ? (
+          <FactoryProjectAutomations
+            projectId={projectId}
+            projectName={projectName}
+            owner={owner}
+            focusOnOpen={loadedTool !== "automations"}
             onClose={closeTool}
           />
         ) : (

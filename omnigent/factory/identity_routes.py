@@ -19,12 +19,19 @@ from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
     IDENTITY_PAGE_MAX,
+    LEAD_IDENTITY_UUID,
     RETIRE_REASON_MAX_CHARS,
     REVIEWER_IDENTITY_MAX,
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.conversation_store import (
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 #: Default page of ``GET /v1/projects/{project_id}/identities``.
 IDENTITY_PAGE = 50
@@ -163,7 +170,39 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         limit: int = Query(default=IDENTITY_PAGE, ge=1, le=IDENTITY_PAGE_MAX),
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
-        return await run(request, caller, identities.list_identities, after=after, limit=limit)
+        result = await run(request, caller, identities.list_identities, after=after, limit=limit)
+        result["lead_session_controls"] = True
+        conversations = factory_for(request, caller.project.user_id).conversation_store
+        for item in result["data"]:
+            if item["is_lead"] and item["active_session_id"] and conversations is not None:
+                session = await asyncio.to_thread(
+                    conversations.get_conversation,
+                    item["active_session_id"],
+                    label_keys=(
+                        FACTORY_STARTED_BY_LABEL_KEY,
+                        FACTORY_STOPPED_BY_LABEL_KEY,
+                        PROJECT_IDENTITY_LABEL_KEY,
+                        CLOSED_LABEL_KEY,
+                    ),
+                )
+                if (
+                    session is not None
+                    and session.project_id == caller.project.id
+                    and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
+                ):
+                    stopped = session.archived or is_session_closed(session.labels, session.title)
+                    if stopped:
+                        item["active_session_id"] = None
+                    if caller.level >= LEVEL_MANAGE:
+                        key = (
+                            FACTORY_STOPPED_BY_LABEL_KEY
+                            if stopped
+                            else FACTORY_STARTED_BY_LABEL_KEY
+                        )
+                        actor = session.labels.get(key)
+                        if actor:
+                            item["session_stopped_by" if stopped else "session_started_by"] = actor
+        return result
 
     @router.post(identities_path)
     async def create_identity(

@@ -703,7 +703,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return guarded(function () {
           page = page || {};
           var params = { collection: name, limit: clamp(page.limit, LIMITS.maxListLimit, 1, LIMITS.maxListLimit) };
-          if (page.cursor !== undefined) {
+          // nextCursor is null at the end of the pages, so a null cursor means the first page;
+          // treat it like an omitted cursor so nextCursor can be passed back directly.
+          if (page.cursor !== undefined && page.cursor !== null) {
             params.cursor = requireString(page.cursor, 'cursor', 4096);
           }
           return call('data.v1.list', params, options);

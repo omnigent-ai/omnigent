@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from omnigent.entities import InboxItem
-from omnigent.stores.inbox_item_store import InboxItemStore
+from omnigent.stores.inbox_item_store import SERVER_CARD_KEY_PREFIX, InboxItemStore
 
 _logger = logging.getLogger(__name__)
 
@@ -145,6 +145,11 @@ _KEY_FORMULAS: dict[str, Callable[[DedupeInputs], str]] = {"v1": _key_v1}
 def dedupe_key(inputs: DedupeInputs, version: str = CURRENT_KEY_VERSION) -> str:
     """Return the versioned key for *inputs*, e.g. ``"v1:3f2a..."``."""
     return f"{version}:{_KEY_FORMULAS[version](inputs)}"
+
+
+def server_card_key(inputs: DedupeInputs) -> str:
+    """The key for a card the server posts itself, which its session's cap never refuses."""
+    return f"{SERVER_CARD_KEY_PREFIX}{dedupe_key(inputs)}"
 
 
 def find_duplicate(

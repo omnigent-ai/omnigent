@@ -22782,7 +22782,7 @@
     },
     "/v1/scheduled-tasks/{scheduled_task_id}": {
       "delete": {
-        "description": "Check ownership, then delete the task and history in a worker thread.\n\nThe ownership lookup remains synchronous; remove the timer after deletion.",
+        "description": "Check ownership, then delete the task and history in a worker thread.\n\nRemove the timer after deletion.",
         "operationId": "delete_scheduled_task_v1_scheduled_tasks__scheduled_task_id__delete",
         "parameters": [
           {

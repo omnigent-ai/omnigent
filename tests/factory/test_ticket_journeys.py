@@ -868,6 +868,18 @@ async def test_kind_grouping_pages_counts_and_gates(
     if scenario == "tenant":
         for workspace, project in ((17, board.project), (0, uuid.uuid4().hex)):
             with workspace_scope(workspace):
+                with store._engine.begin() as connection:
+                    connection.execute(
+                        sa.insert(SqlProject).values(
+                            workspace_id=workspace,
+                            id=project,
+                            name=f"Tenant project {workspace}",
+                            user_id=ALICE,
+                            created_at=0,
+                            updated_at=None,
+                            config=None,
+                        )
+                    )
                 store.create_ticket(
                     project,
                     title="Other tenant or project",
@@ -1078,6 +1090,7 @@ async def test_list_card_status_preserves_session_privacy(
     from omnigent.db.utils import now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import SharingMode
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests.server.test_project_access_provider import _seed_session
 
@@ -1108,6 +1121,9 @@ async def test_list_card_status_preserves_session_privacy(
         board.project, actor_user_id=ALICE, name="Builder"
     )
     board.factory.identities.set_active_session(board.project, role.id, linked[3])
+    # The role's earlier session keeps its label but no longer carries the role's name.
+    for session_id in (linked[1], linked[3]):
+        sessions.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     await board.request("PATCH", f"/{ticket['id']}", add_labels=[{"key": "needs-human"}])
     # Keep the existing routed ask's origin on the linked session.
     board.factory.tickets.append_event(
@@ -1130,16 +1146,29 @@ async def test_list_card_status_preserves_session_privacy(
         "running",
     ]
     assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is expect_raised
+    assert agents[0]["identity_id"] == role.id
     assert agents[0]["can_respond"] is expect_respond and agents[0]["last_update"] is not None
     assert agents[1] == {
         "session_id": linked[2],
         "name": None,
+        "identity_id": None,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
         "can_respond": False,
     }
     assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
+    assert agents[2]["identity_id"] is None
+    # The card's tooltip reads every link's name later, under the same session access.
+    named = (await board.request("GET", f"/{ticket['id']}/sessions?names=true"))["data"]
+    assert {row["session_id"]: (row["name"], row["identity_id"]) for row in named} == {
+        linked[3]: ("Builder", role.id),
+        linked[2]: (None, None),
+        linked[1]: ("test-agent", None),
+        linked[0]: ("test-agent", None),
+    }
+    plain = (await board.request("GET", f"/{ticket['id']}/sessions"))["data"]
+    assert all("name" not in row for row in plain)
     assert agents[2]["can_respond"] is False
     await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
     answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
@@ -1290,7 +1319,7 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
+    assert extra == {"direct": 8, "project": 12, "restricted": 15}[access_mode], selects(observed)
     assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
@@ -1363,6 +1392,7 @@ async def test_list_card_session_facts_follow_live_read_access(
     unknown = {
         "session_id": session.id,
         "name": None,
+        "identity_id": None,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
@@ -1900,6 +1930,7 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             {
                 **template,
                 "id": uuid.uuid4().hex,
+                "number": None,
                 "created_at": candidates - index if candidates == 601 else index + 1,
                 "title": "Needle" if index < matches else "Other",
                 "requested_by": ALICE if index < matches else BOB,
@@ -1914,6 +1945,7 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             {
                 **template,
                 "id": uuid.uuid4().hex,
+                "number": None,
                 "owner_id": BOB,
                 "requested_by": BOB,
             }

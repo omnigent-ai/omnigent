@@ -11,6 +11,8 @@ together in Comments.
   a list with navigation back from details. The list header's
   **Filter pull requests by status** menu narrows it to Open, Draft, Merged or
   Closed with per-status counts; the choice survives opening a PR and returning.
+  Its **Show fields** menu picks the Number, Repository and Status each row shows
+  after the always-visible title, remembered per device across launches.
 - `commit-history`: Comments interleave commit and force-push entries by time,
   with short commit links and exact timestamps on hover. Missing history is
   marked incomplete; the Comments badge counts only comments.
@@ -108,6 +110,12 @@ together in Comments.
   **Open on GitHub**, or **Open in sidebar** while GitHub is chosen. Elsewhere,
   and with Shift, ⌘/Ctrl, Alt or middle clicks, the link opens its code host as
   before.
+- `comment-time-link`: A comment's time ("2h ago") links to the comment on its
+  code host, in Activity, the side panel and review threads. A plain click or
+  ⌘/Ctrl-click opens it like the comment's **Open in browser**. Right-click
+  opens the browser's own menu, whose **Copy Link Address** copies the link,
+  and Shift or middle clicks keep the browser's own handling. A
+  comment with no link of its own, such as a review's body, shows plain text.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -157,6 +165,11 @@ covers single-PR details through `rail` and `canvas`.
 covers single and multiple PRs through the desktop and mobile composers.
 `tests/e2e_ui/github/test_session_pr_selection.py::test_session_pr_selection_and_unlink`
 covers linking and unlinking across multiple, single and empty PR states.
+Row fields have component coverage in `web/src/shell/PullRequestPanel.test.tsx`
+(`row fields`). Manually, link PRs from a long non-github.com host such as
+`git.example.com`: each row shows its title first. Under **Show fields**, turn on
+Repository and turn off Status, relaunch the app and confirm the rows keep that
+choice, while hovering a row still shows its full identity and title.
 
 Run `tests/e2e_ui/github/test_github_tab.py::test_reply_to_inline_review_conversation`
 through the instance with recording enabled. Its four variants cover `rail`,
