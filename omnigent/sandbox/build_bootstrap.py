@@ -80,7 +80,7 @@ def mapping_count(text: str) -> int:
 def builder_mapping(count: int) -> str:
     if count < 2:
         raise ValueError("Builder requires a separate mapped identity")
-    return f"0 1 {count - 1}\n{count - 1} 0 1\n"
+    return f"0 1 {count - 1}\n"
 
 
 def _configuration(path: Path, owner: int) -> dict:
@@ -135,43 +135,76 @@ def _rootless(config: dict, descriptor: int, config_path: Path) -> None:
         os.close(descriptor)
 
 
+def send_descriptor(channel: socket.socket, message: dict, descriptor: int) -> None:
+    channel.sendmsg(
+        [json.dumps(message).encode()],
+        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, descriptor.to_bytes(4, sys.byteorder))],
+    )
+
+
 def _mapped(config: dict) -> None:
     if os.getuid() != 0 or network_identity() == config["runner_network"]:
         raise ValueError("RootlessKit did not establish its isolated mapping/network")
-    root = Path(config["root"])
+    root, process = Path(config["root"]), None
     try:
-        for directory in (root, root / "templates", root / "state", root / "ipc"):
-            os.chown(directory, 1, 1)
-        for entry in (root / "templates").iterdir():
-            os.chown(entry, 1, 1)
-        command = config["view_command"]
-        # Keep the mapping alive for cleanup even if bwrap or daemon startup fails.
-        completed = subprocess.run(
-            command,
-            env={"PATH": "/usr/bin:/bin"},
-            cwd=config["rootless_state"],
-            pass_fds=(3,),
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
-        if completed.returncode:
+        for directory in (root, root / "templates", root / "tools", root / "state", root / "ipc"):
+            os.chown(directory, 1, 1, follow_symlinks=False)
+        for directory in (root / "templates", root / "tools"):
+            for entry in directory.iterdir():
+                os.chown(entry, 1, 1, follow_symlinks=False)
+        info, writer = socket.socketpair()
+        with info, writer:
+            command = list(config["view_command"])
+            command[1:1] = ["--info-fd", str(writer.fileno())]
+            process = subprocess.Popen(
+                command,
+                env={"PATH": "/usr/bin:/bin"},
+                cwd=config["rootless_state"],
+                pass_fds=(3, writer.fileno()),
+                stdin=subprocess.DEVNULL,
+            )
+            writer.close()
+            info.settimeout(30)
+            with info.makefile("rb") as stream:
+                metadata = json.loads(stream.read(4097))
+            pid = metadata["child-pid"]
+            if type(pid) is not int or pid <= 0:
+                raise ValueError("Bubblewrap did not record a valid child PID")
+            descriptor = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                actual = os.fstat(descriptor)
+                if metadata.get("net-namespace") != actual.st_ino:
+                    raise ValueError("Bubblewrap network identity changed")
+                with socket.socket(fileno=os.dup(3)) as owner:
+                    send_descriptor(
+                        owner,
+                        {
+                            "network": [actual.st_dev, actual.st_ino],
+                            "socket": str(root / "ipc" / "buildkitd.sock"),
+                        },
+                        descriptor,
+                    )
+            finally:
+                os.close(descriptor)
+        if process.wait():
             raise RuntimeError("Trusted builder setup failed")
     finally:
-        # This is still inside RootlessKit's full subordinate-ID mapping.
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        # Keep the outer subordinate-ID mapping alive through cleanup.
         shutil.rmtree(root)
 
 
-def publish_endpoint(root: Path, uid: int, gid: int) -> None:
-    ipc, endpoint = root / "ipc", root / "ipc" / "buildkitd.sock"
+def publish_endpoint(root: Path) -> None:
+    endpoint = root / "ipc" / "buildkitd.sock"
     if not stat.S_ISSOCK(endpoint.lstat().st_mode):
         raise ValueError("Build engine did not create a Unix socket")
     endpoint.chmod(0o600)
-    os.chown(endpoint, uid, gid)
-    ipc.chmod(0o711)
-    root.chmod(0o711)
 
 
-def _builder(config: dict, control: socket.socket, count: int) -> None:
+def _builder(config: dict, control: socket.socket) -> None:
     root, state, ipc = (
         Path(config["root"]),
         Path(config["root"]) / "state",
@@ -209,7 +242,7 @@ def _builder(config: dict, control: socket.socket, count: int) -> None:
                 raise TimeoutError("Build engine did not create its socket")
             if select.select([control], [], [], 0.05)[0]:
                 raise RuntimeError("Builder owner left during startup")
-        publish_endpoint(root, count - 1, count - 1)
+        publish_endpoint(root)
         control.send(b"ready")
         pidfd = os.pidfd_open(process.pid)
         try:
@@ -222,7 +255,7 @@ def _builder(config: dict, control: socket.socket, count: int) -> None:
         process.wait()
 
 
-def _child(config: dict, control: socket.socket, count: int) -> None:
+def _child(config: dict, control: socket.socket) -> None:
     header, capabilities = _Header(0x20080522, 0), (_Capability * 2)()
     _call("capget", ctypes.byref(header), ctypes.byref(capabilities))
     _call("prctl", 8, 1, 0, 0, 0)  # PR_SET_KEEPCAPS across the trusted UID change
@@ -243,13 +276,15 @@ def _child(config: dict, control: socket.socket, count: int) -> None:
         os._exit(os.waitstatus_to_exitcode(status))
     if control.recv(16) != b"admit":
         raise RuntimeError("Builder PID namespace was not admitted")
-    _builder(config, control, count)
+    _builder(config, control)
 
 
 def _supervise(config: dict, owner: socket.socket) -> None:
     root = Path(config["root"])
-    config["agent_network"] = network_identity()
-    require_network(config["agent_network"], config["agent_network"], config["runner_network"])
+    owner.settimeout(30)
+    config["agent_network"] = json.loads(owner.recv(1024))["network"]
+    require_network(network_identity(), config["agent_network"], config["runner_network"])
+    owner.settimeout(None)
     count = min(
         mapping_count(Path("/proc/self/uid_map").read_text()),
         mapping_count(Path("/proc/self/gid_map").read_text()),
@@ -260,7 +295,7 @@ def _supervise(config: dict, owner: socket.socket) -> None:
         parent.close()
         owner.close()
         try:
-            _child(config, child, count)
+            _child(config, child)
         finally:
             os._exit(125)
     child.close()
@@ -281,23 +316,20 @@ def _supervise(config: dict, owner: socket.socket) -> None:
         parent.send(b"admit")
         if parent.recv(16) != b"ready":
             raise RuntimeError("Build engine did not become ready")
-        _call("prctl", 4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
-        _restrict_capabilities({5})  # Only CAP_KILL remains for the owned builder.
-        descriptor = os.open("/proc/self/ns/net", os.O_RDONLY | os.O_CLOEXEC)
-        try:
-            owner.sendmsg(
-                [
-                    json.dumps(
-                        {
-                            "network": config["agent_network"],
-                            "socket": str(root / "ipc" / "buildkitd.sock"),
-                        }
-                    ).encode()
-                ],
-                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, descriptor.to_bytes(4, sys.byteorder))],
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(30)
+            connection.connect(str(root / "ipc" / "buildkitd.sock"))
+            connection.setblocking(True)
+            _call("prctl", 4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
+            _restrict_capabilities({5})  # CAP_KILL only, for the owned builder.
+            send_descriptor(
+                owner,
+                {
+                    "network": config["agent_network"],
+                    "socket": str(root / "ipc" / "buildkitd.sock"),
+                },
+                connection.fileno(),
             )
-        finally:
-            os.close(descriptor)
         select.select([owner, builder_pidfd], [], [])
     finally:
         parent.close()

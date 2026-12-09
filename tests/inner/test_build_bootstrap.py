@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -19,6 +20,7 @@ from omnigent.sandbox.build_bootstrap import (
     publish_endpoint,
     require_network,
     rootless_launch,
+    send_descriptor,
 )
 from omnigent.sandbox.build_launch import (
     PreparedBuilder,
@@ -113,7 +115,10 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
             Path("/usr/bin/bwrap"),
         )
         assert "--unshare-net" in view and "--unshare-pid" in view
-        assert view[view.index("--preserve-fds") + 1] == "1"
+        help_text = subprocess.run(
+            ["/usr/bin/bwrap", "--help"], check=True, capture_output=True, text=True
+        ).stdout
+        assert all(arg in help_text for arg in view[: view.index("--")] if arg.startswith("--"))
         assert view[view.index("--proc") + 1] == "/proc"
         assert "--unshare-user" not in view
         assert all(
@@ -143,10 +148,10 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         endpoint = root / "ipc" / "buildkitd.sock"
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(endpoint))
-            publish_endpoint(root, os.getuid(), os.getgid())
+            publish_endpoint(root)
             assert endpoint.stat().st_mode & 0o777 == 0o600
-            assert root.stat().st_mode & 0o777 == 0o711
-            assert (root / "ipc").stat().st_mode & 0o777 == 0o711
+            assert root.stat().st_mode & 0o777 == 0o700
+            assert (root / "ipc").stat().st_mode & 0o777 == 0o700
             assert templates.stat().st_mode & 0o777 == 0o700
             assert (root / "state").stat().st_mode & 0o777 == 0o700
         (root / "state" / "partial").write_text("partial")
@@ -163,7 +168,8 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         # Distinct physical IDs plus capability removal are required; UID 0 stays the agent.
         for count in [2, 65537]:
             rows = [list(map(int, line.split())) for line in builder_mapping(count).splitlines()]
-            assert rows == [[0, 1, count - 1], [count - 1, 0, 1]]
+            assert rows == [[0, 1, count - 1]]
+            assert all(outer > 0 for _, outer, _ in rows)
             assert mapping_count(f"0 1000 1\n1 100000 {count - 1}\n") == count
         path = tmp_path / "policy.json"
         path.write_text("{}")
@@ -173,6 +179,16 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         for actual, agent, runner in [([1, 2], [3, 4], [5, 6]), ([1, 2], [1, 2], [1, 2])]:
             with pytest.raises(ValueError, match="isolated agent network"):
                 require_network(actual, agent, runner)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        launch = PreparedBuilder(tmp_path / "builder", tmp_path / "rootless", (), parent, child)
+        try:
+            with (tmp_path / "not-a-namespace").open("wb") as fake_namespace:
+                send_descriptor(child, {"network": [4, 5]}, fake_namespace.fileno())
+            with pytest.raises(OSError):
+                launch._ready()
+        finally:
+            launch.close()
 
 
 # Refuse redirected or writable runner configuration before parsing any of its contents.

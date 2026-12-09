@@ -96,23 +96,24 @@ requirements and real CLI CI acceptance remain separate, inactive work.
 
 ## Inactive trusted bootstrap
 
-The launcher uses only pinned cache tools, protected runner source and a fixed
-isolated Python interpreter. RootlessKit first obtains the existing host mapping
-helpers' subordinate IDs with `net=none`. It runs no agent command in that stage.
-Bubblewrap then constructs the existing filtered view. The builder gets a child
-user namespace (builder UID 0 maps to outer UID 1), its own PID/mount namespaces,
-and the agent's network namespace. The future agent stays outer UID 0, drops all
-capabilities before admission, and keeps its existing seccomp restrictions.
+Only pinned tools, protected runner source and an isolated interpreter run during
+setup. RootlessKit uses the existing mapping helpers with `net=none`. The builder
+gets a child user namespace whose UID 0 maps to outer UID 1; no inside ID maps
+to the agent's outer UID 0. Verified builder-owned tool copies are mounted
+read-only, so this separation requires no access to runner-owned executables.
 
-State and policy remain builder-owned and private. Only a 0600 Unix socket is
-published through traversable, non-writable directories. Before daemon startup,
-the network device/inode must match the post-Bubblewrap agent network and differ
-from the runner's network. A namespace descriptor carries that identity to the
-runner without requiring ptrace access to the protected supervisor. The outer
-mapped supervisor removes state even when startup fails.
+The retained outer mapping reads Bubblewrap's own `--info-fd` namespace record
+and opens the recorded child's network namespace. The runner validates that FD
+and admits the supervisor with that independent identity. The supervisor and
+builder must match it before the daemon starts. This proves the common sandbox
+view's network; activation must admit the agent to that same view and start its
+egress relay with the existing CA and credential proxy.
 
-Nothing calls this launcher yet. The bootstrap grids check launch, mapping,
-network, input-file and failure-cleanup contracts without creating namespaces.
-The real UID/signal/ptrace isolation, mapped-owner cleanup, RUN seccomp and
-allowed/blocked HTTPS build acceptance must also pass in CI before activation.
-The fresh kernel 5.4 run remains required before real use.
+State, policy and socket stay builder-owned and private. A trusted supervisor
+passes a connected socket FD; the agent needs no socket ownership or public
+path. The outer mapping removes state on ordinary exit and startup failure.
+Nothing activates this launcher yet. CI must prove real UID/signal/ptrace/write
+isolation, mapped-owner cleanup, RUN restrictions and uncached allowed/blocked
+HTTPS CLI builds before activation. Agent admission must drop all capabilities
+and install the agent's seccomp; successful lifecycle and SIGKILL recovery also
+belong to activation. The fresh kernel 5.4 run precedes real use.

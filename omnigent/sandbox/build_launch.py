@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.sandbox import build_bootstrap, build_oci_guard
 from omnigent.sandbox.build_policy import daemon_configuration, payload_seccomp
 from omnigent.sandbox.build_tool_download import FilteredReleaseSource
-from omnigent.sandbox.build_tools import prepare_tool_cache
+from omnigent.sandbox.build_tools import PINNED_RELEASES, _write, prepare_tool_cache
 
 _SYSTEM_PATH = "/usr/bin:/bin"
 _PROXY_KEYS = {
@@ -63,7 +64,7 @@ def mapping_helper(path: Path, grants: tuple[Path, ...]) -> Path:
 
 
 def builder_directories(root: Path) -> Path:
-    for name in ("templates", "state", "ipc"):
+    for name in ("templates", "tools", "state", "ipc"):
         (root / name).mkdir(mode=0o700)
     return root / "templates"
 
@@ -119,6 +120,7 @@ class PreparedBuilder:
     child_control: socket.socket
     _process: subprocess.Popen | None = field(default=None, init=False)
     _used: bool = field(default=False, init=False)
+    _connection_fd: int | None = field(default=None, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def start(self) -> dict:
@@ -145,8 +147,7 @@ class PreparedBuilder:
                 self.close()
                 raise
 
-    def _ready(self) -> dict:
-        self.control.settimeout(30)
+    def _packet(self) -> tuple[dict, int, int]:
         message, ancillary, flags, _ = self.control.recvmsg(
             4096, socket.CMSG_SPACE(12) + socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC
         )
@@ -157,37 +158,59 @@ class PreparedBuilder:
             for descriptor in struct.unpack(f"{len(data) // 4}i", data)
         ]
         try:
-            if len(descriptors) != 1:
-                raise RuntimeError("Builder did not provide its network namespace")
-            actual = os.fstat(descriptors[0])
-        finally:
+            credentials = [
+                data
+                for level, kind, data in ancillary
+                if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
+            ]
+            if (
+                not message
+                or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                or len(descriptors) != 1
+                or len(credentials) != 1
+            ):
+                raise RuntimeError("Trusted builder startup failed")
+            pid, uid, _ = struct.unpack("3i", credentials[0])
+            if uid != os.getuid():
+                raise RuntimeError("Unexpected bootstrap identity")
+            return json.loads(message), descriptors[0], pid
+        except BaseException:
             for descriptor in descriptors:
                 os.close(descriptor)
-        if not message or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
-            raise RuntimeError("Trusted builder startup failed")
-        credentials = [
-            data
-            for level, kind, data in ancillary
-            if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
-        ]
-        if len(credentials) != 1:
-            raise RuntimeError("Builder did not provide kernel peer credentials")
-        process, uid, _ = struct.unpack("3i", credentials[0])
-        if uid != os.getuid():
-            raise RuntimeError("Builder supervisor has an unexpected identity")
-        ready = json.loads(message)
-        if ready["network"] != [actual.st_dev, actual.st_ino]:
-            raise RuntimeError("Builder reported the wrong network namespace")
-        if ready["network"] == build_bootstrap.network_identity():
-            raise RuntimeError("Builder is still in the runner's network namespace")
-        if ready["socket"] != str(self.root / "ipc" / "buildkitd.sock"):
-            raise RuntimeError("Builder reported a foreign socket")
-        ready["supervisor"] = process
-        return ready
+            raise
+
+    def _ready(self) -> dict:
+        import fcntl
+
+        self.control.settimeout(30)
+        record, descriptor, _ = self._packet()
+        try:
+            if fcntl.ioctl(descriptor, 0xB703) != 0x40000000:  # NS_GET_NSTYPE / CLONE_NEWNET
+                raise RuntimeError("Bootstrap did not pass a network namespace")
+            actual = os.fstat(descriptor)
+            build_bootstrap.require_network(
+                record["network"],
+                [actual.st_dev, actual.st_ino],
+                build_bootstrap.network_identity(),
+            )
+        finally:
+            os.close(descriptor)
+        self.control.send(json.dumps({"network": record["network"]}).encode())
+        ready, self._connection_fd, pid = self._packet()
+        if (
+            ready != record
+            or ready["socket"] != str(self.root / "ipc" / "buildkitd.sock")
+            or not stat.S_ISSOCK(os.fstat(self._connection_fd).st_mode)
+        ):
+            raise RuntimeError("Builder did not return the admitted private socket")
+        return {**ready, "supervisor": pid, "connection_fd": self._connection_fd}
 
     def close(self) -> None:
         self.control.close()
         self.child_control.close()
+        if self._connection_fd is not None:
+            os.close(self._connection_fd)
+            self._connection_fd = None
         if self._process is not None:
             self._process.wait(timeout=30)
             if self._process.stderr is not None:
@@ -218,8 +241,6 @@ def builder_view(
     view[0] = str(bwrap)
     index = view.index("--")
     view[index:index] = [
-        "--preserve-fds",
-        "1",
         "--cap-add",
         "ALL",
         "--bind",
@@ -272,6 +293,11 @@ def prepare_builder(
     try:
         rootless_state.mkdir(mode=0o700)
         templates = builder_directories(root)
+        for tool in PINNED_RELEASES[0].files:
+            target = root / "tools" / tool.name
+            with (tools / tool.name).open("rb") as stream:
+                _write(stream, target, tool.size, tool.sha256, time.monotonic() + 600)
+            target.chmod(0o500)
         bootstrap = templates / "bootstrap.py"
         guard = templates / "guard.py"
         bootstrap.write_bytes(bootstrap_source)
@@ -283,7 +309,7 @@ def prepare_builder(
             json.dumps(
                 {
                     "state": str(root / "state"),
-                    "runc": str(tools / "buildkit-runc"),
+                    "runc": str(root / "tools" / "buildkit-runc"),
                     "limits": agent_limits(),
                     "seccomp": payload_seccomp(),
                 }
@@ -298,7 +324,7 @@ def prepare_builder(
             )
         )
         config_path = templates / "bootstrap.json"
-        view = builder_view(policy, cwd, root, tools, interpreter, bwrap)
+        view = builder_view(policy, cwd, root, root / "tools", interpreter, bwrap)
         config_path.write_text(
             json.dumps(
                 {
@@ -309,8 +335,11 @@ def prepare_builder(
                     "view_command": view,
                     "proxy_environment": environment,
                     "tools": {
-                        name: str(tools / name)
-                        for name in ("rootlesskit", "buildkitd", "buildkit-runc")
+                        "rootlesskit": str(tools / "rootlesskit"),
+                        **{
+                            tool.name: str(root / "tools" / tool.name)
+                            for tool in PINNED_RELEASES[0].files
+                        },
                     },
                 }
             )
