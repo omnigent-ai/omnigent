@@ -938,3 +938,29 @@ async def test_opening_again_replaces_a_stale_or_another_sessions_setup(
     reopened = (await _propose(client, project, project["lead"])).json()
     # A fresh interview starts clean instead of inheriting the old setup.
     assert reopened["id"] != proposal["id"] and reopened["roles"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_keeps_the_description_from_a_slack_channel_open_to_outsiders(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    patched = await client.patch(
+        project["path"], json={"description": "Internal plans."}, headers=OWNER
+    )
+    assert patched.status_code == 200, patched.text
+    store = SqlAlchemyProjectStore(db_uri)
+
+    class Links:
+        def get(self, project_id):  # type: ignore[no-untyped-def]
+            return object() if project_id == project["id"] else None
+
+    monkeypatch.setattr(multi_user_app.state, "project_slack_store", Links(), raising=False)
+    # The channel's members-only setting lives in Slack settings; set it on the record here.
+    store.update(project["id"], user_id=ALICE, config={"slack_members_only": False})
+    opened = (await _propose(client, project, project["lead"])).json()["project"]
+    assert "description_withheld" in opened and "Internal plans." not in str(opened)
+    store.update(project["id"], user_id=ALICE, config={"slack_members_only": True})
+    members_only = (await _propose(client, project, project["lead"])).json()["project"]
+    assert members_only["description"] == "Internal plans."

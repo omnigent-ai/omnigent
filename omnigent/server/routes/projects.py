@@ -1716,8 +1716,16 @@ def create_projects_router(
 
         return others(members), others(session_readers)
 
+    async def _slack_open_to_outsiders(request: Request, project: Project) -> bool:
+        """Whether the project is linked to a Slack channel that isn't members-only."""
+        links = getattr(request.app.state, "project_slack_store", None)
+        binding = await asyncio.to_thread(links.get, project.id) if links is not None else None
+        return binding is not None and not channel_is_members_only(project)
+
     async def _lead_shared_beyond_members(request: Request, project: Project) -> bool:
-        """Whether the Lead session reaches anyone outside the project, or everyone."""
+        """Whether the Lead's work reaches anyone outside the project, or everyone."""
+        if await _slack_open_to_outsiders(request, project):
+            return True
         audience = await _lead_audience(request, project)
         if audience is None:
             return True
@@ -1755,9 +1763,7 @@ def create_projects_router(
         for reader in readers:
             if not await sees_source(reader):
                 raise refused
-        links = getattr(request.app.state, "project_slack_store", None)
-        binding = await asyncio.to_thread(links.get, target.id) if links is not None else None
-        if binding is not None and not channel_is_members_only(target):
+        if await _slack_open_to_outsiders(request, target):
             raise refused
 
     @router.post("/projects/{project_id}/setup/proposals/import")
