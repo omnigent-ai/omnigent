@@ -43,6 +43,7 @@ from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
 )
+from tests._helpers.polling import poll_until, poll_until_async
 
 
 def _inactive_policy() -> SandboxPolicy:
@@ -286,10 +287,10 @@ def test_shell_impl_child_lifetime(tmp_path: Path, command_kind: str, timed_out:
 
 
 async def _wait_for_pids(*pid_files: Path) -> list[int]:
-    deadline = time.monotonic() + 20
-    while not all(path.exists() and path.read_text().strip() for path in pid_files):
-        assert time.monotonic() < deadline, "shell command did not start"
-        await asyncio.sleep(0.05)
+    await poll_until_async(
+        lambda: all(path.exists() and path.read_text().strip() for path in pid_files),
+        timeout_s=20,
+    )
     return [int(path.read_text()) for path in pid_files]
 
 
@@ -418,10 +419,7 @@ def _start_request_write(
 
     writer = threading.Thread(target=write, daemon=True)
     writer.start()
-    deadline = time.monotonic() + 5
-    while not cancellation._sending:
-        assert time.monotonic() < deadline, "request write did not start"
-        time.sleep(0.01)
+    poll_until(lambda: cancellation._sending, timeout_s=5, interval_s=0.01)
     # Far larger than a pipe buffer, so the write is now blocked on the helper.
     time.sleep(0.1)
     return writer, errors

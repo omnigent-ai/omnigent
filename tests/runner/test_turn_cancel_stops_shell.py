@@ -10,6 +10,7 @@ import signal
 import sys
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -29,7 +30,10 @@ from tests.runner.helpers import NullServerClient
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
-async def test_interrupt_stops_the_running_shell_and_its_children(tmp_path: Path) -> None:
+@pytest.mark.parametrize("interrupted_during", ["command", "setup"])
+async def test_interrupt_stops_the_running_shell_and_its_children(
+    tmp_path: Path, interrupted_during: str
+) -> None:
     harness = "claude-sdk"
     shell_pid, child_pid = tmp_path / "shell.pid", tmp_path / "child.pid"
     command = (
@@ -59,6 +63,17 @@ async def test_interrupt_stops_the_running_shell_and_its_children(tmp_path: Path
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
     conv_id = f"cancel-shell-{harness}"
+    registry = app.state.session_resource_registry
+    lease_environment = registry.lease_tool_environment
+    setup_entered, release_setup = asyncio.Event(), asyncio.Event()
+
+    async def _blocked_lease(*args: Any, **kwargs: Any) -> Any:
+        setup_entered.set()
+        await release_setup.wait()
+        return await lease_environment(*args, **kwargs)
+
+    if interrupted_during == "setup":
+        registry.lease_tool_environment = _blocked_lease
     try:
         async with _runner_client(app) as client:
             response = await client.post(
@@ -88,26 +103,34 @@ async def test_interrupt_stops_the_running_shell_and_its_children(tmp_path: Path
                     timeout=60,
                 )
             )
-            await poll_until_async(
-                lambda: (
-                    tool_call.done()
-                    or (child_pid.exists() and bool(child_pid.read_text().strip()))
-                ),
-                timeout_s=20,
-            )
+            if interrupted_during == "setup":
+                await asyncio.wait_for(setup_entered.wait(), timeout=20)
+            else:
+                await poll_until_async(
+                    lambda: (
+                        tool_call.done()
+                        or (child_pid.exists() and bool(child_pid.read_text().strip()))
+                    ),
+                    timeout_s=20,
+                )
             assert not tool_call.done(), tool_call.result().text
-            pids = [int(shell_pid.read_text()), int(child_pid.read_text())]
-            assert all(process_alive(pid) for pid in pids)
+            pids = []
+            if interrupted_during == "command":
+                pids = [int(shell_pid.read_text()), int(child_pid.read_text())]
+                assert all(process_alive(pid) for pid in pids)
 
             response = await client.post(
                 f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"}
             )
             assert response.status_code == 204
+            release_setup.set()
             await poll_until_async(
                 lambda: not any(process_alive(pid) for pid in pids), timeout_s=10
             )
             output = (await asyncio.wait_for(tool_call, timeout=15)).json()["result"]["output"]
             assert json.loads(output)["cancelled"] is True
+            if interrupted_during == "setup":
+                assert not shell_pid.exists()
             gate.set()
     finally:
         for pid_file in (shell_pid, child_pid):

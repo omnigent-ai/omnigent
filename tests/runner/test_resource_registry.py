@@ -4533,11 +4533,16 @@ async def test_shell_calls_stop_on_turn_cancellation_and_propagate_caller_cancel
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
+            # Stopping the command tree takes a moment; a repeated stop must not cut it short.
+            await asyncio.sleep(0.01)
             stopped.set()
             raise
         return {"stdout": "unreachable"}
 
-    caller = asyncio.create_task(registry.run_cancellable_shell("conv_shell", shell()))
+    cancelled_result = {"error": "turn cancelled", "cancelled": True}
+    caller = asyncio.create_task(
+        registry.run_cancellable_shell("conv_shell", shell(), cancelled_result=cancelled_result)
+    )
     await started.wait()
     if cancelled_by == "other-session":
         registry.cancel_shell_calls("conv_other")
@@ -4547,13 +4552,13 @@ async def test_shell_calls_stop_on_turn_cancellation_and_propagate_caller_cancel
         cancelled_by = "turn"
     if cancelled_by == "turn":
         registry.cancel_shell_calls("conv_shell")
-        assert await caller == {
-            "error": "Command stopped because its turn was cancelled",
-            "cancelled": True,
-        }
+        await asyncio.sleep(0)
+        registry.cancel_shell_calls("conv_shell")
+        assert await caller is cancelled_result
     else:
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
             await caller
     assert stopped.is_set()
     assert registry._shell_calls == {}
+    assert registry._stopped_shell_calls == set()

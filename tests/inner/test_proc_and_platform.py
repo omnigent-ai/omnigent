@@ -23,6 +23,7 @@ import pytest
 
 from omnigent import _platform
 from omnigent.inner import _proc
+from tests._helpers.polling import poll_until
 
 
 def _spin_cmd() -> list[str]:
@@ -561,10 +562,12 @@ def test_stop_tree_gives_children_the_grace_after_their_leader_exits(tmp_path: P
     cleaned_path = tmp_path / "cleaned"
     child_script = tmp_path / "child.sh"
     child_script.write_text(
-        f"trap 'sleep 0.5; touch \"{cleaned_path}\"; exit 0' TERM\nwhile :; do sleep 0.05; done\n"
+        f"trap 'sleep 0.5; touch \"{cleaned_path}\"; exit 0' TERM\n"
+        # Published only once the trap is installed, so a stop always meets the handler.
+        f"echo $$ > '{child_pid_path}'\nwhile :; do sleep 0.05; done\n"
     )
     # The leader exits on SIGTERM at once; its child needs a moment to clean up.
-    script = f"sh '{child_script}' & echo $! > '{child_pid_path}'; wait"
+    script = f"sh '{child_script}' & wait"
     spawned: list[subprocess.Popen[str]] = []
     outcome: list[subprocess.CompletedProcess[str]] = []
     runner = threading.Thread(
@@ -576,10 +579,11 @@ def test_stop_tree_gives_children_the_grace_after_their_leader_exits(tmp_path: P
     )
     runner.start()
     try:
-        deadline = time.monotonic() + 10
-        while not (child_pid_path.exists() and child_pid_path.read_text().strip()):
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        poll_until(
+            lambda: child_pid_path.exists() and child_pid_path.read_text().strip(),
+            timeout_s=10,
+            interval_s=0.02,
+        )
         child_pid = int(child_pid_path.read_text())
 
         _proc.stop_tree(spawned[0], grace=5.0)
