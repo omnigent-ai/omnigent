@@ -363,6 +363,19 @@ def stable_user_id() -> str:
     return hashlib.sha256(name.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
+def link_directory(link_path: Path, target: Path) -> None:
+    """Create a directory symlink, or a privilege-free Windows junction."""
+    try:
+        link_path.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link_path))
+        else:
+            raise
+
+
 def resolve_repo_symlink(path: Path) -> Path:
     """
     Follow a Git symlink that a no-symlink Windows checkout left as a text file.

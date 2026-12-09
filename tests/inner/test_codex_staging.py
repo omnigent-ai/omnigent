@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from omnigent.inner import codex_staging
+from omnigent import _platform
 from omnigent.inner.codex_staging import (
     CODEX_SKILLS_PREFIX,
     _staging_root_path,
@@ -153,7 +153,7 @@ def test_skills_link_falls_back_to_a_junction_when_symlinks_are_refused(
     home_skills, skills_dir = _skills_link_paths(tmp_path)
     junctions: list[tuple[str, str]] = []
     monkeypatch.setattr(Path, "symlink_to", _refuse_symlink)
-    monkeypatch.setattr(codex_staging, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(_platform, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setitem(
         sys.modules,
         "_winapi",
@@ -170,7 +170,7 @@ def test_skills_link_raises_off_windows_when_symlinks_are_refused(
 ) -> None:
     home_skills, skills_dir = _skills_link_paths(tmp_path)
     monkeypatch.setattr(Path, "symlink_to", _refuse_symlink)
-    monkeypatch.setattr(codex_staging, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(_platform, "sys", SimpleNamespace(platform="linux"))
 
     with pytest.raises(OSError, match="privilege"):
         link_codex_skills_dir(home_skills, skills_dir)
