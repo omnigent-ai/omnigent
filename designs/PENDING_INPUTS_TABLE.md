@@ -1,0 +1,381 @@
+# Pending inputs in their own table (design proposal)
+
+Status: proposal, not scheduled. Nothing here changes the schema yet.
+
+A pending input is a message saved for a session and not yet delivered: a
+startup prompt waiting for its sandbox, a message queued behind a running
+turn, a scheduled-task prompt, or an automatic update. Today each one is a row
+in `conversation_items`, marked by `response_id = "pending_input"`. This
+document describes how those rows are written and read, proposes a small
+`pending_inputs` table that indexes them, and recommends when (and whether) to
+build it.
+
+## Motivation
+
+`conversation_items` holds every transcript item and is the largest table.
+Pending inputs are a tiny, short-lived subset of it, but every question about
+them ("does this session have undelivered input?", "which of these sessions
+do?", "claim this input") is answered by reading that table:
+
+- `list_pending_inputs_page` reads through `ix_conversation_items_response_id`
+  `(workspace_id, conversation_id, response_id, id)` and decodes every
+  payload, even when the caller only needs each row's status.
+- `transition_pending_input` calls `get_item` outside the lock to learn the
+  row's `created_at`, decoding the payload, then locks the conversation and
+  reads the row again by primary key.
+- The recovery workers ask these questions for every session they visit,
+  whether it has pending input or not (counts below).
+- `created_at` is part of the item primary key so that a deployment can
+  partition `conversation_items` by it. On such a deployment, secondary-index
+  lookups that don't name `created_at` (all of the pending reads above) probe
+  every partition.
+
+Separate work is already reducing how often the workers ask: a host worker
+that visits only sessions with startup work, a runner worker that reads each
+conversation's pending rows once per visit, and passing `created_at` to item
+lookups that know it. This proposal is what remains after that work.
+
+## Current data flow
+
+All pending rows are written by `SqlAlchemyConversationStore`. The server
+reaches them through `ManagedStartupInputs` in
+`omnigent/server/startup_inputs.py`.
+
+### States
+
+Pending rows reuse the item status column (`ITEM_STATUS` in
+`omnigent/db/enum_codecs.py`):
+
+| Status | Meaning |
+| --- | --- |
+| `in_progress` (2) | Queued, not yet sent. |
+| `incomplete` (3) | Submitted to the harness, waiting for its transcript receipt. Holds back later inputs. |
+| `failed` (4) | Not delivered. Shown as an undelivered bubble until retried or cancelled. Doesn't hold back later inputs. |
+
+The `omnigent.startup` label (`STARTUP_LABEL`: `pending`, `ready`,
+`cancelled`, `failed`, `withdrawn`) records the session's startup state next
+to the rows. A session holds at most `MAX_PENDING_INPUTS` (100) pending rows.
+
+### Enqueue
+
+`ManagedStartupInputs.enqueue` builds a `NewConversationItem` with
+`response_id = "pending_input"` and `status = "in_progress"`. Its stable id is
+derived from the session for a create's first input, or taken from the
+client's `stable_id`. It then calls `ConversationStore.append`. The callers
+are session create (`routes_core.py`), message POSTs that must wait
+(`routes_events.py`), scheduled fires (`scheduled/fire.py`), `deliver_turn`,
+and the catch-up note.
+
+Inside the append transaction (`append` → `write`, under
+`_lock_conversation`):
+
+1. The stable-id probe deduplicates a retried enqueue.
+2. When the batch adds pending rows, it counts existing pending rows through
+   the response-id index and refuses more than `MAX_PENDING_INPUTS`.
+3. The row is inserted at the next position, like any other item.
+
+After the append commits, `enqueue` writes the startup label in a separate
+transaction: `pending` for a first input, or `ready` if no label is present. A
+crash between the two commits leaves a pending row with no label.
+
+### Recovery workers
+
+Three loops look for pending input. Each reads the store on its own schedule:
+
+- **Host worker** (`host_changed`, gated by `host_saved_input_scan`): one task
+  per managed host connected to this replica. Each pass pages the host's
+  session ids 32 at a time (`list_host_conversation_ids`) and calls
+  `_recover_session` for each one. That runs `get_conversation`, then
+  `_housekeeping` (another conversation read plus `get_automatic_expiry` when
+  `saved_message_delivery` is on), then `list_pending_inputs`. An idle
+  session therefore costs about four reads per pass, and one of them decodes
+  payloads. The pass delay backs off from 0.25 s to 30 s when idle.
+- **Runner worker** (`runner_changed`, gated by `saved_message_delivery`): one
+  task per runner tunnel. Each page loads 32 conversations
+  (`list_conversations_by_runner_id`). For each one this replica drains, it
+  calls `restore_pending_inputs` (one `list_pending_inputs`),
+  `has_undelivered` (a second `list_pending_inputs`), and an expiry probe. An
+  idle conversation costs three reads per pass, two of them pending reads.
+- **Factory idle drain** (`drain_factory_idle_once`): every 15 s, at most 200
+  idle sessions per query through `sessions_with_pending_inputs`, which
+  selects only `conversation_id`.
+
+Request paths read pending rows too. `accepts` → `has_undelivered` runs when a
+message arrives at a session with a startup label, `snapshot` runs on a
+session load, the host session recovery check runs in
+`host_session_recovery.py`, and the scheduled outcome check runs in
+`scheduled/fire.py`. Each of these is one `list_pending_inputs`.
+
+### Delivery and claim
+
+`_recover_session` (host) or `_drain` (any other reachable session) takes the
+head: the first row that isn't `failed`. If it is `in_progress`, `_deliver`
+dispatches it. The dispatcher calls `StartupInputContext.claim`, which runs
+`transition_pending_input(expected="in_progress", status="incomplete")`. Only
+the caller that wins this compare-and-set submits, so two replicas can't
+deliver the same input. Every transition locks the conversation, which orders
+it against appends and settlement.
+
+### Receipts
+
+A submitted input is settled by the item that replaces it:
+
+- For a native harness, the transcript forwarder mirrors the user message.
+  `_persist_external_conversation_item` (`routes/_sessions/orchestration.py`)
+  matches it to the in-memory entry (`omnigent/runtime/pending_inputs.py`) and
+  appends it with `replaces_pending_id`.
+- For an SDK harness, the dispatch path appends the user message or skill
+  item with `replaces_pending_id` (`routes/_sessions/helpers.py`).
+- For a native overlay with no transcript echo, `_deliver_scoped` appends a
+  `startup_command` receipt.
+
+In the append transaction, a replacement deletes the pending row and inserts
+the real item at the same `position` and `created_at`. The transcript order
+doesn't change. The append then wakes the host worker so the next input can
+go.
+
+`_watch_receipt` arms a 600 s in-memory deadline (`_RECEIPT_TIMEOUT_S`). If no
+receipt arrives, `_expire_unconfirmed` moves `incomplete` to `failed`. After a
+restart, `restore_pending_inputs` rebuilds the in-memory receipt matching from
+`incomplete` rows without submitting them again.
+
+### Settle, cancel, fail, retry, drop
+
+- `settle_pending_inputs` (via `_finish`) locks the conversation, reads all
+  pending rows, deletes the startup label when none remain, and sets it to
+  `ready` or `cancelled` otherwise. With `cancel=True` (Stop), it also
+  deletes unsent rows and keeps submitted ones for their receipts.
+- `record_launch_failure` and `release_held_inputs` set the label, then move
+  each `in_progress` row to `failed` with one transition per row.
+- `retry` moves `failed` rows back to `in_progress`. `drop_unclaimed` and
+  `_expire_automatic` delete `in_progress` rows (`status=None`).
+- `delete_conversation` deletes the subtree's items, pending rows included.
+  Forks and `list_items` exclude pending rows (`response_id !=
+  "pending_input"`).
+
+All of these writes go through four store methods: `append`,
+`transition_pending_input`, `settle_pending_inputs` and
+`delete_conversation`. That single choke point is what makes a separate index
+practical.
+
+## Proposal
+
+### Table
+
+A new table under `ConversationBase.metadata`. It sits in the same database as
+`conversation_items`, so it can join the item's transaction.
+
+```text
+pending_inputs
+  workspace_id     BIGINT    NOT NULL  PK
+  conversation_id  UUID16    NOT NULL  PK
+  item_id          UUID16    NOT NULL  PK   -- conversation_items.id
+  item_created_at  INTEGER   NOT NULL       -- completes the item's primary key
+  position         INTEGER   NOT NULL       -- the item's position (submission order)
+  status           SMALLINT  NOT NULL       -- ITEM_STATUS: 2, 3 or 4
+  updated_at       INTEGER   NOT NULL
+
+  CHECK (status IN (2, 3, 4))
+  INDEX ix_pending_inputs_conversation_position (workspace_id, conversation_id, position)
+  INDEX ix_pending_inputs_status_conversation   (workspace_id, status, conversation_id)
+```
+
+Design choices:
+
+- **The table is an index, not a copy of the payload.** The payload, position
+  and transcript placement stay on the item row. Undelivered bubbles are
+  placed by neighbouring items (`_neighbor_item_ids` pages `list_items` around
+  the pending item's position), and a receipt takes over the pending row's
+  position. Moving payloads out would change both, as well as fork and
+  delete. Each index row is a few dozen bytes.
+- **`item_created_at`** lets every follow-up item read or write use the full
+  item primary key. On a partitioned deployment that touches one partition.
+- **No `host_id` or `runner_id`.** The session's binding lives in the
+  metadata tables, which may sit on a different database from the conversation
+  tables. Copying it here would mean keeping two databases consistent on
+  every move and rebind. Workers keep paging sessions by binding and probe
+  this table for the page.
+- **Not partitioned.** Rows are deleted when their input settles. The table
+  holds at most 100 rows per session, plus `failed` rows until they are
+  retried or cancelled, which matches what `conversation_items` holds today.
+- **No foreign key.** This follows `conversation_items`: deletes are
+  explicit, in the same transaction.
+
+### Ownership of writes
+
+Only `SqlAlchemyConversationStore` writes the table, inside the transactions
+that already write the pending item rows. Server modules keep calling the
+existing store methods and never touch the table. A store subclass that
+overrides `append` or the transition methods must call the base
+implementation. The implementation adds a store-level test that checks every
+write path against that rule (see Testing).
+
+Every write runs with the conversation row locked (`_lock_conversation`), then
+writes the item row, then the index row. All writers take the locks in that
+order.
+
+| Operation | Today, in one transaction | Added to the same transaction |
+| --- | --- | --- |
+| `append` with new pending items | Insert items | Insert index rows in the same `executemany` batch. The cap check counts index rows. |
+| `append` with `replaces_pending_id` | Delete the pending item, insert its replacement | Delete the index row |
+| `transition_pending_input` | `get_item` outside the lock, then lock and update the item | Lock, conditional `UPDATE pending_inputs SET status = :new WHERE pk AND status = :expected`; on `rowcount = 1`, update the item by full primary key. No read outside the lock and no payload decode. `status=None` deletes both rows. |
+| `settle_pending_inputs` | Lock, read items, delete unsent items when cancelling, write the label | Read index rows instead of items, so no payloads are loaded. Delete the index rows of deleted items. |
+| `delete_conversation` | Delete the subtree's items | Delete the subtree's index rows |
+
+The startup label isn't moved into this table. The label's states belong to
+the session (for example `withdrawn` with no rows left), and `settle` already
+writes it in the same transaction as the rows it reads.
+
+### Reads after cutover
+
+| Caller | Today | With the index |
+| --- | --- | --- |
+| `sessions_with_pending_inputs(ids)` | Response-id index on items, `status IN (2, 3)` | `ix_pending_inputs_status_conversation`, index-only |
+| `has_undelivered`, `accepts` | `list_pending_inputs` with payload decode | New `pending_input_states(conversation_id)` returning `(item_id, status)`. No decode. |
+| `list_pending_inputs_page` | Response-id index, then decode | Ordered index page, then fetch the items by full primary key and decode only those |
+| Cap check in `append` | Count via the response-id index | Count index rows |
+
+`list_pending_inputs_page` keeps its signature and order. `ConversationStore`
+gains `pending_input_states` with a default implementation built on
+`list_pending_inputs`, so other stores keep working.
+
+### Simpler recovery workers
+
+The index changes what each pass costs. It doesn't change the workers'
+structure:
+
+- **Host worker.** Per page of 32 session ids, one
+  `sessions_with_pending_inputs(page)` probe on the index replaces the
+  per-session pending read. Only sessions in the result, or with startup or
+  catch-up labels, get `_recover_session`. That label filter is the separate
+  host-worker work mentioned in Motivation. The index makes it
+  crash-safe: the index row commits with the item, while today the label
+  commits after it. An idle page costs two queries instead of about four per
+  session.
+- **Runner worker.** The same page probe replaces both `restore_pending_inputs`
+  and `has_undelivered` for conversations without pending input. For the rest,
+  one `list_pending_inputs` feeds both.
+- **Claims and receipts.** `transition_pending_input` drops the `get_item`
+  read and payload decode that run outside the lock today.
+- **Workspace view (optional).** `SELECT conversation_id FROM pending_inputs
+  WHERE workspace_id = ? AND status IN (2, 3)` lists every session in a
+  workspace with deliverable input, in proportion to pending work rather than
+  to sessions. The factory idle drain could use it. It can't filter by host
+  in SQL (see "No `host_id`"), so the per-host workers keep paging.
+
+## Migration, backfill and dual-write
+
+Schema and code ship separately, in this order:
+
+1. **Schema.** An Alembic revision creates the table and indexes. A separate
+   conversation database gets it from `ConversationBase.metadata.create_all`,
+   as the other conversation tables do. No code reads or writes the table
+   yet. This step needs schema approval and lands first.
+2. **Dual-write** behind the `pending_input_index_writes` flag (default off).
+   The store writes index rows in every transaction listed above. Reads still
+   come from `conversation_items`, and the item row stays authoritative: a
+   transition checks `expected` against the item, then upserts the index row
+   from the result. That covers inputs saved before writes were on. While the
+   flag is off, the store adds no statements.
+3. **Backfill**, after every server runs the dual-write release with the flag
+   on. A resumable job pages conversation ids. For each page it selects the
+   pending items with `conversation_id IN (...) AND response_id =
+   "pending_input"` and inserts index rows that are missing, skipping
+   conflicts like the existing label upsert helpers do. It takes no
+   conversation lock, so concurrent writers can't make it wrong:
+   - A writer that wins the race has already written the newer row, so the
+     backfill skips it.
+   - A row the backfill inserts for an item deleted meanwhile is an orphan.
+     Orphans are harmless (see Failure modes) and are removed on the next read.
+4. **Read cutover** behind `pending_input_index_reads` (default off). Reads
+   are enabled only while `pending_input_index_writes` is also on. The index
+   becomes authoritative for status and the item status is still written in
+   the same transaction. For two releases, each worker also runs a slow
+   item-based sweep (one per host or runner every 10 minutes). It delivers
+   anything the index missed and logs a mismatch counter.
+5. **Cleanup.** After releases with no mismatches, remove the sweep and both
+   flags. Pending item rows keep their status column.
+
+Feature-flag checks:
+
+- Both flags are read at the point of use, inside the store transaction and
+  at the top of each worker pass. They take effect live.
+- Turning reads off goes back to item reads, which are always complete
+  because items are always written.
+- Turning writes off also turns reads off. Turning writes back on requires
+  another backfill before reads.
+- Mixed fleet: a server older than step 2 inserts items without index rows.
+  Reads must not be enabled while such servers can write. A flag can't
+  observe this, so it is a stated rollout precondition, and the step 4 sweep
+  bounds the damage if it is missed. Rolling code back below step 2 leaves
+  the index stale. Rolling forward again needs a new backfill before reads.
+- Off-path load: none. With writes off the store skips the inserts. With
+  reads off the queries are those of today.
+
+## Failure modes
+
+| Failure | Effect | Handling |
+| --- | --- | --- |
+| Missing index row: a pre-dual-write server, a subclass bypassing the base store, or a manual import | The input waits until a sweep finds it | Rollout precondition, step 4 sweep, write-path test |
+| Orphan index row (item gone) | A worker visits a session with nothing to do | Reads that find no item delete the orphan |
+| Index status differs from the item (during dual-write only) | None: during dual-write, transitions check the item | Dual-write upserts from the item. After cutover both change in one transaction. |
+| Transaction fails or retries (for example a CockroachDB `40001`) | Item and index row commit or roll back together | Values precomputed before the transaction, as `append` does for items |
+| Deadlock between writers | None expected | One lock order: conversation, item, index. The backfill takes only index row locks. |
+| Index placed on the metadata database by mistake | Item and index can't share a transaction | The table belongs to `ConversationBase`. A schema test asserts it. |
+| Write volume | About three index writes per input over its lifetime | Small table and indexes. The status index changes once per transition. |
+| `failed` rows accumulate | Index grows with undelivered bubbles, as items do today | The status filter keeps them out of worker probes. Retention is unchanged. |
+| Backfill on a large `conversation_items` | Long scan | Pages by conversation through the response-id index. Throttled and resumable. |
+
+## Testing (for the implementation)
+
+- Store tests on a real SQLite store. Each covers one write path (append, replacement, every
+  transition, settle with and without cancel, delete, fork) and asserts that
+  index rows match pending item rows after the call.
+- Backfill tests: an idempotent re-run, and races with a transition and a
+  receipt.
+- Query-count tests for one idle host-worker page and one idle runner-worker
+  page, extending the existing worker tests.
+- Flag tests: writes off adds no statements, reads off reads items, and
+  turning writes off disables reads.
+
+## Recommendation
+
+Don't build this right after the worker changes land. Keep this design for
+later and measure first.
+
+Once the host worker visits only sessions with startup work and the runner
+worker reads pending rows once per visit, idle passes already skip most
+pending reads. The index would add these benefits on top:
+
+1. Pending reads on a deployment that partitions `conversation_items` touch
+   one partition instead of all of them.
+2. "Has pending input" commits with the input, closing today's crash window
+   between the item and the startup label.
+3. Status checks and claims stop decoding payloads.
+
+Its cost is a new table, two flags, a backfill, a five-step rollout, and
+changes inside `append`, the store's busiest write transaction.
+
+Three cheaper changes get most of benefits 2 and 3 without a schema change.
+Do them first:
+
+- Write the startup label inside the append transaction, as `delivery_claim`
+  already does for its label.
+- Add `pending_input_states`, selecting only `id`, `status` and `created_at`
+  from items, and use it in `has_undelivered`, `accepts` and the workers.
+- Have `transition_pending_input` read `created_at` with a narrow column
+  query under the lock instead of calling `get_item` outside it.
+
+Build the table if, after those land, either of these holds:
+
+- On a partitioned deployment, pending-input reads still examine rows across
+  many partitions per call and remain a significant share of database load.
+  PostgreSQL and SQLite could use a partial index on `response_id =
+  'pending_input'` instead. MySQL has no partial indexes, and a partitioned
+  table's secondary indexes are per partition, so only a separate table helps
+  there.
+- A missed or stuck input is traced to the pending rows and the startup state
+  disagreeing.
+
+If neither holds, the extra table isn't worth its rollout and mixed-fleet
+risk.
