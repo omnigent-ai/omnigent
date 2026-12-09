@@ -165,11 +165,13 @@ export function hideSpaceFrame(id: string): void {
     shown: false,
     hiddenAt: hideCount,
     // Its place's callbacks are gone with the place. A page that learns its revision changed
-    // while kept is out of date, so it goes.
+    // while kept is out of date, so it goes, unless the viewer used it: that one waits for them.
     props: {
       ...current.props,
       onAddComment: undefined,
-      onRevisionChanged: () => stopSpaceFrame(id),
+      onRevisionChanged: () => {
+        if (!records.some((record) => record.id === id && record.used)) stopSpaceFrame(id);
+      },
     },
   };
   const next = records.map((record) => (record.id === id ? hidden : record));

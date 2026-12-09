@@ -6,6 +6,7 @@ import {
   cachedSpaceFrames,
   dropSpaceFrames,
   hideSpaceFrame,
+  markSpaceFramesUsed,
   mountSpaceFrameParking,
   resetSpaceFrameCache,
   showSpaceFrame,
@@ -13,6 +14,7 @@ import {
   stopSpaceFrame,
   subscribeSpaceFrames,
   updateSpaceFrame,
+  usedSpaceFrameContent,
 } from "./spaceFrameCache";
 import { installMoveBefore } from "./spaceFrameCacheTestUtils";
 
@@ -143,6 +145,23 @@ describe("the space frame cache", () => {
       .find((frame) => frame.id === outdated.id)
       ?.props.onRevisionChanged();
 
+    expect(cachedSpaceFrames()).toEqual([]);
+  });
+
+  it("keeps a kept frame the viewer used when it learns its revision changed", () => {
+    const shown = showSpaceFrame("space-1:rev-1", slot(), propsFor("space-1"));
+    markSpaceFramesUsed("space-1:rev-1");
+    hideSpaceFrame(shown.id);
+
+    cachedSpaceFrames()[0].props.onRevisionChanged();
+
+    // What they typed is in it: it waits for them to come back and choose to reload.
+    expect(cachedSpaceFrames().map((frame) => frame.id)).toEqual([shown.id]);
+    expect(shown.host.isConnected).toBe(true);
+    expect(usedSpaceFrameContent("space-1", () => true)).toBe(shown.props.content);
+
+    // A page that stopped is no use to them, used or not.
+    stopSpaceFrame(shown.id);
     expect(cachedSpaceFrames()).toEqual([]);
   });
 

@@ -143,30 +143,37 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     expect(onReload).toHaveBeenCalledTimes(1);
   });
 
-  it("starts the page again, not the kept one, when the viewer's access changed meanwhile", async () => {
-    const { rerender } = renderWithSpaces(page(BOARD));
-    await screen.findByTestId("space-frame");
-    const input = await useFrame();
-
-    rerender(page(null));
-    expect(cachedSpaceFrames()).toHaveLength(1);
-    rerender(
-      page({
+  it.each([
+    {
+      change: "access",
+      after: {
         ...BOARD,
         permissions: { ...BOARD.permissions, write_data: !BOARD.permissions.write_data },
-      }),
-    );
+      },
+    },
+    { change: "identity", after: { ...BOARD, viewer_id: "someone-else@example.com" } },
+  ])(
+    "starts the page again, not the kept one, when the viewer's $change changed meanwhile",
+    async ({ after }) => {
+      const { rerender } = renderWithSpaces(page(BOARD));
+      await screen.findByTestId("space-frame");
+      const input = await useFrame();
 
-    await waitFor(() =>
-      expect(
-        screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
-      ).not.toBeNull(),
-    );
-    // A new page with what they may do now; the one kept for their old access is gone.
-    expect(screen.getAllByLabelText("Frame input")).toHaveLength(1);
-    expect(screen.getByLabelText("Frame input")).not.toBe(input);
-    expect(cachedSpaceFrames()).toHaveLength(1);
-  });
+      rerender(page(null));
+      expect(cachedSpaceFrames()).toHaveLength(1);
+      rerender(page(after));
+
+      await waitFor(() =>
+        expect(
+          screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
+        ).not.toBeNull(),
+      );
+      // A new page for who they are and what they may do now; the one kept before is gone.
+      expect(screen.getAllByLabelText("Frame input")).toHaveLength(1);
+      expect(screen.getByLabelText("Frame input")).not.toBe(input);
+      expect(cachedSpaceFrames()).toHaveLength(1);
+    },
+  );
 });
 
 describe("a space beside a session", () => {
