@@ -280,6 +280,7 @@ class FactoryNotifications:
         self._next_lane = 0
         self._attempted_batches: set[str] = set()
         self._retry_at: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self._latest_delivery: dict[str, bool | None] = {}
         self._candidate_cursors: OrderedDict[tuple[int, str], str] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -540,7 +541,7 @@ class FactoryNotifications:
                 again |= await self._deliver_singleton(project, event)
             elif self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
                 await self._settle_all([event], NOTIFICATION_SKIPPED)
-                self._retry_at.pop(self._singleton_input_id(event), None)
+                self._forget_batch(self._singleton_input_id(event))
                 _logger.warning("Expired undelivered digest activity (%d events)", 1)
             elif (
                 not self._digest_due(event)
@@ -666,7 +667,7 @@ class FactoryNotifications:
                     NOTIFICATION_SKIPPED,
                     expected=NOTIFICATION_SINGLETON_PENDING,
                 )
-                self._retry_at.pop(input_id, None)
+                self._forget_batch(input_id)
                 return False
             self._defer_batch(input_id)
             return True
@@ -683,16 +684,17 @@ class FactoryNotifications:
 
     async def _settle_digest(
         self, batch: NotificationBatch, state: int, singleton: TicketEvent | None
-    ) -> None:
+    ) -> bool:
         if singleton is None:
-            await asyncio.to_thread(self._runtime.tickets.settle_notification_batch, batch, state)
-        else:
-            await asyncio.to_thread(
-                self._runtime.tickets.set_notification_state,
-                singleton,
-                state,
-                expected=NOTIFICATION_SINGLETON_PENDING,
+            return await asyncio.to_thread(
+                self._runtime.tickets.settle_notification_batch, batch, state
             )
+        return await asyncio.to_thread(
+            self._runtime.tickets.set_notification_state,
+            singleton,
+            state,
+            expected=NOTIFICATION_SINGLETON_PENDING,
+        )
 
     async def _deliver_digest(
         self,
@@ -710,6 +712,7 @@ class FactoryNotifications:
         expired = self._clock() - batch.created_at >= NO_ROUTER_MAX_AGE_SECONDS
         own = singleton is not None and singleton.actor.session_id == batch.session_id
         if access is None or expired or own:
+            saved = True
             if expired:
                 # A saved automatic input keeps its normal queue lifecycle after expiry.
                 try:
@@ -720,7 +723,6 @@ class FactoryNotifications:
                         input_id,
                     )
                 except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
-                    saved = False
                     _logger.warning(
                         "Expired digest receipt unavailable (%d events)", len(batch.members)
                     )
@@ -729,17 +731,38 @@ class FactoryNotifications:
                     len(batch.members),
                     int(saved),
                 )
-            await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
-            self._retry_at.pop(input_id, None)
+            refused = self._latest_delivery.get(input_id) is False
+            settled = await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
+            self._forget_batch(input_id)
+            if settled and expired and refused and not saved and access is not None and not own:
+                try:
+                    session = await asyncio.to_thread(
+                        self._runtime.project_session, project, batch.session_id, label_keys=()
+                    )
+                    store = self._runtime.conversation_store
+                    if session is not None and store is not None:
+                        from omnigent.stores.automatic_updates import record_expired_automatic
+
+                        await asyncio.to_thread(
+                            record_expired_automatic,
+                            store,
+                            session.id,
+                            trigger=input_id,
+                            since=batch.created_at,
+                        )
+                except Exception:
+                    _logger.exception("Unable to count an expired digest")
             return False
         if self._clock() < self._retry_at.get(input_id, (0, 0.0))[1]:
             return True
         session = await asyncio.to_thread(self._runtime.project_session, project, batch.session_id)
         if session is None and singleton is not None:
             await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
-            self._retry_at.pop(input_id, None)
+            self._forget_batch(input_id)
             return False
         accepted = None
+        self._latest_delivery[input_id] = None
+        self._defer_batch(input_id)
         if session is not None:
             accepted = await self._deliver(
                 session,
@@ -748,12 +771,17 @@ class FactoryNotifications:
                 stable_id=input_id,
                 automatic="ticket_update",
             )
+        if input_id in self._retry_at:
+            self._latest_delivery[input_id] = accepted
         if accepted is True:
             await self._settle_digest(batch, NOTIFICATION_QUEUED, singleton)
-            self._retry_at.pop(input_id, None)
+            self._forget_batch(input_id)
             return False
-        self._defer_batch(input_id)
         return True
+
+    def _forget_batch(self, input_id: str) -> None:
+        self._retry_at.pop(input_id, None)
+        self._latest_delivery.pop(input_id, None)
 
     def _defer_batch(self, input_id: str) -> None:
         attempts = self._retry_at.get(input_id, (0, 0.0))[0] + 1
@@ -761,7 +789,8 @@ class FactoryNotifications:
         self._retry_at[input_id] = (attempts, self._clock() + delay)
         self._retry_at.move_to_end(input_id)
         while len(self._retry_at) > CANDIDATE_CURSORS_MAX:
-            self._retry_at.popitem(last=False)
+            expired_id, _ = self._retry_at.popitem(last=False)
+            self._latest_delivery.pop(expired_id, None)
 
     async def _event(self, project: Project, event: TicketEvent) -> int | None:
         """Deliver *event*; its new state, or ``None`` while nobody could take it."""

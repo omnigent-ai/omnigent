@@ -24,9 +24,11 @@ import {
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  HouseIcon,
   PanelsTopLeftIcon,
   ScrollTextIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
@@ -49,6 +51,7 @@ import {
   getReadState,
   getTicketSummary,
   listTickets,
+  setHomeSpace,
   ticketGroupings,
   updateTicket,
   writeErrorMessage,
@@ -68,8 +71,11 @@ import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules } from "./FactoryProjectRules";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
+import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
@@ -282,15 +288,52 @@ function FactoryProjectHome({
       label: "Resize ticket panel",
     },
   );
+  const queryClient = useQueryClient();
+  const spacesEnabled = useSpacesEnabled();
+  const homeSpaceId =
+    owner && spacesEnabled && settings.data?.beta_available === true
+      ? (settings.data.home_space_id ?? null)
+      : null;
+  const homeOpen = homeSpaceId !== null && searchParams.get("tab") === "home" && !composerOpen;
   const summaryOpen =
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "summary" &&
     !composerOpen;
   const rulesOpen =
     settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
-  const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
+  const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
   // The member the Team dialog is open on, or null while it's closed.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
+  const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
+  if (
+    homeSpaceDialogOpen &&
+    (!owner || !spacesEnabled || settings.data?.beta_available === false)
+  ) {
+    setHomeSpaceDialogOpen(false);
+  }
+  const activeHomeProject = useRef<string | null>(projectId);
+  useEffect(() => {
+    activeHomeProject.current = projectId;
+    return () => {
+      activeHomeProject.current = null;
+    };
+  }, [projectId]);
+  const unlinkHomeSpace = useMutation({
+    mutationFn: () => setHomeSpace(projectId, null),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(factoryKeys.settings(projectId), updated);
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      if (activeHomeProject.current !== projectId) return;
+      if (searchParams.get("tab") === "home") {
+        const next = new URLSearchParams(searchParams);
+        next.delete("tab");
+        replaceSearchParams(next);
+      }
+    },
+    onError: (error) => {
+      toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
+    },
+  });
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
@@ -310,7 +353,7 @@ function FactoryProjectHome({
   )
     setRulesDialog(null);
   const mainAreaVisible = !expanded && !(phone && (ticketId !== null || selectedTool !== null));
-  const boardHidden = !mainAreaVisible || summaryOpen || rulesOpen;
+  const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
   useLayoutEffect(() => {
     const active = document.activeElement;
     if (
@@ -340,7 +383,7 @@ function FactoryProjectHome({
     }
     previousTicket.current = ticketId;
   }, [ticketId, phone, expanded, boardHidden]);
-  function viewHref(view: "board" | "summary" | "rules") {
+  function viewHref(view: "home" | "board" | "summary" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else next.set("tab", view);
@@ -583,6 +626,7 @@ function FactoryProjectHome({
                   >
                     {(
                       [
+                        ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
                         ["board", "Board", PanelsTopLeftIcon],
                         ["summary", "Summary", AlignLeftIcon],
                         ["rules", "Rules", ScrollTextIcon],
@@ -601,6 +645,19 @@ function FactoryProjectHome({
                       </Link>
                     ))}
                   </nav>
+                ) : null
+              }
+              homeOpen={homeOpen}
+              homeView={
+                homeSpaceId !== null ? (
+                  <FactoryProjectHomeSpace
+                    key={homeSpaceId}
+                    spaceId={homeSpaceId}
+                    active={homeOpen && mainAreaVisible}
+                    unlinking={unlinkHomeSpace.isPending}
+                    onChangeSpace={() => setHomeSpaceDialogOpen(true)}
+                    onUnlink={() => unlinkHomeSpace.mutate()}
+                  />
                 ) : null
               }
               summaryOpen={summaryOpen}
@@ -758,6 +815,20 @@ function FactoryProjectHome({
             onClose={() => setRulesDialog(null)}
           />
         )}
+      {homeSpaceDialogOpen && settings.data.beta_available === true && owner && spacesEnabled && (
+        <FactoryHomeSpaceDialog
+          projectId={projectId}
+          projectName={projectName}
+          onClose={() => setHomeSpaceDialogOpen(false)}
+          onSaved={(spaceId) => {
+            if (spaceId === null && searchParams.get("tab") === "home") {
+              const next = new URLSearchParams(searchParams);
+              next.delete("tab");
+              replaceSearchParams(next);
+            }
+          }}
+        />
+      )}
       {rulesDialog === "settings" && settings.data.beta_available === true && owner && (
         <ProjectSettingsDialog
           open
@@ -783,6 +854,8 @@ export function FactoryTicketBoard({
   reviewerStatus,
   betaViews,
   viewNavigation,
+  homeOpen = false,
+  homeView = null,
   summaryOpen,
   summaryView,
   rulesOpen,
@@ -816,6 +889,8 @@ export function FactoryTicketBoard({
   viewerId?: string | null;
   betaViews: ReactNode;
   viewNavigation: ReactNode;
+  homeOpen?: boolean;
+  homeView?: ReactNode;
   summaryOpen: boolean;
   summaryView: ReactNode;
   rulesOpen: boolean;
@@ -880,8 +955,9 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
+  const tabOpen = homeOpen || summaryOpen || rulesOpen;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
-  const dragEnabled = canEdit && searchTerm === "" && !phone && !summaryOpen && !rulesOpen;
+  const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
   const dragHeld = move.isPending;
   const [preferences, setCollapsed] = useLanePreferences(projectId);
@@ -955,7 +1031,7 @@ export function FactoryTicketBoard({
         onQueryChange={onSearchChange}
       />
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
-      {!summaryOpen && !rulesOpen && actionsAvailable && (
+      {!tabOpen && actionsAvailable && (
         <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
           <Button
             size="sm"
@@ -1001,7 +1077,7 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {!summaryOpen && !rulesOpen && (
+      {!tabOpen && (
         <div className="order-last ml-auto flex items-center gap-2">
           {canEdit && <FactoryEditStagesButton projectName={projectName} />}
           {searchTerm === "" && groupings.length > 0 && (
@@ -1023,10 +1099,13 @@ export function FactoryTicketBoard({
       {toolbar}
       <div
         key={viewId}
-        hidden={summaryOpen || rulesOpen}
-        className={summaryOpen || rulesOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"}
+        hidden={tabOpen}
+        className={tabOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"}
       >
         {renderBoard()}
+      </div>
+      <div hidden={!homeOpen} className={homeOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        {homeView}
       </div>
       <div
         hidden={!summaryOpen}

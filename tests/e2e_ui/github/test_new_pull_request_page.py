@@ -7,9 +7,10 @@ marks it ready through the host, and the list's Link a PR button and ⌘K open t
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
 purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
-whose name it copies, and a conversation comment's time links to the comment. A PR opened
-from the list shows full width, and the list shows beside it only once shown in that tab,
-which keeps it. A PR link in the chat opens a menu that shows the
+whose name it copies, a conversation comment's time links to the comment, and its Activity's Add
+a comment opens the pinned comment box. A PR opened from the list shows full width, and the list
+shows beside it only once shown in that tab, which keeps it. A PR link in the chat opens a menu
+that shows the
 PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
 rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
@@ -567,6 +568,37 @@ def test_a_conversation_comments_time_links_to_the_comment(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_activity_add_a_comment_opens_the_pinned_comment_box(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """Activity opens with Add a comment, which opens the page's one comment box, pinned below."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        activity = overview.get_by_role("region", name="Activity")
+        expect(activity).to_be_visible(timeout=60_000)
+        add_comment = activity.get_by_role("button", name="Add a comment")
+        expect(add_comment).to_be_enabled()
+        expect(overview.get_by_role("button", name="Add a comment…")).to_have_count(1)
+        activity.scroll_into_view_if_needed()
+        page.screenshot(path=str(tmp_path / f"activity-add-comment-{color_scheme}.png"))
+
+        add_comment.click()
+        box = overview.get_by_role("textbox", name="New PR comment")
+        expect(box).to_have_count(1)
+        expect(box).to_be_focused()
+        expect(box).to_be_in_viewport()
+        # The page keeps one comment box: the pinned one opened, not one inside Activity.
+        expect(activity.get_by_role("textbox", name="New PR comment")).to_have_count(0)
+        page.keyboard.type("Ship it once CI passes")
+        expect(box).to_have_value("Ship it once CI passes")
+        page.screenshot(path=str(tmp_path / f"activity-add-comment-open-{color_scheme}.png"))
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def _open_listed_pull_request(
     sidebar: Locator, number: int, list_root: Locator | None = None
 ) -> None:
@@ -639,35 +671,70 @@ def test_link_a_pr_and_the_command_palette_open_the_link_picker(
     _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_a_row_rested_on_opens_its_changes_without_reading_them_again(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """Resting on a list row reads its Changes ahead, so opening it shows them at once."""
+    session = pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    full_screen = sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE))
+    full_screen.click()
+    expect(full_screen).to_have_attribute("aria-pressed", "true")
+
+    def changes_reads() -> list[list[str]]:
+        files = f"repos/{_REPO}/pulls/{_NUMBER}/files?per_page=100"
+        return [
+            call["args"]
+            for call in gh_calls(session.gh_binary)
+            if (call["args"][:1] == ["api"] and files in call["args"])
+            or (call["args"][:2] == ["pr", "diff"] and str(_NUMBER) in call["args"])
+        ]
+
+    assert changes_reads() == []
+    row.get_by_text(_TITLE, exact=True).hover()
+    # The row's files and patch, read through the host while the pointer rests on it.
+    poll_until(lambda: len(changes_reads()) >= 2, timeout_s=30, interval_s=0.2)
+    read_ahead = changes_reads()
+
+    row.get_by_text(_TITLE, exact=True).click()
+    changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    changes.click()
+    expect(changes).to_have_attribute("aria-selected", "true")
+    drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
+    expect(drawn_line.first).to_be_visible(timeout=5_000)
+    expect(sidebar.get_by_text("parser/split.py").first).to_be_visible()
+    # What it shows is what was read ahead: opening it asked the host for neither again.
+    assert changes_reads() == read_ahead
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_a_chat_pull_request_link_opens_its_menu(
     page: Page, pull_request_session: PullRequestSession
 ) -> None:
-    """Right-clicking the agent's PR link opens the chat's menu, which shows the PR in a tab."""
+    """Right-clicking the agent's PR link opens the chat's menu: it shows the PR in a tab, and
+    removes it from the session."""
     session = pull_request_session
     link = _open_chat_pull_request_link(page, session)
     link.click(button="right")
     menu = page.get_by_test_id("chat-pull-request-link-menu")
     expect(menu).to_be_visible(timeout=30_000)
-    # The session links this PR already, so linking it again is offered greyed out, with why.
+    # The session links this PR already, so the menu offers removing it, and not linking it.
+    remove = menu.get_by_role("menuitem", name="Remove from this session", exact=True)
+    expect(menu.get_by_role("menuitem").last).to_have_accessible_name(
+        "Remove from this session", timeout=30_000
+    )
     link_item = menu.get_by_role("menuitem", name=re.compile(r"^Link to this session"))
-    expect(link_item).to_have_attribute("aria-disabled", "true", timeout=30_000)
-    expect(link_item).to_have_accessible_description("Already linked to this session.")
+    expect(link_item).to_have_count(0)
     expect(menu.get_by_role("menuitem", name="Open on GitHub", exact=True)).to_be_visible()
     expect(menu.get_by_role("menuitem", name="Copy GitHub link", exact=True)).to_be_visible()
-    # Shift+F10 opens the same menu from the keyboard.
+    # Shift+F10 opens the same menu from the keyboard; Escape closes it and focus returns.
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)
     link.focus()
     page.keyboard.press("Shift+F10")
     expect(menu).to_be_visible(timeout=10_000)
-    # Focus starts on the greyed-out Link item, whose reason shows as a tooltip: Escape closes
-    # the tooltip, then the menu, and focus returns to the link.
-    expect(
-        page.get_by_role("tooltip").filter(has_text="Already linked to this session.")
-    ).to_be_visible(timeout=10_000)
-    page.keyboard.press("Escape")
-    expect(page.get_by_role("tooltip")).to_have_count(0)
-    expect(menu).to_be_visible()
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)
     expect(link).to_be_focused()
@@ -679,6 +746,32 @@ def test_a_chat_pull_request_link_opens_its_menu(
     expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
         timeout=60_000
     )
+    # Removing the linked PR from the session unlinks it.
+    link.click(button="right")
+    expect(menu).to_be_visible(timeout=10_000)
+    remove.click()
+    expect(page.get_by_text(f"Removed {_REPO}#{_NUMBER} from this session")).to_be_visible(
+        timeout=30_000
+    )
+
+    def linked_urls() -> list[str]:
+        listed = httpx.get(
+            f"{session.base_url}/v1/sessions/{session.session_id}/pull-requests",
+            timeout=10.0,
+            trust_env=False,
+        )
+        listed.raise_for_status()
+        return [entry["url"] for entry in listed.json()["data"]]
+
+    poll_until(lambda: linked_urls() == [], timeout_s=30, interval_s=0.2)
+    # No longer linked, the menu offers linking it again and no removal.
+    link.click(button="right")
+    expect(menu).to_be_visible(timeout=30_000)
+    link_item = menu.get_by_role("menuitem", name=re.compile(r"^Link to this session"))
+    expect(link_item).to_be_visible(timeout=30_000)
+    expect(link_item).not_to_have_attribute("aria-disabled", "true")
+    expect(remove).to_have_count(0)
+    _assert_no_gh_call_failed(session.gh_binary)
 
 
 def test_a_chat_pull_request_link_shows_its_hover_card(
@@ -947,6 +1040,58 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+_NEW_GUIDE = "docs/GUIDE.md"
+# A PR that adds a Markdown file: its patch is the whole file, and the base has no such file.
+_ADDS_A_GUIDE = {
+    HEAD: {
+        "files": [{"filename": _NEW_GUIDE, "status": "added", "additions": 3, "deletions": 0}],
+        "patch": (
+            f"diff --git a/{_NEW_GUIDE} b/{_NEW_GUIDE}\n"
+            "new file mode 100644\n"
+            "index 0000000..3b18e51\n"
+            "--- /dev/null\n"
+            f"+++ b/{_NEW_GUIDE}\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+# Splitting guide\n"
+            "+\n"
+            "+Strip the input before splitting it.\n"
+        ),
+    }
+}
+
+
+def test_an_added_markdown_files_rich_diff_shows_the_whole_file(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A file the PR adds shows as a rich diff from its patch, which holds all of it."""
+    with _pull_request_stack(tmp_path, revisions=_ADDS_A_GUIDE) as session:
+        sidebar = _open_pull_request_list(page, session)
+        row = _row_in_group(sidebar, "Open")
+        expect(row).to_be_visible(timeout=60_000)
+        sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE)).click()
+        row.get_by_text(_TITLE, exact=True).click()
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+        changes.click()
+        expect(changes).to_have_attribute("aria-selected", "true")
+        sidebar.get_by_role("button", name=f"Rich diff of {_NEW_GUIDE}").click(timeout=60_000)
+
+        preview = sidebar.get_by_test_id("markdown-diff-preview")
+        expect(preview.locator("[data-markdown-diff-complete]")).to_have_count(1, timeout=60_000)
+        expect(preview.get_by_role("heading", name="Splitting guide")).to_be_visible()
+        expect(preview.get_by_text("Strip the input before splitting it.")).to_be_visible()
+        expect(sidebar.get_by_text("Couldn't load this file's full text")).to_have_count(0)
+        expect(sidebar.get_by_role("button", name=re.compile(r"^Retry loading"))).to_have_count(0)
+        page.screenshot(path=str(tmp_path / "added-markdown-rich-diff.png"), animations="disabled")
+        # The file's text came from its patch: the host never read the PR's revisions for it.
+        reads = [call["args"] for call in gh_calls(session.gh_binary)]
+        assert not [
+            args
+            for args in reads
+            if any("/compare/" in arg or "/contents/" in arg for arg in args)
+        ]
+        _assert_no_gh_call_failed(session.gh_binary)
 
 
 def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_options(

@@ -2448,6 +2448,184 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "saved",
+        "unsaved",
+        "settlement_crash",
+        "saved_then_dropped",
+        "timeout",
+        "uncertain",
+        "restart",
+    ],
+)
+async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from fastapi import FastAPI
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    from starlette.datastructures import Headers
+
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.startup_inputs import ManagedStartupInputs, automatic_kind
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
+    from tests._helpers.statements import recorded_statements
+
+    clock = [1_800_000_001]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    project = board.project()
+    lead = board.lead(project)
+    batches = []
+    for title in ("First window", "Second batch"):
+        ticket = tickets.create_ticket(board.factory, board.person(project), title=title)
+        [source] = board.factory.tickets.list_events(project.id, ticket["id"]).items
+        board.factory.tickets.set_notification_state(
+            source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
+        )
+        batch = board.factory.tickets.reserve_notification_batch(
+            [source], session_id=lead, text=ticket_batch_turn([source])
+        )
+        assert batch is not None
+        batches.append(batch)
+        clock[0] += 1
+    inputs = ManagedStartupInputs(board.conversations, HostRegistry())
+    app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "saved_message_delivery"})
+    original = None
+    first_counted_since = batches[0].created_at
+
+    async def save_batch(session, text, **options):
+        nonlocal original
+        original = await inputs.enqueue(
+            lead,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": options["stable_id"],
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id=OWNER,
+            headers=Headers(),
+            first=False,
+            automatic="ticket_update",
+        )
+        event.listen(Session, "before_commit", crash_before_settlement)
+        return True
+
+    def crash_before_settlement(_session):
+        raise RuntimeError("Process stopped after saving before settlement")
+
+    async def uncertain_delivery(session, text, **options):
+        if mode == "timeout":
+            raise TimeoutError("Plane response lost")
+
+    board.sent.refused.add(lead)
+    worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    if mode != "saved_then_dropped":
+        assert await worker._deliver_digest(project, batches[0], batches[0].input_id)
+    if mode not in ("saved", "saved_then_dropped", "restart"):
+        assert await worker._deliver_digest(project, batches[1], batches[1].input_id)
+    if mode in ("timeout", "uncertain"):
+        worker._deliver = uncertain_delivery
+        worker._attempted_batches.clear()
+        clock[0] += 60
+        if mode == "timeout":
+            with pytest.raises(TimeoutError, match="Plane response lost"):
+                await worker._deliver_digest(project, batches[1], batches[1].input_id)
+        else:
+            assert await worker._deliver_digest(project, batches[1], batches[1].input_id)
+    elif mode in ("saved", "saved_then_dropped"):
+        worker._deliver = save_batch
+        try:
+            with pytest.raises(RuntimeError, match="after saving before settlement"):
+                await worker._deliver_digest(project, batches[1], batches[1].input_id)
+        finally:
+            if event.contains(Session, "before_commit", crash_before_settlement):
+                event.remove(Session, "before_commit", crash_before_settlement)
+        if mode == "saved_then_dropped":
+            assert original is not None and await inputs._expire_automatic(app, lead, original)
+            assert (
+                parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
+            )
+            first_counted_since = original.created_at
+            original = None
+    if mode == "restart":
+        worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    worker._attempted_batches.clear()
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+    crashed = False
+
+    def lose_process(_session):
+        nonlocal crashed
+        crashed = True
+        raise RuntimeError("Process stopped between settlement and counting")
+
+    try:
+        assert not await worker._deliver_digest(project, batches[0], batches[0].input_id)
+        if mode == "settlement_crash":
+            event.listen(Session, "after_commit", lose_process)
+        try:
+            with recorded_statements(board.db_uri) as statements:
+                await worker._deliver_digest(project, batches[1], batches[1].input_id)
+        except RuntimeError as exc:
+            assert mode == "settlement_crash" and "Process stopped" in str(exc)
+        finally:
+            if mode == "settlement_crash":
+                event.remove(Session, "after_commit", lose_process)
+        assert crashed == (mode == "settlement_crash")
+        if mode == "unsaved":
+            label_reads = [
+                normalized
+                for statement in statements
+                if (
+                    normalized := " ".join(statement.replace('"', "").replace("`", "").split())
+                ).startswith("SELECT conversation_labels.key, conversation_labels.value")
+            ]
+            assert label_reads and "conversation_labels.key IN (" in label_reads[-1]
+        if original is not None:
+            assert (
+                parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
+            )
+            assert board.conversations.get_item(lead, original.id).status == "in_progress"
+            assert await inputs._expire_automatic(app, lead, original)
+            assert not await inputs._expire_automatic(app, lead, original)
+        await inputs._catch_up(app, lead)
+        if mode == "restart":
+            assert board.conversations.list_pending_inputs(lead) == []
+            assert (
+                parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
+            )
+            return
+        [note] = board.conversations.list_pending_inputs(lead)
+        assert automatic_kind(note) is None
+        assert board.conversations.get_automatic_expiry(lead) == note.id
+        text = note.data.model_dump()["content"][0]["text"]
+        count = 2 if mode in ("saved", "unsaved") else 1
+        assert f"about {count} automatic update" in text
+        assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(first_counted_since)) in text
+        assert board.sent.turns == []
+        assert "Re-read the board" in text
+        assert board.conversations.transition_pending_input(
+            lead, note.id, expected="in_progress", status="failed"
+        )
+        replica = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+        await replica.run_pass()
+        await inputs._catch_up(app, lead)
+        assert [item.id for item in board.conversations.list_pending_inputs(lead)] == [note.id]
+        assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
+        for batch in batches:
+            assert board.states(project, batch.members[0][0], "created") == [NOTIFICATION_SKIPPED]
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mention", ["none", "before", "after"])
 async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement(
     board: _Board, monkeypatch: pytest.MonkeyPatch, mention: str
