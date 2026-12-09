@@ -256,7 +256,7 @@ describe("router ticket frames", () => {
     ["unframed trailing text", `${frame("{}")}\nAn ordinary reply.`],
     ["non-object JSON", frame("[]")],
     ["older format", "Automatic ticket update: an older snapshot"],
-    ["a session id that isn't 32 hex", frame("{}", "ask", "session example-worker")],
+    ["a session with no id", frame("{}", "ask", "session ")],
     ["a source phrase", frame("{}", "ask", "the Reviewer, who approved it")],
     ["an empty source", frame("{}", "ask", "")],
     ["a sign-in id over 128 characters", frame("{}", "ask", "a".repeat(129))],
@@ -267,6 +267,7 @@ describe("router ticket frames", () => {
   // `ticket_batch_turn` names an agent's session, a person's sign-in id, or the owner.
   it.each([
     ["an agent's session", workerSource],
+    ["a session id from a deployment that doesn't use uuids", "session worker-7"],
     ["a sign-in id", "reader@example.com"],
     ["the project owner", "the project owner"],
   ])("reads an event from %s", (_name, source) => {
