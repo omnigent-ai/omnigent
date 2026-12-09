@@ -99,7 +99,7 @@ function textOffsetToPmPos(doc: ProseMirrorNode, offset: number): number {
  */
 export function findPmRangeForComment(
   doc: ProseMirrorNode,
-  comment: Comment,
+  comment: Pick<Comment, "start_index" | "end_index" | "anchor_content">,
   rawContent: string,
   manager?: MarkdownManager,
 ): { from: number; to: number } | null {

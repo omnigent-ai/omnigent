@@ -21,7 +21,7 @@ import type { ReactElement, RefObject } from "react";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import { commentDecorationKey, type CommentDecorationState } from "./TipTapCommentExtension";
-import { computeSelectionData } from "./TipTapEditorHelpers";
+import { computeSelectionData, findPmRangeForComment } from "./TipTapEditorHelpers";
 import { getEmbedRoot } from "@/lib/host";
 
 // ---------------------------------------------------------------------------
@@ -101,14 +101,28 @@ export function MarkdownCommentPlugin({
   // Tracks the PM range of the in-progress (pending) comment highlight.
   const pendingRangeRef = useRef<{ from: number; to: number } | null>(null);
 
+  const validatePending = !!projectScope && !isDirty;
   // --- Sync comment state into the ProseMirror plugin ---
   useEffect(() => {
     if (!editor) return;
+    if (validatePending) {
+      pendingRangeRef.current =
+        activeSelection && !activeSelection.comment_id
+          ? findPmRangeForComment(editor.state.doc, activeSelection, content, editor.markdown)
+          : null;
+    } else if (projectScope) {
+      const mapped = commentDecorationKey
+        .getState(editor.state)
+        ?.find(0, editor.state.doc.content.size, (spec) => spec.pendingComment)[0];
+      pendingRangeRef.current =
+        activeSelection && mapped ? { from: mapped.from, to: mapped.to } : null;
+    }
     commentStateRef.current = {
       comments,
       activeSelection,
       rawContent: content,
       pendingRange: pendingRangeRef.current,
+      validatePending,
       onClickComment: (comment: Comment) => {
         onSetActiveSelectionRef.current({
           start_index: comment.start_index,
@@ -118,7 +132,7 @@ export function MarkdownCommentPlugin({
       },
     };
     rebuildDecorations(editor);
-  }, [editor, comments, activeSelection, content, commentStateRef]);
+  }, [editor, comments, activeSelection, content, commentStateRef, validatePending, projectScope]);
 
   // --- When parent clears activeSelection → remove pending decoration ---
   const prevActiveSelectionRef = useRef(activeSelection);

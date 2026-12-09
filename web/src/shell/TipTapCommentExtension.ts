@@ -26,6 +26,7 @@ export interface CommentDecorationState {
   rawContent: string;
   /** PM range for the in-progress "pending" comment (blue highlight). */
   pendingRange: { from: number; to: number } | null;
+  validatePending?: boolean;
   /** Called when the user clicks a comment decoration in the editor. */
   onClickComment: (comment: Comment) => void;
 }
@@ -35,7 +36,12 @@ function buildDecorations(
   state: CommentDecorationState,
   manager?: MarkdownManager,
 ): DecorationSet {
-  const { comments, activeSelection, rawContent, pendingRange } = state;
+  const { comments, activeSelection, rawContent } = state;
+  const pendingRange = state.validatePending
+    ? activeSelection && !activeSelection.comment_id
+      ? findPmRangeForComment(doc, activeSelection, rawContent, manager)
+      : null
+    : state.pendingRange;
   const decos: Decoration[] = [];
 
   for (const comment of comments) {
@@ -59,9 +65,14 @@ function buildDecorations(
 
   if (pendingRange) {
     decos.push(
-      Decoration.inline(pendingRange.from, pendingRange.to, {
-        class: "md-comment-pending",
-      }),
+      Decoration.inline(
+        pendingRange.from,
+        pendingRange.to,
+        {
+          class: "md-comment-pending",
+        },
+        { pendingComment: true },
+      ),
     );
   }
 

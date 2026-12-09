@@ -979,6 +979,7 @@ function FileViewerBody({
     content: string;
     match: (comment: Comment) => boolean;
     originalRangeMatches: (comment: Comment) => boolean;
+    remap: (comment: Comment) => Comment | null;
   } | null>(null);
   useEffect(() => {
     if (!projectDocument || detectLang(path) !== "markdown" || !fileQuery.data) return;
@@ -1000,6 +1001,10 @@ function FileViewerBody({
             content: fileContent,
             match: (comment) =>
               helpers.findPmRangeForComment(doc, comment, fileContent, manager) !== null,
+            remap: (comment) =>
+              helpers.findPmRangeForComment(doc, comment, fileContent, manager)
+                ? helpers.remapMarkdownComment(doc, comment, fileContent, manager)
+                : null,
             originalRangeMatches: (comment) => {
               const moved = helpers.remapMarkdownComment(doc, comment, fileContent, manager);
               return (
@@ -1016,6 +1021,7 @@ function FileViewerBody({
             content: fileContent,
             match: () => false,
             originalRangeMatches: () => false,
+            remap: () => null,
           });
       });
     return () => {
@@ -1024,6 +1030,53 @@ function FileViewerBody({
   }, [projectDocument, path, fileQuery.data, fileContent]);
   const markdownAnchorPending =
     !!project && detectLang(path) === "markdown" && projectAnchorMatch?.content !== fileContent;
+  // Confirm cached byte changes before retiring geometry; a refetch alone is not a change.
+  const pdfBlob =
+    project && fileQuery.data?.content_type === "application/pdf" ? fileQuery.data.blob : undefined;
+  const [pdfAnchorVersion, setPdfAnchorVersion] = useState<{
+    blob: Blob;
+    bytes: Uint8Array;
+    generation: number;
+    currentIds: Set<string>;
+    selection: ActiveSelection | null;
+  } | null>(null);
+  const firstPdfBlobRef = useRef(pdfBlob);
+  if (!firstPdfBlobRef.current && pdfBlob) firstPdfBlobRef.current = pdfBlob;
+  const pdfAnchorVersionRef = useRef(pdfAnchorVersion);
+  pdfAnchorVersionRef.current = pdfAnchorVersion;
+  const pdfSelectionRef = useRef(activeSelection);
+  pdfSelectionRef.current = activeSelection;
+  useEffect(() => {
+    if (!pdfBlob) return;
+    let cancelled = false;
+    const previous = pdfAnchorVersionRef.current;
+    const captured = pdfSelectionRef.current;
+    const currentBytes = pdfBlob.arrayBuffer().then((buffer) => new Uint8Array(buffer));
+    const baselineBytes = previous
+      ? Promise.resolve(previous.bytes)
+      : firstPdfBlobRef.current === pdfBlob
+        ? currentBytes
+        : firstPdfBlobRef.current!.arrayBuffer().then((buffer) => new Uint8Array(buffer));
+    void Promise.all([currentBytes, baselineBytes]).then(([bytes, baseline]) => {
+      if (cancelled) return;
+      const changed =
+        baseline.length !== bytes.length || bytes.some((byte, index) => byte !== baseline[index]);
+      setPdfAnchorVersion((current) => ({
+        blob: pdfBlob,
+        bytes,
+        generation: (previous?.generation ?? 0) + (changed ? 1 : 0),
+        currentIds: changed ? new Set() : (current?.currentIds ?? new Set()),
+        selection: changed ? captured : (current?.selection ?? null),
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfBlob]);
+  const pdfAnchorPending = !!pdfBlob && pdfAnchorVersion?.blob !== pdfBlob;
+  const pdfGeneration = pdfAnchorVersion?.generation ?? 0;
+  const pdfCurrentIds = pdfAnchorVersion?.currentIds;
+  const stalePdfSelection = pdfAnchorVersion?.selection;
   const unanchoredIds = useMemo(
     () =>
       new Set(
@@ -1035,7 +1088,9 @@ function FileViewerBody({
                 if (isPdfAnchor(comment.anchor_content))
                   return (
                     fileQuery.data.content_type !== "application/pdf" ||
-                    decodePdfAnchor(comment.anchor_content) === null
+                    decodePdfAnchor(comment.anchor_content) === null ||
+                    pdfAnchorPending ||
+                    (pdfGeneration > 0 && !pdfCurrentIds?.has(comment.id))
                   );
                 if (detectLang(path) === "markdown")
                   return !markdownAnchorPending && !projectAnchorMatch?.match(comment);
@@ -1052,47 +1107,81 @@ function FileViewerBody({
       path,
       projectAnchorMatch,
       markdownAnchorPending,
+      pdfGeneration,
+      pdfCurrentIds,
+      pdfAnchorPending,
     ],
   );
-  const restoredDraftAnchor: Comment | null =
-    project &&
-    activeSelection &&
-    activeSelection === restoredDraftSelection.current &&
-    activeSelection.anchor_content
-      ? {
-          ...activeSelection,
-          id: "",
-          conversation_id: conversationId,
-          path,
-          body: "",
-          status: "draft",
-          created_at: 0,
-          updated_at: 0,
-          created_by: null,
-        }
-      : null;
+  const cleanSelectionRef = useRef<{
+    source: ActiveSelection | null;
+    selection: ActiveSelection | null;
+  }>({ source: activeSelection, selection: null });
+  const viewerSelection = useMemo(() => {
+    if (!projectDocument || !activeSelection) return activeSelection;
+    if (activeSelection.comment_id && unanchoredIds.has(activeSelection.comment_id)) return null;
+    if (isEditorDirty)
+      return cleanSelectionRef.current.source === activeSelection
+        ? cleanSelectionRef.current.selection
+        : activeSelection;
+    if (!fileQuery.data || markdownAnchorPending) return null;
+    const anchor = activeSelection.anchor_content;
+    if (!anchor) return activeSelection;
+    if (isPdfAnchor(anchor))
+      return fileQuery.data.content_type !== "application/pdf" ||
+        !decodePdfAnchor(anchor) ||
+        pdfAnchorPending ||
+        activeSelection === stalePdfSelection
+        ? null
+        : activeSelection;
+    const comment: Comment = {
+      ...activeSelection,
+      id: "",
+      conversation_id: conversationId,
+      path,
+      body: "",
+      status: "draft",
+      created_at: 0,
+      updated_at: 0,
+      created_by: null,
+    };
+    const restored = activeSelection === restoredDraftSelection.current;
+    if (detectLang(path) === "markdown") {
+      if (restored && !projectAnchorMatch?.originalRangeMatches(comment)) return null;
+      const moved = projectAnchorMatch?.remap(comment);
+      if (!moved) return null;
+      return moved.start_index === activeSelection.start_index &&
+        moved.end_index === activeSelection.end_index
+        ? activeSelection
+        : { ...activeSelection, start_index: moved.start_index, end_index: moved.end_index };
+    }
+    const start = anchorStartIn(fileContent, anchor, activeSelection.start_index);
+    if (start < 0 || (restored && start !== activeSelection.start_index)) return null;
+    return start === activeSelection.start_index
+      ? activeSelection
+      : { ...activeSelection, start_index: start, end_index: start + anchor.length };
+  }, [
+    projectDocument,
+    activeSelection,
+    isEditorDirty,
+    fileQuery.data,
+    markdownAnchorPending,
+    unanchoredIds,
+    stalePdfSelection,
+    pdfAnchorPending,
+    conversationId,
+    path,
+    projectAnchorMatch,
+    fileContent,
+  ]);
+  if (!isEditorDirty)
+    cleanSelectionRef.current = { source: activeSelection, selection: viewerSelection };
   const draftAnchorStale = !!(
-    restoredDraftAnchor &&
+    project &&
+    activeSelection?.anchor_content &&
     fileQuery.data &&
     !markdownAnchorPending &&
-    (isPdfAnchor(restoredDraftAnchor.anchor_content)
-      ? fileQuery.data.content_type !== "application/pdf" ||
-        !decodePdfAnchor(restoredDraftAnchor.anchor_content)
-      : detectLang(path) === "markdown"
-        ? projectAnchorMatch?.content !== fileContent ||
-          !projectAnchorMatch.originalRangeMatches(restoredDraftAnchor)
-        : anchorStartIn(
-            fileContent,
-            restoredDraftAnchor.anchor_content!,
-            restoredDraftAnchor.start_index,
-          ) !== restoredDraftAnchor.start_index)
+    !viewerSelection
   );
-  const viewerSelection =
-    (project && activeSelection && (!fileQuery.data || markdownAnchorPending)) ||
-    draftAnchorStale ||
-    (project && activeSelection?.comment_id && unanchoredIds.has(activeSelection.comment_id))
-      ? null
-      : activeSelection;
   const { open: openComments, addressed: addressedComments } = useMemo(
     () =>
       classifyAndRemapComments(
@@ -2749,6 +2838,9 @@ function FileViewerBody({
                   const submittedRevision =
                     readProjectFileDraft(project.projectId, project.file.id, project.owner)
                       ?.revision ?? savedDraftRef.current?.revision;
+                  const submittedPdfGeneration = pdfAnchorPending
+                    ? undefined
+                    : pdfAnchorVersion?.generation;
                   return addComment
                     .mutateAsync({
                       path,
@@ -2758,7 +2850,20 @@ function FileViewerBody({
                       anchor_content: selection?.anchor_content || null,
                     })
                     .then(
-                      () => {
+                      (created) => {
+                        if (
+                          selection &&
+                          isPdfAnchor(selection.anchor_content) &&
+                          submittedPdfGeneration !== undefined
+                        )
+                          setPdfAnchorVersion((current) =>
+                            current?.generation === submittedPdfGeneration
+                              ? {
+                                  ...current,
+                                  currentIds: new Set([...current.currentIds, created.id]),
+                                }
+                              : current,
+                          );
                         return acknowledgeProjectFileDraft(
                           project.projectId,
                           project.file.id,

@@ -1249,7 +1249,18 @@ describe("Factory files", () => {
     expect(screen.queryByRole("link", { name: "Ticket" })).toBeNull();
   });
 
-  it.each([false, true, "panel", "closed", "body", "unchanged", "storage", "insecure"] as const)(
+  it.each([
+    false,
+    true,
+    "panel",
+    "closed",
+    "body",
+    "unchanged",
+    "storage",
+    "insecure",
+    "refresh-source",
+    "refresh-rich",
+  ] as const)(
     "keeps a newly selected range while the previous comment post finishes (reopen=%s)",
     async (reopen) => {
       if (reopen === "insecure")
@@ -1263,14 +1274,20 @@ describe("Factory files", () => {
         finish = resolve;
       });
       let saved: typeof comment | null = null;
-      let documentText = "Release checklist before publishing";
+      const refresh = reopen === "refresh-source" || reopen === "refresh-rich";
+      let documentText = refresh ? "alpha tail" : "Release checklist before publishing";
+      let submitted: Partial<typeof comment> = {};
       serve((path, init) => {
         if (path === `${base}/files/file`)
           return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
         if (path.endsWith("/content"))
           return new Response(documentText, { headers: { "Content-Type": "text/markdown" } });
         if (!path.endsWith("/comments")) return undefined;
-        return init?.method === "POST" ? pending : json(page(saved ? [saved] : []));
+        if (init?.method === "POST") {
+          submitted = JSON.parse(init.body as string);
+          return pending;
+        }
+        return json(page(saved ? [saved] : []));
       });
       const client = show(
         <ProjectFileViewer
@@ -1281,7 +1298,7 @@ describe("Factory files", () => {
           onDeleted={() => {}}
         />,
       );
-      let text = await screen.findByText("Release checklist before publishing");
+      let text = await screen.findByText(documentText);
       const selectRange = (start: number, end: number) => {
         const range = document.createRange();
         const walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
@@ -1314,6 +1331,133 @@ describe("Factory files", () => {
         expect(screen.getByRole("dialog")).toContainElement(add);
         fireEvent.mouseDown(add);
       };
+      // A refresh must remap or detach live draft/reply highlights without losing their text.
+      if (refresh) {
+        const createRange = document.createRange.bind(document);
+        vi.spyOn(document, "createRange").mockImplementation(() => {
+          const range = createRange();
+          range.getBoundingClientRect = () => new DOMRect(0, 0, 50, 20);
+          return range;
+        });
+        const selection = window.getSelection()!;
+        const getRangeAt = selection.getRangeAt.bind(selection);
+        vi.spyOn(selection, "getRangeAt").mockImplementation((index) => {
+          const range = getRangeAt(index);
+          range.getBoundingClientRect = () => new DOMRect(0, 0, 50, 20);
+          return range;
+        });
+        selectRange(0, 5);
+        fireEvent.change(screen.getByLabelText("File comment"), {
+          target: { value: "Keep draft" },
+        });
+        if (reopen === "refresh-source") {
+          fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
+            button: 0,
+            ctrlKey: false,
+          });
+          fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
+        }
+        const highlights = () =>
+          screen
+            .getByRole("dialog")
+            .querySelectorAll(".bg-yellow-400\\/25, .md-comment-pending, .md-comment-active");
+        expect(highlights().length).toBeGreaterThan(0);
+        window.getSelection()!.removeAllRanges();
+        documentText = "omega tail";
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.file("project", "file"), "content"],
+        });
+        await screen.findByText("omega tail");
+        await waitFor(() => expect(highlights()).toHaveLength(0));
+        expect(screen.getByLabelText("File comment")).toHaveValue("Keep draft");
+        expect(screen.getByText("Selection:").parentElement).toHaveTextContent("Selection: alpha");
+        expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+        if (reopen === "refresh-rich") {
+          const editor = (
+            screen.getByRole("dialog").querySelector(".tiptap") as HTMLElement & { editor: Editor }
+          ).editor;
+          act(() => {
+            editor.commands.focus("end", { scrollIntoView: false });
+          });
+          await waitFor(() => expect(editor.isFocused).toBe(true));
+          act(() => {
+            editor.commands.insertContentAt(editor.state.doc.content.size - 1, "!");
+          });
+          await screen.findByText(/Unsaved changes —/);
+          expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+          expect(highlights()).toHaveLength(0);
+          act(() => {
+            editor.commands.undo();
+          });
+        }
+        documentText = "prefix alpha tail";
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.file("project", "file"), "content"],
+        });
+        await waitFor(() =>
+          expect(screen.getByRole("button", { name: "Post comment" })).toBeEnabled(),
+        );
+        await waitFor(() => expect(highlights().length).toBeGreaterThan(0));
+        fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+        await waitFor(() => expect(submitted.body).toBe("Keep draft"));
+        expect(submitted).toMatchObject({ start_index: 7, end_index: 12, anchor_content: "alpha" });
+        saved = { ...comment, ...submitted };
+        await act(async () => {
+          finish(json(saved));
+        });
+        const card = (await screen.findByText("Keep draft", { selector: "p" })).closest(
+          ".rounded-lg",
+        )!;
+        fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Reply" }));
+        fireEvent.change(screen.getByLabelText("File comment"), {
+          target: { value: "Keep reply" },
+        });
+        documentText = "omega tail";
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.file("project", "file"), "content"],
+        });
+        await waitFor(() => expect(highlights()).toHaveLength(0));
+        expect(screen.getByLabelText("File comment")).toHaveValue("Keep reply");
+        expect(screen.getByText("Selection:").parentElement).toHaveTextContent("Selection: alpha");
+        expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+        if (reopen === "refresh-rich") {
+          fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+          documentText = "beta tail beta";
+          await client.invalidateQueries({
+            queryKey: [...factoryKeys.file("project", "file"), "content"],
+          });
+          await waitFor(() =>
+            expect(screen.getByRole("dialog").querySelector(".tiptap p")).toHaveTextContent(
+              documentText,
+            ),
+          );
+          text = screen.getByRole("dialog").querySelector(".tiptap p") as HTMLElement;
+          selectRange(10, 14);
+          fireEvent.change(screen.getByLabelText("File comment"), {
+            target: { value: "Keep second" },
+          });
+          const editor = (text.closest(".tiptap") as HTMLElement & { editor: Editor }).editor;
+          act(() => {
+            editor.commands.focus("end", { scrollIntoView: false });
+          });
+          await waitFor(() => expect(editor.isFocused).toBe(true));
+          act(() => {
+            editor.commands.insertContentAt(1, "X ");
+          });
+          await screen.findByText(/Unsaved changes —/);
+          const pendingHighlight = screen.getByRole("dialog").querySelector(".md-comment-pending")!;
+          expect(pendingHighlight).not.toBeNull();
+          const before = document.createRange();
+          before.selectNodeContents(pendingHighlight.parentElement!);
+          before.setEndBefore(pendingHighlight);
+          expect(before.toString()).toBe("X beta tail ");
+          expect(screen.getByLabelText("File comment")).toHaveValue("Keep second");
+          act(() => {
+            editor.commands.undo();
+          });
+        }
+        return;
+      }
       selectRange(0, 2);
       fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
       fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
@@ -2310,18 +2454,28 @@ describe("Factory files", () => {
   it.each([
     { text: "Quote", oversized: false },
     { text: "Quote".repeat(500), oversized: true },
+    // Confirmed replacement invalidates old PDF rectangles without losing a reply draft.
+    { text: "Quote", oversized: false, refresh: true },
   ])(
     "keeps PDF reply selection stable while typing (oversized=$oversized)",
-    async ({ text, oversized }) => {
+    async ({ text, oversized, refresh = false }) => {
+      let pdfByte = 70;
+      let lateComment = false;
       const anchor = encodePdfAnchor(1, [{ x: 0.1, y: 0.2, w: 0.3, h: 0.04 }], text);
       serve((path) => {
         if (path === `${base}/files/file`)
           return json({ ...file, content_type: "application/pdf" });
-        if (path.endsWith("/comments")) return json(page([{ ...comment, ...anchor }]));
-        if (path.endsWith("/content")) return new Response(new Uint8Array([37, 80, 68, 70]));
+        if (path.endsWith("/comments"))
+          return json(
+            page([
+              { ...comment, ...anchor },
+              ...(lateComment ? [{ ...comment, ...anchor, id: "late", body: "Later page" }] : []),
+            ]),
+          );
+        if (path.endsWith("/content")) return new Response(new Uint8Array([37, 80, 68, pdfByte]));
         return undefined;
       });
-      show(
+      const client = show(
         <ProjectFileViewer
           projectId="project"
           fileId="file"
@@ -2336,6 +2490,25 @@ describe("Factory files", () => {
       fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
       fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
       expect(pdfSelectionEffect).toHaveBeenCalledTimes(1);
+      if (refresh) {
+        pdfByte = 71;
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.file("project", "file"), "content"],
+        });
+        await waitFor(() =>
+          expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled(),
+        );
+        expect(screen.getByLabelText("File comment")).toHaveValue("Second");
+        expect(screen.getByText("Selection:").parentElement).toHaveTextContent("Quote");
+        expect(screen.getByText(/PDF blob true/)).toHaveTextContent("[]");
+        expect(screen.getByText("Review this")).toBeInTheDocument();
+        lateComment = true;
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.file("project", "file"), "comments"],
+        });
+        expect(await screen.findByText("Later page")).toBeInTheDocument();
+        expect(screen.getByText(/PDF blob true/)).toHaveTextContent("[]");
+      }
       if (oversized) {
         expect(screen.getByRole("alert")).toHaveTextContent("Select a smaller range");
         expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
