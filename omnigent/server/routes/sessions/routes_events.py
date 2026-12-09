@@ -3846,6 +3846,9 @@ def register_events_routes(
                         host_conn=_grace_host_conn,
                         host_registry=_grace_host_reg,
                         conversation_store=conversation_store,
+                        # A live runner gets a replacement's budget: relaunching one
+                        # whose tunnel is throttled stops it and fails waiting messages.
+                        alive_timeout_s=_relaunch_connect_timeout_s(acknowledged=True),
                     )
                 else:
                     # Host tunnel absent: no one to query, so this is the

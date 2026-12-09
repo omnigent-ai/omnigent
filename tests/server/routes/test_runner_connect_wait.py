@@ -631,3 +631,78 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("outcome", ["connects", "expires", "dies", "no_alive_budget"])
+async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) -> None:
+    """A runner the host still reports alive when the grace ends is waited for, bounded.
+
+    Its tunnel may be throttled; a relaunch would stop it and fail the other
+    messages waiting for it. The wait runs to the alive budget and still ends
+    as soon as the host reports the process gone.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    clock = _VirtualTime()
+    monkeypatch.setattr(orchestration, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0)
+    connection = SimpleNamespace(host_id="host-alive")
+    registry = SimpleNamespace(get=lambda _host_id: connection)
+    client = object()
+    waits: list[float] = []
+    grace_over = asyncio.Event()
+    extended = asyncio.Event()
+    connections: asyncio.Queue[object] = asyncio.Queue()
+    statuses: asyncio.Queue[str] = asyncio.Queue()
+
+    async def wait(*_args: Any, timeout_s: float, **_kwargs: Any) -> object:
+        waits.append(timeout_s)
+        if len(waits) == 1:
+            clock.now = 10.0
+            grace_over.set()
+            return None
+        extended.set()
+        return await connections.get()
+
+    async def status(*_args: Any) -> str:
+        return await statuses.get()
+
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
+    monkeypatch.setattr(orchestration, "_query_host_runner_status", status)
+    task = asyncio.create_task(
+        orchestration._wait_for_host_bound_runner_client(
+            "session-alive",
+            None,
+            None,
+            runner_id="runner-alive",
+            timeout_s=10.0,
+            runner_exit_reports=None,
+            host_conn=connection,
+            host_registry=registry,
+            alive_timeout_s=None if outcome == "no_alive_budget" else 60.0,
+        )
+    )
+    try:
+        async with asyncio.timeout(budget(5)):
+            await grace_over.wait()
+            statuses.put_nowait("alive")
+            if outcome == "no_alive_budget":
+                assert await task is None
+                assert waits == [10.0]
+                return
+            await extended.wait()
+            assert waits == [10.0, 50.0], "a live runner gets the rest of the alive budget"
+            if outcome == "connects":
+                connections.put_nowait(client)
+                assert await task is client
+            elif outcome == "dies":
+                statuses.put_nowait("dead")
+                assert await task is None
+            else:
+                connections.put_nowait(None)
+                statuses.put_nowait("alive")
+                assert await task is None
+            assert waits == [10.0, 50.0]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
