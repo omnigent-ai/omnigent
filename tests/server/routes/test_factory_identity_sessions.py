@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Collection
 from contextvars import ContextVar
@@ -4562,6 +4563,8 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "revoked-owner",
         "crash-backoff",
         "crash-replicas",
+        "exit-budget",
+        "exit-budget-off",
         "revoke-during-adoption",
         "deferred-http-gate",
         "deferred-http-pending",
@@ -5363,6 +5366,31 @@ async def test_factory_role_keepalive_gates(
                     .values(created_at=int(time.time()) - 601)
                 )
             url = f"/v1/sessions/{original}"
+            if gate == "archive-undo":
+                from omnigent.db.query_context import current_query_name
+
+                def refuse_revoke(_connection, _cursor, statement, *_args):
+                    if (current_query_name() or "").endswith(
+                        ".set_factory_role_auto_start"
+                    ) and statement.lstrip().upper().startswith("UPDATE"):
+                        raise SQLAlchemyError("Synthetic settings write outage")
+
+                engine = get_or_create_engine(db_uri)
+                sa.event.listen(engine, "before_cursor_execute", refuse_revoke)
+                try:
+                    refused = await client.patch(url, json={"archived": True}, headers=HEADERS)
+                finally:
+                    sa.event.remove(engine, "before_cursor_execute", refuse_revoke)
+                assert refused.status_code == 503, refused.text
+                assert refused.json()["error"]["code"] == "storage_unavailable"
+                assert "retry" in refused.json()["error"]["message"].lower()
+                assert not factory.conversation_store.get_conversation(original).archived
+                assert _role in factory.project(pid).config["factory"]["auto_start_roles"]
+                clock[0] += 61
+                factory.wake_role_sessions(pid)
+                await keeper.run_pass()
+                assert factory.identities.get_identity(pid, _role).active_session_id == original
+                assert not factory.conversation_store.get_conversation(original).archived
             assert (
                 await client.patch(url, json={"archived": True}, headers=HEADERS)
             ).status_code == 200
@@ -5429,7 +5457,7 @@ async def test_factory_role_keepalive_gates(
             assert resumed.status_code == 200, resumed.text
             assert resumed.json()["session_id"] != original
             return
-        if gate in ("crash-backoff", "crash-replicas"):
+        if gate in ("crash-backoff", "crash-replicas", "exit-budget", "exit-budget-off"):
             clock = [0.0]
             monkeypatch.setattr(factory, "_monotonic", lambda: clock[0])
             factory.wake_role_sessions(pid)
@@ -5515,6 +5543,125 @@ async def test_factory_role_keepalive_gates(
 
             tunnel, connected = await connect_host()
             try:
+                if gate.startswith("exit-budget"):
+                    from omnigent.db.query_context import current_query_name
+                    from omnigent.server import app as server_app
+                    from omnigent.stores.conversation_store import sqlalchemy_store
+                    from tests._helpers.polling import poll_until_async
+
+                    monkeypatch.setattr(server_app, "_RUNNER_EXIT_BATCH_SIZE", 24, raising=False)
+                    monkeypatch.setattr(sqlalchemy_store, "_RUNNER_HOST_LOOKUP_LIMIT", 2)
+                    store = factory.conversation_store
+                    runner = "exit-budget-" + uuid.uuid4().hex
+                    session_prefix = uuid.uuid4().hex[:24]
+                    other_host = uuid.uuid4().hex
+                    rows, ancestors = [], []
+                    for index in range(48):
+                        parent = None
+                        if 2 <= index < 47:
+                            if index == 3:
+                                parent = ancestors[0]
+                            else:
+                                parent = store.create_conversation(
+                                    host_id=other_host if index in (4, 22, 46) else host_id,
+                                    workspace="/work/p",
+                                )
+                                ancestors.append(parent)
+                        row = store.create_conversation(
+                            conversation_id=f"{session_prefix}{index + 1:08x}",
+                            runner_id=runner,
+                            workspace="/work/p",
+                            host_id=other_host
+                            if index == 1
+                            else host_id
+                            if parent is None
+                            else None,
+                            kind="sub_agent" if parent is not None else "default",
+                            parent_conversation_id=parent.id if parent is not None else None,
+                            project_id=pid,
+                            labels={
+                                PROJECT_IDENTITY_LABEL_KEY: _role
+                                if index == 0
+                                else LEAD_IDENTITY_UUID
+                            },
+                        )
+                        store.set_session_live_status(row.id, "running")
+                        rows.append(row)
+                    keeper._crashed.clear()
+                    if gate.endswith("-off"):
+                        monkeypatch.setattr(app.state, "factory_background_gate", lambda: False)
+                    queries, ancestor_queries = [], []
+
+                    def record_exit_queries(_connection, _cursor, statement, _parameters, *_args):
+                        if not statement.lstrip().upper().startswith("SELECT"):
+                            return
+                        name = current_query_name() or ""
+                        if name.endswith(".list_conversations_by_runner_id"):
+                            queries.append(statement)
+                        if any(
+                            frame.name == "routing_host_session"
+                            for frame in traceback.extract_stack()
+                        ):
+                            ancestor_queries.append(statement)
+
+                    engine = get_or_create_engine(db_uri)
+                    sa.event.listen(engine, "before_cursor_execute", record_exit_queries)
+                    try:
+                        await tunnel.send_input(
+                            {
+                                "type": "websocket.receive",
+                                "text": encode_host_frame(
+                                    HostRunnerExitedFrame(runner, "Synthetic bounded exit", True)
+                                ),
+                            }
+                        )
+                        previous_disk = connected.disk_status
+                        await tunnel.send_input(
+                            {
+                                "type": "websocket.receive",
+                                "text": encode_host_frame(
+                                    HostDiskStatusFrame([HostDiskVolume("/work", 1, 2)])
+                                ),
+                            }
+                        )
+                        await poll_until_async(lambda: connected.disk_status is not previous_disk)
+                        await poll_until_async(
+                            lambda: (
+                                store.get_conversation(rows[-1].id).labels.get(
+                                    "omnigent.last_task_error_code"
+                                )
+                                == "runner_process_crash"
+                            )
+                        )
+                    finally:
+                        sa.event.remove(engine, "before_cursor_execute", record_exit_queries)
+                    assert len(queries) == 3 * 2 + 1, queries
+                    assert (
+                        sum("FROM omnigent_conversation_metadata" in sql for sql in queries) == 3
+                    )
+                    assert sum("FROM conversations" in sql for sql in queries) == 2
+                    assert sum("FROM conversation_labels" in sql for sql in queries) == 2
+                    assert len(ancestor_queries) == (0 if gate.endswith("-off") else 17 * 3)
+                    expected_crashes = (
+                        {}
+                        if gate.endswith("-off")
+                        else {(0, pid, _role): (rows[0].id, runner, host_id)}
+                    )
+                    assert dict(keeper._crashed) == expected_crashes
+                    for index, row in enumerate(rows):
+                        observed = store.get_conversation(row.id)
+                        if index in (1, 4) and not gate.endswith("-off"):
+                            assert observed.live_status == "running"
+                        else:
+                            assert (
+                                observed.labels["omnigent.last_task_error_code"]
+                                == "runner_process_crash"
+                            )
+                        assert not observed.archived
+                    assert (
+                        factory.identities.get_identity(pid, _role).active_session_id == original
+                    )
+                    return
                 # Tunnel provenance protects another owner's cache, grace timer and role binding.
                 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
                 from omnigent.server.routes import sessions

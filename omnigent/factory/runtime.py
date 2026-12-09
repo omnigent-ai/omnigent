@@ -465,7 +465,7 @@ class FactoryRuntime:
     def forget_auto_start_for_session(
         self, session: Conversation, actor_user_id: str | None
     ) -> None:
-        """Apply a person's committed archive only to the role's current binding."""
+        """Pause a person's archive target only while it is the role's current binding."""
         if not self.may_be_enabled() or not session.project_id:
             return
         identity_id = session.labels.get(PROJECT_IDENTITY_LABEL_KEY)

@@ -270,6 +270,7 @@ _logger = logging.getLogger(__name__)
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
+_RUNNER_EXIT_BATCH_SIZE = 200
 
 
 @dataclass(frozen=True)
@@ -5950,6 +5951,7 @@ def create_app(
         factory_on = deployment_gate_enabled(
             app.state.factory_background_gate, "factory_background_gate"
         )
+        from omnigent.entities import Conversation
         from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
         from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
         from omnigent.server.routes.host_tunnel import log_runner_exited
@@ -5968,45 +5970,91 @@ def create_app(
         )
         # Only a runner that never connected failed to start; one that ran and died is a crash.
         failure_code = RUNNER_PROCESS_CRASH if runner_ran else "runner_failed_to_start"
-        try:
-            affected = await asyncio.to_thread(
-                conversation_store.list_conversations_by_runner_id, runner_id
+        remaining_reads = 17
+        ancestry_cache: dict[str, Conversation | None] = {}
+
+        def read_ancestor(session_id: str) -> Conversation | None:
+            nonlocal remaining_reads
+            if session_id in ancestry_cache:
+                return ancestry_cache[session_id]
+            if remaining_reads == 0:
+                return None
+            remaining_reads -= 1
+            ancestor = conversation_store.get_conversation(
+                session_id, label_keys=ROUTING_LABEL_KEYS
             )
-            if factory_on:
-                # Independently running children may inherit their parent's host.
-                verified = []
-                for conv in affected:
-                    owner = await asyncio.to_thread(
-                        routing_host_session,
-                        conv,
-                        conversation_store,
-                        max_ancestor_reads=16,
-                        label_keys=ROUTING_LABEL_KEYS,
+            ancestry_cache[session_id] = ancestor
+            return ancestor
+
+        def resolve_owners(rows: list[Conversation]) -> dict[str, Conversation | None]:
+            ancestry_cache.update((conv.id, conv) for conv in rows)
+            return {
+                conv.id: routing_host_session(
+                    conv,
+                    conversation_store,
+                    max_ancestor_reads=17,
+                    read_conversation=read_ancestor,
+                )
+                for conv in rows
+            }
+
+        after = None
+        reported = False
+        interrupted_at = int(time.time())
+        try:
+            while True:
+                page = await asyncio.to_thread(
+                    conversation_store.list_conversations_by_runner_id,
+                    runner_id,
+                    limit=_RUNNER_EXIT_BATCH_SIZE,
+                    after=after,
+                )
+                if not page:
+                    break
+                owners = (
+                    await asyncio.to_thread(resolve_owners, page)
+                    if factory_on and after is None
+                    else {}
+                )
+                affected = [
+                    conv
+                    for conv in page
+                    if not factory_on
+                    or (
+                        conv.host_id in (None, host_id)
+                        and (
+                            (owner := owners.get(conv.id)) is None
+                            or owner.host_id in (None, host_id)
+                        )
                     )
-                    if owner is None or owner.host_id in (None, host_id):
-                        verified.append(conv)
-                affected = verified
+                ]
+                for conv in affected:
+                    log_runner_exited(host_id, runner_id, error, session_id=conv.id)
+                    reported = True
+                await _mark_runner_sessions_offline(
+                    affected,
+                    ErrorDetail(code=failure_code, message=error),
+                    conversation_store,
+                    fail_idle_top_level=not runner_ran,
+                    host_session_recoverer=host_session_recoverer,
+                    interrupted_at=interrupted_at,
+                )
+                if factory_on and app.state.factory is not None:
+                    for conv in affected:
+                        owner = owners.get(conv.id)
+                        if (
+                            owner is not None
+                            and conv.runner_id == runner_id
+                            and conv.host_id == host_id
+                        ):
+                            app.state.factory.role_session_ended(conv, crashed=True)
+                after = page[-1].id
         except Exception:
             # Never lose the crash event to a failed session lookup.
             log_runner_exited(host_id, runner_id, error)
             raise
-        # One row per bound session so every crash is attributable; a runner
-        # with no bound session still gets a session-less row.
-        for session_id in [conv.id for conv in affected] or [None]:
-            log_runner_exited(host_id, runner_id, error, session_id=session_id)
-        await _mark_runner_sessions_offline(
-            affected,
-            ErrorDetail(code=failure_code, message=error),
-            conversation_store,
-            fail_idle_top_level=not runner_ran,
-            host_session_recoverer=host_session_recoverer,
-            interrupted_at=int(time.time()),
-        )
-
-        if factory_on and app.state.factory is not None:
-            for session in affected:
-                if session.runner_id == runner_id and session.host_id == host_id:
-                    app.state.factory.role_session_ended(session, crashed=True)
+        if not reported:
+            log_runner_exited(host_id, runner_id, error)
 
     async def _on_runner_connect(runner_id: str, connection: RunnerSession) -> None:
         """Attach bound streams, then recover independent session trees concurrently."""
