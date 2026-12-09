@@ -9,8 +9,10 @@ import click
 import httpx
 import pytest
 
+from omnigent.cli_auth import open_server_client
 from omnigent.harnesses.codex_native import main as codex_native
 from omnigent.util import http_retry
+from tests._helpers.silent_http import silent_http_server
 from tests.harnesses.codex_native.session._support import _write_source_rollout
 
 _THREAD_ID = "019e96aa-0be2-7343-8d3b-6f914d60936b"
@@ -143,6 +145,36 @@ async def test_persistent_failure_uses_only_valid_local_history(
         assert existing.read_bytes() == before
     else:
         assert not list(codex_home.glob("sessions/**/*.jsonl"))
+
+
+async def test_silent_server_falls_back_on_a_runner_client(
+    tmp_path: Path, retry_sleeps: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the page bound shrinks; the client never times out reads, like the runner's.
+    monkeypatch.setattr(codex_native, "_RESUME_HISTORY_PAGE_TIMEOUT", httpx.Timeout(5.0, read=0.2))
+    codex_home = tmp_path / "codex-home"
+    existing = _write_source_rollout(
+        codex_home=codex_home, thread_id=_THREAD_ID, source_cwd="/local/fallback"
+    )
+
+    async with (
+        silent_http_server() as server,
+        open_server_client(server.base_url, timeout=httpx.Timeout(5.0, read=None)) as client,
+        asyncio.timeout(10),
+    ):
+        resume = await codex_native._ensure_local_codex_resume_rollout(
+            client,
+            session_id="conv_codex",
+            external_session_id=_THREAD_ID,
+            codex_home=codex_home,
+            workspace=tmp_path / "workspace",
+            model_provider="test_provider",
+            codex_path=None,
+        )
+
+    assert resume == existing
+    assert len(server.request_lines) == codex_native._CODEX_HISTORY_FETCH_ATTEMPTS
+    assert retry_sleeps == [0.75, 1.5]
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
