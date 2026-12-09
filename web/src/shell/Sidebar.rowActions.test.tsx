@@ -16,9 +16,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ServerInfo } from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
+import type * as ClipboardModule from "@/lib/clipboard";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { sessionActionRestrictions, type SessionActionSource } from "@/lib/sessionCapabilities";
@@ -74,8 +76,14 @@ const mocks = vi.hoisted(() => {
     viewerId: "viewer@example.com" as string | null,
     conversations: [] as unknown[],
     pinnedStore,
+    copyText: vi.fn((_text: string) => Promise.resolve()),
   };
 });
+
+vi.mock("@/lib/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  copyText: mocks.copyText,
+}));
 
 // Mock the mobile-viewport hook — jsdom doesn't evaluate media queries, so
 // drive it explicitly. Defaults to desktop (false); the mobile flyout test
@@ -1394,6 +1402,22 @@ describe("mobile in-place project picker", () => {
     // Radix SubTrigger advertises a submenu popup.
     expect(moveItem).toHaveAttribute("aria-haspopup", "menu");
     expect(screen.queryByTestId("project-picker-back")).toBeNull();
+  });
+});
+
+describe("copy link", () => {
+  it("copies the session's absolute link from above the lifecycle divider", async () => {
+    const success = vi.spyOn(toast, "success");
+    renderSidebar();
+
+    fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+    const copyLink = screen.getByTestId("copy-conversation-link");
+    const divider = screen.getAllByRole("separator").at(-1)!;
+    expect(copyLink.compareDocumentPosition(divider)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    fireEvent.click(copyLink);
+
+    expect(mocks.copyText).toHaveBeenCalledWith(`${window.location.origin}/c/conv_1`);
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Link copied"));
   });
 });
 

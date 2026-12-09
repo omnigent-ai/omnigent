@@ -19,6 +19,7 @@ import { isEndStage } from "@/lib/factoryStages";
 import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
+import { FactorySessionDefaults } from "./FactorySessionDefaults";
 
 export type RulesSectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
 
@@ -462,7 +463,7 @@ export function FactoryRulesOverview({
             <div className="min-w-0 flex-1">
               <h4 className="font-medium">Session defaults</h4>
               <p className="text-muted-foreground">
-                Host, working directory, worktree and agent for new sessions.
+                Host, working directory, worktree, agent, model and effort for new sessions.
               </p>
             </div>
             {onSettings && (
@@ -471,9 +472,13 @@ export function FactoryRulesOverview({
               </Button>
             )}
           </div>
-          {!onSettings && (
+          {!onSettings && manage && selected === "advanced" && (
+            <FactorySessionDefaults projectId={projectId} enabled={active} />
+          )}
+          {!onSettings && !manage && (
             <p className="text-muted-foreground">
-              Only the project owner can edit session defaults.
+              Session defaults are read-only. Managers can change model and effort; only the owner
+              can change where and what runs as them.
             </p>
           )}
         </Section>

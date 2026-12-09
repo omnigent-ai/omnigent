@@ -159,7 +159,12 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
 
     inputs.dispatch = dispatch
     elsewhere = SimpleNamespace(state=SimpleNamespace(tunnel_registry={}))
-    here = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    here = SimpleNamespace(
+        state=SimpleNamespace(
+            tunnel_registry={RUNNER: object()},
+            feature_flags=FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY})),
+        )
+    )
     first, second = "a" * 32, "b" * 32
     # A server without the session's runner saves nothing.
     assert (

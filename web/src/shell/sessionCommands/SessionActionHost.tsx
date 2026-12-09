@@ -16,10 +16,12 @@ import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
 import { markConversationRead, markConversationUnread } from "@/hooks/useUnseenConversations";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useNavigate } from "@/lib/routing";
+import { useNavigate, useRebasePath } from "@/lib/routing";
+import { getShareableSessionLink } from "@/lib/shareLink";
 
 import { isOpenSession } from "../openSession";
 import { RenameSessionDialog } from "../RenameSessionDialog";
+import { copyLinkWithToast } from "../copyLinkWithToast";
 import { conversationDisplayLabel } from "../sidebarNav";
 import { unpinWithUndo } from "../unpinUndoToast";
 import { SessionActionsProvider, useSessionActions } from "../useSessionActions";
@@ -74,6 +76,7 @@ function SessionActionRunner({
   const viewerId = useViewerId();
   const serverInfo = useServerInfo();
   const navigate = useNavigate();
+  const rebasePath = useRebasePath();
   const queryClient = useQueryClient();
   const togglePinned = useTogglePinnedConversation();
   const setMuted = useSetConversationMuted();
@@ -128,6 +131,9 @@ function SessionActionRunner({
       case "share":
         run.setShareOpen(true);
         return;
+      case "copy-link":
+        copyLinkWithToast(getShareableSessionLink(id, rebasePath));
+        return;
       case "fork":
         run.setForkOpen(true);
         return;
@@ -171,6 +177,7 @@ function SessionActionRunner({
     conversation,
     facts,
     navigate,
+    rebasePath,
     queryClient,
     togglePinned,
     setMuted,

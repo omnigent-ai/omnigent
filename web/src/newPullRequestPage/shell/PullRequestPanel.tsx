@@ -203,7 +203,7 @@ import {
   openPullRequestAttach,
   usePullRequestAttachStore,
 } from "@/store/pullRequestAttach";
-import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import { useFileViewPreference, writeFileViewPreference } from "@/lib/fileViewPreferences";
 import { type PullRequestTimingMark, usePullRequestTiming } from "@/hooks/usePullRequestTiming";
 import { isElectronShell, isMacElectronShell } from "@/lib/nativeBridge";
 import {
@@ -392,6 +392,7 @@ import { pullRequestStatusDisplay } from "@/lib/pullRequestStatusDisplay";
 import { PullRequestLifecycleBadge } from "@/shell/PullRequestLifecycleBadge";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { PullRequestReferenceScope } from "@/shell/pullRequestReferences/PullRequestReferenceScope";
+import { usePullRequestPageLinkBehavior } from "@/shell/pullRequestLinks/usePullRequestPageLinkBehavior";
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
@@ -2879,17 +2880,22 @@ function PullRequestDetailsProviders({
   /** What the details already read, which references to those PRs show without a lookup. */
   references: Omit<
     React.ComponentProps<typeof PullRequestReferenceScope>,
-    "pullRequestUrl" | "children"
+    "pullRequestUrl" | "behavior" | "children"
   >;
   children: React.ReactNode;
 }) {
+  const linkBehavior = usePullRequestPageLinkBehavior(references.conversationId);
   return (
     <PullRequestChangesHereContext.Provider value={changesHere}>
       <TooltipProvider delayDuration={0}>
         {/* The accounts this PR's header names, so its pickers don't say them again. */}
         <VisibleMacAccountsProvider>
           <PullRequestAttachmentsProvider {...attachments}>
-            <PullRequestReferenceScope pullRequestUrl={pullRequestUrl} {...references}>
+            <PullRequestReferenceScope
+              pullRequestUrl={pullRequestUrl}
+              behavior={linkBehavior}
+              {...references}
+            >
               <MarkdownCompletionProvider source={completion}>
                 {children}
               </MarkdownCompletionProvider>
@@ -3178,22 +3184,19 @@ export function PullRequestPanelDetails({
   );
 
   const themeType = useResolvedThemeMode();
-  // Diff layout is the app-global FileViewer preference (unified/split); seed
-  // from the persisted value and write toggles back so the choice carries over.
-  const [diffStyle, setDiffStyle] = useState<"unified" | "split">(() =>
-    !mobile && readFileViewPreferences().diffLayout === "split" ? "split" : "unified",
-  );
+  // Diff layout is the app-global FileViewer preference (unified/split), followed live so a
+  // change in any review or window shows here too; a phone starts inline whatever was saved.
+  const savedDiffStyle = useFileViewPreference("diffLayout");
+  const [mobileDiffStyle, setMobileDiffStyle] = useState<"unified" | "split">("unified");
+  const diffStyle = mobile ? mobileDiffStyle : savedDiffStyle;
   const changeDiffStyle = useCallback((next: "unified" | "split") => {
-    setDiffStyle(next);
-    writeFileViewPreferences({ ...readFileViewPreferences(), diffLayout: next });
+    setMobileDiffStyle(next);
+    writeFileViewPreference("diffLayout", next);
   }, []);
-  const toggleDiffStyle = useCallback(() => {
-    setDiffStyle((prev) => {
-      const next = prev === "split" ? "unified" : "split";
-      writeFileViewPreferences({ ...readFileViewPreferences(), diffLayout: next });
-      return next;
-    });
-  }, []);
+  const toggleDiffStyle = useCallback(
+    () => changeDiffStyle(diffStyle === "split" ? "unified" : "split"),
+    [changeDiffStyle, diffStyle],
+  );
 
   const files = useMemo<PullRequestChangedFile[]>(() => changes.data?.data ?? [], [changes.data]);
   // The sidebar groups the flat file list into a compacted folder tree (the

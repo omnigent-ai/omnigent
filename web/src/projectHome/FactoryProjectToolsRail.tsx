@@ -1,0 +1,186 @@
+// A Factory board's project tools, Files and Team, opened from a rail of tabs on the board's
+// right edge. The open tool is the `tool` search parameter; the panel's width persists.
+// Phones have no rail: a tool fills the screen.
+
+import { useId, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { FolderIcon, UsersIcon } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useResizablePanel } from "@/hooks/useResizablePanel";
+import { cn } from "@/lib/utils";
+
+/**
+ * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail.
+ * Files never shares the board with a ticket, so it takes Escape first; Team sits beside a
+ * ticket's chat and leaves Escape to it.
+ */
+export const FACTORY_PROJECT_TOOLS = [
+  { id: "files", label: "Files", Icon: FolderIcon, available: true, ownsEscape: true },
+  { id: "team", label: "Team", Icon: UsersIcon, available: true, ownsEscape: false },
+] as const;
+export type FactoryProjectToolId = (typeof FACTORY_PROJECT_TOOLS)[number]["id"];
+
+/** The narrowest a tool panel gets; the board keeps this much room beside it. */
+export const FACTORY_PROJECT_TOOL_MIN_WIDTH_PX = 320;
+const BOARD_MIN_WIDTH_PX = 320;
+const TOOL_MAX_WIDTH_PX = 640;
+const TOOL_DEFAULT_WIDTH_PX = 448;
+const KEY_STEPS: Partial<Record<string, -1 | 1>> = {
+  ArrowUp: -1,
+  ArrowLeft: -1,
+  ArrowDown: 1,
+  ArrowRight: 1,
+};
+
+/** The available tool a `tool` parameter names; anything else opens no tool. */
+export function availableProjectTool(value: string | null): FactoryProjectToolId | null {
+  return FACTORY_PROJECT_TOOLS.find((tool) => tool.available && tool.id === value)?.id ?? null;
+}
+
+/**
+ * The board and ticket panel, with the open tool's panel beside them and the tab rail at the
+ * right edge. Each panel's width is bounded by the container it measures.
+ */
+export function FactoryProjectToolsRail({
+  children,
+  boardAndTicketRef,
+  innerRef,
+  tabsRef,
+  selectedTool,
+  onSelectTool,
+  ticketPanelWidthPx,
+  coversTicket = false,
+  renderTool,
+}: {
+  children: ReactNode;
+  /** The wrapper around the board and ticket panel, which bounds the ticket's width. */
+  boardAndTicketRef: RefObject<HTMLDivElement | null>;
+  /** The row holding the board, ticket and tool panel, which bounds the tool's width. */
+  innerRef: RefObject<HTMLDivElement | null>;
+  tabsRef: RefObject<HTMLDivElement | null>;
+  /** The tool whose panel shows, or null. */
+  selectedTool: FactoryProjectToolId | null;
+  onSelectTool: (tool: FactoryProjectToolId | null) => void;
+  /** The ticket panel's width when one is open, which the tool panel keeps clear of. */
+  ticketPanelWidthPx: number | undefined;
+  /** Whether the open tool covers the ticket, which is then inert and can't take Escape. */
+  coversTicket?: boolean;
+  renderTool: (tool: FactoryProjectToolId) => ReactNode;
+}) {
+  const phone = useIsMobileViewport();
+  const panelId = useId();
+  const tools = FACTORY_PROJECT_TOOLS.filter((tool) => tool.available);
+  const activeTool = tools.find((tool) => tool.id === selectedTool);
+  // The roving tab stop follows focus; until a tab is focused, it's the open tool's tab.
+  const [focusedTab, setFocusedTab] = useState<number | null>(null);
+  const selectedIndex = tools.findIndex((tool) => tool.id === selectedTool);
+  const tabStop = focusedTab ?? Math.max(0, selectedIndex);
+  const resize = useResizablePanel(
+    selectedTool !== null && !phone,
+    40,
+    FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
+    "factoryProjectToolPanelWidthPx",
+    {
+      containerRef: innerRef,
+      minSiblingWidthPx: BOARD_MIN_WIDTH_PX + (ticketPanelWidthPx ?? 0),
+      maxWidthPx: TOOL_MAX_WIDTH_PX,
+      defaultWidthPx: TOOL_DEFAULT_WIDTH_PX,
+      label: "Resize project tools panel",
+    },
+  );
+
+  // Arrow keys and Home/End move focus along the rail; Enter or Space opens the tab. Opening
+  // on arrow would move focus into a panel and close a ticket on every pass.
+  function moveFocus(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const step = KEY_STEPS[event.key];
+    let next: number;
+    if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tools.length - 1;
+    else if (step !== undefined) next = (index + step + tools.length) % tools.length;
+    else return;
+    event.preventDefault();
+    const buttons = event.currentTarget
+      .closest('[role="tablist"]')
+      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[next]?.focus();
+  }
+
+  const tabs = phone ? null : (
+    <div
+      ref={tabsRef}
+      role="tablist"
+      aria-label="Project tools"
+      aria-orientation="vertical"
+      className="flex w-13 shrink-0 flex-col items-center gap-1 p-2"
+    >
+      {tools.map((tool, index) => {
+        const selected = tool.id === selectedTool;
+        return (
+          <Tooltip key={tool.id}>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                role="tab"
+                aria-label={tool.label}
+                aria-selected={selected}
+                aria-controls={selected ? panelId : undefined}
+                tabIndex={index === tabStop ? 0 : -1}
+                className={cn(
+                  "flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+                  selected && "bg-muted text-foreground",
+                )}
+                onClick={() => onSelectTool(selected ? null : tool.id)}
+                onFocus={() => setFocusedTab(index)}
+                onKeyDown={(event) => moveFocus(event, index)}
+              >
+                <tool.Icon aria-hidden className="size-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="left">{tool.label}</TooltipContent>
+          </Tooltip>
+        );
+      })}
+    </div>
+  );
+
+  const panel = activeTool && (
+    <section
+      id={panelId}
+      role="tabpanel"
+      aria-label={activeTool.label}
+      data-escape-owner={activeTool.ownsEscape || coversTicket ? "" : undefined}
+      className={cn(
+        "flex min-h-0 min-w-0 flex-col bg-background",
+        phone ? "fixed inset-0 z-50" : "relative shrink-0 border-l",
+      )}
+      style={
+        phone
+          ? {
+              paddingTop: "var(--omnigent-inset-top, 0px)",
+              paddingBottom: "var(--omnigent-inset-bottom, 0px)",
+            }
+          : { width: resize.panelWidth }
+      }
+    >
+      {!phone && (
+        <div
+          {...resize.handleProps}
+          className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
+        />
+      )}
+      {renderTool(activeTool.id)}
+    </section>
+  );
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1">
+      <div ref={innerRef} className="flex min-h-0 min-w-0 flex-1">
+        <div ref={boardAndTicketRef} className="flex min-h-0 min-w-0 flex-1">
+          {children}
+        </div>
+        {panel}
+      </div>
+      {tabs}
+    </div>
+  );
+}

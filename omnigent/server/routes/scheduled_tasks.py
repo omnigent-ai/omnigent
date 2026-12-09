@@ -42,6 +42,8 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_manager_edits import manager_mutation_guard
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
@@ -1621,6 +1623,7 @@ def create_scheduled_tasks_router(
         task = _require_owned(scheduled_task_id, None if owner == RESERVED_USER_LOCAL else owner)
         if task.kind != "automation":
             raise OmnigentError("Only an automation can be cloned", code=ErrorCode.INVALID_INPUT)
+        manager_marker_policy(task.prompt, "clone")
         if body is not None and body.host_id is not None and body.host_id != task.host_id:
             raise OmnigentError(
                 "host_id must be the automation's own host", code=ErrorCode.INVALID_INPUT
@@ -2405,6 +2408,7 @@ def create_scheduled_tasks_router(
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
+        await asyncio.to_thread(manager_mutation_guard, request, task, "run")
         authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
@@ -2462,6 +2466,7 @@ def create_scheduled_tasks_router(
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )
+        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, stored, "edit")
         _refuse_timer(stored)
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
@@ -2610,7 +2615,12 @@ def create_scheduled_tasks_router(
                 next_sandbox if continues_in_sandbox else None,
             )
         switching_to_managed = target_execution == "managed_sandbox"
-        if not switching_to_managed and "workspace" in fields and fields["workspace"] is None:
+        if (
+            not switching_to_managed
+            and "workspace" in fields
+            and "workspace" in body.model_fields_set
+            and fields.get("workspace") is None
+        ):
             # Target-dependent validation retains the schema's original 422 response.
             raise RequestValidationError(
                 [
@@ -2717,6 +2727,8 @@ def create_scheduled_tasks_router(
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
         def guard(locked: ScheduledTask) -> None:
+            if manager_guard is not None:
+                manager_guard(locked)
             if agent_scope_enabled(request):
                 for target, destination, rule in (
                     (locked.session_id, locked.project_id, locked.rrule),
@@ -2815,6 +2827,7 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)
+        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, task, "delete")
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
 
         copy_id = task.source_session_id
@@ -2830,6 +2843,8 @@ def create_scheduled_tasks_router(
             )
 
         def guard(locked: ScheduledTask) -> None:
+            if manager_guard is not None:
+                manager_guard(locked)
             if agent_scope_enabled(request):
                 request.app.state.agent_session_scope.require_automation(
                     request, locked.session_id, locked.project_id

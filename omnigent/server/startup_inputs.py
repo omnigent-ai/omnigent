@@ -28,7 +28,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
-from omnigent.server.feature_flags import factory_may_be_enabled
+from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -50,6 +50,7 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
+from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
 # Terminal startup state of a launch withdrawn before it ran (a refused or
@@ -67,10 +68,9 @@ _WITHDRAWN_INPUT_NOTE = (
 _FAILED_INPUT_NOTE = (
     "The message could not be delivered: the sandbox it was waiting for failed to launch."
 )
-# How long a submitted native input waits for its transcript echo before it stops
-# holding back the messages behind it. The CLI can take a message without ever
-# recording it (e.g. a slash command Claude Code answers only in its TUI), and then
-# no echo comes. Matches the in-memory pending-input TTL.
+# How long a submitted native input holds back later messages awaiting its transcript
+# echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
+# Matches the in-memory pending-input TTL and restarts while the runner reports it held.
 _RECEIPT_TIMEOUT_S = 600.0
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
@@ -79,6 +79,13 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
+
+
+def _feature_enabled(app: Any, feature: Feature) -> bool:
+    flags = getattr(app.state, "feature_flags", None)
+    if flags is None:
+        flags = resolve_feature_flags({})
+    return flags.enabled(feature)
 
 
 def _settled_startup(conv: Conversation) -> str | None:
@@ -776,6 +783,8 @@ class ManagedStartupInputs:
         return [item.id for item in preceding.data], [item.id for item in following.data]
 
     def host_changed(self, app: Any, host_id: str) -> None:
+        if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
+            return
         key = (current_workspace_id(), host_id)
         connection = self.hosts.get(host_id)
         existing = self._workers.get(key)
@@ -793,6 +802,8 @@ class ManagedStartupInputs:
             after = None
             delay = 0.25
             while self.hosts.get(host_id) is connection:
+                if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
+                    return
                 busy = False
                 try:
                     ids = await asyncio.to_thread(
@@ -826,6 +837,10 @@ class ManagedStartupInputs:
         tunnels = app.state.tunnel_registry
         connection = tunnels.get(runner_id)
         existing = self._runner_workers.get(key)
+        if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+            if existing is not None:
+                existing[1].cancel()
+            return
         if existing is not None:
             if existing[0] is connection and not existing[1].done():
                 return
@@ -837,7 +852,9 @@ class ManagedStartupInputs:
             after = None
             idle_delay = 0.25
             scan_busy = False
-            while tunnels.get(runner_id) is connection:
+            while tunnels.get(runner_id) is connection and _feature_enabled(
+                app, Feature.SAVED_MESSAGE_DELIVERY
+            ):
                 try:
                     conversations = await asyncio.to_thread(
                         self.conversations.list_conversations_by_runner_id,
@@ -944,10 +961,13 @@ class ManagedStartupInputs:
         session_id = key[1]
         task = asyncio.current_task()
         assert task is not None
-        delay = 0.25
+        attempts = 0
+        input_id: str | None = None
         try:
             while True:
                 wake.clear()
+                delay: float | None = None
+                base_seconds = 0.25
                 try:
                     conv = await asyncio.to_thread(
                         self.conversations.get_conversation, session_id, label_keys=label_keys
@@ -963,7 +983,12 @@ class ManagedStartupInputs:
                             for item in interrupted:
                                 self._watch_receipt(session_id, item.id)
                             with contextlib.suppress(TimeoutError):
-                                await asyncio.wait_for(wake.wait(), timeout=0.25)
+                                await asyncio.wait_for(
+                                    wake.wait(),
+                                    timeout=0.25
+                                    if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
+                                    else 5.0,
+                                )
                             continue
                         await self._finish(session_id)
                     head = next((item for item in items if item.status != "failed"), None)
@@ -974,19 +999,25 @@ class ManagedStartupInputs:
                         if not await self.has_undelivered(session_id) and not wake.is_set():
                             return
                         continue
+                    if head.id != input_id:
+                        input_id = head.id
+                        attempts = 0
                     if head.status == "in_progress" and (wait := self._closed_retry_wait(key)):
                         delay = wait
                     elif head.status == "in_progress" and key not in self._deliveries:
                         await self._deliver(app, session_id, head, label_keys=label_keys)
-                        delay = self._closed_retry_wait(key) or 0.25
+                        delay = self._closed_retry_wait(key) or None
                     else:
                         # Submitted and waiting for its receipt, or being delivered.
                         if head.status == "incomplete":
                             self._watch_receipt(session_id, head.id)
-                        delay = min(delay * 2, 5.0)
+                        base_seconds = 0.5
                 except Exception:
                     _logger.exception("Unable to deliver saved inputs for session %s", session_id)
-                    delay = 5.0
+                    base_seconds = 5.0
+                attempts += 1
+                if delay is None:
+                    delay = retry_delay(attempts, base_seconds=base_seconds, max_seconds=30.0)
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=delay)
         finally:
@@ -1297,6 +1328,10 @@ class ManagedStartupInputs:
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+        while (
+            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+        ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
+            await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return

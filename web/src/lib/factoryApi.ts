@@ -1,12 +1,14 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
+import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
+import { observeFactoryRoleResource } from "./factoryRoleAccess";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -85,6 +87,36 @@ export interface FactorySettings {
 
 /** What the board can split its stage columns into lanes by. */
 export type TicketGroup = "owner" | "kind";
+
+export interface FactorySessionDefaults {
+  host_type: string | null;
+  host_id: string | null;
+  host_name: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  model: string | null;
+  effort: string | null;
+  can_edit: ("model" | "effort")[];
+  unavailable: Record<string, string>;
+}
+
+export function getFactorySessionDefaults(projectId: string): Promise<FactorySessionDefaults> {
+  return request(projectPath(projectId, "/factory/session-defaults"));
+}
+
+export function updateFactorySessionDefaults(
+  projectId: string,
+  body: {
+    model?: string | null;
+    effort?: string | null;
+    expected: { model: string | null; effort: string | null };
+  },
+): Promise<{ model: string | null; effort: string | null }> {
+  return send(projectPath(projectId, "/factory/session-defaults"), "PATCH", body);
+}
 
 const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "kind"];
 
@@ -539,6 +571,13 @@ export const factoryKeys = {
 
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
+  manager_task_id?: string;
+  retiring_manager_task_id?: string;
+  created_manager_task_id?: string | null;
+  desired_state?: "active" | "paused";
+  manager_operation_pending?: boolean;
+  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_reason?: string;
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -596,18 +635,37 @@ function query(
 
 export { request as factoryRequest };
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await authenticatedFetch(path, init);
-  if (!res.ok) throw await apiErrorFromResponse(res);
-  return (await res.json()) as T;
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  managerSetup = false,
+  observer?: ReturnType<typeof observeFactoryRoleResource>,
+): Promise<T> {
+  try {
+    const res =
+      managerSetup && init
+        ? await managerSetupFetch(path, init)
+        : await authenticatedFetch(path, init);
+    if (!res.ok) throw await apiErrorFromResponse(res);
+    const value = (await res.json()) as T;
+    observer?.succeeded();
+    return value;
+  } catch (error) {
+    observer?.failed(error);
+    throw error;
+  }
 }
 
-function send<T>(path: string, method: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    managerSetup,
+  );
 }
 
 export interface TicketOwnerChange {
@@ -635,7 +693,12 @@ export function listTicketOwnerCandidates(
 }
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
-  return request(projectPath(projectId, "/factory"));
+  return request(
+    projectPath(projectId, "/factory"),
+    undefined,
+    false,
+    observeFactoryRoleResource(projectId, "settings"),
+  );
 }
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
@@ -775,7 +838,33 @@ export function listSlackLinks(
 
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
-  return send(projectPath(projectId, "/slack/links"), "POST", link);
+  return send(projectPath(projectId, "/slack/links"), "POST", link, true);
+}
+
+/** Repair the owner's automation for a linked Slack channel. */
+export function repairSlackManager(projectId: string, linkId: string): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Change the desired watcher state through its owning channel link. */
+export function setSlackWatcherPaused(
+  projectId: string,
+  linkId: string,
+  paused: boolean,
+): Promise<SlackLink> {
+  return send(
+    projectPath(
+      projectId,
+      `/slack/links/${encodeURIComponent(linkId)}/${paused ? "pause" : "resume"}`,
+    ),
+    "POST",
+    {},
+  );
 }
 
 /** Unlink a Slack channel from a Factory project (owner only). */
@@ -1192,11 +1281,19 @@ export async function listIdentities(
   projectId: string,
   { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
 ): Promise<IdentityPage> {
-  const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
-    { signal },
-  );
-  return { ...page, data: page.data.map(normalizeIdentity) };
+  const observer = observeFactoryRoleResource(projectId, "identities", signal);
+  try {
+    const page = await request<IdentityPage>(
+      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      { signal },
+    );
+    const value = { ...page, data: page.data.map(normalizeIdentity) };
+    observer.succeeded();
+    return value;
+  } catch (error) {
+    observer.failed(error);
+    throw error;
+  }
 }
 
 function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {

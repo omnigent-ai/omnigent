@@ -2,6 +2,7 @@
 // through the workspace API when a route serves the method; otherwise files and
 // searches use the REST routes, and Git reads say they aren't available on this host.
 
+import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import { fetchFileContentViaRest, type FileContentResponse } from "@/hooks/useFileContent";
 import {
   browseLocationBase,
@@ -90,6 +91,8 @@ export interface WorkspaceSidebarSource {
     signal?: AbortSignal,
     /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
     repository?: string,
+    /** How a snapshot holding a nested repository answers; as one entry by default. */
+    nestedRepositories?: NestedRepositoryHandling,
   ) => Promise<ListWorkingCopyChangesResponse>;
   readBaseFile: (
     sessionId: string,
@@ -324,9 +327,15 @@ export const DEFAULT_WORKSPACE_SIDEBAR_SOURCE: WorkspaceSidebarSource = {
     hostOnly("resolveWorkingCopyBase", signal, () =>
       workspaceSidebarApi().resolveWorkingCopyBase(sessionId, comparison, signal, repository),
     ),
-  listWorkingCopyChanges: (sessionId, comparison, signal, repository) =>
+  listWorkingCopyChanges: (sessionId, comparison, signal, repository, nestedRepositories) =>
     hostOnly("listWorkingCopyChanges", signal, () =>
-      workspaceSidebarApi().listWorkingCopyChanges(sessionId, comparison, signal, repository),
+      workspaceSidebarApi().listWorkingCopyChanges(
+        sessionId,
+        comparison,
+        signal,
+        repository,
+        nestedRepositories,
+      ),
     ),
   readBaseFile: (sessionId, file, signal, repository) =>
     hostOnly("readBaseFile", signal, () =>

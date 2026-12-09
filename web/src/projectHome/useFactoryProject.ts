@@ -7,6 +7,7 @@ import {
   factoryKeys,
   getFactorySettings,
   listSharedFactoryProjects,
+  type FactoryStage,
 } from "@/lib/factoryApi";
 import { useSearchParams } from "@/lib/routing";
 import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
@@ -68,6 +69,10 @@ export async function readFactorySettings(projectId: string) {
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   canEdit: boolean;
+  /** Beta availability from the existing Factory settings read. */
+  betaAvailable?: boolean;
+  /** Initial stage from the same gated settings read as projectId. */
+  initialStage?: FactoryStage;
   /** The caller's level on the project, as its Factory settings report it, once read. */
   permissionLevel: number | null;
   canCreateSession: boolean;
@@ -119,6 +124,8 @@ export function useFactoryProject(projectName: string): {
     settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
   return {
     owner: ownProject !== undefined,
+    betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
+    initialStage: featureOn && !denied ? settings.data?.stages.stages[0] : undefined,
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,
     // Session filing resolves personal project names, independently of ticket permissions.
     canCreateSession:

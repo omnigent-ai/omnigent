@@ -302,6 +302,7 @@ jobs:
 
       - name: Upload Claude CLI test report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: claude-containment-${{ github.run_id }}
@@ -383,6 +384,7 @@ jobs:
 
       - name: Upload Seatbelt test report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: seatbelt-containment-${{ github.run_id }}

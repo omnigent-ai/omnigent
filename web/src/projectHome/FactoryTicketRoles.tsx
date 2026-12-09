@@ -8,7 +8,6 @@ import { BotIcon, ChevronRightIcon } from "lucide-react";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import { fetchConversationById } from "@/hooks/useOpenSessionRow";
-import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import {
   factoryKeys,
@@ -19,7 +18,7 @@ import {
   type TicketAsk,
   type TicketLabel,
 } from "@/lib/factoryApi";
-import { Link, useSearchParams } from "@/lib/routing";
+import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { findCachedListRow } from "@/lib/sessionListCache";
 import { getSessionSharePath } from "@/lib/shareLink";
@@ -27,7 +26,6 @@ import { cn } from "@/lib/utils";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
-import { projectTicketChatSearch } from "./projectHomeNavigation";
 
 /** How often an open ticket rereads its role sessions' status. */
 const SESSION_STATUS_REFRESH_MS = 30_000;
@@ -159,16 +157,6 @@ export function ticketRoleCards({
   return cards;
 }
 
-/** The session's chat: beside the ticket on wide screens, the full session on phones. */
-function useChatHref(ticketId: string) {
-  const [search] = useSearchParams();
-  const phone = useIsMobileViewport();
-  return (sessionId: string) =>
-    phone
-      ? getSessionSharePath(encodeURIComponent(sessionId))
-      : projectTicketChatSearch(ticketId, sessionId, search);
-}
-
 /** The session's status as its row reports it; nothing is assumed for one not read. */
 function statusText(
   unavailable: boolean,
@@ -194,13 +182,11 @@ function statusText(
 
 function SessionCard({
   card,
-  ticketId,
   raisedAsk,
   returnFocus,
   onFocusReturned,
 }: {
   card: TicketRoleCard & { sessionId: string };
-  ticketId: string;
   /** The card's session raised the ticket's open question. */
   raisedAsk: boolean;
   /** Its chat just closed, so focus comes back here once. */
@@ -213,7 +199,6 @@ function SessionCard({
     linkRef.current?.focus();
     onFocusReturned?.();
   }, [returnFocus, onFocusReturned]);
-  const chatHref = useChatHref(ticketId);
   const { query, denied } = useTicketSessionRow(card.sessionId);
   const session = query.data;
   const badgeRows = useMemo(() => (session ? [session] : []), [session]);
@@ -227,7 +212,7 @@ function SessionCard({
   return (
     <Link
       ref={linkRef}
-      to={chatHref(card.sessionId)}
+      to={getSessionSharePath(encodeURIComponent(card.sessionId))}
       data-testid="factory-role-card"
       data-chat-session={card.sessionId}
       className={cn(
@@ -344,7 +329,6 @@ export function FactoryTicketRoles({
             {card.sessionId !== null ? (
               <SessionCard
                 card={{ ...card, sessionId: card.sessionId }}
-                ticketId={ticketId}
                 raisedAsk={card.sessionId === askSessionId}
                 returnFocus={card.sessionId === returnFocusSessionId}
                 onFocusReturned={onFocusReturned}

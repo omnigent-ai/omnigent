@@ -1,11 +1,11 @@
 // Rules deep links must survive navigation and provide usable clipboard feedback.
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { Toaster, toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
 import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
-import { LEVEL_READ } from "@/lib/permissionsApi";
+import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { FactoryProjectRules } from "./FactoryProjectRules";
 
 const projectId = "project-rules";
@@ -33,7 +33,7 @@ function Location() {
   return <output data-testid="location">{location.pathname + location.search}</output>;
 }
 
-function renderRules(search: string) {
+function renderRules(search: string, permissionLevel = LEVEL_READ) {
   const client = new QueryClient();
   client.setQueryData([...factoryKeys.identities(projectId), "rules"], {
     pages: [{ data: [], next_cursor: null }],
@@ -44,7 +44,7 @@ function renderRules(search: string) {
       <MemoryRouter initialEntries={[`${projectPath}?tab=rules&${search}`]}>
         <FactoryProjectRules
           projectId={projectId}
-          settings={settings}
+          settings={{ ...settings, permission_level: permissionLevel }}
           active
           owner={false}
           onMandate={() => undefined}
@@ -57,6 +57,74 @@ function renderRules(search: string) {
     </QueryClientProvider>,
   );
 }
+
+it("loads Manager session defaults only in Advanced, keeps owner fields read-only, and reloads conflicts", async () => {
+  let reads = 0;
+  const writes: unknown[] = [];
+  let current = { model: "example-model", effort: "medium" };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.endsWith("/factory/session-defaults")) {
+      return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
+    }
+    if (init?.method === "PATCH") {
+      writes.push(JSON.parse(String(init.body)));
+      if (writes.length === 1) {
+        current = { model: "another-model", effort: "high" };
+        return new Response(JSON.stringify({ current }), { status: 409 });
+      }
+      return new Response(JSON.stringify(current), { status: 403 });
+    }
+    reads++;
+    return new Response(
+      JSON.stringify({
+        host_type: "local",
+        host_id: "owner-host",
+        host_name: "Owner's computer",
+        workspace: "/example",
+        use_worktree: true,
+        base_branch: "main",
+        agent_id: "owner-agent",
+        agent_name: "The owner's agent",
+        ...current,
+        can_edit: ["model", "effort"],
+        unavailable: {},
+      }),
+      { status: 200 },
+    );
+  });
+  renderRules("rules_section=mandate", LEVEL_MANAGE);
+  expect(reads).toBe(0);
+  fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+  const model = await screen.findByRole("textbox", { name: "Default model" });
+  expect(reads).toBe(1);
+  expect(screen.getByText("Owner's computer")).toBeTruthy();
+  expect(screen.getByText("The owner's agent")).toBeTruthy();
+  expect(screen.queryByRole("textbox", { name: "Working directory" })).toBeNull();
+  fireEvent.change(model, { target: { value: "new-model" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Default effort" }), {
+    target: { value: "high" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
+  await screen.findByText(
+    "Session defaults changed. Reload the current values before saving again.",
+  );
+  expect(writes).toEqual([
+    { model: "new-model", effort: "high", expected: { model: "example-model", effort: "medium" } },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
+  await waitFor(() =>
+    expect((screen.getByRole("textbox", { name: "Default model" }) as HTMLInputElement).value).toBe(
+      "another-model",
+    ),
+  );
+  expect(reads).toBe(2);
+  fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
+  await screen.findByText(
+    "Session defaults are read-only. Manager access is required to view or change them.",
+  );
+  expect(screen.queryByRole("button", { name: "Save session defaults" })).toBeNull();
+});
 
 // Old bookmarks and unrelated panel state can break despite correct-looking section links.
 it("opens legacy Project tools links as Advanced and preserves query parameters", () => {

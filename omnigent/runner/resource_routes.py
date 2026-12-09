@@ -1825,6 +1825,7 @@ def register_resource_routes(
             "update_session_pr",
             url=body["url"],
             action=body.get("action", "attach"),
+            reply=body.get("reply"),
             **_server_tracking_fields(body),
         )
 
