@@ -48,7 +48,11 @@ from omnigent.inner.codex_goal_command import (
     GOAL_OBJECTIVE_MAX_CHARS,
     goal_objective_length_error,
 )
-from omnigent.inner.codex_worker import BROKERED_CODEX_AUTH_COMMAND, BROKERED_CODEX_ENV
+from omnigent.inner.codex_worker import (
+    BROKERED_CODEX_AUTH_COMMAND,
+    BROKERED_CODEX_ENV,
+    BROKERED_CODEX_RESPONSES_PATH_ENV,
+)
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     INTERRUPTION_MARKER_TEXT,
@@ -180,6 +184,7 @@ def test_brokered_gateway_removes_inherited_auth_environment(
         disable_native_tools=True,
     )
     assert executor._env[BROKERED_CODEX_ENV] == "1"
+    assert executor._env[BROKERED_CODEX_RESPONSES_PATH_ENV] == "/cyber/v1/responses"
     assert not any(key.startswith("DATABRICKS_") for key in executor._env)
     assert "OPENAI_API_KEY" not in executor._env
     assert "OPENAI_ORG_ID" not in executor._env

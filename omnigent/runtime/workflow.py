@@ -48,7 +48,6 @@ from omnigent.errors import (
 from omnigent.harness_aliases import is_claude_sdk_harness_name
 from omnigent.inner.codex_worker import (
     BROKERED_CODEX_AUTH_COMMAND,
-    BROKERED_CODEX_RESPONSES_PATH_ENV,
     CODEX_GATEWAY_TOKEN_ENV,
 )
 from omnigent.inner.egress.rules import parse_rules
@@ -1757,7 +1756,6 @@ def _bind_codex_gateway_credential(
         )
     binding = reserved_bindings[0] if len(reserved_bindings) == 1 else None
     model_path = parsed.path.rstrip("/") + "/responses"
-    env[BROKERED_CODEX_RESPONSES_PATH_ENV] = model_path
     try:
         rules = parse_rules(sandbox.egress_rules or []) if sandbox is not None else []
     except ValueError as exc:
@@ -1803,7 +1801,10 @@ def _bind_codex_gateway_credential(
             "and the exact POST Responses egress rule",
         )
     if pending_managed_binding:
-        assert sandbox is not None
+        if sandbox is None:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires an active Codex sandbox"
+            )
         proxy = CredentialProxySpec(
             entries=[
                 *(sandbox.credential_proxy.entries if sandbox.credential_proxy else []),
@@ -1815,7 +1816,8 @@ def _bind_codex_gateway_credential(
     env["HARNESS_CODEX_BROKERED_GATEWAY"] = "true"
     env["HARNESS_CODEX_ENABLE_WEB_SEARCH"] = "false"
     env["HARNESS_CODEX_DISABLE_NATIVE_TOOLS"] = "true"
-    assert spec.os_env is not None
+    if spec.os_env is None:
+        raise HarnessConfigurationError("brokered Codex gateway requires an OS environment")
     return replace(spec.os_env, sandbox=sandbox)
 
 

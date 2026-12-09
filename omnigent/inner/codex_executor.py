@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias, cast
+from urllib.parse import urlparse
 
 from packaging.version import InvalidVersion, Version
 
@@ -100,6 +101,7 @@ from .codex_worker import (
     BROKERED_CODEX_ALLOWED_ENV,
     BROKERED_CODEX_AUTH_COMMAND,
     BROKERED_CODEX_ENV,
+    BROKERED_CODEX_RESPONSES_PATH_ENV,
     CodexWorkerLaunch,
     prepare_codex_catalog_probe,
     prepare_codex_worker,
@@ -5156,6 +5158,12 @@ class CodexExecutor(Executor):
                 key: value for key, value in self._env.items() if key in BROKERED_CODEX_ALLOWED_ENV
             }
             self._env[BROKERED_CODEX_ENV] = "1"
+            parsed_base_url = urlparse(base_url_override or "")
+            if not parsed_base_url.path:
+                raise ValueError("brokered Codex requires an exact gateway base URL path")
+            self._env[BROKERED_CODEX_RESPONSES_PATH_ENV] = (
+                parsed_base_url.path.rstrip("/") + "/responses"
+            )
         # Retry policy → OpenAI SDK env vars (Codex uses the OpenAI
         # SDK internally). Speculative — empirical audit pending.
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()

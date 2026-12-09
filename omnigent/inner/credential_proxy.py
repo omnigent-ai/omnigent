@@ -62,6 +62,8 @@ _BROKER_SOURCE_TIMEOUT_SECONDS = 5
 _MAX_BROKER_TOKEN_BYTES = 65536
 _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
     {
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
         "ARM_CLIENT_ID",
         "ARM_CLIENT_SECRET",
         "ARM_ENVIRONMENT",
@@ -77,6 +79,7 @@ _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
         "DATABRICKS_CONFIG_FILE",
         "DATABRICKS_CONFIG_PROFILE",
         "DATABRICKS_DISCOVERY_URL",
+        "DATABRICKS_DEBUG_HEADERS",
         "DATABRICKS_GOOGLE_SERVICE_ACCOUNT",
         "DATABRICKS_HOST",
         "DATABRICKS_METADATA_SERVICE_URL",
@@ -90,6 +93,7 @@ _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
         "DATABRICKS_USERNAME",
         "DATABRICKS_WORKSPACE_ID",
         "GOOGLE_CREDENTIALS",
+        "SYSTEM_ACCESSTOKEN",
     }
 )
 
@@ -205,6 +209,7 @@ class CredentialRewriteRule:
             try:
                 return self.secret_provider()
             except CredentialSourceUnavailable:
+                # The egress proxy keeps this detail out of worker responses.
                 raise
             except Exception as error:
                 raise CredentialSourceUnavailable("Credential source unavailable") from error
@@ -318,6 +323,8 @@ def prepare_credential_proxy_runtime(
                     "credential_proxy databricks_profile source requires profile and "
                     "workspace_host"
                 )
+            # The SDK reads process-global environment variables, not the
+            # source-specific parent environment used by other proxy types.
             ambient_overrides = sorted(
                 name
                 for name in _DATABRICKS_AMBIENT_AUTH_ENV

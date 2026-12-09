@@ -472,6 +472,12 @@ def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> N
     spec.os_env.sandbox = decode_sandbox_spec(serialized_policy["sandbox"])
     sandbox = spec.os_env.sandbox
     assert sandbox is not None
+    auth["workspace_host"] = "https://other-workspace.example.com"
+    _write_config(config_home, provider_config)
+    with pytest.raises(HarnessConfigurationError, match="conflicts with the configured"):
+        _build_codex_spawn_env(spec)
+    auth["workspace_host"] = "https://workspace.example.com"
+    _write_config(config_home, provider_config)
     resumed_env = _build_codex_spawn_env(spec)
     assert resumed_env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] == BROKERED_CODEX_AUTH_COMMAND
     assert len(sandbox.credential_proxy.entries) == 1

@@ -783,7 +783,11 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
                 f"{prefix}.auth.workspace_host must be an HTTPS workspace origin.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        assert isinstance(workspace_host, str)
+        if not isinstance(workspace_host, str):
+            raise OmnigentError(
+                f"{prefix}.auth.workspace_host must be an HTTPS workspace origin.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         if (
             not isinstance(profile, str)
             or not profile.strip()

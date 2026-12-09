@@ -940,12 +940,10 @@ the synthetic placeholder command; other uses fail authentication closed.
           refresh_interval_seconds: 300
 ```
 
-Before a release includes gateway broker support, the minimum runner build is
-[8ee1f8558f](https://github.com/omnigent-ai/omnigent/commit/8ee1f8558fc8f5e86244e8ac9bbcb1189eb6e375)
-or a later build containing that implementation. Upgrade every runner that can
-launch the profile before enabling it. Older runners reject the structured
-`auth` block. Verify a real turn and a resumed turn on the upgraded runner
-before rollout.
+Upgrade every runner that can launch the profile to a release containing
+structured Databricks gateway authentication before enabling it. Older runners
+reject the structured `auth` block. Verify a real turn and a resumed turn on
+the upgraded runner before rollout.
 
 The locked profile uses the brokered placeholder command before Codex starts.
 
