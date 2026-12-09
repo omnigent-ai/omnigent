@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 
@@ -42,9 +43,10 @@ class FakePage:
 
 
 class FakeContext:
-    def __init__(self, pages, error=None):
+    def __init__(self, pages, error=None, close_error=None):
         self.pages = pages
         self.error = error
+        self.close_error = close_error
         self.tracing = FakeTracing()
 
     def on(self, event, callback):
@@ -57,16 +59,18 @@ class FakeContext:
 
     def close(self, **kwargs):
         log("context.close")
+        if self.close_error:
+            raise RuntimeError(self.close_error)
 
 
 class FakeBrowser:
-    # Errors the next context's unroutes raise, by target name.
+    # Errors the next context raises: its unroutes', by target name, and its close's.
     errors = {}
 
     def new_context(self, **kwargs):
         errors, self.errors = self.errors, {}
         pages = [FakePage("first", errors.get("first")), FakePage("second")]
-        return FakeContext(pages, errors.get("context"))
+        return FakeContext(pages, errors.get("context"), errors.get("close"))
 
 
 @pytest.fixture(scope="session")
@@ -88,13 +92,18 @@ def test_closed_by_the_test(context):
     log("body")
 
 
-def test_unroutes_the_rest_when_a_page_fails(browser, new_context):
-    browser.errors = {"first": "first page is gone"}
-    new_context()
-
-
-def test_reports_the_first_unroute_error(browser, new_context):
-    browser.errors = {"first": "first page is gone", "context": "context is gone"}
+@pytest.mark.parametrize(
+    "errors",
+    [
+        {"first": "first page is gone"},
+        {"first": "first page is gone", "context": "context is gone"},
+        {"first": "first page is gone", "close": "close failed"},
+        {"close": "close failed"},
+    ],
+    ids=["page", "page-and-context", "page-and-close", "close"],
+)
+def test_a_cleanup_step_fails(browser, new_context, errors):
+    browser.errors = errors
     new_context()
 
 
@@ -122,22 +131,34 @@ def test_contexts_unroute_before_they_close(
     pytester.makeconftest('pytest_plugins = ["tests.e2e_ui.conftest"]\n')
     pytester.makepyfile(_JOURNEYS)
 
+    junit = pytester.path / "junit.xml"
+
     result = pytester.runpytest_subprocess(
-        "-q", "-p", "no:cacheprovider", "-p", "pytest_playwright.pytest_playwright"
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "pytest_playwright.pytest_playwright",
+        f"--junitxml={junit}",
     )
 
-    # An unroute error surfaces in its own test's teardown, after every target
+    # A cleanup error surfaces in its own test's teardown, after every target
     # was unrouted and the context still closed; only the first error is raised.
-    result.assert_outcomes(passed=5, errors=2)
-    result.stdout.fnmatch_lines(
-        [
-            "*ERROR at teardown of test_unroutes_the_rest_when_a_page_fails*",
-            "*RuntimeError: first page is gone",
-            "*ERROR at teardown of test_reports_the_first_unroute_error*",
-            "*RuntimeError: first page is gone",
-        ]
-    )
-    result.stdout.no_fnmatch_line("*RuntimeError: context is gone*")
+    result.assert_outcomes(passed=7, errors=4)
+    page_error = 'failed on teardown with "RuntimeError: first page is gone"'
+    teardown_errors = {
+        case.get("name"): error.get("message")
+        for case in ElementTree.parse(junit).iter("testcase")
+        for error in case.iter("error")
+    }
+    assert teardown_errors == {
+        "test_a_cleanup_step_fails[chromium-page]": page_error,
+        "test_a_cleanup_step_fails[chromium-page-and-context]": page_error,
+        "test_a_cleanup_step_fails[chromium-page-and-close]": page_error,
+        "test_a_cleanup_step_fails[chromium-close]": (
+            'failed on teardown with "RuntimeError: close failed"'
+        ),
+    }
     calls: dict[str, list[str]] = {}
     for line in log.read_text().splitlines():
         nodeid, entry = line.split("|", 1)
@@ -145,7 +166,9 @@ def test_contexts_unroute_before_they_close(
     assert calls == {
         "test_closed_at_teardown[chromium]": ["body", *_UNROUTE, *_PLAYWRIGHT_CLOSE],
         "test_closed_by_the_test[chromium]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE, "body"],
-        "test_unroutes_the_rest_when_a_page_fails[chromium]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE],
-        "test_reports_the_first_unroute_error[chromium]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE],
+        **{
+            f"test_a_cleanup_step_fails[chromium-{case}]": [*_UNROUTE, *_PLAYWRIGHT_CLOSE]
+            for case in ("page", "page-and-context", "page-and-close", "close")
+        },
         "test_a_context_the_test_opens_itself_is_left_alone[chromium]": ["context.close"],
     }

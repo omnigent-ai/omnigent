@@ -224,9 +224,11 @@ def _run_journeys(
 
 
 def _outcomes(result: pytest.RunResult) -> dict[str, int]:
-    """Return the passed, failed and rerun counts from the run's summary line."""
+    """Return the passed, failed, error and rerun counts from the run's summary line."""
     outcomes = result.parseoutcomes()
-    return {key: outcomes[key] for key in ("passed", "failed", "rerun") if key in outcomes}
+    return {
+        key: outcomes[key] for key in ("passed", "failed", "errors", "rerun") if key in outcomes
+    }
 
 
 def test_retried_tests_record_only_on_their_retries(
@@ -260,8 +262,8 @@ def test_setup_and_teardown_failures_are_retried_and_restore_the_options(
 
     result.stdout.fnmatch_lines(["*RuntimeError: setup fails on the first attempt*"])
     result.stdout.fnmatch_lines(["*RuntimeError: teardown fails on the first attempt*"])
-    assert _outcomes(result)["rerun"] == 2
-    assert "failed" not in _outcomes(result)
+    # The first attempt that fails in teardown passed its call, so it counts too.
+    assert _outcomes(result) == {"passed": 4, "rerun": 2}
     # Each failing first attempt ran without recording and still ended with the
     # configured options, which its retry and the later test start from.
     assert attempts == {
