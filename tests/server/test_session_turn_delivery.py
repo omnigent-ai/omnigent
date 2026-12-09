@@ -797,7 +797,8 @@ async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visib
         if automatic:
             assert conversations.get_item(session.id, "c" * 32) is None
             [note] = left
-            assert automatic_kind(note) == "catch_up"
+            assert automatic_kind(note) is None
+            assert conversations.get_automatic_expiry(session.id) == note.id
             assert "about 1 automatic update " in note.data.model_dump()["content"][0]["text"]
             assert (
                 parse_automatic_expiry(conversations.get_automatic_expiry(session.id)).count == 0

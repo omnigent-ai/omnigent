@@ -86,7 +86,6 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
-CATCH_UP = "catch_up"
 
 
 def catch_up_message(*, since: int, count: int, now: float, on_board: bool) -> str:
@@ -1547,7 +1546,6 @@ class ManagedStartupInputs:
                         user_id=user_id,
                         headers=Headers(),
                         first=False,
-                        automatic=CATCH_UP,
                         delivery_claim=DeliveryClaim(
                             session_id, EXPIRED_AUTOMATIC_LABEL, raw, input_id
                         ),

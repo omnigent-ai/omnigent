@@ -173,7 +173,6 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
     from sqlalchemy.orm import Session
 
     from omnigent.server.host_registry import HostRegistry
-    from omnigent.server.startup_inputs import automatic_kind
     from omnigent.stores.automatic_updates import ExpiredAutomatic, parse_automatic_expiry
 
     wide_ledger = ExpiredAutomatic(s=2**63 - 1, c=2**63 - 1, t="f" * 32, a=2**63 - 1, p="f" * 32)
@@ -260,7 +259,7 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
         )
         await service._catch_up(app, session.id)
         pending = store.list_pending_inputs(session.id)
-        [note] = [item for item in pending if automatic_kind(item) == "catch_up"]
+        [note] = [item for item in pending if item.id == store.get_automatic_expiry(session.id)]
         text = note.data.model_dump()["content"][0]["text"]
         assert "3 automatic updates" in text
         assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(first.created_at)) in text
@@ -298,7 +297,7 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
         [later] = [
             item
             for item in store.list_pending_inputs(session.id)
-            if automatic_kind(item) == "catch_up" and item.status != "failed"
+            if item.id == store.get_automatic_expiry(session.id) and item.status != "failed"
         ]
         assert later.id != note.id
         assert store.get_automatic_expiry(session.id) == later.id
@@ -310,6 +309,43 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
         assert {item.id for item in authored} < {
             item.id for item in store.list_pending_inputs(session.id)
         }
+    finally:
+        await service.shutdown()
+
+
+async def test_catch_up_survives_legacy_reader_refusal(db_uri: str) -> None:
+    """Guard a mixed-version refusal that can erase a note after its count was reset."""
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.stores.automatic_updates import parse_automatic_expiry, record_expired_automatic
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    service = ManagedStartupInputs(store, HostRegistry())
+    app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    record_expired_automatic(store, session.id, trigger=uuid4().hex, since=session.created_at)
+    try:
+        await service._housekeeping(app, session.id)
+        [note] = store.list_pending_inputs(session.id)
+        assert store.get_automatic_expiry(session.id) == note.id
+        app.state.feature_flags = resolve_feature_flags({})
+        assert store.transition_pending_input(
+            session.id,
+            note.id,
+            expected="in_progress",
+            status=None if automatic_kind(note) else "failed",
+        )
+        queued, failed = await service.snapshot(session.id)
+        assert queued == []
+        assert [entry["pending_id"] for entry in failed] == [
+            pending_inputs.make_pending_id(session.id, note.id)
+        ]
+        assert store.get_item(session.id, note.id).status == "failed"
+        assert not await service._expire_automatic(app, session.id, note)
+        assert store.get_automatic_expiry(session.id) == note.id
+        assert parse_automatic_expiry(store.get_automatic_expiry(session.id)).count == 0
     finally:
         await service.shutdown()
 
@@ -432,10 +468,7 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
         assert any(entry["content"] == human.data.model_dump()["content"] for entry in queued)
         if fault == "full_queue":
             assert store.get_automatic_expiry(session.id) == original_count
-            assert not any(
-                automatic_kind(item, session.id) == "catch_up"
-                for item in store.list_pending_inputs(session.id)
-            )
+            assert all(item.data == human.data for item in store.list_pending_inputs(session.id))
         if fault == "refused_note":
             assert len(failed) == 1
             assert len(queued) == 2

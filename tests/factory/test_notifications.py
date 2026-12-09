@@ -2603,7 +2603,8 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
             )
             return
         [note] = board.conversations.list_pending_inputs(lead)
-        assert automatic_kind(note) == "catch_up"
+        assert automatic_kind(note) is None
+        assert board.conversations.get_automatic_expiry(lead) == note.id
         text = note.data.model_dump()["content"][0]["text"]
         count = 2 if mode in ("saved", "unsaved") else 1
         assert f"about {count} automatic update" in text
