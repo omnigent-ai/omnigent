@@ -71,6 +71,20 @@ def _scope(
         (_scope("/v1/sessions"), "interactive_read"),
         (_scope("/v1/sessions/updates", kind="websocket"), "interactive_read"),
         (_scope("/v1/sessions", query=b"limit=20&search_query=hello"), "background"),
+        (_scope("/v1/sessions", query=b"search%5fquery=hello"), "background"),
+        (_scope("/v1/sessions", query=b"unrelated=search_query=hello"), "interactive_read"),
+        (_scope("/v1/sessions", query=b"search_query="), "interactive_read"),
+        (_scope("/v1/sessions", query=b"search_query=a&search_query="), "interactive_read"),
+        (
+            _scope("/v1/sessions/s1/hooks/permission-request", method="POST", user_agent=SDK),
+            "control",
+        ),
+        (_scope("/v1/sessions/s1/policies/evaluate", method="POST", user_agent=None), "control"),
+        (_scope("/v1/sessions/s1/elicitations/e1", method="POST"), "control"),
+        (
+            _scope("/v1/runners/r1/token", method="POST", user_agent="python-httpx/0.28.1"),
+            "control",
+        ),
         (_scope("/v1/sessions/s1/child_sessions"), "background"),
         (_scope("/v1/sessions/s1", user_agent=SDK), "automated"),
         (_scope("/v1/sessions/s1", user_agent="curl/8.5.0"), "automated"),
@@ -130,7 +144,7 @@ class _Clock:
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     fake = _Clock()
-    monkeypatch.setattr(traffic_shed.time, "monotonic", fake)
+    monkeypatch.setattr(traffic_shed, "_monotonic", fake)
     return fake
 
 
@@ -161,6 +175,33 @@ def test_override_file_adds_classes_and_is_checked_at_most_once_a_second(
     override.unlink()
     clock.now += 1.0
     assert source().classes == {"background"}
+
+
+def test_unreadable_override_revision_is_retried(
+    tmp_path: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    override = tmp_path / "shed"
+    _write(override, "automated\n", 1_000)
+    source = traffic_shed_from_config({"traffic_shed": {"override_file": str(override)}})
+    assert callable(source)
+    assert source().classes == {"automated"}
+
+    # The operator empties the file while it is briefly unreadable.
+    _write(override, "", 2_000)
+    original = Path.read_text
+    unreadable = {"on": True}
+
+    def flaky_read(path: Path, *args: object, **kwargs: object) -> str:
+        if unreadable["on"]:
+            raise PermissionError("busy")
+        return original(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", flaky_read)
+    clock.now += 1.0
+    assert source().classes == {"automated"}  # keeps the last good policy
+    unreadable["on"] = False
+    clock.now += 1.0
+    assert source().classes == frozenset()  # retried without another mtime change
 
 
 def test_override_file_is_not_reread_while_unchanged(
