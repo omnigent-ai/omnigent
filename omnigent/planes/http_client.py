@@ -227,7 +227,7 @@ class HttpRoleSessions(_HttpPlaneClient):
         path = DELEGATED_ROLE_SESSION_PATH if delegated else ROLE_SESSION_PATH
         try:
             async with asyncio.timeout(self._timeout):
-                for attempt in range(1 if request.automatic else 2):
+                for attempt in range(2):
                     dispatched = False
                     try:
                         if delegated:
@@ -257,13 +257,13 @@ class HttpRoleSessions(_HttpPlaneClient):
                         )
                     except httpx.RequestError:
                         recovering = recovering or dispatched
-                        if attempt == 0:
+                        if attempt == 0 and not request.automatic:
                             continue
                         break
                     except OmnigentError as exc:
                         if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                             raise
-                        if attempt == 0:
+                        if attempt == 0 and not request.automatic:
                             continue
                         break
                     if (
@@ -328,7 +328,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                         except ValueError:
                             break
                         return reply
-                    if response.status_code == 503 and attempt == 0:
+                    if response.status_code == 503 and attempt == 0 and not request.automatic:
                         recovering = True
                         continue
                     if response.status_code in (404, 405) and response.headers.get(

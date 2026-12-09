@@ -1946,7 +1946,16 @@ async def test_http_role_create_preserves_revoked_account_authority(
 
 
 @pytest.mark.parametrize(
-    "routing", ["keyed", "unkeyed", "changed", "public-keyed", "public-unkeyed", "public-template"]
+    "routing",
+    [
+        "keyed",
+        "unkeyed",
+        "changed",
+        "automatic-unkeyed",
+        "public-keyed",
+        "public-unkeyed",
+        "public-template",
+    ],
 )
 async def test_http_role_create_routes_to_the_saved_host(
     client_for: Any, db_uri: str, routing: str, monkeypatch: pytest.MonkeyPatch
@@ -2029,8 +2038,10 @@ async def test_http_role_create_routes_to_the_saved_host(
                     del request.headers[OMNIGENT_SLICE_KEY_HEADER]
                     target = apps[0]
                 else:
-                    on_host = key is None if routing == "unkeyed" else key == host_id
+                    on_host = key is None if routing.endswith("unkeyed") else key == host_id
                     target = apps[1] if on_host else apps[0]
+                if routing == "automatic-unkeyed" and len(keys) == 2:
+                    return httpx.Response(503, json={"code": "retry"}, request=request)
                 return await httpx.ASGITransport(app=target).handle_async_request(request)
 
         body = RoleSessionRequest(
@@ -2041,7 +2052,12 @@ async def test_http_role_create_routes_to_the_saved_host(
             user_id=ALICE,
             title="Role",
             fields={"agent_id": IDENTITY_AGENT_ID, "host_id": host_id, "workspace": "/work/repo"},
+            automatic=routing == "automatic-unkeyed",
         )
+        if body.automatic:
+            right._transport.app.state.factory.settings.set_role_auto_start(
+                project_id, identity_id, actor_user_id=ALICE, allowed=True
+            )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=apps[0]), base_url="http://plane"
         ) as raw:
@@ -2057,14 +2073,20 @@ async def test_http_role_create_routes_to_the_saved_host(
         assert refusal.json()["code"] == ErrorCode.WRONG_REPLICA
         assert refusal.json()["slice_key"] is None
         async with HttpRoleSessions(token="role-test-token", transport=RoutedPlane()) as plane:
+            if body.automatic:
+                with pytest.raises(OmnigentError) as failed:
+                    await plane.create(body)
+                assert failed.value.code == ErrorCode.RUNNER_UNAVAILABLE
             reply = await plane.create(body)
         assert reply.session_id and not reply.joined
+        assert len(SqlAlchemyConversationStore(db_uri).list_conversations().data) == 1
         assert (
             keys
             == {
                 "keyed": [host_id],
                 "unkeyed": [host_id, None],
                 "changed": [host_id, host_id],
+                "automatic-unkeyed": [host_id, None, host_id, None],
             }[routing]
         )
 
