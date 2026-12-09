@@ -8180,10 +8180,14 @@ describe("Pinned final result", () => {
         predicate: (query) => query.state.status === "error",
       })!.state.errorUpdatedAt + 1000;
     const realNow = Date.now.bind(Date);
+    const timers = vi.spyOn(globalThis, "setTimeout");
     // Model one timer wake-up two milliseconds before the wall-clock deadline.
     vi.spyOn(Date, "now")
       .mockImplementation(realNow)
       .mockReturnValueOnce(retryAt - 2);
+    await waitFor(() => expect(timers).toHaveBeenCalledWith(expect.any(Function), 5), {
+      timeout: 2500,
+    });
     await waitFor(() => expect(retry).toBeEnabled(), { timeout: 2500 });
   });
 
