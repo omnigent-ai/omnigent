@@ -61,9 +61,12 @@ Only the CLI has the untrimmed list, so the loader reports both values alongside
 keeps, and `POST /v1/imports` gains optional `source_end` and `source_digest` fields. A request
 without them gets no labels, like an import made before this change (section 6).
 
-When the fields are present, the create writes its items and the three labels in one conversation
-store transaction, so an import either has its cursor or has no items. Ownership is granted
-afterwards, as today; it lives in another store. The response echoes `source_end`, which tells the
+When the fields are present, the conversation row, its items and its labels, the three cursor
+labels included, are written in one transaction in the conversation database. That is a new store
+operation: today `_persist_import` makes separate `create_conversation`, `append` and `set_labels`
+calls. So an import either has its cursor or has no items. Ownership is granted afterwards in the
+Omnigent database, which can be a separate one. If that fails, `_persist_import` deletes the
+conversation, as it does today. The response echoes `source_end`, which tells the
 CLI the cursor was stored. In a mixed fleet an older server ignores the fields, and its response
 has no `source_end`.
 
@@ -78,6 +81,12 @@ inherited from a parent session, or reads a rewritten transcript changes the pre
 no longer matches. A loader change that alters item shapes has the same effect. Those imports are
 reported as rewritten and need `--force`. If that proves common, the digest can cover source record
 ids instead of item JSON.
+
+The digest needs each loader to turn the same records into the same items. Loading twice must give
+the same list, and loading after the source grows must leave the earlier items unchanged, even when
+a record completes later: a tool result that arrives after its call, or a last line still being
+written. Section 8 adds loader tests for this. A loader that can't promise it doesn't offer
+`--update`.
 
 ### 4.2 Append endpoint
 
@@ -106,6 +115,12 @@ operation in one database transaction:
 Any failure rolls back the items and the labels together. `_serialize_source_import` still avoids
 duplicate work within one process, but correctness doesn't depend on it.
 
+The append's own refusals use Omnigent's error body, `{"error": {"code": ...}}`, while a route a
+server doesn't have answers with the framework's bare `{"detail": "Not Found"}`. A 404 with the
+error body means the import is gone or isn't the caller's, without saying which, as access checks
+do today. A bare 404 means the request reached a server without the route, for example an older
+replica in a mixed fleet.
+
 ### 4.3 State read
 
 `GET /v1/imports/state?source=&external_session_id=` finds the import by its derived id and checks
@@ -124,7 +139,8 @@ keeps its current 409 contract.
 
 `omnigent import --harness <h> --session <id> --update`:
 
-1. loads the untrimmed item list, whatever `--full-history` says, since it sends only new items;
+1. loads the untrimmed item list, since it sends only new items. For Claude that is what the
+   proposed `--full-history` option returns (#16853);
 2. reads the state. With `session_id: null`, it imports the session normally;
 3. compares the digest of its own `items[0:source_end]` with the stored one, and stops if they
    differ;
@@ -138,13 +154,19 @@ keeps its current 409 contract.
    - "Already up to date";
    - "Changed in Omnigent since the import; not updated";
    - "Rewritten since the import; use --force to import it again";
-   - "This server can't update imports" (a 404 on the state read).
+   - "Not updated: the import is gone or isn't yours" (an append 404 with the error body);
+   - "This server can't update imports" (a bare 404 on the state read or the append; in a mixed
+     fleet this can pass once every replica has the route).
 
 Further rules:
 - `--update` can't be combined with `--force`.
 - With `--last`, each session is updated independently, and the batch summary gains an "Updated"
   count.
 - A session that was never imported is imported normally, with the new labels.
+- The create can still answer 409 when the state read found nothing: `_find_existing_session` also
+  matches a native run of the same session, which the state read leaves out. After that conflict
+  the CLI reads the state once more. A second `session_id: null` ends with "Already in Omnigent;
+  use --force to import it again", with no further retries.
 - After a 409 `stale`, the CLI reloads and retries once.
 - After a lost response, the CLI doesn't resend blindly. It reads the state and continues from the
   stored `source_end`. If that is already its own end and the digests match, the lost request
@@ -162,8 +184,8 @@ session from its last compaction and prints a note. With the append endpoint, it
 3. after a 413, halve that part and retry it;
 4. move on only after the server confirms a part, taking `source_end` from its response, so a retry
    resumes where the server is rather than where the CLI thought it was;
-5. stop sending parts when a response has no `source_end`, or an append answers 404: an older
-   server in a mixed fleet took the request. The CLI then reports the session as partly imported.
+5. stop sending parts when a response has no `source_end`, or an append answers a bare 404: an
+   older server in a mixed fleet took the request. The CLI then reports the session as partly imported.
 
 If a single item is still too large on its own:
 - before anything is committed, the CLI falls back to today's behavior: the import from the last
@@ -214,10 +236,18 @@ This is worth doing only where such caps are common, so it can ship separately.
   - the state read for no import, an import without labels, and a labeled import;
   - a compaction first in an appended batch;
   - `--force` and plain 409 unchanged.
+- **Loaders** (`tests/test_session_import.py`), for each harness that offers `--update`:
+  - loading twice gives the same items;
+  - after the source grows, the earlier items are unchanged, including a tool call whose result
+    arrives later and a last line still being written.
 - **CLI** (`tests/cli/test_import.py`):
   - up to date, without calling the append endpoint;
   - N new items;
   - a lost append response whose state read shows the append committed;
+  - a native run of the session: no import, a create conflict, then no import again ends with
+    "Already in Omnigent";
+  - a mixed fleet: the state read on a new server, then a bare 404 on the append;
+  - an append 404 with the error body;
   - a trimmed import, then an update: the slice uses untrimmed positions;
   - a rewritten prefix, such as a switched branch or newly found inherited history;
   - diverged;
