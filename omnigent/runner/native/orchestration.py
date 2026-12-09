@@ -9763,6 +9763,7 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
         apply_claude_launch_mcp_policy,
+        apply_claude_launch_shell_settings,
         augment_claude_args,
         claude_terminal_relay_env,
         ensure_claude_workspace_trusted,
@@ -10634,6 +10635,19 @@ async def _auto_create_claude_terminal(
         wrapped_command = env_wrapper_command(
             env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
         )
+        shell_launch_env = (
+            launch_env
+            if launch_env_resolved
+            and (agent_os_env is None or agent_os_env.type == "caller_process")
+            else None
+        )
+        if shell_launch_env is not None:
+            apply_claude_launch_shell_settings(
+                bridge_dir,
+                env=shell_launch_env,
+                cwd=launch_cwd,
+                claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
+            )
         apply_claude_launch_mcp_policy(
             bridge_dir,
             cwd=launch_cwd,
@@ -10700,6 +10714,7 @@ async def _auto_create_claude_terminal(
             args_start=settings_start,
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
             selected_command=launch_command,
+            shell_launch_env=shell_launch_env,
         )
 
     timings.mark("prepare_terminal")
