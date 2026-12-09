@@ -1760,6 +1760,26 @@ describe("Project ticket board", () => {
     },
   );
 
+  it("focuses the comment box when opened to comment, then drops the request", async () => {
+    renderBoard(
+      <>
+        <ProjectTicketPanel
+          projectName="Shipping"
+          ticketId="ticket"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+        />
+        <LocationProbe />
+      </>,
+      "/?ticket=ticket&compose=1",
+    );
+    const box = await screen.findByLabelText("Add a comment");
+    await waitFor(() => expect(box).toHaveFocus());
+    expect(screen.getByRole("status", { name: "Current location" })).toHaveTextContent(
+      /^\?ticket=ticket$/,
+    );
+  });
+
   it("adds a link or pull request from Attachments without a comment", async () => {
     vi.mocked(api.listTicketEvents).mockResolvedValue({
       data: [],

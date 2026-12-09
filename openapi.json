@@ -27371,6 +27371,7 @@
     },
     "/v1/projects/{project_id}/files/{file_id}/content": {
       "get": {
+        "description": "The file's bytes. A browser opening this address as a page goes to the file in the\napp instead, where its ticket and comments are; `raw=1` keeps the bytes.",
         "operationId": "project_file_content_v1_projects__project_id__files__file_id__content_get",
         "parameters": [
           {
@@ -27389,6 +27390,16 @@
             "schema": {
               "title": "File Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "raw",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Raw",
+              "type": "boolean"
             }
           }
         ],

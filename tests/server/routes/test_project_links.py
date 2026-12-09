@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import urljoin
 
 import httpx
 import pytest
@@ -12,7 +13,7 @@ from omnigent.runner.project_tickets import execute_ticket_tool
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.routes.test_project_file_comments import _agent_session
 from tests.server.routes.test_project_file_comments import multi_user_app as multi_user_app
-from tests.server.routes.test_projects_crud import ALICE, _as_user
+from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
 from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 from tests.server.routes.test_projects_crud import project_agents as project_agents
 
@@ -195,3 +196,46 @@ async def test_an_agent_cant_repoint_a_persons_link_or_a_file(
         headers=_as_user(ALICE),
     )
     assert over_link.status_code == 400
+
+
+async def test_a_browser_opening_a_files_raw_address_lands_on_it_in_the_app(multi_user_client):
+    client = multi_user_client
+    project_id = (
+        await client.post("/v1/projects", json={"name": "Shared"}, headers=_as_user(ALICE))
+    ).json()["id"]
+    saved = (
+        await client.post(
+            f"/v1/projects/{project_id}/files/links", json={"url": DOC}, headers=_as_user(ALICE)
+        )
+    ).json()
+    page = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+    opened = await client.get(saved["url"], headers={**_as_user(ALICE), **page})
+    assert opened.status_code == 303
+    app_page = f"/projects/{project_id}?artifact={saved['id']}"
+    # Relative, so it stays under whatever base path the app is served from.
+    for base in ("", "/proxy/6767"):
+        assert urljoin(
+            f"https://app.example.com{base}{saved['url']}", opened.headers["location"]
+        ) == (f"https://app.example.com{base}{app_page}")
+    # The redirect names only what the address did; the app checks access and shows its
+    # own message, while a non-member's fetch is still refused.
+    stranger = await client.get(saved["url"], headers={**_as_user(BOB), **page})
+    assert (stranger.status_code, stranger.headers["location"]) == (
+        303,
+        opened.headers["location"],
+    )
+    assert (await client.get(saved["url"], headers=_as_user(BOB))).status_code == 404
+    # Downloads, images and the app's own reads keep the bytes.
+    for params, headers in (
+        ({"raw": "1"}, page),
+        ({}, {"Sec-Fetch-Dest": "image", "Sec-Fetch-Mode": "no-cors"}),
+        ({}, {"Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors"}),
+        ({}, {}),
+    ):
+        served = await client.get(
+            saved["url"], params=params, headers={**_as_user(ALICE), **headers}
+        )
+        assert (served.status_code, served.text) == (200, f"{saved['link_url']}\n"), (
+            params,
+            headers,
+        )

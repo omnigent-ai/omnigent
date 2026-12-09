@@ -200,8 +200,9 @@ function clickDownloadLink(href: string, filename: string): void {
  */
 export async function downloadWorkspaceFile(conversationId: string, path: string): Promise<void> {
   const projectFile = parseProjectFileScope(conversationId);
+  // A project file's address opens the app when navigated to; raw keeps it a download.
   const url = projectFile
-    ? `${projectFileApiPath(projectFile)}/content`
+    ? `${projectFileApiPath(projectFile)}/content?raw=1`
     : workspaceFileUrl(conversationId, path, { download: "true" });
   const filename = path.split("/").pop() ?? path;
   if (!isDatabricksWorkspace() && !isIOSShell() && !isAndroidShell()) {

@@ -1,12 +1,24 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { ArrowLeftIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  Maximize2Icon,
+  MessageSquareIcon,
+  Minimize2Icon,
+  TicketIcon,
+  XIcon,
+} from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { ESC_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
-import { getProjectFile, OPEN_PROJECT_FILE_EVENT } from "@/lib/projectTicketsApi";
+import {
+  getProjectFile,
+  getTicket,
+  OPEN_PROJECT_FILE_EVENT,
+  ticketNumberLabel,
+} from "@/lib/projectTicketsApi";
 import {
   parseProjectContentLink,
   projectFileApiPath,
@@ -14,11 +26,11 @@ import {
   type ProjectContentKind,
   type ProjectContentTarget,
 } from "@/lib/projectFileScope";
-import { useLocation, useNavigate, useRebasePath, useSearchParams } from "@/lib/routing";
+import { Link, useLocation, useNavigate, useRebasePath, useSearchParams } from "@/lib/routing";
 import { FileViewer } from "@/shell/FileViewer";
 import { TicketLoadError } from "./TicketControls";
 import { ApiError } from "@/lib/sessionsApi";
-import { projectHomePath } from "./projectHomeNavigation";
+import { projectHomePath, TICKET_COMPOSE_PARAM } from "./projectHomeNavigation";
 
 /** The project home's query parameter naming the project file open in the viewer. */
 export const PROJECT_FILE_PARAM = "artifact";
@@ -40,7 +52,7 @@ interface OpenContent {
 
 /**
  * The app address that opens a project file or ticket attachment in its project; it
- * grants no access by itself. An attachment opens over its ticket when that's known.
+ * grants no access by itself. It opens over its ticket when that's known.
  */
 export function projectFileLink(
   projectId: string,
@@ -53,7 +65,7 @@ export function projectFileLink(
   }: { fullScreen?: boolean; kind?: ProjectContentKind; ticketId?: string | null } = {},
 ): string {
   const search = new URLSearchParams();
-  if (kind === "attachment" && ticketId) search.set("ticket", ticketId);
+  if (ticketId) search.set("ticket", ticketId);
   search.set(CONTENT_PARAM[kind], fileId);
   if (fullScreen) search.set(PROJECT_FILE_FULL_SCREEN_PARAM, "1");
   const path = rebasePath(`${projectHomePath(projectId)}?${search}`);
@@ -156,6 +168,20 @@ export function ProjectFileViewerHost({ projectId }: { projectId: string | null 
     };
   }, [projectId, openContent]);
 
+  const ticketParam = searchParams.get("ticket");
+  // A shared link that lands on a ticket's file opens that ticket beneath it, so the
+  // reader sees where the file belongs. Opening a file from within the app leaves it.
+  const landed = location.key === "default";
+  const openTicket = useCallback(
+    (fileTicketId: string) => {
+      if (!landed || ticketParam) return;
+      const next = new URLSearchParams(location.search);
+      next.set("ticket", fileTicketId);
+      navigate({ search: next.toString(), hash: location.hash }, { replace: true });
+    },
+    [landed, ticketParam, location.search, location.hash, navigate],
+  );
+
   if (!projectId || !openId) return null;
   return (
     <ProjectFileDialog
@@ -166,7 +192,8 @@ export function ProjectFileViewerHost({ projectId }: { projectId: string | null 
       backTo={backTo}
       onBack={back}
       initialFullScreen={openFullScreen}
-      ticketId={searchParams.get("ticket")}
+      ticketId={ticketParam}
+      onFileTicket={openTicket}
     />
   );
 }
@@ -211,6 +238,46 @@ function projectFileBackTarget(state: unknown): OpenContent | null {
     : null;
 }
 
+/** "On T-n: <title>", for a file that belongs to a ticket, with the way to comment there. */
+function ProjectFileTicketBar({ projectId, ticketId }: { projectId: string; ticketId: string }) {
+  const ticket = useQuery({
+    queryKey: ["project-tickets", projectId, ticketId],
+    queryFn: () => getTicket(projectId, ticketId),
+    retry: false,
+    staleTime: 30_000,
+  });
+  const ticketPath = (compose: boolean) => {
+    const search = new URLSearchParams({ ticket: ticketId });
+    if (compose) search.set(TICKET_COMPOSE_PARAM, "1");
+    return `${projectHomePath(projectId)}?${search}`;
+  };
+  // Without the ticket, for example one that was deleted, the file shows on its own.
+  if (!ticket.data) return null;
+  const label = ticket.data.number != null ? `${ticketNumberLabel(ticket.data.number)}: ` : "";
+  return (
+    <div
+      className="flex shrink-0 items-center gap-2 border-b bg-muted/40 px-3 py-1.5 text-sm"
+      data-testid="project-file-ticket-bar"
+    >
+      <TicketIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+      <span className="shrink-0 text-muted-foreground">On</span>{" "}
+      <Link
+        to={ticketPath(false)}
+        className="min-w-0 truncate font-medium text-foreground underline-offset-4 hover:underline"
+      >
+        {label}
+        {ticket.data.title}
+      </Link>
+      <Button asChild variant="outline" size="sm" className="ml-auto shrink-0">
+        <Link to={ticketPath(true)} componentId="project_file.ticket_comment">
+          <MessageSquareIcon aria-hidden />
+          Comment on the ticket
+        </Link>
+      </Button>
+    </div>
+  );
+}
+
 /** "Back to <file>", shown after following a link from one project file to another. */
 function ProjectFileBackBar({
   projectId,
@@ -253,6 +320,7 @@ export function ProjectFileDialog({
   onBack,
   initialFullScreen = false,
   ticketId = null,
+  onFileTicket,
 }: {
   projectId: string;
   fileId: string;
@@ -264,6 +332,8 @@ export function ProjectFileDialog({
   initialFullScreen?: boolean;
   /** The ticket open beneath an attachment, so its link reopens that ticket too. */
   ticketId?: string | null;
+  /** Told the ticket a project file belongs to, once the file is read. */
+  onFileTicket?: (ticketId: string) => void;
 }) {
   const file = useQuery({
     queryKey: projectContentQueryKey(projectId, fileId, kind),
@@ -271,7 +341,12 @@ export function ProjectFileDialog({
     retry: false,
   });
   const rebasePath = useRebasePath();
-  const linkOptions = { kind, ticketId };
+  // A project file names its own ticket; an attachment's comes from the page.
+  const fileTicketId = kind === "file" ? (file.data?.ticket_id ?? null) : ticketId;
+  const linkOptions = { kind, ticketId: fileTicketId ?? ticketId };
+  useEffect(() => {
+    if (kind === "file" && fileTicketId) onFileTicket?.(fileTicketId);
+  }, [kind, fileTicketId, onFileTicket]);
   // The last choice sticks, so someone who likes files big gets them big.
   const [fullScreen, setFullScreen] = useState(
     () => initialFullScreen || readFullScreenPreference(),
@@ -328,6 +403,9 @@ export function ProjectFileDialog({
         </DialogTitle>
         {backTo && onBack ? (
           <ProjectFileBackBar projectId={projectId} content={backTo} onBack={onBack} />
+        ) : null}
+        {fileTicketId ? (
+          <ProjectFileTicketBar projectId={projectId} ticketId={fileTicketId} />
         ) : null}
         {file.data ? (
           <FileViewer

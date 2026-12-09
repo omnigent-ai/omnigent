@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as ProjectTicketsApi from "@/lib/projectTicketsApi";
@@ -12,7 +12,12 @@ const REPORT = "b".repeat(32);
 const APPENDIX = "c".repeat(32);
 const SHOT = "d".repeat(32);
 const TICKET = "e".repeat(32);
-const TITLES: Record<string, string> = { [REPORT]: "Weekly report", [APPENDIX]: "Appendix" };
+const DESIGN = "f".repeat(32);
+const TITLES: Record<string, string> = {
+  [REPORT]: "Weekly report",
+  [APPENDIX]: "Appendix",
+  [DESIGN]: "Rollout design",
+};
 const SHOT_PATH = `/v1/projects/${PROJECT}/ticket-attachments/${SHOT}/content`;
 
 vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
@@ -21,8 +26,15 @@ vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
     const id = path.split("/").pop()!;
     // A ticket attachment has a filename and no title.
     if (path.includes("/ticket-attachments/")) return { id, filename: "shot.png" };
-    return { id, title: TITLES[id], filename: `${TITLES[id]}.md` };
+    // The design doc is kept in Files and belongs to a ticket.
+    const ticket_id = id === DESIGN ? TICKET : null;
+    return { id, title: TITLES[id], filename: `${TITLES[id]}.md`, ticket_id };
   }),
+  getTicket: vi.fn(async (_project: string, id: string) => ({
+    id,
+    number: 1646,
+    title: "Roll out flags safely",
+  })),
 }));
 
 // The viewer itself is out of scope; render a link to the other file so a click can follow it.
@@ -99,6 +111,44 @@ describe("ProjectFileViewerHost", () => {
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.getByTestId("search")).toHaveTextContent(`?ticket=${TICKET}`);
+  });
+
+  it("opens a shared link to a ticket's file over that ticket, with the way to comment", async () => {
+    renderHost(`?artifact=${DESIGN}`);
+    expect(await screen.findByText("Viewing Rollout design.md")).toBeInTheDocument();
+    // An older link without the ticket still lands on it.
+    await waitFor(() =>
+      expect(screen.getByTestId("search")).toHaveTextContent(
+        `?artifact=${DESIGN}&ticket=${TICKET}`,
+      ),
+    );
+    const bar = await screen.findByTestId("project-file-ticket-bar");
+    expect(bar).toHaveTextContent("On T-1646: Roll out flags safely");
+    expect(screen.getByRole("link", { name: "T-1646: Roll out flags safely" })).toHaveAttribute(
+      "href",
+      `/projects/${PROJECT}?ticket=${TICKET}`,
+    );
+    expect(screen.getByRole("link", { name: "Comment on the ticket" })).toHaveAttribute(
+      "href",
+      `/projects/${PROJECT}?ticket=${TICKET}&compose=1`,
+    );
+    // Its copied link carries the ticket.
+    const link = new URL(screen.getByTestId("file-link").textContent!);
+    expect([...link.searchParams]).toEqual([
+      ["ticket", TICKET],
+      ["artifact", DESIGN],
+    ]);
+  });
+
+  it("names a ticket's file's ticket, but leaves the page alone, when opened in the app", async () => {
+    renderHost(
+      "",
+      <TicketMarkdown>{`See [the design](/v1/projects/${PROJECT}/files/${DESIGN}/content).`}</TicketMarkdown>,
+    );
+    fireEvent.click(screen.getByRole("link", { name: "the design" }));
+    expect(await screen.findByTestId("project-file-ticket-bar")).toHaveTextContent("On T-1646");
+    expect(screen.getByTestId("search")).toHaveTextContent(`?artifact=${DESIGN}`);
+    expect(screen.getByTestId("search").textContent).not.toContain("ticket=");
   });
 
   it("opens a copied attachment link straight into the viewer", async () => {

@@ -29,6 +29,8 @@ export function isLegacyOrchestratorLink(search: URLSearchParams): boolean {
 
 /** Query parameter naming the activity position of a ticket's open question to scroll to. */
 export const TICKET_ASK_PARAM = "ask";
+/** Opens a ticket with its comment box focused, e.g. from a file that belongs to it. */
+export const TICKET_COMPOSE_PARAM = "compose";
 
 /** The project home's query parameter selecting a view other than the board. */
 export const PROJECT_TAB_PARAM = "tab";

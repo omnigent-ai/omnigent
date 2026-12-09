@@ -14,9 +14,10 @@ import hashlib
 import json
 from dataclasses import asdict
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, Form, Request, Response, UploadFile
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db.enum_codecs import COMMENT_STATUS
@@ -62,6 +63,21 @@ _INLINE_TYPES = frozenset(
 )
 # Text formats served as plain text so they preview without executing.
 _TEXT_TYPES = frozenset({"text/markdown", "text/csv", "application/json", "text/x-log"})
+
+
+def opened_as_page(request: Request) -> bool:
+    """Whether a browser is opening this address as a page, not fetching it for one."""
+    headers = request.headers
+    return (
+        headers.get("sec-fetch-dest") == "document" and headers.get("sec-fetch-mode") == "navigate"
+    )
+
+
+def project_file_app_path(project_id: str, file_id: str) -> str:
+    """The app page that opens the file, relative to its content address so that a
+    deployment under a base path keeps it. The app checks access and finds its ticket."""
+    query = urlencode({"artifact": file_id})
+    return f"../../../../../projects/{quote(project_id, safe='')}?{query}"
 
 
 def project_file_content_path(project_id: str, file_id: str) -> str:
@@ -785,7 +801,13 @@ def create_project_files_router(
         return _describe(project, await project_file(project, file_id))
 
     @router.get("/{file_id}/content")
-    async def project_file_content(request: Request, project_id: str, file_id: str) -> Response:
+    async def project_file_content(
+        request: Request, project_id: str, file_id: str, raw: bool = False
+    ) -> Response:
+        """The file's bytes. A browser opening this address as a page goes to the file in the
+        app instead, where its ticket and comments are; ``raw=1`` keeps the bytes."""
+        if not raw and opened_as_page(request):
+            return RedirectResponse(project_file_app_path(project_id, file_id), status_code=303)
         project = await require_project(request, project_id)
         stored = await project_file(project, file_id)
         metadata = stored.source_metadata or {}

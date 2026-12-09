@@ -96,7 +96,7 @@ import {
 } from "@/lib/projectTicketsApi";
 import { getCurrentUserId } from "@/lib/identity";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
-import { TICKET_ASK_PARAM, ticketPanelSearch } from "./projectHomeNavigation";
+import { TICKET_ASK_PARAM, TICKET_COMPOSE_PARAM, ticketPanelSearch } from "./projectHomeNavigation";
 import { TicketAgents } from "./TicketAgents";
 import { TicketAskButton } from "./TicketAskButton";
 import {
@@ -645,6 +645,16 @@ function TicketDetails({
       next.set("view", "board");
     replaceSearchParams(next);
   };
+  // "Comment on the ticket" from one of its files lands with the comment box focused.
+  const composeRequested = searchParams.get(TICKET_COMPOSE_PARAM) === "1";
+  const ticketLoaded = query.data !== undefined;
+  useEffect(() => {
+    if (!composeRequested || !ticketLoaded) return;
+    setComposerPrefill((previous) => ({ text: "", nonce: (previous?.nonce ?? 0) + 1 }));
+    const next = new URLSearchParams(searchParams);
+    next.delete(TICKET_COMPOSE_PARAM);
+    replaceSearchParams(next);
+  }, [composeRequested, ticketLoaded, searchParams, replaceSearchParams]);
   const ticket = query.data;
   if (!ticket)
     return (
