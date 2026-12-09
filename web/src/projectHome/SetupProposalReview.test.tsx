@@ -8,7 +8,13 @@ import {
   rejectSetupProposal,
   type SetupProposal,
 } from "@/lib/projectsApi";
-import { mandateHeadings, SetupProposalBanner, setupSummary } from "./SetupProposalReview";
+import {
+  firstPlainLine,
+  mandateChangePreview,
+  SetupProposalBanner,
+  setupSummary,
+  stagesPreview,
+} from "./SetupProposalReview";
 
 const state = vi.hoisted(() => ({
   shared: false,
@@ -251,8 +257,8 @@ describe("the Lead's proposed setup", () => {
     renderBanner();
     const live = await screen.findByTestId("live-setup");
     expect(live).toHaveTextContent("Setting up with the Lead · 3 waiting for you");
-    // The mandate previews as its headings, and as a diff against the current one.
-    expect(live).toHaveTextContent("Goal · Approvals");
+    // The mandate previews as what it adds, and as a diff against the current one.
+    expect(live).toHaveTextContent("+4 −1 lines · Ship it.");
     fireEvent.click(within(live).getByRole("button", { name: "Show changes" }));
     expect(within(live).getByTestId("live-setup-mandate-diff")).toHaveTextContent(
       "You approve merges.",
@@ -398,10 +404,32 @@ describe("the Lead's proposed setup", () => {
     expect(within(dialog).queryByRole("button", { name: "Dismiss" })).toBeNull();
   });
 
-  it("previews a mandate by its headings", () => {
-    expect(mandateHeadings("## Goal\nShip.\n\n### Approvals\nMerges.\nNot # a heading")).toBe(
-      "Goal · Approvals",
+  it("previews each part by what it adds", () => {
+    // The mandate: how many lines change, then the first added rule, without its marks.
+    expect(
+      mandateChangePreview(
+        "## Goal\nShip.",
+        "## Goal\nShip.\n\n## Approvals\n- Merges need your OK.",
+      ),
+    ).toBe("+3 lines · Merges need your OK.");
+    expect(mandateChangePreview("## Goal\nShip.", "## Goal\nShip.")).toBe(
+      "No change to the current mandate",
     );
+    expect(mandateChangePreview("## Goal", "")).toBe("Clears the mandate");
+    // Stages in order, marking the ones the board doesn't have yet.
+    expect(
+      stagesPreview(
+        [
+          { id: "open", name: "Open" },
+          { id: "design", name: "Design" },
+          { id: "done", name: "Done" },
+        ],
+        new Set(["open", "done"]),
+      ),
+    ).toBe("Open → Design (new) → Done");
+    // The description's first line of prose, as plain text.
+    expect(firstPlainLine("\n## Mission\nShip the export.")).toBe("Ship the export.");
+    expect(firstPlainLine("## Mission")).toBe("Mission");
   });
 });
 

@@ -534,7 +534,9 @@ export interface SetupProposal {
   roles: SetupRole[];
   description: string | null;
   mandate: string | null;
-  stages: { stages: { id: string; name: string; is_complete?: boolean }[] } | null;
+  stages: {
+    stages: { id: string; name: string; instructions?: string | null; is_complete?: boolean }[];
+  } | null;
   /** Parts whose current text changed since the Lead proposed them; they can't be applied. */
   stale: ("description" | "mandate" | "stages")[];
   created_at: number;

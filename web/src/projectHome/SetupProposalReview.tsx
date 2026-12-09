@@ -24,7 +24,9 @@ import {
   type SetupProposal,
 } from "@/lib/projectsApi";
 import { cn } from "@/lib/utils";
+import { textLineDiff } from "@/lib/toolEditDiff";
 import { TextLineDiff } from "./TextLineDiff";
+import { useTicketStages } from "./useProjectTickets";
 import { projectRecordKey, useProjectRecord } from "./useProjectAgentSession";
 import { projectIdentitiesKey } from "./useProjectIdentities";
 
@@ -84,14 +86,48 @@ export function setupWaiting(proposal: SetupProposal): number {
   return proposal.roles.length + proposedParts(proposal).length;
 }
 
-/** A mandate's headings, e.g. "Goal · Approvals", as its one-line preview. */
-export function mandateHeadings(mandate: string): string {
-  return mandate
-    .split("\n")
-    .filter((line) => /^#{1,6}\s/.test(line))
-    .map((line) => line.replace(/^#+\s*/, "").trim())
+/** A line of markdown as plain text: no heading, list or quote marks. */
+function plainLine(line: string): string {
+  return line.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/, "").trim();
+}
+
+/** A text's first line of prose, as plain text, e.g. a description's preview; else its first heading. */
+export function firstPlainLine(text: string): string {
+  const lines = text.split("\n").filter((line) => line.trim());
+  const prose = lines.find((line) => !/^\s*#/.test(line)) ?? lines[0] ?? "";
+  return plainLine(prose);
+}
+
+/**
+ * What a proposed mandate changes, for its preview: "+3 lines · Merges need your OK."
+ * Counts the lines it adds and removes against *current*, then the first added rule.
+ */
+export function mandateChangePreview(current: string, proposed: string): string {
+  if (!proposed.trim()) return "Clears the mandate";
+  const lines = textLineDiff(current, proposed);
+  const added = lines.filter((line) => line.kind === "added");
+  const removed = lines.filter((line) => line.kind === "removed").length;
+  const counts = [added.length ? `+${added.length}` : "", removed ? `−${removed}` : ""]
+    .filter(Boolean)
+    .join(" ");
+  const texts = added.map((line) => line.text);
+  // A rule says more than the heading above it.
+  const rule = texts.find((text) => text.trim() && !/^\s*#/.test(text)) ?? texts.find(Boolean);
+  const first = rule === undefined ? "" : plainLine(rule);
+  if (!counts) return "No change to the current mandate";
+  return [`${counts} ${added.length + removed === 1 ? "line" : "lines"}`, first]
     .filter(Boolean)
     .join(" · ");
+}
+
+/** Proposed stage names in order, marking ones the board doesn't have: "Design (new)". */
+export function stagesPreview(
+  proposed: { id: string; name: string }[],
+  currentIds: ReadonlySet<string>,
+): string {
+  return proposed
+    .map((stage) => (currentIds.has(stage.id) ? stage.name : `${stage.name} (new)`))
+    .join(" → ");
 }
 
 /** "3 roles · mandate · stages", what a setup proposal covers. */
@@ -227,6 +263,8 @@ function LiveSetup({
 }) {
   const client = useQueryClient();
   const currentMandate = useProjectRecord(projectId).data?.mandate ?? "";
+  const board = useTicketStages(projectId);
+  const currentStageIds = new Set((board.data?.stages ?? []).map((stage) => stage.id));
   const [shown, setShown] = useState(true);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -403,7 +441,7 @@ function LiveSetup({
             {proposal.mandate !== null &&
               row(
                 { kind: "part", part: "mandate" },
-                mandateHeadings(proposal.mandate) || (proposal.mandate ? "" : "Clears the mandate"),
+                mandateChangePreview(currentMandate, proposal.mandate),
                 <TextLineDiff
                   before={currentMandate}
                   after={proposal.mandate}
@@ -414,17 +452,23 @@ function LiveSetup({
             {proposal.stages !== null &&
               row(
                 { kind: "part", part: "stages" },
-                (proposal.stages.stages ?? []).map((stage) => stage.name).join(" → "),
-                null,
-                "",
+                stagesPreview(proposal.stages.stages ?? [], currentStageIds),
+                <ul className="flex flex-col gap-1 text-muted-foreground">
+                  {(proposal.stages.stages ?? []).map((stage) => (
+                    <li key={stage.id}>
+                      <span className="font-medium text-foreground">{stage.name}</span>
+                      {stage.instructions ? `: ${stage.instructions}` : ""}
+                    </li>
+                  ))}
+                </ul>,
+                "Show stages",
               )}
             {proposal.description !== null &&
               row(
                 { kind: "part", part: "description" },
-                // Plain text, so its markdown headings don't crowd the two-line preview.
-                proposal.description.replace(/^#+\s*/gm, "") || "Clears the description",
-                null,
-                "",
+                firstPlainLine(proposal.description) || "Clears the description",
+                <p className="whitespace-pre-wrap text-muted-foreground">{proposal.description}</p>,
+                "Show all",
               )}
           </ul>
         )
