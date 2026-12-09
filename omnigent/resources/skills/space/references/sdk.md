@@ -77,7 +77,7 @@ export interface OmnigentCollection<T extends JsonValue = JsonValue> {
   readonly name: string;
   get: (id: string, options?: OmnigentCallOptions) => Promise<OmnigentDocument<T> | null>;
   list: (
-    page?: { limit?: number; cursor?: string },
+    page?: { limit?: number; cursor?: string | null },
     options?: OmnigentCallOptions,
   ) => Promise<OmnigentListPage<T>>;
   create: (value: T, options?: OmnigentCreateOptions) => Promise<OmnigentDocument<T>>;
