@@ -7552,6 +7552,9 @@ class _NativeTerminalCheck:
         wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
         if native_coding_agent_for_wrapper_label(wrapper) is not None:
             return True
+        if conv.harness_override:
+            # The resolver answers an override from the row alone, with no store read.
+            return native_coding_agent_for_harness(conv.harness_override) is not None
         key = (wrapper, conv.harness_override, conv.agent_id, conv.sub_agent_name)
         if key != self._key:
             harness = await asyncio.to_thread(_resolve_harness, conv)

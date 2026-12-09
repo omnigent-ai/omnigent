@@ -344,7 +344,8 @@ async def test_native_terminal_check_reuses_a_resolved_answer_until_the_selectio
     assert await check(replace(conv, harness_override="codex-native")) is True
     assert await check(replace(conv, agent_id="0f1e2d3c4b5a69788796a5b4c3d2e1f0")) is False
     assert await check(replace(conv, sub_agent_name="reviewer")) is False
-    assert len(resolved) == 4
+    # An override answers from the row; the agent and sub-agent changes resolve again.
+    assert len(resolved) == 3
 
 
 async def test_native_terminal_check_trusts_the_wrapper_label_without_resolving(
