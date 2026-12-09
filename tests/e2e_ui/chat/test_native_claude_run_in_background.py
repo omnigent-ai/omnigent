@@ -20,11 +20,13 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.polling import poll_until
-from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, open_quick_pick_palette
+from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, run_palette_command
+from tests.e2e_ui.chat.test_turn_setup_credential_failure import hold_for_recording
 from tests.e2e_ui.conftest import configure_mock_llm, native_claude_mock_session_context
 from tests.e2e_ui.messages.test_message_render_parity import _ensure_chat_view, _send
 from tests.e2e_ui.messages.test_native_claude_render_parity import (
     _open_terminal_view,
+    _pane_text,
     _wait_terminal_connected,
 )
 
@@ -56,15 +58,6 @@ def bash_claude_session(
 def _press_ctrl_b(page: Page) -> None:
     page.get_by_placeholder("Send a message…").click()
     page.keyboard.press("Control+b")
-
-
-def _pick_from_palette(page: Page) -> None:
-    open_quick_pick_palette(page)
-    page.keyboard.type("Run in background", delay=40)
-    option = page.get_by_role("dialog").get_by_role("option").first
-    expect(option).to_contain_text("Run in background")
-    page.wait_for_timeout(600)
-    page.keyboard.press("Enter")
 
 
 @pytest.mark.nightly
@@ -108,13 +101,17 @@ def test_running_command_moves_to_background_from_chat(
     poll_until(started.exists, timeout_s=_TURN_TIMEOUT_MS / 1000)
     interrupt = page.get_by_role("button", name="Interrupt")
     expect(interrupt).to_be_visible(timeout=30_000)
-    page.wait_for_timeout(2_500)
-    expect(interrupt).to_be_visible()
+    # Claude Code takes its background key once it offers it under the running command.
+    poll_until(
+        lambda: "to run in background" in _pane_text(base_url, session_id),
+        timeout_s=30,
+    )
+    hold_for_recording(page, 2_000)
 
     if trigger == "ctrl_b":
         _press_ctrl_b(page)
     else:
-        _pick_from_palette(page)
+        run_palette_command(page, "Run in background", "Run in background", closes=True)
 
     # Claude Code detaches the command, the turn ends, and the tally counts the task.
     expect(page.get_by_text("Done. The build keeps running in the background.")).to_be_visible(
@@ -125,4 +122,4 @@ def test_running_command_moves_to_background_from_chat(
     expect(pill).to_have_attribute("aria-label", "1 background task still running", timeout=30_000)
     pill.click()
     expect(page.get_by_test_id("background-task-command").first).to_contain_text("sleep 120")
-    page.wait_for_timeout(3_000)
+    hold_for_recording(page, 3_000)

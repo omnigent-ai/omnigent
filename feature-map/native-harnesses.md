@@ -328,6 +328,10 @@ steps, then have Codex start `python3 -m http.server 8765` in the background:
 the row stays working between turns and while the server runs, and goes idle
 once both end. While the server runs, the composer shows "1 background task"
 with its command, the same list Codex shows for `/ps` in its terminal.
+In a Claude session in Chat, ask for `sleep 120` in the foreground; while the
+turn is busy, press Ctrl+B in the composer, or, with the QuickPick palette
+preview on, run ⌘K "Run in background". The turn ends and the composer lists
+"1 background task" with `sleep 120`.
 Answer an approval in Chat and another from the Inbox: "Needs response" clears
 at once. Block the answer request in the browser's developer tools and answer
 again: the prompt comes back. Claude's own terminal prompts also get a Chat
@@ -708,6 +712,11 @@ Cross-harness journeys:
     `tests/runner/test_session_resources.py::test_background_shell_reports_reach_the_server_as_session_events`
     and
     `tests/server/integration/test_sessions_endpoints.py::test_external_background_work_sets_sidebar_flag_without_status_edge`.
+  - Claude Chat Ctrl+B and ⌘K "Run in background", with the real CLI and a
+    scripted model:
+    `tests/e2e_ui/chat/test_native_claude_run_in_background.py::test_running_command_moves_to_background_from_chat`;
+    the control's routing and outcomes:
+    `tests/server/integration/test_sessions_run_in_background.py`.
   - Claude terminal-only prompt:
     `tests/server/test_session_live_state.py::test_status_edges_set_and_clear_the_parked_reason`.
   - Claude sign-in block:

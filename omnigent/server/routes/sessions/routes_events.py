@@ -2841,6 +2841,10 @@ def register_events_routes(
                 {"type": _RUN_IN_BACKGROUND_TYPE},
             )
             if background_result is None:
+                # Unreachable here may mean live on another replica.
+                await _raise_if_runner_on_another_replica(
+                    conv, request.app.state, conversation_store
+                )
                 raise OmnigentError(
                     "Couldn't reach this session's runner to move its task to the background.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
