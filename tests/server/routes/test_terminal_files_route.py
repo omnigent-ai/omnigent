@@ -601,16 +601,25 @@ async def test_a_file_at_the_cap_crosses_the_real_tunnel_framing_in_about_six_co
         for start in range(0, len(content), 1 << 20):
             yield content[start : start + (1 << 20)]
 
-    tracemalloc.start()
-    try:
-        baseline, _ = tracemalloc.get_traced_memory()
-        tracemalloc.reset_peak()
-        resp = await _post(
-            _app(), body(), headers={**_headers(), "Content-Length": str(len(content))}
+    # App construction compiles code that can resize coverage's cache inside the measured window.
+    app = _app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        request = client.build_request(
+            "POST",
+            FILES,
+            content=body(),
+            headers={**_headers(), "Content-Length": str(len(content))},
         )
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            resp = await client.send(request)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
 
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"path": "/staged/shot.png"}
