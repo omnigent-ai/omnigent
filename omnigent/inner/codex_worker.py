@@ -185,6 +185,8 @@ def prepare_codex_worker(
         ):
             raise ValueError("brokered Codex gateway requires one bearer token binding")
         source = bindings[0].source
+        # The serialized sandbox policy is host-owned transport. Agent-authored
+        # managed sources are rejected before this worker is constructed.
         renewable_source = (
             source.kind in ("file", "unix_socket") and source.refresh_interval_seconds is not None
         ) or source.kind == "databricks_profile"

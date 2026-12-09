@@ -542,6 +542,7 @@ def test_egress_setup_rolls_back_before_return(
     credentials = None
     if failure_stage == "credential":
         worker_env[BROKERED_CODEX_ENV] = "1"
+        worker_env[BROKERED_CODEX_RESPONSES_PATH_ENV] = "/v1/responses"
         credentials = CredentialProxySpec(
             entries=[
                 CredentialProxyEntry(
