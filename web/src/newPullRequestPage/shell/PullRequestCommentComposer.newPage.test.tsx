@@ -9,20 +9,14 @@ import {
   renderHook,
   screen,
   waitFor,
-  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
-import {
-  commentDraftKey,
-  usePullRequestCommentComposer,
-} from "@/newPullRequestPage/hooks/usePullRequests";
-import { commentBoxName, requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
-import { draftOwner } from "@/lib/workspaceDraftOwner";
-import { setStateChainState, stateChainKey } from "@/pullRequestPage/pullRequestStateChain";
+import { usePullRequestCommentComposer } from "@/newPullRequestPage/hooks/usePullRequests";
+import { requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   type PullRequestAttachmentsAvailability,
@@ -30,7 +24,14 @@ import {
 } from "@/pullRequestPage/PullRequestAttachmentsAvailability";
 import { PullRequestImageScope } from "@/pullRequestPage/PullRequestPageImage";
 
-import { PullRequestCommentComposer, PullRequestCommentForm } from "./PullRequestCommentComposer";
+import { draftOwner } from "@/lib/workspaceDraftOwner";
+import { setStateChainState, stateChainKey } from "@/pullRequestPage/pullRequestStateChain";
+
+import {
+  PullRequestAddCommentButton,
+  PullRequestCommentComposer,
+  PullRequestCommentForm,
+} from "./PullRequestCommentComposer";
 
 vi.mock("@/lib/pullRequestRpc", async (importOriginal) =>
   (await import("@/test/pullRequestRpcOverRest")).pullRequestRpcOverRest(await importOriginal()),
@@ -280,121 +281,49 @@ describe("the folded comment box on the new page", () => {
     return { ...view, Wrapper };
   }
 
-  it("leaves Quote reply, ⌘K and Close or reopen to the footer's box, not Activity's", () => {
-    stubFetch();
-    const Wrapper = wrapper();
-    render(
-      <>
-        <section aria-label="Activity">
-          <PullRequestCommentComposer
-            conversationId="conv_1"
-            prUrl={PR_URL}
-            account="@dev"
-            placement="timeline"
-          />
-        </section>
-        <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
-      </>,
-      { wrapper: Wrapper },
-    );
-    const activityBox = screen.getByRole("region", { name: "Activity" });
-    // Only the footer's box offers ⌘K's Add a comment.
-    expect(paletteLabels().filter((label) => label === "Add a comment")).toHaveLength(1);
-    // Quote reply opens the footer's box.
-    act(() => {
-      requestCommentBoxOpen(commentBoxName(commentDraftKey(draftOwner(), "conv_1", PR_URL)));
-    });
-    expect(within(activityBox).queryByRole("textbox", { name: "New PR comment" })).toBeNull();
-    expect(screen.getByRole("textbox", { name: "New PR comment" })).toBeVisible();
-  });
-
-  it("offers ⌘K's Cancel comment for Activity's box while it's open, and it folds that box", () => {
-    stubFetch();
-    render(
-      <>
-        <section aria-label="Activity">
-          <PullRequestCommentComposer
-            conversationId="conv_1"
-            prUrl={PR_URL}
-            account="@dev"
-            placement="timeline"
-          />
-        </section>
-        <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
-      </>,
-      { wrapper: wrapper() },
-    );
-    const activityBox = screen.getByRole("region", { name: "Activity" });
-    fireEvent.click(within(activityBox).getByRole("button", { name: "Add a comment…" }));
-    const textarea = within(activityBox).getByRole("textbox", { name: "New PR comment" });
-    act(() => textarea.focus());
-
-    const rows = Object.values(usePaletteCommandsStore.getState().groups).flatMap(
-      (group) => group.commands,
-    );
-    expect(rows.filter((row) => row.label === "Add a comment")).toHaveLength(1);
-    const cancels = rows.filter((row) => row.label === "Cancel comment");
-    expect(cancels).toHaveLength(1);
-    act(() => cancels[0]!.run());
-    expect(within(activityBox).queryByRole("textbox", { name: "New PR comment" })).toBeNull();
-    expect(within(activityBox).getByRole("button", { name: "Add a comment…" })).toBeVisible();
-  });
-
-  it("holds Activity's box while the footer closes the pull request with this draft", () => {
-    stubFetch();
-    const key = stateChainKey(draftOwner(), PR_URL);
-    onTestFinished(() => setStateChainState(key, { running: null, notice: null }));
-    render(
-      <>
-        <section aria-label="Activity">
-          <PullRequestCommentComposer
-            conversationId="conv_1"
-            prUrl={PR_URL}
-            account="@dev"
-            placement="timeline"
-          />
-        </section>
-        <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
-      </>,
-      { wrapper: wrapper() },
-    );
-    const activityBox = screen.getByRole("region", { name: "Activity" });
-    fireEvent.click(within(activityBox).getByRole("button", { name: "Add a comment…" }));
-    fireEvent.change(within(activityBox).getByRole("textbox", { name: "New PR comment" }), {
-      target: { value: "Closing: superseded" },
-    });
-    act(() => setStateChainState(key, { running: "pull_request_close", notice: null }));
-
-    // Posting it here too would send the comment twice, and the box stays open until it's done.
-    expect(within(activityBox).getByRole("button", { name: "Comment" })).toBeDisabled();
-    expect(within(activityBox).getByRole("button", { name: "Cancel" })).toBeDisabled();
-    expect(
+  describe("Activity's Add a comment", () => {
+    function renderWithButton() {
+      return render(
+        <>
+          <PullRequestAddCommentButton conversationId="conv_1" prUrl={PR_URL} />
+          <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
+        </>,
+        { wrapper: wrapper() },
+      );
+    }
+    const button = () => screen.getByRole("button", { name: "Add a comment" });
+    const paletteAdd = () =>
       Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .filter((row) => row.label === "Cancel comment"),
-    ).toHaveLength(0);
-  });
+        .find((command) => command.label === "Add a comment");
 
-  it("says in Activity's open box why its comment can't be posted", () => {
-    stubFetch();
-    render(
-      <section aria-label="Activity">
-        <PullRequestCommentComposer
-          conversationId="conv_1"
-          prUrl={PR_URL}
-          account="@dev"
-          placement="timeline"
-          writesBlocked
-        />
-      </section>,
-      { wrapper: wrapper() },
-    );
-    const activityBox = screen.getByRole("region", { name: "Activity" });
-    // Folded, it leaves the notice to the footer's box.
-    expect(within(activityBox).queryByTestId("pull-request-comment-writes-notice")).toBeNull();
-    fireEvent.click(within(activityBox).getByRole("button", { name: "Add a comment…" }));
-    expect(within(activityBox).getByTestId("pull-request-comment-writes-notice")).toBeVisible();
-    expect(within(activityBox).getByRole("button", { name: "Comment" })).toBeDisabled();
+    it("runs ⌘K's Add a comment, which opens the pinned box with the caret in it", () => {
+      stubFetch();
+      renderWithButton();
+      const command = paletteAdd()!;
+      const run = vi.spyOn(command, "run");
+      fireEvent.click(button());
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("textbox", { name: "New PR comment" })).toHaveFocus();
+    });
+
+    it("is disabled while the box offers no Add a comment, as during a close", () => {
+      stubFetch();
+      const key = stateChainKey(draftOwner(), PR_URL);
+      onTestFinished(() => setStateChainState(key, { running: null, notice: null }));
+      renderWithButton();
+      expect(button()).toBeEnabled();
+      act(() => setStateChainState(key, { running: "pull_request_close", notice: null }));
+      expect(paletteAdd()).toBeUndefined();
+      expect(button()).toBeDisabled();
+    });
+
+    it("is disabled with no comment box on the page", () => {
+      render(<PullRequestAddCommentButton conversationId="conv_1" prUrl={PR_URL} />, {
+        wrapper: wrapper(),
+      });
+      expect(button()).toBeDisabled();
+    });
   });
 
   it("starts as one row, and opening it puts the caret in the composer", () => {

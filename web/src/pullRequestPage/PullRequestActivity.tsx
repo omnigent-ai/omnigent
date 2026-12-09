@@ -123,8 +123,8 @@ export interface PullRequestActivityProps {
   /** What the page asked Activity to show, for this pull request, reader and pane; settled once it's on screen. */
   revealRequest: ActivityRevealRequest | null;
   onRevealSettled: (id: number) => void;
-  /** A comment box for the timeline, where a new comment will show: first, or last oldest-first. */
-  commentBox?: ReactNode;
+  /** A way to start a comment, where a new one will show: first, or last oldest-first. */
+  addComment?: ReactNode;
 }
 
 const ACTIVITY_ATTRIBUTE = "data-pull-request-activity-section";
@@ -146,7 +146,7 @@ export function PullRequestActivity({
   openCommit,
   revealRequest,
   onRevealSettled,
-  commentBox,
+  addComment,
 }: PullRequestActivityProps) {
   const context = useStableReviewThreadContext(rebuiltContext);
   const sort = useCommentsOrder();
@@ -695,7 +695,7 @@ export function PullRequestActivity({
         hasPage={!!page}
         showError={!failedAlone}
       />
-      {sort !== "oldest" && commentBox}
+      {sort !== "oldest" && addComment}
       {body}
       {page && (moreThreads || (filtersActive && !coverage.complete)) && (
         <div className="comments-more">
@@ -721,7 +721,7 @@ export function PullRequestActivity({
           )}
         </div>
       )}
-      {sort === "oldest" && commentBox}
+      {sort === "oldest" && addComment}
       {commentsPartial && (
         <p className="comments-truncated">
           This pull request has more comments than Omnigent shows.{" "}

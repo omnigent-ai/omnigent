@@ -2,10 +2,11 @@
 // as Quote reply does once it has added its quote. Boxes are named by their draft's key.
 
 import { useEffect, useRef } from "react";
+import { create } from "zustand";
+
+import type { PaletteCommand } from "@/store/paletteCommands";
 
 const listeners = new Map<string, Set<() => void>>();
-// The boxes showing each draft, which fold when another of them opens.
-const openBoxes = new Map<string, Set<{ fold: () => void }>>();
 
 /** The name a box answers to: its draft's key, as one string. */
 export function commentBoxName(draftKey: readonly string[]): string {
@@ -40,35 +41,27 @@ export function useCommentBoxOpenRequests(name: string | undefined, open: () => 
   }, [name]);
 }
 
-/**
- * Keep one of the boxes showing a draft open at a time: when this one opens, the others for
- * `name` fold, keeping the draft they share; `fold` is how this one folds when another opens.
- */
-export function useOneOpenCommentBox(
+// Each mounted box's ⌘K Add a comment, by name, while the box offers it.
+const useAddCommentCommands = create<Record<string, PaletteCommand>>(() => ({}));
+
+/** Share the box's Add a comment command under `name`, so a control elsewhere runs the same one. */
+export function useShareAddCommentCommand(
   name: string | undefined,
-  expanded: boolean,
-  fold: () => void,
+  command: PaletteCommand | undefined,
 ): void {
-  const latest = useRef(fold);
-  latest.current = fold;
-  const box = useRef({ fold: () => latest.current() }).current;
   useEffect(() => {
-    if (!name) return;
-    let boxes = openBoxes.get(name);
-    if (!boxes) {
-      boxes = new Set();
-      openBoxes.set(name, boxes);
-    }
-    boxes.add(box);
-    return () => {
-      boxes.delete(box);
-      if (boxes.size === 0) openBoxes.delete(name);
-    };
-  }, [name, box]);
-  useEffect(() => {
-    if (!name || !expanded) return;
-    for (const other of openBoxes.get(name) ?? []) {
-      if (other !== box) other.fold();
-    }
-  }, [name, expanded, box]);
+    if (!name || !command) return;
+    useAddCommentCommands.setState({ [name]: command });
+    return () =>
+      useAddCommentCommands.setState((shared) => {
+        if (shared[name] !== command) return shared;
+        const { [name]: _withdrawn, ...rest } = shared;
+        return rest;
+      }, true);
+  }, [name, command]);
+}
+
+/** The Add a comment command the box for `name` offers now, if it offers one. */
+export function useAddCommentCommand(name: string | undefined): PaletteCommand | undefined {
+  return useAddCommentCommands((shared) => (name ? shared[name] : undefined));
 }

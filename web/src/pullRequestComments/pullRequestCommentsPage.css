@@ -755,13 +755,6 @@
   border-style: dashed;
   background: transparent;
 }
-/* Activity's own comment box, where a new comment will show: first, or after the timeline. */
-.activity-section > .activity-comment-box {
-  margin-top: 12px;
-}
-.activity-section > .activity-comment-box:last-child {
-  margin-bottom: 12px;
-}
 .activity-section :is(.comments-list, .comments-notice) {
   width: 100%;
 }

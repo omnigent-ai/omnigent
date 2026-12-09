@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   MAX_PULL_REQUEST_COMMENT_CHARACTERS,
   pullRequestCommentTooLong,
+  usePullRequestCommentBoxName,
   usePullRequestCommentComposer,
   type CommentMarkdownBinding,
   type PullRequestComment,
@@ -25,7 +26,11 @@ import {
 import { MarkdownComposer } from "@/markdownEditor/MarkdownComposer";
 import { usePullRequestAttachmentsAvailability } from "@/pullRequestPage/PullRequestAttachmentsAvailability";
 import { usePullRequestImagePage } from "@/pullRequestPage/PullRequestPageImage";
-import { useCommentBoxOpenRequests, useOneOpenCommentBox } from "@/lib/commentBoxOpenRequests";
+import {
+  useAddCommentCommand,
+  useCommentBoxOpenRequests,
+  useShareAddCommentCommand,
+} from "@/lib/commentBoxOpenRequests";
 import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
 import { createLastFocusedScope } from "@/hooks/lastFocusedScope";
 import {
@@ -56,7 +61,6 @@ export function PullRequestCommentComposer({
   prState,
   writesBlocked = false,
   provider = GITHUB_COPY,
-  placement = "footer",
 }: {
   conversationId: string;
   prUrl: string;
@@ -71,13 +75,7 @@ export function PullRequestCommentComposer({
   writesBlocked?: boolean;
   /** The PR's provider, as the panel names it. */
   provider?: CommentWritesProvider;
-  /**
-   * Where the box shows: the footer below the page, or in Activity's timeline, which shares
-   * the footer's draft and leaves Close and reopen, ⌘K and Quote reply to it.
-   */
-  placement?: CommentBoxPlacement;
 }) {
-  const footer = placement === "footer";
   const { draft, setBody, post, postWithOutcome, markdown, boxName } =
     usePullRequestCommentComposer(conversationId, prUrl, undefined, { onPosted });
   const recovery = useCommentWritesRecovery({ blocked: writesBlocked, provider });
@@ -96,11 +94,8 @@ export function PullRequestCommentComposer({
       provider={provider}
       markdown={markdown}
       boxName={boxName}
-      placement={placement}
       paletteActive={active}
-      offersAddComment={footer}
-      // Activity's box offers no Close or reopen of its own, but waits while one runs.
-      stateAction={footer ? stateAction : { ...stateAction, offer: { kind: "none" } }}
+      stateAction={stateAction}
       postBlocked={!!recovery?.blocksPosting}
       writesNotice={
         recovery && <PullRequestCommentWritesNotice recovery={recovery} prUrl={prUrl} />
@@ -109,8 +104,32 @@ export function PullRequestCommentComposer({
   );
 }
 
-/** Where the new page's own comment box shows. */
-export type CommentBoxPlacement = "footer" | "timeline";
+/**
+ * Activity's way to the PR's comment box: runs ⌘K's Add a comment, which opens the pinned box
+ * and puts the caret in it. Disabled while that box offers nothing to run.
+ */
+export function PullRequestAddCommentButton({
+  conversationId,
+  prUrl,
+}: {
+  conversationId: string;
+  prUrl: string;
+}) {
+  const addComment = useAddCommentCommand(usePullRequestCommentBoxName(conversationId, prUrl));
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="my-3 self-start"
+      disabled={!addComment}
+      onClick={() => addComment?.run()}
+    >
+      <MessageSquarePlusIcon aria-hidden />
+      Add a comment
+    </Button>
+  );
+}
 
 /** Who posts, named by the PR's provider: an Azure DevOps PR has no GitHub account. */
 function commentAuthor(account: string | null, provider: CommentWritesProvider): string {
@@ -150,8 +169,6 @@ export function PullRequestCommentForm({
   local = false,
   destinationControl,
   onCancel,
-  placement = "footer",
-  offersAddComment = true,
 }: {
   draft: PullRequestCommentDraft;
   setBody: (body: string) => void;
@@ -183,10 +200,6 @@ export function PullRequestCommentForm({
   destinationControl?: ReactNode;
   /** Closes a new conversation's box, as its Cancel button does. */
   onCancel?: () => void;
-  /** The new page's own box: in the footer, which answers Quote reply, or in the timeline. */
-  placement?: CommentBoxPlacement;
-  /** The folding box offers ⌘K's Add a comment; one box per draft does, the others only Cancel. */
-  offersAddComment?: boolean;
 }) {
   const [tab, setTab] = useState("write");
   const formRef = useRef<HTMLFormElement>(null);
@@ -255,7 +268,7 @@ export function PullRequestCommentForm({
     setFocusRequest((request) => request + 1);
   };
   // Quote reply: open on Write with the caret after the quote. A copy the page hides stays put.
-  useCommentBoxOpenRequests(placement === "footer" ? boxName : undefined, () => {
+  useCommentBoxOpenRequests(boxName, () => {
     if (formRef.current?.checkVisibility?.() === false) return;
     setTab("write");
     expand();
@@ -317,12 +330,6 @@ export function PullRequestCommentForm({
     if (foldingBox) focusRowOnFold.current = true;
     else formRef.current?.focus();
   };
-  // The footer and the timeline show one draft; opening either folds the other, focus untouched.
-  useOneOpenCommentBox(foldingBox ? boxName : undefined, expanded && !collapsed, () => {
-    if (draft.pending || chainRunning) return;
-    setExpanded(false);
-    setTab("write");
-  });
   // A reply folds and keeps its draft; a new conversation's box closes, as its Cancel does.
   const cancelAction = folds ? collapse : onCancel;
   const hasCancel = !!cancelAction;
@@ -369,22 +376,27 @@ export function PullRequestCommentForm({
     !uploading &&
     !stateHeld &&
     !(withComment && tooLong);
-  const paletteCommands = useMemo<PaletteCommand[]>(() => {
-    // A box the page hides (while the description is edited) offers nothing to run.
-    if (!foldingBox || !paletteActive || disabled || !displayed || chainRunning)
-      return NO_PALETTE_COMMANDS;
-    const rows: PaletteCommand[] = offersAddComment
-      ? [
-          {
+  // A box the page hides (while the description is edited) offers nothing to run.
+  const runnable = foldingBox && !disabled && displayed && !chainRunning;
+  // ⌘K's row, and Activity's Add a comment button, which runs the same command.
+  const addComment = useMemo<PaletteCommand | undefined>(
+    () =>
+      runnable
+        ? {
             id: `pull-request-comment-box:${rowOwner}:add`,
             label: "Add a comment",
             icon: MessageSquarePlusIcon,
             keywords: ["comment", "reply", "conversation", "pull request", "write"],
             movesFocus: true,
             run: () => latest.current.expand(),
-          },
-        ]
-      : [];
+          }
+        : undefined,
+    [runnable, rowOwner],
+  );
+  useShareAddCommentCommand(boxName, addComment);
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    if (!addComment || !paletteActive) return NO_PALETTE_COMMANDS;
+    const rows: PaletteCommand[] = [addComment];
     rows.push(...cancelRows);
     // Closing or reopening alone is the page's own row, on every tab; the box adds its comment.
     if (offerOperation && stateRunnable && withComment)
@@ -404,13 +416,9 @@ export function PullRequestCommentForm({
       });
     return rows;
   }, [
-    foldingBox,
+    addComment,
     paletteActive,
-    offersAddComment,
-    disabled,
     cancelRows,
-    displayed,
-    chainRunning,
     offerOperation,
     stateLabel,
     withComment,
@@ -439,15 +447,13 @@ export function PullRequestCommentForm({
       data-comment-reply-row={inline ? "thread" : "conversation"}
       tabIndex={compactReply ? -1 : undefined}
       className={
-        foldingBox && placement === "timeline"
-          ? "pull-request-comment-surface activity-comment-box flex min-w-0 flex-col gap-2"
-          : foldingBox
-            ? "pull-request-comment-surface flex max-h-[60%] min-w-0 shrink-0 flex-col gap-2 px-4 pt-2 pb-3"
-            : collapsed
-              ? "pull-request-comment-surface min-w-0 border-t p-2"
-              : inline
-                ? "pull-request-comment-surface flex max-h-96 min-w-0 flex-col gap-2 border-t p-3"
-                : "pull-request-comment-surface flex max-h-[60%] shrink-0 flex-col gap-2 border-t p-3"
+        foldingBox
+          ? "pull-request-comment-surface flex max-h-[60%] min-w-0 shrink-0 flex-col gap-2 px-4 pt-2 pb-3"
+          : collapsed
+            ? "pull-request-comment-surface min-w-0 border-t p-2"
+            : inline
+              ? "pull-request-comment-surface flex max-h-96 min-w-0 flex-col gap-2 border-t p-3"
+              : "pull-request-comment-surface flex max-h-[60%] shrink-0 flex-col gap-2 border-t p-3"
       }
       onSubmit={(event) => {
         event.preventDefault();
@@ -657,8 +663,7 @@ export function PullRequestCommentForm({
               {draft.error}
             </p>
           )}
-          {/* Folded, Activity's box leaves the notice to the footer's. */}
-          {(!collapsed || placement === "footer") && writesNotice}
+          {writesNotice}
           {pendingReview?.notice && <PendingComposerNoticeRow notice={pendingReview.notice} />}
           {draft.attachmentError && markdown && (
             <div role="alert" className="flex flex-wrap items-center gap-x-2 text-destructive">

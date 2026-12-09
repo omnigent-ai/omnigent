@@ -53,7 +53,10 @@ import {
 import { CommentReactionsBar } from "@/pullRequestComments/CommentReactionsBar";
 import { PullRequestCommentEditSurface } from "@/pullRequestComments/PullRequestCommentEditSurface";
 import { PullRequestCommentRecoveries } from "@/pullRequestComments/PullRequestCommentRecoveries";
-import { PullRequestCommentComposer } from "./PullRequestCommentComposer";
+import {
+  PullRequestAddCommentButton,
+  PullRequestCommentComposer,
+} from "./PullRequestCommentComposer";
 import {
   EarlierConversations,
   PullRequestChangesReview,
@@ -4200,19 +4203,9 @@ export function PullRequestPanelDetails({
       provider={copy}
     />
   );
-  // Activity's own box, beside the footer's: the same draft, one of them open at a time.
-  const activityCommentBox = canEdit && data.selected_pr_url && (
-    <PullRequestCommentComposer
-      key={`${conversationId}:${data.selected_pr_url}`}
-      conversationId={conversationId}
-      prUrl={data.selected_pr_url}
-      account={commentControls.account}
-      onPosted={onCommentPosted}
-      active={active}
-      writesBlocked={!canPostComment}
-      provider={copy}
-      placement="timeline"
-    />
+  // Activity's Add a comment opens the pinned box, the page's one comment box.
+  const activityAddComment = canEdit && data.selected_pr_url && (
+    <PullRequestAddCommentButton conversationId={conversationId} prUrl={data.selected_pr_url} />
   );
   // A push opens its commit on Commits, where this PR shows them.
   const openCommit = showCommitsTab
@@ -4249,7 +4242,7 @@ export function PullRequestPanelDetails({
         openCommit={openCommit}
         revealRequest={activityReveal.request}
         onRevealSettled={activityReveal.settle}
-        commentBox={activityCommentBox}
+        addComment={activityAddComment}
       />
     </>
   );
