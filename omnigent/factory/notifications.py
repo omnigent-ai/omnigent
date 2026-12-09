@@ -20,9 +20,9 @@ events are ``SKIPPED``, so they never fill a page. Worker handoffs become answer
 before delivery and remain retryable until settled. Turns use stable event/session
 keys, so retries after a crash or on another server do not duplicate delivery.
 
-The worker recovers pending events at startup and periodically, and ticket writes
-and turn ends wake it sooner. Every pass checks the deployment-wide gate before
-reading the outbox, so a disabled worker reads nothing.
+Only the holder polls; every pod still scans on its own ticket events and turn ends.
+Every pass checks the deployment-wide gate before reading the outbox, so a disabled
+worker reads nothing.
 """
 
 from __future__ import annotations
@@ -309,10 +309,7 @@ class FactoryNotifications:
             self._runtime.on_turn_end(
                 lambda _end: self.wake(),
                 enabled=lambda: True,
-                eligible=lambda: (
-                    (self._legacy_polling or self._monotonic() < self._lease_until)
-                    and self._enabled()
-                ),
+                eligible=turn_end_enabled,
             ),
         ]
         self._task = asyncio.create_task(self._run(), name="factory-notifications")
@@ -339,10 +336,15 @@ class FactoryNotifications:
             task.exception()
 
     async def _run(self) -> None:
+        timed = True
         while True:
             interval = LEASE_POLL_SECONDS
             try:
-                await self._run_owned_pass()
+                # Only the holder polls; every pod still scans on its own events.
+                if timed:
+                    await self._run_owned_pass()
+                else:
+                    await self.run_pass()
                 if self._legacy_polling:
                     interval = (
                         DIGEST_POLL_SECONDS
@@ -353,8 +355,11 @@ class FactoryNotifications:
                 if self._legacy_polling:
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
-            with contextlib.suppress(TimeoutError):
+            try:
                 await asyncio.wait_for(self._wake.wait(), interval)
+                timed = False
+            except TimeoutError:
+                timed = True
             self._wake.clear()
 
     def _set_legacy_polling(self, enabled: bool) -> None:
@@ -367,7 +372,7 @@ class FactoryNotifications:
             _logger.info("Stopped legacy polling for Factory notifications")
 
     def _take_lease(self) -> bool:
-        """Elect one scanner, retaining legacy polling if beta storage is unavailable."""
+        """Elect one poller, retaining legacy polling if beta storage is unavailable."""
         self._lease_until = 0.0
         started = self._monotonic()
         try:
@@ -400,14 +405,14 @@ class FactoryNotifications:
         return False
 
     async def _run_owned_pass(self) -> bool:
-        """Run a background pass only after election, with read-free loser backoff."""
+        """Run a timed pass after election, with read-free loser backoff."""
         if not await self._background_open() or self._monotonic() < self._election_at:
             return False
         if not await asyncio.to_thread(self._take_lease):
             return False
-        return await self.run_pass()
+        return await self.run_pass(leased=True)
 
-    async def run_pass(self) -> bool:
+    async def run_pass(self, *, leased: bool = False) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
 
         :returns: Whether events are left that a later pass may deliver.
@@ -418,7 +423,7 @@ class FactoryNotifications:
         for _ in range(PAGES_PER_PASS):
             if not await self._background_open():
                 return False
-            if self._lease_until and self._monotonic() >= self._lease_until:
+            if leased and self._lease_until and self._monotonic() >= self._lease_until:
                 if not await asyncio.to_thread(self._take_lease):
                     return False
                 if not await self._background_open():

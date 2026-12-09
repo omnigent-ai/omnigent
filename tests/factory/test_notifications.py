@@ -1357,17 +1357,115 @@ async def test_event_cap_provenance_is_private_and_does_not_route_notifications(
         "worker-first-save-inflight",
         "worker-dead-claim",
         "router-window",
+        "local-ticket-event",
+        "local-turn-end",
     ],
 )
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
 ) -> None:
-    """A responder's owning replica discovers durable handoffs during startup and idle polling."""
+    """Owning replicas recover handoffs through polling and local events without a lease."""
     from starlette.datastructures import Headers
 
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.schemas import SessionEventInput
     from omnigent.server.startup_inputs import ManagedStartupInputs
+
+    if recovery in ("local-ticket-event", "local-turn-end"):
+        # A global poller must not suppress the owning replica's real saved-input delivery.
+        from omnigent.host.frames import HostHelloFrame
+        from omnigent.server.startup_inputs import StartupInputContext
+        from tests._helpers.polling import poll_until_async
+
+        project = board.project()
+        runner = "local-outbox-runner"
+        host = uuid.uuid4().hex
+        lead = board.conversations.create_conversation(
+            project_id=project.id,
+            agent_id=uuid.uuid4().hex,
+            runner_id=runner,
+            host_id=host,
+            workspace="/workspace",
+        )
+        board.conversations.set_labels(lead.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+        board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead.id)
+        ticket = board.ticket(project)
+        other = _Board(db_uri)
+        hosts = HostRegistry()
+        connection = hosts.register(
+            host,
+            cast(Any, object()),
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="User host"),
+            OWNER,
+        )
+        assert not connection.registered_with_managed_token
+        inputs = ManagedStartupInputs(other.conversations, hosts)
+        app = SimpleNamespace(
+            state=SimpleNamespace(
+                host_sharded=True, feature_flags=other.flags, tunnel_registry={runner: object()}
+            )
+        )
+        assert not other.flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+        delivery = InProcessTurnDelivery(app, inputs)
+        delivered = asyncio.Event()
+        idle = asyncio.Event()
+        received = []
+
+        async def dispatch(context: StartupInputContext, session_id, event):
+            assert await context.claim(other.conversations, session_id)
+            received.append(event.data["stable_id"])
+            delivered.set()
+            return {"queued": True}
+
+        inputs.dispatch = dispatch
+
+        async def deliver(session, text, *, actor, stable_id, automatic):
+            return await delivery.deliver(
+                session.id,
+                TurnDeliveryRequest(
+                    workspace_id=current_workspace_id(),
+                    project_id=project.id,
+                    text=text,
+                    user_id=actor.user_id,
+                    stable_id=stable_id,
+                    automatic=automatic,
+                ),
+            )
+
+        async def record_wait(awaitable, timeout):
+            idle.set()
+            return await asyncio.wait_for(awaitable, timeout)
+
+        monkeypatch.setattr(
+            notifications,
+            "asyncio",
+            SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait})),
+        )
+        receiver = FactoryNotifications(other.factory, deliver)
+        try:
+            await board.worker._run_owned_pass()
+            assert board.worker._lease_until > time.monotonic()
+            receiver.start(turn_end_enabled=lambda: True)
+            await asyncio.wait_for(idle.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
+            assert receiver._lease_until == 0 and receiver._election_at > time.monotonic()
+            writer = other if recovery == "local-ticket-event" else board
+            writer.comment(project, ticket, "@Lead please investigate")
+            if recovery == "local-turn-end":
+                await asyncio.to_thread(other.factory.turn_end, lead, OWNER, "idle")
+            await asyncio.wait_for(delivered.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
+            event = other.factory.tickets.first_event(project.id, ticket, "comment")
+            assert event is not None
+            assert received == [notifications.delivery_id(event, lead.id)]
+            assert other.conversations.get_item(lead.id, received[0]) is not None
+            await poll_until_async(
+                lambda: other.conversations.list_pending_inputs(lead.id) == [], timeout_s=5
+            )
+            assert receiver._lease_until == 0
+        finally:
+            await receiver.stop()
+            await inputs.shutdown()
+            other.factory.close()
+        return
 
     monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
     monkeypatch.setattr(notifications, "POLL_SECONDS", 0.01)
@@ -1491,10 +1589,10 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     )
     original_pass = receiver.run_pass
 
-    async def scan() -> bool:
+    async def scan(*, leased: bool = False) -> bool:
         if scanned.is_set():
             await allow_recovery.wait()
-        result = await original_pass()
+        result = await original_pass(leased=leased)
         scanned.set()
         return result
 
@@ -1793,7 +1891,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
             await wait_for(checked.wait(), 2)
         assert statements == []
         assert intervals == [60.0]
-        # The callback must survive starting disabled, then wake a newly elected owner.
+        # The callback must survive starting disabled and wake without owning the polling lease.
         board.flags = resolve_feature_flags({FEATURES_ENV_VAR: f"factory,{features}"})
         checked.clear()
         board.worker.wake()
@@ -1901,10 +1999,11 @@ async def test_outbox_election_statement_budget(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("digests", [False, True])
-async def test_unavailable_beta_preserves_retry_cadence_after_a_scan_error(
-    board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, digests: bool
+@pytest.mark.parametrize("scan_error", [False, True])
+async def test_unavailable_beta_preserves_legacy_cadence(
+    board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, digests: bool, scan_error: bool
 ) -> None:
-    # Simultaneous storage failures must retain the legacy retry budget, even with digests.
+    # Beta outages preserve both successful legacy cadence and the scan-error retry budget.
     runtime = FactoryRuntime(
         db_uri,
         enabled_for=lambda _: True,
@@ -1929,14 +2028,16 @@ async def test_unavailable_beta_preserves_retry_cadence_after_a_scan_error(
         notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait}))
     )
     worker = FactoryNotifications(runtime, board.sent, batch_writes_enabled=lambda: digests)
-    sa.event.listen(engine, "do_execute", unavailable_outbox)
+    if scan_error:
+        sa.event.listen(engine, "do_execute", unavailable_outbox)
     try:
         worker.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(checked.wait(), 5)
-        assert intervals == [30.0]
+        assert intervals == [5.0 if digests and not scan_error else 30.0]
     finally:
         await worker.stop()
-        sa.event.remove(engine, "do_execute", unavailable_outbox)
+        if scan_error:
+            sa.event.remove(engine, "do_execute", unavailable_outbox)
         runtime.close()
 
 
