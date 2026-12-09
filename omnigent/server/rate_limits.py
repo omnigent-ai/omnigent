@@ -134,17 +134,19 @@ def rate_limits_from_config(config: Mapping[str, Any]) -> RateLimits | None:
 
     :param config: The whole server config mapping.
     :returns: ``None`` when the block is absent (nothing is installed), else the limits.
-    :raises ValueError: If the block is malformed or names an unknown class or key.
+    :raises ValueError: If the block is malformed, including an explicit null (which
+        is how a block whose contents lost their indentation parses), or names an
+        unknown class or key.
     """
-    section = config.get(RATE_LIMITS_CONFIG_KEY)
-    if section is None:
+    if RATE_LIMITS_CONFIG_KEY not in config:
         return None
+    section = config[RATE_LIMITS_CONFIG_KEY]
     if not isinstance(section, Mapping):
         raise ValueError(f"{RATE_LIMITS_CONFIG_KEY} must be a mapping")
     _reject_unknown_keys(section, _SECTION_KEYS, RATE_LIMITS_CONFIG_KEY)
-    raw_classes = section.get("per_user")
-    if raw_classes is None:
+    if "per_user" not in section:
         return NO_RATE_LIMITS
+    raw_classes = section["per_user"]
     if not isinstance(raw_classes, Mapping):
         raise ValueError(f"{RATE_LIMITS_CONFIG_KEY}.per_user must be a mapping")
     per_user: dict[str, ClassRateLimit] = {}
