@@ -2674,29 +2674,57 @@ describe("Sidebar sections", () => {
     },
   );
 
-  it("does not list a nested draft or offer nesting in the session menu", async () => {
-    const parent = conv("conv_parent", "Codex");
-    mockConversations([parent]);
-    const { queryClient } = renderSidebar(true, "/", undefined, {
-      ...FALLBACK_SERVER_INFO,
-      sibling_sessions: true,
-      session_nest_moves: true,
-    });
-    act(() =>
-      addNestedSessionDraft(queryClient, "temp:nested", {
-        id: parent.id,
-        title: parent.title,
-        createdAt: 1,
-        labels: {},
-        permissionLevel: 4,
-      } as Session),
-    );
-    expect(screen.queryByRole("link", { name: "New nested agent" })).toBeNull();
-    fireEvent.contextMenu(screen.getByRole("link", { name: /conv_parent/ }));
-    expect(await screen.findByRole("menuitem", { name: /Add nested agent/ })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Move session" })).toBeNull();
-    expect(screen.queryByRole("menuitem", { name: "Remove from nest" })).toBeNull();
-  });
+  it.each(["draft", "deleted", "archived", "not-owned", "source-deleted"])(
+    "hides nested drafts and retires unavailable draft caches (%s)",
+    async (reason) => {
+      const parent = conv("conv_parent", "Codex", {
+        family: { id: "family", representative_id: "conv_parent", pinned: false },
+      });
+      mockConversations([parent]);
+      const fetch = vi.spyOn(identity, "authenticatedFetch").mockImplementation(async () =>
+        reason === "deleted" || reason === "source-deleted"
+          ? new Response(null, { status: 404 })
+          : Response.json(
+              conv("unavailable", "Codex", {
+                family: parent.family,
+                archived: reason === "archived",
+                permission_level: reason === "not-owned" ? 1 : 4,
+                owner: null,
+              }),
+            ),
+      );
+      onTestFinished(() => fetch.mockRestore());
+      const { queryClient } = renderSidebar(true, "/", undefined, {
+        ...FALLBACK_SERVER_INFO,
+        sibling_sessions: true,
+        session_nest_moves: true,
+      });
+      act(() =>
+        addNestedSessionDraft(queryClient, "temp:nested", {
+          id: reason === "source-deleted" ? "missing-source" : parent.id,
+          title: parent.title,
+          createdAt: 1,
+          labels: {},
+          permissionLevel: 4,
+          family: parent.family,
+        } as Session),
+      );
+      expect(screen.queryByRole("link", { name: "New nested agent" })).toBeNull();
+      fireEvent.contextMenu(screen.getByRole("link", { name: /conv_parent/ }));
+      expect(await screen.findByRole("menuitem", { name: /Add nested agent/ })).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "Move session" })).toBeNull();
+      expect(screen.queryByRole("menuitem", { name: "Remove from nest" })).toBeNull();
+      if (reason !== "draft") {
+        if (reason !== "source-deleted")
+          act(() => updateNestedSessionDraft(queryClient, "temp:nested", "unavailable"));
+        await waitFor(() =>
+          expect(queryClient.getQueryData(["nested-session-drafts"])).toEqual([]),
+        );
+      } else {
+        expect(queryClient.getQueryData(["nested-session-drafts"])).toHaveLength(1);
+      }
+    },
+  );
 });
 
 // The sidebar splits sessions across two tabs: "My sessions" (owned, with the

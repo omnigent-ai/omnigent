@@ -5,6 +5,7 @@ import { useLayoutEffect } from "react";
 import { useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sessionRowsPage } from "@/lib/sidebarData";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
 import type { Conversation } from "@/hooks/useConversations";
@@ -40,7 +41,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderSessions(sessions = [conversation("conv_a"), conversation("conv_b")]) {
+function renderSessions(
+  sessions = [conversation("conv_a"), conversation("conv_b")],
+  siblingSessions = false,
+) {
   useChatStore.setState({ conversationId: "conv_a" });
   if (!sessions.some((session) => session.id === "conv_a")) seedLive("conv_a");
   for (const session of sessions) seedLive(session.id);
@@ -51,7 +55,11 @@ function renderSessions(sessions = [conversation("conv_a"), conversation("conv_b
       json: async () => (String(url).includes("/projects") ? [] : sessionRowsPage(sessions)),
     })),
   );
-  return renderSidebar({ route: "/c/conv_a", features: {}, children: <LocationProbe /> });
+  return renderSidebar({
+    route: "/c/conv_a",
+    info: { ...FALLBACK_SERVER_INFO, sibling_sessions: siblingSessions },
+    children: <LocationProbe />,
+  });
 }
 
 describe("Sidebar warm switch activation", () => {
@@ -89,10 +97,19 @@ describe("Sidebar warm switch activation", () => {
   ] satisfies [Partial<Conversation>, string][])(
     "draft rows navigate without switching first: %o",
     async (draft, destination) => {
-      renderSessions([conversation("conv_draft", draft)]);
+      renderSessions(
+        [conversation("conv_source", { permission_level: 4 }), conversation("conv_draft", draft)],
+        true,
+      );
       const switchTo = vi.spyOn(useChatStore.getState(), "switchTo");
 
-      fireEvent.click(await screen.findByText("conv_draft"));
+      if ("nested_draft_source_id" in draft) {
+        fireEvent.contextMenu(await screen.findByText("conv_source"));
+        expect(screen.queryByText("conv_draft")).toBeNull();
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Add nested agent" }));
+      } else {
+        fireEvent.click(await screen.findByText("conv_draft"));
+      }
 
       expect(switchTo).not.toHaveBeenCalled();
       expect(useChatStore.getState().conversationId).toBe("conv_a");

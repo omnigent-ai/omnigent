@@ -53,6 +53,8 @@ import { toast } from "sonner";
 import { PINNED_CONVERSATION_IDS_STORAGE_KEY } from "./sidebarNav";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
+import { useSidebarSessionOrderStore } from "@/hooks/useSidebarSessionOrder";
+import { ARIA_MOD_KEY } from "@/components/KeyboardShortcut";
 
 const ROW_HEIGHT = 30;
 
@@ -376,9 +378,20 @@ describe("unpinning from a sidebar row", () => {
   it("omits a nested member with an existing personal pin", () => {
     const family = { id: "conv_b", representative_id: "conv_b", pinned: true, pinned_at: "2000" };
     mocks.pinned = mocks.pinned.map((session) => ({ ...session, family }));
-    renderSidebar();
+    mocks.pinned.push(conv("conv_standalone", { labels: { "omnigent.pinned": "3000" } }));
+    renderSidebar({ features: { quick_pick_palette: true } });
     expect(screen.queryByRole("link", { name: "conv_a" })).toBeNull();
     expect(screen.getByRole("link", { name: "conv_b" })).toBeInTheDocument();
+    expect(useSidebarSessionOrderStore.getState().orderedSessionIds).toEqual([
+      "conv_b",
+      "conv_standalone",
+      "conv_d",
+      "conv_c",
+    ]);
+    expect(screen.getByRole("link", { name: "conv_standalone" })).toHaveAttribute(
+      "aria-keyshortcuts",
+      `${ARIA_MOD_KEY}+Alt+2`,
+    );
   });
 
   // Sonner keeps toasts in module state across mounts.
