@@ -33,7 +33,7 @@ import {
 } from "@/lib/spaceRailTabs";
 import {
   onSessionSpacesChanged,
-  onSpaceSessionKnown,
+  onSpaceShownForActions,
   spaceRailKey,
 } from "@/spaces/host/spaceSession";
 
@@ -223,31 +223,28 @@ export function useLinkedSpacesSync(): void {
       }),
     [queryClient],
   );
-  // A space's session, as the space code reads or changes it.
+  // A space shown beside a session to take its actions may have that session as its own now.
   useEffect(
     () =>
-      onSpaceSessionKnown((spaceId, sessionId) =>
-        updateSpaceSession(queryClient, spaceId, sessionId),
+      onSpaceShownForActions((spaceId, sessionId) =>
+        refreshSpaceSession(queryClient, spaceId, sessionId),
       ),
     [queryClient],
   );
 }
 
 /**
- * Takes what is now known of a space's session: the session, or `undefined` to read it again.
- * A lookup still on its way was asked before this, so it is cancelled rather than left to land
- * over the newer answer.
+ * Reads a space's session again after the space was shown beside `sessionId` to take its
+ * actions, unless that is the session already known. A lookup still on its way was asked before
+ * the show, so it is cancelled rather than left to land over the newer answer.
  */
-function updateSpaceSession(
-  queryClient: QueryClient,
-  spaceId: string,
-  sessionId: string | null | undefined,
-): void {
+function refreshSpaceSession(queryClient: QueryClient, spaceId: string, sessionId: string): void {
   const queryKey = spaceSessionKey(spaceId);
-  void queryClient.cancelQueries({ queryKey }).then(() => {
-    if (sessionId === undefined) void queryClient.invalidateQueries({ queryKey });
-    else queryClient.setQueryData(queryKey, sessionId);
-  });
+  const settled = queryClient.isFetching({ queryKey }) === 0;
+  if (settled && queryClient.getQueryData(queryKey) === sessionId) return;
+  void queryClient
+    .cancelQueries({ queryKey })
+    .then(() => queryClient.invalidateQueries({ queryKey }));
 }
 
 /** Replaces a space wherever it is cached, for example after a rename. */
@@ -311,7 +308,7 @@ export function useShowSpaceInSession() {
       queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
       void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
       // A session shown the space to take its actions may now be the viewer's space session.
-      if (shown && handlesActions) updateSpaceSession(queryClient, spaceId, undefined);
+      if (shown && handlesActions) refreshSpaceSession(queryClient, spaceId, sessionId);
     },
   });
 }

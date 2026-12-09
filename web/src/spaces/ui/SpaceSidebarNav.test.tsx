@@ -13,7 +13,7 @@ import {
   setFullScreenSpace,
 } from "@/lib/spaceRailTabs";
 import { getSpaceSession, getSpaceShelf, linkSpaceToSession } from "@/spaces/api/spaceApi";
-import { openSpaceFullScreen, openSpaceInSession } from "@/spaces/host/spaceSession";
+import { openSpaceInSession } from "@/spaces/host/spaceSession";
 import { SpaceSidebarNav } from "./SpaceSidebarNav";
 import { spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
 import { renderWithSpaces } from "./testUtils";
@@ -67,6 +67,7 @@ describe("Space in the sidebar", () => {
     renderWithSpaces(<SpaceSidebarNav active={false} />, { info: SERVER_INFO_OFFLINE_FALLBACK });
     expect(screen.queryByRole("link", { name: "Spaces" })).toBeNull();
     expect(getSpaceShelf).not.toHaveBeenCalled();
+    expect(getSpaceSession).not.toHaveBeenCalled();
   });
 
   describe("a pinned space's session state", () => {
@@ -180,24 +181,8 @@ describe("Space in the sidebar", () => {
       );
     });
 
-    it.each([
-      {
-        path: "the space is shown beside a session to take its actions",
-        change: async () => {
-          vi.mocked(linkSpaceToSession).mockResolvedValue([]);
-          await openSpaceInSession("kpi", "session-2", () => {});
-        },
-      },
-      {
-        path: "the space code reads the space's session itself",
-        change: async () => {
-          // The read tells of the session; the show after it fails and tells nothing more.
-          vi.mocked(linkSpaceToSession).mockRejectedValue(new Error("offline"));
-          const space = { id: "kpi", name: "KPI story", permissions: { publish: true } };
-          await openSpaceFullScreen(space as never, () => {}).catch(() => undefined);
-        },
-      },
-    ])("keeps what it learned when $path over a lookup asked before it", async ({ change }) => {
+    it("keeps what it reads after the space is shown to a session over a lookup asked before it", async () => {
+      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
       let answerFirstLookup: (sessionId: string | null) => void = () => {};
       let lookups = 0;
       vi.mocked(getSpaceSession).mockImplementation((spaceId) => {
@@ -212,12 +197,12 @@ describe("Space in the sidebar", () => {
       withRows([session({ id: "session-2", status: "running" })]);
       await waitFor(() => expect(lookups).toBe(1));
 
-      await act(change);
+      await act(() => openSpaceInSession("kpi", "session-2", () => {}));
       await waitFor(async () =>
         expect(await stateOf("KPI story")).toHaveAttribute("data-state", "running"),
       );
 
-      // The row's first lookup answers last, with what was true before the change.
+      // The row's first lookup answers last, with what was true before the show.
       await act(async () => {
         answerFirstLookup(null);
         await new Promise<void>((resolve) => {
@@ -225,6 +210,23 @@ describe("Space in the sidebar", () => {
         });
       });
       expect(await stateOf("KPI story")).toHaveAttribute("data-state", "running");
+    });
+
+    it("does not read again when the space is shown beside the session it already has", async () => {
+      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+      const view = withRows([session({ status: "running" })]);
+      await sessionKnown(view.queryClient);
+      const reads = vi.mocked(getSpaceSession).mock.calls.length;
+
+      await act(async () => {
+        await openSpaceInSession("board", "session-1", () => {});
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+
+      expect(getSpaceSession).toHaveBeenCalledTimes(reads);
+      expect(await stateOf("Launch board")).toHaveAttribute("data-state", "running");
     });
 
     it("does not read the space's session again when the space is hidden from a session", async () => {
