@@ -30,6 +30,7 @@ from .sandbox import (
 _FRAMEWORK_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 BROKERED_CODEX_AUTH_COMMAND = f'printf %s "${CODEX_GATEWAY_TOKEN_ENV}"'
 BROKERED_CODEX_ENV = "OMNIGENT_CODEX_BROKERED_GATEWAY"
+BROKERED_CODEX_RESPONSES_PATH_ENV = "OMNIGENT_CODEX_BROKERED_RESPONSES_PATH"
 BROKERED_CODEX_ALLOWED_ENV = frozenset(
     {
         "PATH",
@@ -195,10 +196,12 @@ def prepare_codex_worker(
         host_rules = [
             rule for rule in parse_rules(egress_rules) if rule._host_matches(bindings[0].host)
         ]
+        expected_responses_path = worker_env.get(BROKERED_CODEX_RESPONSES_PATH_ENV)
         if len(host_rules) != 1 or (
             host_rules[0].host_pattern != bindings[0].host
             or host_rules[0].methods != frozenset({"POST"})
-            or not host_rules[0].path_pattern.endswith("/responses")
+            or not expected_responses_path
+            or host_rules[0].path_pattern != expected_responses_path
             or "*" in host_rules[0].path_pattern
         ):
             raise ValueError("brokered Codex gateway requires one exact POST Responses route")

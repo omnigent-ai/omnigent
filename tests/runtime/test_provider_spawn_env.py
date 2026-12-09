@@ -493,6 +493,43 @@ def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> N
         _build_codex_spawn_env(spec)
 
 
+@pytest.mark.parametrize("harness", ["openai-agents", "pi"])
+def test_structured_databricks_auth_rejects_non_codex_harnesses(
+    config_home: Path, harness: str
+) -> None:
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "cyber": {
+                    "kind": "gateway",
+                    "default": True,
+                    "openai": {
+                        "base_url": "https://gateway.example.com/cyber/v1",
+                        "wire_api": "responses",
+                        "auth": {
+                            "type": "databricks",
+                            "workspace_host": "https://workspace.example.com",
+                            "profile": "security-profile",
+                        },
+                        "models": {"default": "gpt-security"},
+                    },
+                }
+            }
+        },
+    )
+    spec = _make_spec(harness=harness)
+
+    with pytest.raises(
+        HarnessConfigurationError,
+        match="supported only by brokered Codex",
+    ):
+        if harness == "openai-agents":
+            _build_openai_agents_sdk_spawn_env(spec)
+        else:
+            _build_pi_spawn_env(spec, workdir=None)
+
+
 @pytest.mark.parametrize("broker_gateway", [None, False], ids=["absent", "disabled"])
 def test_codex_nonbrokered_credentials_rejected_before_provider_resolution(
     monkeypatch: pytest.MonkeyPatch,

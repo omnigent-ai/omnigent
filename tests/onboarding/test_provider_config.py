@@ -597,6 +597,11 @@ def test_gateway_databricks_auth_is_structured_and_exclusive() -> None:
         {"type": "databricks", "workspace_host": "http://workspace.example.com", "profile": "p"},
         {
             "type": "databricks",
+            "workspace_host": "https://workspace.example.com:8443",
+            "profile": "p",
+        },
+        {
+            "type": "databricks",
             "workspace_host": "https://workspace.example.com/path",
             "profile": "p",
         },

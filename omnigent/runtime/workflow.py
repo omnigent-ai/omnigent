@@ -46,7 +46,11 @@ from omnigent.errors import (
     restart_on_stale_cursor,
 )
 from omnigent.harness_aliases import is_claude_sdk_harness_name
-from omnigent.inner.codex_worker import BROKERED_CODEX_AUTH_COMMAND, CODEX_GATEWAY_TOKEN_ENV
+from omnigent.inner.codex_worker import (
+    BROKERED_CODEX_AUTH_COMMAND,
+    BROKERED_CODEX_RESPONSES_PATH_ENV,
+    CODEX_GATEWAY_TOKEN_ENV,
+)
 from omnigent.inner.egress.rules import parse_rules
 from omnigent.inner.model_egress import (
     UCODE_SIGNER_BINDING_ID,
@@ -901,6 +905,10 @@ def _apply_provider_to_openai_agents(env: dict[str, str], family: FamilyConfig) 
     :raises OmnigentError: If no model is resolvable (neither the spec nor
         the family declares one).
     """
+    if family.auth is not None:
+        raise HarnessConfigurationError(
+            "Structured Databricks gateway auth is supported only by brokered Codex."
+        )
     env["HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL"] = family.base_url
     if family.api_key:
         env["HARNESS_OPENAI_AGENTS_API_KEY"] = family.api_key
@@ -976,6 +984,10 @@ def _apply_provider_to_pi(env: dict[str, str], entry: ProviderEntry) -> None:
     """
     anthropic, anthropic_err = _optional_provider_family(entry, ANTHROPIC_FAMILY)
     openai, openai_err = _optional_provider_family(entry, OPENAI_FAMILY)
+    if any(family is not None and family.auth is not None for family in (anthropic, openai)):
+        raise HarnessConfigurationError(
+            "Structured Databricks gateway auth is supported only by brokered Codex."
+        )
     base_urls: dict[str, str] = {}
     if anthropic is not None:
         base_urls[_PI_FAMILY_KEY[ANTHROPIC_FAMILY]] = anthropic.base_url
@@ -1745,6 +1757,7 @@ def _bind_codex_gateway_credential(
         )
     binding = reserved_bindings[0] if len(reserved_bindings) == 1 else None
     model_path = parsed.path.rstrip("/") + "/responses"
+    env[BROKERED_CODEX_RESPONSES_PATH_ENV] = model_path
     try:
         rules = parse_rules(sandbox.egress_rules or []) if sandbox is not None else []
     except ValueError as exc:

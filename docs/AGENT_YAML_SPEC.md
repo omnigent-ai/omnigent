@@ -926,6 +926,9 @@ Non-Databricks gateways can instead use a renewable protected file or Unix
 socket source. This binding must come from trusted agent configuration; the
 source stays outside sandbox-readable paths and a parent-owned issuer must
 renew it. The exact route and locked Codex settings above still apply.
+Because the provider schema still requires a credential field, set
+`auth_command: "false"` on that provider family. Locked mode replaces it with
+the synthetic placeholder command; other uses fail authentication closed.
 
 ```yaml
     credential_proxy:
