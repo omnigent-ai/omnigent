@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,14 +18,15 @@ from omnigent.native import owner_claim
 
 @pytest.mark.parametrize("failure", ["spawn", "timeout", "nonzero"])
 def test_failed_reap_preserves_control_socket_for_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    short_tmp_parent: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    directory = tmp_path / "omnigent-terminal-retry"
+    directory = short_tmp_parent / "omnigent-terminal-retry"
     directory.mkdir()
-    socket = directory / "tmux.sock"
-    socket.touch()
+    socket_path = directory / "tmux.sock"
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(socket_path))
     owner_claim.write_owner_claim(directory)
-    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: short_tmp_parent)
     monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
     monkeypatch.setattr(terminal_mod, "_process_alive", lambda pid: False)
 
@@ -37,7 +39,7 @@ def test_failed_reap_preserves_control_socket_for_retry(
 
     monkeypatch.setattr(terminal_mod.subprocess, "run", fail)
     assert terminal_mod.reap_orphaned_terminals() == 0
-    assert socket.exists()
+    assert socket_path.exists()
     monkeypatch.setattr(
         terminal_mod.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0)
     )
@@ -46,14 +48,15 @@ def test_failed_reap_preserves_control_socket_for_retry(
 
 
 def test_reap_removes_stale_socket_when_tmux_reports_server_gone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    short_tmp_parent: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    directory = tmp_path / "omnigent-terminal-stale"
+    directory = short_tmp_parent / "omnigent-terminal-stale"
     directory.mkdir()
-    socket = directory / "tmux.sock"
-    socket.touch()
+    socket_path = directory / "tmux.sock"
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(socket_path))
     owner_claim.write_owner_claim(directory)
-    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: short_tmp_parent)
     monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
     monkeypatch.setattr(terminal_mod, "_process_alive", lambda pid: False)
 
@@ -61,7 +64,7 @@ def test_reap_removes_stale_socket_when_tmux_reports_server_gone(
         terminal_mod.subprocess,
         "run",
         lambda *args, **kwargs: SimpleNamespace(
-            returncode=1, stderr=f"no server running on {socket}".encode()
+            returncode=1, stderr=f"no server running on {socket_path}".encode()
         ),
     )
 
