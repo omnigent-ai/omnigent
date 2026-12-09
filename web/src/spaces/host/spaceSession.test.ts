@@ -16,6 +16,7 @@ import {
   spaceSessionStarting,
   setSpaceSessionStarting,
   onSessionSpacesChanged,
+  onSpaceSessionKnown,
   openSpaceFullScreen,
   openSpaceInSession,
   openSpaceSession,
@@ -247,6 +248,29 @@ describe("space session", () => {
     });
     expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
     expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
+  });
+
+  it("tells of the space's session as it reads it, and that it may have changed once it shows the space there", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    const known: [string, string | null | undefined][] = [];
+    const stop = onSpaceSessionKnown((spaceId, sessionId) => known.push([spaceId, sessionId]));
+
+    await openSpaceFullScreen(EDITOR, navigate);
+    // The session it read, then the show, which may have made that session the space's.
+    expect(known).toEqual([
+      ["app-1", "s_1"],
+      ["app-1", undefined],
+    ]);
+
+    // A session that only shows the space doesn't take its actions: nothing changed.
+    await openSpaceInSession("app-1", "s_1", navigate, { handlesActions: false });
+    expect(known).toHaveLength(2);
+    stop();
   });
 
   it("opens the space docked when fullScreen is false, for both existing and new sessions", async () => {

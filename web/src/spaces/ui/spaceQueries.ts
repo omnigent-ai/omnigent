@@ -18,6 +18,7 @@ import {
   getSessionSpaces,
   getSpace,
   getSpaceContent,
+  getSpaceSession,
   getSpaceShelf,
   linkSpaceToSession,
   listSharedSpaces,
@@ -30,7 +31,11 @@ import {
   requestSpaceRailTab,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
-import { onSessionSpacesChanged, spaceRailKey } from "@/spaces/host/spaceSession";
+import {
+  onSessionSpacesChanged,
+  onSpaceSessionKnown,
+  spaceRailKey,
+} from "@/spaces/host/spaceSession";
 
 export const SPACES_KEY = ["spaces"] as const;
 export const SPACE_LIST_KEY = [...SPACES_KEY, "list"] as const;
@@ -43,6 +48,11 @@ export function spaceKey(spaceId: string) {
 
 export function sessionSpacesKey(sessionId: string) {
   return [...SPACES_KEY, "session", sessionId] as const;
+}
+
+// Outside `SPACES_KEY`: refreshing the spaces must not read every pinned space's session again.
+export function spaceSessionKey(spaceId: string) {
+  return ["space-session", spaceId] as const;
 }
 
 // Its own prefix: the session's shown list is updated in place by prefix, which this list isn't.
@@ -142,6 +152,22 @@ export function useSpaceShelf() {
   });
 }
 
+// A space's session changes rarely, and this tab hears of the changes it makes itself.
+const SPACE_SESSION_STALE_MS = 5 * 60 * 1000;
+
+/** The viewer's space session for `spaceId`: where its actions go. Null for none, or not known. */
+export function useSpaceSessionId(spaceId: string): string | null {
+  const enabled = useSpacesEnabled();
+  const { data } = useQuery({
+    queryKey: spaceSessionKey(spaceId),
+    queryFn: ({ signal }) => getSpaceSession(spaceId, signal),
+    enabled,
+    staleTime: SPACE_SESSION_STALE_MS,
+    retry: false,
+  });
+  return data ?? null;
+}
+
 /**
  * The spaces shown beside a session (undefined until loaded or while spaces are off), and
  * whether the first answer is in: a panel waits for it before deciding a saved tab is gone.
@@ -194,6 +220,18 @@ export function useLinkedSpacesSync(): void {
       onSessionSpacesChanged((sessionId, spaces) => {
         queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
         void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
+      }),
+    [queryClient],
+  );
+  // A space's session, as the space code reads or changes it.
+  useEffect(
+    () =>
+      onSpaceSessionKnown((spaceId, sessionId) => {
+        if (sessionId === undefined) {
+          void queryClient.invalidateQueries({ queryKey: spaceSessionKey(spaceId) });
+        } else {
+          queryClient.setQueryData(spaceSessionKey(spaceId), sessionId);
+        }
       }),
     [queryClient],
   );
@@ -256,9 +294,13 @@ export function useShowSpaceInSession() {
       handlesActions?: boolean;
     }) => linkSpaceToSession(spaceId, sessionId, shown, { handlesActions }),
     scope: SESSION_SHELF_SCOPE,
-    onSuccess: (spaces, { sessionId }) => {
+    onSuccess: (spaces, { spaceId, sessionId, handlesActions = true }) => {
       queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
       void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
+      // A session shown the space to take its actions may now be the viewer's space session.
+      if (handlesActions) {
+        void queryClient.invalidateQueries({ queryKey: spaceSessionKey(spaceId) });
+      }
     },
   });
 }

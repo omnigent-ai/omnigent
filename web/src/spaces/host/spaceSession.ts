@@ -104,6 +104,24 @@ export function onSessionSpacesChanged(listener: SessionSpacesListener): () => v
   return () => sessionSpacesListeners.delete(listener);
 }
 
+type SpaceSessionListener = (appId: string, sessionId: string | null | undefined) => void;
+const spaceSessionListeners = new Set<SpaceSessionListener>();
+
+/**
+ * Tells of a space's session for the viewer as this module learns it: the session, `null` for
+ * none, or `undefined` when it may have changed and has to be read again.
+ */
+export function onSpaceSessionKnown(listener: SpaceSessionListener): () => void {
+  spaceSessionListeners.add(listener);
+  return () => spaceSessionListeners.delete(listener);
+}
+
+async function readSpaceSession(appId: string): Promise<string | null> {
+  const sessionId = await getSpaceSession(appId);
+  spaceSessionListeners.forEach((listener) => listener(appId, sessionId));
+  return sessionId;
+}
+
 async function showSpaceInSession(
   appId: string,
   sessionId: string,
@@ -111,6 +129,10 @@ async function showSpaceInSession(
 ): Promise<void> {
   const apps = await linkSpaceToSession(appId, sessionId, true, options);
   sessionSpacesListeners.forEach((listener) => listener(sessionId, apps));
+  // A session shown the space to take its actions may now be the viewer's space session.
+  if (options.handlesActions !== false) {
+    spaceSessionListeners.forEach((listener) => listener(appId, undefined));
+  }
 }
 
 /**
@@ -142,7 +164,7 @@ export async function openSpaceFullScreen(
   { keepSidebar = false, fullScreen = true }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
 ): Promise<void> {
   const sessionId = app.permissions.publish
-    ? await getSpaceSession(app.id).catch(() => null)
+    ? await readSpaceSession(app.id).catch(() => null)
     : null;
   if (sessionId !== null) {
     try {
@@ -471,7 +493,7 @@ export async function openSpaceSession(
   let registered: string | null | undefined;
   if (target !== undefined && deliver && actionId !== undefined) {
     try {
-      registered = await getSpaceSession(app.id);
+      registered = await readSpaceSession(app.id);
     } catch (error) {
       throw new DeliveryFailed(
         "UNAVAILABLE",
@@ -495,7 +517,7 @@ export async function openSpaceSession(
     }
     return "sent";
   }
-  const sessionId = registered !== undefined ? registered : await getSpaceSession(app.id);
+  const sessionId = registered !== undefined ? registered : await readSpaceSession(app.id);
   stopIfCancelled();
   if (sessionId !== null) {
     try {
@@ -626,7 +648,7 @@ export async function quoteInSpaceSession(
     exitSpaceRailFullScreen(railSessionId);
     return;
   }
-  const sessionId = app.permissions.publish ? await getSpaceSession(app.id) : null;
+  const sessionId = app.permissions.publish ? await readSpaceSession(app.id) : null;
   if (sessionId !== null) {
     queueSpaceComposerQuote(sessionId, kind, quote);
     if (kind === "reply") {
