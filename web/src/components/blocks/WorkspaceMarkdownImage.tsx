@@ -6,6 +6,7 @@ import { fetchFileContent, fileContentToBlob } from "@/hooks/useFileContent";
 import { pathInWorktree } from "@/hooks/useHostWorktrees";
 import { useSessionWorktrees } from "@/hooks/useSessionWorktrees";
 import { resolveChatFilePath, useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
+import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import {
   useFileViewer,
@@ -29,6 +30,10 @@ const RASTER_IMAGE_TYPES = new Set(RASTER_IMAGE_TYPES_BY_EXTENSION.values());
 function rasterImageType(path: string): string | undefined {
   const extension = path.match(/\.([^.]+)$/)?.[1].toLowerCase() ?? "";
   return RASTER_IMAGE_TYPES_BY_EXTENSION.get(extension);
+}
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
 }
 
 /** An assistant's workspace image, fetched with the displayed session's permissions. */
@@ -58,22 +63,26 @@ export function WorkspaceMarkdownImage({ path, alt }: { path: string; alt: strin
     url: string;
     blob: Blob;
     signal: AbortSignal;
+    worktreeKey: string;
   } | null>(null);
   const [failedKey, setFailedKey] = useState<string | null>(null);
   const [missingKey, setMissingKey] = useState<string | null>(null);
   const filename = path.split("/").pop() || alt || "Image";
+  const loadedHere = loaded?.key === imageKey ? loaded : null;
   // An agent working in a worktree nested in the workspace cites images relative to that
-  // worktree, so a relative path missing at the root is looked up in each nested worktree.
+  // worktree, so a relative path the root reports missing is looked up in each nested worktree.
   const searchWorktrees =
-    usesViewerWorkspace && missingKey === imageKey && resolved?.trusted === false;
+    usesViewerWorkspace && missingKey === imageKey && resolved?.trusted === false && !loadedHere;
   const hostId = useSessionHostId();
   const worktrees = useSessionWorktrees(
     searchWorktrees ? conversationId : null,
     hostId,
     searchWorktrees ? root : null,
   );
-  const worktreeKey =
-    searchWorktrees && root && worktrees.data?.status === "ok"
+  // A loaded image keeps the reads it came from, so a refetched worktree list can't reload it.
+  const worktreeKey = loadedHere
+    ? loadedHere.worktreeKey
+    : searchWorktrees && root && worktrees.data?.status === "ok"
       ? worktrees.data.worktrees
           .flatMap((worktree) => {
             const nested = pathInWorktree(root, worktree.path);
@@ -99,8 +108,11 @@ export function WorkspaceMarkdownImage({ path, alt }: { path: string; alt: strin
           const found = results.flatMap((result) =>
             result.status === "fulfilled" ? [result.value] : [],
           );
-          // The same file in two worktrees can't say which one the agent meant.
-          if (found.length !== 1) throw new Error("No single worktree has this image");
+          // Two copies, or a worktree that couldn't be read, can't say which one the agent meant.
+          const unread = results.some(
+            (result) => result.status === "rejected" && !isNotFound(result.reason),
+          );
+          if (found.length !== 1 || unread) throw new Error("No single worktree has this image");
           return found[0];
         })
       : fetchFileContent(conversationId, previewPath, controller.signal, { scope: previewScope });
@@ -120,11 +132,14 @@ export function WorkspaceMarkdownImage({ path, alt }: { path: string; alt: strin
         if (blob.size > MAX_IMAGE_BYTES) return;
         objectUrl = URL.createObjectURL(blob);
         setFailedKey(null);
-        setLoaded({ key: imageKey, url: objectUrl, blob, signal: controller.signal });
+        setLoaded({ key: imageKey, url: objectUrl, blob, signal: controller.signal, worktreeKey });
       })
-      .catch(() => {
-        // Missing files, denied reads and offline hosts keep the filename chip.
-        if (!controller.signal.aborted && !worktreeKey) setMissingKey(imageKey);
+      .catch((error: unknown) => {
+        // Missing files, denied reads and offline hosts keep the filename chip; only a
+        // confirmed miss at the root goes on to search the worktrees.
+        if (!controller.signal.aborted && !worktreeKey && isNotFound(error)) {
+          setMissingKey(imageKey);
+        }
       });
     return () => {
       controller.abort();
