@@ -3419,26 +3419,35 @@ async def test_cleanup_idempotent_for_unknown_session() -> None:
 # ── os_env gate: list_resources ──────────────────────────────────────────────
 
 
-def test_list_resources_suppresses_default_env_when_spec_has_no_os_env() -> None:
-    """list_resources omits the default environment when agent_spec.os_env is None.
+def test_list_resources_includes_default_env_when_spec_has_no_os_env() -> None:
+    """list_resources includes the default environment even when agent_spec.os_env is None.
 
-    Agents without an os_env block have no primary filesystem environment,
-    so the resource listing must not advertise one.
+    Workspace filesystem availability is controlled by the host's
+    ``allow_filesystem`` setting, not by whether the agent spec declares ``os_env``.
     """
-
     reg = SessionResourceRegistry()
     spec = SimpleNamespace(os_env=None)
 
     page = reg.list_resources("conv_no_env", agent_spec=spec)
 
     ids = [r.id for r in page.data]
-    # Default environment must be absent — the spec has no os_env so there
-    # is no primary filesystem environment to expose.  If this assertion
-    # fails, the gate was not applied and the UI would show a "Working
-    # folder" panel that can never return any files.
-    assert DEFAULT_ENVIRONMENT_ID not in ids, (
-        f"Default environment should be suppressed when os_env is None, but found ids: {ids}"
+    assert DEFAULT_ENVIRONMENT_ID in ids, (
+        f"Default environment should be present when host allows filesystem, got: {ids}"
     )
+
+
+def test_list_resources_suppresses_default_env_when_host_disables_filesystem(
+    tmp_path: Path,
+) -> None:
+    """list_resources and get_resource omit the default environment when allow_filesystem=False."""
+    reg = SessionResourceRegistry(allow_filesystem=False)
+    spec = _agent_spec_with_sandbox_none(tmp_path / "workspace")
+
+    page = reg.list_resources("conv_disabled", agent_spec=spec)
+
+    ids = [r.id for r in page.data]
+    assert DEFAULT_ENVIRONMENT_ID not in ids
+    assert reg.get_resource("conv_disabled", DEFAULT_ENVIRONMENT_ID) is None
 
 
 def test_list_resources_includes_default_env_when_spec_has_os_env(
@@ -3479,17 +3488,23 @@ def test_list_resources_includes_default_env_when_no_spec() -> None:
 # ── os_env gate: resolve_environment ────────────────────────────────────────
 
 
-def test_resolve_environment_raises_when_spec_has_no_os_env() -> None:
-    """resolve_environment raises ValueError when agent_spec.os_env is None.
-
-    The registry must not silently fall back to a synthetic default
-    environment when the spec explicitly has no os_env configured —
-    that would create an environment the agent cannot use.
-    """
-    reg = SessionResourceRegistry()
+def test_resolve_environment_synthesizes_default_when_spec_has_no_os_env(
+    tmp_path: Path,
+) -> None:
+    """resolve_environment uses the session workspace when agent_spec.os_env is None."""
+    reg = SessionResourceRegistry(runner_workspace=tmp_path, per_session_workspace=False)
     spec = SimpleNamespace(os_env=None)
 
-    with pytest.raises(ValueError, match="no os_env"):
+    env = reg.resolve_environment("conv_no_env", DEFAULT_ENVIRONMENT_ID, spec)
+    assert Path(env.cwd).resolve() == tmp_path.resolve()
+
+
+def test_resolve_environment_raises_when_host_disables_filesystem() -> None:
+    """resolve_environment rejects no-os_env fallback when allow_filesystem=False."""
+    reg = SessionResourceRegistry(allow_filesystem=False)
+    spec = SimpleNamespace(os_env=None)
+
+    with pytest.raises(ValueError, match="disabled by this host"):
         reg.resolve_environment("conv_no_env", DEFAULT_ENVIRONMENT_ID, spec)
 
 
@@ -3591,23 +3606,27 @@ def test_compute_default_env_root_no_runner_workspace_uses_absolute_spec_cwd(
     assert root == str(spec_cwd.resolve())
 
 
-def test_compute_default_env_root_no_os_env_returns_none(tmp_path: Path) -> None:
-    """
-    When the agent spec has no os_env, return None regardless of
-    whether runner_workspace is set.
-
-    Headless agents (no ``os_env``) intentionally don't expose the
-    filesystem; the runner_workspace override must not bypass that
-    gate. Without this check, host-launched headless agents would
-    suddenly grow filesystem access.
-    """
+def test_compute_default_env_root_no_os_env_uses_runner_workspace(tmp_path: Path) -> None:
+    """When agent_spec.os_env is None, compute_default_env_root still resolves runner_workspace."""
     reg = SessionResourceRegistry(
         runner_workspace=tmp_path,
         per_session_workspace=False,
     )
     spec = SimpleNamespace(os_env=None)
 
-    assert reg.compute_default_env_root("conv_headless", spec) is None
+    assert reg.compute_default_env_root("conv_no_os_env", spec) == str(tmp_path.resolve())
+
+
+def test_compute_default_env_root_host_disabled_returns_none(tmp_path: Path) -> None:
+    """When allow_filesystem=False, compute_default_env_root returns None."""
+    reg = SessionResourceRegistry(
+        runner_workspace=tmp_path,
+        per_session_workspace=False,
+        allow_filesystem=False,
+    )
+    spec = _agent_spec_with_sandbox_none(tmp_path)
+
+    assert reg.compute_default_env_root("conv_disabled", spec) is None
 
 
 def test_resolve_environment_runner_workspace_overrides_absolute_spec_cwd(

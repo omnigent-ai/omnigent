@@ -705,6 +705,7 @@ class HostRegistry:
         # server re-learns it from the reconnect handshake.
         self._gateway_inference: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
+        self._allow_filesystem: dict[str, bool] = {}
         # Callers waiting for a host to register on this replica, woken by register().
         self._registration_waiters: dict[
             tuple[int, str], list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]
@@ -845,6 +846,7 @@ class HostRegistry:
                 )
             else:
                 self._interactive_shells.pop(host_id, None)
+            self._allow_filesystem[host_id] = hello.allow_filesystem
             waiters = self._registration_waiters.pop(key, [])
         for loop, registered in waiters:
             with suppress(RuntimeError):  # the waiter's loop already closed
@@ -1075,6 +1077,15 @@ class HostRegistry:
         with self._lock:
             reported = self._interactive_shells.get(_canonical_host_id(host_id))
         return list(reported) if reported is not None else None
+
+    def allow_filesystem(self, host_id: str) -> bool:
+        """Return whether *host_id* allows workspace filesystem browsing.
+
+        Defaults to ``True`` when the host has not reported a value on this
+        replica or predates the field.
+        """
+        with self._lock:
+            return self._allow_filesystem.get(_canonical_host_id(host_id), True)
 
     async def admit_launch(
         self,

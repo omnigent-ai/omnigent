@@ -1496,6 +1496,7 @@ def create_runner_app(
     resource_registry: SessionResourceRegistry | None = None,
     runner_workspace: Path | None = None,
     per_session_workspace: bool = True,
+    allow_filesystem: bool = True,
     mcp_manager: RunnerMcpManager | None = None,
     auth_token: str | None = None,
     auth_token_factory: Callable[[], str | None] | None = None,
@@ -2353,6 +2354,7 @@ def create_runner_app(
             terminal_registry=terminal_registry,
             runner_workspace=runner_workspace,
             per_session_workspace=per_session_workspace,
+            allow_filesystem=allow_filesystem,
         )
     app.state.session_resource_registry = resource_registry
 

@@ -58,6 +58,9 @@ RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR = (
 # JSON-encoded ordered shell inventory discovered by the host daemon. The
 # runner uses this exact snapshot for native wrapper terminal declarations.
 RUNNER_INTERACTIVE_SHELLS_ENV_VAR = "OMNIGENT_RUNNER_INTERACTIVE_SHELLS"
+# "1" / "0" flag from the host daemon controlling whether workspace
+# filesystem, search, git diff, and GitHub browsing endpoints are enabled.
+RUNNER_ALLOW_FILESYSTEM_ENV_VAR = "OMNIGENT_RUNNER_ALLOW_FILESYSTEM"
 # Comma-separated names of the variables the launching CLI forwarded to this
 # runner, so env filters further down admit them to harness processes.
 RUNNER_SESSION_ENV_NAMES_ENV_VAR = "OMNIGENT_RUNNER_SESSION_ENV_NAMES"

@@ -364,6 +364,9 @@ class HostHelloFrame:
     :param interactive_shells: Ordered interactive shells installed on this
         machine, with its login shell first. ``None`` means an older host did
         not report an inventory.
+    :param allow_filesystem: Whether this host allows workspace filesystem,
+        search, git diff, and GitHub browsing for sessions. Defaults to
+        ``True`` (including for older hosts that omit the field).
     :param capabilities: Optional build-capability tokens this host advertises
         (see ``HOST_CAPABILITIES`` / ``CAP_*``). Empty from an older host that
         predates a given capability, so the server treats absence as "not
@@ -386,6 +389,7 @@ class HostHelloFrame:
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
     interactive_shells: list[str] | None = None
+    allow_filesystem: bool = True
     telemetry_opt_out: bool = False
     installation_id: str | None = None
     capabilities: list[str] = field(default_factory=list)
@@ -2050,6 +2054,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "interactive_shells": frame.interactive_shells,
+                "allow_filesystem": frame.allow_filesystem,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
                 "capabilities": list(frame.capabilities),
@@ -3436,6 +3441,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
             if msg.get("interactive_shells") is not None
             else None
         ),
+        allow_filesystem=_optional_bool(msg, "allow_filesystem", default=True),
         telemetry_opt_out=bool(msg.get("telemetry_opt_out", False)),
         installation_id=_optional_nullable_str(msg, "installation_id"),
         capabilities=_optional_str_list(msg, "capabilities"),
@@ -4399,17 +4405,18 @@ def _required_bool(msg: _JsonObject, key: str) -> bool:
     return val
 
 
-def _optional_bool(msg: _JsonObject, key: str) -> bool:
-    """Extract an optional boolean field, ``False`` when absent or null.
+def _optional_bool(msg: _JsonObject, key: str, *, default: bool = False) -> bool:
+    """Extract an optional boolean field, falling back to *default* when absent or null.
 
     :param msg: Decoded frame object.
     :param key: Field name.
-    :returns: The boolean value, or ``False`` for an older peer that omits it.
+    :param default: Value returned when the field is absent or null.
+    :returns: The boolean value, or *default* for an older peer that omits it.
     :raises ValueError: If the field is present and not a bool.
     """
     val = msg.get(key)
     if val is None:
-        return False
+        return default
     if not isinstance(val, bool):
         raise ValueError(f"frame field must be a bool: {key!r}")
     return val

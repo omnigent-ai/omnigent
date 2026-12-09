@@ -2064,43 +2064,42 @@ async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget
         "search_files",
     ],
 )
-async def test_filesystem_endpoints_return_404_when_spec_has_no_os_env(
-    registry: SessionResourceRegistry,
+async def test_filesystem_endpoints_return_404_when_host_disables_filesystem(
+    workspace: Path,
     method: str,
     path_suffix: str,
     json_body: dict | None,
 ) -> None:
-    """All Phase-3 filesystem/shell endpoints return 404 when the agent spec
-    has no os_env.
-
-    The ``_require_os_env`` guard in the runner must fire before any
-    environment resolution so no synthetic filesystem is exposed.  A 404
-    is the correct status: the resource conceptually does not exist for
-    this session.
-
-    :param registry: Registry with a real caller-process environment
-        (the guard fires before the registry is consulted).
-    :param method: HTTP method for the endpoint under test.
-    :param path_suffix: URL suffix after the environment id segment.
-    :param json_body: Optional JSON request body.
-    """
+    """All Phase-3 filesystem/shell endpoints return 404 when allow_filesystem=False."""
+    disabled_registry = SessionResourceRegistry(
+        runner_workspace=workspace,
+        per_session_workspace=False,
+        allow_filesystem=False,
+    )
 
     async def _session_handler(request: httpx.Request) -> httpx.Response:
-        """Return a session snapshot pointing at a no-os_env agent."""
         assert request.url.path == "/v1/sessions/conv_test"
-        return httpx.Response(200, json={"id": "conv_test", "agent_id": "ag_no_env"})
+        return httpx.Response(200, json={"id": "conv_test", "agent_id": "ag_with_env"})
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
-        """Return a spec with no os_env for the agent under test."""
-        assert agent_id == "ag_no_env"
-        return AgentSpec(spec_version=1, name="no-env", executor=ExecutorSpec(), os_env=None)
+        assert agent_id == "ag_with_env"
+        return AgentSpec(
+            spec_version=1,
+            name="with-env",
+            executor=ExecutorSpec(),
+            os_env=OSEnvSpec(
+                type="caller_process",
+                cwd=str(workspace),
+                sandbox=OSEnvSandboxSpec(type="none"),
+            ),
+        )
 
     server_client = httpx.AsyncClient(
         transport=httpx.MockTransport(_session_handler),
         base_url="http://server",
     )
     app = create_runner_app(
-        resource_registry=registry,
+        resource_registry=disabled_registry,
         server_client=server_client,
         spec_resolver=_resolver,
     )
@@ -2112,18 +2111,58 @@ async def test_filesystem_endpoints_return_404_when_spec_has_no_os_env(
     ):
         resp = await client.request(method, base + path_suffix, json=json_body)
 
-    # 404 — the guard fires before any env resolution; the resource does
-    # not exist for a spec with no os_env.  Any other status (200/500)
-    # would mean the guard was bypassed.
     assert resp.status_code == 404, (
         f"{method} {path_suffix} returned {resp.status_code}, "
-        f"expected 404 from _require_os_env guard. "
-        f"Body: {resp.text}"
+        f"expected 404 when host disables filesystem. Body: {resp.text}"
     )
-    # The detail message must mention os_env so callers can diagnose the issue.
-    assert "no os_env" in resp.json().get("detail", ""), (
-        f"Expected 'no os_env' in detail, got: {resp.json()}"
+    assert "disabled by this host" in resp.json().get("detail", ""), (
+        f"Expected 'disabled by this host' in detail, got: {resp.json()}"
     )
+
+
+@pytest.mark.asyncio
+async def test_filesystem_and_environment_work_without_os_env_when_host_allows(
+    workspace: Path,
+) -> None:
+    """Agents without os_env (e.g. ACP) still serve file tree and default env when host allows."""
+    reg = SessionResourceRegistry(
+        runner_workspace=workspace,
+        per_session_workspace=False,
+        allow_filesystem=True,
+    )
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_acp"
+        return httpx.Response(200, json={"id": "conv_acp", "agent_id": "ag_acp"})
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        assert agent_id == "ag_acp"
+        return AgentSpec(spec_version=1, name="acp-agent", executor=ExecutorSpec(), os_env=None)
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    app = create_runner_app(
+        resource_registry=reg,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    transport = httpx.ASGITransport(app=app)
+    base = f"/v1/sessions/conv_acp/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+    async with (
+        server_client,
+        httpx.AsyncClient(transport=transport, base_url="http://runner") as client,
+    ):
+        env_resp = await client.get(base)
+        fs_resp = await client.get(f"{base}/filesystem")
+        changes_resp = await client.get(f"{base}/changes")
+
+    assert env_resp.status_code == 200, env_resp.text
+    assert env_resp.json()["metadata"]["root"] == str(workspace.resolve())
+    assert fs_resp.status_code == 200, fs_resp.text
+    assert any(entry["name"] == "hello.txt" for entry in fs_resp.json()["data"])
+    assert changes_resp.status_code == 200, changes_resp.text
 
 
 # ── diff endpoint ────────────────────────────────────────────────────────────

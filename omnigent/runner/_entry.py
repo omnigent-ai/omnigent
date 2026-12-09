@@ -104,6 +104,20 @@ def _host_interactive_shells_from_env() -> list[str] | None:
     return shells or None
 
 
+def _host_allow_filesystem_from_env() -> bool:
+    """Read whether the host daemon allows workspace filesystem browsing.
+
+    Defaults to ``True`` when the env var is unset (CLI-local runners or
+    older hosts).
+    """
+    from omnigent.runner.identity import RUNNER_ALLOW_FILESYSTEM_ENV_VAR
+
+    raw = os.environ.get(RUNNER_ALLOW_FILESYSTEM_ENV_VAR)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
 def _apply_host_interactive_shells(spec: AgentSpec) -> None:
     """Replace a native wrapper's portable terminals with its host inventory."""
     from omnigent.native.native_coding_agents import (
@@ -1978,6 +1992,7 @@ def create_app(
         terminal_registry=_terminal_registry,
         runner_workspace=runner_workspace,
         per_session_workspace=isolate_session,
+        allow_filesystem=_host_allow_filesystem_from_env(),
         mcp_manager=mcp_manager,
         auth_token=runner_auth_token,
         auth_token_factory=auth_token_factory,

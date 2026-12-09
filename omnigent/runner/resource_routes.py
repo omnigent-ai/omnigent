@@ -1260,13 +1260,12 @@ def register_resource_routes(
     app.state.terminal_attach_handler = terminal_resource_attach_ws
 
     async def _require_os_env(session_id: str) -> AgentSpec | None:
-        spec = await _resolve_session_agent_spec(session_id)
-        if spec is not None and getattr(spec, "os_env", None) is None:
+        if not getattr(resource_registry, "allow_filesystem", True):
             raise HTTPException(
                 status_code=404,
-                detail="Session agent has no os_env configured; filesystem API unavailable.",
+                detail="Workspace filesystem access is disabled by this host.",
             )
-        return spec
+        return await _resolve_session_agent_spec(session_id)
 
     @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem")
     async def list_environment_root(
