@@ -6774,84 +6774,99 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   });
 
   // A real hook/store journey guards hidden polling and shared catch-up across shell consumers.
-  it("pauses hidden-tab health, status and journal requests and catches up once on show", async () => {
-    const id = "conv_visible_polls";
-    let hidden = false;
-    vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
-      hidden ? "hidden" : "visible",
-    );
-    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
-    const show = async (nextHidden: boolean) => {
-      hidden = nextHidden;
+  it.each([true, false])(
+    "uses the hidden-tab polling policy with reduced_ui_polling=%s",
+    async (reducedPolling) => {
+      const id = "conv_visible_polls";
+      let hidden = false;
+      vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+        hidden ? "hidden" : "visible",
+      );
+      vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+      const show = async (nextHidden: boolean) => {
+        hidden = nextHidden;
+        await act(async () => {
+          document.dispatchEvent(new Event("visibilitychange"));
+          await vi.advanceTimersByTimeAsync(1);
+        });
+      };
+      seedSession(id, []);
+      const sinks = routeStreamOpens();
+      const route = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/v1/info")
+          return mockResponse({ features: { reduced_ui_polling: reducedPolling } });
+        if (url.startsWith("/health?"))
+          return mockResponse({ sessions: { [id]: { runner_online: true } } });
+        if (url.includes("/journal?")) return mockResponse(journalPage([journalEntry(0)]));
+        return route(input, init);
+      });
+      const info = await capabilities.resolveServerInfo();
+      const previousFeatures = info.features;
+      info.features = { ...info.features, reduced_ui_polling: reducedPolling };
+      onTestFinished(() => {
+        info.features = previousFeatures;
+      });
+      const controller = new AbortController();
+      const bound = bindConversationForTest(id, { abortController: controller });
+      const loop = startStreamPump(id, controller, bound.set, bound.get);
+      const sessions = [{ id }];
+      const view = renderHook(
+        () => {
+          useRunnerHealth(sessions);
+          // The shell has consumers in the transcript, Tasks tab and tab-opening helper.
+          useSessionJournal("conv_journal_fallback", true);
+          useSessionJournal("conv_journal_fallback", true);
+          return useSessionJournal("conv_journal_fallback", true);
+        },
+        {
+          wrapper: ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client }, children),
+        },
+      );
+      onTestFinished(async () => {
+        view.unmount();
+        controller.abort();
+        for (const sink of sinks) sink.close();
+        await loop;
+        vi.restoreAllMocks();
+      });
       await act(async () => {
-        document.dispatchEvent(new Event("visibilitychange"));
         await vi.advanceTimersByTimeAsync(1);
       });
-    };
-    seedSession(id, []);
-    const sinks = routeStreamOpens();
-    const route = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.startsWith("/health?"))
-        return mockResponse({ sessions: { [id]: { runner_online: true } } });
-      if (url.includes("/journal?")) return mockResponse(journalPage([journalEntry(0)]));
-      return route(input, init);
-    });
-    const controller = new AbortController();
-    const bound = bindConversationForTest(id, { abortController: controller });
-    const loop = startStreamPump(id, controller, bound.set, bound.get);
-    const sessions = [{ id }];
-    const view = renderHook(
-      () => {
-        useRunnerHealth(sessions);
-        // The shell has consumers in the transcript, Tasks tab and tab-opening helper.
-        useSessionJournal("conv_journal_fallback", true);
-        useSessionJournal("conv_journal_fallback", true);
-        return useSessionJournal("conv_journal_fallback", true);
-      },
-      {
-        wrapper: ({ children }: { children: ReactNode }) =>
-          createElement(QueryClientProvider, { client }, children),
-      },
-    );
-    onTestFinished(async () => {
-      view.unmount();
-      controller.abort();
-      for (const sink of sinks) sink.close();
-      await loop;
-      vi.restoreAllMocks();
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1);
-    });
-    const counts = () => {
-      const paths = fetchMock.mock.calls.map(
-        ([url]) => new URL(String(url), "http://test").pathname,
+      const counts = () => {
+        const paths = fetchMock.mock.calls.map(
+          ([url]) => new URL(String(url), "http://test").pathname,
+        );
+        return ["/health", `/v1/sessions/${id}`, "/v1/sessions/conv_journal_fallback/journal"].map(
+          (path) => paths.filter((value) => value === path).length,
+        );
+      };
+      expect(counts()).toEqual([1, 0, 1]);
+      // Complete a fallback before hiding, as in a tab whose catch-up query is already cached.
+      await act(async () => {
+        await advanceWithHeartbeats(() => sinks.at(-1)!, 30_000);
+      });
+      await show(true);
+      const before = counts();
+      await act(async () => {
+        await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
+      });
+      expect(counts().map((count, index) => count - before[index])).toEqual(
+        reducedPolling ? [0, 0, 0] : [7, 1, 6],
       );
-      return ["/health", `/v1/sessions/${id}`, "/v1/sessions/conv_journal_fallback/journal"].map(
-        (path) => paths.filter((value) => value === path).length,
+      await show(false);
+      expect(counts().map((count, index) => count - before[index])).toEqual(
+        reducedPolling ? [1, 1, 1] : [7, 1, 6],
       );
-    };
-    expect(counts()).toEqual([1, 0, 1]);
-    // Complete a fallback before hiding, as in a tab whose catch-up query is already cached.
-    await act(async () => {
-      await advanceWithHeartbeats(() => sinks.at(-1)!, 30_000);
-    });
-    await show(true);
-    const before = counts();
-    await act(async () => {
-      await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
-    });
-    expect(counts().map((count, index) => count - before[index])).toEqual([0, 0, 0]);
-    await show(false);
-    expect(counts().map((count, index) => count - before[index])).toEqual([1, 1, 1]);
-    const caughtUp = counts();
-    await act(async () => {
-      await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
-    });
-    expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
-  });
+      const caughtUp = counts();
+      await act(async () => {
+        await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
+      });
+      expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
+    },
+  );
 
   it("reopens the stream after a transport drop, then stops on [DONE]", async () => {
     seedSession("conv_loop", []);

@@ -1,10 +1,16 @@
-/** Run only while visible, using onVisible for catch-up (the interval callback by default). */
+import { reducedUiPollingEnabled } from "./capabilities";
+
+/** Apply the server's visibility policy, catching up once when a paused tab is shown. */
 export function startVisibleInterval(
   callback: () => void,
   intervalMs: number,
   onVisible: () => void = callback,
 ): () => void {
   if (typeof document === "undefined" || typeof window === "undefined") return () => {};
+  if (!reducedUiPollingEnabled()) {
+    const timer = window.setInterval(callback, intervalMs);
+    return () => window.clearInterval(timer);
+  }
   let timer: number | undefined;
   const clear = () => {
     window.clearInterval(timer);

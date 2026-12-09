@@ -43,7 +43,7 @@
 //     deduping by item id.
 
 import { startVisibleInterval } from "@/lib/visibleInterval";
-import { getCachedServerInfo } from "@/lib/capabilities";
+import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import type {
@@ -7504,7 +7504,11 @@ export async function startStreamPump(
   // snapshot fetch (or the periodic tick) is skipped rather than issuing a
   // duplicate concurrent backfill.
   const runGuardedStatusReconcile = (): void => {
-    if (statusReconcileInFlight || document.visibilityState === "hidden") return;
+    if (
+      statusReconcileInFlight ||
+      (reducedUiPollingEnabled() && document.visibilityState === "hidden")
+    )
+      return;
     statusReconcileInFlight = true;
     void reconcileActiveSessionStatus(id, controller, set, get, missedEventRecovery).finally(() => {
       statusReconcileInFlight = false;
