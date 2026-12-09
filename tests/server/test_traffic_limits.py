@@ -144,7 +144,7 @@ class _Clock:
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     fake = _Clock()
-    monkeypatch.setattr(traffic_limits.time, "monotonic", fake)
+    monkeypatch.setattr(traffic_limits, "_monotonic", fake)
     return fake
 
 
