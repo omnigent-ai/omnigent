@@ -18,6 +18,8 @@ const ask = (responders: string[], reason = "owner", raised_by_user_id: string |
 describe("needsWhom", () => {
   it("says you, a named person, a group, or nothing once answered", () => {
     expect(needsWhom(ask(["kasey@example.com"]), "kasey@example.com")).toEqual({ kind: "you" });
+    // Approvers are typed by hand, so letter case doesn't matter.
+    expect(needsWhom(ask(["Kasey@Example.com"]), "kasey@example.com")).toEqual({ kind: "you" });
     expect(needsWhom(ask(["corey.zumar@example.com"]), "kasey@example.com")).toMatchObject({
       kind: "other",
       label: "Needs Corey",
@@ -39,7 +41,7 @@ describe("needsWhom", () => {
 
   it("isn't waiting on the person who raised the ask", () => {
     const raised = ask(
-      ["kasey@example.com", "corey@example.com"],
+      ["Kasey@Example.com", "corey@example.com"],
       "product-ok",
       "kasey@example.com",
     );

@@ -96,6 +96,7 @@ from omnigent.entities.project_ticket import (
 from omnigent.entities.project_ticket_legacy import legacy_ticket_notes
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.product_approval import lists_user
 from omnigent.server.project_status_cache import (
     STATUS_INPUTS,
     StatusInput,
@@ -1986,7 +1987,7 @@ class ProjectTicketStore:
             user_id=project.user_id, config=_decode_config(project.config)
         )
         _, _, answerers, _ = self._ask_routing(session, routing_project, ticket)
-        if actor.user_id not in answerers:
+        if not lists_user(answerers, actor.user_id):
             return False
         asks = self._human_asks(session, ticket)
         if asks and asks[-1].end is None and asks[-1].session_id is None:
@@ -1998,7 +1999,11 @@ class ProjectTicketStore:
                     SqlProjectTicketEvent.position == asks[-1].start,
                 )
             )
-            if raised is not None and raised.agent_id is None and raised.user_id == actor.user_id:
+            if (
+                raised is not None
+                and raised.agent_id is None
+                and lists_user({raised.user_id}, actor.user_id)
+            ):
                 return False
         return True
 
@@ -3028,7 +3033,8 @@ class ProjectTicketStore:
             return named
         # A person who raised the ask is asking someone else.
         requester = ticket.requested_by
-        if requester in self._project_members(session, owner, ticket) and requester != asker:
+        members = self._project_members(session, owner, ticket)
+        if lists_user(members, requester) and not lists_user({asker}, requester):
             return {requester}
         return {owner}
 
@@ -3142,7 +3148,7 @@ class ProjectTicketStore:
         )
 
         reason, responders, answerers, plain = self._ask_routing(session, routing_project, ticket)
-        if only_for_viewer and viewer not in responders:
+        if only_for_viewer and not lists_user(responders, viewer):
             return reason, responders, None
         owner_pending = owner_sign_off_pending(ticket.labels, ticket.requested_by)
         # An approver's product-ok answers the ask only when no risk-ok is also owed.
@@ -3222,10 +3228,12 @@ class ProjectTicketStore:
             raised is not None and raised.session_id is None and raised.agent_id is None
         )
         asker = raised.user_id if raised is not None and raised_by_person else None
-        if raised_by_person and viewer == asker:
+        if raised_by_person and lists_user({asker}, viewer):
             return None
         answerers = [
-            r for r in responders if r is not None and not (raised_by_person and r == asker)
+            r
+            for r in responders
+            if r is not None and not (raised_by_person and lists_user({asker}, r))
         ]
         since = (
             _batched(
@@ -3240,7 +3248,7 @@ class ProjectTicketStore:
                 row
                 for row in since
                 if row.position > start
-                and (row.user_id in answerers if answerers else row.user_id is None)
+                and (lists_user(answerers, row.user_id) if answerers else row.user_id is None)
             ]
             if since is not None and (answerers or not raised_by_person)
             else session.scalars(
@@ -3250,7 +3258,7 @@ class ProjectTicketStore:
                     *by_person,
                     SqlProjectTicketEvent.position > start,
                     SqlProjectTicketEvent.kind.in_((*NEW_UPDATE_KINDS, *NEW_COMMENT_KINDS)),
-                    SqlProjectTicketEvent.user_id.in_(answerers)
+                    func.lower(SqlProjectTicketEvent.user_id).in_({r.lower() for r in answerers})
                     if answerers
                     else SqlProjectTicketEvent.user_id.is_(None),
                 )
@@ -3338,7 +3346,7 @@ class ProjectTicketStore:
                 and row.position > start
                 and row.session_id is None
                 and row.agent_id is None
-                and row.user_id in approvers
+                and lists_user(approvers, row.user_id)
             ):
                 return True
             had = has

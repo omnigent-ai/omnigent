@@ -16,8 +16,12 @@ export function needsWhom(
 ): NeedsWhom {
   if (waitingOn === undefined) return undefined;
   if (waitingOn === null) return null;
-  const responders = waitingOn.responders.filter((id) => id !== waitingOn.raised_by_user_id);
-  if (viewer !== null && responders.includes(viewer)) return { kind: "you" };
+  // Emails are typed by hand: match them ignoring case, as the server does.
+  const raisedBy = waitingOn.raised_by_user_id?.toLowerCase();
+  const responders = waitingOn.responders.filter((id) => id.toLowerCase() !== raisedBy);
+  const viewerId = viewer?.toLowerCase();
+  if (viewerId !== undefined && responders.some((id) => id.toLowerCase() === viewerId))
+    return { kind: "you" };
   const names = responders.map((id) => personName(id));
   const first = names[0]?.split(" ")[0];
   const label = !first

@@ -45,9 +45,10 @@ async def test_needs_human_asks_reach_only_their_responders_and_clear_for_all(
         f"/v1/projects/{project['id']}/shares", json={"user_id": BOB}, headers=_as_user(ALICE)
     )
     assert shared.status_code == 200, shared.text
+    # Approvers are typed by hand: one listed in other letter case still gets and answers asks.
     configured = await client.patch(
         f"/v1/projects/{project['id']}",
-        json={"config": {"product_approvers": [BOB]}},
+        json={"config": {"product_approvers": [BOB.upper()]}},
         headers=_as_user(ALICE),
     )
     assert configured.status_code == 200, configured.text
