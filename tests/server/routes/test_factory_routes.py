@@ -421,11 +421,20 @@ async def test_shared_projects_past_the_first_page_are_reachable(
     assert "shared_next_cursor" not in own and len(own["data"]) == 3
     assert {entry.get("permission_level") for entry in listing["shared_projects"]} == {LEVEL_READ}
 
-    # Legacy clients resolve a label-only folder by name from the owned data field.
+    # The board lists shared projects with the caller's own, each under its owner.
+    assert sorted(entry["id"] for entry in listing["data"]) == sorted(shared)
+    assert {entry["owner_user_id"] for entry in listing["data"]} == {ALICE}
+    # Its own pages reach them all too, continuing after a shared project's id.
+    page = (await client.get("/v1/projects", params={"limit": 2}, headers=AS_BOB)).json()
+    after = {"limit": 2, "after": page["last_id"]}
+    tail = (await client.get("/v1/projects", params=after, headers=AS_BOB)).json()
+    assert page["has_more"] is True and tail["has_more"] is False
+    assert sorted(entry["id"] for entry in page["data"] + tail["data"]) == sorted(shared)
+
+    # A label-only folder named like a shared project still promotes to the caller's own.
     name = listing["shared_projects"][0]["name"]
     session_id = _seed_session(db_uri, BOB)
     SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omni_project": name})
-    assert not any(entry["name"] == name for entry in listing["data"])
     promoted = await client.post("/v1/projects", json={"name": name}, headers=AS_BOB)
     assert promoted.status_code == 200, promoted.text
     owned_id = promoted.json()["id"]
@@ -455,7 +464,8 @@ async def test_shared_project_pages_are_bounded_and_refuse_a_bad_cursor(
     assert page["data"] == [] and page["next_cursor"] is not None
     assert [name for name, _ in provider.calls].count("shared_with_me") == 3
     listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
-    assert listing["data"] == [] and listing["shared_projects"] == []
+    # A share stands after Factory is off, so the board lists it; Factory's page doesn't.
+    assert len(listing["data"]) == 10 and listing["shared_projects"] == []
     assert "shared_next_cursor" in listing
     bad = await client.get(
         "/v1/factory/shared-projects", params={"after": "not-a-cursor"}, headers=AS_BOB
