@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import MappingProxyType
 
@@ -87,6 +88,9 @@ def test_config_parses_endpoint_limits() -> None:
         {"messages_per_sec": 5, "burst": 10},
         {"max_message_size": 1000},
         {"burst": 10},
+        {"messages_per_second": float("inf")},
+        {"messages_per_second": float("nan")},
+        {"max_message_bytes": float("inf")},
     ],
 )
 def test_config_rejects_invalid_values(endpoint_config: dict[str, object]) -> None:
@@ -94,6 +98,21 @@ def test_config_rejects_invalid_values(endpoint_config: dict[str, object]) -> No
         websocket_limits_from_config(
             {"traffic_limits": {"websocket": {"sessions_updates": endpoint_config}}}
         )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"traffic_limits": False},
+        {"traffic_limits": []},
+        {"traffic_limits": {"websocket": []}},
+        {"traffic_limits": {"websocket": False}},
+        {"traffic_limits": {"websocket": {"sessions_updates": None}}},
+    ],
+)
+def test_config_rejects_malformed_sections(config: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="must be a mapping"):
+        websocket_limits_from_config(config)
 
 
 def test_config_rejects_unknown_section_key() -> None:
@@ -181,6 +200,52 @@ def test_rate_limit_closes_with_try_again_later(clock: _Clock) -> None:
     assert events == [f"disconnect:{WS_CLOSE_TRY_AGAIN_LATER}", "handler_done"]
 
 
+def test_tiny_rate_caps_the_retry_hint(clock: _Clock) -> None:
+    limits = _limits(sessions_updates=WebSocketMessageLimit(messages_per_second=1e-310, burst=1))
+    with _app(limits, []).websocket_connect("/v1/sessions/updates") as ws:
+        ws.send_text("only")
+        assert ws.receive_text() == "only"
+        ws.send_text("over")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_text()
+    assert closed.value.code == WS_CLOSE_TRY_AGAIN_LATER
+    assert json.loads(closed.value.reason)["retry_after_s"] == 60
+
+
+def test_limiter_sends_one_close_and_nothing_after_it(clock: _Clock) -> None:
+    sent: list[dict[str, object]] = []
+    inbound = iter(
+        [{"type": "websocket.connect"}] + [{"type": "websocket.receive", "text": "frame"}] * 3
+    )
+
+    async def handler(scope: object, receive: object, send: object) -> None:
+        await receive()  # type: ignore[operator]
+        await send({"type": "websocket.accept"})  # type: ignore[operator]
+        while (await receive())["type"] == "websocket.receive":  # type: ignore[operator]
+            await send({"type": "websocket.send", "text": "reply"})  # type: ignore[operator]
+        # Normal cleanup after the disconnect: a late frame and a clean close.
+        await send({"type": "websocket.send", "text": "late"})  # type: ignore[operator]
+        await send({"type": "websocket.close", "code": 1000})  # type: ignore[operator]
+
+    async def receive() -> dict[str, object]:
+        return next(inbound)
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+
+    limits = _limits(sessions_updates=WebSocketMessageLimit(messages_per_second=1, burst=2))
+    middleware = WebSocketMessageLimitsMiddleware(handler, limits)  # type: ignore[arg-type]
+    scope = {"type": "websocket", "path": "/v1/sessions/updates", "root_path": ""}
+    asyncio.run(middleware(scope, receive, send))  # type: ignore[arg-type]
+    assert [m["type"] for m in sent] == [
+        "websocket.accept",
+        "websocket.send",
+        "websocket.send",
+        "websocket.close",
+    ]
+    assert sent[-1]["code"] == WS_CLOSE_TRY_AGAIN_LATER
+
+
 def test_rate_limit_refills_over_time(clock: _Clock) -> None:
     limits = _limits(sessions_updates=WebSocketMessageLimit(messages_per_second=2, burst=2))
     with _app(limits, []).websocket_connect("/v1/sessions/updates") as ws:
@@ -228,16 +293,26 @@ def test_unconfigured_endpoint_and_http_pass_through(clock: _Clock) -> None:
     assert client.get("/v1/sessions").text == "ok"
 
 
-def test_callable_source_is_read_per_connection(clock: _Clock) -> None:
+def test_callable_source_is_read_once_per_connection(clock: _Clock) -> None:
     current = {"limits": NO_WEBSOCKET_LIMITS}
-    client = _app(lambda: current["limits"], [])
+    reads: list[int] = []
+
+    def source() -> WebSocketLimits:
+        reads.append(1)
+        return current["limits"]
+
+    client = _app(source, [])
     with client.websocket_connect("/v1/sessions/updates") as ws:
+        ws.send_text("free")
+        assert ws.receive_text() == "free"
+        # A change made while this connection is open applies to new connections only.
+        current["limits"] = _limits(
+            sessions_updates=WebSocketMessageLimit(messages_per_second=1, burst=1)
+        )
         for _ in range(5):
             ws.send_text("free")
             assert ws.receive_text() == "free"
-    current["limits"] = _limits(
-        sessions_updates=WebSocketMessageLimit(messages_per_second=1, burst=1)
-    )
+    assert len(reads) == 1
     with client.websocket_connect("/v1/sessions/updates") as ws:
         ws.send_text("one")
         assert ws.receive_text() == "one"

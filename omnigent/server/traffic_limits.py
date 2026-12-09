@@ -101,8 +101,10 @@ class WebSocketMessageLimit:
     def __post_init__(self) -> None:
         if self.max_message_bytes is not None and self.max_message_bytes < 1:
             raise ValueError("max_message_bytes must be at least 1")
-        if self.messages_per_second is not None and not self.messages_per_second > 0:
-            raise ValueError("messages_per_second must be greater than 0")
+        if self.messages_per_second is not None and not (
+            math.isfinite(self.messages_per_second) and self.messages_per_second > 0
+        ):
+            raise ValueError("messages_per_second must be a finite number greater than 0")
         if self.burst is not None and self.burst < 1:
             raise ValueError("burst must be at least 1")
 
@@ -145,8 +147,8 @@ def _optional_number(raw: Mapping[str, Any], key: str, cast: type) -> Any:
     value = raw.get(key)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"{key} must be a number, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError(f"{key} must be a finite number, got {value!r}")
     if cast is int and value != int(value):
         raise ValueError(f"{key} must be a whole number, got {value!r}")
     return cast(value)
@@ -168,11 +170,15 @@ def websocket_limits_from_config(config: Mapping[str, Any]) -> WebSocketLimits:
     :raises ValueError: If the block is malformed, names an unknown endpoint or
         key, or sets ``burst`` without ``messages_per_second``.
     """
-    section = config.get(TRAFFIC_LIMITS_CONFIG_KEY) or {}
+    section = config.get(TRAFFIC_LIMITS_CONFIG_KEY)
+    if section is None:
+        return NO_WEBSOCKET_LIMITS
     if not isinstance(section, Mapping):
         raise ValueError(f"{TRAFFIC_LIMITS_CONFIG_KEY} must be a mapping")
     _reject_unknown_keys(section, _SECTION_KEYS, TRAFFIC_LIMITS_CONFIG_KEY)
-    raw_endpoints = section.get("websocket") or {}
+    raw_endpoints = section.get("websocket")
+    if raw_endpoints is None:
+        return NO_WEBSOCKET_LIMITS
     if not isinstance(raw_endpoints, Mapping):
         raise ValueError(f"{TRAFFIC_LIMITS_CONFIG_KEY}.websocket must be a mapping")
     endpoints: dict[str, WebSocketMessageLimit] = {}
@@ -232,7 +238,13 @@ class _ConnectionBudget:
             self._tokens = min(float(limit.bucket_size), self._tokens + (now - self._last) * rate)
             self._last = now
             if self._tokens < 1.0:
-                retry_after = min(_MAX_RETRY_AFTER_S, max(1, math.ceil(limit.bucket_size / rate)))
+                # A tiny rate makes this division overflow to inf, so cap before ceil.
+                refill_s = limit.bucket_size / rate
+                retry_after = (
+                    _MAX_RETRY_AFTER_S
+                    if refill_s >= _MAX_RETRY_AFTER_S
+                    else max(1, math.ceil(refill_s))
+                )
                 return WS_CLOSE_TRY_AGAIN_LATER, _close_reason(
                     "rate_limited", "ws_messages", retry_after_s=retry_after
                 )
