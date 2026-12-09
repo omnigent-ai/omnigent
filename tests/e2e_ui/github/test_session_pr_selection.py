@@ -244,7 +244,7 @@ def test_session_pr_list_long_title(
         panel.get_by_role("button", name="Cancel", exact=True).click()
     row = panel.get_by_role("button", name=label, exact=True)
     expect(row).to_have_attribute("title", label)
-    title_text = row.locator(".truncate")
+    title_text = row.locator(".truncate", has_text="Keep pull requests recognizable")
     expect(title_text).to_have_css("white-space", "nowrap")
     expect(title_text).to_have_css("text-overflow", "ellipsis")
     assert title_text.evaluate("element => element.scrollWidth > element.clientWidth")
