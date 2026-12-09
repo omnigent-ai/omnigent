@@ -986,6 +986,91 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([]);
   });
 
+  // Guard lazy choices and stale-save recovery through the real Team controls.
+  it("repairs placement with listed choices and reloads a stale Manager save", async () => {
+    const path = `${PROJECT}/factory/identities/${REVIEWER_ID}/placement`;
+    const expected = {
+      host_id: "lost",
+      workspace: "/old",
+      use_worktree: null,
+      base_branch: null,
+      agent_id: null,
+    };
+    const current = { ...expected, workspace: "/new" };
+    let stale = true;
+    const view = {
+      host_name: null,
+      host_id: "lost",
+      workspace: "/old",
+      use_worktree: null,
+      base_branch: null,
+      agent_name: "The project's agent",
+      expected,
+      unavailable: { host: "The owner's host is unavailable. Ask the owner to change it." },
+      can_edit: ["placement", "agent"],
+      choices: {
+        placement: [
+          {
+            choice: { from: "project" },
+            label: "Use the project's settings",
+            host_name: "Project computer",
+            workspace: "/project",
+            online: false,
+          },
+        ],
+        agent: [{ choice: { from: "project" }, label: "The project's agent" }],
+      },
+    };
+    const recorded = serve({
+      owned: false,
+      level: MANAGER,
+      override(method, url, body) {
+        if (url !== path) return;
+        if (method === "GET") {
+          return [200, stale ? view : { ...view, workspace: current.workspace, expected: current }];
+        }
+        if (method === "PUT") {
+          expect(body).toEqual({
+            placement: { from: "project" },
+            expected: stale ? expected : current,
+          });
+          return stale
+            ? [409, { current }]
+            : [200, { ...expected, host_id: null, workspace: null }];
+        }
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    expect(recorded.some((call) => call.path.endsWith("/placement"))).toBe(false);
+    pick(dialog, "Reviewer");
+    expect(await within(dialog).findByText(view.unavailable.host)).toBeInTheDocument();
+    const select = await within(dialog).findByRole("combobox", { name: "Role placement" });
+    expect(
+      within(select).getByRole("option", { name: /Project computer.*offline/ }),
+    ).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: "0" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
+    expect(
+      await within(dialog).findByText(/Reload the current values before saving again/),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Save placement and agent" })).toBeDisabled();
+    stale = false;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reload role placement" }));
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("button", { name: "Reload role placement" })).toBeNull(),
+    );
+    expect(within(dialog).getByText("/new")).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "Role placement" }), {
+      target: { value: "0" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
+    expect(
+      await within(dialog).findByText(/new placement and agent apply at the next start/),
+    ).toBeInTheDocument();
+  });
+
   it("lets a Manager edit protected roles while owner settings stay hidden", async () => {
     const recorded = serve({ owned: false, level: MANAGER });
     renderHome();

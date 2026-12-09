@@ -54,6 +54,7 @@ import {
   normalizedOverrides,
   type SessionOverrides,
 } from "./FactoryIdentitySettings";
+import { FactoryIdentityPlacement } from "./FactoryIdentityPlacement";
 
 /** Character caps; the server also validates UTF-8 byte and storage limits. */
 const NAME_MAX_CHARS = 60;
@@ -939,6 +940,13 @@ function IdentityPane({
           readOnly={!canEdit || busy}
         />
         <AgentAndModel custom={customSettings} open={settingsOpen} onOpenChange={setSettingsOpen}>
+          {settingsOpen && access.canManage && !access.owner && (
+            <FactoryIdentityPlacement
+              projectId={projectId}
+              identityId={identity.id}
+              onSaved={refresh}
+            />
+          )}
           <IdentitySessionSettings
             projectId={projectId}
             overrides={overrides}

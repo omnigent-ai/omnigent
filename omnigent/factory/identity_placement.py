@@ -1,0 +1,400 @@
+"""Owner-authorized placement and agent choices for human project Managers."""
+
+import asyncio
+import logging
+from collections.abc import Sequence
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy.orm import Session
+
+from omnigent.entities import Agent, Project
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, not_found
+from omnigent.factory.agent_rules import (
+    find_agent,
+    require_agent_keeps_approval,
+    usable_by_identities,
+)
+from omnigent.factory.identity_store import (
+    IDENTITY_MAX_COUNT,
+    LEAD_IDENTITY_ID,
+    ProjectIdentity,
+    identity_key,
+    retired_identities,
+)
+from omnigent.factory.module import gate
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.session_defaults import _validate_model
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, with_project_defaults
+from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.routes._session_create_validation import (
+    validate_factory_project_runtime_config,
+)
+from omnigent.stores.host_store import Host, host_is_live
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+
+_logger = logging.getLogger(__name__)
+PLACEMENT_KEYS = ("host_id", "workspace", "use_worktree", "base_branch")
+
+
+class ExpectedPlacement(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    host_id: str | None
+    workspace: str | None
+    use_worktree: bool | None
+    base_branch: str | None
+    agent_id: str | None
+
+
+class PlacementChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    placement: dict[str, Any] | None = None
+    agent: dict[str, Any] | None = None
+    expected: ExpectedPlacement
+
+
+def _unlisted() -> HTTPException:
+    return HTTPException(status_code=422, detail="Pick one of the listed choices")
+
+
+def _own(identity: ProjectIdentity) -> dict[str, Any]:
+    return {
+        **{key: identity.session_overrides.get(key) for key in PLACEMENT_KEYS},
+        "agent_id": identity.agent_id,
+    }
+
+
+def _public_id(identity: ProjectIdentity) -> str:
+    return LEAD_IDENTITY_ID if identity.is_lead else identity.id
+
+
+class PlacementChoices:
+    def __init__(
+        self,
+        request: Request,
+        factory: FactoryRuntime,
+        project: Project,
+        caller: FactoryCaller,
+        identity: ProjectIdentity,
+        identities: Sequence[ProjectIdentity],
+    ) -> None:
+        self.factory = factory
+        self.project = project
+        self.caller = caller
+        self.identity = identity
+        self.host_store = getattr(request.app.state, "host_store", None)
+        self.hosts: dict[str, Host | None] = {}
+        self.agents: dict[str, Agent | None] = {}
+        self.placements: list[dict[str, Any]] = [
+            {"choice": {"from": "project"}, "label": "Use the project's settings"}
+        ]
+        self.agent_choices: list[dict[str, Any]] = []
+        self.sources: dict[str, ProjectIdentity] = {}
+        retired = retired_identities(project.config.get(FACTORY_CONFIG_KEY, {}))
+        self._add_agent({"from": "project"}, "The project's agent", project.config.get("agent_id"))
+        for source in identities:
+            if source.id == identity.id or source.id in retired:
+                continue
+            source_id = _public_id(source)
+            self.sources[source_id] = source
+            host_id = source.session_overrides.get("host_id")
+            host = self.get_host(host_id) if host_id else None
+            if self._owned(host):
+                self.placements.append(
+                    {
+                        "choice": {"from": "identity", "identity_id": source_id},
+                        "label": f"Same as {source.name}",
+                        **self._placement(source.session_overrides),
+                    }
+                )
+            if source.agent_id:
+                self._add_agent(
+                    {"from": "identity", "identity_id": source_id},
+                    f"The {source.name}'s agent",
+                    source.agent_id,
+                )
+        if factory.agent_store is not None:
+            for agent in factory.agent_store.list(limit=100).data:
+                if agent.operator_authored and usable_by_identities(agent, project):
+                    self.agents[agent.id] = agent
+                    self._add_agent({"from": "server", "agent_id": agent.id}, agent.name, agent.id)
+        self.placements[0].update(self._placement(project.config))
+        try:
+            self.validate_runtime(self.effective({}))
+        except HTTPException as exc:
+            self.placements[0]["unavailable"] = str(exc.detail)
+
+    def get_host(self, host_id: str) -> Host | None:
+        if host_id not in self.hosts:
+            self.hosts[host_id] = self.host_store.get_host(host_id) if self.host_store else None
+        return self.hosts[host_id]
+
+    def _owned(self, host: Host | None) -> bool:
+        return (
+            host is not None
+            and host.user_id == self.project.user_id
+            and host.sandbox_provider is None
+        )
+
+    def _agent(self, agent_id: str | None) -> Agent | None:
+        if not agent_id:
+            return None
+        if agent_id not in self.agents:
+            self.agents[agent_id] = find_agent(self.factory, agent_id)
+        return self.agents[agent_id]
+
+    def _add_agent(self, choice: dict[str, str], label: str, agent_id: str | None) -> None:
+        agent = self._agent(agent_id)
+        if agent is not None and usable_by_identities(agent, self.project):
+            self.agent_choices.append(
+                {
+                    "choice": choice,
+                    "label": agent.name
+                    if agent.operator_authored or agent.created_by == self.caller.user_id
+                    else label,
+                }
+            )
+
+    def _placement(self, config: dict[str, Any]) -> dict[str, Any]:
+        host_id = config.get("host_id")
+        host = self.get_host(host_id) if host_id and host_id != SANDBOX_HOST_CHOICE else None
+        return {
+            **{key: config.get(key) for key in PLACEMENT_KEYS},
+            "host_name": (
+                host.name
+                if self._owned(host) and host is not None
+                else "Sandbox"
+                if config.get("host_type") == "managed" or host_id == SANDBOX_HOST_CHOICE
+                else None
+            ),
+            "online": host_is_live(host) if self._owned(host) and host is not None else None,
+        }
+
+    def view(self) -> dict[str, Any]:
+        effective = self.effective(self.identity.session_overrides)
+        placement = self._placement(effective)
+        unavailable: dict[str, str] = {}
+        host_id = effective.get("host_id")
+        if host_id:
+            if not self._owned(self.get_host(host_id)):
+                unavailable["host"] = (
+                    "The owner's host is unavailable. Ask the owner to change it."
+                )
+            elif not placement["online"]:
+                unavailable["host"] = (
+                    "The owner's host is offline. Connect a host before starting."
+                )
+        agent_id = self.identity.agent_id or self.project.config.get("agent_id")
+        agent = self._agent(agent_id)
+        label = "The role's agent" if self.identity.agent_id else "The project's agent"
+        if agent is None or not usable_by_identities(agent, self.project):
+            unavailable["agent"] = "The owner's agent is unavailable. Ask the owner to change it."
+        elif agent.operator_authored or agent.created_by == self.caller.user_id:
+            label = agent.name
+        if agent is not None and usable_by_identities(agent, self.project):
+            try:
+                _validate_model(self.factory, agent, effective.get("model"))
+            except (OmnigentError, ValueError, OSError):
+                unavailable["model"] = (
+                    "The saved model cannot be verified for the owner's agent. "
+                    "Ask the owner to change it."
+                )
+        try:
+            self.validate_runtime(effective)
+        except HTTPException as exc:
+            unavailable.setdefault("placement", str(exc.detail))
+        return {
+            **placement,
+            "agent_name": label if agent_id else None,
+            "expected": _own(self.identity),
+            "unavailable": unavailable,
+            "choices": {"placement": self.placements, "agent": self.agent_choices},
+            "can_edit": [] if self.caller.source_session_id else ["placement", "agent"],
+        }
+
+    def effective(self, overrides: dict[str, Any]) -> dict[str, Any]:
+        managed = not overrides.get("host_id") and (
+            self.project.config.get("host_type") == "managed"
+            or self.project.config.get("host_id") == SANDBOX_HOST_CHOICE
+        )
+        config = with_project_defaults(overrides, self.project.config, managed=managed)
+        if overrides.get("host_id"):
+            config.pop("host_type", None)
+        elif managed:
+            config["host_type"] = "managed"
+        return config
+
+    def validate_runtime(self, effective: dict[str, Any]) -> None:
+        config = dict(effective)
+        host_id = config.get("host_id")
+        if host_id and host_id != SANDBOX_HOST_CHOICE and not self._owned(self.get_host(host_id)):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "The owner's host is unavailable. "
+                    "Ask the owner to fix the project's host and folder."
+                ),
+            )
+        try:
+            asyncio.run(
+                validate_factory_project_runtime_config(
+                    config, user_id=self.project.user_id, host_store=self
+                )
+            )
+        except OmnigentError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{exc.message}. Ask the owner to fix the project's host and folder.",
+            ) from exc
+
+    def resolve(self, body: PlacementChange) -> dict[str, Any]:
+        changes: dict[str, Any] = {}
+        if body.placement is not None:
+            if not any(item["choice"] == body.placement for item in self.placements):
+                raise _unlisted()
+            source = (
+                self.sources[body.placement["identity_id"]].session_overrides
+                if body.placement["from"] == "identity"
+                else {}
+            )
+            changes.update({key: source.get(key) for key in PLACEMENT_KEYS})
+        if body.agent is not None:
+            if not any(item["choice"] == body.agent for item in self.agent_choices):
+                raise _unlisted()
+            choice = body.agent
+            changes["agent_id"] = (
+                self.sources[choice["identity_id"]].agent_id
+                if choice["from"] == "identity"
+                else choice.get("agent_id")
+            )
+        overrides = dict(self.identity.session_overrides)
+        for key in PLACEMENT_KEYS:
+            if key in changes:
+                if changes[key] is None:
+                    overrides.pop(key, None)
+                else:
+                    overrides[key] = changes[key]
+        self.validate_runtime(self.effective(overrides))
+        agent_id = changes.get("agent_id", self.identity.agent_id) or self.project.config.get(
+            "agent_id"
+        )
+        agent = self._agent(agent_id)
+        if agent_id and (agent is None or not usable_by_identities(agent, self.project)):
+            raise _unlisted()
+        if agent is not None:
+            try:
+                require_agent_keeps_approval(self.factory, agent, self.identity.name)
+            except OmnigentError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "The selected agent cannot be used by this role. "
+                        "Ask the owner to change it."
+                    ),
+                ) from exc
+            try:
+                _validate_model(
+                    self.factory, agent, overrides.get("model", self.project.config.get("model"))
+                )
+            except OmnigentError as exc:
+                raise HTTPException(status_code=422, detail=exc.message) from exc
+        return changes
+
+
+def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
+    router = APIRouter(include_in_schema=False)
+    manager = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE))]
+    person = Annotated[
+        FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
+    ]
+    path = "/projects/{project_id}/factory/identities/{identity_id}/placement"
+
+    @router.get(path)
+    async def get_placement(request: Request, identity_id: str, caller: manager) -> dict[str, Any]:
+        factory = factory_for(request, caller.project.user_id)
+
+        def read() -> dict[str, Any]:
+            identities = factory.identities.list_identities(
+                caller.project.id, limit=IDENTITY_MAX_COUNT + 1
+            ).items
+            parsed = identity_key(identity_id)
+            identity = next((item for item in identities if item.id == parsed), None)
+            if identity is None:
+                raise not_found()
+            return PlacementChoices(
+                request, factory, caller.project, caller, identity, identities
+            ).view()
+
+        return await asyncio.to_thread(read)
+
+    @router.put(path)
+    async def put_placement(request: Request, identity_id: str, caller: person) -> Any:
+        factory = factory_for(request, caller.project.user_id)
+        try:
+            body = PlacementChange.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            raise _unlisted() from exc
+        if body.placement is None and body.agent is None:
+            raise _unlisted()
+        owner_user_id = caller.project.user_id
+
+        def authorize(project: Project, session: Session) -> None:
+            nonlocal owner_user_id
+            owner_user_id = project.user_id
+            if (
+                not factory.may_be_enabled()
+                or not factory.enabled_for(project.user_id)
+                or not factory.project_active(project)
+            ):
+                raise not_found()
+            level = factory.project_level(project, caller.user_id, session=session)
+            if level is None:
+                raise not_found()
+            if level < LEVEL_MANAGE:
+                raise OmnigentError(
+                    "This needs Manager access to the project", code=ErrorCode.FORBIDDEN
+                )
+
+        def resolve(
+            project: Project, identity: ProjectIdentity, identities: Sequence[ProjectIdentity]
+        ) -> dict[str, Any]:
+            if identity.id in retired_identities(project.config.get(FACTORY_CONFIG_KEY, {})):
+                raise HTTPException(status_code=422, detail="Restore the role first")
+            return PlacementChoices(
+                request, factory, project, caller, identity, identities
+            ).resolve(body)
+
+        identity, saved = await asyncio.to_thread(
+            factory.identities.update_placement,
+            caller.project.id,
+            identity_id,
+            actor_user_id=caller.user_id,
+            expected=body.expected.model_dump(),
+            authorize=authorize,
+            resolve=resolve,
+        )
+        current = _own(identity)
+        if not saved:
+            return JSONResponse(status_code=409, content={"current": current})
+        for key, value in current.items():
+            if value != getattr(body.expected, key):
+                _logger.info(
+                    "Identity placement changed actor=%s project=%s identity=%s "
+                    "key=%s old=%r new=%r",
+                    caller.user_id,
+                    identity.project_id,
+                    identity.id,
+                    key,
+                    getattr(body.expected, key),
+                    value,
+                )
+        if access.announce_projects_changed is not None:
+            access.announce_projects_changed(owner_user_id)
+        return current
+
+    return router
