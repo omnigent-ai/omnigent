@@ -159,6 +159,11 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.rate_limits import (
+    PerUserRateLimitMiddleware,
+    RateLimitsSource,
+    rate_limits_from_config,
+)
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
@@ -2116,6 +2121,7 @@ def create_app(
     role_sessions: "RoleSessions | None" = None,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
     traffic_shed: TrafficShedSource | None = None,
+    rate_limits: RateLimitsSource | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2180,6 +2186,10 @@ def create_app(
         :mod:`omnigent.server.traffic_shed`). A static policy or a zero-arg callable
         read on every request; ``None`` reads ``traffic_shed`` from the server
         config, and with no such block nothing is installed.
+    :param rate_limits: Per-user request budgets by traffic class (see
+        :mod:`omnigent.server.rate_limits`). A static value or a zero-arg callable read
+        on every request; ``None`` reads ``rate_limits`` from the server config, and
+        with no such block nothing is installed.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -3629,6 +3639,12 @@ def create_app(
             app.state.feature_flags.enabled(Feature.SERVING_CAPACITY) and single_flight_enabled()
         ),
     )
+    # Inside the request-metrics middleware, which binds the authenticated user.
+    resolved_rate_limits = (
+        rate_limits_from_config(resolved_server_config) if rate_limits is None else rate_limits
+    )
+    if resolved_rate_limits is not None:
+        app.add_middleware(PerUserRateLimitMiddleware, source=resolved_rate_limits)
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the
