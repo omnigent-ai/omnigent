@@ -4,7 +4,7 @@ An event-loop regression test starts the real server (and its runner or host),
 starts a :class:`ResponsivenessProbe`, runs the heavy operation, and asserts
 that every probe call that overlapped the operation finished quickly::
 
-    with ResponsivenessProbe(rest_probe(base_url, "/health")) as probe:
+    with rest_probe(base_url, "/health") as call, ResponsivenessProbe(call) as probe:
         probe.wait_for_samples(5)  # warm, healthy baseline before the load
         started = probe.mark()
         run_heavy_operation()
