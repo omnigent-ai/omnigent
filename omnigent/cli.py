@@ -7661,7 +7661,7 @@ def import_session_command(
                 timeout=120.0,
             )
 
-        trimmed = False
+        trimmed = imported.trimmed
         try:
             response = _post(imported.items)
             # A deployment's request-size cap can sit below the server's own limits.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 from collections.abc import AsyncIterator
@@ -259,6 +260,36 @@ def test_import_command_passes_full_history_to_the_loader(
 
     assert result.exit_code == 0, result.output
     load.assert_called_once_with("claude", session_id, full_history=full_history)
+
+
+@respx.mock
+def test_import_command_notes_a_session_the_loader_trimmed_to_fit(tmp_path: Path) -> None:
+    """A session the loader cut to fit the import caps gets the same note as a refused body."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def0123456b9"
+    _write_claude_transcript(tmp_path, session_id, text="a long session")
+    respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_cut", "status": "imported", "item_count": 1}
+        )
+    )
+    from omnigent.session_import import local as local_import
+
+    load = local_import.load_local_session
+    with (
+        patch("omnigent.cli._resolve_attach_server", return_value=_BASE),
+        patch(
+            "omnigent.session_import.local.load_local_session",
+            lambda *args, **kwargs: dataclasses.replace(load(*args, **kwargs), trimmed=True),
+        ),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--session", session_id, "--full-history"],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "only its history from the last compaction onward" in result.output
 
 
 @respx.mock

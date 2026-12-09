@@ -599,17 +599,22 @@ def _claude_compaction_item(item: ClaudeTranscriptItem) -> NewConversationItem:
         for block in blocks
         if isinstance(block, dict) and isinstance(block.get("text"), str) and block["text"]
     ).strip()
+    message: dict[str, object] = {"type": "message", **item.data}
+    if not summary:
+        # Resume from the fallback text rather than from an empty user turn.
+        summary = _CLAUDE_COMPACTION_FALLBACK_SUMMARY
+        message["content"] = [{"type": "input_text", "text": summary}]
     return NewConversationItem(
         type="compaction",
         response_id=item.response_id,
         data=parse_item_data(
             "compaction",
             {
-                "summary": summary or _CLAUDE_COMPACTION_FALLBACK_SUMMARY,
+                "summary": summary,
                 # Placeholder; the import route anchors it to the item stored before it.
                 "last_item_id": "claude:compaction",
                 "token_count": 0,
-                "compacted_messages": [{"type": "message", **item.data}],
+                "compacted_messages": [message],
             },
         ),
     )
@@ -660,9 +665,8 @@ def load_claude_session(
         )
         for item in source_items
     ]
-    if full_history:
-        items = _items_within_import_cap(items)
-    if not items:
+    capped = _items_within_import_cap(items) if full_history else items
+    if not capped:
         raise SessionImportNotFoundError(
             f"Claude Code session {session_id!r} has no importable history"
         )
@@ -670,8 +674,9 @@ def load_claude_session(
         source="claude",
         external_session_id=session_id,
         workspace=_claude_workspace(transcript_path),
-        items=tuple(items),
+        items=tuple(capped),
         native_title=_claude_native_title(transcript_path),
+        trimmed=len(capped) < len(items),
     )
 
 
@@ -1144,16 +1149,17 @@ def load_codex_session(
     items, workspace = _codex_items_from_records(
         chain(inherited, [] if first is None else [first], own_records)
     )
-    items = _items_within_import_cap(items)
-    if not items:
+    capped = _items_within_import_cap(items)
+    if not capped:
         raise SessionImportNotFoundError(f"Codex session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="codex",
         external_session_id=session_id,
         workspace=workspace,
-        items=tuple(items),
+        items=tuple(capped),
         native_title=_codex_native_title(home, session_id, thread_row),
         archived=_codex_thread_archived(home, thread_row, rollout_path),
+        trimmed=len(capped) < len(items),
     )
 
 

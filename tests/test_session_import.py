@@ -1083,6 +1083,7 @@ def test_load_claude_session_full_history_keeps_every_turn_and_resumes_from_the_
         "message",
     ]
     assert imported.items[2].data.model_dump()["summary"] == "summary of the conversation so far"
+    assert not imported.trimmed
     assert _claude_message_texts(imported) == [
         "first question before compaction",
         "early reply",
@@ -1100,6 +1101,41 @@ def test_load_claude_session_full_history_keeps_every_turn_and_resumes_from_the_
     ]
 
 
+@pytest.mark.parametrize("content", ["", [], [{"type": "text", "text": "  "}]])
+def test_load_claude_session_full_history_resumes_from_fallback_text_for_an_empty_summary(
+    tmp_path: Path,
+    content: object,
+) -> None:
+    """An empty summary shows and resumes from the fallback text, never an empty turn."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    transcript = tmp_path / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "user",
+            "uuid": "user-0",
+            "cwd": "/repo",
+            "message": {"role": "user", "content": "before"},
+        },
+        {
+            "type": "user",
+            "uuid": "compact-1",
+            "isCompactSummary": True,
+            "message": {"role": "user", "content": content},
+        },
+        {"type": "user", "uuid": "user-1", "message": {"role": "user", "content": "after"}},
+    ]
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    fallback = local_import._CLAUDE_COMPACTION_FALLBACK_SUMMARY
+    assert imported.items[1].data.model_dump()["summary"] == fallback
+    assert _claude_cold_resume_texts(imported, cwd=tmp_path) == [fallback, "after"]
+
+
 def test_load_claude_session_full_history_trims_to_the_last_compaction_above_the_item_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1113,6 +1149,7 @@ def test_load_claude_session_full_history_trims_to_the_last_compaction_above_the
 
     assert [item.type for item in imported.items] == ["compaction", "message", "message"]
     assert _claude_message_texts(imported) == ["follow-up after compaction", "later reply"]
+    assert imported.trimmed
 
 
 def test_load_claude_session_full_history_with_two_compactions_resumes_from_the_second(
@@ -1799,6 +1836,7 @@ def test_load_codex_session_trims_to_the_last_compaction_only_above_the_item_cap
     imported = load_codex_session(session_id, codex_home=tmp_path)
 
     assert _codex_item_texts(imported) == (post if trimmed else pre + post)
+    assert imported.trimmed is trimmed
     assert imported.items[0].type == ("compaction" if trimmed else "message")
     baseline = [["compaction summary baseline"]] if compacted else []
     assert _codex_compaction_baselines(imported) == baseline

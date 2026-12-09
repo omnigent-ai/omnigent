@@ -52,9 +52,9 @@ compact. A transcript that grew past 2 MB without ever compacting imports whole 
 trimming only ever drops records the agent has already summarized away.
 
 `omnigent import --full-history` skips the trim. Each continuation summary then
-becomes a `compaction` item carrying the summary as its compacted context, as a
-live claude-native session stores it, so a cold resume still starts from the last
-summary. Past the import caps below, the import keeps its last compaction onward.
+becomes a `compaction` item carrying the summary as its compacted context, so a
+cold resume still starts from the last summary. Past the import caps below, the
+import keeps its last compaction onward and says so.
 
 ## Importing Codex rollouts
 
