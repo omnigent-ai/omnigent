@@ -236,6 +236,7 @@ export function ProjectFileRow({
       ) : (
         <button
           type="button"
+          title={name}
           className="flex min-w-0 flex-1 items-center gap-3 text-left hover:underline"
           onClick={() => onOpen(file.id, isLink ? "details" : "view")}
         >

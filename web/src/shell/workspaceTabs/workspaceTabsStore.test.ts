@@ -1362,6 +1362,105 @@ describe("restored resources", () => {
   });
 });
 
+describe("space tabs", () => {
+  const board: WorkspaceTab = {
+    id: "S",
+    place: { kind: "space", id: "board" },
+    binding: { kind: "space", id: "board" },
+    openedBy: "restore",
+  };
+  const draft: WorkspaceTab = {
+    id: "D",
+    place: { kind: "space" },
+    binding: { kind: "space" },
+    openedBy: "user",
+  };
+
+  it("removes the tabs of spaces no longer shown, landing as a close, and can't reopen them", () => {
+    const { store } = makeStore({ initial: initial([files, board, draft], "S") });
+    store.removeSpaceTabs(["board", undefined]);
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F"]);
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.reopenClosed()).toBeNull();
+    expectInvariant(store);
+  });
+
+  it("opens a space in its own bound tab, which another place can't take over", async () => {
+    const { store } = makeStore();
+    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
+    const tab = store.selectedTab()!;
+    expect(tab).toMatchObject({ binding: { kind: "space", id: "board" } });
+    // The same space reuses its tab; a file opened over it gets its own.
+    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
+    expect(
+      store.tabs().filter((other) => "place" in other && other.place.kind === "space"),
+    ).toHaveLength(1);
+    await store.open({ place: file("a.ts") }, { opener: "user", disposition: "current" });
+    expect(store.findTab(tab.id)?.place).toEqual({ kind: "space", id: "board" });
+  });
+
+  it("reopens a space tab the viewer closed", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    expect(store.findTab(store.reopenClosed()!)?.place).toEqual({ kind: "space", id: "board" });
+  });
+
+  it("puts a closed space tab back where it was, unselected, and takes it off the closed list", async () => {
+    const { store } = makeStore({ initial: initial([board, files], "F") });
+    await store.close("S");
+    expect(store.restoreClosedSpaceTab("board")).toBe(true);
+    const [restored, other] = store.tabs();
+    expect(restored).toMatchObject({ place: { kind: "space", id: "board" } });
+    expect(other.id).toBe("F");
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expectInvariant(store);
+  });
+
+  it("forgets the closed tab of a space no longer shown, so nothing brings it back", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    expect(store.snapshot().canReopen).toBe(true);
+    store.removeSpaceTabs(["board"]);
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.recentPlaces("F").map((recent) => recent.place.kind)).not.toContain("space");
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+  });
+
+  it("doesn't put a closed space tab back past the tab cap", async () => {
+    const many = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+      id: `t${index}`,
+      place: file(`f${index}.ts`),
+      openedBy: "restore" as const,
+    }));
+    const { store } = makeStore({ initial: initial([...many, board], "S") });
+    await store.close("S");
+    await store.open({ place: file("last.ts") }, { opener: "user", disposition: "background" });
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+
+  it("doesn't reopen or restore a closed space tab whose space has a tab again", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    await store.open(
+      { place: { kind: "space", id: "board" } },
+      { opener: "restore", disposition: "background", position: "end" },
+    );
+    // Neither Reopen closed tab nor the refused-hide restore brings back a second tab, and Reopen
+    // closed tab isn't offered.
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expect(store.tabs().filter((tab) => "place" in tab && tab.place.kind === "space")).toHaveLength(
+      1,
+    );
+  });
+});
+
 describe("closing other tabs releases browser views after the tabs went", () => {
   const web: WorkspaceTab = {
     id: "W",

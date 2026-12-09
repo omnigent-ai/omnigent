@@ -6652,12 +6652,16 @@ class CreateProjectRequest(BaseModel):
         at most 100 characters; unique among the caller's projects.
     :param config: Optional default session settings (opaque JSON object).
         Omitted / empty stores no defaults.
+    :param factory_enabled: Whether the caller intends to turn on Factory after
+        creation. This lets the server validate connected-host runtime defaults
+        before the project row is written; Factory opt-in remains a separate route.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str
     config: dict[str, Any] = Field(default_factory=dict)
+    factory_enabled: Annotated[bool, Strict()] = False
 
     @field_validator("name")
     @classmethod

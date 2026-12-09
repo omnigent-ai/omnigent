@@ -278,16 +278,17 @@ describe("mobile sidebar drawer swipe to close", () => {
   it("follows the finger and closes once released past a third of its width", () => {
     stubMobileLayout(true);
     const { onClose, drawer } = renderDrawer();
+    const row = screen.getByRole("link", { name: "conv_a" });
 
-    touch(drawer, "touchstart", 300, 0);
-    touch(drawer, "touchmove", 250, 60);
-    touch(drawer, "touchmove", 100, 120);
+    touch(row, "touchstart", 300, 0);
+    touch(row, "touchmove", 250, 60);
+    touch(row, "touchmove", 100, 120);
 
     expect(drawer.style.transform).toBe("translateX(-50%)");
     expect(screen.getByTestId("sidebar-scrim").style.opacity).toBe("0.5");
     expect(onClose).not.toHaveBeenCalled();
 
-    touch(drawer, "touchend", 0, 400);
+    touch(row, "touchend", 0, 400);
 
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(drawer.style.transform).toBe("");

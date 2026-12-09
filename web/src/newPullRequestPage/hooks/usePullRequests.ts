@@ -92,6 +92,7 @@ import {
   sessionRecordOwner,
 } from "@/lib/pullRequestRecord";
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { ASSOCIATION_REPLY } from "@/lib/sessionPullRequestReply";
 import type { CodeHostReadPriority } from "@/lib/nativeBridge";
 import {
   infoReadMeta,
@@ -437,6 +438,8 @@ export interface PullRequestInfo {
   prs?: PullRequestAssociation[];
   selected_pr_url?: string;
   tracking_available?: boolean;
+  /** `"association"` on a link or unlink answer that lists only the session's PRs. */
+  reply?: typeof ASSOCIATION_REPLY;
   /**
    * Set by this client when the session's host answered with its whole list of the session's
    * PRs, rather than this Mac's links standing in or a partial answer. Never sent by the server.
@@ -1865,7 +1868,7 @@ export async function updateSessionPr(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, reply: ASSOCIATION_REPLY }),
     },
   );
   if (!response.ok) throw await errorFromResponse(response);
