@@ -80,12 +80,12 @@ _GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S = 15.0
 # expires, so a live session's HTTP callbacks never present an expired
 # token. Well under the server-side token TTL.
 _MANAGED_MINT_REFRESH_SKEW_S = 300.0
-# A rate-limited mint waits at least the server's Retry-After, else a jittered
-# backoff that doubles per consecutive 429 from this start up to the cap.
+# A rate-limited mint waits the server's Retry-After, else a jittered backoff that
+# doubles per consecutive 429 from this start; both are capped at the maximum.
 _MINT_RATE_LIMIT_INITIAL_BACKOFF_S = 1.0
-_MINT_RATE_LIMIT_MAX_DELAY_S = 60.0
-# Callbacks wait for a rate-limited mint until it has been limited this long, then
-# fail as before. Under the server's 60s wait for the runner to take a message.
+_MINT_RATE_LIMIT_MAX_DELAY_S = 120.0
+# Callbacks wait up to this long, from a run's first 429, for a rate-limited mint
+# (under the server's 60s wait for the runner to take a message).
 _MINT_RATE_LIMIT_CALLBACK_WAIT_S = 45.0
 _logger = logging.getLogger(__name__)
 
@@ -462,7 +462,8 @@ class _RunnerDatabricksAuth(ThreadedAuth):
 
         Nothing is sent while the mint is rate limited: the request waits until
         the mint may be retried. Once the mint has been limited for
-        ``_MINT_RATE_LIMIT_CALLBACK_WAIT_S`` the request fails as before.
+        ``_MINT_RATE_LIMIT_CALLBACK_WAIT_S`` the request raises
+        :class:`RunnerAuthRateLimitedError`.
 
         :param request: The outgoing httpx request.
         :yields: The authenticated request, then any retry :meth:`auth_flow` makes.
@@ -1098,7 +1099,8 @@ class _ManagedMintTokenFactory:
 
     A 429 is neither a refusal nor an auth failure: no mint is sent again
     until the server's ``Retry-After`` (or a jittered backoff that resets only
-    after a successful mint) has passed. See :meth:`rate_limit`.
+    after a successful mint), capped at ``_MINT_RATE_LIMIT_MAX_DELAY_S``, has
+    passed. See :meth:`rate_limit`.
     """
 
     def __init__(
@@ -1260,6 +1262,9 @@ class _ManagedMintTokenFactory:
 
     def _hold_after_rate_limit(self, response: httpx.Response, since: float | None) -> None:
         """Hold the next mint until ``Retry-After``, else a jittered backoff that grows per 429.
+
+        A hint longer than ``_MINT_RATE_LIMIT_MAX_DELAY_S`` waits the cap, so one
+        oversized hint cannot keep a runner from retrying for good.
 
         :param response: The mint's 429 response.
         :param since: When this run of 429s began, or ``None`` for its first.

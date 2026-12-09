@@ -1336,7 +1336,9 @@ def _rate_limited_mint(mint_url: str, retry_after: str | None = None) -> httpx.H
 
 
 @pytest.mark.parametrize(
-    ("retry_after", "minimum_wait_s"), [("3", 3.0), (None, 1.0)], ids=["retry-after", "no-hint"]
+    ("retry_after", "minimum_wait_s"),
+    [("3", 3.0), (None, 1.0), ("300", 120.0)],
+    ids=["retry-after", "no-hint", "hint-over-cap"],
 )
 def test_managed_mint_factory_waits_out_a_rate_limited_mint(
     monkeypatch: pytest.MonkeyPatch,
@@ -1347,7 +1349,8 @@ def test_managed_mint_factory_waits_out_a_rate_limited_mint(
 
     A rate limit is neither a refusal nor an auth failure, so nothing latches.
     Until the retry time the factory sends no mint, and callbacks fail fast
-    with the time left instead of re-minting on every request.
+    with the time left instead of re-minting on every request. A hint past
+    the cap waits the cap.
 
     :param monkeypatch: Pytest patch fixture for the mint and the clock.
     :param retry_after: The 429's ``Retry-After`` header, if any.

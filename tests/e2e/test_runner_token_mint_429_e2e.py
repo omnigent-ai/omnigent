@@ -55,8 +55,7 @@ from tests.e2e.helpers import final_assistant_text
 # Long enough that a runner which honors the limit must retry several times.
 _LIMIT_WINDOW_S = 10.0
 
-# Without Retry-After, clients back off starting around a second. Retrying a
-# 429 sooner than this is hammering (the reported runner retried in ~0.01 s).
+# Without Retry-After, clients back off from about 1 s; retrying a 429 sooner is hammering.
 _MIN_RETRY_GAP_WITHOUT_HINT_S = 0.25
 
 _MINT_ROUTE = re.compile(r"/v1/runners/(?P<runner_id>[^/?\s]+)/token")
@@ -326,14 +325,14 @@ def test_rate_limited_token_mint_does_not_fail_first_turn(
     )
 
     failures = []
-    # Symptoms 1 and 3: the first turn fails at once and never recovers.
+    # The first turn must complete on its own once the mint limit lifts.
     reply = final_assistant_text(body)
     if body["status"] != "completed" or marker not in reply:
         failures.append(
             f"the first turn did not complete on its own after the mint limit lifted: "
             f"status={body['status']!r}, reply={reply!r}"
         )
-    # Symptom 2: each 429 is retried at once, ignoring Retry-After.
+    # Each 429 retry must wait for Retry-After, or back off when there is no hint.
     retry_gaps = [
         later.at - earlier.at for earlier, later in itertools.pairwise(attempts) if earlier.limited
     ]
