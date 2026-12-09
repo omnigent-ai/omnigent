@@ -156,8 +156,16 @@ export function FactoryTicketPanel({
       if (!target) return;
       // React owns the portal's children; only its otherwise-empty host moves between columns.
       target.appendChild(attachmentContainer);
-      attachmentFocus.current?.focus({ preventScroll: true });
-      attachmentFocus.current = null;
+      const pendingFocus = attachmentFocus.current;
+      if (!pendingFocus) return;
+      queueMicrotask(() => {
+        if (attachmentFocus.current !== pendingFocus) return;
+        attachmentFocus.current = null;
+        const currentFocus = document.activeElement;
+        if (currentFocus && currentFocus !== document.body && currentFocus !== pendingFocus) return;
+        if (!canReturnFocusTo(pendingFocus)) return;
+        pendingFocus.focus({ preventScroll: true });
+      });
     },
     [attachmentContainer],
   );

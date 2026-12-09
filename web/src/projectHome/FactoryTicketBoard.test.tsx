@@ -951,6 +951,7 @@ describe("Expanded Factory ticket", () => {
           (settings) => settings && { ...settings, mandate: `panel width ${width}` },
         );
       });
+      await waitFor(() => expect(panel).toHaveAttribute("data-columns", width >= 900 ? "2" : "1"));
     };
     expect(screen.queryByRole("separator", { name: "Resize ticket panel" })).toBeNull();
     expect(aside.style.width).toBe("");
@@ -976,6 +977,17 @@ describe("Expanded Factory ticket", () => {
     const attachmentButton = within(expandedAttachments).getByRole("button", {
       name: /Layout notes/,
     });
+    const focusAttachment = attachmentButton.focus.bind(attachmentButton);
+    vi.spyOn(attachmentButton, "focus").mockImplementation((options) => {
+      if (attachmentButton.isConnected && !attachmentButton.closest("[hidden], .hidden")) {
+        focusAttachment(options);
+      }
+    });
+    act(() => attachmentButton.focus());
+    await resizePanel(899);
+    expect(attachmentButton).toHaveFocus();
+    await resizePanel(900);
+    expect(attachmentButton).toHaveFocus();
     fireEvent.click(attachmentButton);
     const fileDialog = await screen.findByRole("dialog", { name: "Layout notes" });
     expect(await within(fileDialog).findByText("Review notes")).toBeVisible();
@@ -988,11 +1000,6 @@ describe("Expanded Factory ticket", () => {
     expect(screen.getByRole("dialog", { name: "Layout notes" })).toBe(fileDialog);
     expect(fileComment).toHaveValue("Keep attachment review draft");
     fireEvent.click(within(fileDialog).getByRole("button", { name: "Close" }));
-    act(() => attachmentButton.focus());
-    await resizePanel(899);
-    expect(attachmentButton).toHaveFocus();
-    await resizePanel(900);
-    expect(attachmentButton).toHaveFocus();
     act(() => {
       pullRequestUrl.focus();
       pullRequestUrl.setSelectionRange(8, 26);
