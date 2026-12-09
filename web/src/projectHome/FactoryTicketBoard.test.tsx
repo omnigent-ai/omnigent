@@ -1,6 +1,7 @@
 // Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { chooseSummaryWindow } from "@/test/summaryWindow";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import type * as IdentityModule from "@/lib/identity";
@@ -1832,7 +1833,7 @@ describe("Factory project KPI definitions", () => {
       },
     });
     const client = renderHome(true, "/projects/Payments?tab=summary");
-    fireEvent.change(await screen.findByLabelText("Window"), { target: { value: "30" } });
+    chooseSummaryWindow(await screen.findByLabelText("Window"), 30);
     const kpiSection = within(await screen.findByRole("region", { name: "KPIs" }));
     await kpiSection.findByRole("region", { name: initial.name });
     const projectViews = within(screen.getByRole("navigation", { name: "Project views" }));
@@ -1857,7 +1858,7 @@ describe("Factory project KPI definitions", () => {
     expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
     fireEvent.click(projectViews.getByRole("link", { name: "Summary" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
     fireEvent.click(kpiSection.getByRole("button", { name: "KPI definitions" }));
     dialog = within(screen.getByRole("dialog"));
     expect(await dialog.findByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
@@ -1980,7 +1981,7 @@ describe("Factory project KPI definitions", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(factoryKeys.kpis(PROJECT_ID), { revision: 1, kpis: [initial] });
     renderHome(true, "/projects/Payments?tab=summary", { client });
-    fireEvent.change(await screen.findByLabelText("Window"), { target: { value: "30" } });
+    chooseSummaryWindow(await screen.findByLabelText("Window"), 30);
     const kpiSection = within(await screen.findByRole("region", { name: "KPIs" }));
     await kpiSection.findByRole("region", { name: "A newer definition" });
     const projectViews = within(screen.getByRole("navigation", { name: "Project views" }));
@@ -2019,7 +2020,7 @@ describe("Factory project KPI definitions", () => {
     await waitFor(() => expect(valuesReads()).toHaveLength(beforeReload + 1));
     expect(valuesReads().at(-1)?.path).toBe(`${kpisPath}/values?days=30`);
     fireEvent.click(dialog.getByRole("button", { name: "Close" }));
-    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
     expect(
       await kpiSection.findByRole("region", { name: "A newer definition" }),
     ).toBeInTheDocument();
@@ -2078,7 +2079,7 @@ describe("Factory project KPI definitions", () => {
     expect(
       client.getQueryData<{ revision: number }>(factoryKeys.kpiValues(PROJECT_ID, 30))?.revision,
     ).toBe(revision);
-    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
     await act(async () => {
       finishRead([200, { revision: 2, kpis: [{ ...measured, name: "A newer definition" }] }]);
     });
@@ -2096,7 +2097,7 @@ describe("Factory project KPI definitions", () => {
         .map(({ body }) => body),
     ).toEqual([{ base_revision: 2, kpis: [{ ...measured, name: "My next draft", target: 0 }] }]);
     fireEvent.click(dialog.getByRole("button", { name: "Close" }));
-    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
     expect(await kpiSection.findByRole("region", { name: "My next draft" })).toHaveTextContent(
       "Target: At least 0",
     );
@@ -2857,7 +2858,7 @@ describe("Factory Summary navigation", () => {
     expect(summaryContent().getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
     expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
     expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
-    fireEvent.change(summaryContent().getByLabelText("Window"), { target: { value: "30" } });
+    chooseSummaryWindow(summaryContent().getByLabelText("Window"), 30);
     await waitFor(() => expect(reads()).toHaveLength(2));
     await summaryContent().findByRole("region", { name: "Shipped" });
     const detail = summaryContent().getByText("Daily values").closest("details")!;
@@ -2898,7 +2899,7 @@ describe("Factory Summary navigation", () => {
     fireEvent.click(summarySections().getByRole("link", { name: "KPIs" }));
     expect(
       within(screen.getByTestId("factory-project-summary")).getByLabelText("Window"),
-    ).toHaveValue("30");
+    ).toHaveTextContent("Last 30 days");
     expect(summaryContent().getByText("Daily values").closest("details")).toHaveAttribute("open");
     expect(reads()).toHaveLength(5);
   });
@@ -2913,7 +2914,7 @@ describe("Factory Summary navigation", () => {
     const board = screen.getByTestId("factory-ticket-board");
     board.scrollLeft = 120;
     await summaryContent().findByRole("region", { name: "Shipped" });
-    fireEvent.change(summaryContent().getByLabelText("Window"), { target: { value: "30" } });
+    chooseSummaryWindow(summaryContent().getByLabelText("Window"), 30);
     await summaryContent().findByRole("region", { name: "Shipped" });
     fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
     const lane = screen.getByTestId("factory-lane-open").lastElementChild!;
@@ -2997,7 +2998,7 @@ describe("Factory Summary navigation", () => {
     fireEvent.click(projectViews().getByRole("link", { name: "Summary" }));
     expect(
       within(screen.getByTestId("factory-project-summary")).getByLabelText("Window"),
-    ).toHaveValue("30");
+    ).toHaveTextContent("Last 30 days");
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
     expect(board.scrollLeft).toBe(120);
@@ -3180,7 +3181,7 @@ describe("Factory Summary navigation", () => {
       await screen.findByRole("region", { name: section ? "Work started" : "Shipped" });
       fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
       await screen.findByRole("region", { name: "Shipped" });
-      fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+      chooseSummaryWindow(screen.getByLabelText("Window"), 30);
       await waitFor(() =>
         expect(recorded.some(({ path }) => path === `${valuesPath}?days=30`)).toBe(true),
       );
@@ -3215,7 +3216,7 @@ describe("Factory Summary navigation", () => {
       });
       expect(insightsReads()).toBe(resumed + 1);
       fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
-      expect(screen.getByLabelText("Window")).toHaveValue("30");
+      expect(screen.getByLabelText("Window")).toHaveTextContent("Last 30 days");
       expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
       expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
       const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
