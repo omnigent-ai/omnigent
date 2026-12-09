@@ -1382,7 +1382,8 @@ export function stopIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<{ session_id: string | null; stopped: boolean }> {
-  return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" });
+  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
 }
 
 /** Route project events to a role; null restores the server's default. */

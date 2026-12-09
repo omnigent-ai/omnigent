@@ -200,7 +200,7 @@ async def start_identity_session(
         )
     # The role transport owns the shared create flight and its borrowed candidates.
     scope = (
-        request.app.state.factory_owner_scope(caller.project.user_id)
+        await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
         if manager_start or current_account_user() is None
         else nullcontext()
     )
@@ -596,7 +596,9 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                     stack.enter_context(target_account_scope(actor.user_id, actor.generation))
                 if not caller.is_owner or current_account_user() is None:
                     stack.enter_context(
-                        request.app.state.factory_owner_scope(caller.project.user_id)
+                        await asyncio.to_thread(
+                            request.app.state.factory_owner_scope, caller.project.user_id
+                        )
                     )
                 stopped = await request.app.state.session_archive(
                     request,

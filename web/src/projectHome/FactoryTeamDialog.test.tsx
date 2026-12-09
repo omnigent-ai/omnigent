@@ -8,6 +8,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
+import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
   APPROVAL_SKIPPING_MODES,
@@ -165,6 +166,7 @@ function serve({
     method: string,
     path: string,
     body: unknown,
+    headers: Headers,
   ) => Reply | undefined | Promise<Reply | undefined>;
 }): Recorded[] {
   const recorded: Recorded[] = [];
@@ -193,8 +195,9 @@ function serve({
     path: string,
     body: unknown,
     search: URLSearchParams,
+    headers: Headers,
   ): Promise<Reply> {
-    const fromOverride = await override?.(method, path, body);
+    const fromOverride = await override?.(method, path, body, headers);
     if (fromOverride) return fromOverride;
     if (betaAvailable && path === `${PROJECT}/kpis/values`) {
       const identityId = search.get("identity_id");
@@ -320,6 +323,7 @@ function serve({
         url.pathname,
         raw === undefined ? undefined : JSON.parse(raw),
         url.searchParams,
+        new Headers(init?.headers),
       );
       return new Response(JSON.stringify(reply), {
         status,
@@ -1486,65 +1490,91 @@ describe("the Factory Team", () => {
     },
   );
 
-  it("lets a Manager start and stop the Lead and shows who did each", async () => {
-    // A shared-project journey guards the controls, bodyless requests and provenance together.
-    let running = false;
-    let stopped = false;
-    const recorded = serve({
-      owned: false,
-      level: MANAGER,
-      override: (method, path) => {
-        if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session`) {
-          running = true;
-          return [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: true }];
-        }
-        if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session/stop`) {
-          running = false;
-          stopped = true;
-          return [200, { session_id: LIVE_SESSION, stopped: true }];
-        }
-        if (method === "GET" && path === `${PROJECT}/identities`) {
-          return [
-            200,
-            {
-              object: "list",
-              next_cursor: null,
-              data: [
+  it.each(["owner-host", null])(
+    "lets a Manager start and stop the Lead and shows who did each (%s)",
+    async (sliceKey) => {
+      // A shared-project journey guards the controls, bodyless requests and provenance together.
+      let running = false;
+      let stopped = false;
+      let stopRequests = 0;
+      const recorded = serve({
+        owned: false,
+        level: MANAGER,
+        override: (method, path, _body, headers) => {
+          if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session`) {
+            running = true;
+            return [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: true }];
+          }
+          if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session/stop`) {
+            if (stopRequests++ === 0) {
+              return [
+                400,
                 {
-                  ...LEAD,
-                  active_session_id: running ? LIVE_SESSION : null,
-                  ...(running
-                    ? { session_started_by: "riley.stone@example.com" }
-                    : stopped
-                      ? { session_stopped_by: "riley.stone@example.com" }
-                      : {}),
+                  error: {
+                    code: "wrong_replica",
+                    message: "Use the Lead's replica",
+                    slice_key: sliceKey,
+                  },
                 },
-              ],
-              router_identity_id: "orchestrator",
-            },
-          ];
-        }
-        return undefined;
-      },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
-    );
-    cleanup();
-    renderHome();
-    const runningDialog = await openTeam();
-    expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
-    fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
-    expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
-    expect(within(runningDialog).getByRole("button", { name: "Start session" })).toBeVisible();
-    expect(writes(recorded)).toEqual([
-      { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
-      { method: "POST", path: `${PROJECT}/identities/orchestrator/session/stop`, body: undefined },
-    ]);
-  });
+              ];
+            }
+            expect(headers.get(SLICE_KEY_HEADER)).toBe(sliceKey ?? "");
+            running = false;
+            stopped = true;
+            return [200, { session_id: LIVE_SESSION, stopped: true }];
+          }
+          if (method === "GET" && path === `${PROJECT}/identities`) {
+            return [
+              200,
+              {
+                object: "list",
+                next_cursor: null,
+                data: [
+                  {
+                    ...LEAD,
+                    active_session_id: running ? LIVE_SESSION : null,
+                    ...(running
+                      ? { session_started_by: "riley.stone@example.com" }
+                      : stopped
+                        ? { session_stopped_by: "riley.stone@example.com" }
+                        : {}),
+                  },
+                ],
+                router_identity_id: "orchestrator",
+              },
+            ];
+          }
+          return undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
+      );
+      cleanup();
+      renderHome();
+      const runningDialog = await openTeam();
+      expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
+      fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
+      expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
+      expect(within(runningDialog).getByRole("button", { name: "Start session" })).toBeVisible();
+      expect(writes(recorded)).toEqual([
+        { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
+        {
+          method: "POST",
+          path: `${PROJECT}/identities/orchestrator/session/stop`,
+          body: undefined,
+        },
+        {
+          method: "POST",
+          path: `${PROJECT}/identities/orchestrator/session/stop`,
+          body: undefined,
+        },
+      ]);
+    },
+  );
 
   it("lets a Manager edit the Lead, and retire and delete roles", async () => {
     const recorded = serve({ owned: false, level: MANAGER });

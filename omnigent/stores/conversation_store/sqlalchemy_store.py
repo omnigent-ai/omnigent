@@ -5562,6 +5562,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         _write_session_recovery(
                             session, conversation_id, replace(recovery, phase="stopped")
                         )
+                self._clear_stuck_tool_call_labels(conversation_id, session=session)
                 # A retry after a separate AP commit must still schedule teardown.
                 # Keep the original archive time, matching an ordinary redundant archive.
                 labels = _fetch_labels(
