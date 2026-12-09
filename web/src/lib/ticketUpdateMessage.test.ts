@@ -99,6 +99,12 @@ describe("router ticket frames", () => {
       { ask: true, text: "Approve the rel…" },
     ],
     [
+      "a cut right after a field's opening quote",
+      "comment",
+      '{"ask": true, "audience": "human", "text": "… [truncated]',
+      { ask: true },
+    ],
+    [
       "a whole field ending in an escaped backslash",
       "comment",
       '{"text": "C:\\\\", "zone": "x… [truncated]',

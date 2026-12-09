@@ -60,7 +60,9 @@ function truncatedField(snapshot: string, key: string): string | undefined {
     : match[1]!.replace(/(?<!\\)((?:\\\\)*)\\u[0-9a-fA-F]{0,3}$/, "$1");
   try {
     const decoded = JSON.parse(`"${value}"`) as string;
-    return match[2] ? decoded : `${decoded}…`;
+    if (match[2]) return decoded;
+    // A cut that kept none of the value lost it, the same as a cut before its key.
+    return decoded ? `${decoded}…` : undefined;
   } catch {
     return undefined;
   }
