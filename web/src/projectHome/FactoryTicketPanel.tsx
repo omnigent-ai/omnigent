@@ -103,6 +103,7 @@ import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicket
 
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
 import { FactoryTicketSpend } from "./FactoryTicketSpend";
+import { FactoryTicketNumberCopy, factoryTicketNumberWithFallback } from "./FactoryTicketNumber";
 
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
@@ -320,12 +321,7 @@ export function FactoryTicketPanel({
     if (canEdit && ticket && !descriptionMedia.isBlocked() && description.length <= 3000)
       editor.save(ticket);
   }
-  const barPrefix = [
-    ticket.number != null ? `T-${ticket.number}` : null,
-    stage?.name ?? ticket.stage_id,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const barPrefix = factoryTicketNumberWithFallback(ticket.number, stage?.name ?? ticket.stage_id);
   const attachments = (
     <FactoryTicketAttachments
       projectId={projectId}
@@ -515,9 +511,7 @@ export function FactoryTicketPanel({
       }
       heading={
         <div className="flex w-full min-w-0 flex-col gap-2">
-          {ticket.number != null && (
-            <p className="text-sm text-muted-foreground tabular-nums">T-{ticket.number}</p>
-          )}
+          <FactoryTicketNumberCopy number={ticket.number} />
           <FactoryTicketTitle
             title={ticket.title}
             value={title}

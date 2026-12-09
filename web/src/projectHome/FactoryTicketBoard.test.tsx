@@ -885,7 +885,7 @@ describe("Expanded Factory ticket", () => {
     const editDescription = await within(panel).findByRole("button", { name: "Edit description" });
     const content = within(panel).getByTestId("factory-ticket-content");
     expect(within(content).getByRole("heading", { name: "Fix the login redirect" })).toBeVisible();
-    expect(within(content).getByText("T-1495")).toBeVisible();
+    expect(within(content).getByRole("button", { name: "Copy T-1495" })).toBeVisible();
     const details = within(panel).getByRole("region", { name: "Ticket details" });
     expect(within(details).getByRole("combobox", { name: "Stage" })).toBeVisible();
     expect(within(details).getByTestId("factory-ticket-assignee")).toBeVisible();
@@ -1004,7 +1004,7 @@ describe("Expanded Factory ticket", () => {
       pullRequestUrl.focus();
       pullRequestUrl.setSelectionRange(8, 26);
     });
-    expect(within(content).getByText("T-1495")).toBeVisible();
+    expect(within(content).getByRole("button", { name: "Copy T-1495" })).toBeVisible();
     expectPullRequestDraft();
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
     expect(within(properties).getByText("Owner")).toBeVisible();
@@ -1047,11 +1047,40 @@ describe("Expanded Factory ticket", () => {
     expect(within(panel).getByRole("textbox", { name: "Title" })).toBe(title);
     expect(title).toHaveValue("Unsaved title");
     expect(content).toContainElement(title);
-    expect(within(content).getByText("T-1495")).toBeVisible();
+    expect(within(content).getByRole("button", { name: "Copy T-1495" })).toBeVisible();
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
     expect(comment).toHaveValue("Unsaved comment");
     expect(within(panel).getByRole("alert")).toHaveTextContent("Stage update refused");
   });
+
+  it.each([309, undefined])(
+    "shows card number %s without changing the legacy card",
+    async (number) => {
+      serve({
+        owned: true,
+        level: LEVEL_READ,
+        override: (method, path, _body, url) =>
+          method === "GET" &&
+          path === `/v1/projects/${PROJECT_ID}/tickets` &&
+          url.searchParams.get("stage_id") === "open"
+            ? [
+                200,
+                {
+                  object: "list",
+                  data: [ticket({ number })],
+                  next_cursor: null,
+                },
+              ]
+            : undefined,
+      });
+      renderHome(true);
+      const card = await screen.findByTestId("factory-ticket-card");
+      if (number === undefined)
+        expect(within(card).queryByTestId("factory-ticket-number")).toBeNull();
+      else
+        expect(within(card).getByTestId("factory-ticket-number")).toHaveTextContent(`T-${number}`);
+    },
+  );
 
   // Numbered and legacy tickets share navigation; their full bar label must survive truncation.
   it.each([309, undefined])(
@@ -1073,6 +1102,11 @@ describe("Expanded Factory ticket", () => {
       expect(
         within(panel).getByRole("heading", { name: "Fix the login redirect" }),
       ).toBeInTheDocument();
+      if (number === undefined) {
+        expect(within(panel).queryByRole("button", { name: /Copy T-/ })).toBeNull();
+      } else {
+        expect(within(panel).getByRole("button", { name: `Copy T-${number}` })).toBeVisible();
+      }
       expect(
         within(within(panel).getByTestId("factory-ticket-content")).getByRole("button", {
           name: "Edit title: Fix the login redirect",
@@ -2842,7 +2876,7 @@ describe("Factory Summary navigation", () => {
           return [
             200,
             {
-              data: [ticket({ id: NEW_TICKET_ID, title: "Related synthetic ticket" })],
+              data: [ticket({ id: NEW_TICKET_ID, number: 418, title: "Related synthetic ticket" })],
               next_cursor: null,
             },
           ];
@@ -2967,7 +3001,9 @@ describe("Factory Summary navigation", () => {
     fireEvent.scroll(rulesScroll);
     fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
     expect(screen.getByTestId("location")).toHaveTextContent("rules_section=advanced");
-    const related = await within(panel).findByRole("link", { name: /Related synthetic ticket/ });
+    const related = await within(panel).findByRole("link", {
+      name: /T-418.*Related synthetic ticket.*Open/,
+    });
     expect(
       Object.fromEntries(
         new URL(related.getAttribute("href")!, "https://example.test").searchParams,
@@ -4718,7 +4754,7 @@ describe("Factory board cursor and draft handling", () => {
             : {
                 data: [
                   {
-                    ...ticket(),
+                    ...ticket({ number: 309 }),
                     match: { field: "description", snippet: "The login redirect is broken" },
                   },
                   {
@@ -4761,9 +4797,13 @@ describe("Factory board cursor and draft handling", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Search more tickets" }));
     await screen.findByText("Couldn’t search more tickets.");
     expect(screen.getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("link", { name: /Fix the login redirect/ })).getByText("T-309"),
+    ).toBeVisible();
     moreFailed = false;
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("link", { name: /Other login redirect/ })).toBeInTheDocument();
+    const legacyResult = await screen.findByRole("link", { name: /Other login redirect/ });
+    expect(within(legacyResult).queryByTestId("factory-ticket-number")).toBeNull();
     expect(screen.queryByText("No matching tickets yet")).toBeNull();
     expect(recorded.map((request) => request.path)).toContain(
       `/v1/projects/${PROJECT_ID}/tickets/search?q=login+redirect&after=search-next`,
