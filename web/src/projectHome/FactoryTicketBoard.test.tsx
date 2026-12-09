@@ -9,6 +9,7 @@ import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
@@ -9044,6 +9045,72 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     gatedClient.clear();
   }
   await checkBetaGate();
+});
+
+// Names move into tooltips, so each must stay reachable on hover and for screen readers.
+it("draws the requester and linked agents as small avatars named in tooltips", async () => {
+  const roleId = "0123456789abcdef0123456789abcdef";
+  const agent = (session_id: string, name: string | null, identity_id: string | null = null) => ({
+    session_id,
+    name,
+    identity_id,
+    state: "idle",
+    last_update: null,
+    raised_ask: false,
+    can_respond: false,
+  });
+  serve({
+    owned: true,
+    level: LEVEL_READ,
+    betaAvailable: true,
+    override: (method, path, _body, url) => {
+      if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
+      const card_status = {
+        observed_at: Math.floor(Date.now() / 1000),
+        wait: null,
+        agents: [
+          agent("role", "Builder", roleId),
+          agent("named", "Claude Code"),
+          agent("hidden", null),
+        ],
+        agents_total: 5,
+        agents_total_capped: false,
+      };
+      const open = url.searchParams.get("stage_id") === "open";
+      return [200, { data: open ? [ticket({ card_status })] : [], next_cursor: null }];
+    },
+  });
+  renderHome(true);
+  const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+  expect(card).toHaveAccessibleName(/Requested by Owner/);
+  expect(card).toHaveAccessibleName(/5 agents/);
+  expect(within(card).queryByText("Owner")).toBeNull();
+  expect(within(card).queryByText("5 agents")).toBeNull();
+  const chips = within(card).getByTestId("factory-card-agents");
+  expect(
+    within(chips)
+      .getAllByTestId("factory-avatar")
+      .map((chip) => chip.textContent),
+  ).toEqual(["B", "CC"]);
+  // A role's chip takes the role's color, as its avatar does everywhere else.
+  expect(within(chips).getByText("B")).toHaveStyle({ backgroundColor: userColor(roleId) });
+  expect(within(chips).getByText("CC")).toHaveStyle({ backgroundColor: userColor("Claude Code") });
+  const hover = async (target: HTMLElement, text: string) => {
+    fireEvent.pointerMove(target, { pointerType: "mouse" });
+    await waitFor(() =>
+      expect(screen.getAllByRole("tooltip").map((tooltip) => tooltip.textContent)).toContain(text),
+    );
+    fireEvent.pointerLeave(target, { pointerType: "mouse" });
+  };
+  await hover(within(chips).getByText("B").parentElement!, "Builder");
+  const more = within(chips).getByTestId("factory-card-agents-more");
+  expect(more).toHaveTextContent("+3");
+  await hover(more, "3 more agents");
+  const requester = within(card)
+    .getAllByTestId("factory-avatar")
+    .find((avatar) => !chips.contains(avatar))!;
+  expect(requester).toHaveTextContent("O");
+  await hover(requester, "Requested by Owner");
 });
 
 describe("Rules contents", () => {

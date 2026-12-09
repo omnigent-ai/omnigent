@@ -19,7 +19,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
 from omnigent.server.permissions import project_session_levels, resolved_allows
-from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, runner_seen_is_fresh
 from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ERROR_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
@@ -129,12 +129,14 @@ def _agent(
     sessions: dict[str, Conversation],
     readable: set[str],
     names: dict[str, str],
+    roles: dict[str, str],
     ask: dict[str, Any] | None,
     now: int,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "session_id": session_id,
         "name": None,
+        "identity_id": None,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
@@ -150,6 +152,7 @@ def _agent(
     return {
         **row,
         "name": names.get(session_id) or session.title,
+        "identity_id": roles.get(session_id),
         "state": state,
         "last_update": session.updated_at,
         "raised_ask": raised_ask,
@@ -190,11 +193,13 @@ def enrich_ticket_page(
     sessions: dict[str, Conversation] = {}
     readable: set[str] = set()
     names: dict[str, str] = {}
+    roles: dict[str, str] = {}
     try:
         totals = factory.tickets.card_session_totals(caller.project.id, ticket_ids)
         links = factory.tickets.card_session_ids(caller.project.id, ticket_ids)
         sessions = access.conversation_store.get_conversations(
-            _candidates(links), label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY,)
+            _candidates(links),
+            label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY),
         )
         eligible = [
             session
@@ -221,6 +226,12 @@ def enrich_ticket_page(
                     if session.id in readable and session.agent_id in agents
                 }
             names.update(role_names)
+            # Only a role's current session carries its name, so only that one carries its id.
+            roles = {
+                session_id: identity_id
+                for session_id in role_names
+                if (identity_id := sessions[session_id].labels.get(PROJECT_IDENTITY_LABEL_KEY))
+            }
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
     for row in rows:
@@ -235,7 +246,7 @@ def enrich_ticket_page(
             "observed_at": now,
             "wait": _wait(row, row["ask"]),
             "agents": [
-                _agent(session_id, sessions, readable, names, row["ask"], now)
+                _agent(session_id, sessions, readable, names, roles, row["ask"], now)
                 for session_id in links[row["id"]]
             ]
             if row["id"] in links

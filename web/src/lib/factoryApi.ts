@@ -324,6 +324,8 @@ export interface TicketCardStatus {
     | {
         session_id: string;
         name: string | null;
+        /** The role the session is the current session of; older servers leave it out. */
+        identity_id?: string | null;
         state: string;
         last_update: number | null;
         raised_ask: boolean;

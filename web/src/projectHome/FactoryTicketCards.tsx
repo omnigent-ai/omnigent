@@ -11,6 +11,7 @@ import {
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { MessageSquareIcon } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
@@ -278,19 +279,7 @@ export function TicketCard({
           <span className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
-          {ticket.requested_by && (
-            <span
-              className="flex min-w-0 items-center gap-1"
-              title={`Requested by ${ticket.requested_by}`}
-            >
-              <FactoryAvatar
-                name={personName(ticket.requested_by)}
-                colorKey={ticket.requested_by}
-              />
-              <span className="sr-only">Requested by </span>
-              <span className="truncate">{personName(ticket.requested_by)}</span>
-            </span>
-          )}
+          {ticket.requested_by && <TicketRequester requestedBy={ticket.requested_by} />}
         </span>
         {ticket.comment_count > 0 && (
           <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
@@ -307,5 +296,21 @@ export function TicketCard({
         )}
       </span>
     </Link>
+  );
+}
+
+/** Who asked for the ticket, as a small avatar; the name is in its tooltip. */
+function TicketRequester({ requestedBy }: { requestedBy: string }) {
+  const name = personName(requestedBy);
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <FactoryAvatar small name={name} colorKey={requestedBy} />
+        </TooltipTrigger>
+        <TooltipContent>Requested by {name}</TooltipContent>
+      </Tooltip>
+      <span className="sr-only">Requested by {name}</span>
+    </TooltipProvider>
   );
 }

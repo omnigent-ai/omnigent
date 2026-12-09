@@ -9,9 +9,13 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { AvatarStack } from "@/components/PresenceAvatars";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { factoryKeys, type TicketAsk, type TicketCardStatus } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { FactoryAvatar } from "./FactoryAvatar";
 import { askAudience, waitingOnText } from "./factoryTicketDecision";
+import { apiRoleId } from "./factoryTicketLabels";
 
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
@@ -140,10 +144,14 @@ export function TicketCardStatusLine({
     text = "Session activity unknown";
   }
   const total = status.agents_total;
+  const capped = status.agents_total_capped === true;
   const count =
     total !== null && total > 0
-      ? `${total}${status.agents_total_capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`
+      ? `${total}${capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`
       : null;
+  const named = (agents ?? []).flatMap((agent) =>
+    agent.name !== null ? [{ ...agent, name: agent.name }] : [],
+  );
   if (!text && !count) return null;
   return (
     <span
@@ -159,8 +167,14 @@ export function TicketCardStatusLine({
           {text}
         </span>
       )}
-      {count && <span className="shrink-0 tabular-nums">{count}</span>}
+      {count &&
+        (named.length > 0 && total !== null ? (
+          <TicketAgentChips agents={named} total={total} capped={capped} />
+        ) : (
+          <span className="shrink-0 tabular-nums">{count}</span>
+        ))}
       <span className="sr-only">
+        {named.length > 0 && count && `${count}. `}
         {agents?.map((agent) => {
           if (agent.state === "unknown") return "Session activity unknown. ";
           const state =
@@ -169,5 +183,48 @@ export function TicketCardStatusLine({
         })}
       </span>
     </span>
+  );
+}
+
+type NamedCardAgent = NonNullable<TicketCardStatus["agents"]>[number] & { name: string };
+
+/** The ticket's linked agents as overlapping avatars, named in tooltips, with the rest as `+N`. */
+function TicketAgentChips({
+  agents,
+  total,
+  capped,
+}: {
+  agents: NamedCardAgent[];
+  total: number;
+  capped: boolean;
+}) {
+  const more = Math.max(0, total - agents.length);
+  return (
+    // Text-only tooltips close on leave, so the neighboring chip's opens at once.
+    <TooltipProvider delayDuration={0} disableHoverableContent>
+      {/* The status line's screen reader text already names each agent and the count. */}
+      <AvatarStack
+        overlap
+        aria-hidden
+        data-testid="factory-card-agents"
+        overflowTestId="factory-card-agents-more"
+        className="ml-auto"
+        countClassName="size-5 text-[0.5625rem] font-semibold tabular-nums"
+        items={agents.map((agent) => ({
+          id: agent.session_id,
+          name: agent.name,
+          tooltip: agent.name,
+          avatar: (
+            <FactoryAvatar
+              small
+              name={agent.name}
+              colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
+            />
+          ),
+        }))}
+        more={more}
+        moreLabel={`${more}${capped ? "+" : ""} more ${more === 1 && !capped ? "agent" : "agents"}`}
+      />
+    </TooltipProvider>
   );
 }
