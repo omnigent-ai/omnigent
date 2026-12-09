@@ -764,8 +764,10 @@ the header menu), and each place is a separate entry point.
   the server still checks access to the selected project on every request.
   Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
   board controls row, or choose **New ticket**. The same row holds view navigation
-  and the **All tickets**, **Needs you**, **Needs input** and **Yours** filters;
-  **All tickets** clears the needs and Yours filters.
+  and, beside **Group**, the **Filter tickets** funnel. Its menu filters by
+  **Owner** (**Yours**) and **Ticket action** (**Needs you** or **Needs input**);
+  with nothing checked the board shows every ticket, and **Clear filters** unchecks
+  them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
