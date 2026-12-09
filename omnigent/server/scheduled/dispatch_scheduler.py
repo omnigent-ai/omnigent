@@ -407,7 +407,7 @@ ReconcileStartup = Callable[[ScheduledTaskRun], Awaitable[RecoveryResult | None]
 OwnedHosts = Callable[[Sequence[str]], Awaitable[Collection[str]]]
 # Acts as the task's owner for the calls one startup or recovery makes.
 FireIdentity = Callable[[ScheduledTask], AbstractAsyncContextManager[object]]
-# Checked at the start of each poll and before Run now starts a run here.
+# Checked at the start of each poll and before Run now starts a run here; raising counts as off.
 DispatchEnabled = Callable[[], bool]
 # Read before each wait between polls.
 PollInterval = Callable[[], float]
@@ -604,12 +604,15 @@ class PersistentTaskScheduler:
         return delay
 
     def _dispatching(self) -> bool:
-        """Whether polls may read and start work; a failing check keeps dispatch on."""
+        """Whether polls may read and start work; a failing check turns dispatch off."""
         try:
             return bool(self._dispatch_enabled())
         except Exception:
-            _logger.exception("Could not check whether dispatch is enabled; dispatching anyway")
-            return True
+            _logger.exception(
+                "Could not check whether dispatch is enabled; skipping this poll",
+                extra=debug_event("scheduled_task_operation_failed", operation="dispatch_check"),
+            )
+            return False
 
     async def poll_once(self) -> None:
         """Serialize due-task polling and start recovery in the background if idle."""

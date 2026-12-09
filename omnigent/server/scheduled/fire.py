@@ -87,7 +87,7 @@ from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import manager_fire_problem, skip_disabled_manager_fire
-from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -995,6 +995,14 @@ async def _run_fire_for_task(
     start_fire_stage("owner_identity")
     if await _owner_is_deleted(deps, task):
         await _disable_for_deleted_owner(deps, task, recorder)
+        return
+    if _automations_off_for_owner(deps, task):
+        _logger.info("scheduled fire: task %s skipped: automations are off for its owner", task.id)
+        await recorder.finish(
+            "skipped",
+            error="Automations are off for this automation's owner; this run was skipped.",
+            error_code="automations_disabled",
+        )
         return
     manager_problem = await manager_fire_problem(
         deps.app_state, deps.scheduled_task_store, task, recorder.check
@@ -2015,6 +2023,18 @@ def _session_cost_usd(deps: FireDeps, conversation_id: str) -> float:
 
     spent = _policy_usage_seed(conversation_id, deps.conversation_store).get("total_cost_usd")
     return float(spent) if isinstance(spent, (int, float)) else 0.0
+
+
+def _automations_off_for_owner(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Whether the automations gate, read in the owner's fire scope, is off for *task*.
+
+    The gate also hides the routes that pause and delete a task, so a task its owner
+    can't stop doesn't run. Proactive tasks and Factory managers have their own gates.
+    """
+    if is_proactive_task(task) or factory_target(task.prompt) is not None:
+        return False
+    available = getattr(deps.app_state, "automations_available", None)
+    return available is not None and not available()
 
 
 async def _owner_is_deleted(deps: FireDeps, task: ScheduledTask) -> bool:

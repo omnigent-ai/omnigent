@@ -102,6 +102,9 @@ the same way as for a scheduled occurrence.
   a scheduled one.
 - Run now also works on paused tasks, and never moves `next_run_at`. Each request
   is its own run and can overlap a scheduled run.
+- Pausing a task records the requests still waiting as `skipped` (`task_paused`),
+  in the same write, so they never start. A request made after the pause still
+  starts the paused task.
 - If the task is deleted before the claim, the run is recorded as `skipped`
   (`task_deleted`) and purged with the task. If the task's target changes first,
   the claim moves the run to the new host ID and leaves it for that host's owner.
@@ -449,7 +452,7 @@ fires. If `fire_identity` is set, it enters that first:
 
 | When entering the identity… | Result |
 | --- | --- |
-| Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, no session is created, and an active task is paused with its run history, so a removed owner's task stops failing at every occurrence. A task completed, paused or re-authorized since the claim keeps its state. Run now still starts a paused task, and each request fails the same way. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
+| Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, no session is created, and an active task is paused with its run history, so a removed owner's task stops failing at every occurrence. A task completed, paused or re-authorized since the claim keeps its state. The pause skips the task's waiting Run now requests; a later Run now fails the same way. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
 | Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. A one-time (`COUNT=1`) task has no next occurrence, so its error says to set it again. |
 
 Recovery enters the same identity before inspecting a session. A temporary error
@@ -769,10 +772,24 @@ first poll after the check returns true again.
 - When dispatch resumes, an overdue task runs once and then moves to its next
   future time, as after downtime. Pending Run now requests start on that poll or a
   later one.
-- A check that raises is logged and counts as on, so a failing flag lookup does
-  not stop every automation.
+- A check that raises is logged (`scheduled_task_operation_failed`, operation
+  `dispatch_check`) and counts as off, so a failing flag lookup stops dispatch
+  until a check succeeds.
 - The routes stay available. To hide them too, also turn off
   [the automations gate](#turning-automations-off-for-some-callers).
+
+The check runs once, at the start of each poll. After it first returns false or
+raises on a server, that server claims no new run later than one poll interval
+afterwards: `poll_seconds` (15 by default) or the current `poll_interval()`
+value. Only a poll that passed the check just before can still claim and start
+its page. A check backed by a remote flag adds the time the flag takes to reach
+the server. Work already claimed is not cut off:
+
+| Work when dispatch turns off | What happens |
+| --- | --- |
+| Due occurrences, queued occurrences, retries, Run now requests | Not claimed; they wait and start on the first poll after the check returns true. |
+| Startup in progress (`starting`) | Finishes and records its outcome; one interrupted meanwhile is recovered once dispatch resumes. |
+| Running session | Keeps running its turn. |
 
 A `poll_interval()` that raises, or returns a value that is not a positive
 finite number, is logged and the scheduler waits `poll_seconds` instead.
@@ -881,10 +898,19 @@ A deployment can pass `create_app(automations=...)`: a bool, or a zero-arg
 callable checked on each request, for example a per-workspace flag. When it is
 off for a request, every `/v1/scheduled-tasks` route returns 404, including the
 agent tools that call them, and `GET /v1/info` reports `automations_enabled`
-false so clients can hide the feature. A callable that raises counts as off. The
-gate does not stop the scheduler: tasks created while it was on keep running,
-and can be paused or deleted only once it is on again. Omitting it enables
-automations.
+false so clients can hide the feature. A callable that raises counts as off.
+Omitting it enables automations.
+
+The routes that pause and delete a task are behind the gate too, so the shared
+fire path, which both schedulers use, also checks the gate as each run starts. In
+the built-in executor it runs as the owner, inside `fire_identity` and the owner's
+account scope, before any session is created. A callable that reads the caller
+from a request must therefore also work in that scope. While the gate is off for the owner, each run of an automation or reminder
+is recorded as `skipped` (`automations_disabled`), whether it is a scheduled
+occurrence, a queued one, a retry or a Run now request. The task keeps its state
+and runs again once the gate is on for its owner. Agent timers, proactive tasks
+and Factory managers have their own gates and are not checked. A custom
+`on_fire` must check the gate itself.
 
 ## Sub-hour schedule rollout
 
@@ -1032,8 +1058,8 @@ investigating these cases; they do not replace a durable delivery ledger.
 `succeeded`, `failed`, `uncertain`, `superseded`, `timeout`, or `error`.
 
 `scheduled_task_operation_failed.operation` is `poll`, `initialize`, `claim`,
-`recovery`, `cleanup`, or `lease_renewal`. Claim failures and single-task
-initialization failures include `task_id` and `task_workspace_id`; failed scans
+`recovery`, `cleanup`, `lease_renewal`, or `dispatch_check`. Claim failures and
+single-task initialization failures include `task_id` and `task_workspace_id`; failed scans
 and ownership lookups have neither.
 
 Scheduler claim, session-attachment, and startup delays measure from the scheduled

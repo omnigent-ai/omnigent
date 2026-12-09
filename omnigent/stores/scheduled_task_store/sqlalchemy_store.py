@@ -398,6 +398,30 @@ def _drop_queued_run(session: Session, task: SqlScheduledTask, now: int, error_c
         _skip_run(queued, now, error_code)
 
 
+def _drop_requested_runs(session: Session, task: SqlScheduledTask, now: int) -> None:
+    """Skip the Run now requests still waiting for a task that was just paused.
+
+    A Run now made after the pause still starts the paused task. The caller holds
+    the task lock, which a new request also takes, so none is missed.
+    """
+    requested = session.scalars(
+        select(SqlScheduledTaskRun)
+        .where(
+            SqlScheduledTaskRun.workspace_id == task.workspace_id,
+            SqlScheduledTaskRun.scheduled_task_id == task.id,
+            SqlScheduledTaskRun.status == _PENDING,
+            # A request saved before ``trigger_kind`` has none.
+            or_(
+                SqlScheduledTaskRun.trigger_kind == _MANUAL_KIND,
+                SqlScheduledTaskRun.trigger_kind.is_(None),
+            ),
+        )
+        .with_for_update()
+    )
+    for run in requested:
+        _skip_run(run, now, "task_paused")
+
+
 def _is_skipped_retry(status: int, trigger_kind: int | None) -> bool:
     """Whether a run with these columns is a retry that never started."""
     return status == _SKIPPED and trigger_kind == _RETRY_KIND
@@ -1114,6 +1138,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 _drop_ruled_out_retry(session, row, updated_at)
             if state is not None and row.state == encode_scheduled_task_state("paused"):
                 _drop_queued_run(session, row, updated_at, "task_paused")
+                if schedule_before[2] != row.state:
+                    _drop_requested_runs(session, row, updated_at)
             elif overlap_before != _SKIP_MODE and row.overlap_mode == _SKIP_MODE:
                 # As ``skip`` would have recorded it when it came due behind the previous run.
                 # One queued under ``queue`` still waits if the task went through ``allow``.
@@ -1999,6 +2025,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.updated_at = timestamp
             _drop_ruled_out_retry(session, row, timestamp)
             _drop_queued_run(session, row, timestamp, "task_paused")
+            _drop_requested_runs(session, row, timestamp)
             return True
 
         return run_write_transaction(self._session_immediate, "pause_invalid_schedule", write)

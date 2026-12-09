@@ -395,7 +395,8 @@ class ScheduledTaskStore(ABC):
         Pausing the task, or setting ``max_retries`` below the attempt of a retry
         that is waiting to start, records that retry as ``skipped`` in the same write.
         Pausing also skips an occurrence queued behind the task's previous run, and
-        so does changing ``overlap_mode`` from ``queue`` to ``skip``.
+        so does changing ``overlap_mode`` from ``queue`` to ``skip``. Pausing an
+        unpaused task skips its waiting Run now requests too; later ones still start.
 
         Returns ``None`` if the task does not exist.
 

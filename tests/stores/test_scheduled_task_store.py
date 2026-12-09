@@ -2264,6 +2264,49 @@ def test_run_now_requests_wait_as_pending_runs_until_claimed(
     assert store.list_expired_starting_runs(now + 125) == [claimed]
 
 
+@pytest.mark.parametrize(
+    "pause",
+    [
+        lambda store, task: store.update(task.id, state="paused"),
+        lambda store, task: store.pause_invalid_schedule(store.get(task.id)),
+    ],
+    ids=["paused", "paused_for_an_invalid_schedule"],
+)
+def test_pausing_skips_run_now_requests_still_waiting(
+    store: SqlAlchemyScheduledTaskStore, pause: Callable[..., Any]
+) -> None:
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+
+    task = _due_task(store)
+    now = task.created_at + 10
+    waiting = [
+        store.request_manual_run(task, now=now, trigger_key=key, host_id=task.host_id)
+        for key in ("manual:a", "manual:old")
+    ]
+    with store._session_immediate("test_request_from_before_trigger_kind") as session:
+        session.execute(
+            update(SqlScheduledTaskRun)
+            .where(SqlScheduledTaskRun.id == waiting[1].id)
+            .values(trigger_kind=None)
+        )
+
+    pause(store, task)
+
+    for request in waiting:
+        dropped = store.get_run(request.id)
+        assert (dropped.status, dropped.error_code) == ("skipped", "task_paused")
+        assert store.claim_pending_run(request, now=now + 1, lease_seconds=120) is None
+    # Run now still starts the paused task, even if it is paused again meanwhile.
+    later = store.request_manual_run(
+        store.get(task.id), now=now + 2, trigger_key="manual:later", host_id=task.host_id
+    )
+    store.update(task.id, state="paused")
+    claimed_task, claimed = store.claim_pending_run(later, now=now + 3, lease_seconds=120)
+    assert (claimed_task.state, claimed.status) == ("paused", "starting")
+
+
 def test_run_now_requests_for_a_deleted_task_never_start(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
