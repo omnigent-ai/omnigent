@@ -346,6 +346,14 @@ describe("a row on one of its section's pages", () => {
     ]);
   });
 
+  it("is found by the page it's placed on", () => {
+    // Its description doesn't name the page; only the page itself does.
+    const placed = settingsSearchTargets([PLUGIN], PAGE_SECTIONS, SHOWN);
+    expect(searchSettings("claude plugin", placed).map(({ target }) => target.key)).toEqual([
+      "fixture.plugin",
+    ]);
+  });
+
   it("isn't placed on a page its own name already says", () => {
     const list = { ...PLUGIN, label: "MCP servers for Claude Code", parts: undefined };
     expect(settingsSearchTargets([list], PAGE_SECTIONS, SHOWN)[0]?.place).toBe("Harnesses");

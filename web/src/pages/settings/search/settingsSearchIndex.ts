@@ -22,7 +22,7 @@ export interface SettingsSearchTarget {
   label: string;
   /** Matched after the label: the row's description, or the row's label for a part. */
   description: string;
-  /** Matched last: a row's keywords, choices and section name; a part has none of its own. */
+  /** Matched last: a row's keywords, choices, page and section name; a part has none of its own. */
   keywords: readonly string[];
   /** Shown under the label. */
   place: string;
@@ -58,7 +58,13 @@ export function settingsSearchTargets(
       entry,
       label: entry.label,
       description: entry.description,
-      keywords: [...keywords, ...(entry.choices ?? []), sectionLabel],
+      // Found by the place it shows: its section, and the page it's on.
+      keywords: [
+        ...keywords,
+        ...(entry.choices ?? []),
+        ...(entry.page ? [entry.page] : []),
+        sectionLabel,
+      ],
       place,
     };
     const parts = Object.entries(entry.parts ?? {}).map(([part, name]): SettingsSearchTarget => {
