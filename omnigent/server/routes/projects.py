@@ -25,6 +25,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Query, Request
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.utils import shared_read_scope
@@ -131,6 +132,10 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
 from omnigent.stores.project_store.access import same_user_id
+from omnigent.stores.project_store.sqlalchemy_store import (
+    normalize_identity_name,
+    normalize_mandate,
+)
 from omnigent.stores.project_ticket_store import stage_document_hash
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
@@ -2103,6 +2108,8 @@ def create_projects_router(
                 f"The edited {unaccepted[0]} isn't among the parts being accepted",
                 code=ErrorCode.INVALID_INPUT,
             )
+        # Check the owner's edits before anything is taken, so a bad one leaves the part pending.
+        await _check_setup_edits(project, user_id, pending, chosen_roles, renames, rewritten)
         current = await _setup_part_hashes(project, user_id)
         stale = [
             part for part in chosen_parts if pending.base_hashes.get(part) != current.get(part)
@@ -2201,14 +2208,15 @@ def create_projects_router(
             key = role.name.casefold()
             name = renames.get(key) or role.name
             persona = edits.get(key, role.instructions)
+            if key not in chosen_roles:
+                # Not hired, so any edit to it is moot.
+                results.append({"item": "role", "name": role.name, "status": "skipped"})
+                continue
             outcome: dict[str, Any] = {"item": "role", "name": name}
             if name != role.name:
                 outcome["proposed_name"] = role.name
             if persona != role.instructions:
                 outcome["persona_edited"] = True
-            if key not in chosen_roles:
-                results.append({**outcome, "status": "skipped"})
-                continue
             try:
                 # Hired on the owner's say-so, so the role is the owner's, like one they made.
                 identity = await asyncio.to_thread(
@@ -2259,6 +2267,78 @@ def create_projects_router(
             "failed": sum(result["status"] in ("failed", "stale") for result in results),
             "notified": notified,
         }
+
+    async def _check_setup_edits(
+        project: Project,
+        user_id: str | None,
+        pending: SetupProposal,
+        chosen_roles: set[str],
+        renames: dict[str, str],
+        rewritten: dict[str, Any],
+    ) -> None:
+        """Refuse an edit that the writes would reject, by the same rules, before applying any.
+
+        :raises OmnigentError: 400 for an invalid name, text or stage edit; 409 for a new
+            name the team or another accepted role already has.
+        """
+        new_names = {
+            key: normalize_identity_name(name)
+            for key, name in renames.items()
+            if key in chosen_roles and name.casefold() != key
+        }
+        if new_names:
+            identities = await asyncio.to_thread(
+                project_store.list_identities, project.id, user_id=project.user_id
+            )
+            taken = {identity.name.casefold() for identity in identities}
+            accepted = [
+                new_names.get(role.name.casefold(), role.name)
+                for role in pending.roles
+                if role.name.casefold() in chosen_roles
+            ]
+            for name in new_names.values():
+                if name.casefold() in taken:
+                    raise OmnigentError(
+                        f"The team already has a role named {name}", code=ErrorCode.CONFLICT
+                    )
+                if sum(other.casefold() == name.casefold() for other in accepted) > 1:
+                    raise OmnigentError(
+                        f"Two roles can't both be named {name}", code=ErrorCode.INVALID_INPUT
+                    )
+        if "description" in rewritten:
+            normalize_project_description(rewritten["description"])
+        if "mandate" in rewritten:
+            normalize_mandate(rewritten["mandate"])
+        if "stages" in rewritten and ticket_store is not None:
+            await _check_stage_edit(project, user_id, rewritten["stages"])
+
+    async def _check_stage_edit(
+        project: Project, user_id: str | None, document: dict[str, Any]
+    ) -> None:
+        """Dry-run the board's stage rules for an edited stage list: moves and occupied stages."""
+        try:
+            UpdateTicketStages.model_validate(document)
+        except ValidationError as error:
+            message = error.errors()[0]["msg"].removeprefix("Value error, ")
+            raise OmnigentError(message, code=ErrorCode.INVALID_INPUT) from error
+        assert ticket_store is not None
+        board = await asyncio.to_thread(
+            ticket_store.stages, project.id, user_id=user_id, include_usage=True
+        )
+        before = {stage["id"]: stage for stage in board["stages"]}
+        removed = before.keys() - {stage["id"] for stage in document.get("stages", [])}
+        moves = document.get("moves") or {}
+        if moves.keys() - removed:
+            raise OmnigentError(
+                "Move sources must be existing removed stages", code=ErrorCode.INVALID_INPUT
+            )
+        for stage_id in sorted(removed & set(board.get("occupied_stage_ids") or [])):
+            if stage_id not in moves:
+                raise OmnigentError(
+                    f"{before[stage_id]['name']} contains tickets. "
+                    "Choose a surviving stage for them.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
 
     def _decision_key(action: str, results: list[dict[str, Any]]) -> str:
         """A stable key for one decision on a live setup; each part is decided only once."""

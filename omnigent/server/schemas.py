@@ -7060,7 +7060,9 @@ class ApplySetupRequest(BaseModel):
     instructions: dict[str, str] = Field(
         default_factory=dict, max_length=PROJECT_IDENTITY_MAX_COUNT
     )
-    names: dict[str, str] = Field(default_factory=dict, max_length=PROJECT_IDENTITY_MAX_COUNT)
+    names: dict[str, Annotated[str, Field(max_length=60)]] = Field(
+        default_factory=dict, max_length=PROJECT_IDENTITY_MAX_COUNT
+    )
     description_text: str | None = None
     mandate_text: str | None = None
     stages_document: UpdateTicketStages | None = None

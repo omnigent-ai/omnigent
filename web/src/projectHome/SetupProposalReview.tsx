@@ -448,6 +448,8 @@ function LiveSetup({
           <>
             <Input
               aria-label={`${label} name`}
+              // The server's limit for a role name; it also refuses the Lead's reserved names.
+              maxLength={60}
               value={draft.name}
               disabled={busy}
               onChange={(event) => updateDraft(key, { ...draft, name: event.target.value })}

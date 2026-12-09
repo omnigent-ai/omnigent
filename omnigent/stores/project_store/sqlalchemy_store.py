@@ -343,6 +343,16 @@ def _validate_proposal_shape(text: str, mode: str, section: str | None) -> str:
 _IDENTITY_NAME_MAX_CHARS = 60
 
 
+def normalize_identity_name(name: str) -> str:
+    """Check a role name by the store's rules before a write, as the identity writes do."""
+    return _normalize_identity_name(name)
+
+
+def normalize_mandate(mandate: str) -> str | None:
+    """Check a mandate by the store's rules before a write; see :func:`_normalize_mandate`."""
+    return _normalize_mandate(mandate)
+
+
 def _normalize_identity_name(name: str) -> str:
     """Trim an identity name; it must be non-empty and short enough for the roster."""
     trimmed = " ".join(name.split())

@@ -9,6 +9,11 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProjectSetupProposal, SqlProjectSetupRole
+from omnigent.entities.project import (
+    PROJECT_DESCRIPTION_MAX_BYTES,
+    PROJECT_MANDATE_MAX_BYTES,
+    SetupRole,
+)
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.stores.conversation_store import (
@@ -1040,3 +1045,119 @@ async def test_the_owner_edits_parts_before_accepting_and_the_lead_hears_it(
     assert "- Product Lead: applied (renamed from PM; persona edited by the owner)" in notice
     assert "- mandate: applied (as the owner edited it)" in notice
     assert "don't propose your earlier text again" in notice
+
+
+_NOTHING = {"roles": [], "description": False, "mandate": False, "stages": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("edit", "status", "part"),
+    [
+        ({"roles": ["PM"], "names": {"PM": "lead"}}, 400, "PM"),
+        ({"roles": ["PM"], "names": {"PM": "Designer"}}, 409, "PM"),
+        ({"roles": ["PM"], "names": {"PM": "x" * 61}}, 422, "PM"),
+        ({"roles": ["PM", "QA"], "names": {"PM": "qa"}}, 400, "PM"),
+        (
+            {"description": True, "description_text": "x" * (PROJECT_DESCRIPTION_MAX_BYTES + 1)},
+            400,
+            "description",
+        ),
+        (
+            {"mandate": True, "mandate_text": "x" * (PROJECT_MANDATE_MAX_BYTES + 1)},
+            400,
+            "mandate",
+        ),
+        (
+            {
+                "stages": True,
+                "stages_document": {
+                    "stages": [stage for stage in STAGES["stages"] if stage["id"] != "review"]
+                },
+            },
+            400,
+            "stages",
+        ),
+    ],
+)
+async def test_a_bad_edit_is_refused_and_leaves_the_part_pending(
+    multi_user_client: httpx.AsyncClient, db_uri: str, edit: dict, status: int, part: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    made = await client.post(
+        f"{project['path']}/identities",
+        json={"name": "Designer", "instructions": "You design."},
+        headers=OWNER,
+    )
+    assert made.status_code == 200, made.text
+    tickets = f"{project['path']}/tickets"
+    ticket = (await client.post(tickets, json={"title": "In review"}, headers=OWNER)).json()
+    moved = await client.patch(
+        f"{tickets}/{ticket['id']}", json={"stage_id": "review"}, headers=OWNER
+    )
+    assert moved.status_code == 200, moved.text
+    proposal = (
+        await _propose(
+            client,
+            project,
+            project["lead"],
+            roles=[_role("PM"), _role("QA")],
+            description="Ship it.",
+            mandate="## Goal\nShip.",
+            stages=STAGES,
+        )
+    ).json()
+    refused = await client.post(
+        f"{project['path']}/setup/proposals/{proposal['id']}/apply",
+        json={**_NOTHING, **edit},
+        headers=OWNER,
+    )
+    assert refused.status_code == status, refused.text
+    # Nothing was taken: the part still waits, and nothing was applied.
+    [left] = await _pending(client, project)
+    waiting = {role["name"] for role in left["roles"]} | {
+        name for name in ("description", "mandate", "stages") if left[name] is not None
+    }
+    assert part in waiting and waiting == {"PM", "QA", "description", "mandate", "stages"}
+    assert list(await _roles(client, project)) == ["Designer"]
+
+
+@pytest.mark.asyncio
+async def test_a_rename_on_an_unticked_role_isnt_reported(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    # An owner's copied setup applies in one go and reports the roles left unticked.
+    copied = SqlAlchemyProjectStore(db_uri).propose_setup(
+        project["id"],
+        user_id=ALICE,
+        session_id=None,
+        reason="Copied from Billing",
+        roles=[
+            SetupRole(name=name, summary="Owns it.", instructions=f"You are the {name}.")
+            for name in ("PM", "QA")
+        ],
+        description=None,
+        mandate=None,
+        stages=None,
+        base_hashes={},
+    )
+    assert copied is not None
+    applied = await client.post(
+        f"{project['path']}/setup/proposals/{copied.id}/apply",
+        json={**_NOTHING, "roles": ["QA"], "names": {"PM": "Product Lead"}},
+        headers=OWNER,
+    )
+    assert applied.status_code == 200, applied.text
+    # The unticked role is reported as proposed, without the rename the owner discarded.
+    assert applied.json()["results"] == [
+        {"item": "role", "name": "PM", "status": "skipped"},
+        {
+            "item": "role",
+            "name": "QA",
+            "status": "applied",
+            "identity_id": applied.json()["results"][1]["identity_id"],
+        },
+    ]
