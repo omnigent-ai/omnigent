@@ -279,6 +279,11 @@ export interface ForkRunConfigProps {
   selectedHostId: string | null;
   modelCatalog?: { options: NativeModelOption[]; loading: boolean; emptyReason?: string | null };
   modelCatalogKey?: string;
+  /**
+   * Names whose settings these are, for a form that keeps this mounted while its agent
+   * changes; when it changes, every pick starts over on the new agent's own.
+   */
+  settingsKey?: string;
   remembered?: ForkRunConfigValue;
   onChange: (value: ForkRunConfigValue) => void;
 }
@@ -296,6 +301,7 @@ export function useForkRunConfig({
   selectedHostId,
   modelCatalog,
   modelCatalogKey,
+  settingsKey,
   remembered,
   onChange,
 }: ForkRunConfigProps) {
@@ -478,6 +484,17 @@ export function useForkRunConfig({
     setTouched((t) => ({ ...t, mode: true }));
     setMode(v);
   };
+
+  // Another agent's settings: its picks start over here, while rendering, so nothing reports
+  // the last agent's picks as this one's. The effort follows the model once it has settled.
+  const [settingsOf, setSettingsOf] = useState(settingsKey);
+  if (settingsOf !== settingsKey) {
+    setSettingsOf(settingsKey);
+    setTouched({ model: false, effort: false, permission: false, mode: false });
+    setModel(seededModel);
+    setPermission(seededPermission);
+    setMode(seededModeValue);
+  }
 
   // A model picked from another destination's list, and the effort that goes
   // with it, starts over rather than naming a model this list may lack.

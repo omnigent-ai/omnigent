@@ -512,6 +512,8 @@ export function useSessionStart(scope: string) {
     agentUnsupported,
     rememberedSettings,
     sandboxModels,
+    /** Where the agent's model list comes from; a model picked from another's starts over. */
+    modelCatalogKey: sandboxSelected ? `sandbox:${sandboxProvider ?? ""}` : (hostId ?? ""),
     setRunConfig,
   };
 }

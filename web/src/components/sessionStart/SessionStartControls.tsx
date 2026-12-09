@@ -480,48 +480,6 @@ function AgentPicker({
   );
 }
 
-// The selected agent's settings start over with each agent, so this remounts per agent.
-function AgentSettingsPickers({
-  start,
-  agent,
-  testIdPrefix,
-}: {
-  start: SessionStart;
-  agent: AvailableAgent;
-  testIdPrefix: string;
-}) {
-  const { sandboxSelected, sandboxModels, hostId, hostOnline } = start;
-  const config = useForkRunConfig({
-    targetHarness: nativeCodingAgentForAvailableAgent(agent)?.harness ?? null,
-    targetAgent: agent,
-    sourceSession: null,
-    sameFamilyAsSource: false,
-    sameAgentAsSource: false,
-    selectedHostId: hostOnline ? hostId : null,
-    remembered: start.rememberedSettings,
-    modelCatalog: sandboxSelected
-      ? { options: sandboxModels.data?.models ?? [], loading: sandboxModels.isLoading }
-      : undefined,
-    onChange: start.setRunConfig,
-  });
-  return (
-    <>
-      <PermissionPicker agent={agent} config={config} testIdPrefix={testIdPrefix} />
-      <AgentPicker start={start} config={config} testIdPrefix={testIdPrefix} />
-      {config.isCodex && config.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE && (
-        <DangerNote testId={`${testIdPrefix}-codex-bypass`}>
-          Codex runs with approvals and the command sandbox disabled.
-        </DangerNote>
-      )}
-      {config.hasAgySkip && config.mode === AGY_NATIVE_SKIP_VALUE && (
-        <DangerNote testId={`${testIdPrefix}-agy-skip`}>
-          Antigravity runs with all tool permission prompts disabled.
-        </DangerNote>
-      )}
-    </>
-  );
-}
-
 function DangerNote({ testId, children }: { testId: string; children: string }) {
   return (
     <span
@@ -536,6 +494,9 @@ function DangerNote({ testId, children }: { testId: string; children: string }) 
   );
 }
 
+// The settings of no agent: none of them shows until one is selected.
+const NO_AGENT = { name: "", harness: null };
+
 /** The host, permission and agent pickers of the message box's footer. */
 export function SessionStartPickers({
   start,
@@ -545,19 +506,44 @@ export function SessionStartPickers({
   /** Names the controls for tests, such as `space-build`. */
   testIdPrefix: string;
 }) {
-  const { agent } = start;
+  const { agent, sandboxSelected, sandboxModels, hostId, hostOnline } = start;
+  // One mounted picker for every agent, so its menu stays open across a pick; the settings
+  // start over with each agent through `settingsKey`.
+  const config = useForkRunConfig({
+    targetHarness: agent ? (nativeCodingAgentForAvailableAgent(agent)?.harness ?? null) : null,
+    targetAgent: agent ?? NO_AGENT,
+    sourceSession: null,
+    sameFamilyAsSource: false,
+    sameAgentAsSource: false,
+    selectedHostId: hostOnline ? hostId : null,
+    remembered: start.rememberedSettings,
+    modelCatalog: sandboxSelected
+      ? { options: sandboxModels.data?.models ?? [], loading: sandboxModels.isLoading }
+      : undefined,
+    modelCatalogKey: start.modelCatalogKey,
+    settingsKey: agent?.id ?? "",
+    onChange: start.setRunConfig,
+  });
   return (
     <>
       <HostPicker start={start} testIdPrefix={testIdPrefix} />
-      {agent === undefined ? (
-        <AgentPicker start={start} config={null} testIdPrefix={testIdPrefix} />
-      ) : (
-        <AgentSettingsPickers
-          key={agent.id}
-          start={start}
-          agent={agent}
-          testIdPrefix={testIdPrefix}
-        />
+      {agent !== undefined && (
+        <PermissionPicker agent={agent} config={config} testIdPrefix={testIdPrefix} />
+      )}
+      <AgentPicker
+        start={start}
+        config={agent === undefined ? null : config}
+        testIdPrefix={testIdPrefix}
+      />
+      {config.isCodex && config.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE && (
+        <DangerNote testId={`${testIdPrefix}-codex-bypass`}>
+          Codex runs with approvals and the command sandbox disabled.
+        </DangerNote>
+      )}
+      {config.hasAgySkip && config.mode === AGY_NATIVE_SKIP_VALUE && (
+        <DangerNote testId={`${testIdPrefix}-agy-skip`}>
+          Antigravity runs with all tool permission prompts disabled.
+        </DangerNote>
       )}
     </>
   );

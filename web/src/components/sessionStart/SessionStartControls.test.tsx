@@ -24,7 +24,11 @@ import {
 import { useSessionStart } from "./SessionStartFields";
 
 vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn(), useHostModelOptions: vi.fn() }));
-vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
+vi.mock("@/hooks/useAvailableAgents", () => ({
+  useAvailableAgents: vi.fn(),
+  // The agent menu warms each row's details as it opens.
+  prefetchAvailableAgentDetails: vi.fn(),
+}));
 vi.mock("@/hooks/useHostFilesystem", () => ({ useHostFilesystem: vi.fn() }));
 vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
   ...(await importOriginal<typeof SandboxModelOptionsModule>()),
@@ -183,6 +187,79 @@ describe("the session-start controls", () => {
     fireEvent.click(startButton());
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(created()[2]).toMatchObject({ hostId: "host_2", workspace: "/srv/site" });
+  });
+
+  /** Opens the agent menu's settings page for `agentId`, through its Edit control. */
+  function openAgentSettings(agentId: string) {
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    const edit = screen.getByTestId(`new-chat-landing-agent-config-${agentId}`);
+    fireEvent.pointerDown(edit, { button: 0 });
+    fireEvent.click(edit);
+  }
+
+  it("starts a model picked on one host over on a host that lists other models", async () => {
+    setHosts([
+      { host_id: "host_1", name: "desk" },
+      { host_id: "host_2", name: "laptop" },
+    ]);
+    localStorage.setItem(
+      "omnigent:recent-workspaces",
+      JSON.stringify({ host_1: ["/home/you/app"], host_2: ["/srv/site"] }),
+    );
+    vi.mocked(useHostModelOptions).mockImplementation(
+      (hostId) =>
+        ({
+          data:
+            hostId === "host_1"
+              ? [{ id: "alpha", displayName: "Alpha" }]
+              : [{ id: "beta", displayName: "Beta" }],
+          isLoading: false,
+        }) as ReturnType<typeof useHostModelOptions>,
+    );
+    renderForm();
+    openAgentSettings(CLAUDE_CODE.id);
+    fireEvent.click(screen.getByTestId("start-model-alpha"));
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Alpha");
+
+    fireEvent.pointerDown(screen.getByTestId("start-host"), { button: 0 });
+    fireEvent.click(screen.getByTestId("start-host-host_2"));
+
+    // The other host has no such model: the pick is not sent there.
+    expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent("Alpha");
+    fireEvent.click(startButton());
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(created()[2]).toMatchObject({ hostId: "host_2", modelOverride: undefined });
+  });
+
+  it("opens another agent's settings from the menu, selecting it with its own settings", () => {
+    setHosts([{ host_id: "host_1", name: "desk" }]);
+    localStorage.setItem(
+      "omnigent:recent-workspaces",
+      JSON.stringify({ host_1: ["/home/you/app"] }),
+    );
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [{ id: "reasoner", displayName: "Reasoner" }],
+      isLoading: false,
+    } as ReturnType<typeof useHostModelOptions>);
+    renderForm();
+    // A permission mode picked for the first agent is not the next one's.
+    fireEvent.pointerDown(screen.getByTestId("start-permission-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("start-permission-option-auto"));
+
+    openAgentSettings(CODEX.id);
+
+    // The menu stays open on the settings of the agent it just selected.
+    expect(screen.getByTestId("start-model-reasoner")).toBeVisible();
+    expect(screen.getByTestId("start-permission-chip")).toHaveAccessibleName("Approval: Default");
+
+    // Back on the first agent, its settings start over rather than keep the earlier pick.
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId(`new-chat-landing-agent-${CLAUDE_CODE.id}`));
+    expect(screen.getByTestId("start-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Manual",
+    );
   });
 
   it("shows the agent's model beside it and its own permission choices, from what was last used", async () => {
