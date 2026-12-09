@@ -83,8 +83,9 @@ answer, how a pending review is finished or discarded, and the commit history.
   keeps its filter button and **More view options** menu.
 
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
-  the session, opens it in a tab of the workspace sidebar or on GitHub, or copies
-  its link or number; ⌘K offers the same while the link has focus. See
+  the session, opens it in a tab of the workspace sidebar or on GitHub, copies
+  its link or number, or removes it from the session once linked there; ⌘K offers
+  the same while the link has focus. See
   `chat-link-menu` in [Pull request conversations](./pull-request-conversations.md).
 
 ## How to get to it (user POV)

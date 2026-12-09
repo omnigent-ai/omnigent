@@ -549,7 +549,8 @@ def test_link_a_pr_and_the_command_palette_open_the_link_picker(
 def test_a_chat_pull_request_link_opens_its_menu(
     page: Page, pull_request_session: PullRequestSession
 ) -> None:
-    """Right-clicking the agent's PR link opens the chat's menu, which shows the PR in a tab."""
+    """Right-clicking the agent's PR link opens the chat's menu: it shows the PR in a tab, and
+    removes it from the session."""
     session = pull_request_session
     link = _open_chat_pull_request_link(page, session)
     link.click(button="right")
@@ -586,17 +587,9 @@ def test_a_chat_pull_request_link_opens_its_menu(
     expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
         timeout=60_000
     )
-
-
-def test_a_linked_chat_pull_request_link_is_removed_from_its_menu(
-    page: Page, pull_request_session: PullRequestSession
-) -> None:
-    """A PR the session links ends its chat link's menu with removing it, which unlinks it."""
-    session = pull_request_session
-    link = _open_chat_pull_request_link(page, session)
+    # The menu ends with removing the linked PR from the session, which unlinks it.
     link.click(button="right")
-    menu = page.get_by_test_id("chat-pull-request-link-menu")
-    expect(menu).to_be_visible(timeout=30_000)
+    expect(menu).to_be_visible(timeout=10_000)
     remove = menu.get_by_role("menuitem", name="Remove from this session", exact=True)
     expect(menu.get_by_role("menuitem").last).to_have_accessible_name(
         "Remove from this session", timeout=30_000

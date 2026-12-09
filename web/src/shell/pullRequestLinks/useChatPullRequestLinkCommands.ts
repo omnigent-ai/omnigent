@@ -1,7 +1,5 @@
-// The actions a chat PR link offers, for its menu and ⌘K: link it to the chat's
-// session, open it, copy it, and remove it from the session once it's linked there.
-// Mount only while a menu is open or the link is focused, since working out "already
-// linked" reads the session's PR lists.
+// A chat PR link's actions for its menu and ⌘K: link, open, copy, and remove once linked.
+// Mount only while a menu is open or the link is focused; it reads the session's PR lists.
 
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
@@ -78,8 +76,8 @@ export function useChatPullRequestLinkCommands(
     const key = target ? pullRequestKey(target.url) : null;
     return storedPrs?.find((pr) => pullRequestKey(pr.url) === key)?.url ?? target?.url;
   }, [storedPrs, target]);
-  const removal: PullRequestCommandFacts["removal"] =
-    linked && canChange ? (unlinkPending ? "pending" : "available") : "hidden";
+  let removal: PullRequestCommandFacts["removal"] = "hidden";
+  if (linked && canChange) removal = unlinkPending ? "pending" : "available";
 
   return useMemo(() => {
     if (!target) return [];

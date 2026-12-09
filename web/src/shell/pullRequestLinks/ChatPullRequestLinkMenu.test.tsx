@@ -417,16 +417,24 @@ describe("a chat PR link's menu", () => {
       expect(menuItem("Remove from this session")).not.toHaveAttribute("aria-disabled");
     });
 
-    it("removes the PR by the URL the session stores, and says so", async () => {
-      renderChat();
-      await openMenu(githubLink());
-      fireEvent.click(menuItem("Remove from this session"));
-      await waitFor(() =>
-        expect(showToast).toHaveBeenCalledWith("Removed acme/app#12 from this session"),
-      );
-      expect(state.unlink).toHaveBeenCalledWith(linked.url);
-      expect(state.attach).not.toHaveBeenCalled();
-    });
+    it.each([
+      ["online", false],
+      ["offline", true],
+    ])(
+      "removes the PR by the URL the session stores, and says so, with the host %s",
+      async (_label, offline) => {
+        state.hostOffline = offline;
+        renderChat();
+        await openMenu(githubLink());
+        expect(menuItem("Remove from this session")).not.toHaveAttribute("aria-disabled");
+        fireEvent.click(menuItem("Remove from this session"));
+        await waitFor(() =>
+          expect(showToast).toHaveBeenCalledWith("Removed acme/app#12 from this session"),
+        );
+        expect(state.unlink).toHaveBeenCalledWith(linked.url);
+        expect(state.attach).not.toHaveBeenCalled();
+      },
+    );
 
     it("says why a removal failed", async () => {
       state.unlink.mockRejectedValue(new Error("The session's host is offline."));
