@@ -167,6 +167,12 @@ export function TicketCardStatusLine({
   );
 }
 
+/** A linked session's name, "Untitled session" when it has none, or null when it's hidden. */
+function sessionName(row: { name?: string | null; redacted?: boolean }): string | null {
+  // Older servers send no flag, so their null names stay hidden.
+  return row.name ?? (row.redacted === false ? "Untitled session" : null);
+}
+
 /** The card footer's linked agents: overlapping avatars named in one tooltip, then `+N`. */
 export function TicketCardAgents({
   ticketId,
@@ -183,9 +189,10 @@ export function TicketCardAgents({
   const capped = status.agents_total_capped === true;
   const count = `${total}${capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`;
   const agents = status.agents;
-  const named = (agents ?? []).flatMap((agent) =>
-    agent.name !== null ? [{ ...agent, name: agent.name }] : [],
-  );
+  const named = (agents ?? []).flatMap((agent) => {
+    const name = sessionName(agent);
+    return name !== null ? [{ ...agent, name }] : [];
+  });
   const stale = isStale(status, now);
   return (
     <span className="flex shrink-0 items-center tabular-nums">
@@ -231,7 +238,7 @@ export function TicketCardAgents({
           if (agent.state === "unknown") return "Session activity unknown. ";
           const state =
             stale && agent.state === "running" ? "Session activity unknown" : agent.state;
-          return `${agent.name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
+          return `${sessionName(agent) ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
         })}
       </span>
     </span>
@@ -261,7 +268,7 @@ export function agentTooltipNames(
     return { names: [...known], closed: 0, unread: Math.max(0, total - known.length) };
   }
   const read = new Map(
-    rows.flatMap((row) => (row.session_id ? [[row.session_id, row.name] as const] : [])),
+    rows.flatMap((row) => (row.session_id ? [[row.session_id, sessionName(row)] as const] : [])),
   );
   const names = known.flatMap((agent) => {
     if (!read.has(agent.session_id)) return [agent];

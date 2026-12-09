@@ -9363,6 +9363,13 @@ it.each([
     0,
   ],
   [
+    "with a readable session that has no name",
+    [named("role", "Builder", false), named("untitled", null, false), named("private", null, true)],
+    ["Builder", "Tester", "Untitled session"],
+    1,
+    0,
+  ],
+  [
     "from an older server",
     [
       { session_id: "role", involvement: null },
@@ -9396,8 +9403,9 @@ it.each([
   expect(result).toMatchObject({ closed, unread });
 });
 
-function named(session_id: string, name: string | null) {
-  return { session_id, involvement: null, name, identity_id: null };
+// Rows without *redacted* are a server from before the flag, whose null names stay hidden.
+function named(session_id: string, name: string | null, redacted?: boolean) {
+  return { session_id, involvement: null, name, identity_id: null, redacted };
 }
 
 describe("Rules contents", () => {

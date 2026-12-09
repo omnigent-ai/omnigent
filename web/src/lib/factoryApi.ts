@@ -331,6 +331,8 @@ export interface TicketCardStatus {
         name: string | null;
         /** The role the session is the current session of; older servers leave it out. */
         identity_id?: string | null;
+        /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
+        redacted?: boolean;
         state: string;
         last_update: number | null;
         raised_ask: boolean;
@@ -395,6 +397,8 @@ export interface TicketSession {
 export interface NamedTicketSession extends TicketSession {
   name: string | null;
   identity_id: string | null;
+  /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
+  redacted?: boolean;
 }
 
 /**
