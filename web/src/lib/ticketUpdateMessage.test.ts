@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   parseTicketUpdateMessage,
+  ticketEventRaisedAsk,
   ticketQuestionKey,
   ticketQuestionMatches,
   ticketUpdateSnippet,
@@ -87,9 +88,7 @@ describe("router ticket frames", () => {
       "a whole question before the cut",
       "ask",
       '{"question": "Ship?", "reason": "quest… [truncated]',
-      {
-        question: "Ship?",
-      },
+      { question: "Ship?", reason: "quest…" },
     ],
     ["no readable text", "created", '{"description": "xxxx… [truncated]', {}],
     [
@@ -118,8 +117,64 @@ describe("router ticket frames", () => {
     ],
   ])("keeps a batch with %s as a card", (_name, kind, snapshot, kept) => {
     expect(parseTicketUpdateMessage(frame(snapshot, kind))?.events).toEqual([
-      { ticketId, kind, payload: kept, cut: true },
+      expect.objectContaining({ ticketId, kind, payload: kept, cut: true }),
     ]);
+  });
+
+  // Which live ask a cut event raised depends on which of its fields the cut reached.
+  it.each([
+    [
+      "a cut question matches a longer live one by its start",
+      "ask",
+      '{"question": "Ship it? Con… [truncated]',
+      { question: "Ship it? Confirm the release date first.", reason: "question" },
+      true,
+    ],
+    [
+      "a whole question before the cut needs the same live question",
+      "ask",
+      '{"question": "Ship it?", "reason": "question", "responders": ["rea… [truncated]',
+      { question: "Ship it? Confirm the release date first.", reason: "question" },
+      false,
+    ],
+    [
+      "a whole question before the cut matches itself",
+      "ask",
+      '{"question": "Ship it?", "reason": "question", "responders": ["rea… [truncated]',
+      { question: "Ship it?", reason: "question" },
+      true,
+    ],
+    [
+      "a sign-off never matches a question",
+      "ask",
+      '{"question": null, "reason": "product-ok", "responders": ["rea… [truncated]',
+      { question: "Which release?", reason: "question" },
+      false,
+    ],
+    [
+      "a sign-off matches its own reason",
+      "ask",
+      '{"question": null, "reason": "product-ok", "responders": ["rea… [truncated]',
+      { question: null, reason: "product-ok" },
+      true,
+    ],
+    [
+      "a sign-off whose reason was cut matches by its start",
+      "ask",
+      '{"question": null, "reason": "produ… [truncated]',
+      { question: null, reason: "product-ok" },
+      true,
+    ],
+    [
+      "an asking comment whose text was lost defers to the live ask",
+      "comment",
+      '{"ask": true, "audience": "human", "te… [truncated]',
+      { question: "Anything at all?", reason: "question" },
+      true,
+    ],
+  ])("%s", (_name, kind, snapshot, ask, raised) => {
+    const event = parseTicketUpdateMessage(frame(snapshot, kind))!.events[0]!;
+    expect(ticketEventRaisedAsk(event, ask)).toBe(raised);
   });
 
   it("matches a cut question by its start", () => {
@@ -144,6 +199,10 @@ describe("router ticket frames", () => {
         ),
       ).toBe(true);
     }
+    // The cut splits an entity that the live question spells out whole.
+    expect(
+      ticketQuestionMatches(`${"a".repeat(430)}&l…`, `${"a".repeat(430)}&lt;value&gt;`, true),
+    ).toBe(true);
     // The capped question ends inside "&lt;", which the snapshot spelled out as "‹".
     expect(ticketQuestionMatches(`${"a".repeat(499)}‹more…`, `${"a".repeat(499)}&`, true)).toBe(
       true,

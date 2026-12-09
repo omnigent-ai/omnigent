@@ -1,11 +1,15 @@
 // Malformed framing or JSON stays raw; unsupported fields in valid objects use generic snippets.
 
+import type { TicketAsk } from "./factoryApi";
+
 export interface TicketUpdateEvent {
   ticketId: string;
   kind: string;
   payload: Record<string, unknown>;
-  /** The server cut this snapshot short; its text keeps only the start. */
+  /** The server cut this snapshot short; `payload` holds only what survived. */
   cut?: true;
+  /** Recovered string fields that keep only the start of their value. */
+  cutFields?: string[];
 }
 
 /** A ticket comment handed to this session to answer, as `omnigent/factory/responder.py` words it. */
@@ -78,8 +82,11 @@ function parseCommentTurn(text: string): TicketUpdateMessage | null {
   };
 }
 
-/** The readable start of a string field in a snapshot the server cut short. */
-function truncatedField(snapshot: string, key: string): string | undefined {
+/** A string field recovered from a snapshot the server cut short, and whether it's whole. */
+function truncatedField(
+  snapshot: string,
+  key: string,
+): { value: string; whole: boolean } | undefined {
   const match = new RegExp(`"${key}": "((?:[^"\\\\]|\\\\.)*)(")?`).exec(snapshot);
   if (!match) return undefined;
   // Drop a `\u` escape the cut split, unless its backslash is itself escaped.
@@ -88,29 +95,35 @@ function truncatedField(snapshot: string, key: string): string | undefined {
     : match[1]!.replace(/(?<!\\)((?:\\\\)*)\\u[0-9a-fA-F]{0,3}$/, "$1");
   try {
     const decoded = JSON.parse(`"${value}"`) as string;
-    if (match[2]) return decoded;
+    if (match[2]) return { value: decoded, whole: true };
     // A cut that kept none of the value lost it, the same as a cut before its key.
-    return decoded ? `${decoded}…` : undefined;
+    return decoded ? { value: `${decoded}…`, whole: false } : undefined;
   } catch {
     return undefined;
   }
 }
 
-function snapshotPayload(snapshot: string): unknown {
+function snapshotPayload(snapshot: string): { payload: unknown; cutFields?: string[] } {
   if (snapshot.endsWith(TRUNCATED)) {
     const kept = snapshot.slice(0, -TRUNCATED.length);
     // Keys are sorted, so a comment that asks something starts with its flag.
     const payload: Record<string, unknown> = kept.startsWith('{"ask": true') ? { ask: true } : {};
-    for (const key of ["text", "question"]) {
-      const value = truncatedField(kept, key);
-      if (value !== undefined) payload[key] = value;
+    const cutFields: string[] = [];
+    for (const key of ["text", "question", "reason"]) {
+      const field = truncatedField(kept, key);
+      if (field) {
+        payload[key] = field.value;
+        if (!field.whole) cutFields.push(key);
+      }
     }
-    return payload;
+    // A sign-off asks no question; keep that, so it isn't read as a question the cut lost.
+    if (/"question": null[,}]/.test(kept)) payload.question = null;
+    return { payload, cutFields };
   }
   try {
-    return JSON.parse(snapshot);
+    return { payload: JSON.parse(snapshot) };
   } catch {
-    return null;
+    return { payload: null };
   }
 }
 
@@ -121,13 +134,13 @@ export function parseTicketUpdateMessage(text: string): TicketUpdateMessage | nu
   while (remaining.length > 0) {
     const match = EVENT.exec(remaining);
     if (!match) return null;
-    const payload = snapshotPayload(match[3]!);
+    const { payload, cutFields } = snapshotPayload(match[3]!);
     if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
     events.push({
       ticketId: match[1]!,
       kind: match[2]!,
       payload: payload as Record<string, unknown>,
-      ...(match[3]!.endsWith(TRUNCATED) ? { cut: true as const } : {}),
+      ...(cutFields ? { cut: true as const, cutFields } : {}),
     });
     remaining = remaining.slice(match[0].length);
   }
@@ -157,9 +170,12 @@ export function ticketQuestionKey(text: string): string {
 }
 
 export function ticketQuestionMatches(snapshot: string, question: string, cut = false): boolean {
-  // A cut can split a delimiter the server spaced out ("> > >"), so drop a trailing partial run.
+  // A cut can split an entity ("&l") or a delimiter the server spaced out ("> > >"), so drop
+  // a trailing partial one.
   const snapshotKey = cut
-    ? ticketQuestionKey(snapshot.replace(/…$/, "")).replace(/[‹>](?: *[‹>])*$/, "")
+    ? ticketQuestionKey(
+        snapshot.replace(/…$/, "").replace(/&(?:#x?[0-9a-f]*|[a-z]*)$/i, ""),
+      ).replace(/[‹>](?: *[‹>])*$/, "")
     : ticketQuestionKey(snapshot);
   const questionKey = ticketQuestionKey(question);
   const capped = Array.from(question).length === 500;
@@ -178,4 +194,28 @@ export function ticketQuestionMatches(snapshot: string, question: string, cut = 
     );
   if (!capped) return snapshotKey === questionKey;
   return startsWithQuestion(snapshotKey);
+}
+
+/**
+ * Whether `event` raised `ask`, the live ask on its ticket. A cut field matches by its start,
+ * and an asking event whose text fell past the cut defers to the live ask.
+ */
+export function ticketEventRaisedAsk(event: TicketUpdateEvent, ask: TicketAsk): boolean {
+  const { kind, payload } = event;
+  if (kind !== "ask" && payload.ask !== true) return false;
+  const field = typeof payload.question === "string" ? "question" : "text";
+  const asked = payload[field];
+  if (typeof asked === "string")
+    return (
+      ask.question !== null &&
+      ticketQuestionMatches(asked, ask.question, event.cutFields?.includes(field) ?? false)
+    );
+  if (event.cut && payload.question === undefined) return true;
+  if (kind !== "ask" || payload.question !== null) return false;
+  // A sign-off asks no question, so its reason identifies it; a cut reason matches by its start.
+  const reason = payload.reason;
+  if (typeof reason !== "string") return event.cut === true;
+  if (!event.cutFields?.includes("reason")) return reason === ask.reason;
+  const start = reason.replace(/…$/, "");
+  return start.length > 0 && ask.reason.startsWith(start);
 }
