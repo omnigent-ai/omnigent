@@ -1156,6 +1156,257 @@ def test_load_claude_session_trims_at_real_two_mb_threshold(tmp_path: Path) -> N
     assert any("question after compaction marker" in text for text in texts)
 
 
+def _claude_cold_resume_context(
+    imported: LocalSessionImport, *, cwd: Path
+) -> list[tuple[str, object]]:
+    """Each message a cold resume sends Claude from the import, as ``(role, content)``."""
+    from omnigent.harnesses.claude_native.main import (
+        _claude_transcript_records_from_session_items,
+    )
+
+    stored_items = [
+        {
+            "id": f"item_{index}",
+            "type": item.type,
+            "response_id": item.response_id,
+            **item.data.model_dump(mode="json", exclude_none=True),
+        }
+        for index, item in enumerate(imported.items)
+    ]
+    records = _claude_transcript_records_from_session_items(
+        stored_items,
+        session_id="conv_import",
+        external_session_id=imported.external_session_id,
+        cwd=cwd,
+        bridge_dir=cwd,
+    )
+    return [
+        (record["message"]["role"], record["message"]["content"])
+        for record in records
+        if isinstance(record.get("message"), dict)
+    ]
+
+
+_KEPT_TURNS_RESUME = [
+    ("user", "summary of older context"),
+    ("user", "continue the retained request"),
+    (
+        "assistant",
+        [{"type": "tool_use", "id": "call-1", "name": "Read", "input": {"file_path": "test.txt"}}],
+    ),
+    (
+        "user",
+        [{"type": "tool_result", "tool_use_id": "call-1", "content": "retained tool result"}],
+    ),
+]
+
+
+@pytest.mark.parametrize("segment_only", [False, True], ids=["messages", "segment"])
+def test_load_claude_session_full_history_keeps_every_turn_and_resumes_where_the_agent_did(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    segment_only: bool,
+) -> None:
+    """``full_history`` keeps the summarized turns, and a resume matches the trimmed import.
+
+    The summary becomes a compaction item whose context is the summary, then the turns
+    the compaction kept, so a cold resume starts from them as the agent did.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    _write_claude_records(
+        tmp_path, session_id, _retained_compaction_records(session_id, segment_only=segment_only)
+    )
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+    assert not imported.trimmed
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "message",
+        "function_call",
+        "function_call_output",
+        "compaction",
+        "message",
+    ]
+    assert imported.items[4].data.model_dump()["summary"] == "summary of older context"
+    assert not imported.trimmed
+    resumed = _claude_cold_resume_context(imported, cwd=tmp_path)
+    assert resumed == [*_KEPT_TURNS_RESUME, ("user", "post-compaction request")]
+    trimmed = load_claude_session(session_id, claude_home=tmp_path)
+    assert _claude_cold_resume_context(trimmed, cwd=tmp_path) == resumed
+
+
+def test_load_claude_session_full_history_resumes_from_a_summary_that_kept_no_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A compaction that kept nothing resumes from its summary, as the trimmed import does."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    _write_claude_transcript_with_compaction(tmp_path, session_id)
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "message",
+        "compaction",
+        "message",
+        "message",
+    ]
+    resumed = _claude_cold_resume_context(imported, cwd=tmp_path)
+    assert resumed == [
+        ("user", "summary of the conversation so far"),
+        ("user", "follow-up after compaction"),
+        ("assistant", [{"type": "text", "text": "later reply"}]),
+    ]
+    trimmed = load_claude_session(session_id, claude_home=tmp_path)
+    assert _claude_cold_resume_context(trimmed, cwd=tmp_path) == resumed
+
+
+def test_load_claude_session_full_history_with_two_compactions_resumes_from_the_second(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each summary becomes a compaction item; resume and the item cap use the last one."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    transcript = tmp_path / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    turns = [
+        ("user-0", False, "original"),
+        ("compact-1", True, "first summary"),
+        ("user-between", False, "between compactions"),
+        ("compact-2", True, "second summary"),
+        ("user-final", False, "after second"),
+    ]
+    transcript.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": uuid_value,
+                    "cwd": "/repo",
+                    "isCompactSummary": is_summary,
+                    "message": {"role": "user", "content": text},
+                }
+            )
+            + "\n"
+            for uuid_value, is_summary, text in turns
+        ),
+        encoding="utf-8",
+    )
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "compaction",
+        "message",
+        "compaction",
+        "message",
+    ]
+    assert [
+        item.data.model_dump()["summary"] for item in imported.items if item.type == "compaction"
+    ] == ["first summary", "second summary"]
+    assert _claude_cold_resume_context(imported, cwd=tmp_path) == [
+        ("user", "second summary"),
+        ("user", "after second"),
+    ]
+
+    monkeypatch.setattr(local_import, "MAX_IMPORT_ITEMS", 4)
+    capped = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in capped.items] == ["compaction", "message"]
+    assert capped.items[0].data.model_dump()["summary"] == "second summary"
+    assert capped.trimmed
+
+
+@pytest.mark.parametrize("content", ["", [], [{"type": "text", "text": "  "}]])
+def test_load_claude_session_full_history_resumes_from_fallback_text_for_an_empty_summary(
+    tmp_path: Path,
+    content: object,
+) -> None:
+    """An empty summary shows and resumes from the fallback text, never an empty turn."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    transcript = tmp_path / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "user",
+            "uuid": "u0",
+            "cwd": "/repo",
+            "message": {"role": "user", "content": "before"},
+        },
+        {
+            "type": "user",
+            "uuid": "c1",
+            "isCompactSummary": True,
+            "message": {"role": "user", "content": content},
+        },
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "after"}},
+    ]
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    fallback = local_import._CLAUDE_COMPACTION_FALLBACK_SUMMARY
+    assert imported.items[1].data.model_dump()["summary"] == fallback
+    assert _claude_cold_resume_context(imported, cwd=tmp_path) == [
+        ("user", fallback),
+        ("user", "after"),
+    ]
+
+
+def test_load_claude_session_full_history_keeps_a_summary_as_a_message_when_kept_turns_are_missing(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Metadata naming a record the transcript lacks leaves no compaction item to resume from.
+
+    The summary stays a message, so a resume replays the whole history instead of
+    dropping the turns the compaction kept.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id)
+    _compact_metadata(records)["preservedMessages"]["uuids"].append("missing")
+    _write_claude_records(tmp_path, session_id, records)
+
+    with caplog.at_level("WARNING", logger=local_import.__name__):
+        imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert "compaction" not in [item.type for item in imported.items]
+    kept_turns = _KEPT_TURNS_RESUME[1:]
+    assert _claude_cold_resume_context(imported, cwd=tmp_path) == [
+        ("user", "older context already summarized"),
+        *kept_turns,
+        ("user", "summary of older context"),
+        ("user", "post-compaction request"),
+    ]
+    assert "Claude compaction metadata is incomplete" in caplog.text
+
+
+def test_load_claude_session_full_history_trims_to_the_last_compaction_above_the_item_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the import's item cap, a full-history import keeps its last compaction onward."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    _write_claude_records(tmp_path, session_id, _retained_compaction_records(session_id))
+    monkeypatch.setattr(local_import, "MAX_IMPORT_ITEMS", 4)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == ["compaction", "message"]
+    assert imported.trimmed
+    assert _claude_cold_resume_context(imported, cwd=tmp_path) == [
+        *_KEPT_TURNS_RESUME,
+        ("user", "post-compaction request"),
+    ]
+
+
 def test_load_claude_session_titles_from_user_message_not_compaction_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

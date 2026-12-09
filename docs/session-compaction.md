@@ -54,6 +54,13 @@ count, so it reflects roughly the same signal the harness uses to decide when to
 compact. A transcript that grew past 2 MB without ever compacting imports whole —
 trimming only ever drops records the agent has already summarized away.
 
+`omnigent import --full-history` skips the trim. Each continuation summary then
+becomes a `compaction` item whose compacted context is the summary, then the turns
+its compaction kept, built by the same code as a live claude-native session's
+snapshot. A cold resume therefore starts where the agent did, while the earlier
+turns stay readable. Past the import caps below, the import keeps its last
+compaction onward and says so.
+
 ## Importing Codex rollouts
 
 `load_codex_session` imports the whole transcript, whatever its byte size.
