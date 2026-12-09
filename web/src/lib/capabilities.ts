@@ -15,7 +15,7 @@
  * Unauthed by design — must work before any cookie is present.
  */
 
-import { ApiError, apiErrorFromResponse } from "./apiError";
+import { ApiError, parseRetryAfterMs } from "./apiError";
 import { hostFetch } from "./host";
 import { isRetryableRequestError, queryRetryDelay } from "./queryRetry";
 import { isNetworkFailure, observeServerResponse } from "./serverRestart";
@@ -980,7 +980,14 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
       for (const listener of serverInfoListeners) listener(cachedServerInfo);
       return cachedServerInfo;
     }
-    failure = await apiErrorFromResponse(res);
+    // Status and Retry-After are enough to pace a retry; a stalled error body must not hold it up.
+    const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
+    failure = new ApiError(
+      `${res.status} ${res.statusText}`.trim(),
+      res.status,
+      null,
+      retryAfterMs,
+    );
   } catch (error) {
     // Network failure or unreadable body; the check below decides whether to retry.
     failure = error;

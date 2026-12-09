@@ -394,6 +394,23 @@ describe("resolveServerInfo after a failed read", () => {
     expect(gaps.slice(0, 7)).toEqual([1_125, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
   });
 
+  it("serves the fallback and retries without waiting for a stalled error body", async () => {
+    const stalled = {
+      ...mockErrorResponse(503),
+      json: () => new Promise(() => {}),
+    } as unknown as Response;
+    fetchMock
+      .mockResolvedValueOnce(stalled)
+      .mockResolvedValueOnce(mockJsonResponse({ features: { workflows: true } }));
+    const { FALLBACK_SERVER_INFO, getCachedServerInfo, resolveServerInfo } =
+      await import("./capabilities");
+
+    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getCachedServerInfo()).not.toBe(FALLBACK_SERVER_INFO);
+  });
+
   it("does not retry an answer a retry can't change", async () => {
     fetchMock.mockResolvedValue(mockErrorResponse(404));
     const { FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
