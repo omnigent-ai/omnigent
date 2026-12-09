@@ -69,6 +69,9 @@ class _RecordingStore:
         self.background_writes: list[tuple[str, bool]] = []
         self.blocked_writes: list[tuple[str, str | None]] = []
         self.touches: list[list[str]] = []
+        # ``stale_before`` per touch: ``None`` for unconditional stamps.
+        self.touch_cutoffs: list[int | None] = []
+        self.fail_next_touch = False
         self.clears: list[tuple[str, int | None]] = []
         self.labels: dict[str, dict[str, str]] = {}
         self.children: dict[str, list[str]] = {}
@@ -131,9 +134,15 @@ class _RecordingStore:
     def set_blocked_on(self, conversation_id: str, blocked_on: str | None) -> None:
         self.blocked_writes.append((conversation_id, blocked_on))
 
-    def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
+    def touch_runner_liveness(
+        self, runner_ids: list[str], now: int, *, stale_before: int | None = None
+    ) -> None:
         del now
+        if self.fail_next_touch:
+            self.fail_next_touch = False
+            raise RuntimeError("liveness write failed")
         self.touches.append(runner_ids)
+        self.touch_cutoffs.append(stale_before)
 
     def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
         self.clears.append((runner_id, not_after))
@@ -642,6 +651,133 @@ def test_touch_records_stamp_and_clear_forwards_it_as_not_after(
 
     # The clear call itself never erases the process's own record of it.
     assert session_live_state.last_liveness_stamp("runner_c") == stamp
+
+
+class _FakeClock:
+    """Stand-in for the ``time`` module inside ``session_live_state``."""
+
+    def __init__(self, wall: float = 1_000_000.0) -> None:
+        self.wall = wall
+        self.mono = 0.0
+
+    def advance(self, seconds: float) -> None:
+        self.wall += seconds
+        self.mono += seconds
+
+    def time(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.mono
+
+
+@pytest.fixture()
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    """Drive the module's wall and monotonic clocks by hand."""
+    clock = _FakeClock()
+    monkeypatch.setattr(session_live_state, "time", clock)
+    return clock
+
+
+def _drain_live_state_writes() -> None:
+    """Wait for every queued write; the single worker runs them in order."""
+    session_live_state.submit("drain", lambda: None).result(timeout=10)
+
+
+def test_runner_liveness_refresh_skips_writes_within_the_refresh_interval(
+    recording_store: _RecordingStore, fake_clock: _FakeClock
+) -> None:
+    """Ping-loop refreshes write once per interval; connect stamps always write."""
+    interval = session_live_state.RUNNER_LIVENESS_REFRESH_S
+    session_live_state.touch_runner_liveness(["runner_a"])
+    fake_clock.advance(interval - 1)
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+    assert recording_store.touch_cutoffs == [None]
+
+    fake_clock.advance(1)
+    session_live_state.refresh_runner_liveness("runner_a")
+    session_live_state.refresh_runner_liveness("runner_a")
+    # Another runner has its own gate.
+    session_live_state.refresh_runner_liveness("runner_b")
+    # A connect or handoff stamp right after a refresh still writes.
+    session_live_state.touch_runner_liveness(["runner_a"])
+    _drain_live_state_writes()
+
+    cutoff = int(fake_clock.wall) - session_live_state._RUNNER_LIVENESS_REWRITE_AGE_S
+    assert recording_store.touches == [["runner_a"], ["runner_a"], ["runner_b"], ["runner_a"]]
+    assert recording_store.touch_cutoffs == [None, cutoff, cutoff, None]
+
+
+async def test_reconnect_stamp_always_writes_and_restarts_the_refresh_interval(
+    recording_store: _RecordingStore, fake_clock: _FakeClock
+) -> None:
+    """A reconnect stamps even right after a refresh, and the next ping skips."""
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+    await session_live_state.stamp_runner_liveness("runner_a")
+    fake_clock.advance(1)
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+
+    assert recording_store.touches == [["runner_a"], ["runner_a"]]
+    assert recording_store.touch_cutoffs[1] is None
+
+
+def test_failed_or_cleared_liveness_write_is_retried_on_the_next_ping(
+    recording_store: _RecordingStore, fake_clock: _FakeClock
+) -> None:
+    """A write that failed or a clear never leaves the next ping skipped."""
+    recording_store.fail_next_touch = True
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+    fake_clock.advance(1)
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+    assert recording_store.touches == [["runner_a"]]
+
+    session_live_state.clear_runner_liveness("runner_a")
+    fake_clock.advance(1)
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+    assert recording_store.touches == [["runner_a"], ["runner_a"]]
+
+
+@pytest.mark.parametrize("ping_delay_s", [0.0, 2.0], ids=["on-time", "late-pings"])
+@pytest.mark.parametrize("foreign_stamp", [False, True], ids=["own", "other-replica-stamp"])
+def test_live_runner_is_never_stale_between_coalesced_refreshes(
+    tmp_path: Path, fake_clock: _FakeClock, ping_delay_s: float, foreign_stamp: bool
+) -> None:
+    """Every second of a live tunnel, the persisted stamp reads fresh to other replicas.
+
+    Pings follow the runner tunnel's real interval. In the foreign-stamp case
+    another replica wrote the row just young enough for a refresh to skip it.
+    """
+    from omnigent.server.routes.runner_tunnel import PING_INTERVAL_S
+    from omnigent.stores.conversation_store import runner_seen_is_fresh
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'liveness.db'}")
+    conversation = store.create_conversation(title="live")
+    assert store.set_runner_id(conversation.id, "runner_live")
+    session_live_state.configure(store)
+    try:
+        session_live_state.touch_runner_liveness(["runner_live"])
+        _drain_live_state_writes()
+        for ping in range(20):
+            for _ in range(int(PING_INTERVAL_S + ping_delay_s)):
+                fake_clock.advance(1)
+                stamp = store.get_session_connectivity([conversation.id])[
+                    conversation.id
+                ].runner_last_seen
+                assert runner_seen_is_fresh(stamp, now=int(fake_clock.wall)), (ping, stamp)
+            # The second ping is the first refresh due after the connect stamp.
+            if foreign_stamp and ping == 1:
+                age = session_live_state._RUNNER_LIVENESS_REWRITE_AGE_S - 1
+                store.touch_runner_liveness(["runner_live"], int(fake_clock.wall) - age)
+            session_live_state.refresh_runner_liveness("runner_live")
+            _drain_live_state_writes()
+    finally:
+        session_live_state.configure(None)
 
 
 def test_unconfigured_module_is_a_no_op() -> None:

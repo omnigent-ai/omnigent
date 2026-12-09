@@ -1090,10 +1090,10 @@ async def _ping_loop(
     before refreshing, and a short sandbox window cannot wait 30s for it.
 
     Each tick that the runner is still alive also re-stamps
-    ``runner_last_seen`` (``session_live_state.touch_runner_liveness``)
-    so replicas that don't hold this tunnel keep deriving
-    ``runner_online`` from a fresh row instead of their own empty
-    registry. This runs from the per-connection ping loop — inside the
+    ``runner_last_seen`` (``session_live_state.refresh_runner_liveness``,
+    which skips ticks inside its refresh interval) so replicas that don't
+    hold this tunnel keep deriving ``runner_online`` from a fresh row
+    instead of their own empty registry. This runs from the per-connection ping loop — inside the
     tunnel handler's ``workspace_scope`` — rather than a central lifespan
     sweep, which would run context-free (default workspace) over a
     workspace-blind registry and stamp no rows on a multi-tenant replica.
@@ -1152,9 +1152,9 @@ async def _ping_loop(
             return
         # Still within the liveness window — refresh the row so the
         # freshness gate keeps the runner in the online set cross-replica.
-        # Best-effort and deduplicated inside the chokepoint; the enqueue
-        # inherits this handler's workspace scope via copy_context.
-        session_live_state.touch_runner_liveness([runner_id])
+        # Best-effort; writes at most once per refresh interval, and the
+        # enqueue inherits this handler's workspace scope via copy_context.
+        session_live_state.refresh_runner_liveness(runner_id)
         try:
             ping_ts = int(time.time() * 1000)
             await registry.send_text(

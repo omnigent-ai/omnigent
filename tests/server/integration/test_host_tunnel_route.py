@@ -1781,6 +1781,66 @@ async def test_managed_token_authenticates_as_record_owner(
     assert host.sandbox_id == "sb-tunnel-1"
 
 
+@pytest.mark.parametrize("ping_delay_s", [0.0, 2.0], ids=["on-time", "late-pings"])
+async def test_heartbeat_coalesces_routine_writes_but_keeps_a_live_host_fresh(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, ping_delay_s: float
+) -> None:
+    """Pings inside the refresh interval skip the write; the row never ages past the TTL.
+
+    A failed write is retried on the next ping rather than waiting out the interval.
+    """
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.stores.host_store import HOST_LIVENESS_TTL_S
+
+    clock = 0.0
+    monkeypatch.setattr(tunnel_mod, "monotonic", lambda: clock)
+
+    async def run_inline(
+        func: Callable[..., object], /, *args: object, **kwargs: object
+    ) -> object:
+        return func(*args, **kwargs)
+
+    # Inline writes let each ping's outcome settle before the clock moves on.
+    monkeypatch.setattr(tunnel_mod.asyncio, "to_thread", run_inline)
+    writes: list[float] = []
+    failing_pings = {5}
+    ping = 0
+
+    def heartbeat(host_id: str) -> None:
+        assert host_id == _HOST_ID
+        if ping in failing_pings:
+            raise RuntimeError("temporary heartbeat failure")
+        writes.append(clock)
+
+    store = HostStore(db_uri)
+    monkeypatch.setattr(store, "heartbeat", heartbeat)
+    requested = asyncio.Event()
+    task = asyncio.create_task(
+        tunnel_mod._heartbeat_loop(requested, host_id=_HOST_ID, host_store=store)
+    )
+    try:
+        for ping in range(1, 21):
+            clock = ping * (tunnel_mod.PING_INTERVAL_S + ping_delay_s)
+            requested.set()
+            while requested.is_set():
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert writes, "the first heartbeat must be written"
+            if ping in failing_pings:
+                continue
+            # Until the next ping lands, the last persisted heartbeat must read live.
+            next_ping = clock + tunnel_mod.PING_INTERVAL_S + ping_delay_s
+            assert next_ping - writes[-1] < HOST_LIVENESS_TTL_S, (ping, writes)
+        assert len(writes) < 15, "routine heartbeats were not coalesced"
+        # The ping after the failed write retries at once.
+        failed_at = 5 * (tunnel_mod.PING_INTERVAL_S + ping_delay_s)
+        assert failed_at + tunnel_mod.PING_INTERVAL_S + ping_delay_s in writes
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1822,7 +1882,7 @@ async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
     try:
         for clock, fail, expected_ttl in [
             (100, False, 600),
-            (100, False, None),
+            (150, False, None),
             (399, False, None),
             (400, True, 600),
             (400, False, 600),

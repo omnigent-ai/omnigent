@@ -2291,13 +2291,19 @@ async def test_ping_loop_restamps_runner_liveness(
     monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
     # Never trip the ping-timeout path during the test.
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
+    # Let every shortened ping refresh instead of coalescing for the real interval.
+    monkeypatch.setattr(session_live_state, "RUNNER_LIVENESS_REFRESH_S", 0)
 
     touches: list[list[str]] = []
 
     class _RecordingStore:
-        def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
+        def touch_runner_liveness(
+            self, runner_ids: list[str], now: int, *, stale_before: int | None = None
+        ) -> None:
             del now
-            touches.append(runner_ids)
+            # Only ping-loop refreshes pass a cutoff; the connect stamp does not.
+            if stale_before is not None:
+                touches.append(runner_ids)
 
     session_live_state.configure(_RecordingStore())  # type: ignore[arg-type]
     route_app = _tunnel_route_app()
