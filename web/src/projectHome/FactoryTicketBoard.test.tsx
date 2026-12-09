@@ -9046,10 +9046,12 @@ it("ticks status leaves without rerendering stable card configuration", async ()
 });
 
 // Chips show their text on phones, so a question for someone else names them once, in the chip.
+// Without the ask, the chip can't name anyone, so the line keeps the responder's name.
 it.each([
-  ["phone", true],
-  ["desktop", false],
-] as const)("names who a question waits on once on a %s card", async (_layout, phone) => {
+  ["phone", true, true],
+  ["desktop", false, true],
+  ["phone without the ask", true, false],
+] as const)("names who a question waits on once on a %s card", async (_layout, phone, asked) => {
   viewport.phone = phone;
   mockProjectFolderMenu();
   const now = Math.floor(Date.now() / 1000);
@@ -9060,9 +9062,9 @@ it.each([
     betaAvailable: true,
     override: (method, path, _body, url) => {
       if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
-      const asked = ticket({
+      const waiting = ticket({
         labels: [{ key: "needs-human", value: "" }],
-        ask: { reason: "question", question: "Please answer", responders },
+        ask: asked ? { reason: "question", question: "Please answer", responders } : null,
         card_status: {
           observed_at: now,
           wait: { kind: "person", reason: "question", responders, until: null, raised_at: now },
@@ -9072,12 +9074,15 @@ it.each([
         },
       });
       const open = url.searchParams.get("stage_id") === "open";
-      return [200, { data: open ? [asked] : [], next_cursor: null }];
+      return [200, { data: open ? [waiting] : [], next_cursor: null }];
     },
   });
   renderHome(true);
   const card = within(await screen.findByRole("link", { name: /Fix the login redirect/ }));
-  if (phone) {
+  if (!asked) {
+    expect(card.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
+    expect(card.getByTestId("factory-card-status")).toHaveTextContent("Waiting on Pat");
+  } else if (phone) {
     expect(card.getByTestId("factory-label-needs")).toHaveTextContent("Needs Pat");
     expect(card.queryByTestId("factory-card-status")).toBeNull();
   } else {
