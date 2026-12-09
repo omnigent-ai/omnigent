@@ -3175,6 +3175,11 @@ function ComposerImpl(
   // lists.
   const attachmentsRef = useRef({ restoreFiles, replaceFiles });
   attachmentsRef.current = { restoreFiles, replaceFiles };
+  // Opening a session focuses the composer once its agent resolves (below), so a
+  // panel the user opens while the session loads keeps focus.
+  const focusDeferred = disabled || isReadOnly || composerLockedByBtw;
+  const focusDeferredRef = useRef(focusDeferred);
+  focusDeferredRef.current = focusDeferred;
 
   useEffect(() => {
     const previousConversationId = draftConversationIdRef.current;
@@ -3198,7 +3203,9 @@ function ComposerImpl(
     setSettledConversationId(conversationId ?? null);
     draftConversationIdRef.current = conversationId ?? null;
     // The store binds a clicked session a moment later; keep focus in a rename started meanwhile.
-    if (!isMobileRef.current && !isInlineRenameFocused()) textareaRef.current?.focus();
+    if (!isMobileRef.current && !isInlineRenameFocused() && !focusDeferredRef.current) {
+      textareaRef.current?.focus();
+    }
 
     return () => {
       if (!conversationId || !dirtyRef.current) return;
@@ -3241,16 +3248,12 @@ function ComposerImpl(
   else if (waitingForAgent)
     sendBlockedReason = "Waiting for the session's agent. Try sending again in a moment.";
   else if (sendBlockedOffline) sendBlockedReason = offlineSendReason;
-  // A disabled textarea can't take focus, so the focus above is lost while the
-  // session starts. Focus it once it enables, unless the user focused something else.
-  const inputDisabledRef = useRef(inputDisabled);
+  // Take the focus deferred above once the session is ready, unless the user focused something else.
   useEffect(() => {
-    const wasDisabled = inputDisabledRef.current;
-    inputDisabledRef.current = inputDisabled;
-    if (!wasDisabled || inputDisabled || isMobileRef.current) return;
+    if (focusDeferred || isMobileRef.current) return;
     if (document.activeElement !== null && document.activeElement !== document.body) return;
     textareaRef.current?.focus();
-  }, [inputDisabled]);
+  }, [focusDeferred]);
 
   // Publish edits as they happen so the open sidebar updates immediately,
   // rather than only learning about a draft when this composer unmounts.

@@ -472,6 +472,26 @@ describe("Composer focus handle", () => {
     act(() => ref.current?.focus());
     expect(textarea()).not.toHaveFocus();
   });
+
+  it("takes focus once the session's agent resolves, unless something else was focused", () => {
+    const panelButton = document.createElement("button");
+    document.body.append(panelButton);
+    try {
+      panelButton.focus();
+      const opened = render(<Composer {...composerProps({ disabled: true })} />);
+      opened.rerender(<Composer {...composerProps()} />);
+      expect(panelButton).toHaveFocus();
+      opened.unmount();
+
+      panelButton.blur();
+      const { rerender } = render(<Composer {...composerProps({ disabled: true })} />);
+      expect(textarea()).not.toHaveFocus();
+      rerender(<Composer {...composerProps()} />);
+      expect(textarea()).toHaveFocus();
+    } finally {
+      panelButton.remove();
+    }
+  });
 });
 
 describe("Composer over a full screen space", () => {
