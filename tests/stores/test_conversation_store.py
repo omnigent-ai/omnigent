@@ -854,7 +854,7 @@ def test_list_latest_message_items_for_conversations(
     assert result["5eca720dc2bc6cdc3a99028d7bd0f917"] == []
 
 
-def test_ranked_latest_message_items_omits_search_text(
+def test_latest_message_items_query_omits_search_text(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """The ranked-message subquery must not select the heavy ``search_text``
@@ -867,11 +867,11 @@ def test_ranked_latest_message_items_omits_search_text(
     still carries the visible text, proving the preview reads ``data``.
     """
     from omnigent.stores.conversation_store.sqlalchemy_store import (
-        _ranked_latest_message_items,
+        _latest_message_items_query,
     )
 
-    ranked = _ranked_latest_message_items(["8af356d908005a65f872c246158c6293"])
-    columns = {c.key for c in ranked.c}
+    query = _latest_message_items_query(["8af356d908005a65f872c246158c6293"], 1)
+    columns = {c.key for c in query.selected_columns}
     assert "search_text" not in columns
     # The columns _to_item + the preview actually consume must all be present.
     assert {
@@ -884,7 +884,6 @@ def test_ranked_latest_message_items_omits_search_text(
         "type",
         "data",
         "created_by",
-        "row_num",
     } <= columns
 
     conv = conversation_store.create_conversation(title="chatty")
@@ -908,6 +907,99 @@ def test_ranked_latest_message_items_omits_search_text(
     item = result[conv.id][0]
     assert isinstance(item.data, MessageData)
     assert item.data.content[0]["text"] == "visible reply"
+
+
+def _message(text: str) -> NewConversationItem:
+    """Build an assistant message item whose only text block is *text*."""
+    return NewConversationItem(
+        type="message",
+        response_id="resp_latest",
+        data=MessageData(
+            role="assistant",
+            content=[{"type": "output_text", "text": text}],
+            agent="worker",
+        ),
+    )
+
+
+def _reasoning() -> NewConversationItem:
+    """Build a non-message item that the latest-message query must skip."""
+    return NewConversationItem(
+        type="reasoning",
+        response_id="resp_latest",
+        data=ReasoningData(agent="worker", summary=[{"type": "summary_text", "text": "thinking"}]),
+    )
+
+
+@pytest.mark.parametrize("per_conversation_limit", [1, 3, 5, 50])
+def test_list_latest_message_items_matches_per_conversation_list_items(
+    conversation_store: SqlAlchemyConversationStore, per_conversation_limit: int
+) -> None:
+    """The batched read returns exactly what ``list_items(type="message",
+    order="desc")`` returns per conversation: more, fewer and exactly the limit,
+    interleaved non-message items, items sharing a ``created_at`` from one
+    batch, an empty conversation, an unknown id and a duplicate id."""
+    many = conversation_store.create_conversation(title="many")
+    few = conversation_store.create_conversation(title="few")
+    exact = conversation_store.create_conversation(title="exact")
+    empty = conversation_store.create_conversation(title="empty")
+    conversation_store.append(
+        many.id, [_message(f"many {index}") for index in range(4)] + [_reasoning()]
+    )
+    conversation_store.append(many.id, [_reasoning(), _message("many 4"), _message("many 5")])
+    conversation_store.append(few.id, [_reasoning(), _message("few 0")])
+    conversation_store.append(
+        exact.id, [_message(f"exact {index}") for index in range(per_conversation_limit)]
+    )
+    conversation_store.append(empty.id, [_reasoning()])
+    unknown_id = "0d6f4f1fb1b84d4fa0d7a3c3e4b5a6c7"
+
+    result = conversation_store.list_latest_message_items_for_conversations(
+        [many.id, few.id, exact.id, empty.id, unknown_id, many.id],
+        per_conversation_limit=per_conversation_limit,
+    )
+
+    assert list(result) == [many.id, few.id, exact.id, empty.id, unknown_id]
+    for conversation_id in (many.id, few.id, exact.id, empty.id):
+        expected = conversation_store.list_items(
+            conversation_id, limit=per_conversation_limit, order="desc", type="message"
+        ).data
+        assert result[conversation_id] == expected
+    assert result[unknown_id] == []
+
+
+def test_latest_message_ranking_reads_only_the_covering_index(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Ranking messages per conversation must scan only the covering
+    ``(workspace_id, conversation_id, type, position)`` index, so item payloads
+    are read for the top-N rows alone rather than every message row."""
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("asserts the SQLite query plan")
+    conversation = conversation_store.create_conversation(title="chatty")
+    conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
+    executed: list[tuple[str, Any]] = []
+
+    def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "row_number()" in statement:
+            executed.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        conversation_store.list_latest_message_items_for_conversations([conversation.id], 2)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+    [(statement, parameters)] = executed
+    with engine.connect() as connection:
+        plan = [
+            row[-1]
+            for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+        ]
+
+    assert any(
+        "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
+    ), plan
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
