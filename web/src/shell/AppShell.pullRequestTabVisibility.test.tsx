@@ -74,6 +74,10 @@ vi.mock("./Sidebar", () => ({
   isMobileViewport: vi.fn(() => false),
 }));
 vi.mock("./classicPullRequestPanelView", () => ({ selectPullRequestInPanel: vi.fn() }));
+// These tests cover where the panel shows; LazyPullRequestPanel's own test covers its loading.
+vi.mock("./LazyPullRequestPanel", async () => ({
+  LazyPullRequestPanel: (await import("./PullRequestPanel")).PullRequestPanel,
+}));
 vi.mock("./PullRequestPanel", () => ({
   PullRequestPanel: () => {
     if (pullRequestFault.error) throw pullRequestFault.error;

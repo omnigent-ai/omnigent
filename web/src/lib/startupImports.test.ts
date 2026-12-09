@@ -6,23 +6,30 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const SRC = resolve(__dirname, "..");
-const EXTENSIONS = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"];
+const SOURCE_FILE = /\.[jt]sx?$/;
+// In resolver order: the file with each extension, then a directory's index file.
+const EXTENSIONS = [
+  "",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  "/index.ts",
+  "/index.tsx",
+  "/index.js",
+  "/index.jsx",
+];
 
-/** Specifiers a module imports for its values: type-only imports and dynamic `import()` don't load anything at startup. */
+/**
+ * Specifiers a module imports for its values. Only `import type` drops an import: with
+ * `verbatimModuleSyntax`, `import { type A } from "x"` still loads `x`, and `import()` loads later.
+ */
 function staticImports(file: string): string[] {
   const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
   const specifiers: string[] = [];
   for (const statement of source.statements) {
     if (ts.isImportDeclaration(statement)) {
-      const clause = statement.importClause;
-      const typeOnly =
-        clause?.isTypeOnly ||
-        (clause !== undefined &&
-          clause.name === undefined &&
-          clause.namedBindings !== undefined &&
-          ts.isNamedImports(clause.namedBindings) &&
-          clause.namedBindings.elements.length > 0 &&
-          clause.namedBindings.elements.every((element) => element.isTypeOnly));
+      const typeOnly = statement.importClause?.isTypeOnly === true;
       if (!typeOnly && ts.isStringLiteral(statement.moduleSpecifier))
         specifiers.push(statement.moduleSpecifier.text);
     } else if (
@@ -48,7 +55,7 @@ function resolveAppModule(from: string, specifier: string): string | null {
   if (base === null) return null;
   for (const extension of EXTENSIONS) {
     const candidate = base + extension;
-    if (/\.tsx?$/.test(candidate) && existsSync(candidate)) return candidate;
+    if (SOURCE_FILE.test(candidate) && existsSync(candidate)) return candidate;
   }
   return null;
 }
