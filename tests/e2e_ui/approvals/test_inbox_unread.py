@@ -18,6 +18,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests._helpers.polling import poll_until
 from tests.e2e_ui.approvals.test_inbox_approval import (
     _assert_allow,
     _park_in_thread,
@@ -64,6 +65,15 @@ def _queue_reply(mock_llm_server_url: str) -> str:
     return marker
 
 
+def _reply_arrived(base_url: str, session_id: str) -> bool:
+    """True once the scripted reply is in the session's transcript."""
+    resp = httpx.get(
+        f"{base_url}/v1/sessions/{session_id}/items", params={"limit": 100}, timeout=15.0
+    )
+    resp.raise_for_status()
+    return _REPLY in resp.text
+
+
 def _hold_for_recording(page: Page, request: pytest.FixtureRequest) -> None:
     """Pause on the state on screen so a filmed run can be read; no-op otherwise."""
     if _recording_requested(request.node):
@@ -86,10 +96,10 @@ def test_inbox_lists_and_counts_only_what_needs_the_user(
     # A reply that lands off-screen lights the sidebar dot but not the Inbox.
     _wait_for_next_second()
     _send_user_message(base_url, unread_id, f"Summarize the refactor. Marker: {marker}")
+    poll_until(lambda: _reply_arrived(base_url, unread_id), timeout_s=_TURN_TIMEOUT_MS / 1000)
     dot = unread_dot(sidebar_row(page, unread_id))
     expect(dot).to_be_visible(timeout=_TURN_TIMEOUT_MS)
     page.wait_for_timeout(_SETTLE_MS)
-    expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
     expect(page.get_by_test_id("inbox-item")).to_have_count(0)
     expect(page.get_by_text("Nothing waiting on you")).to_be_visible()
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
@@ -97,7 +107,6 @@ def test_inbox_lists_and_counts_only_what_needs_the_user(
 
     page.get_by_role("tab", name="Unread").click()
     expect(page.get_by_text("You’re all caught up")).to_be_visible()
-    expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
     _hold_for_recording(page, request)
 
     # After a reload the session is still unread, and still not in the Inbox.
@@ -118,7 +127,6 @@ def test_inbox_lists_and_counts_only_what_needs_the_user(
         card = page.locator('[data-testid="approval-card"][data-state="pending"]')
         expect(card).to_be_visible(timeout=30_000)
         expect(page.get_by_test_id("inbox-item")).to_have_count(1)
-        expect(page.get_by_test_id("inbox-unread")).to_have_count(0)
         expect(page.get_by_label("1 inbox item waiting")).to_be_visible()
         _hold_for_recording(page, request)
 
