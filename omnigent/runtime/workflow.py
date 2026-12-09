@@ -2176,6 +2176,10 @@ def _build_acp_cli_spawn_env(
             binding = binding_for_harness(config, harness)
             if family is None or not model:
                 raise ValueError("Jcode requires an OpenAI-compatible provider and default model.")
+            if family.auth is not None:
+                raise HarnessConfigurationError(
+                    "Structured Databricks gateway auth is supported only by brokered Codex."
+                )
             if family.wire_api == RESPONSES_WIRE_API:
                 raise ValueError("Jcode's configured gateway must support the chat wire API.")
             token = _resolve_bearer_token(

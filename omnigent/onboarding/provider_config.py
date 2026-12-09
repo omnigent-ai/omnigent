@@ -757,15 +757,14 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
             )
         auth_type = auth_raw.get("type")
         workspace_host = auth_raw.get("workspace_host")
+        workspace_host_text = workspace_host if isinstance(workspace_host, str) else ""
         profile = auth_raw.get("profile")
         if auth_type != "databricks":
             raise OmnigentError(
                 f"{prefix}.auth.type must be 'databricks'.", code=ErrorCode.INVALID_INPUT
             )
         try:
-            parsed_workspace = (
-                urlparse(workspace_host) if isinstance(workspace_host, str) else None
-            )
+            parsed_workspace = urlparse(workspace_host_text) if workspace_host_text else None
             valid_workspace = (
                 parsed_workspace is not None
                 and parsed_workspace.scheme.lower() == "https"
@@ -783,11 +782,6 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
                 f"{prefix}.auth.workspace_host must be an HTTPS workspace origin.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        if not isinstance(workspace_host, str):
-            raise OmnigentError(
-                f"{prefix}.auth.workspace_host must be an HTTPS workspace origin.",
-                code=ErrorCode.INVALID_INPUT,
-            )
         if (
             not isinstance(profile, str)
             or not profile.strip()
@@ -798,7 +792,7 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
                 code=ErrorCode.INVALID_INPUT,
             )
         auth = DatabricksGatewayAuth(
-            workspace_host=workspace_host.rstrip("/"), profile=profile.strip()
+            workspace_host=workspace_host_text.rstrip("/"), profile=profile.strip()
         )
 
     wire_api_raw = raw.get("wire_api")

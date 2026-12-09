@@ -204,7 +204,7 @@ def prepare_codex_worker(
             or host_rules[0].methods != frozenset({"POST"})
             or not expected_responses_path
             or host_rules[0].path_pattern != expected_responses_path
-            or "*" in host_rules[0].path_pattern
+            or any(character in host_rules[0].path_pattern for character in "*?[")
         ):
             raise ValueError("brokered Codex gateway requires one exact POST Responses route")
         broker_proxy = CredentialProxySpec(entries=bindings)
