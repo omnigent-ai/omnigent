@@ -4091,13 +4091,13 @@ def test_reap_orphaned_terminals_logs_reap_when_socket_is_already_gone(
     reason="sandbox backends only resolve on Linux (bwrap) or macOS (seatbelt)",
 )
 @pytest.mark.parametrize("symlinked_tools", [False, True], ids=["system-bin", "symlinked-bin"])
-@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is unavailable")
 def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_writable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     symlinked_tools: bool,
 ) -> None:
     """Guard socket isolation and resolved tool grants without hiding writable terminal state."""
+    monkeypatch.setattr(terminal_mod, "_require_supported_tmux", lambda: None)
     tool_bin = tmp_path / "bin"
     tool_bin.mkdir()
     real_bin = tmp_path / "runtime"

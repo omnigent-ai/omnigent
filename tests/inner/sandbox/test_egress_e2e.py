@@ -1026,7 +1026,19 @@ def _proxied_http_probe_no_auth(target_url: str) -> str:
 
 @pytest.mark.parametrize("scheme", ["basic", "bearer"])
 @pytest.mark.parametrize("inherited", [False, True], ids=["explicit", "inherited"])
-@pytest.mark.parametrize("active_sandbox_type", ["linux_bwrap"], indirect=True)
+@pytest.mark.parametrize(
+    "active_sandbox_type",
+    [
+        pytest.param(
+            "linux_bwrap",
+            marks=pytest.mark.skipif(
+                not (sys.platform.startswith("linux") and shutil.which("bwrap")),
+                reason="linux_bwrap requires Linux + bwrap on PATH",
+            ),
+        ),
+    ],
+    indirect=True,
+)
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is unavailable")
 def test_terminal_credential_proxy_authenticates_only_after_containment(
     tmp_path: Path,
@@ -1068,14 +1080,15 @@ def test_terminal_credential_proxy_authenticates_only_after_containment(
         env={"OA_TEST_GIT_SECRET": secret},
         os_env=None if inherited else environment,
     )
-    instance = create_terminal_instance(
-        "credential-fixture",
-        "main",
-        spec,
-        parent_os_env_spec=environment if inherited else None,
-    ).instance
+    instance = None
     target_environment_path = None
     try:
+        instance = create_terminal_instance(
+            "credential-fixture",
+            "main",
+            spec,
+            parent_os_env_spec=environment if inherited else None,
+        ).instance
         probe = (
             _proxied_http_probe_no_auth(f"http://127.0.0.1:{upstream.port}/probe")
             if scheme == "basic"
@@ -1161,8 +1174,11 @@ def test_terminal_credential_proxy_authenticates_only_after_containment(
             assert b"407" in unauthenticated.recv(4096).split(b"\r\n", 1)[0]
         assert upstream.captured == [expected]
     finally:
-        run_async(instance.close())
-        upstream.close()
+        try:
+            if instance is not None:
+                run_async(instance.close())
+        finally:
+            upstream.close()
     assert target_environment_path is not None and not target_environment_path.exists()
 
 
