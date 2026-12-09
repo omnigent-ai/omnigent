@@ -219,6 +219,50 @@ describe("data story template", () => {
     expect(requests).toEqual([{ action: "find_stories", params: { window_days: 7 } }]);
   });
 
+  it("lets the viewer describe a story directly from the empty state without scanning", async () => {
+    const { load, requests, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load();
+
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    expect(byId("empty-custom").hidden).toBe(false);
+
+    const field = byId("empty-custom-text") as HTMLInputElement;
+    field.value = "Weekly active users by plan since September";
+    byId("empty-custom-go").click();
+
+    await waitFor(() => expect(byId("building").hidden).toBe(false));
+    expect(byId("empty").hidden).toBe(true);
+    expect(byId("building-what").textContent).toBe("“Weekly active users by plan since September”");
+    expect(field.value).toBe("");
+    expect(requests).toEqual([
+      {
+        action: "build_story",
+        params: { request: "Weekly active users by plan since September" },
+      },
+    ]);
+  });
+
+  it("submits the empty-state story input on Enter and hides it for read-only viewers", async () => {
+    const { load, requests, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load();
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+
+    const field = byId("empty-custom-text") as HTMLInputElement;
+    field.value = "Latency by region";
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(requests).toEqual([{ action: "build_story", params: { request: "Latency by region" } }]);
+
+    document.body.replaceChildren();
+    const readOnly = startStory({ canAct: false });
+    await waitFor(() => expect(readOnly.ready()).toBe(true));
+    readOnly.load();
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    expect(byId("empty-custom").hidden).toBe(true);
+  });
+
   it("shows the search's progress in the empty state", async () => {
     const { load, emitActions, ready } = startStory();
     await waitFor(() => expect(ready()).toBe(true));
