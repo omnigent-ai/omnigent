@@ -129,7 +129,13 @@ export function ticketQuestionKey(text: string): string {
 export function ticketQuestionMatches(snapshot: string, question: string, cut = false): boolean {
   const snapshotKey = ticketQuestionKey(cut ? snapshot.replace(/…$/, "") : snapshot);
   const questionKey = ticketQuestionKey(question);
-  if (cut) return snapshotKey.length > 0 && questionKey.startsWith(snapshotKey);
+  // A cut keeps the snapshot's start, which can run past the ask's 500-character question.
+  if (cut)
+    return (
+      snapshotKey.length > 0 &&
+      questionKey.length > 0 &&
+      (questionKey.startsWith(snapshotKey) || snapshotKey.startsWith(questionKey))
+    );
   if (Array.from(question).length !== 500) return snapshotKey === questionKey;
   if (snapshotKey.startsWith(questionKey)) return true;
   const completedOpening = question.replace(/&(?:l|#(?:0*6?|x0*3?))?$/i, "‹");

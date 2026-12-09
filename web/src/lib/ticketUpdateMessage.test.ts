@@ -121,6 +121,12 @@ describe("router ticket frames", () => {
     expect(ticketQuestionMatches("Which rel…", "Which release?")).toBe(false);
     expect(ticketQuestionMatches("Ship it…", "Which release?", true)).toBe(false);
     expect(ticketQuestionMatches("…", "Which release?", true)).toBe(false);
+    // A cut comment can keep more than the ask's 500-character question.
+    const comment = "word ".repeat(120);
+    expect(ticketQuestionMatches(`${comment.slice(0, 600)}…`, comment.slice(0, 500), true)).toBe(
+      true,
+    );
+    expect(ticketQuestionMatches(`${comment.slice(0, 600)}…`, "Other question", true)).toBe(false);
   });
 
   it.each([
