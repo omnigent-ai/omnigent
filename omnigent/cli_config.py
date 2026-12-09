@@ -3126,8 +3126,8 @@ def _set_copilot_databricks() -> str | None:
     Reuses the ``kind: databricks`` providers that Claude / Codex setup creates
     (profile-keyed, resolved from ``~/.databrickscfg``), and records the choice as
     ``copilot.backend: databricks`` plus ``copilot.databricks_provider``. Unlike
-    Claude / Codex, Copilot needs no ``ucode configure``: its harness derives the
-    gateway from the profile. Does not change the Claude / Codex defaults.
+    Claude / Codex, Copilot needs no per-harness gateway setup: its harness
+    derives the gateway from the profile. Does not change the Claude / Codex defaults.
 
     :returns: A status string for the menu, or ``None`` if the user aborted.
     """
