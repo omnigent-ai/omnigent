@@ -2000,6 +2000,16 @@ class SqlHost(OmnigentBase):
         UniqueConstraint(
             "workspace_id", "user_id", "name", name="uq_hosts_workspace_user_id_name"
         ),
+        # Serves list_hosts: a user's live hosts read in updated_at order
+        # (backward scan) without a sort, skipping soft-deleted rows.
+        Index(
+            "ix_hosts_user_live_updated",
+            "workspace_id",
+            "user_id",
+            "deleted_at",
+            "updated_at",
+            "host_id",
+        ),
         Index("ix_hosts_sandbox_scan", "sandbox_id", "workspace_id", "host_id"),
         Index(
             "ix_hosts_terminating_sandbox_scan",

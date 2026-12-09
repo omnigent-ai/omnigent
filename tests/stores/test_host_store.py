@@ -1291,6 +1291,49 @@ def test_list_hosts_filters_by_owner(
     assert bob_hosts[0].host_id == "af2aefbe4a416df7641bf8ca520f838f"
 
 
+def test_list_hosts_orders_live_hosts_by_index_without_sort(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """list_hosts returns live hosts newest first by walking its index, not a sort."""
+    owner = "carol@example.com"
+    host_ids = [uuid.uuid4().hex for _ in range(3)]
+    for index, host_id in enumerate(host_ids):
+        host_store.upsert_on_connect(host_id, f"carol-{index}", owner)
+        _set_updated_at(db_uri, host_id, 1_000 + index)
+    deleted_host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(deleted_host_id, "carol-deleted", owner)
+    _set_updated_at(db_uri, deleted_host_id, 2_000)
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost).where(SqlHost.host_id == deleted_host_id).values(deleted_at=2_000)
+        )
+        session.commit()
+
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, params: Any, *_args: Any) -> None:
+        if statement.startswith("SELECT hosts."):
+            statements.append((statement, params))
+
+    engine = get_or_create_engine(db_uri)
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        hosts = host_store.list_hosts(owner)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert [host.host_id for host in hosts] == list(reversed(host_ids))
+    if engine.dialect.name == "sqlite":
+        assert len(statements) == 1
+        with engine.connect() as connection:
+            plan = str(
+                connection.exec_driver_sql(
+                    "EXPLAIN QUERY PLAN " + statements[0][0], statements[0][1]
+                ).all()
+            )
+        assert "ix_hosts_user_live_updated" in plan and "TEMP B-TREE" not in plan, plan
+
+
 def test_list_hosts_empty_for_unknown_owner(
     host_store: HostStore,
 ) -> None:
