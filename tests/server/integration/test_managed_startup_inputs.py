@@ -1012,6 +1012,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
         "two_replica_retry",
         "stale_rollback_before_stamp",
         "empty_marker",
+        "stale_retry",
     ],
 )
 async def test_saved_input_receipt_deadline_survives_restarts(
@@ -1149,6 +1150,46 @@ async def test_saved_input_receipt_deadline_survives_restarts(
         assert await context.claim(store, conv.id)
         service._watch_receipt(conv.id, first.id)
         await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+        if restart_at == "stale_retry":
+            # A Retry stalled across another attempt must not requeue its newer failure.
+            from sqlalchemy import event
+
+            now += 600
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            entered, release = threading.Event(), threading.Event()
+
+            def pause_retry_list(_conn, _cursor, statement, *_args):
+                sql = " ".join(statement.lower().split())
+                if "from conversation_items" in sql and "limit" in sql and not entered.is_set():
+                    entered.set()
+                    assert release.wait(10), "stale Retry was not released"
+
+            event.listen(store._conv_engine, "before_cursor_execute", pause_retry_list)
+            stalled = asyncio.create_task(service.retry(conv.id))
+            try:
+                assert await asyncio.to_thread(entered.wait, 10), "Retry did not pause"
+                assert await service.retry(conv.id)
+                assert await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                    store, conv.id
+                )
+                service._watch_receipt(conv.id, first.id)
+                await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+                now += 600
+                sleeps[-1][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                current_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))
+                release.set()
+                assert not await stalled
+                assert store.get_item(conv.id, first.id).status == "failed"
+                assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == current_stamp
+                await receipt("first saved message", "native:current-attempt")
+                assert store.get_item(conv.id, first.id) is None
+            finally:
+                release.set()
+                await asyncio.gather(stalled, return_exceptions=True)
+                event.remove(store._conv_engine, "before_cursor_execute", pause_retry_list)
+            return
         if restart_at == "empty_marker":
             # An empty persisted marker must not spin on insert-if-absent after recovery.
             store.set_labels(conv.id, {startup_inputs.SENT_AT_LABEL: ""})

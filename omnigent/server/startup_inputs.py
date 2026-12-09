@@ -1498,16 +1498,39 @@ class ManagedStartupInputs:
         )
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if item.status == "failed":
-                await _clear_sent_attempt(
-                    self.conversations, session_id, item.id, labels.get(SENT_AT_LABEL)
+                if changed:
+                    labels = await to_thread_joined(
+                        self.conversations.get_labels, session_id, (SENT_AT_LABEL,)
+                    )
+                value = labels.get(SENT_AT_LABEL)
+                invalidated = (
+                    uuid4().hex if value is None or value.partition(":")[0] == item.id else value
                 )
-                changed |= await asyncio.to_thread(
+                requeued = await to_thread_joined(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
                     expected="failed",
                     status="in_progress",
+                    delivery_claim=DeliveryClaim(session_id, SENT_AT_LABEL, value, invalidated),
                 )
+                if requeued:
+                    changed = True
+                    if invalidated == value:
+                        continue
+                    try:
+                        await to_thread_joined(
+                            self.conversations.replace_label_if,
+                            session_id,
+                            SENT_AT_LABEL,
+                            expected=invalidated,
+                            value=None,
+                        )
+                    except Exception:
+                        _logger.exception(
+                            "Unable to clear invalidated receipt for session %s; input is queued",
+                            session_id,
+                        )
         return changed
 
     async def cancel(self, session_id: str) -> None:
