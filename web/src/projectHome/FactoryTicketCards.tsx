@@ -16,7 +16,12 @@ import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { TicketCardAgents, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
+import {
+  TicketCardActivity,
+  TicketCardAgents,
+  TicketCardStatusLine,
+  useCardStatus,
+} from "./FactoryTicketCardStatus";
 import { askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
@@ -268,16 +273,7 @@ export function TicketCard({
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
         {needsYou && <NeedsYouMark />}
-        {unread && (
-          <span
-            className={cn(
-              "size-2 shrink-0 rounded-full bg-primary",
-              ticket.number == null ? "mt-1.5" : "mt-6",
-            )}
-          >
-            <span className="sr-only">Unread</span>
-          </span>
-        )}
+        <TicketCardActivity status={ticket.card_status} />
       </span>
       {labels.length > 0 && (
         <TicketLabelChips
@@ -312,17 +308,40 @@ export function TicketCard({
         </span>
         <span className="flex shrink-0 items-center gap-2">
           <TicketCardAgents ticketId={ticket.id} status={ticket.card_status} />
-          {ticket.comment_count > 0 && (
-            <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
-              {desktopPresentation ? (
-                <>
-                  <MessageSquareIcon aria-hidden className="size-3.5" />
-                  <span aria-hidden>{ticket.comment_count}</span>
-                  <span className="sr-only">{commentLabel}</span>
-                </>
-              ) : (
-                commentLabel
+          {(ticket.comment_count > 0 || unread) && (
+            <span
+              data-testid="factory-card-comments"
+              data-unread={unread || undefined}
+              // New activity shows on the comment count, in the highlight color.
+              className={cn(
+                "flex shrink-0 items-center gap-1 tabular-nums",
+                unread && "font-medium text-primary",
               )}
+              title={ticket.comment_count > 0 ? commentLabel : undefined}
+            >
+              {desktopPresentation ? (
+                <span className="relative inline-flex">
+                  <MessageSquareIcon aria-hidden className="size-3.5" />
+                  {unread && (
+                    <span
+                      aria-hidden
+                      className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-primary ring-1 ring-card-solid"
+                    />
+                  )}
+                </span>
+              ) : (
+                unread && <span aria-hidden className="size-1.5 rounded-full bg-primary" />
+              )}
+              {ticket.comment_count > 0 &&
+                (desktopPresentation ? (
+                  <>
+                    <span aria-hidden>{ticket.comment_count}</span>
+                    <span className="sr-only">{commentLabel}</span>
+                  </>
+                ) : (
+                  commentLabel
+                ))}
+              {unread && <span className="sr-only">Unread</span>}
             </span>
           )}
         </span>
