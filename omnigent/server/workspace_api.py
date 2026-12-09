@@ -116,6 +116,8 @@ PULL_REQUEST_FAILURE_REASONS = frozenset(
         READ_ONLY_CODE_HOST_REASON,
         # A sandbox host's account can't be switched, so a client can stop offering the switch.
         "sandbox_account",
+        # The write would run as another account than the page showed, so it can refresh it.
+        "account_changed",
         # Why an image can't be shown, so a client can tell "not allowed" from "try again".
         "host_not_allowed",
         "too_large",

@@ -1559,6 +1559,7 @@ async def test_a_hosts_refusal_reason_reaches_the_client(
         ("invalid_input", ["invalid_input"]),
         ("read_only_code_host", ["read_only_code_host"]),
         ("sandbox_account", ["sandbox_account"]),
+        ("account_changed", ["account_changed"]),
         ("merge_queue_full", []),
         ("<b>Click here</b>", []),
         ("", []),
@@ -1570,6 +1571,7 @@ async def test_a_hosts_refusal_reason_reaches_the_client(
         "input",
         "read-only",
         "sandbox",
+        "account-changed",
         "other-known",
         "arbitrary",
         "empty",
@@ -1611,6 +1613,7 @@ def test_a_pull_request_failure_carries_only_its_reason() -> None:
         "invalid_input",
         "read_only_code_host",
         "sandbox_account",
+        "account_changed",
         *github_images.IMAGE_REFUSAL_REASONS,
     } == workspace_api.PULL_REQUEST_FAILURE_REASONS
 
@@ -2334,3 +2337,26 @@ async def test_the_route_sends_the_owners_expected_account_header_with_a_write(
     await client.update_labels(request)
 
     assert checked == ["mona-cat_octo", None]
+
+
+async def test_a_write_as_another_account_reaches_the_client_as_account_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host's refusal keeps its reason through the server, so a client needn't read text."""
+    from omnigent.runner import github_resource
+
+    def update_labels(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        github_resource._check_expected_account("octo")
+        raise AssertionError("the write ran as an account the client didn't show")
+
+    monkeypatch.setattr(pr_resource, "update_pr_labels", update_labels)
+    client = _client(tmp_path, monkeypatch, _Store(_linked(_PR)))
+
+    with pytest.raises(ConnectError) as refused:
+        await client.update_labels(
+            pb.UpdateLabelsRequest(pr_url=_PR, add=["bug"]),
+            headers={"X-Omnigent-Expected-Account": "monacat"},
+        )
+
+    assert refused.value.code == Code.FAILED_PRECONDITION
+    assert _failure_reasons(refused.value) == ["account_changed"]
