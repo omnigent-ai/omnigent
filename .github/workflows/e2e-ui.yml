@@ -248,6 +248,7 @@ jobs:
 
       - name: Upload Playwright artifacts on failure
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: browser-contract-playwright-${{ github.run_id }}-shard${{ matrix.shard_id }}
@@ -372,6 +373,7 @@ jobs:
 
       - name: Upload desktop SSH preview evidence
         if: always() && matrix.shard_id == 0 && needs.setup.outputs.ui == 'full'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: desktop-ssh-preview-${{ github.run_id }}
@@ -471,6 +473,7 @@ jobs:
 
       - name: Upload UI test timings and shard assignment
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: e2e-ui-timings-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ matrix.shard_id }}
@@ -481,6 +484,7 @@ jobs:
       - name: Upload Playwright traces / videos / screenshots on failure
         id: upload_playwright
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           # Shard suffix avoids the matrix's parallel uploads colliding (v4
@@ -518,6 +522,7 @@ jobs:
       - name: Upload server logs on failure
         id: upload_server_logs
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: e2e-ui-server-logs-${{ github.run_id }}-shard${{ matrix.shard_id }}

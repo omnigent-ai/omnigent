@@ -85,6 +85,10 @@ class StoreUnavailable(Exception):
     """This host can't keep snapshot stores: the state directory is unsafe or locked."""
 
 
+class StoresBusy(StoreUnavailable):
+    """Every store this host may keep has a capture running; one is free again soon."""
+
+
 def stores_root() -> Path:
     """Where every host's snapshot instances live."""
     return data_dir() / "working-copy"
@@ -433,7 +437,7 @@ class SnapshotStores:
         if store is not None:
             return store
         if not self._room_for(checkout.top_level):
-            raise StoreUnavailable("Every snapshot store has a capture running")
+            raise StoresBusy("Every snapshot store has a capture running")
         store = await self._create(path, checkout, deadline)
         await asyncio.to_thread(self._keep, checkout.top_level, store)
         return store
@@ -481,7 +485,7 @@ class SnapshotStores:
         for path in evicted:
             self._remove_claimed(path)
         if full:
-            raise StoreUnavailable("Every snapshot store has a capture running")
+            raise StoresBusy("Every snapshot store has a capture running")
 
     async def forget(self, top_level: Path) -> None:
         """Delete a checkout's store, e.g. after it was found changed."""

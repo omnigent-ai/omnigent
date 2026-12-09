@@ -96,6 +96,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.util.backoff import retry_delay
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
@@ -108,6 +109,7 @@ _logger = logging.getLogger(__name__)
 PAGES_PER_PASS = 8
 #: Seconds before a pass retries events it couldn't deliver yet.
 RETRY_SECONDS = 30.0
+RETRY_MAX_SECONDS = 300.0
 POLL_SECONDS = 30.0
 DIGEST_POLL_SECONDS = 5.0
 # Fixed rollout boundary, 2026-12-04 07:15 UTC; never derived from server startup.
@@ -277,7 +279,7 @@ class FactoryNotifications:
         self._lane_cursors: dict[int, str | None] = {}
         self._next_lane = 0
         self._attempted_batches: set[str] = set()
-        self._retry_at: OrderedDict[str, float] = OrderedDict()
+        self._retry_at: OrderedDict[str, tuple[int, float]] = OrderedDict()
         self._candidate_cursors: OrderedDict[tuple[int, str], str] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -538,9 +540,11 @@ class FactoryNotifications:
                 again |= await self._deliver_singleton(project, event)
             elif self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
                 await self._settle_all([event], NOTIFICATION_SKIPPED)
+                self._retry_at.pop(self._singleton_input_id(event), None)
                 _logger.warning("Expired undelivered digest activity (%d events)", 1)
-            elif not self._digest_due(event) or self._clock() < self._retry_at.get(
-                self._singleton_input_id(event), 0
+            elif (
+                not self._digest_due(event)
+                or self._clock() < self._retry_at.get(self._singleton_input_id(event), (0, 0.0))[1]
             ):
                 again = True
             else:
@@ -576,8 +580,10 @@ class FactoryNotifications:
     ) -> bool:
         if not await asyncio.to_thread(self._batch_writes_enabled):
             return True
-        if len(events) == 1 and self._clock() < self._retry_at.get(
-            self._singleton_input_id(events[0]), 0
+        if (
+            len(events) == 1
+            and self._clock()
+            < self._retry_at.get(self._singleton_input_id(events[0]), (0, 0.0))[1]
         ):
             return True
         try:
@@ -646,7 +652,7 @@ class FactoryNotifications:
     async def _deliver_singleton(self, project: Project, event: TicketEvent) -> bool:
         input_id = self._singleton_input_id(event)
         expired = self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS
-        if not expired and self._clock() < self._retry_at.get(input_id, 0):
+        if not expired and self._clock() < self._retry_at.get(input_id, (0, 0.0))[1]:
             return True
         try:
             recipient = notification_singleton_recipient(event)
@@ -726,7 +732,7 @@ class FactoryNotifications:
             await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
             self._retry_at.pop(input_id, None)
             return False
-        if self._clock() < self._retry_at.get(input_id, 0):
+        if self._clock() < self._retry_at.get(input_id, (0, 0.0))[1]:
             return True
         session = await asyncio.to_thread(self._runtime.project_session, project, batch.session_id)
         if session is None and singleton is not None:
@@ -750,7 +756,9 @@ class FactoryNotifications:
         return True
 
     def _defer_batch(self, input_id: str) -> None:
-        self._retry_at[input_id] = self._clock() + RETRY_SECONDS
+        attempts = self._retry_at.get(input_id, (0, 0.0))[0] + 1
+        delay = retry_delay(attempts, base_seconds=RETRY_SECONDS, max_seconds=RETRY_MAX_SECONDS)
+        self._retry_at[input_id] = (attempts, self._clock() + delay)
         self._retry_at.move_to_end(input_id)
         while len(self._retry_at) > CANDIDATE_CURSORS_MAX:
             self._retry_at.popitem(last=False)

@@ -3,7 +3,7 @@ import { useScheduleEscape } from "./useScheduleEscape";
 // Dialog for creating or editing a scheduled task. Reuses the existing agent,
 // host, and workspace pickers where the backend can persist those fields.
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import {
   BoxIcon,
   CalendarOffIcon,
@@ -79,6 +79,7 @@ import {
   combineTriggerPrompt,
   decodeTriggerPrompt,
   emptyTriggerFields,
+  factoryIntakeName,
   isTaskSessionTriggerPrompt,
   encodeTriggerPrompt,
   hasTriggerHeader,
@@ -126,6 +127,11 @@ import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry
 import { withBasePath } from "@/lib/basePath";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { isFeatureEnabled, pickerCuration, sandboxOptionLabel } from "@/lib/capabilities";
+import {
+  FactoryWatcherProvider,
+  useFactoryWatcher,
+  FACTORY_WATCHER_SETTINGS_MESSAGE,
+} from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
 import { nativeAgentHasModelSettings } from "@/lib/nativeCodingAgents";
@@ -253,7 +259,17 @@ function SettingsGroupHeading({ children }: { children: ReactNode }) {
   return <h3 className="text-sm font-medium text-foreground">{children}</h3>;
 }
 
-export function CreateScheduledTaskDialog({
+export function CreateScheduledTaskDialog(
+  props: ComponentProps<typeof ScheduledTaskDialogContent>,
+) {
+  return (
+    <FactoryWatcherProvider task={props.editingTask} enabled={props.open}>
+      <ScheduledTaskDialogContent {...props} />
+    </FactoryWatcherProvider>
+  );
+}
+
+function ScheduledTaskDialogContent({
   open,
   onOpenChange,
   onCloseAutoFocus,
@@ -303,6 +319,7 @@ export function CreateScheduledTaskDialog({
     isError: hostsFailed,
   } = useHosts({ enabled: open });
   const info = useServerInfo();
+  const watcher = useFactoryWatcher();
   const anchoredScheduling = isFeatureEnabled(info, "automations_v2");
   const workflowsEnabled = isFeatureEnabled(info, "workflows");
   const subhourSupported = info !== "loading" && info.scheduled_task_subhour === true;
@@ -1677,7 +1694,7 @@ export function CreateScheduledTaskDialog({
   ];
   const submitBlockedReason =
     submitBlockers.find((reason): reason is string => Boolean(reason)) ?? null;
-  const canSubmit = !mutationPending && submitBlockedReason === null;
+  const canSubmit = !watcher.restricted && !mutationPending && submitBlockedReason === null;
   // Problems that disable Save but whose explanation or fix lives under Advanced settings.
   const advancedBlocksSubmit =
     !curationPending &&
@@ -1707,10 +1724,14 @@ export function CreateScheduledTaskDialog({
       timezone,
       sessionMode: pickedSessionMode,
     };
-    const previousDefaultName =
-      triggerType === "schedule" ? (initialName ?? "") : TRIGGER_TEMPLATES[triggerType].name;
-    const nextDefaultName =
-      next === "schedule" ? (initialName ?? "") : TRIGGER_TEMPLATES[next].name;
+    const defaultName = (source: AutomationTriggerType) =>
+      source === "schedule"
+        ? (initialName ?? "")
+        : factoryIntakePreset && initialProject
+          ? factoryIntakeName(source, initialProject.name)
+          : TRIGGER_TEMPLATES[source].name;
+    const previousDefaultName = defaultName(triggerType);
+    const nextDefaultName = defaultName(next);
     const customName = name.trim() !== "" && name !== previousDefaultName;
     const draft = typeDrafts.current[next];
     const nextPrompt = trigger !== null ? triggerFields.instructions : prompt;
@@ -2013,6 +2034,21 @@ export function CreateScheduledTaskDialog({
       onChange={handleWorkerSettingsChange}
     />
   );
+  if (open && watcher.restricted)
+    return (
+      <Dialog open={open} onOpenChange={handleOpenChange}>
+        <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
+          <DialogHeader>
+            <DialogTitle>Slack watcher</DialogTitle>
+            <DialogDescription>{FACTORY_WATCHER_SETTINGS_MESSAGE}</DialogDescription>
+          </DialogHeader>
+          <p className="text-sm">
+            Open the watcher from Connections to view its status and history.
+          </p>
+          <Button onClick={() => handleOpenChange(false)}>Close</Button>
+        </DialogContent>
+      </Dialog>
+    );
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent

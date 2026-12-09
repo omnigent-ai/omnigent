@@ -304,6 +304,8 @@ export interface ServerInfo {
    * the client offers Mute project only when this is set. Fails to ``false``.
    */
   project_mute?: boolean;
+  /** Project create accepts Factory intent and validates its runtime target. */
+  factory_project_runtime_validation?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -426,9 +428,9 @@ export interface ServerInfo {
   space_sharing?: boolean;
   /** The server makes copies of spaces (``/v1/spaces/{id}/copy``); absent on older servers (off). */
   space_copy?: boolean;
-  /** Spaces can be shared as templates (``/v1/spaces/templates``); absent on older servers (off). */
+  /** The viewer's own templates and those shared with them, under New space (``/v1/spaces/templates``); absent on older servers (off). */
   space_templates?: boolean;
-  /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
+  /** Template links (`/v1/spaces/templates/<id>`); off while space sharing is off. Absent on older servers. */
   space_template_links?: boolean;
   /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
   space_template_sample_data?: boolean;
@@ -480,6 +482,11 @@ export interface ServerInfo {
    * absent on older servers (off), including ones that store session PRs.
    */
   scheduled_task_run_pull_requests?: boolean;
+  /**
+   * True when the Chrome browser tab's profile setup and reset routes are served;
+   * absent on older servers (off).
+   */
+  chrome_browser_profile_setup?: boolean;
   /**
    * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
    * absent on older servers (off).
@@ -647,6 +654,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_search_scope: false,
   session_mute: false,
   project_mute: false,
+  factory_project_runtime_validation: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -856,6 +864,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_search_scope: data.session_search_scope === true,
           session_mute: data.session_mute === true,
           project_mute: data.project_mute === true,
+          factory_project_runtime_validation: data.factory_project_runtime_validation === true,
           scheduled_task_session_modes: data.scheduled_task_session_modes === true,
           session_create_permission_modes: data.session_create_permission_modes === true,
           session_create_workflow_id: data.session_create_workflow_id === true,
@@ -916,6 +925,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           inbox_mark_all_read: data.inbox_mark_all_read === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+          chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
           scheduled_task_clone: data.scheduled_task_clone === true,
           scheduled_task_retries: data.scheduled_task_retries === true,
           scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)

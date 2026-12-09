@@ -1,12 +1,14 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
+import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
+import { observeFactoryRoleResource } from "./factoryRoleAccess";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -81,10 +83,45 @@ export interface FactorySettings {
    * Older servers omit it.
    */
   ticket_filter_groups?: string[];
+  /**
+   * Most helper sessions a role is asked to run at once, from 1 to 20; 10 until set.
+   * Returned only for a project with Factory on, and omitted by older servers.
+   */
+  max_concurrent_helpers?: number;
 }
 
 /** What the board can split its stage columns into lanes by. */
 export type TicketGroup = "owner" | "kind";
+
+export interface FactorySessionDefaults {
+  host_type: string | null;
+  host_id: string | null;
+  host_name: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  model: string | null;
+  effort: string | null;
+  can_edit: ("model" | "effort")[];
+  unavailable: Record<string, string>;
+}
+
+export function getFactorySessionDefaults(projectId: string): Promise<FactorySessionDefaults> {
+  return request(projectPath(projectId, "/factory/session-defaults"));
+}
+
+export function updateFactorySessionDefaults(
+  projectId: string,
+  body: {
+    model?: string | null;
+    effort?: string | null;
+    expected: { model: string | null; effort: string | null };
+  },
+): Promise<{ model: string | null; effort: string | null }> {
+  return send(projectPath(projectId, "/factory/session-defaults"), "PATCH", body);
+}
 
 const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "kind"];
 
@@ -292,6 +329,8 @@ export interface TicketCardStatus {
     | {
         session_id: string;
         name: string | null;
+        /** The role the session is the current session of; older servers leave it out. */
+        identity_id?: string | null;
         state: string;
         last_update: number | null;
         raised_ask: boolean;
@@ -350,6 +389,12 @@ export interface TicketEvent {
 export interface TicketSession {
   session_id: string;
   involvement: string | null;
+}
+
+/** A linked session with its card name and role id, both null when the viewer can't read it. */
+export interface NamedTicketSession extends TicketSession {
+  name: string | null;
+  identity_id: string | null;
 }
 
 /**
@@ -539,6 +584,13 @@ export const factoryKeys = {
 
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
+  manager_task_id?: string;
+  retiring_manager_task_id?: string;
+  created_manager_task_id?: string | null;
+  desired_state?: "active" | "paused";
+  manager_operation_pending?: boolean;
+  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_reason?: string;
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -572,6 +624,8 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
+/** Linked sessions an agent tooltip names; the server's largest ticket page. */
+const TICKET_SESSION_NAMES = 100;
 
 function projectPath(projectId: string, rest = ""): string {
   return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
@@ -596,18 +650,37 @@ function query(
 
 export { request as factoryRequest };
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await authenticatedFetch(path, init);
-  if (!res.ok) throw await apiErrorFromResponse(res);
-  return (await res.json()) as T;
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  managerSetup = false,
+  observer?: ReturnType<typeof observeFactoryRoleResource>,
+): Promise<T> {
+  try {
+    const res =
+      managerSetup && init
+        ? await managerSetupFetch(path, init)
+        : await authenticatedFetch(path, init);
+    if (!res.ok) throw await apiErrorFromResponse(res);
+    const value = (await res.json()) as T;
+    observer?.succeeded();
+    return value;
+  } catch (error) {
+    observer?.failed(error);
+    throw error;
+  }
 }
 
-function send<T>(path: string, method: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    managerSetup,
+  );
 }
 
 export interface TicketOwnerChange {
@@ -635,7 +708,12 @@ export function listTicketOwnerCandidates(
 }
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
-  return request(projectPath(projectId, "/factory"));
+  return request(
+    projectPath(projectId, "/factory"),
+    undefined,
+    false,
+    observeFactoryRoleResource(projectId, "settings"),
+  );
 }
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
@@ -775,7 +853,33 @@ export function listSlackLinks(
 
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
-  return send(projectPath(projectId, "/slack/links"), "POST", link);
+  return send(projectPath(projectId, "/slack/links"), "POST", link, true);
+}
+
+/** Repair the owner's automation for a linked Slack channel. */
+export function repairSlackManager(projectId: string, linkId: string): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Change the desired watcher state through its owning channel link. */
+export function setSlackWatcherPaused(
+  projectId: string,
+  linkId: string,
+  paused: boolean,
+): Promise<SlackLink> {
+  return send(
+    projectPath(
+      projectId,
+      `/slack/links/${encodeURIComponent(linkId)}/${paused ? "pause" : "resume"}`,
+    ),
+    "POST",
+    {},
+  );
 }
 
 /** Unlink a Slack channel from a Factory project (owner only). */
@@ -967,6 +1071,20 @@ export function listTicketSessions(
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
 }
 
+/** The first page of the ticket's linked sessions, named as its card names them. */
+export function listTicketSessionNames(
+  projectId: string,
+  ticketId: string,
+): Promise<Page<NamedTicketSession>> {
+  return request(
+    ticketPath(
+      projectId,
+      ticketId,
+      `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
+    ),
+  );
+}
+
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */
 export function listTicketPullRequests(
   projectId: string,
@@ -1094,6 +1212,8 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  session_started_by?: string;
+  session_stopped_by?: string;
   /** Set when an agent created the identity. */
   created_by_session_id: string | null;
   /** Whether it receives the project's routed events. */
@@ -1110,6 +1230,8 @@ export interface ProjectIdentity {
 
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
+  /** Manager Lead starts and Lead Stop are available only when explicitly supported. */
+  lead_session_controls?: boolean;
   reviewer_identity_id?: string | null;
   /** Ordered reviewers; older servers expose only `reviewer_identity_id`. */
   reviewer_identity_ids?: string[];
@@ -1138,6 +1260,16 @@ const IDENTITY_PAGE = 100;
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** Set the helper limit each role is asked to keep to (Manager or owner, in person). */
+export function updateMaxConcurrentHelpers(
+  projectId: string,
+  limit: number,
+): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    max_concurrent_helpers: limit,
+  });
 }
 
 /** An agent's suggested replacement for the whole mandate, waiting for a person (beta). */
@@ -1192,11 +1324,19 @@ export async function listIdentities(
   projectId: string,
   { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
 ): Promise<IdentityPage> {
-  const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
-    { signal },
-  );
-  return { ...page, data: page.data.map(normalizeIdentity) };
+  const observer = observeFactoryRoleResource(projectId, "identities", signal);
+  try {
+    const page = await request<IdentityPage>(
+      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      { signal },
+    );
+    const value = { ...page, data: page.data.map(normalizeIdentity) };
+    observer.succeeded();
+    return value;
+  } catch (error) {
+    observer.failed(error);
+    throw error;
+  }
 }
 
 function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {
@@ -1277,6 +1417,14 @@ export function startIdentitySession(
   identityId: string,
 ): Promise<IdentitySessionStart> {
   return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
+}
+
+export function stopIdentitySession(
+  projectId: string,
+  identityId: string,
+): Promise<{ session_id: string | null; stopped: boolean }> {
+  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
 }
 
 /** Route project events to a role; null restores the server's default. */

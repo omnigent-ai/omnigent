@@ -2,9 +2,9 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useId, useState, type FormEvent, type ReactNode, type Ref } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, PlusIcon, UserIcon, UsersIcon } from "lucide-react";
+import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -28,6 +28,7 @@ import {
   restoreIdentity,
   retireIdentity,
   startIdentitySession,
+  stopIdentitySession,
   updateIdentity,
   setFactoryRouter,
   setFactoryReviewer,
@@ -44,6 +45,7 @@ import { getCliServerUrl } from "@/lib/host";
 import { ConnectHostInstructions } from "@/shell/NewChatDialog";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { personName } from "./factoryTicketLabels";
 import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
 import {
   APPROVAL_SKIPPING_MODES,
@@ -132,45 +134,13 @@ export function teamAccess(owner: boolean, level: number): TeamAccess {
   return { owner, canManage: owner || level >= LEVEL_MANAGE };
 }
 
-/** Opens the project's Team. */
-export function FactoryTeamButton({
-  projectId,
-  projectName,
-  access,
-  betaAvailable = false,
-  buttonRef,
-}: {
-  projectId: string;
-  projectName: string;
-  access: TeamAccess;
-  /** Whether the project's beta features, such as role KPIs, are available. */
-  betaAvailable?: boolean;
-  buttonRef?: Ref<HTMLButtonElement>;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
-        <UsersIcon /> Team
-      </Button>
-      {open && (
-        <FactoryTeamDialog
-          projectId={projectId}
-          projectName={projectName}
-          access={access}
-          betaAvailable={betaAvailable}
-          onClose={() => setOpen(false)}
-        />
-      )}
-    </>
-  );
-}
-
 export function FactoryTeamDialog({
   projectId,
   projectName,
   access,
   betaAvailable = false,
+  initialSelection = LEAD_IDENTITY_ID,
+  reviewWorkflow,
   onClose,
 }: {
   projectId: string;
@@ -178,6 +148,10 @@ export function FactoryTeamDialog({
   access: TeamAccess;
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
+  /** The member the dialog opens on; the Lead unless a member was chosen. */
+  initialSelection?: string;
+  /** Whether this project has an automatic review handoff stage. */
+  reviewWorkflow: boolean;
   onClose: () => void;
 }) {
   const identities = useQuery({
@@ -185,7 +159,7 @@ export function FactoryTeamDialog({
     queryFn: () => listIdentities(projectId),
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
-  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const [selected, setSelected] = useState<string>(initialSelection);
   const [routingOpen, setRoutingOpen] = useState(false);
   const select = (id: string) => {
     setSelected(id);
@@ -198,10 +172,7 @@ export function FactoryTeamDialog({
   const agentSelectionSupported =
     all.length > 0 &&
     all.every((identity) => identity.agent_id === null || typeof identity.agent_id === "string");
-  const reviewerSupported =
-    Array.isArray(identities.data?.reviewer_identity_ids) ||
-    identities.data?.reviewer_identity_id === null ||
-    typeof identities.data?.reviewer_identity_id === "string";
+  const reviewerSupported = reviewerAssignmentSupported(identities.data);
   const roles = all.filter((identity) => !identity.is_lead && !identity.retired);
   const retired = all.filter((identity) => !identity.is_lead && identity.retired);
   // A missing selection, such as a deleted role, falls back to the Lead.
@@ -315,6 +286,7 @@ export function FactoryTeamDialog({
                   reviewerSupported={reviewerSupported}
                   reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
                   reviewerIdentityIds={identities.data.reviewer_identity_ids}
+                  reviewWorkflow={reviewWorkflow}
                 />
               </section>
               {/* Kept mounted under Routing, so an unsaved draft survives a look at it. */}
@@ -337,6 +309,7 @@ export function FactoryTeamDialog({
                     identity={current}
                     access={access}
                     betaAvailable={betaAvailable}
+                    leadSessionControls={identities.data.lead_session_controls === true}
                     onDeleted={() => select(LEAD_IDENTITY_ID)}
                   />
                 )}
@@ -464,7 +437,21 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-function useTeamCache(projectId: string) {
+export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
+
+export function reviewerAssignmentSupported(page: IdentityPage | undefined): boolean {
+  return (
+    Array.isArray(page?.reviewer_identity_ids) ||
+    page?.reviewer_identity_id === null ||
+    typeof page?.reviewer_identity_id === "string"
+  );
+}
+
+export function reviewerEmptyStateText(reviewWorkflow: boolean): string {
+  return reviewWorkflow ? "No reviewer set" : "Project owner only";
+}
+
+export function useTeamCache(projectId: string) {
   const queryClient = useQueryClient();
   const queryKey = factoryKeys.identities(projectId);
   return {
@@ -676,11 +663,15 @@ function MemberHeader({
   return (
     <div className="flex flex-wrap items-center gap-3">
       {name.trim() ? (
-        <FactoryAvatar name={name} colorKey={colorKey} className="size-7" />
+        <FactoryAvatar
+          name={name}
+          colorKey={colorKey}
+          className="size-6 [&_[data-slot=avatar-fallback]]:text-xs"
+        />
       ) : (
         <span
           aria-hidden
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-dashed border-muted-foreground/50 text-muted-foreground"
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-dashed border-muted-foreground/50 text-muted-foreground"
         >
           <UserIcon className="size-3.5" />
         </span>
@@ -818,12 +809,14 @@ function IdentityPane({
   identity,
   access,
   betaAvailable,
+  leadSessionControls,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
   betaAvailable: boolean;
+  leadSessionControls: boolean;
   onDeleted: () => void;
 }) {
   const { refresh, cacheIdentity } = useTeamCache(projectId);
@@ -920,6 +913,8 @@ function IdentityPane({
         projectId={projectId}
         identity={identity}
         owner={access.owner}
+        manager={access.canManage}
+        leadSessionControls={leadSessionControls}
         hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
       />
       <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
@@ -1023,16 +1018,20 @@ function IdentityPane({
   );
 }
 
-/** Owners resume or start via the bodyless start route; others follow existing links. */
+/** Owners and, for the Lead, Managers start or stop through the identity routes. */
 function IdentitySessionAction({
   projectId,
   identity,
   owner,
+  manager,
+  leadSessionControls,
   hasUnsavedChanges,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   owner: boolean;
+  manager: boolean;
+  leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
 }) {
   const navigate = useNavigate();
@@ -1046,6 +1045,13 @@ function IdentitySessionAction({
     },
   });
   const live = identity.active_session_id;
+  const canStart = owner || (leadSessionControls && manager && identity.is_lead);
+  const stop = useMutation({
+    mutationFn: () => stopIdentitySession(projectId, identity.id),
+    onSuccess: () => {
+      void refresh();
+    },
+  });
   const needsHost =
     start.error instanceof ApiError &&
     start.error.code === "factory_role_agent_required" &&
@@ -1057,7 +1063,7 @@ function IdentitySessionAction({
       </p>
     );
   }
-  if (!owner) {
+  if (!canStart) {
     return live ? (
       <div>
         <Button asChild size="sm" variant="outline">
@@ -1066,7 +1072,9 @@ function IdentitySessionAction({
       </div>
     ) : (
       <p className="text-sm text-muted-foreground">
-        Only the project owner starts {identity.name}’s sessions.
+        {identity.is_lead && leadSessionControls
+          ? "Only the project owner or a Manager starts the Lead’s sessions."
+          : `Only the project owner starts ${identity.name}’s sessions.`}
       </p>
     );
   }
@@ -1075,11 +1083,32 @@ function IdentitySessionAction({
       <Button
         size="sm"
         loading={start.isPending}
-        disabled={hasUnsavedChanges}
+        disabled={hasUnsavedChanges || stop.isPending}
         onClick={() => start.mutate()}
       >
         {live ? "Open session" : "Start session"}
       </Button>
+      {live && identity.is_lead && leadSessionControls && (
+        <Button
+          size="sm"
+          variant="outline"
+          loading={stop.isPending}
+          disabled={start.isPending}
+          onClick={() => stop.mutate()}
+        >
+          Stop session
+        </Button>
+      )}
+      {identity.session_started_by && live && (
+        <p className="text-sm text-muted-foreground">
+          Started by {personName(identity.session_started_by)}
+        </p>
+      )}
+      {identity.session_stopped_by && !live && (
+        <p className="text-sm text-muted-foreground">
+          Stopped by {personName(identity.session_stopped_by)}
+        </p>
+      )}
       {hasUnsavedChanges && (
         <p className="text-sm text-muted-foreground">
           Save changes before opening or starting this session.
@@ -1091,6 +1120,7 @@ function IdentitySessionAction({
         </Button>
       )}
       <InlineError error={needsHost ? null : start.error} />
+      <InlineError error={stop.error} />
       <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
@@ -1227,6 +1257,7 @@ function RoutingChoices({
   reviewerSupported,
   reviewerIdentityId,
   reviewerIdentityIds,
+  reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
@@ -1234,6 +1265,7 @@ function RoutingChoices({
   reviewerSupported: boolean;
   reviewerIdentityId: string | null;
   reviewerIdentityIds?: string[];
+  reviewWorkflow: boolean;
 }) {
   const { refresh, cacheAssignment } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1286,29 +1318,33 @@ function RoutingChoices({
           identities={identities}
           identityIds={reviewerIdentityIds}
           owner={access.owner}
+          reviewWorkflow={reviewWorkflow}
         />
       ) : (
         reviewerSupported && (
-          <label className="flex flex-col gap-1">
-            Reviews changes
-            <select
-              aria-label="Reviews changes"
-              className="rounded-md border bg-background p-2"
-              value={reviewerIdentityId ?? ""}
-              disabled={!access.owner || reviewerBusy}
-              onChange={(event) => {
-                if (queryClient.isMutating(reviewerFilter) === 0)
-                  reviewer.mutate(event.target.value);
-              }}
-            >
-              <option value="">Project owner</option>
-              {available.map((identity) => (
-                <option key={identity.id} value={identity.id}>
-                  {identity.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="flex flex-col gap-2">
+            {reviewerIdentityId === null && <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />}
+            <label className="flex flex-col gap-1">
+              Reviews changes
+              <select
+                aria-label="Reviews changes"
+                className="rounded-md border bg-background p-2"
+                value={reviewerIdentityId ?? ""}
+                disabled={!access.owner || reviewerBusy}
+                onChange={(event) => {
+                  if (queryClient.isMutating(reviewerFilter) === 0)
+                    reviewer.mutate(event.target.value);
+                }}
+              >
+                <option value="">Project owner</option>
+                {available.map((identity) => (
+                  <option key={identity.id} value={identity.id}>
+                    {identity.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
         )
       )}
       <InlineError error={router.error ?? reviewer.error} />
@@ -1321,11 +1357,13 @@ function ReviewerChoices({
   identities,
   identityIds,
   owner,
+  reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   identityIds: string[];
   owner: boolean;
+  reviewWorkflow: boolean;
 }) {
   const { refresh, cacheReviewers } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1363,7 +1401,7 @@ function ReviewerChoices({
         up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
       </p>
       {identityIds.length === 0 ? (
-        <p>Project owner only</p>
+        <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />
       ) : (
         <ol className="flex flex-col gap-2">
           {identityIds.map((id, index) => {
@@ -1414,5 +1452,18 @@ function ReviewerChoices({
       {busy && <p role="status">Saving reviewers…</p>}
       <InlineError error={reviewer.error} />
     </fieldset>
+  );
+}
+
+function ReviewerEmptyState({ reviewWorkflow }: { reviewWorkflow: boolean }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <p className={reviewWorkflow ? "text-amber-700 dark:text-amber-300" : undefined}>
+        {reviewerEmptyStateText(reviewWorkflow)}
+      </p>
+      {reviewWorkflow && (
+        <p className="text-muted-foreground">{REVIEWER_HANDOFF_MISSING_MESSAGE}</p>
+      )}
+    </div>
   );
 }

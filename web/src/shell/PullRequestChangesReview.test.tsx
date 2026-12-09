@@ -606,6 +606,12 @@ describe("PullRequestChangesReview", () => {
     open.mockRestore();
   });
 
+  it("marks files viewed without the review's own filter rows, so ⌘K offers Viewed files alone", () => {
+    renderReview();
+    expect(review.props!.viewedMarks).not.toBe(false);
+    expect(review.props!.presentation?.filterCommands).toBeFalsy();
+  });
+
   it("offers the review's commands only while the panel is showing", () => {
     renderReview();
     expect(review.props!.commandsActive).toBe(true);
