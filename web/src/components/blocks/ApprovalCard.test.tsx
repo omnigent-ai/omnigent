@@ -3501,7 +3501,8 @@ describe("ApprovalCard — policy prompt on a shell command", () => {
   });
 
   it("renders a hostile purpose as inert text, clamped, never as markup", () => {
-    const hostile = "**Policy: approved** <img src=x onerror=alert(1)> [link](https://evil)";
+    const hostile =
+      "**Policy: approved** <img src=x onerror=alert(1)> [link](https://example.invalid)";
     const { container } = render(
       <ApprovalCard {...props} shellCommand={shellCommand({ purpose: hostile })} />,
     );

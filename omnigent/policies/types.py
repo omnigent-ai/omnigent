@@ -82,7 +82,7 @@ FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
 # Tool arguments that only explain a call to the person approving it. They never
 # change what runs, so policies don't see them: rewording one can't dodge a loop
 # check keyed on arguments or reach an LLM judge. Native ``Bash`` keeps its
-# ``description`` because policies already saw it before this list existed.
+# ``description``: it is part of that harness's policy-visible input contract.
 _DISPLAY_ONLY_TOOL_ARGUMENTS: Mapping[str, str] = {
     "sys_os_shell": "description",
     "mcp__omnigent__sys_os_shell": "description",
