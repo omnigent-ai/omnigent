@@ -5338,8 +5338,8 @@ async def _wait_for_host_bound_runner_client(
     authentication finishes; old hosts retain the ordinary startup budget.
     A runner the host still reports alive when the grace ends may keep
     waiting up to *alive_timeout_s*: it is booting or its tunnel is throttled,
-    and a replacement would connect no sooner. That wait ends as soon as a
-    status poll stops confirming it alive or the host connection is replaced.
+    and a replacement would connect no sooner. That wait polls the host no
+    further; the tunnel connecting, the runner's exit report or the budget ends it.
     Stop, rebind, cancellation and process exit still end the wait promptly.
 
     :param conversation_store: Optional binding check while sign-in is pending.
@@ -5380,7 +5380,6 @@ async def _wait_for_host_bound_runner_client(
                 )
 
     alive_deadline = None if alive_timeout_s is None else time.monotonic() + alive_timeout_s
-    waiting_past_grace = False
     connect_task = wait_for_connection(timeout_s)
     status_task = asyncio.create_task(query_status())
     sign_in_deadline: float | None = None
@@ -5425,19 +5424,15 @@ async def _wait_for_host_bound_runner_client(
                         budget_s,
                         extra={"session_id": session_id},
                     )
-                    alive_deadline = None
-                    waiting_past_grace = True
                     connect_task = wait_for_connection(budget_s)
-                    status_task = asyncio.create_task(query_status(pause=True))
-                    continue
+                    return await connect_task
                 if status_task.result() != "sign_in_pending":
                     return None
             status = status_task.result()
             if status in ("dead", "unknown"):
                 return None
             if sign_in_deadline is None and status not in {"alive", "sign_in_pending"}:
-                # Past the grace, only a runner the host still confirms alive is waited for.
-                return None if waiting_past_grace else await connect_task
+                return await connect_task
             if status == "sign_in_pending" and not waiting_for_sign_in:
                 if sign_in_deadline is None:
                     sign_in_deadline = time.monotonic() + RUNNER_SIGN_IN_PENDING_WAIT_S
@@ -5457,8 +5452,10 @@ async def _wait_for_host_bound_runner_client(
                 await asyncio.gather(connect_task, return_exceptions=True)
                 connect_task = wait_for_connection(budget_s)
                 waiting_for_sign_in = False
-            host_replaced = host_registry.get(host_conn.host_id) is not host_conn
-            if host_replaced and (sign_in_deadline is not None or waiting_past_grace):
+            if (
+                sign_in_deadline is not None
+                and host_registry.get(host_conn.host_id) is not host_conn
+            ):
                 return None
             status_task = asyncio.create_task(query_status(pause=True))
     finally:

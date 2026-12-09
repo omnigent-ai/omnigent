@@ -8,10 +8,9 @@ the server would. The host tunnel and the runner process are left alone. Two
 user messages arrive during the limit.
 
 Relaunching a live, throttled runner can't help: the replacement's tunnel is
-throttled too. Both messages must be accepted and answered once the limit
-lifts, with at most one relaunch. Before the fix, each message relaunched the
-runner after a 10 s grace, and the second relaunch failed the first message
-with ``400 wrong_replica``, so it was never stored.
+throttled too, and replacing the runner can fail an overlapping message with
+``400 wrong_replica``. Both messages must be accepted and answered once the
+limit lifts, with at most one relaunch.
 
 Run::
 
@@ -195,18 +194,24 @@ def _launches(host_log: Path) -> int:
 
 
 def _answered(client: httpx.Client, mock_url: str, session_id: str, markers: list[str]) -> bool:
-    """Whether each marker was stored and reached the agent's model, and the session is idle."""
+    """Whether each marker was stored and reached the agent's model, and a reply followed."""
     session = _session(client, session_id)
-    stored = json.dumps(
-        [
-            item
-            for item in session.get("items", [])
-            if (item.get("data") or {}).get("role") == "user"
-        ]
-    )
+    items = session.get("items", [])
+    roles = [(item.get("data") or {}).get("role") for item in items]
+    asked = [
+        index
+        for index, item in enumerate(items)
+        if roles[index] == "user" and any(marker in json.dumps(item) for marker in markers)
+    ]
+    replies = [index for index, role in enumerate(roles) if role == "assistant"]
+    stored = json.dumps([items[index] for index in asked])
     model_inputs = json.dumps(get_mock_requests(mock_url, key=_AGENT_MODEL))
-    return session.get("status") == "idle" and all(
-        marker in stored and marker in model_inputs for marker in markers
+    # Messages that wait for the same runner may be answered in one turn.
+    return (
+        session.get("status") == "idle"
+        and bool(asked and replies)
+        and max(replies) > max(asked)
+        and all(marker in stored and marker in model_inputs for marker in markers)
     )
 
 
