@@ -2,7 +2,7 @@ import { McpRegistryPicker } from "@/components/McpRegistry";
 // Agent info surface: the MCP-server and policy badges, and the
 // header info-icon popover that displays them.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckIcon,
   CopyIcon,
@@ -180,11 +180,7 @@ const MODEL_TOKEN_ROWS: readonly { key: keyof ModelUsage; label: string }[] = [
  *
  * @param usageByModel - Map of raw harness model id to its cumulative usage.
  */
-export function ModelUsageBreakdown({
-  usageByModel,
-}: {
-  usageByModel: Record<string, ModelUsage>;
-}) {
+function ModelUsageBreakdown({ usageByModel }: { usageByModel: Record<string, ModelUsage> }) {
   const [isOpen, setIsOpen] = useState(false);
   // Stable display order: most total tokens first, so the dominant model
   // leads. Falls back to 0 for models that haven't recorded a total yet.
@@ -1539,7 +1535,11 @@ export const HOVER_CLICK_GRACE_MS = 30;
  * which opens {@link AgentInfoContent} in a dialog. Self-hides when the agent has
  * neither tools nor policies.
  */
-export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfoProps) {
+export const AgentInfoButton = memo(function AgentInfoButton({
+  agent,
+  sessionId,
+  permissionLevel,
+}: AgentInfoProps) {
   const [open, setOpen] = useState(false);
   const [mcpDirty, setMcpDirty] = useState(false);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -1697,4 +1697,4 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
       </PopoverContent>
     </Popover>
   );
-}
+});

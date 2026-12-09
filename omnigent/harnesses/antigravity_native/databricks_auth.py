@@ -43,6 +43,7 @@ class ProfileAuthConfig:
 
     profile: str
     host: str
+    workspace_id: str | None = None
     environment: dict[str, str] = field(default_factory=os.environ.copy, repr=False)
 
     def authenticate(self) -> dict[str, str]:

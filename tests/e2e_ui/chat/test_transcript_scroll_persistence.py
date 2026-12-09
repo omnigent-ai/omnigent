@@ -136,17 +136,24 @@ def test_turn_rail_wheel_loads_and_navigates_older_history(
     """An upward rail gesture still exposes older turns for navigation."""
     _open_seeded_pair(page, seeded_session_pair)
     rail = page.locator(".turn-rail-fade")
-    ticks = rail.locator("[data-turn-tick]")
-    initial_count = ticks.count()
-    assert 0 < initial_count < _TURNS
+    expect(rail.get_by_role("button", name="Jump to: alpha prompt 70", exact=True)).to_be_visible(
+        timeout=30_000
+    )
+    # The initial 100-item page covers 50 user/reply pairs: prompts 30–79.
+    older_prompt = "alpha prompt 29"
+    older_tick = rail.get_by_role("button", name=f"Jump to: {older_prompt}", exact=True)
+    expect(older_tick).to_have_count(0)
 
     rail.hover()
-    page.mouse.wheel(0, -2_000)
-    expect(ticks).not_to_have_count(initial_count, timeout=30_000)
-    assert ticks.count() > initial_count
-
-    older_prompt = f"alpha prompt {_TURNS - initial_count - 1}"
-    rail.get_by_role("button", name=f"Jump to: {older_prompt}", exact=True).click()
+    with page.expect_response(
+        lambda response: (
+            "/items?" in response.url and "after=" in response.url and response.status == 200
+        ),
+        timeout=30_000,
+    ):
+        page.mouse.wheel(0, -2_000)
+    expect(older_tick).to_be_visible(timeout=30_000)
+    older_tick.click()
     # Scoped to the transcript: the rail's hover preview repeats the same text.
     expect(page.get_by_role("log").get_by_text(older_prompt, exact=True)).to_be_visible(
         timeout=30_000
@@ -222,5 +229,5 @@ def test_native_find_shortcut_mounts_the_full_loaded_transcript(
         }))"""
     )
 
-    expect(page.locator("[data-index]")).to_have_count(0, timeout=30_000)
+    expect(page.get_by_role("log").locator("[data-index]")).to_have_count(0, timeout=30_000)
     assert bubbles.count() > mounted_before

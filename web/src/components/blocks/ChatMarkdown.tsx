@@ -13,7 +13,8 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { useMemo } from "react";
+import { cloneElement, createContext, useContext, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BotIcon,
   CopyIcon,
@@ -25,8 +26,17 @@ import {
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
 import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { MessageResponse } from "@/components/ai-elements/message";
+import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
+import {
+  parsePullRequestRefHref,
+  pullRequestRefUrl,
+  remarkPullRequestRefs,
+  type PullRequestRef,
+} from "@/components/ai-elements/pullRequestRefs";
 import {
   sameServerSessionPath,
   shortFileCitationLabel,
@@ -35,14 +45,16 @@ import {
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
+import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import { VideoPlayer } from "@/components/VideoPlayer";
+import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
@@ -59,7 +71,33 @@ import {
   useWorkspacePaths,
 } from "@/shell/FileViewerContext";
 import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
+import {
+  type PullRequestInfo,
+  pullRequestInfoQueryKey,
+  usePullRequestInfoSnapshot,
+} from "@/hooks/usePullRequests";
+import { skipToken, useQuery } from "@tanstack/react-query";
+import {
+  sessionGithubHosts,
+  sessionPullRequestTarget,
+} from "@/lib/pullRequestReferences/reference";
+import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
+import {
+  type PlainReferenceLook,
+  PullRequestReferenceLink,
+  type PullRequestReferenceLinkBehavior,
+  usePullRequestClickDescription,
+} from "@/shell/pullRequestReferences/PullRequestReferenceLink";
+import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
+import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { showToast } from "@/components/ui/toast";
+import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
+import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
+import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
+import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -90,6 +128,8 @@ interface WorkspaceFileOpener {
   copyPath: string;
   /** True when `open` shows a folder in the Files tree rather than a file. */
   isFolder: boolean;
+  /** What its file actions act on: the resolved path; null when the cited path doesn't resolve. */
+  targetPath: string | null;
 }
 
 /**
@@ -120,6 +160,8 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const resolution = cited ? resolveChatFilePath(cited, root, home) : null;
   const linkPath = resolution?.path ?? null;
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
+  // Only paths accepted by the resolver get shared file actions.
+  const targetPath = linkPath;
 
   // Only relative paths can be in the changed-files list (it speaks
   // workspace-relative); an outside-workspace absolute is never a change.
@@ -139,6 +181,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath,
       copyPath,
       isFolder: true,
+      targetPath,
     };
   }
 
@@ -158,6 +201,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath ?? "",
       copyPath,
       isFolder: false,
+      targetPath,
     };
   }
   return {
@@ -173,6 +217,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     resolvedPath: linkPath,
     copyPath,
     isFolder: false,
+    targetPath,
   };
 }
 
@@ -263,6 +308,8 @@ function WorkspacePathInlineCode({
 // index.css keys the pointer cursor and the table-cell `overflow-wrap` rule
 // (which stops a link-only table column collapsing to ~2ch) on the attribute.
 const STREAMDOWN_LINK_CLASS = "wrap-anywhere font-medium text-link underline";
+/** What Streamdown marks its links with, which the chat's link styles select. */
+const STREAMDOWN_LINK_DATA = { "data-streamdown": "link" };
 
 function githubPullRequest(href: string | undefined): string | null {
   if (!href) return null;
@@ -354,19 +401,24 @@ function WorkspaceFileLink({
     resolvedPath,
     copyPath,
     isFolder,
+    targetPath,
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
   const { root, home } = useWorkspacePaths();
 
   if (!path) {
-    if (typeof href === "string" && isRemoteVideoUrl(href)) {
+    const pullRequestRef = parsePullRequestRefHref(href);
+    if (pullRequestRef) {
       return (
-        <VideoPlayer
-          compact
-          src={href}
-          title={typeof children === "string" ? children : "Video recording"}
-        />
+        <PullRequestRefLink
+          pullRequestRef={pullRequestRef}
+          className={className}
+          title={title}
+          {...props}
+        >
+          {children}
+        </PullRequestRefLink>
       );
     }
     const sessionPath = currentServerSessionPath(href);
@@ -386,28 +438,59 @@ function WorkspaceFileLink({
     // popup fallback so a click still works where new tabs can't open.
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
-    return (
+    const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
+    const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
+    const onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined =
+      blankHref === null
+        ? props.onClick
+        : (event) => {
+            props.onClick?.(event);
+            followLinkWithPopupFallback(event, blankHref, conversationId);
+          };
+    const label = pullRequest ? (
+      <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
+    ) : (
+      children
+    );
+    const link = (
       <a
         href={rebased}
         className={cn(STREAMDOWN_LINK_CLASS, className)}
-        title={title ?? (pullRequest ? rebased : undefined)}
+        title={linkTitle}
         data-streamdown="link"
         {...props}
-        onClick={
-          blankHref === null
-            ? props.onClick
-            : (event) => {
-                props.onClick?.(event);
-                followLinkWithPopupFallback(event, blankHref, conversationId);
-              }
-        }
+        onClick={onClick}
       >
-        {pullRequest ? (
-          <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
-        ) : (
-          children
-        )}
+        {label}
       </a>
+    );
+    if (!video) {
+      return (
+        <WithChatPullRequestMenu
+          href={rebased}
+          reference={{
+            linkProps: { ...props, onClick },
+            plain: {
+              className: cn(STREAMDOWN_LINK_CLASS, className),
+              title: linkTitle,
+              attributes: STREAMDOWN_LINK_DATA,
+              children: label,
+            },
+            written: children === href ? undefined : children,
+          }}
+        >
+          {link}
+        </WithChatPullRequestMenu>
+      );
+    }
+    return (
+      <>
+        {link}
+        <MessageVideo
+          src={video}
+          title={typeof children === "string" ? children : "Video recording"}
+        />
+      </>
     );
   }
 
@@ -430,7 +513,12 @@ function WorkspaceFileLink({
             : `Can't open ${path}: it doesn't resolve to an openable file path.`,
         );
       return (
-        <FileLinkContextMenu path={copyPath}>
+        <FileLinkContextMenu
+          copyPath={copyPath}
+          targetPath={targetPath}
+          directory={isFolder}
+          onOpen={null}
+        >
           <span
             role="button"
             tabIndex={0}
@@ -455,25 +543,16 @@ function WorkspaceFileLink({
     // Not verified yet (existence check still in flight, or it can't run), or
     // a folder with no Files tree to show it: plain text, with the path on hover.
     return (
-      <FileLinkContextMenu path={copyPath}>
+      <FileLinkContextMenu
+        copyPath={copyPath}
+        targetPath={targetPath}
+        directory={isFolder}
+        onOpen={null}
+      >
         <span className={className} title={title ?? path}>
           {children}
         </span>
       </FileLinkContextMenu>
-    );
-  }
-
-  if (conversationId && !isFolder && isVideoFile(resolvedPath)) {
-    return (
-      <VideoPlayer
-        compact
-        conversationId={conversationId}
-        path={resolvedPath}
-        title={
-          typeof children === "string" ? children : (resolvedPath.split("/").pop() ?? resolvedPath)
-        }
-        onOpenFile={openWorkspaceFile}
-      />
     );
   }
 
@@ -487,8 +566,13 @@ function WorkspaceFileLink({
 
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
-  return (
-    <FileLinkContextMenu path={copyPath}>
+  const link = (
+    <FileLinkContextMenu
+      copyPath={copyPath}
+      targetPath={targetPath}
+      directory={isFolder}
+      onOpen={openWorkspaceFile}
+    >
       <a
         {...props}
         role="button"
@@ -512,10 +596,287 @@ function WorkspaceFileLink({
       </a>
     </FileLinkContextMenu>
   );
+  if (!conversationId || isFolder || !isVideoFile(resolvedPath)) return link;
+  return (
+    <>
+      {link}
+      <MessageVideo
+        conversationId={conversationId}
+        path={resolvedPath}
+        title={linkText ?? resolvedPath.split("/").pop() ?? resolvedPath}
+        onOpenFile={openWorkspaceFile}
+      />
+    </>
+  );
+}
+
+/** The element after a message's text that holds its video players. */
+const MessageVideoRowContext = createContext<HTMLElement | null>(null);
+
+/** Plays a linked video below the message, so the player never splits the text. */
+function MessageVideo(props: VideoPlayerProps) {
+  const row = useContext(MessageVideoRowContext);
+  return row ? createPortal(<VideoPlayer compact className="shrink-0" {...props} />, row) : null;
+}
+
+/** Resolve a parked PR reference once session repo data arrives; text until then. */
+function PullRequestRefLink({
+  pullRequestRef,
+  children,
+  className,
+  title,
+  ...props
+}: React.ComponentPropsWithoutRef<"a"> & { pullRequestRef: PullRequestRef }) {
+  // Side chats resolve against their own session but open links in the parent viewer.
+  const scopedConversationId = useContext(ConversationScopeContext);
+  const fileViewerConversationId = useFileViewerConversationId();
+  const { data } = usePullRequestInfoSnapshot(scopedConversationId ?? fileViewerConversationId);
+  const url = data ? pullRequestRefUrl(pullRequestRef, data) : null;
+  const prs = data?.prs;
+  // A `#N` the session's own PR answered keeps that PR's provider and host, Enterprise included.
+  const resolved = useMemo(
+    () => (url ? sessionPullRequestTarget(url, prs ?? []) : null),
+    [url, prs],
+  );
+  if (!url) return <span className={className}>{children}</span>;
+  const onClick: React.MouseEventHandler<HTMLAnchorElement> = (event) => {
+    props.onClick?.(event);
+    followLinkWithPopupFallback(event, url, fileViewerConversationId);
+  };
+  const label = <PullRequestLinkLabel>{children}</PullRequestLinkLabel>;
+  return (
+    <WithChatPullRequestMenu
+      href={url}
+      resolved={resolved}
+      reference={{
+        linkProps: { ...props, onClick },
+        plain: {
+          className: cn(STREAMDOWN_LINK_CLASS, className),
+          title: title ?? url,
+          attributes: STREAMDOWN_LINK_DATA,
+          children: label,
+        },
+        written: children,
+      }}
+    >
+      <a
+        {...props}
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={cn(STREAMDOWN_LINK_CLASS, className)}
+        title={title ?? url}
+        data-streamdown="link"
+        onClick={onClick}
+      >
+        {label}
+      </a>
+    </WithChatPullRequestMenu>
+  );
+}
+
+/** How a chat draws a PR link as a reference: what it shows in each look, and its handlers. */
+interface ChatPullRequestReferenceLook {
+  linkProps: Omit<React.ComponentProps<"a">, "href" | "children">;
+  /** The link as the chat draws it while the PR's status is unknown. */
+  plain: PlainReferenceLook;
+  /** The link's own text, where it isn't just the URL. */
+  written?: React.ReactNode;
+}
+
+/**
+ * With Pull Requests v2, a pull request link in a session's chat opens the chat's PR menu: link it
+ * to the session, open it, or copy it. Given the link's `reference` look in a chat that reads its
+ * PRs, it also shows the PR's status and a hover card with its title, state and an action. A
+ * plain click opens the PR where the user chose; a side chat's links act for the side chat's own
+ * session, which reaches the sidebar on screen through the opener its menu registers.
+ */
+function WithChatPullRequestMenu({
+  href,
+  resolved = null,
+  reference,
+  children,
+}: {
+  href: string | undefined;
+  /** The PR as the session's own stored PR has it, for a reference resolved from one. */
+  resolved?: CodeHostPullRequest | null;
+  reference?: ChatPullRequestReferenceLook;
+  children: React.ReactElement<React.ComponentProps<"a">>;
+}) {
+  const scopedConversationId = useContext(ConversationScopeContext);
+  const viewerConversationId = useFileViewerConversationId();
+  const pullRequestsV2 = usePullRequestsV2();
+  const sessionId = scopedConversationId ?? viewerConversationId;
+  const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
+  const referenceScope = usePullRequestReferenceScope();
+  // A URL still streaming in may name another PR once it's whole, so its PR behavior waits.
+  const active = !useIsStreamingText();
+  // One identity per link while its text streams in, so a focused link's ⌘K target holds still.
+  const pullRequest = useMemo(() => {
+    if (!pullRequestsV2) return null;
+    if (resolved) return resolved;
+    return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
+  }, [pullRequestsV2, resolved, href, githubHosts]);
+  if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
+  if (!reference || !referenceScope?.hostSession || typeof href !== "string") {
+    return (
+      <ChatPullRequestPlainLink sessionId={sessionId} pullRequest={pullRequest} active={active}>
+        {children}
+      </ChatPullRequestPlainLink>
+    );
+  }
+  return (
+    <ChatPullRequestReferenceLink
+      sessionId={sessionId}
+      hostSession={referenceScope.hostSession}
+      pullRequest={pullRequest}
+      href={href}
+      reference={reference}
+      active={active}
+    />
+  );
+}
+
+/** The link's own click, after the PR opens where the user chose on a plain click. */
+function openedFirst(
+  behavior: PullRequestReferenceLinkBehavior,
+  pullRequest: CodeHostPullRequest,
+  onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined,
+): React.MouseEventHandler<HTMLAnchorElement> {
+  return (event) => {
+    behavior.onClick(pullRequest, event);
+    onClick?.(event);
+  };
+}
+
+/** A chat PR link with no status to show: the chat's menu around it, and its click. */
+function ChatPullRequestPlainLink({
+  sessionId,
+  pullRequest,
+  active,
+  children,
+}: {
+  sessionId: string;
+  pullRequest: CodeHostPullRequest;
+  /** False while its reply streams in, which leaves the link as written. */
+  active: boolean;
+  children: React.ReactElement<React.ComponentProps<"a">>;
+}) {
+  const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
+  const click = usePullRequestClickDescription(behavior, pullRequest, children.props.title);
+  return (
+    <>
+      {behavior.wrapTrigger(
+        pullRequest,
+        cloneElement(children, {
+          onClick: openedFirst(behavior, pullRequest, children.props.onClick),
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }),
+      )}
+      {click.description}
+    </>
+  );
+}
+
+/**
+ * A chat PR link as a reference: its status and hover card where the session's host looks PRs
+ * up. Where it can't, nothing is read and no card opens, so the link stays as plain as before;
+ * it's the same element either way, so a menu open on it stays open as the host's answer comes.
+ */
+function ChatPullRequestReferenceLink({
+  sessionId,
+  hostSession,
+  pullRequest,
+  href,
+  reference,
+  active,
+}: {
+  sessionId: string;
+  hostSession: string;
+  pullRequest: CodeHostPullRequest;
+  href: string;
+  reference: ChatPullRequestReferenceLook;
+  /** False while its reply streams in: nothing is read, and it shows neither status nor card. */
+  active: boolean;
+}) {
+  const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
+  const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
+  const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
+  return (
+    <>
+      <PullRequestReferenceLink
+        reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
+        href={href}
+        linkProps={{
+          ...reference.linkProps,
+          onClick: openedFirst(behavior, pullRequest, reference.linkProps.onClick),
+          // Both looks carry it, so the status arriving keeps the destination hint.
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }}
+        plain={{ ...reference.plain, title: click.title }}
+        wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
+        cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
+        settled={active}
+      >
+        {reference.written}
+      </PullRequestReferenceLink>
+      {click.description}
+    </>
+  );
+}
+
+/** `repo#123`, as the chat labels a bare PR link, for a link with no text of its own. */
+function shortPullRequestLabel(pullRequest: CodeHostPullRequest): string {
+  return `${pullRequest.repository.split("/").pop()}#${pullRequest.number}`;
+}
+
+/**
+ * A file link's right-click menu: the shared file actions for a resolved path where a host runs
+ * them, as with the tabs sidebar; otherwise it copies the path as cited.
+ */
+function FileLinkContextMenu({
+  copyPath,
+  targetPath,
+  directory,
+  onOpen,
+  children,
+}: {
+  copyPath: string;
+  targetPath: string | null;
+  directory: boolean;
+  /** Opens the file at the cited position; `null` while the link can't open it. */
+  onOpen: (() => void) | null;
+  children: React.ReactElement;
+}) {
+  const hostMounted = useFileActionHostMounted();
+  if (!hostMounted || targetPath === null) {
+    return <CopyPathMenu path={copyPath}>{children}</CopyPathMenu>;
+  }
+  return (
+    <FileCommandsMenu path={targetPath} directory={directory} onOpen={onOpen}>
+      {children}
+    </FileCommandsMenu>
+  );
+}
+
+/**
+ * The GitHub hosts the session's PRs are on, from its PR info already cached: an Enterprise PR's
+ * link reads as GitHub's only where the session has one there. Reads nothing new.
+ */
+function useSessionGithubHosts(sessionId: string | undefined): readonly string[] {
+  const { data } = useQuery<PullRequestInfo>({
+    queryKey: pullRequestInfoQueryKey(sessionId),
+    queryFn: skipToken,
+  });
+  const prs = data?.prs;
+  const joined = useMemo(() => sessionGithubHosts(prs ?? []).join("\n"), [prs]);
+  return useMemo(() => (joined ? joined.split("\n") : []), [joined]);
 }
 
 /** Right-click menu that copies the path a file link names. */
-function FileLinkContextMenu({ path, children }: { path: string; children: React.ReactElement }) {
+function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
   const copyPath = () =>
     void copyText(path).then(
       () => toast.success("Copied path"),
@@ -532,6 +893,45 @@ function FileLinkContextMenu({ path, children }: { path: string; children: React
       </ContextMenuContent>
     </ContextMenu>
   );
+}
+
+/** The shared file actions for the file a link names. */
+function FileCommandsMenu({
+  path,
+  directory,
+  onOpen,
+  children,
+}: {
+  path: string;
+  directory: boolean;
+  onOpen: (() => void) | null;
+  children: React.ReactElement;
+}) {
+  const target = useFileCommandTarget(path, { directory });
+  if (!target) return children;
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+      <ContextMenuContent>
+        <FileLinkMenuItems target={target} onOpen={onOpen} />
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+/** Mounted only while the menu is open, so links at rest don't derive their actions. */
+function FileLinkMenuItems({
+  target,
+  onOpen,
+}: {
+  target: FileCommandTarget;
+  onOpen: (() => void) | null;
+}) {
+  // Opening from the menu keeps the link's cited line.
+  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
+  return commands.map((command) => (
+    <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />
+  ));
 }
 
 function citesSamePlace(
@@ -631,6 +1031,8 @@ interface SessionMentionPillProps {
   id: string;
   isSubagent: boolean;
   children: React.ReactNode;
+  /** Extra pill classes, e.g. ``"min-w-0"`` so a long title truncates in a flex row. */
+  className?: string;
 }
 
 /** A session pill (e.g. ``@Fix CI``) that opens session ``id`` without reloading the page. */
@@ -645,12 +1047,17 @@ export function SessionMentionPill(props: SessionMentionPillProps) {
 
 // The routing seam's Link rebases the href under an embed's mount, routes plain
 // clicks in-app and leaves modified clicks (new tab) to the browser.
-function RoutedSessionMentionPill({ id, isSubagent, children }: SessionMentionPillProps) {
+function RoutedSessionMentionPill({
+  id,
+  isSubagent,
+  children,
+  className,
+}: SessionMentionPillProps) {
   return (
     <Link
       to={`/c/${encodeURIComponent(id)}`}
       data-testid="mention-pill"
-      className={MENTION_PILL_CLASS}
+      className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}
       onClick={(event) => event.stopPropagation()}
     >
@@ -659,12 +1066,12 @@ function RoutedSessionMentionPill({ id, isSubagent, children }: SessionMentionPi
   );
 }
 
-function SessionPillLink({ id, isSubagent, children }: SessionMentionPillProps) {
+function SessionPillLink({ id, isSubagent, children, className }: SessionMentionPillProps) {
   return (
     <a
       data-testid="mention-pill"
       href={withBasePath(`/c/${encodeURIComponent(id)}`)}
-      className={MENTION_PILL_CLASS}
+      className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}
       onClick={(event) => event.stopPropagation()}
     >
@@ -695,6 +1102,12 @@ const FILE_PATH_AWARE_COMPONENTS = {
   a: MarkdownLink,
 };
 
+function LeadingCommandToken({ children }: WithHastNode<React.ComponentPropsWithoutRef<"kbd">>) {
+  return <span className={COMMAND_TOKEN_CLASS}>{children}</span>;
+}
+
+const LEADING_COMMAND_COMPONENTS = { ...FILE_PATH_AWARE_COMPONENTS, kbd: LeadingCommandToken };
+
 // How often the live (growing) assistant bubble re-parses its markdown. The
 // store pump commits a new, longer text up to once per animation frame (~60/s);
 // without this the whole accumulated message is re-parsed on every commit. ~10/s
@@ -713,11 +1126,15 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 // `MAX_MARKDOWN_TEXT_LENGTH`: total size above which we never run markdown.
 // `MAX_UNBROKEN_TOKEN_LENGTH`: longest run of non-whitespace chars above which
 //   layout becomes pathological regardless of total size (base64, long URLs).
+//   The `](url)` tail of an http(s) link is not counted: it only fills an
+//   href and is never laid out. Bare URLs, images and link text still count.
 // `MAX_PLAINTEXT_DISPLAY_LENGTH`: hard cap on what we paint even as plain text,
 //   so a multi-MB payload can't blow up the DOM; the rest is elided.
 const MAX_MARKDOWN_TEXT_LENGTH = 50_000;
 const MAX_UNBROKEN_TOKEN_LENGTH = 5_000;
 const MAX_PLAINTEXT_DISPLAY_LENGTH = 200_000;
+const MAX_PARSED_LINK_TAILS = 200;
+const MAX_PARSED_DELIMITERS = 2_000;
 
 /**
  * Longest run of consecutive non-whitespace characters in `text`. ASCII
@@ -743,11 +1160,63 @@ function longestUnbrokenRun(text: string): number {
 /**
  * Whether `text` should bypass the markdown pipeline because rendering it
  * there would risk locking the tab. See the constants above for the why.
+ * `text` must be exactly what the renderer gets, math delimiters already
+ * normalized to `$$`.
  */
-function isPathologicalText(text: string): boolean {
-  return (
-    text.length > MAX_MARKDOWN_TEXT_LENGTH || longestUnbrokenRun(text) > MAX_UNBROKEN_TOKEN_LENGTH
-  );
+export function isPathologicalText(text: string): boolean {
+  if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
+  if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
+  // Math lays out its whole source unbroken, link syntax included.
+  if (text.includes("$$")) return true;
+  // Reject known parser-amplification shapes before parsing.
+  if ((text.match(/\]\(<?https?:\/\//gi)?.length ?? 0) > MAX_PARSED_LINK_TAILS) return true;
+  if ((text.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
+  // Only parse when cutting every `](http…` tail, link or not, could bring the runs under the limit.
+  const linkTailsCut = text.replace(/\]\(<?https?:\/\/\S*/gi, "");
+  if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
+  try {
+    return longestUnbrokenRun(withoutLinkDestinations(text)) > MAX_UNBROKEN_TOKEN_LENGTH;
+  } catch {
+    return true;
+  }
+}
+
+/** Exported only so tests can count parses. */
+export const linkDestinationParser = unified().use(remarkParse).use(remarkGfm);
+
+interface PositionedNode {
+  type: string;
+  url?: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: PositionedNode[];
+}
+
+/**
+ * `text` with each inline http(s) link's `](url "title")` tail cut out. Throws
+ * when a link lacks source offsets, so the caller fails closed.
+ */
+function withoutLinkDestinations(text: string): string {
+  const cuts: [number, number][] = [];
+  const visit = (node: PositionedNode) => {
+    const lastChild = node.children?.at(-1);
+    if (node.type === "link" && lastChild && /^https?:\/\//i.test(node.url ?? "")) {
+      const from = lastChild.position?.end.offset;
+      const to = node.position?.end.offset;
+      if (from === undefined || to === undefined) throw new Error("link without offsets");
+      // An autolink's cut is empty, or its closing `>`, which isn't laid out either.
+      cuts.push([from, to]);
+      return;
+    }
+    node.children?.forEach(visit);
+  };
+  visit(linkDestinationParser.parse(text) as PositionedNode);
+  let kept = "";
+  let at = 0;
+  for (const [from, to] of cuts) {
+    kept += text.slice(at, from);
+    at = to;
+  }
+  return kept + text.slice(at);
 }
 
 /**
@@ -781,6 +1250,26 @@ interface MarkdownNode {
   children?: MarkdownNode[];
 }
 
+interface MarkdownTextNode extends MarkdownNode {
+  value?: string;
+  data?: { hName?: string };
+}
+
+/** Tag the leading token in mdast, as sanitize strips classes from raw HTML. */
+function remarkLeadingCommand(token: string) {
+  return (tree: MarkdownTextNode) => {
+    const paragraph = tree.children?.[0];
+    if (paragraph?.type !== "paragraph" || !paragraph.children) return;
+    const first: MarkdownTextNode | undefined = paragraph.children[0];
+    if (first?.type !== "text" || !first.value?.startsWith(token)) return;
+    const rest = first.value.slice(token.length);
+    if (rest !== "" && !/^\s/.test(rest)) return;
+    const marked: MarkdownTextNode[] = [{ type: "text", value: token, data: { hName: "kbd" } }];
+    if (rest) marked.push({ type: "text", value: rest });
+    paragraph.children.splice(0, 1, ...marked);
+  };
+}
+
 /** Turns raw HTML nodes into text nodes holding the same source. */
 function remarkHtmlAsText() {
   const visit = (node: MarkdownNode) => {
@@ -797,37 +1286,63 @@ function remarkHtmlAsText() {
  * block rendering too, stripping `<pre>` and collapsing whitespace.
  *
  * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
- * instead of collapsing to spaces per CommonMark. Used for user bubbles,
- * where people type multi-line messages without blank-line paragraph
- * separators and expect their line breaks preserved. NOTE: Streamdown's
+ * instead of collapsing to spaces per CommonMark. Used for user bubbles
+ * (people type multi-line messages without blank-line paragraph separators)
+ * and assistant text (terminal-style harnesses emit •-bullet lines single-
+ * newline separated). NOTE: Streamdown's
  * `remarkPlugins` prop *replaces* its defaults rather than merging, so we
  * extend `defaultRemarkPlugins` (which carries remark-gfm) — passing
  * `[remarkBreaks]` alone would silently drop GFM tables / strikethrough.
  *
  * When `literalHtml` is set, raw HTML shows as written instead of rendering,
  * so markup or comments in a tool's text can't hide part of it.
+ *
+ * When `linkPullRequestRefs` is set, `#1234`, `PR 1234` and `owner/repo#12` link to the
+ * PR in the session's repo. Opt-in because tool output often contains non-PR `#N`.
+ *
+ * `leadingCommand` tints that token where it opens the text, without changing
+ * how the rest parses. Only for text whose raw HTML renders as text.
  */
 export function FilePathAwareMessageResponse({
   children,
   breaks = false,
   literalHtml = false,
+  leadingCommand,
   isStreaming = false,
+  linkPullRequestRefs = false,
+  components: componentOverrides,
   ...props
-}: React.ComponentProps<typeof MessageResponse> & { breaks?: boolean; literalHtml?: boolean }) {
-  const components = FILE_PATH_AWARE_COMPONENTS;
+}: React.ComponentProps<typeof MessageResponse> & {
+  breaks?: boolean;
+  literalHtml?: boolean;
+  linkPullRequestRefs?: boolean;
+  leadingCommand?: string;
+}) {
+  const components = useMemo(() => {
+    const defaults =
+      leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+    return componentOverrides ? { ...defaults, ...componentOverrides } : defaults;
+  }, [leadingCommand, componentOverrides]);
+  const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
-  // neither option set we pass `undefined` so Streamdown uses its defaults unchanged.
+  // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
   const remarkPlugins = useMemo(
     () =>
-      breaks || literalHtml
+      breaks || literalHtml || linkPullRequestRefs || leadingCommand !== undefined
         ? [
             ...Object.values(defaultRemarkPlugins),
+            // Before the leading command split: PR splitting rebuilds text nodes, which
+            // would drop its `kbd` tag, and its new nodes have no source position.
+            ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
             ...(literalHtml ? [remarkHtmlAsText] : []),
+            ...(leadingCommand !== undefined
+              ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
+              : []),
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml],
+    [breaks, literalHtml, linkPullRequestRefs, leadingCommand],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -848,24 +1363,72 @@ export function FilePathAwareMessageResponse({
   // stream) would lock the tab in the markdown pipeline + layout. Render it as
   // plain break-anywhere text instead. Both call sites (assistant text blocks
   // and the user bubble) flow through here, so this one guard covers both.
+  // It checks the throttled text, the exact string the renderer gets, so its
+  // parse runs at most once per throttle window.
   const pathological = useMemo(
-    () => isString && isPathologicalText(children as string),
-    [isString, children],
+    () => isString && isPathologicalText(throttledText),
+    [isString, throttledText],
   );
   if (pathological) {
     return <PlainTextFallback text={children as string} className={props.className} />;
   }
 
   return (
-    <MessageResponse
-      {...props}
+    <MessageVideoRowContext.Provider value={videoRow}>
+      <MessageResponse
+        // Streamdown's memo ignores plugin changes, so a command published after
+        // the first render needs a fresh tree.
+        key={leadingCommand}
+        {...props}
+        components={components}
+        remarkPlugins={remarkPlugins}
+        markFileLinks
+        // The shown text can trail the latest by one interval after the stream ends.
+        isStreaming={isStreaming || throttledText !== normalizedText}
+      >
+        {isString ? throttledText : children}
+      </MessageResponse>
+      {/* Several videos scroll sideways instead of stacking. */}
+      <div
+        ref={setVideoRow}
+        data-testid="message-videos"
+        className="flex gap-2 overflow-x-auto empty:hidden"
+      />
+    </MessageVideoRowContext.Provider>
+  );
+}
+
+// Keeps headings at the surrounding text's size; `!` beats the unlayered rules in index.css.
+const PROSE_MARKDOWN_CLASS =
+  "[&_:is(h1,h2,h3,h4,h5,h6)]:mt-3! [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1! [&_[data-streamdown^=heading]]:text-sm!";
+
+/**
+ * Finished Markdown written for people outside a chat bubble, such as a tool's
+ * prose or a workflow step's description. Its headings keep the surrounding
+ * size, its line breaks stay, and raw HTML, such as a `<date>` placeholder,
+ * shows as written.
+ */
+export function ProseMarkdown({
+  children,
+  className,
+  components,
+  allowWorkspaceImages,
+}: {
+  children: string;
+  className?: string;
+  components?: React.ComponentProps<typeof MessageResponse>["components"];
+  allowWorkspaceImages?: boolean;
+}) {
+  return (
+    <FilePathAwareMessageResponse
+      mode="static"
+      breaks
+      literalHtml
       components={components}
-      remarkPlugins={remarkPlugins}
-      markFileLinks
-      // The shown text can trail the latest by one interval after the stream ends.
-      isStreaming={isStreaming || throttledText !== normalizedText}
+      allowWorkspaceImages={allowWorkspaceImages}
+      className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
-      {isString ? throttledText : children}
-    </MessageResponse>
+      {children}
+    </FilePathAwareMessageResponse>
   );
 }

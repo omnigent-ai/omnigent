@@ -497,15 +497,22 @@ def _deliver_answer_as_message(
             if verdict.timed_out:
                 return
             notice = _answer_notice(step, questions, verdict)
+            stable_id = uuid.uuid5(
+                uuid.NAMESPACE_URL, f"workflow-answer:{conversation_id}:{elicitation_id}"
+            ).hex
             for delay_s in _ANSWER_REDELIVERY_DELAYS_S:
                 generation = pending_approvals.current_server_generation()
-                if await _deliver_subagent_wake_post(server_client, conversation_id, notice):
+                if await _deliver_subagent_wake_post(
+                    server_client, conversation_id, notice, stable_id=stable_id
+                ):
                     return
                 with contextlib.suppress(TimeoutError):
                     await pending_approvals.wait_for_server_reconnect(
                         generation, timeout_seconds=delay_s
                     )
-            if not await _deliver_subagent_wake_post(server_client, conversation_id, notice):
+            if not await _deliver_subagent_wake_post(
+                server_client, conversation_id, notice, stable_id=stable_id
+            ):
                 _logger.warning(
                     "could not deliver the answer to workflow question %s",
                     elicitation_id,
