@@ -483,4 +483,8 @@ def test_pipeshub_context_loads_read_only_when_configured(monkeypatch: pytest.Mo
     (server,) = [s for s in load(_POLLY_BUNDLE).mcp_servers if s.name == "pipeshub"]
     assert server.url == "https://pipeshub.example.com/mcp"
     assert server.headers == {"Authorization": "Bearer phpat_test"}
-    assert server.tools == ["pipeshub_search", "pipeshub_get_record_content"]
+    assert server.tools == [
+        "pipeshub_search",
+        "pipeshub_get_record_content",
+        "pipeshub_show_citations",
+    ]
