@@ -5,12 +5,9 @@
 // and `<div align="center">` wrappers all silently vanish from the file on
 // the first save after an edit. GitHub keeps raw HTML blocks verbatim.
 //
-// This node claims block-level `html` tokens at parse time, stores the raw
-// source in an attr, and serialises it back byte-for-byte. Rendering is
-// deliberately conservative — the raw HTML is never injected into the DOM
-// (a shared session could otherwise smuggle active content through a
-// workspace file). Instead the block shows only its visible text; blocks
-// without any (comments, bare wrapper tags) render as a zero-height placeholder.
+// This node claims block-level `html` tokens, stores the raw source in an attr,
+// and serialises it back byte-for-byte. It renders only the block's visible text:
+// injecting the raw HTML would let a shared session smuggle in active content.
 //
 // One deliberate exception: blocks containing `<img` are NOT claimed — they
 // fall through to the default HTML parsing so images keep rendering through
@@ -43,10 +40,10 @@ function visibleHtmlLines(raw: string): VisibleLine[] {
   let pending = "";
   let pendingIsSummary = false;
   let pendingIsPre = false;
-  const endLine = () => {
+  const endLine = (keepBlank = false) => {
     // Preformatted lines keep their indentation; other text collapses like HTML.
     const text = pendingIsPre ? pending.trimEnd() : pending.replace(/\s+/g, " ").trim();
-    if (text.trim()) lines.push({ text, summary: pendingIsSummary });
+    if (text.trim() || keepBlank) lines.push({ text, summary: pendingIsSummary });
     pending = "";
     pendingIsSummary = false;
     pendingIsPre = false;
@@ -54,7 +51,7 @@ function visibleHtmlLines(raw: string): VisibleLine[] {
   const visit = (node: ChildNode, inSummary: boolean, inPre: boolean) => {
     if (node instanceof Text) {
       (inPre ? node.data.split("\n") : [node.data]).forEach((part, index) => {
-        if (index > 0) endLine();
+        if (index > 0) endLine(true);
         pending += part;
         pendingIsSummary ||= inSummary;
         pendingIsPre ||= inPre;
@@ -111,7 +108,7 @@ export const HtmlPassthrough = Node.create({
       ...lines.map((line) =>
         line.summary
           ? ["div", { class: "md-html-passthrough-summary" }, `▸ ${line.text}`]
-          : ["div", {}, line.text],
+          : ["div", {}, line.text || ["br"]],
       ),
     ];
   },

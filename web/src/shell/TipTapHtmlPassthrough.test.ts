@@ -118,7 +118,11 @@ describe("HtmlPassthrough", () => {
       ["▸ Storage", "Each block is immutable."],
     ],
     ["text on the line after a <br>", "intro\n\n<br>\nblock", ["block"]],
-    ["preformatted lines", "<pre>first\n  second\n\nthird</pre>", ["first", "  second", "third"]],
+    [
+      "preformatted lines",
+      "<pre>\nfirst\n  second\n\nthird\n</pre>",
+      ["first", "  second", "", "third"],
+    ],
     [
       "text around content a browser hides",
       "<div>\n<noscript>Enable JavaScript.</noscript><title>Page</title><p hidden>Draft</p>Kept.\n</div>",
