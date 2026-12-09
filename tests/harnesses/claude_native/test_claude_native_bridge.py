@@ -19153,7 +19153,7 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
 @pytest.mark.parametrize(
     ("arguments", "expected"),
     [
-        ({}, 30.0),
+        ({}, 300.0),
         ({"command": "ls"}, 300.0),
         ({"timeout": 120}, 300.0),
         ({"timeout": 900}, 915.0),
