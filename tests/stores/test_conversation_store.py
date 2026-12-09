@@ -897,10 +897,13 @@ def test_list_latest_message_items_match_each_conversations_newest_messages(
             conversation_store.append(conversation.id, items)
     unknown_id = "5eca720dc2bc6cdc3a99028d7bd0f917"
 
-    result = conversation_store.list_latest_message_items_for_conversations(
-        [*conversation_ids, conversation_ids[7], unknown_id], per_conversation_limit=10
-    )
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [*conversation_ids, conversation_ids[7], unknown_id], per_conversation_limit=10
+        )
 
+    # 106 unique ids: one statement per 100 conversations, not one per child.
+    assert sum("conversation_items" in statement for statement in statements) == 2
     assert list(result) == [*conversation_ids, unknown_id]
     for conversation_id in conversation_ids:
         expected = conversation_store.list_items(
@@ -976,12 +979,16 @@ def test_list_latest_message_items_stays_under_the_d1_bind_limit(
     assert [statement.count("?") for statement in reads] == [100, 5]
     assert list(result) == conversation_ids
 
-    # The real D1 dialect renders one 20-conversation batch within its limit too.
+
+def test_latest_message_item_keys_fit_one_d1_statement() -> None:
+    """The real Cloudflare D1 dialect renders one 20-conversation batch within its
+    100 bound parameters."""
     pytest.importorskip("sqlalchemy_cloudflare_d1")
     d1_dialect = create_engine("cloudflare_d1://account:token@database").dialect
-    batch = select(_latest_message_item_keys(conversation_ids[:20], 10)).compile(
-        dialect=d1_dialect
-    )
+    conversation_ids = [uuid.uuid4().hex for _ in range(20)]
+
+    batch = select(_latest_message_item_keys(conversation_ids, 10)).compile(dialect=d1_dialect)
+
     assert len(batch.params) <= 100
 
 
