@@ -725,6 +725,9 @@ describe("data story template", () => {
     expect(byId("refresh").textContent).toBe("Checking…");
     byId("refresh").click();
     expect(requests).toEqual([]);
+    emitActions([], "loading");
+    expect(byId("refresh").textContent).toBe("Checking…");
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
 
     load({ ideas: IDEAS });
     await waitFor(() => expect(byId("ideas").hidden).toBe(false));
@@ -744,7 +747,13 @@ describe("data story template", () => {
     customText.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     expect(requests).toEqual([]);
 
-    emitActions([]);
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    expect(byId("refresh").textContent).toBe("Checking…");
+    emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+    load({ ideas: IDEAS });
     await waitFor(() => {
       expect(ideaButtons()).toHaveLength(2);
       expect(ideaButtons().every((button) => !button.disabled)).toBe(true);
@@ -765,7 +774,6 @@ describe("data story template", () => {
     ]);
 
     load({ story: STORY });
-    emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
     emitActions([{ id: "a1", action: "refresh_data", status: "done" }]);
     await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));

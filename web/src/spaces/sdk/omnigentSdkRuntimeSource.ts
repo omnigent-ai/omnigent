@@ -1194,9 +1194,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         emit();
         handle.refresh();
       },
-      afterStarting: function (done) {
+      afterStarting: function (done, alreadyPolling) {
         if (!active) { done(); return; }
         refreshWaiters.push(done);
+        if (alreadyPolling) return;
         snapshot = Object.assign({}, snapshot, { status: 'loading', error: null });
         emit();
         handle.refresh();
@@ -1219,7 +1220,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     watches.add(handle);
     emit();
     poll();
-    if (active && startingRefresh) holdStartingForWatch(actionWatch, startingRefresh);
+    if (active && startingRefresh) holdStartingForWatch(actionWatch, startingRefresh, true);
     return Object.freeze(handle);
   }
 
@@ -1625,9 +1626,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       publishAgentStarting(false);
     }
   }
-  function holdStartingForWatch(watch, batch) {
+  function holdStartingForWatch(watch, batch, alreadyPolling) {
     batch.remaining += 1;
-    watch.afterStarting(function () { batch.remaining -= 1; finishStartingRefresh(batch); });
+    watch.afterStarting(function () { batch.remaining -= 1; finishStartingRefresh(batch); }, alreadyPolling);
   }
   function setAgentStarting(starting) {
     var generation = ++startingGeneration;

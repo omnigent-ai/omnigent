@@ -1655,7 +1655,11 @@ describe("omnigent SDK runtime", () => {
       hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
       await vi.advanceTimersByTimeAsync(0);
       const firstRead = requestIdOf(hostPort, "agent.v1.progress");
-      const added = client.agent.watch("a1", () => undefined);
+      const beforeAdded = progressRequestsOn(hostPort).length;
+      const addedSnapshots: string[] = [];
+      const added = client.agent.watch("a1", (snapshot) => addedSnapshots.push(snapshot.status));
+      expect(progressRequestsOn(hostPort).slice(beforeAdded)).toHaveLength(1);
+      expect(addedSnapshots).toEqual(["loading"]);
       const addedRead = requestIdOf(hostPort, "agent.v1.progress");
       respond(hostPort, { id: firstRead, ok: true, result: { items: [] } });
       await vi.advanceTimersByTimeAsync(0);
@@ -1663,6 +1667,7 @@ describe("omnigent SDK runtime", () => {
       respond(hostPort, { id: addedRead, ok: true, result: { items: [RUNNING_ITEM] } });
       await vi.advanceTimersByTimeAsync(0);
       expect(client.agent.starting()).toBe(false);
+      expect(addedSnapshots).toEqual(["loading", "live"]);
       first.dispose();
       added.dispose();
     });

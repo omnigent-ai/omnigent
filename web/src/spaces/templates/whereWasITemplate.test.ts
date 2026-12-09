@@ -269,33 +269,46 @@ describe("where was I template", () => {
     expect(requests).toEqual([{ action: "scan", params: { window_days: 3 } }]);
   });
 
-  it("checks action progress before enabling actions after a remount", async () => {
-    const { emit, emitActions, ready } = startRadar({ noInitialActions: true });
-    await waitFor(() => expect(ready()).toBe(true));
-    emit("step_runs", [
-      { id: "ramp-10", version: "v1", value: { state: "done", outcome: "Finished" } },
-      { id: "review-fix", version: "v1", value: { state: "failed", outcome: "Unavailable" } },
-    ]);
-    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
-    await waitFor(() => expect(byId("content").hidden).toBe(false));
-    expect((byId("scan") as HTMLButtonElement).disabled).toBe(true);
-    expect(byId("scan").textContent).toBe("Checking…");
-    expect(document.getElementById("next-ramp-10")).toBeNull();
-    const failed = byId("next-review-fix").querySelector("button") as HTMLButtonElement;
-    expect(failed.getAttribute("data-run")).toBe("failed");
-    expect(failed.disabled).toBe(true);
-    expect((byId("next-check-p95").querySelector("button") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-    emitActions([], "stale");
-    await waitFor(() => expect((byId("scan") as HTMLButtonElement).disabled).toBe(false));
-    await waitFor(() =>
-      expect((byId("next-review-fix").querySelector("button") as HTMLButtonElement).disabled).toBe(
-        false,
-      ),
-    );
-    expect(document.getElementById("next-ramp-10")).toBeNull();
-  });
+  it.each(["running", "stale"])(
+    "checks action progress before enabling actions after a remount (%s)",
+    async (status) => {
+      const { emit, emitActions, ready } = startRadar({ noInitialActions: true });
+      await waitFor(() => expect(ready()).toBe(true));
+      emit("step_runs", [
+        { id: "ramp-10", version: "v1", value: { state: "done", outcome: "Finished" } },
+        { id: "review-fix", version: "v1", value: { state: "failed", outcome: "Unavailable" } },
+      ]);
+      emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+      await waitFor(() => expect(byId("content").hidden).toBe(false));
+      expect((byId("scan") as HTMLButtonElement).disabled).toBe(true);
+      expect(byId("scan").textContent).toBe("Checking…");
+      expect(document.getElementById("next-ramp-10")).toBeNull();
+      const failed = byId("next-review-fix").querySelector("button") as HTMLButtonElement;
+      expect(failed.getAttribute("data-run")).toBe("failed");
+      expect(failed.disabled).toBe(true);
+      expect((byId("next-check-p95").querySelector("button") as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      emitActions([], "loading");
+      expect(byId("scan").textContent).toBe("Checking…");
+      expect((byId("scan") as HTMLButtonElement).disabled).toBe(true);
+      if (status === "running") {
+        emitActions([{ id: "a1", action: "scan", status: "running" }]);
+        await waitFor(() => expect(byId("scan").textContent).toBe("Scanning…"));
+        expect((byId("scan") as HTMLButtonElement).disabled).toBe(true);
+        emitActions([{ id: "a1", action: "scan", status: "done" }]);
+      } else {
+        emitActions([], "stale");
+      }
+      await waitFor(() => expect((byId("scan") as HTMLButtonElement).disabled).toBe(false));
+      await waitFor(() =>
+        expect(
+          (byId("next-review-fix").querySelector("button") as HTMLButtonElement).disabled,
+        ).toBe(false),
+      );
+      expect(document.getElementById("next-ramp-10")).toBeNull();
+    },
+  );
 
   it("shows the scan's own range in the window select, up to 30 days", async () => {
     const { emit, ready } = startRadar();
