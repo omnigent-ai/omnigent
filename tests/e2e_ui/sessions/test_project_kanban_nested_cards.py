@@ -86,9 +86,9 @@ def project_family(live_server: str) -> Iterator[_ProjectFamily]:
             json={"title": family.head_title, "project_id": project_id},
             timeout=10.0,
         ).raise_for_status()
-        agent_id = httpx.get(f"{live_server}/v1/sessions/{head_id}", timeout=10.0).json()[
-            "agent_id"
-        ]
+        head = httpx.get(f"{live_server}/v1/sessions/{head_id}", timeout=10.0)
+        head.raise_for_status()
+        agent_id = head.json()["agent_id"]
         for title in (family.idle_title, family.running_title, family.failed_title):
             nested = httpx.post(
                 f"{live_server}/v1/sessions",

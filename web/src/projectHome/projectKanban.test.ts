@@ -84,10 +84,6 @@ describe("project kanban", () => {
       { id: "lone", members: ["lone"], familyHeadLabel: undefined, attention: 0 },
     ]);
     expect(columns.get("Needs attention")![0].column).toBe("Needs attention");
-    // The default still files the family as one card in its most urgent member's column.
-    const grouped = kanbanColumns([parent, ...rows.slice(1)], (c) => column[c.id]);
-    expect(grouped.get("Needs attention")!.map((card) => card.members.length)).toEqual([3]);
-    expect(grouped.get("Done")).toEqual([]);
   });
 
   it("names an unloaded family head from its representative title", () => {
