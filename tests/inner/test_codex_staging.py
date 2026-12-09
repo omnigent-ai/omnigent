@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,11 +16,14 @@ import pytest
 
 from omnigent.inner import codex_staging
 from omnigent.inner.codex_staging import (
+    CODEX_HOME_PREFIX,
     CODEX_SKILLS_PREFIX,
     _staging_root_path,
     codex_home_staging_root,
     link_codex_skills_dir,
     prepare_codex_skills_dir,
+    reap_orphaned_codex_homes,
+    write_codex_home_owner,
 )
 
 
@@ -230,3 +236,134 @@ def test_skills_refresh_rejects_junction_root(tmp_path: Path) -> None:
         prepare_codex_skills_dir(root)
 
     assert marker.read_text() == "keep"
+
+
+def _make_home(root: Path, name: str) -> Path:
+    home = root / f"{CODEX_HOME_PREFIX}{name}"
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text("x")
+    return home
+
+
+def _marker(home: Path) -> Path:
+    return home.with_name(home.name + ".owner")
+
+
+def _age_tree(path: Path, *, days: int) -> None:
+    when = time.time() - days * 24 * 60 * 60
+    for current, dirnames, filenames in os.walk(path):
+        for name in [*dirnames, *filenames]:
+            os.utime(Path(current) / name, (when, when))
+    os.utime(path, (when, when))
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="SIGKILL is POSIX-only")
+def test_hard_killed_owner_home_is_reaped(tmp_path: Path) -> None:
+    script = (
+        "import tempfile, time\n"
+        "from pathlib import Path\n"
+        "from omnigent.inner.codex_staging import CODEX_HOME_PREFIX, codex_home_staging_root\n"
+        "from omnigent.inner.codex_staging import write_codex_home_owner\n"
+        "home = Path(tempfile.mkdtemp(prefix=CODEX_HOME_PREFIX, dir=codex_home_staging_root()))\n"
+        "write_codex_home_owner(home)\n"
+        "print(home, flush=True)\n"
+        "time.sleep(600)\n"
+    )
+    env = {**os.environ, "TMPDIR": str(tmp_path)}
+    proc = subprocess.Popen([sys.executable, "-c", script], env=env, stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout is not None
+        home = Path(proc.stdout.readline().decode().strip())
+        assert home.name.startswith(CODEX_HOME_PREFIX)
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        assert home.is_dir()  # nothing in the killed process removed it
+
+        assert reap_orphaned_codex_homes(home.parent) == 1
+        assert not home.exists()
+        assert not _marker(home).exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+
+
+def test_live_owner_home_is_kept_however_old(tmp_path: Path) -> None:
+    home = _make_home(tmp_path, "live")
+    write_codex_home_owner(home)
+    _age_tree(home, days=30)
+
+    assert reap_orphaned_codex_homes(tmp_path) == 0
+    assert home.is_dir()
+
+
+def test_reused_pid_reads_as_a_dead_owner(tmp_path: Path) -> None:
+    home = _make_home(tmp_path, "reused")
+    _marker(home).write_text(f"{os.getpid()} 12345.0")
+
+    assert reap_orphaned_codex_homes(tmp_path) == 1
+    assert not home.exists()
+
+
+def test_unmarked_home_is_removed_only_after_retention(tmp_path: Path) -> None:
+    fresh = _make_home(tmp_path, "fresh")
+    old = _make_home(tmp_path, "old")
+    _marker(old).write_text("nonsense")
+    _age_tree(old, days=8)
+    mixed = _make_home(tmp_path, "mixed")
+    _age_tree(mixed, days=8)
+    (mixed / "recent.txt").write_text("x")  # one recent file keeps the whole home
+    os.utime(mixed, (time.time() - 8 * 86400,) * 2)
+
+    assert reap_orphaned_codex_homes(tmp_path) == 1
+    assert fresh.is_dir()
+    assert mixed.is_dir()
+    assert not old.exists()
+    assert not _marker(old).exists()
+
+
+def test_stale_marker_without_home_is_removed(tmp_path: Path) -> None:
+    marker = tmp_path / f"{CODEX_HOME_PREFIX}gone.owner"
+    marker.write_text(f"{os.getpid()} 12345.0")
+
+    assert reap_orphaned_codex_homes(tmp_path) == 0
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX directory symlinks")
+def test_reap_never_follows_or_removes_links(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    home = _make_home(root, "dead")
+    _marker(home).write_text(f"{os.getpid()} 12345.0")
+    (home / "skills").symlink_to(outside, target_is_directory=True)
+    link = root / f"{CODEX_HOME_PREFIX}link"
+    link.symlink_to(outside, target_is_directory=True)
+    other = root / "other-dir"
+    other.mkdir()
+    alias = tmp_path / "root-alias"
+    alias.symlink_to(root, target_is_directory=True)
+
+    assert reap_orphaned_codex_homes(alias) == 0
+    assert home.is_dir()
+    assert reap_orphaned_codex_homes(root) == 1
+    assert not home.exists()
+    assert link.is_symlink()
+    assert other.is_dir()
+    assert (outside / "keep.txt").read_text() == "keep"
+
+
+def test_owner_marker_refuses_an_existing_name(tmp_path: Path) -> None:
+    home = _make_home(tmp_path, "planted")
+    _marker(home).write_text("planted")
+
+    with pytest.raises(FileExistsError):
+        write_codex_home_owner(home)
+    assert _marker(home).read_text() == "planted"
+
+    fresh = _make_home(tmp_path, "fresh")
+    write_codex_home_owner(fresh)
+    assert _marker(fresh).read_text().split()[0] == str(os.getpid())
