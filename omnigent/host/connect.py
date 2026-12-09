@@ -901,9 +901,11 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_CLAUDE_PATH",
         "OMNIGENT_CODEX_PATH",
         "OMNIGENT_PI_PATH",
+        "OMNIGENT_OMP_PATH",
         # Credential-env denylists must survive both daemon and runner hops.
         # This carries variable names only; their values still follow normal forwarding.
         "OMNIGENT_PI_ENV_UNSET",
+        "OMNIGENT_OMP_ENV_UNSET",
         "OMNIGENT_ACP_ENV_UNSET",
         # Keep host and spawned-runner routing decisions aligned when the
         # host-slice-key kill switch is explicitly disabled.
@@ -4106,6 +4108,7 @@ class HostProcess:
             ANTHROPIC_FAMILY: ANTHROPIC_FAMILY,
             OPENAI_FAMILY: OPENAI_FAMILY,
             "pi": ANTHROPIC_FAMILY,
+            "omp": ANTHROPIC_FAMILY,
         }.get(install_key or "")
         if family is None:
             return HostStoreSecretResultFrame(
@@ -4722,6 +4725,24 @@ class HostProcess:
                 request_id=frame.request_id,
                 status="ok",
                 models=with_source(pi_models),
+            )
+
+        if harness == "omp-native":
+            try:
+                from omnigent.harnesses.omp_native.credentials import omp_native_model_options
+
+                omp_models = await asyncio.to_thread(omp_native_model_options)
+            except Exception:
+                _logger.warning("OMP model catalog unavailable", exc_info=True)
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error="failed to resolve OMP model options",
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                models=with_source(omp_models),
             )
 
         if harness == "devin-native":

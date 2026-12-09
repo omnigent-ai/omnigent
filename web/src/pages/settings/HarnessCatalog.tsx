@@ -19,7 +19,9 @@ import {
   INVENTORY_COUNT_SEPARATOR,
   INVENTORY_KIND_LABELS,
   type InventoryPageHarnessId,
+  type PluginPageHarnessId,
   type McpServerListEntry,
+  hasPluginPage,
   isSkillPageHarness,
   MCP_SERVER_LIST_ENTRIES,
   SKILL_PAGE_FAMILIES,
@@ -115,9 +117,8 @@ export function BackButton({
 }
 
 /**
- * MCP servers / Skills / Plugins tabs of a harness, listed from the host, plus a
- * Settings tab showing `settings`. Opening a plugin replaces the page (header
- * included) with its skills and MCP servers; Back returns to the Plugins tab.
+ * MCP servers, Skills and (where supported) Plugins from the host, plus a Settings tab.
+ * Opening a plugin replaces the page with its skills and MCP servers; Back returns to Plugins.
  */
 export function HarnessCatalog({
   header,
@@ -150,7 +151,7 @@ export function HarnessCatalog({
   // A later navigation to a row on one of the tabs, such as a search result picked while this
   // page is open, shows that tab; clicking a tab doesn't navigate, so it's left alone.
   const handledNavigation = useRef(location.key);
-  const pageOpen = selectedSkill !== null ? entries.skill?.id : open ? entries.plugin.id : null;
+  const pageOpen = selectedSkill !== null ? entries.skill?.id : open ? entries.plugin?.id : null;
   useEffect(() => {
     if (location.key === handledNavigation.current) return;
     handledNavigation.current = location.key;
@@ -229,7 +230,7 @@ export function HarnessCatalog({
         }}
       />
     );
-  if (open)
+  if (open && entries.plugin && hasPluginPage(entries.harness))
     return (
       <PluginPage
         host={host}
@@ -244,6 +245,7 @@ export function HarnessCatalog({
       />
     );
 
+  const tabKinds = hasPluginPage(entries.harness) ? KINDS : KINDS.filter((k) => k.id !== "plugins");
   const ownList = (kind: CatalogKind, count: number, list: ReactNode) => {
     const noun = KINDS.find((k) => k.id === kind)?.noun;
     if (loading) return <Notice>Loading {noun}…</Notice>;
@@ -278,7 +280,7 @@ export function HarnessCatalog({
           className="w-full justify-start border-b border-border px-0"
           {...settingsControlProps(HARNESS_DETAIL_ENTRIES.entry(entries.harness), "tab")}
         >
-          {KINDS.map((k) => (
+          {tabKinds.map((k) => (
             <TabsTrigger
               key={k.id}
               value={k.id}
@@ -324,33 +326,35 @@ export function HarnessCatalog({
             </SettingsDataRegion>,
           )}
         </TabsContent>
-        <TabsContent value="plugins">
-          {ownList(
-            "plugins",
-            own.plugins.length,
-            <SettingsDataRegion
-              entry={HARNESS_DETAIL_ENTRIES.entry(entries.harness)}
-              region="plugins"
-            >
-              <ul className="flex flex-col gap-2">
-                {own.plugins.map((plugin) => {
-                  const mcps = pluginMcps(plugin);
-                  return (
-                    <CatalogRow
-                      key={plugin.id}
-                      icon={<PlugIcon className="size-4 text-muted-foreground" />}
-                      name={plugin.name}
-                      detail={[pluginDetail(plugin, mcps.length), plugin.description]
-                        .filter(Boolean)
-                        .join(" · ")}
-                      onOpen={() => setOpen(plugin)}
-                    />
-                  );
-                })}
-              </ul>
-            </SettingsDataRegion>,
-          )}
-        </TabsContent>
+        {hasPluginPage(entries.harness) && (
+          <TabsContent value="plugins">
+            {ownList(
+              "plugins",
+              own.plugins.length,
+              <SettingsDataRegion
+                entry={HARNESS_DETAIL_ENTRIES.entry(entries.harness)}
+                region="plugins"
+              >
+                <ul className="flex flex-col gap-2">
+                  {own.plugins.map((plugin) => {
+                    const mcps = pluginMcps(plugin);
+                    return (
+                      <CatalogRow
+                        key={plugin.id}
+                        icon={<PlugIcon className="size-4 text-muted-foreground" />}
+                        name={plugin.name}
+                        detail={[pluginDetail(plugin, mcps.length), plugin.description]
+                          .filter(Boolean)
+                          .join(" · ")}
+                        onOpen={() => setOpen(plugin)}
+                      />
+                    );
+                  })}
+                </ul>
+              </SettingsDataRegion>,
+            )}
+          </TabsContent>
+        )}
       </Tabs>
     </>
   );
@@ -459,7 +463,7 @@ function PluginPage({
 }: {
   host: Host;
   entry: HarnessPluginEntry;
-  harness: InventoryPageHarnessId;
+  harness: PluginPageHarnessId;
   plugin: InventoryPlugin;
   mcps: InventoryMcpServer[];
   onBack: () => void;
