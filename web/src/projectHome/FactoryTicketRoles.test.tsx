@@ -30,7 +30,7 @@ class CardSocket {
   static instances: CardSocket[] = [];
   readyState = 0;
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
   onerror: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   sent: { session_ids: string[] }[] = [];
@@ -44,9 +44,10 @@ class CardSocket {
     this.readyState = CardSocket.OPEN;
     this.onopen?.();
   }
-  close() {
+  close(code = 1000, reason = "") {
     this.readyState = 3;
-    this.onclose?.();
+    // A browser's socket always closes with an event, which the transport reads.
+    this.onclose?.({ code, reason } as CloseEvent);
   }
   emit(frame: unknown) {
     this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
