@@ -2,6 +2,8 @@
 // row labels, which rollbacks and lagging reads can leave stale.
 
 import { useSyncExternalStore } from "react";
+import { isExplicitlyUnread } from "@/hooks/useUnseenConversations";
+import { isHeldForBackgroundWork } from "@/lib/backgroundWorkNotifications";
 import { sessionBelongsToProject } from "@/shell/sidebarNav";
 
 /**
@@ -31,6 +33,8 @@ interface LabeledRow {
   labels?: Record<string, string> | null;
   project_id?: string | null;
   owner?: string | null;
+  background_work_running?: boolean;
+  status?: string;
 }
 
 interface MutedProject {
@@ -145,9 +149,11 @@ export function isConversationMuted(row: LabeledRow): boolean {
   return isSessionMuted(row) || isInMutedProject(row);
 }
 
-/** Whether unseen output surfaces as unread for this viewer; a muted session shows none. */
+/** Whether unseen output shows as unread: never for a muted session, and for one held
+ * for background work only once the viewer marks it unread or the work ends. */
 export function showsUnreadFor(row: LabeledRow, unseen: boolean): boolean {
-  return unseen && !isConversationMuted(row);
+  if (!unseen || isConversationMuted(row)) return false;
+  return !isHeldForBackgroundWork(row) || isExplicitlyUnread(row.id);
 }
 
 /** Whether the viewer may flag the session unread; a muted session can't be. */

@@ -35,15 +35,23 @@ class _InputBox:
     :param mode: ``"bash"`` for shell mode, ``"prompt"`` for chat input.
     :param draft: Text in the box.
     :param cursor: Cursor offset; ``None`` places it at the end.
+    :param box_rows: Optional height cap, showing a hidden-row label above the draft's end.
     """
 
     def __init__(
-        self, mode: str, draft: str, *, cursor: int | None = None, swallowed_enters: int = 0
+        self,
+        mode: str,
+        draft: str,
+        *,
+        cursor: int | None = None,
+        swallowed_enters: int = 0,
+        box_rows: int | None = None,
     ) -> None:
         self.mode = mode
         self.draft = draft
         self.cursor = len(draft) if cursor is None else cursor
         self.swallowed_enters = swallowed_enters
+        self.box_rows = box_rows
         self.submitted: list[tuple[str, str]] = []
 
     def paste(self, content: str) -> None:
@@ -58,7 +66,11 @@ class _InputBox:
         footer = "  ! for shell mode" if self.mode == "bash" else "  ? for shortcuts"
         first, *rest = self.draft.split("\n")
         rows = [f"{glyph} {first}", *(f"  {row}" for row in rest)]
-        return "\n".join([_RULE, *rows, _RULE, footer]) + "\n"
+        opening = _RULE
+        if self.box_rows is not None and len(rows) > self.box_rows:
+            opening = f"─── ↑ {len(rows) - self.box_rows} more {'─' * 16}"
+            rows = rows[-self.box_rows :]
+        return "\n".join([opening, *rows, _RULE, footer]) + "\n"
 
     def key(self, key: str) -> None:
         if key in (_CTRL_U, "C-u"):

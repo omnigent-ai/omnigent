@@ -39,6 +39,7 @@ const { createConnectionLoading } = require("./connection_loading");
 const { createAboutWindow, resolveAppIconDataUrl } = require("./about_window");
 const { registerFileReveal } = require("./fileReveal");
 const { registerFolderChooser } = require("./folderChooser");
+const { registerTerminalLocalPaths } = require("./terminalLocalPaths");
 const { readFindSeed } = require("./findSeed");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -46,6 +47,11 @@ const { pathToFileURL } = require("node:url");
 const { omnigentBuild } = require("../package.json");
 const { execFile } = require("node:child_process");
 const { registerLocalhostCors } = require("./localhost_cors");
+const {
+  createCustomRequestHeadersHook,
+  savedCustomRequestHeaders,
+} = require("./custom_request_headers");
+const { createCustomRequestHeadersWindow } = require("./custom_request_headers_window");
 const { isLoopbackPreviewUrl } = require("./browserUrlPolicy");
 const {
   registerBrowserPermissions,
@@ -60,6 +66,7 @@ const {
   normalizeSavedServerUrl,
   fetchServerManifest,
   isDatabricksManagedServerUrl,
+  isDatabricksOAuthServerUrl,
   isLoopbackServerUrl,
   databricksWorkspaceUiUrl,
   PRE_MANIFEST_BASELINE,
@@ -68,6 +75,11 @@ const {
 } = require("./url");
 const { parseOmnigentDeepLink, chooseDeepLinkStrategy, acceptCliDeepLink } = require("./deepLink");
 const { startDesktopOpenServer } = require("./desktopOpenServer");
+const {
+  createDatabricksHostIdentities,
+  connectedWorkspacesBehind,
+  pageWorkspaceId,
+} = require("./databricksFrontDoor");
 const {
   parseServerLabels,
   serverLabel,
@@ -82,13 +94,23 @@ const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
+const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
-const { isTrustedRemoteContext, readTrustedRemoteHosts } = require("./trustedRemoteHosts");
+const {
+  addTrustedRemoteHost,
+  isTrustedRemoteContext,
+  readTrustedRemoteHosts,
+  removeTrustedRemoteHost,
+  serializeTrustedRemoteHosts,
+  normalizeTrustedHostId,
+} = require("./trustedRemoteHosts");
+const { createTrustedRemoteHostRequests } = require("./trustedRemoteHostRequests");
 const { normalizedServerTarget } = require("./hostStatusIdentity");
 const { arcaTarget, createArcaIdentityStore, isArcaAgentContext } = require("./arcaIdentity");
 const {
   createHostThisMachineChecker,
+  isHostThisMachine: isHostThisMachineNow,
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,
   TRUSTED_REMOTE_PREVIEW_PROTOCOL,
@@ -159,7 +181,9 @@ const {
   serverPageOf,
 } = require("./floating_composer_support");
 const {
+  menuStateChanged,
   registerDesktopCommandStateReset,
+  registerPickListMenuYield,
   sanitizeDesktopCommandState,
 } = require("./desktopCommands");
 const {
@@ -186,6 +210,9 @@ const SETUP_PAGE = path.join(__dirname, "..", "setup", "index.html");
 
 /** Shell-owned About page opened from the application menu. */
 const ABOUT_PAGE = path.join(__dirname, "..", "about", "index.html");
+
+/** Shell-owned editor for the Debug menu's custom request headers. */
+const CUSTOM_REQUEST_HEADERS_PAGE = path.join(__dirname, "..", "custom-headers", "index.html");
 
 /** The setup page's file:// URL, for verifying IPC sender frames. */
 const SETUP_PAGE_URL = pathToFileURL(SETUP_PAGE);
@@ -367,6 +394,14 @@ function developerModeEnabled() {
   });
 }
 
+/**
+ * @param {number} count Active custom request headers.
+ * @returns {string}
+ */
+function customRequestHeadersMenuLabel(count) {
+  return count > 0 ? `Custom Request Headers (${count} active)…` : "Custom Request Headers…";
+}
+
 /** Read the current managed server list from macOS without persisting it. */
 function managedServerUrls() {
   return getManagedServerUrls({ platform: process.platform, getUserDefault });
@@ -435,6 +470,47 @@ async function approveSshPreviewHost(win, serverUrl, destination, needsVerificat
   return win.isDestroyed() || windows.get(win)?.serverUrl !== serverUrl ? null : response === 1;
 }
 
+/** Persisted trusted remote hosts, reread on each check so hand edits apply. */
+const trustedRemoteHostRequests = createTrustedRemoteHostRequests({
+  isTrusted: (serverUrl, hostId) => {
+    try {
+      return isTrustedRemoteContext(
+        readTrustedRemoteHosts(loadSettings({ strict: true }).trusted_remote_hosts),
+        { serverTarget: serverUrl, sourceHostId: hostId },
+        serverUrl,
+      );
+    } catch {
+      return false;
+    }
+  },
+  add: (serverUrl, hostId) => {
+    const settings = loadSettings({ strict: true });
+    const result = addTrustedRemoteHost(settings.trusted_remote_hosts, serverUrl, hostId);
+    if (result.added) {
+      settings.trusted_remote_hosts = result.entries;
+      saveSettings(settings);
+    }
+    return result.added;
+  },
+});
+
+/** Ask in the shell before persisting localhost access for a remote host. */
+async function approveTrustedRemoteHost(win, serverUrl, hostId) {
+  if (!win || win.isDestroyed()) return null;
+  const { response } = await dialog.showMessageBox(win, {
+    type: "question",
+    buttons: ["Not now", "Trust this host"],
+    defaultId: 0,
+    cancelId: 0,
+    message: `Let sessions on "${new URL(serverUrl).host}" open localhost pages?`,
+    detail:
+      `Server: ${serverUrl}\nHost ID: ${hostId}\n\n` +
+      "Sessions there, and their agents, could then open localhost, 127.0.0.1 and *.localhost pages in the Browser pane. Those are this computer's own ports, including any you forward from that host. Trust stays in place until you remove it in Settings, and the host's port must already be forwarded to this computer.\n\n" +
+      "Only trust hosts you recognize with access to this computer's local services.",
+  });
+  return win.isDestroyed() ? null : response === 1;
+}
+
 /**
  * Ask, in a dialog the page can't draw over, before SSH runs with a destination
  * the page suggested. Null when there is no window to ask in.
@@ -468,8 +544,28 @@ function startArcaHostConnect(serverUrl, deps) {
 const arcaConnectFlow = createArcaConnectFlow({
   BrowserWindow,
   ipcMain,
+  screen,
   pagePath: path.join(__dirname, "..", "arca-connect", "index.html"),
   preloadPath: path.join(__dirname, "arca_connect_preload.js"),
+  readAppearance: (parent) =>
+    parent?.webContents.executeJavaScript(`(() => {
+    const scope = document.querySelector(".omnigent-app");
+    const root = scope?.firstElementChild ?? document.documentElement;
+    const styles = getComputedStyle(root);
+    const dark = Boolean(root.closest(".dark"));
+    const properties = [
+      "--background", "--card-solid", "--popover", "--popover-foreground", "--muted", "--muted-foreground",
+      "--foreground-tertiary", "--secondary", "--border", "--menu-surface-border",
+      "--primary-cta", "--primary-cta-foreground", "--ring", "--brand-accent", "--success",
+      "--text-ui", "--text-sm", "--ui-font-family"
+    ];
+    const tokens = Object.fromEntries(properties.map((name) => [name, styles.getPropertyValue(name).trim()]));
+    tokens["--popover"] = dark
+      ? styles.getPropertyValue("--menu-surface-bg").trim() || tokens["--popover"]
+      : "#fff";
+    tokens["--danger"] = styles.getPropertyValue("--destructive").trim();
+    return { tokens, colorScheme: dark ? "dark" : "light" };
+  })()`),
   startConnect: (serverUrl, onOutput) => startArcaHostConnect(serverUrl, { onOutput }),
   startLogin: (serverUrl) => arca.startArcaLogin(serverUrl),
   loginCommandLine: (serverUrl) => {
@@ -991,14 +1087,54 @@ function popupResponseHeadersHook(details) {
 }
 
 /**
+ * The saved custom request headers (null until first read): the request hook
+ * asks on every request. Saving from the editor clears it.
+ *
+ * @type {{ name: string, value: string }[] | null}
+ */
+let cachedCustomRequestHeaders = null;
+
+/**
+ * The custom request headers in effect: the saved list while the Debug menu
+ * is enabled, else none (a build without the menu could not clear them).
+ *
+ * @returns {{ name: string, value: string }[]}
+ */
+function activeCustomRequestHeaders() {
+  cachedCustomRequestHeaders ??= savedCustomRequestHeaders(loadSettings().custom_request_headers);
+  if (cachedCustomRequestHeaders.length === 0) return cachedCustomRequestHeaders;
+  // Asked every time, not cached: the Debug menu can be turned off while running.
+  return developerModeEnabled() ? cachedCustomRequestHeaders : [];
+}
+
+/**
+ * First-look request hook (composed into localhost_cors's single
+ * onBeforeSendHeaders registration): add the developer's custom request
+ * headers to requests bound for a server some window is connected to.
+ */
+const customRequestHeadersHook = createCustomRequestHeadersHook({
+  getHeaders: activeCustomRequestHeaders,
+  isServerOrigin: isPinnedServerUrl,
+});
+
+/**
  * Allow pages on trusted origins to call localhost services (auth helpers,
  * local runners) by injecting CORS/preflight headers on localhost responses
  * — see localhost_cors.js for the mechanism and isLocalhostTrustedOrigin
- * for the trust scope. The OAuth-popup COOP strip composes in here because
- * Electron allows one onHeadersReceived listener per session.
+ * for the trust scope. The OAuth-popup COOP strip and the custom request
+ * headers compose in here because Electron allows one listener per webRequest
+ * event per session.
  */
 function registerLocalhostAccess() {
-  registerLocalhostCors(session.defaultSession, isLocalhostTrustedOrigin, popupResponseHeadersHook);
+  registerLocalhostCors(
+    session.defaultSession,
+    isLocalhostTrustedOrigin,
+    popupResponseHeadersHook,
+    // The hook widens the request listener from localhost to every request, so
+    // only a build with the Debug menu pays for it. Developer mode is read at
+    // launch, like the menu itself.
+    developerModeEnabled() ? customRequestHeadersHook : undefined,
+  );
 }
 
 // Per-window timestamp of the last expired-session reload, so a host whose SSO
@@ -1444,16 +1580,16 @@ function registerSessionExpiryAccess() {
  * name AND icon are read from the generic prebuilt Electron.app bundle, so they
  * show "Electron" + the atom logo; the correct name/icon only land in a
  * packaged build (electron-builder reads productName + icon.icns). We can't
- * change the dock NAME in dev, but `app.dock.setIcon` lets us at least show the
- * real icon. No-op off macOS / if the image fails to load.
+ * change the dock NAME in dev, but `app.dock.setIcon` lets us at least show an
+ * icon. Dev builds, packaged or not, show the amber dev icon so they stand
+ * apart from an installed Omnigent. No-op off macOS / if the image fails to load.
  */
 function applyDockIcon() {
   if (process.platform !== "darwin" || !app.dock) return;
-  // Packaged builds get the bundle icon (Assets.car / icon.icns), which has
-  // the standard margins and dynamic-icon support; overriding it with the
-  // full-bleed PNG would render oversized in the Dock.
-  if (app.isPackaged) return;
-  const img = nativeImage.createFromPath(ICON_PNG);
+  // Release builds keep the bundle icon (Assets.car / icon.icns), which has
+  // dynamic-icon support.
+  if (!isDevBuild) return;
+  const img = nativeImage.createFromPath(path.join(__dirname, "..", "icons", "dev", "icon.png"));
   if (!img.isEmpty()) app.dock.setIcon(img);
 }
 
@@ -1923,6 +2059,7 @@ let appQuitting = false;
 /** The floating panels' controller, built on first use. */
 function floatingComposer() {
   floatingComposerController ??= createFloatingComposerController({
+    getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
     createPanel: (serverUrl) => {
       const panel = createWindow(undefined, {
         role: "panel",
@@ -1957,6 +2094,7 @@ function floatingComposer() {
     present: (panel, show) =>
       fadeInFloatingComposer(panel, show, {
         reduceMotion: systemPreferences.getAnimationSettings?.().prefersReducedMotion === true,
+        focused: () => BrowserWindow.getFocusedWindow() === panel,
       }),
   });
   return floatingComposerController;
@@ -2091,6 +2229,26 @@ const aboutWindow = createAboutWindow({
   preloadPath: path.join(__dirname, "about_preload.js"),
 });
 
+/** Shell-owned editor for the Debug menu's custom request headers. */
+const customRequestHeadersWindow = createCustomRequestHeadersWindow({
+  BrowserWindow,
+  ipcMain,
+  nativeTheme,
+  getHeaders: () => savedCustomRequestHeaders(loadSettings().custom_request_headers),
+  saveHeaders: (headers) => {
+    // Strict: an unreadable settings file fails the save instead of being overwritten.
+    const settings = loadSettings({ strict: true });
+    if (headers.length > 0) settings.custom_request_headers = headers;
+    else delete settings.custom_request_headers;
+    saveSettings(settings);
+    cachedCustomRequestHeaders = null;
+    buildMenu();
+  },
+  isEnabled: developerModeEnabled,
+  editorPage: CUSTOM_REQUEST_HEADERS_PAGE,
+  preloadPath: path.join(__dirname, "custom_request_headers_preload.js"),
+});
+
 const connectionLoading = createConnectionLoading({ BrowserWindow });
 
 /**
@@ -2157,10 +2315,15 @@ function settingsPath() {
   return path.join(app.getPath("userData"), "settings.json");
 }
 
-function loadSettings() {
+function loadSettings({ strict = false } = {}) {
   try {
-    return JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
-  } catch {
+    const settings = JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
+    if (strict && (!settings || typeof settings !== "object" || Array.isArray(settings))) {
+      throw new Error("Desktop settings must be a JSON object.");
+    }
+    return settings;
+  } catch (error) {
+    if (strict && error.code !== "ENOENT") throw error;
     // Missing/corrupt file → empty settings (first launch).
     return {};
   }
@@ -3032,7 +3195,9 @@ function createWindow(targetUrl, opts = {}) {
     height: savedBounds?.height ?? defaultSize.height,
     // Without saved coordinates Electron centers the window.
     ...(savedBounds ? { x: savedBounds.x, y: savedBounds.y } : {}),
-    minWidth: 720,
+    // Narrow enough to tile beside other windows; the docked sidebar (at most half the window)
+    // still leaves the chat room for its composer.
+    minWidth: 480,
     // Tall enough that the bundled setup page (logo, Start-locally, divider,
     // URL field, Connect, and a few recents) fits without overflowing.
     minHeight: 600,
@@ -3266,6 +3431,10 @@ function createWindow(targetUrl, opts = {}) {
     state.desktopCommands = null;
     if (BrowserWindow.getFocusedWindow() === win) buildMenu();
   });
+  registerPickListMenuYield(
+    win.webContents,
+    () => windows.get(win)?.desktopCommands?.pickListFocused === true,
+  );
   // macOS trackpad swipes step back and forward, like a browser.
   win.on("swipe", (_event, direction) => {
     if (direction === "left") goInHistory(win, "go-back");
@@ -4076,6 +4245,13 @@ function shouldPlayNotificationSound(key) {
   return true;
 }
 
+// Electron never emits `click` for a garbage-collected Notification, so the
+// notify handler keeps each one alive until it is clicked or fails to show. The
+// cap bounds the ones dismissed without a click, whose `close` isn't reliable.
+const MAX_RETAINED_NOTIFICATIONS = 100;
+/** @type {Set<Electron.Notification>} */
+const retainedNotifications = new Set();
+
 /**
  * Forget the saved server URL and return the focused window to the bundled
  * setup page so the user can enter a new one. For an ephemeral (debug
@@ -4285,7 +4461,14 @@ function buildMenu() {
         id: "find",
         label: "Find…",
         accelerator: "CmdOrCtrl+F",
-        click: () => {
+        click: async () => {
+          // A find in the page (the composer's, a terminal's, a review's) wins when it claims the
+          // key, in the main window or a panel.
+          const focused = BrowserWindow.getFocusedWindow();
+          const pageClaimed = focused
+            ? await focused.webContents.executeJavaScript(pageFindScript(isMac)).catch(() => false)
+            : false;
+          if (routeFindShortcut(pageClaimed) === "page") return;
           const target = findTargetForShortcut();
           if (target) openFindBar(target);
         },
@@ -4446,6 +4629,11 @@ function buildMenu() {
             click: () => void changeCachedOAuthToken("refresh"),
           },
         ],
+      },
+      {
+        id: "custom_request_headers",
+        label: customRequestHeadersMenuLabel(activeCustomRequestHeaders().length),
+        click: () => customRequestHeadersWindow.open(activeWindow()),
       },
     ];
 
@@ -4796,6 +4984,9 @@ function createBrowserRegistryForWindow(win) {
       }
     },
     isHostFocused: () => !win.isDestroyed() && win.isFocused(),
+    focusHost: () => {
+      if (!win.isDestroyed()) win.webContents.focus();
+    },
     // Renderer measures in CSS px; convert to window DIPs using the host
     // webContents zoom factor (Cmd+/Cmd- changes this out from under us).
     getHostZoomFactor: () => {
@@ -4811,12 +5002,24 @@ function createBrowserRegistryForWindow(win) {
       Menu.buildFromTemplate(items).popup({ window: win });
     },
   });
+  // A reloaded or replaced renderer asks again for the page keys it handles; an older
+  // bundle never asks, so pages keep them.
   win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {
       registry.setRecentSessionSwitchSupported(false);
+      registry.holdForwardedChords();
       registry.setOpenTabSupported(false);
     }
   });
+  // A new document, or an error page, asks for its own keys. A navigation that stopped
+  // without one, such as a cancelled reload, left the old renderer, which keeps them.
+  win.webContents.on("did-navigate", () => registry.releaseForwardedChords(false));
+  win.webContents.on("did-fail-load", (_event, errorCode, _description, _url, isMainFrame) => {
+    if (isMainFrame && errorCode !== ERR_ABORTED) registry.releaseForwardedChords(false);
+  });
+  win.webContents.on("did-stop-loading", () => registry.releaseForwardedChords(true));
+  // A crashed renderer can't take the keys it asked for.
+  win.webContents.on("render-process-gone", () => registry.setForwardedChords([]));
   return registry;
 }
 
@@ -5407,8 +5610,11 @@ function registerIpc() {
   ipcMain.on("omnigent:set-desktop-command-state", (event, state) => {
     if (!isPinnedOriginSender(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
-    windows.get(win).desktopCommands = sanitizeDesktopCommandState(state);
-    if (BrowserWindow.getFocusedWindow() === win) buildMenu();
+    const previous = windows.get(win).desktopCommands;
+    const next = sanitizeDesktopCommandState(state);
+    windows.get(win).desktopCommands = next;
+    // A report that only moves pick-list focus leaves the menu as it is.
+    if (menuStateChanged(previous, next) && BrowserWindow.getFocusedWindow() === win) buildMenu();
   });
 
   // The conversation this window's page has loaded for its signed-in user. A
@@ -5753,6 +5959,7 @@ function registerIpc() {
     // Focus the window that fired the notification (so a click lands on the
     // right one in a multi-window setup), falling back to any open window.
     notification.on("click", () => {
+      retainedNotifications.delete(notification);
       const win = BrowserWindow.fromWebContents(event.sender) ?? activeWindow();
       if (win) {
         if (win.isMinimized()) win.restore();
@@ -5770,6 +5977,11 @@ function registerIpc() {
         }
       }
     });
+    notification.on("failed", () => retainedNotifications.delete(notification));
+    retainedNotifications.add(notification);
+    if (retainedNotifications.size > MAX_RETAINED_NOTIFICATIONS) {
+      retainedNotifications.delete(retainedNotifications.values().next().value);
+    }
     notification.show();
     signalForeground();
     // Foreground + background audible cue on macOS: play the user's chosen
@@ -5914,6 +6126,14 @@ function registerIpc() {
     isPinnedOriginSender,
   });
 
+  registerTerminalLocalPaths({
+    ipcMain,
+    isPinnedOriginSender,
+    serverUrlForEvent: senderServerUrl,
+    // Uncached: the check after the stat must see enrollment that ended during it.
+    isHostThisMachine: isHostThisMachineNow,
+  });
+
   // SPA → this machine's identity: is the CLI installed, and its host id. Both
   // come from local config (no `omnigent host status` subprocess), so this is
   // instant — it lets the new-session picker tag/connect "this machine" without
@@ -5981,6 +6201,7 @@ function registerIpc() {
   // The module owns the handlers and their trusted-sender + consent gates.
   updater.registerIpc();
   aboutWindow.registerIpc();
+  customRequestHeadersWindow.registerIpc();
   browserPermissionPrompt.registerIpc();
   updateOverlay.registerIpc();
   returnBanner.registerIpc();
@@ -6101,7 +6322,81 @@ function registerIpc() {
       floatingComposer: process.platform === "darwin",
       // Settings can read and change the panel's shortcut by id.
       floatingComposerShortcut: process.platform === "darwin",
+      // Own paths of items dropped on a terminal on this machine; typed as POSIX shell words.
+      ...(process.platform === "win32" ? {} : { terminalLocalPaths: { version: 1 } }),
     };
+  });
+
+  // Each connected server manages only its own entries; all grants need shell consent.
+  const trustedRemoteHostsResult = (event) => {
+    if (!isPinnedOriginSender(event)) {
+      return {
+        ok: false,
+        error: "trusted remote hosts are only available to a connected server page",
+      };
+    }
+    const serverUrl = normalizedServerTarget(senderServerUrl(event));
+    if (!serverUrl) return { ok: false, error: "This window is not connected to a server." };
+    try {
+      return {
+        ok: true,
+        serverUrl,
+        hosts: serializeTrustedRemoteHosts(
+          loadSettings({ strict: true }).trusted_remote_hosts,
+        ).filter((entry) => entry.server_url === serverUrl),
+      };
+    } catch {
+      return {
+        ok: false,
+        error: "Could not read desktop settings. Repair settings.json and retry.",
+      };
+    }
+  };
+  const requestTrustedRemoteHost = (event, serverUrl, hostId) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const current = () =>
+      win &&
+      !win.isDestroyed() &&
+      isPinnedOriginSender(event) &&
+      normalizedServerTarget(senderServerUrl(event)) === serverUrl;
+    return trustedRemoteHostRequests.request(serverUrl, hostId, async () => {
+      if (!current()) return null;
+      loadSettings({ strict: true });
+      const answer = await approveTrustedRemoteHost(win, serverUrl, hostId);
+      return current() ? answer : null;
+    });
+  };
+  ipcMain.handle("omnigent:get-trusted-remote-hosts", (event) => trustedRemoteHostsResult(event));
+  ipcMain.handle("omnigent:add-trusted-remote-host", async (event, serverUrl, hostId) => {
+    const listed = trustedRemoteHostsResult(event);
+    if (!listed.ok) return listed;
+    const host = normalizeTrustedHostId(hostId);
+    if (normalizedServerTarget(serverUrl) !== listed.serverUrl || !host) {
+      return { ...listed, ok: false, error: "Enter a host ID for this window's server." };
+    }
+    const allowed = await requestTrustedRemoteHost(event, listed.serverUrl, host);
+    if (!allowed) {
+      return {
+        ok: false,
+        error: trustedRemoteHostRequests.hint(listed.serverUrl, host) ?? "Trust was not saved.",
+      };
+    }
+    return { ...trustedRemoteHostsResult(event), added: true };
+  });
+  ipcMain.handle("omnigent:remove-trusted-remote-host", (event, serverUrl, hostId) => {
+    const listed = trustedRemoteHostsResult(event);
+    if (!listed.ok) return listed;
+    if (normalizedServerTarget(serverUrl) !== listed.serverUrl) {
+      return { ...listed, ok: false, error: "Manage trusted hosts from their server's window." };
+    }
+    const settings = loadSettings({ strict: true });
+    const result = removeTrustedRemoteHost(settings.trusted_remote_hosts, serverUrl, hostId);
+    if (!result.removed) {
+      return { ...listed, ok: false, error: "That trusted host was not listed." };
+    }
+    settings.trusted_remote_hosts = result.entries;
+    saveSettings(settings);
+    return { ...trustedRemoteHostsResult(event), removed: true };
   });
 
   // SPA → a workspace API call on a session host's local socket. The socket and
@@ -6379,6 +6674,7 @@ function registerIpc() {
       sourceHostId,
       rememberedArcaHostId,
       sourceIsArcaHost,
+      onRecoveryRequested,
     ) => {
       const context = arcaPreviewRecoveryContextForEvent(
         event,
@@ -6388,6 +6684,7 @@ function registerIpc() {
         sourceIsArcaHost,
       );
       if (!context) return false;
+      onRecoveryRequested?.();
       const { target } = context;
       if (pendingPreviewReconnects.has(target)) return false;
       const declinedUntil = arcaPreviewDeclinedUntil.get(target) ?? 0;
@@ -6436,6 +6733,25 @@ function registerIpc() {
         opts?.sourceSshTarget,
       );
     },
+    requestTrustedRemoteHostForEvent: async (event, url, opts) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      const sourceHostId = normalizeTrustedHostId(opts?.sourceHostId);
+      if (
+        !win ||
+        opts?.sessionHostProtocol !== SESSION_HOST_PROTOCOL ||
+        opts?.trustedRemotePreviewProtocol !== TRUSTED_REMOTE_PREVIEW_PROTOCOL ||
+        win.isDestroyed() ||
+        !isPinnedOriginSender(event) ||
+        !isLoopbackPreviewUrl(url)
+      ) {
+        return false;
+      }
+      const serverUrl = normalizedServerTarget(senderServerUrl(event));
+      if (!serverUrl) return false;
+      // A declined or failed SSH check must not lead to another permission question.
+      if (sshPreviewHosts.hint(senderServerUrl(event), opts?.sourceHostId)) return false;
+      return requestTrustedRemoteHost(event, serverUrl, sourceHostId);
+    },
     getAgentNavigationHintForEvent: (
       event,
       url,
@@ -6457,8 +6773,10 @@ function registerIpc() {
         }
         const serverUrl = normalizedServerTarget(senderServerUrl(event));
         if (!serverUrl) return null;
+        const declinedHint = trustedRemoteHostRequests.hint(serverUrl, sourceHostId);
+        if (declinedHint) return declinedHint;
         const entry = JSON.stringify({ server_url: serverUrl, host_id: sourceHostId });
-        return `To allow localhost previews from this session's host, add ${entry} to trusted_remote_hosts in the desktop settings.json, then retry the preview.`;
+        return `To allow localhost previews from this session's host, trust it in Settings, or add ${entry} to trusted_remote_hosts in the desktop settings.json, then retry the preview.`;
       }
       if (typeof rememberedArcaHostId !== "string") {
         return "Open New session > Host > Run on Arca to restore its connection details, then retry the preview.";
@@ -6843,8 +7161,30 @@ async function openConversationFromBrowser(link) {
  * make the app connect to a new server or show a prompt.
  */
 async function startDesktopOpenListener() {
+  const isConnected = (origin) => knownOrigins().includes(origin) || isPinnedServerUrl(origin);
+  const { identityOf } = createDatabricksHostIdentities({
+    isDatabricksHost: isDatabricksOAuthServerUrl,
+  });
+  // A Databricks account's shared host serves pages for workspaces the app reaches on their own hosts.
+  const workspacesBehind = (origin) => {
+    const pinned = [...windows.values()].map((state) => state.origin).filter(Boolean);
+    return connectedWorkspacesBehind(
+      origin,
+      [...new Set([...knownOrigins(), ...pinned])],
+      identityOf,
+    );
+  };
+  // Asked ahead, so the first page to look for the app isn't kept waiting on these hosts.
+  for (const origin of knownOrigins()) void identityOf(origin);
   desktopOpenServer = await startDesktopOpenServer({
-    isKnownOrigin: (origin) => knownOrigins().includes(origin) || isPinnedServerUrl(origin),
+    isKnownOrigin: (origin) =>
+      isConnected(origin) || workspacesBehind(origin).then((behind) => behind.length > 0),
+    serverOriginFor: async (origin, pageUrl) => {
+      if (isConnected(origin)) return origin;
+      const workspaceId = pageWorkspaceId(origin, pageUrl);
+      const workspaces = workspaceId === null ? [] : await workspacesBehind(origin);
+      return workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.origin ?? null;
+    },
     openLink: openConversationFromBrowser,
   });
   console.log(

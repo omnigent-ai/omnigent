@@ -19,9 +19,11 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const fs = require("node:fs");
+const { pathToFileURL } = require("node:url");
 const os = require("node:os");
 const moduleLoader = require("node:module");
 const path = require("node:path");
+const v8 = require("node:v8");
 const vm = require("node:vm");
 const { EventEmitter } = require("node:events");
 
@@ -158,6 +160,8 @@ function loadNavigationHarness({
   ensureSession = async (_ses, origin) => origin,
   normalizeServer = (url) => url,
   expandWorkspace = async (url) => url,
+  // Which origins count as Databricks hosts; the real rule by default.
+  isDatabricksHost = urlHelpers.isDatabricksOAuthServerUrl,
   realBrowserRegistry = false,
   arcaPath = null,
   arcaResult = { ok: true, alreadyRunning: false },
@@ -192,6 +196,8 @@ function loadNavigationHarness({
   localHostNow = Date.now,
   // Chords another app holds: the fake GlobalShortcut's register returns false for them.
   refusedChords = [],
+  // macOS user defaults the shell reads, e.g. { DeveloperMode: true }.
+  userDefaults = null,
 } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-navigation-test-"));
   if (savedServerUrl) {
@@ -225,6 +231,7 @@ function loadNavigationHarness({
   };
   const pickers = [];
   const findBars = [];
+  const customHeaderEditors = [];
   const ipc = new Map();
   const webRequest = {};
   const jar = new Map();
@@ -392,6 +399,23 @@ function loadNavigationHarness({
           pickers.push(picker);
           return picker;
         }
+        if (options?.title === "Custom Request Headers") {
+          let destroyed = false;
+          const editor = Object.assign(new EventEmitter(), {
+            webContents: Object.assign(new EventEmitter(), { setWindowOpenHandler: () => {} }),
+            loadedUrl: null,
+            isDestroyed: () => destroyed,
+            close() {
+              destroyed = true;
+              this.emit("closed");
+            },
+            loadFile: async (file) => {
+              editor.loadedUrl = pathToFileURL(file).href;
+            },
+          });
+          customHeaderEditors.push(editor);
+          return editor;
+        }
         if (options?.webPreferences?.preload?.endsWith("find_preload.js")) {
           let destroyed = false;
           const bar = Object.assign(new EventEmitter(), {
@@ -451,7 +475,9 @@ function loadNavigationHarness({
     Notification: Object.assign(
       function Notification(options) {
         calls.notifications = [...(calls.notifications ?? []), options];
-        return { on: () => {}, show: () => {} };
+        const notification = Object.assign(new EventEmitter(), { show: () => {} });
+        calls.shownNotifications = [...(calls.shownNotifications ?? []), new WeakRef(notification)];
+        return notification;
       },
       { isSupported: () => notificationsSupported },
     ),
@@ -473,7 +499,7 @@ function loadNavigationHarness({
     screen: {},
     session: { defaultSession },
     shell: {},
-    systemPreferences: {},
+    systemPreferences: userDefaults ? { getUserDefault: (key) => userDefaults[key] } : {},
   };
 
   const localRequires = {
@@ -502,7 +528,10 @@ function loadNavigationHarness({
     },
     "./localhost_cors": {
       isLocalhostUrl: require("../src/localhost_cors").isLocalhostUrl,
-      registerLocalhostCors: () => {},
+      // main.js binds this at load, so record the call instead of swapping it.
+      registerLocalhostCors: (...args) => {
+        calls.localhostCors = args;
+      },
     },
     "./browserPermissionPrompt": {
       createBrowserPermissionPrompt: () => ({
@@ -518,6 +547,7 @@ function loadNavigationHarness({
       ...urlHelpers,
       normalizeUrl: normalizeServer,
       expandDatabricksWorkspaceUrl: expandWorkspace,
+      isDatabricksOAuthServerUrl: isDatabricksHost,
       fetchServerManifest: async (url) => {
         calls.manifests.push(url);
         return manifest;
@@ -691,6 +721,9 @@ function loadNavigationHarness({
               setRecentSessionSwitchSupported: () => {},
               setOpenTabSupported: (supported) =>
                 browserRegistryCalls.setOpenTabSupported.push(supported),
+              setForwardedChords: () => {},
+              holdForwardedChords: () => {},
+              releaseForwardedChords: () => {},
               activeConversationId: () => null,
             };
           },
@@ -713,6 +746,8 @@ function loadNavigationHarness({
     },
     "./hostIdentity": {
       ...require("../src/hostIdentity"),
+      isHostThisMachine: (input) =>
+        require("../src/hostIdentity").isHostThisMachine(input, localHostCli),
       createHostThisMachineChecker: () =>
         require("../src/hostIdentity").createHostThisMachineChecker({
           cli: localHostCli,
@@ -777,6 +812,8 @@ function loadNavigationHarness({
     "\nmodule.exports.startDesktopOpenListener = startDesktopOpenListener;" +
     "\nmodule.exports.setBrowserHandoffTimeoutMs = (ms) => { browserHandoffTimeoutMs = ms; };" +
     "\nmodule.exports.registerConversationShownReset = registerConversationShownReset;" +
+    "\nmodule.exports.registerLocalhostAccess = registerLocalhostAccess;" +
+    "\nmodule.exports.notificationTestApi = { retainedNotifications: () => retainedNotifications, maxRetainedNotifications: () => MAX_RETAINED_NOTIFICATIONS };" +
     "\nmodule.exports.testApi = { handleDeepLink, buildMenu, openFindBar, signOutOfServer, createWindow, createBrowserRegistryForWindow, loadServerUrl, loadSetupPage, pinWindow, setWindowServerUrl, startArcaHostConnect, pickWorkspaceForBridge, registerIpc, registerPermissions, registerSessionExpiryAccess, registerNavigationFallbacks, windows, SETUP_PAGE, SERVER_SELECTOR_V2_PAGE, disposeAuth: () => { databricksAuth?.dispose(); oidcAuth?.dispose(); for (const watch of awayWatches.values()) watch.dispose(); }, setAwayBannerDelayMs: (ms) => { awayBannerDelayMs = ms; }, setReconnectDelaysMs: (delays) => { reconnectDelaysMs = delays; }, reconnectDelaysMs: () => reconnectDelaysMs, setReconnectSlowDelayMs: (ms) => { reconnectSlowDelayMs = ms; }, reconnectSlowDelayMs: () => reconnectSlowDelayMs, setBlockedHintDelayMs: (ms) => { blockedHintDelayMs = ms; }, blockedHintDelayMs: () => blockedHintDelayMs, setServerResponseTimeoutMs: (ms) => { serverResponseTimeoutMs = ms; }, serverResponseTimeoutMs: () => serverResponseTimeoutMs, cancelReconnect };";
   const module = { exports: {} };
   const sandbox = {
@@ -810,10 +847,12 @@ function loadNavigationHarness({
   vm.runInNewContext(source, sandbox, { filename: mainPath });
   const api = module.exports.testApi;
   Object.assign(api, module.exports.panelTestApi);
+  Object.assign(api, module.exports.notificationTestApi);
   api.quitStarted = module.exports.quitStarted;
   api.startDesktopOpenListener = module.exports.startDesktopOpenListener;
   api.setBrowserHandoffTimeoutMs = module.exports.setBrowserHandoffTimeoutMs;
   api.registerConversationShownReset = module.exports.registerConversationShownReset;
+  api.registerLocalhostAccess = module.exports.registerLocalhostAccess;
   api.windows.set(win, {
     origin: new URL(serverUrl).origin,
     serverUrl,
@@ -842,6 +881,7 @@ function loadNavigationHarness({
     settingsPath: path.join(userData, "settings.json"),
     pickers,
     findBars,
+    customHeaderEditors,
     emit: (eventName, ...args) => webContents.emit(eventName, ...args),
     emitWindow: (eventName) => {
       for (const listener of winListeners.get(eventName) ?? []) listener();
@@ -894,7 +934,8 @@ describe("Arca extend IPC", () => {
     const features = h.ipc.get("omnigent:get-desktop-features");
     const event = { sender: h.webContents, senderFrame: { url: serverUrl } };
     assert.deepEqual(
-      { ...features(event) },
+      // A copy in this realm: the handler's nested values come from the harness's context.
+      JSON.parse(JSON.stringify(features(event))),
       {
         databricksInternalFeatures: true,
         canExtendArca: true,
@@ -906,6 +947,7 @@ describe("Arca extend IPC", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
     assert.deepEqual(await extend(event, "overnight"), { ok: true, shutdownAt: null });
@@ -2936,7 +2978,7 @@ describe("panel windows", () => {
     assert.equal(h.api.mainWindows()[0], h.win);
     assert.equal(h.api.activeWindow(), h.win);
     assert.equal(h.calls.overlays, 1);
-    assert.equal(h.calls.windowOptions.at(-1).minWidth, 720);
+    assert.equal(h.calls.windowOptions.at(-1).minWidth, 480);
     h.emitWindow("close");
     assert.deepEqual(savedBounds(h), { x: 0, y: 0, width: 1280, height: 860, maximized: false });
   });
@@ -3156,6 +3198,131 @@ describe("managed local-host CLI wiring", () => {
     assert.match(setupSource, /cliBrowse\.disabled = cliCustomizationDisabled/);
     assert.match(setupSource, /cliRedetect\.disabled = cliCustomizationDisabled/);
     assert.match(setupSource, /Managed by your organization/);
+  });
+});
+
+describe("Debug → Custom Request Headers (src/main.js)", () => {
+  const server = "https://host.example";
+  const HEADERS = [{ name: "X-Route-Selector", value: "instance-7" }];
+
+  function harness(t, options = {}) {
+    const h = loadNavigationHarness({ serverUrl: `${server}/ml/omnigents`, ...options });
+    t.after(h.cleanup);
+    h.electron.BrowserWindow.getFocusedWindow = () => h.win;
+    return h;
+  }
+
+  /** The request hook main.js hands to the session's single header listener. */
+  function requestHook(h) {
+    h.api.registerLocalhostAccess();
+    return h.calls.localhostCors[3];
+  }
+
+  it("adds the saved headers to a connected server's requests only", (t) => {
+    const h = harness(t);
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
+    const hook = requestHook(h);
+
+    assert.deepEqual(hook({ url: `${server}/v1/sessions`, requestHeaders: { Accept: "*/*" } }), {
+      Accept: "*/*",
+      "X-Route-Selector": "instance-7",
+    });
+    assert.deepEqual(hook({ url: "wss://host.example/v1/stream", requestHeaders: {} }), {
+      "X-Route-Selector": "instance-7",
+    });
+    assert.equal(hook({ url: "https://third-party.example/x.js", requestHeaders: {} }), null);
+  });
+
+  it("stops adding them once no window is connected to that server", (t) => {
+    const h = harness(t);
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
+    const hook = requestHook(h);
+    h.api.pinWindow(h.win, null);
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
+  });
+
+  it("ignores saved headers and hides the menu item in a packaged build without developer mode", (t) => {
+    const h = harness(t, { isPackaged: true, platform: "darwin" });
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
+    h.api.buildMenu();
+
+    // No hook at all: the session keeps its localhost-only request listener.
+    assert.equal(requestHook(h), undefined);
+    assert.equal(h.calls.appMenu.getMenuItemById("custom_request_headers"), null);
+  });
+
+  it("applies them in a packaged build that opted into developer mode", (t) => {
+    const userDefaults = { DeveloperMode: true };
+    const h = harness(t, { isPackaged: true, platform: "darwin", userDefaults });
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
+    const hook = requestHook(h);
+    assert.deepEqual(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), {
+      "X-Route-Selector": "instance-7",
+    });
+
+    // Turned off while running: the menu item goes, and so do the headers.
+    userDefaults.DeveloperMode = false;
+    h.api.buildMenu();
+    assert.equal(h.calls.appMenu.getMenuItemById("custom_request_headers"), null);
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
+  });
+
+  it("applies a save from the editor to the next request and to the menu", (t) => {
+    const h = harness(t);
+    const hook = requestHook(h);
+    h.api.registerIpc();
+    h.api.buildMenu();
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
+
+    h.calls.appMenu.getMenuItemById("custom_request_headers").click();
+    const editor = h.customHeaderEditors.at(-1);
+    const event = { sender: editor.webContents, senderFrame: { url: editor.loadedUrl } };
+    assert.deepEqual(h.ipc.get("omnigent:custom-request-headers-save")(event, HEADERS), {
+      ok: true,
+      headers: HEADERS,
+    });
+
+    assert.deepEqual(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), {
+      "X-Route-Selector": "instance-7",
+    });
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(h.settingsPath, "utf8")).custom_request_headers,
+      HEADERS,
+    );
+    assert.equal(
+      h.calls.appMenu.getMenuItemById("custom_request_headers").label,
+      "Custom Request Headers (1 active)…",
+    );
+
+    // Clearing removes the setting rather than leaving an empty list behind.
+    h.ipc.get("omnigent:custom-request-headers-save")(event, []);
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
+    assert.equal(
+      "custom_request_headers" in JSON.parse(fs.readFileSync(h.settingsPath, "utf8")),
+      false,
+    );
+  });
+
+  it("keeps the other settings on a save and refuses to overwrite an unreadable file", (t) => {
+    const h = harness(t);
+    h.api.registerIpc();
+    h.api.buildMenu();
+    h.calls.appMenu.getMenuItemById("custom_request_headers").click();
+    const editor = h.customHeaderEditors.at(-1);
+    const event = { sender: editor.webContents, senderFrame: { url: editor.loadedUrl } };
+    const save = h.ipc.get("omnigent:custom-request-headers-save");
+
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ omnigent_path: "/opt/omnigent" }));
+    assert.equal(save(event, HEADERS).ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(h.settingsPath, "utf8")), {
+      omnigent_path: "/opt/omnigent",
+      custom_request_headers: HEADERS,
+    });
+
+    const malformed = '{ "omnigent_path": "/opt/omnigent", ';
+    fs.writeFileSync(h.settingsPath, malformed);
+    assert.throws(() => save(event, HEADERS));
+    assert.equal(fs.readFileSync(h.settingsPath, "utf8"), malformed);
   });
 });
 
@@ -3598,6 +3765,119 @@ describe("browser view detach on main-frame navigation (src/main.js)", () => {
     assert.deepEqual(harness.browserRegistryCalls.setOpenTabSupported, [false]);
     harness.cleanup();
   });
+
+  const HOST_URL = "https://host.example/ml/omnigents";
+  const reload = (h) => h.emit("did-start-navigation", HOST_URL, false, true);
+  const chord = (key) => ({ key, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false });
+  // The outgoing renderer can still send its list while the window loads the next document.
+  const updateMidReload = (h, registry) => (reload(h), registry.setForwardedChords([chord("j")]));
+  // Each case ends with the keys the window still takes from the page: none, its first list,
+  // or the list it sent mid-reload.
+  for (const [scenario, navigate, forwardedKeys] of [
+    [
+      "an update mid-reload, then a new document",
+      (h, registry) => (updateMidReload(h, registry), h.emit("did-navigate")),
+      [],
+    ],
+    [
+      "an update mid-reload, then an error page",
+      (h, registry) => (
+        updateMidReload(h, registry),
+        h.emit("did-fail-load", -105, "", HOST_URL, true)
+      ),
+      [],
+    ],
+    [
+      "an update mid-reload, then a cancelled reload",
+      (h, registry) => (
+        updateMidReload(h, registry),
+        h.emit("did-fail-load", -3, "", HOST_URL, true),
+        h.emit("did-stop-loading")
+      ),
+      ["j"],
+    ],
+    ["a reload into a bundle that never asks", (h) => (reload(h), h.emit("did-navigate")), []],
+    [
+      "an error page replacing the shell",
+      (h) => (reload(h), h.emit("did-fail-load", -105, "", HOST_URL, true)),
+      [],
+    ],
+    ["a crashed renderer", (h) => h.emit("render-process-gone", {}, { reason: "crashed" }), []],
+    [
+      "a cancelled reload",
+      (h) => (
+        reload(h),
+        h.emit("did-fail-load", -3, "", HOST_URL, true),
+        h.emit("did-stop-loading")
+      ),
+      ["k"],
+    ],
+    [
+      "a reload that stopped without a new document",
+      (h) => (reload(h), h.emit("did-stop-loading")),
+      ["k"],
+    ],
+    [
+      "an in-page or subframe navigation",
+      (h) => (
+        h.emit("did-start-navigation", `${HOST_URL}#c/1`, true, true),
+        h.emit("did-start-navigation", "https://frame.example/", false, false)
+      ),
+      ["k"],
+    ],
+  ]) {
+    it(`${forwardedKeys.length ? "keeps forwarding keys" : "leaves a page its keys"} after ${scenario}`, () => {
+      const h = loadNavigationHarness({ registerFallbacks: false, realBrowserRegistry: true });
+      try {
+        Object.assign(h.webContents, { focus() {} });
+        h.electron.session.fromPartition = () => ({
+          setPermissionRequestHandler() {},
+          setPermissionCheckHandler() {},
+          webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onHeadersReceived() {} },
+        });
+        h.electron.createWebContentsView = () => {
+          const wc = Object.assign(new EventEmitter(), {
+            ipc: new EventEmitter(),
+            setWindowOpenHandler() {},
+            loadURL() {},
+          });
+          return { webContents: wc, setVisible() {}, setBounds() {}, getBounds: () => ({}) };
+        };
+        const registry = h.api.createBrowserRegistryForWindow(h.win);
+        const page = registry.openOrNavigate("browser-tab:conv:t1", "https://page.example/").entry
+          .view.webContents;
+        const press = (key) => {
+          let prevented = false;
+          const before = h.calls.progress.length;
+          page.emit(
+            "before-input-event",
+            { preventDefault: () => (prevented = true) },
+            { type: "keyDown", key, code: `Key${key.toUpperCase()}`, meta: true },
+          );
+          const forwarded = h.calls.progress
+            .slice(before)
+            .filter(({ channel }) => channel === "browser-forwarded-input");
+          return { prevented, forwarded: forwarded.length };
+        };
+
+        registry.setForwardedChords([chord("k")]);
+        assert.deepEqual(press("k"), { prevented: true, forwarded: 1 });
+        navigate(h, registry);
+        // A finished load that follows never hands back keys a new document didn't ask for.
+        h.emit("did-stop-loading");
+        for (const key of ["k", "j"]) {
+          const forwarded = forwardedKeys.includes(key);
+          assert.deepEqual(
+            press(key),
+            { prevented: forwarded, forwarded: forwarded ? 1 : 0 },
+            `⌘${key.toUpperCase()}`,
+          );
+        }
+      } finally {
+        h.cleanup();
+      }
+    });
+  }
 });
 
 // Wiring guards for the window-open policy (src/popupPolicy.js decides,
@@ -3678,7 +3958,7 @@ describe("OAuth popup COOP-strip wiring (src/main.js)", () => {
   it("composes popupResponseHeadersHook into the localhost-CORS registration as live code", () => {
     assert.match(
       liveCode,
-      /registerLocalhostCors\(\s*session\.defaultSession,\s*isLocalhostTrustedOrigin,\s*popupResponseHeadersHook,?\s*\)/,
+      /registerLocalhostCors\(\s*session\.defaultSession,\s*isLocalhostTrustedOrigin,\s*popupResponseHeadersHook,/,
       [
         "registerLocalhostAccess no longer passes popupResponseHeadersHook to",
         "registerLocalhostCors (which owns the session's single onHeadersReceived),",
@@ -3843,8 +4123,66 @@ describe("browser conversation handoff", () => {
     // The window's current server, and one saved from an earlier connection.
     assert.equal(options.isKnownOrigin("http://localhost:6767"), true);
     assert.equal(options.isKnownOrigin("https://saved.example.com"), true);
-    assert.equal(options.isKnownOrigin("https://attacker.example"), false);
+    assert.equal(await options.isKnownOrigin("https://attacker.example"), false);
+    assert.equal(
+      await options.serverOriginFor("http://localhost:6767", undefined),
+      "http://localhost:6767",
+    );
     h.api.disposeAuth();
+  });
+
+  // Wiring only: the listener and the Databricks-host rule are stand-ins here, and are
+  // tested for real in desktopOpenServer.test.js and url.test.js.
+  it("takes a page on an account's shared host to the connected workspace its address names", async (t) => {
+    const front = "https://front.cloud.example";
+    const first = "https://workspace-1.cloud.example";
+    const second = "https://workspace-2.cloud.example";
+    const configs = {
+      [front]: { host_type: "unified", account_id: "account-a" },
+      [first]: { host_type: "workspace", account_id: "account-a", workspace_id: "111" },
+      [second]: { host_type: "workspace", account_id: "account-a", workspace_id: "222" },
+      // A shared host of an account the app has no workspace of.
+      "https://other.cloud.example": { host_type: "unified", account_id: "account-b" },
+    };
+    const asked = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      asked.push(String(url));
+      const config = configs[new URL(url).origin];
+      return new Response(JSON.stringify(config ?? {}), { status: config ? 200 : 404 });
+    };
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+    let options;
+    const h = loadNavigationHarness({
+      // One workspace has a window open; the other is only saved from an earlier connection.
+      serverUrl: `${first}/omnigent`,
+      savedServerUrl: `${second}/omnigent`,
+      isDatabricksHost: (origin) => /^https:\/\/[a-z0-9-]+\.cloud\.example$/.test(origin),
+      desktopOpenServer: async (given) => {
+        options = given;
+        return { port: 28417, close: async () => {} };
+      },
+    });
+    t.after(() => h.api.disposeAuth());
+    await h.api.startDesktopOpenListener();
+
+    assert.equal(await options.isKnownOrigin(front), true);
+    assert.equal(await options.serverOriginFor(front, `${front}/ml/c/abc?o=222`), second);
+    assert.equal(await options.serverOriginFor(front, `${front}/ml/c/abc?o=111`), first);
+    // The page names no workspace, or one the app isn't connected to.
+    for (const pageUrl of [undefined, `${front}/?o=333`]) {
+      // oxlint-disable-next-line no-await-in-loop -- one address at a time
+      assert.equal(await options.serverOriginFor(front, pageUrl), null, String(pageUrl));
+    }
+    // Another account's shared host, and a host the Databricks-host rule turns away, unasked.
+    assert.equal(await options.isKnownOrigin("https://other.cloud.example"), false);
+    assert.equal(await options.isKnownOrigin("https://front.elsewhere.example"), false);
+    assert.equal(
+      asked.some((url) => url.includes("elsewhere.example")),
+      false,
+    );
   });
 
   /** Start the listener with a short wait, and return what it hands to `openLink`. */
@@ -4065,18 +4403,25 @@ describe("floating panel wiring", () => {
     assert.equal(h.ipc.get("omnigent:get-desktop-features")(event).floatingComposerShortcut, false);
   });
 
-  it("Find does nothing while a panel has focus, instead of searching the window behind", (t) => {
+  it("Find does nothing while a panel has focus, instead of searching the window behind", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
-    const panel = { isDestroyed: () => false, getParentWindow: () => null };
+    // No find in either page has claimed the key.
+    const notClaimed = { executeJavaScript: async () => false };
+    h.webContents.executeJavaScript = notClaimed.executeJavaScript;
+    const panel = {
+      isDestroyed: () => false,
+      getParentWindow: () => null,
+      webContents: notClaimed,
+    };
     h.api.windows.set(panel, { origin: "https://host.example", role: "panel" });
     h.api.buildMenu();
     const find = h.calls.appMenu.getMenuItemById("find");
     h.electron.BrowserWindow.getFocusedWindow = () => panel;
-    find.click();
+    await find.click();
     assert.equal(h.findBars.length, 0);
     h.electron.BrowserWindow.getFocusedWindow = () => h.win;
-    find.click();
+    await find.click();
     assert.equal(h.findBars.length, 1);
   });
 
@@ -5824,6 +6169,7 @@ describe("browser-view teardown on server change (src/main.js)", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
   });
@@ -5986,6 +6332,16 @@ describe("browser-view teardown on server change (src/main.js)", () => {
         ),
         /can't be verified as Arca/,
       );
+      h.electron.dialog.showMessageBox = async () => ({ response: 1 });
+      assert.equal(
+        await deps.requestTrustedRemoteHostForEvent(event, "http://localhost:5173", {
+          sourceHostId,
+          sessionHostProtocol: 1,
+          trustedRemotePreviewProtocol: 1,
+        }),
+        true,
+        "a managed sandbox can still use explicit trust",
+      );
     });
   }
 
@@ -6036,7 +6392,11 @@ describe("browser-view teardown on server change (src/main.js)", () => {
     assert.equal(resolvedUrl, `${resolvedOrigin}/omnigent`);
     assert.notEqual(resolvedUrl, serverUrl);
     const deps = h.browserIpcDeps();
-    const recover = deps.recoverAgentNavigationForEvent;
+    let recoveryRequested = false;
+    const recover = (...args) =>
+      deps.recoverAgentNavigationForEvent(...args, undefined, () => {
+        recoveryRequested = true;
+      });
     const hint = deps.getAgentNavigationHintForEvent;
     const event = { sender: h.webContents, senderFrame: { url: resolvedUrl } };
     let previewPrompts = 0;
@@ -6056,6 +6416,7 @@ describe("browser-view teardown on server change (src/main.js)", () => {
       false,
     );
     assert.equal(previewPrompts, 0, "pending reconnect consent must not start another prompt");
+    assert.equal(recoveryRequested, true);
     assert.equal(h.calls.arcaConsentRuns.length, 1);
     assert.equal(h.calls.arcaConsentRuns[0].serverUrl, serverUrl);
     assert.equal(h.calls.arcaConsentRuns[0].options.reason, "preview-reconnect");
@@ -6068,7 +6429,13 @@ describe("browser-view teardown on server change (src/main.js)", () => {
       () => /declined/.test(hint(event, "http://localhost:5173", hostId, hostId)),
       "decline cooldown hint",
     );
+    recoveryRequested = false;
     assert.equal(await recover(event, "http://localhost:5173", hostId, hostId), false);
+    assert.equal(
+      recoveryRequested,
+      true,
+      "a declined recovery still suppresses another trust prompt",
+    );
     assert.equal(h.calls.arcaConsentRuns.length, 1);
   });
 
@@ -7642,22 +8009,40 @@ describe("localhost previews for hosts reached over SSH", () => {
     assert.equal(h.browserRegistryDeps().allowsLocalhost(context), false);
   });
 
-  it("keeps a declined host blocked until restart and tells the agent why", async (t) => {
-    const { event, deps, questions, context, eligible, connect } = previewHarness(t, () => 0);
-    assert.equal((await connect()).ok, true);
-    assert.equal(deps.getAgentNavigationHintForEvent(event, preview, hostId), null);
+  for (const prefixed of [false, true]) {
+    it(`keeps a declined host blocked until restart (prefixed: ${prefixed})`, async (t) => {
+      const sourceHostId = prefixed ? `host_${hostId}` : hostId;
+      const { event, deps, questions, context, eligible, connect } = previewHarness(t, () => 0);
+      assert.equal((await connect()).ok, true);
+      assert.equal(deps.getAgentNavigationHintForEvent(event, preview, sourceHostId), null);
 
-    const opts = { sourceHostId: hostId, sessionHostProtocol: 1, sshPreviewProtocol: 1 };
-    assert.equal(await deps.requestPreviewHostForEvent(event, preview, opts), false);
-    assert.equal(await deps.requestPreviewHostForEvent(event, preview, opts), false);
-    assert.equal(questions.length, 1);
-    assert.equal(eligible(context()), false);
-    assert.match(
-      deps.getAgentNavigationHintForEvent(event, preview, hostId),
-      /"devbox" were declined/,
-    );
-    assert.equal(deps.getAgentNavigationHintForEvent(event, "https://example.com/", hostId), null);
-  });
+      const opts = {
+        sourceHostId,
+        sourceSshTarget: "devbox",
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+      };
+      assert.equal(await deps.requestPreviewHostForEvent(event, preview, opts), false);
+      assert.equal(await deps.requestPreviewHostForEvent(event, preview, opts), false);
+      assert.equal(
+        await deps.requestTrustedRemoteHostForEvent(event, preview, {
+          ...opts,
+          trustedRemotePreviewProtocol: 1,
+        }),
+        false,
+      );
+      assert.equal(questions.length, 1);
+      assert.equal(eligible(context()), false);
+      assert.match(
+        deps.getAgentNavigationHintForEvent(event, preview, sourceHostId),
+        prefixed ? /this host were declined/ : /"devbox" were declined/,
+      );
+      assert.equal(
+        deps.getAgentNavigationHintForEvent(event, "https://example.com/", sourceHostId),
+        null,
+      );
+    });
+  }
 
   it("does not ask an older renderer even for a recorded destination or supplied hint", async (t) => {
     const { event, deps, questions, eligible, connect } = previewHarness(t, () => 1);
@@ -7742,6 +8127,43 @@ describe("main-owned local host eligibility", () => {
   });
 });
 
+describe("Terminal local paths host check", () => {
+  it("answers changed when enrollment ends during the stat, inside the host cache window", async (t) => {
+    const serverUrl = "https://server.example";
+    const dropped = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-drop-")), "a.txt");
+    fs.writeFileSync(dropped, "x");
+    t.after(() => fs.rmSync(path.dirname(dropped), { recursive: true, force: true }));
+    let enrolled = true;
+    const h = loadNavigationHarness({
+      serverUrl,
+      // The clock never moves, so a cached answer would still be fresh at the second check.
+      localHostNow: () => 0,
+      localHostCli: {
+        readLocalHostId: () => "local",
+        liveDaemonRecordFor: () => {
+          const record = enrolled ? { host_id: "local" } : null;
+          // The host leaves the server right after the first check, while main stats the item.
+          enrolled = false;
+          return record;
+        },
+      },
+    });
+    t.after(h.cleanup);
+    h.webContents.mainFrame ??= { url: `${serverUrl}/c/conv_1` };
+    h.api.registerIpc();
+    const ask = h.ipc.get("omnigent:terminal-local-paths");
+    const event = { sender: h.webContents, senderFrame: h.webContents.mainFrame };
+
+    const answer = await ask(event, {
+      requestId: "drop-1",
+      sessionHostId: "local",
+      paths: [dropped],
+    });
+
+    assert.deepEqual(JSON.parse(JSON.stringify(answer)), { ok: false, refused: "changed" });
+  });
+});
+
 describe("Close menu item", () => {
   const server = "https://host.example";
 
@@ -7772,6 +8194,30 @@ describe("Close menu item", () => {
     clickClose();
     assert.equal(sentCloses(), 1);
     assert.equal(closes, 1);
+  });
+
+  it("rebuilds the menu for a change it shows, not for pick-list focus", (t) => {
+    const h = loadNavigationHarness({ serverUrl: server, savedServerUrl: server });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    h.api.createWindow();
+    h.setUrl(server);
+    h.electron.BrowserWindow.getFocusedWindow = () => h.win;
+    const report = (state) =>
+      h.ipc.get("omnigent:set-desktop-command-state")(
+        { sender: h.webContents, senderFrame: { url: server } },
+        state,
+      );
+    report({ commands: ["close"] });
+    const built = h.calls.appMenu;
+    assert.ok(built);
+
+    report({ commands: ["close"], pickListFocused: true });
+    assert.equal(h.calls.appMenu, built);
+    assert.equal(h.api.windows.get(h.win).desktopCommands.pickListFocused, true);
+
+    report({ commands: ["close", "go-back"], pickListFocused: true });
+    assert.notEqual(h.calls.appMenu, built);
   });
 
   it("names the page whose design tool's overlay holds the keys", (t) => {
@@ -7912,10 +8358,8 @@ describe("session windows (src/main.js)", () => {
     t.after(h.cleanup);
     assert.equal(openSessionWindow(h, "conv_1"), true);
     await flush();
-    assert.deepEqual(
-      { width: h.calls.windowOptions.at(-1).width, height: h.calls.windowOptions.at(-1).height },
-      { width: 960, height: 820 },
-    );
+    const { width, height, minWidth } = h.calls.windowOptions.at(-1);
+    assert.deepEqual({ width, height, minWidth }, { width: 960, height: 820, minWidth: 480 });
     assert.equal(h.calls.loadURL.at(-1)[0], `${serverUrl}/c/conv_1?window=session`);
     const state = h.api.windows.get(h.win);
     assert.equal(state.serverUrl, serverUrl);
@@ -8068,5 +8512,236 @@ describe("settings-based remote previews", () => {
     assert.equal(hint("https://example.com", true), null);
     assert.match(hint("http://localhost:5173", true, {}), /web app.*Update it/);
     assert.doesNotMatch(hint("http://localhost:5173", true, {}), /trusted_remote_hosts/);
+  });
+
+  it("confirms Settings grants and scopes host management to the connected server", async (t) => {
+    const server = "https://server.example.com";
+    const h = loadNavigationHarness({ serverUrl: server });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    const event = { sender: h.webContents, senderFrame: { url: server } };
+    const list = h.ipc.get("omnigent:get-trusted-remote-hosts");
+    const add = h.ipc.get("omnigent:add-trusted-remote-host");
+    const remove = h.ipc.get("omnigent:remove-trusted-remote-host");
+    // IPC results cross a vm boundary, so compare plain JSON copies.
+    const plain = (value) => JSON.parse(JSON.stringify(value));
+    const other = { server_url: "https://other.example.com/", host_id: "other-host" };
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ trusted_remote_hosts: [other] }));
+    let prompts = 0;
+    h.electron.dialog.showMessageBox = async (_win, options) => {
+      prompts++;
+      assert.match(options.detail, /Server: https:\/\/server.example.com\//);
+      assert.match(options.detail, /Host ID: abc123/);
+      assert.equal(JSON.parse(fs.readFileSync(h.settingsPath)).trusted_remote_hosts.length, 1);
+      return { response: 1 };
+    };
+    assert.deepEqual(plain(await list(event)), { ok: true, serverUrl: `${server}/`, hosts: [] });
+    assert.equal((await add(event, other.server_url, "abc123")).ok, false);
+    assert.equal((await remove(event, other.server_url, other.host_id)).ok, false);
+    const unpinned = { ...event, senderFrame: { url: "https://unconnected.example.com" } };
+    assert.equal((await list(unpinned)).ok, false);
+    assert.equal((await add(unpinned, server, "abc123")).ok, false);
+    assert.equal(prompts, 0);
+    const added = plain(await add(event, `${server}/`, "ABC123"));
+    assert.equal(added.ok, true);
+    assert.deepEqual(added.hosts, [{ server_url: `${server}/`, host_id: "abc123" }]);
+    assert.deepEqual(plain((await list(event)).hosts), added.hosts);
+    assert.equal((await add(event, server, "abc123")).ok, true);
+    assert.equal(prompts, 1, "existing trust is idempotent");
+    assert.equal((await add(event, "not a url", "abc123")).ok, false);
+    const removed = plain(await remove(event, server, "ABC123"));
+    assert.equal(removed.removed, true);
+    assert.deepEqual(removed.hosts, []);
+    assert.equal((await remove(event, server, "abc123")).ok, false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(h.settingsPath)).trusted_remote_hosts, [other]);
+  });
+
+  for (const [name, contents] of [
+    ["malformed", "{"],
+    ["non-object", "null"],
+    ["array", "[]"],
+    ["unreadable", null],
+  ]) {
+    it(`refuses to manage trust when desktop settings are ${name}`, async (t) => {
+      const server = "https://server.example.com";
+      const h = loadNavigationHarness({ serverUrl: server });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      h.api.createBrowserRegistryForWindow(h.win);
+      const event = { sender: h.webContents, senderFrame: { url: server } };
+      if (contents === null) fs.mkdirSync(h.settingsPath);
+      else fs.writeFileSync(h.settingsPath, contents);
+      h.electron.dialog.showMessageBox = () =>
+        assert.fail("unreadable settings must not offer a grant");
+      const list = await h.ipc.get("omnigent:get-trusted-remote-hosts")(event);
+      assert.equal(list.ok, false);
+      assert.match(list.error, /Could not read desktop settings/);
+      assert.equal(
+        (await h.ipc.get("omnigent:add-trusted-remote-host")(event, server, "example-host")).ok,
+        false,
+      );
+      assert.equal(
+        (await h.ipc.get("omnigent:remove-trusted-remote-host")(event, server, "example-host")).ok,
+        false,
+      );
+      assert.equal(
+        await h.browserIpcDeps().requestTrustedRemoteHostForEvent(event, "http://localhost:5173", {
+          sourceHostId: "example-host",
+          sessionHostProtocol: 1,
+          trustedRemotePreviewProtocol: 1,
+        }),
+        false,
+      );
+      if (contents === null) assert.equal(fs.statSync(h.settingsPath).isDirectory(), true);
+      else assert.equal(fs.readFileSync(h.settingsPath, "utf8"), contents);
+    });
+  }
+
+  for (const changed of ["server", "page", "closed", "declined", "settings"]) {
+    it(`does not save a Settings grant when consent is ${changed}`, async (t) => {
+      const server = "https://server.example.com/app";
+      const h = loadNavigationHarness({ serverUrl: server });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      const event = { sender: h.webContents, senderFrame: { url: server } };
+      const consent = Promise.withResolvers();
+      let prompted = false;
+      h.electron.dialog.showMessageBox = async () => {
+        prompted = true;
+        return consent.promise;
+      };
+      const pending = h.ipc.get("omnigent:add-trusted-remote-host")(event, server, "example-host");
+      await until(() => prompted, "native trust confirmation");
+      assert.equal(fs.existsSync(h.settingsPath), false);
+      if (changed === "server") h.api.windows.get(h.win).serverUrl = `${server}/other`;
+      if (changed === "page") h.setUrl("https://other.example.com");
+      if (changed === "closed") h.win.isDestroyed = () => true;
+      if (changed === "settings") fs.writeFileSync(h.settingsPath, "{");
+      consent.resolve({ response: changed === "declined" ? 0 : 1 });
+      assert.equal((await pending).ok, false);
+      if (changed === "settings") assert.equal(fs.readFileSync(h.settingsPath, "utf8"), "{");
+      else assert.equal(fs.existsSync(h.settingsPath), false);
+    });
+  }
+
+  it("trusts a host from the native dialog and holds a decline until restart", async (t) => {
+    const server = "https://server.example.com";
+    const host = "sandbox-host";
+    const h = loadNavigationHarness({ serverUrl: server });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    h.api.createBrowserRegistryForWindow(h.win);
+    const deps = h.browserIpcDeps();
+    const event = { sender: h.webContents, senderFrame: { url: server } };
+    const opts = {
+      sourceHostId: host.toUpperCase(),
+      sessionHostProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
+    };
+    let prompts = 0;
+    h.electron.dialog.showMessageBox = async (_win, options) => {
+      prompts += 1;
+      assert.match(options.message, /Let sessions on/);
+      assert.match(options.detail, /Host ID: (sandbox-host|other-host)/);
+      return { response: prompts === 1 ? 1 : 0 };
+    };
+    assert.equal(
+      await deps.requestTrustedRemoteHostForEvent(event, "http://localhost:5173", opts),
+      true,
+    );
+    assert.equal(prompts, 1);
+    assert.equal(deps.getAgentContextForEvent(event, opts).hostIsTrustedRemotePreview, true);
+    assert.equal(
+      h.browserRegistryDeps().allowsLocalhost(deps.getAgentContextForEvent(event, opts)),
+      true,
+    );
+    // A second host is asked once, declined, and not asked again this run.
+    const other = { ...opts, sourceHostId: "other-host" };
+    assert.equal(
+      await deps.requestTrustedRemoteHostForEvent(event, "http://localhost:5173", other),
+      false,
+    );
+    assert.equal(
+      await deps.requestTrustedRemoteHostForEvent(event, "http://localhost:5173", other),
+      false,
+    );
+    assert.equal(prompts, 2);
+    const settingsRetry = await h.ipc.get("omnigent:add-trusted-remote-host")(
+      event,
+      server,
+      "other-host",
+    );
+    assert.equal(settingsRetry.ok, false);
+    assert.match(settingsRetry.error, /restart Omnigent/);
+    assert.equal(prompts, 2, "Settings IPC must not bypass a native decline");
+    assert.match(
+      deps.getAgentNavigationHintForEvent(
+        event,
+        "http://localhost:5173",
+        "other-host",
+        undefined,
+        false,
+        true,
+        1,
+      ),
+      /restart Omnigent/,
+    );
+  });
+});
+
+describe("desktop notifications", () => {
+  const server = "https://omni.example";
+  const pageEvent = (h) => ({ sender: h.webContents, senderFrame: { url: server } });
+  const collectGarbage = () => {
+    v8.setFlagsFromString("--expose-gc");
+    vm.runInNewContext("gc")();
+  };
+
+  it("opens the notification's session when it is clicked after garbage collection", async (t) => {
+    const h = loadNavigationHarness({ serverUrl: server, notificationsSupported: true });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    h.webContents.isDestroyed = () => false;
+    await h.ipc.get("omnigent:notify")(pageEvent(h), {
+      title: "Done",
+      navigatePath: "/c/conv_abc",
+    });
+    // A toast can report `close` and still be clicked later from Notification Center.
+    h.calls.shownNotifications.at(-1).deref().emit("close");
+    await wait();
+    collectGarbage();
+    await wait();
+    collectGarbage();
+
+    const notification = h.calls.shownNotifications.at(-1).deref();
+    assert.ok(notification, "the shown notification was garbage-collected before its click");
+    notification.emit("click");
+    assert.deepEqual(h.calls.progress.at(-1), {
+      channel: "omnigent:notification-activated",
+      data: "/c/conv_abc",
+    });
+  });
+
+  it("releases clicked or failed notifications and keeps only the newest others", (t) => {
+    const h = loadNavigationHarness({ serverUrl: server, notificationsSupported: true });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    h.webContents.isDestroyed = () => false;
+    const max = h.api.maxRetainedNotifications();
+    for (let i = 0; i <= max; i++) {
+      h.ipc.get("omnigent:notify")(pageEvent(h), { title: "Done", navigatePath: `/c/${i}` });
+    }
+    const shown = h.calls.shownNotifications.map((ref) => ref.deref());
+    const retainedIndexes = () =>
+      [...h.api.retainedNotifications()].map((notification) => shown.indexOf(notification));
+    const newestIndexes = shown.map((_, index) => index).slice(1);
+    assert.deepEqual(retainedIndexes(), newestIndexes);
+
+    shown.at(-1).emit("click");
+    shown.at(-3).emit("failed");
+    assert.deepEqual(
+      retainedIndexes(),
+      newestIndexes.filter((index) => index !== max && index !== max - 2),
+    );
   });
 });

@@ -190,6 +190,21 @@ def _is_gemini_service(service: dict[str, object], model_id: str) -> bool:
     )
 
 
+def _workspace_headers(token: str, workspace_id: str | None = None) -> dict[str, str]:
+    """Bearer headers plus the workspace selector unified hosts require.
+
+    A host fronting many workspaces routes workspace-scoped APIs by the
+    ``X-Databricks-Org-Id`` header; without it the request is redirected to
+    the login page instead of answered.
+    """
+    headers = {"Authorization": f"Bearer {token}"}
+    if workspace_id:
+        from omnigent.cli_auth import DATABRICKS_ORG_ID_HEADER
+
+        headers[DATABRICKS_ORG_ID_HEADER] = workspace_id
+    return headers
+
+
 def _list_model_service_ids(
     client: httpx.Client,
     workspace_url: str,
@@ -310,6 +325,7 @@ def discover_databricks_claude_catalog(
     token: str,
     *,
     transport: httpx.BaseTransport | None = None,
+    workspace_id: str | None = None,
 ) -> DatabricksClaudeCatalog:
     """Discover every Claude endpoint a Databricks workspace serves.
 
@@ -329,6 +345,8 @@ def discover_databricks_claude_catalog(
     :param workspace_url: Workspace origin, e.g. ``"https://example.com"``.
     :param token: Workspace bearer token.
     :param transport: Optional HTTP transport used by tests.
+    :param workspace_id: Optional workspace selector for a host that fronts
+        many workspaces; sent as the ``X-Databricks-Org-Id`` header.
     :returns: The workspace's Claude catalog. Empty ``families`` with empty
         ``model_ids`` is authoritative: the model-services listing answered
         successfully and no Claude models are exposed.
@@ -336,7 +354,7 @@ def discover_databricks_claude_catalog(
         cannot compensate (it fails too, or exposes no Claude models).
     :raises ValueError: Same contract for malformed responses.
     """
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = _workspace_headers(token, workspace_id)
     primary_error: Exception | None = None
     gateway_error: Exception | None = None
     model_service_ids: list[str] = []
@@ -413,6 +431,7 @@ def discover_databricks_codex_models(
     token: str,
     *,
     transport: httpx.BaseTransport | None = None,
+    workspace_id: str | None = None,
 ) -> tuple[str, ...]:
     """Discover every codex-compatible model a Databricks workspace serves.
 
@@ -426,6 +445,8 @@ def discover_databricks_codex_models(
     :param workspace_url: Workspace origin, e.g. ``"https://example.com"``.
     :param token: Workspace bearer token.
     :param transport: Optional HTTP transport used by tests.
+    :param workspace_id: Optional workspace selector for a host that fronts
+        many workspaces; sent as the ``X-Databricks-Org-Id`` header.
     :returns: Codex-servable model ids, best default first, e.g.
         ``("system.ai.gpt-5-6-sol", "system.ai.gpt-5-5")``. An empty tuple is
         authoritative: the listing answered and exposes no codex model.
@@ -434,7 +455,7 @@ def discover_databricks_codex_models(
     """
     from omnigent.models.model_override import is_codex_compatible_model
 
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = _workspace_headers(token, workspace_id)
     with httpx.Client(transport=transport, timeout=_HTTP_TIMEOUT_S) as client:
         model_ids = _list_model_service_ids(
             client, workspace_url, headers, api_type=_CODEX_RESPONSES_API_TYPE
@@ -444,14 +465,18 @@ def discover_databricks_codex_models(
 
 
 def discover_databricks_gemini_models(
-    workspace_url: str, token: str, *, transport: httpx.BaseTransport | None = None
+    workspace_url: str,
+    token: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    workspace_id: str | None = None,
 ) -> tuple[str, ...]:
     """List model services accepted by the native Gemini gateway route."""
     with httpx.Client(transport=transport, timeout=_HTTP_TIMEOUT_S) as client:
         models = _list_model_service_ids(
             client,
             workspace_url,
-            {"Authorization": f"Bearer {token}"},
+            _workspace_headers(token, workspace_id),
             service_filter=_is_gemini_service,
         )
     return tuple(models)

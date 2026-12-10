@@ -79,9 +79,13 @@ class TunnelDiagnosticAttrs(TunnelKeepaliveSettings, total=False):
     last_app_pong_sent_age_s: float | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class OutboundFrame:
-    """An unchanged wire payload timestamped with its diagnostics' monotonic clock."""
+    """An unchanged wire payload timestamped with its diagnostics' monotonic clock.
+
+    A request's frame is emptied when the request closes before it is written, so an
+    abandoned upload's bytes leave memory at once and the sender skips the frame.
+    """
 
     data: str
     queued_at: float

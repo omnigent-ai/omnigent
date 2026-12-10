@@ -1067,11 +1067,13 @@ class SandboxHostLauncher(SandboxLifecycle):
         del resolve
 
     def host_online_failure_hint(self, sandbox_id: str) -> str | None:
-        """Suggest recovery when a scheduled launch times out before registration.
+        """Suggest recovery when a provisioned sandbox's host has not registered in time.
 
-        Called off the event loop, before cancellation and teardown. Prefer
-        cached observations; bound any I/O because a caller timeout cannot stop
-        a worker thread. Return user-safe guidance, never credentials, and keep
+        Called off the event loop when a scheduled launch times out, before its
+        cancellation and teardown, and again each time a message waiting on a
+        launch or wake times out while the launch continues. Prefer cached
+        observations; bound any I/O because a caller timeout cannot stop a
+        worker thread. Return user-safe guidance, never credentials, and keep
         unconfirmed causes conditional. ``None`` preserves the generic error.
 
         :param sandbox_id: The provisioned sandbox that has not registered.
@@ -1147,6 +1149,11 @@ class SandboxHostLauncher(SandboxLifecycle):
         """
 
 
+_PREPARE_WORKSPACE_COMMAND: str = (
+    '[ -z "$HOME" ] || mkdir -p "$HOME/workspace" && printf %s "$HOME"'
+)
+
+
 class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
     """
     Default exec-model host launcher for providers that exec into a running
@@ -1202,8 +1209,8 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         """
         Start ``omnigent host`` in the sandbox and return the workspace path.
 
-        The default is the EXEC model: probe ``$HOME``, create
-        ``<HOME>/workspace``, clone each requested repo into it (via
+        The default is the EXEC model: resolve ``$HOME`` and create
+        ``<HOME>/workspace`` (one command), clone each requested repo into it (via
         :meth:`materialize_workspace`), merge any *host_config* into
         ``~/.omnigent/config.yaml``, and start the host detached
         (``setsid``-backgrounded, identity + token in the process
@@ -1261,14 +1268,15 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
                     f"sandbox provider '{self.provider}' does not support "
                     "sandbox.git_clone options"
                 )
-        home = self.run(sandbox_id, 'printf %s "$HOME"').stdout.strip()
+        # One round trip resolves $HOME and creates the workspace; an empty
+        # $HOME creates nothing and is reported below.
+        home = self.run(sandbox_id, _PREPARE_WORKSPACE_COMMAND).stdout.strip()
         if not home:
             raise click.ClickException(
                 f"could not resolve $HOME inside sandbox '{sandbox_id}' — "
                 "the configured image must provide a usable shell environment"
             )
         workspace = f"{home}/workspace"
-        self.run(sandbox_id, f"mkdir -p {shlex.quote(workspace)}")
         if repos:
             if on_stage is not None:
                 on_stage("cloning")

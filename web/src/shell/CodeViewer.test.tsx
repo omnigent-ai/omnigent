@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { useFileContent } from "@/hooks/useFileContent";
 import type * as fileContentModule from "@/hooks/useFileContent";
@@ -152,6 +152,7 @@ interface ViewerOptions {
   searchOpen?: boolean;
   setSearchOpen?: (open: boolean) => void;
   ownsFindShortcut?: () => boolean;
+  tocOpen?: boolean;
 }
 
 function renderViewer(
@@ -185,6 +186,7 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
       ownsFindShortcut={opts.ownsFindShortcut}
       searchInputRef={noopRef}
       viewMode={opts.viewMode ?? "source"}
+      tocOpen={opts.tocOpen}
       onRequestEditMode={opts.onRequestEditMode}
     />
   );
@@ -1407,6 +1409,53 @@ describe("CodeViewer data-file routing", () => {
   });
 });
 
+describe("CodeViewer Vega-Lite routing", () => {
+  const spec = JSON.stringify({
+    data: { values: [{ day: "Mon", visits: 4 }] },
+    mark: "bar",
+    encoding: {
+      x: { field: "day", type: "nominal" },
+      y: { field: "visits", type: "quantitative" },
+    },
+  });
+
+  it("draws the chart in preview mode and keeps JSON source as the escape hatch", async () => {
+    const { unmount } = renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "preview" });
+    const chart = await screen.findByTestId("vega-lite-chart");
+    await waitFor(() => expect(chart.querySelector("g.mark-rect path")).not.toBeNull());
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+    unmount();
+
+    renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeDefined();
+    expect(screen.queryByTestId("vega-lite-chart")).toBeNull();
+  });
+
+  it("leaves Cmd+F to the browser in chart preview", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "preview" });
+
+    const event = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("asks for the source view instead of charting a truncated file", () => {
+    renderViewer(spec.slice(0, 20), true, "visits.vega-lite.json", {
+      viewMode: "preview",
+      truncated: true,
+    });
+    expect(screen.getByText(/too large to draw as a chart/)).toBeDefined();
+    expect(screen.queryByTestId("vega-lite-chart")).toBeNull();
+  });
+});
+
 describe("source line navigation", () => {
   it("centers and highlights the requested Markdown source line", () => {
     const scroll = vi.fn();
@@ -1496,6 +1545,38 @@ describe("large Markdown source fallback", () => {
     fireEvent.click(screen.getByRole("button", { name: /switch to edit mode/i }));
     expect(onRequestEditMode).toHaveBeenCalledOnce();
   });
+
+  it("chunks the preview's blocks and keeps every heading in the table of contents", async () => {
+    const blocks = Array.from({ length: 70 }, (_, i) => (i % 10 ? `para ${i}` : `## Part ${i}`));
+    renderViewer(blocks.join("\n\n"), true, "large.md", {
+      viewMode: "preview",
+      markdownSourceFallback: true,
+      tocOpen: true,
+    });
+    const nav = await screen.findByRole("navigation", { name: "Table of contents" });
+    expect(within(nav).getAllByRole("button", { name: /Part/ })).toHaveLength(7);
+    const root = document.querySelector(".markdown-preview");
+    expect([...(root?.children ?? [])].map((chunk) => chunk.children.length)).toEqual([32, 32, 6]);
+    expect(root?.querySelectorAll(":scope > :not([data-md-chunk])")).toHaveLength(0);
+  });
+});
+
+it("reuses a large document's rendered preview across remounts", async () => {
+  const big = (title: string) => `# ${title}\n\n${"word ".repeat(15_000)}`;
+  const parsesOnMount = async (content: string, opts: ViewerOptions = {}) => {
+    slugRuns.count = 0;
+    const view = renderViewer(content, true, "big.md", { viewMode: "preview", ...opts });
+    await screen.findByRole("heading");
+    view.unmount();
+    return slugRuns.count;
+  };
+  expect(await parsesOnMount(big("Cached"))).toBeGreaterThan(0);
+  expect(await parsesOnMount(big("Cached"))).toBe(0);
+  // Chunking is part of the key, so the deferred preview is not the cached plain one.
+  expect(await parsesOnMount(big("Cached"), { markdownSourceFallback: true })).toBeGreaterThan(0);
+  expect(await parsesOnMount(big("Other"))).toBeGreaterThan(0);
+  expect(await parsesOnMount("# Small")).toBeGreaterThan(0);
+  expect(await parsesOnMount("# Small")).toBeGreaterThan(0);
 });
 
 it("does not re-parse the Markdown preview when only unrelated props change", async () => {
@@ -1511,6 +1592,7 @@ it("does not re-parse the Markdown preview when only unrelated props change", as
   expect(document.querySelector(".markdown-preview")?.className).not.toContain(
     "content-visibility",
   );
+  expect(document.querySelector("[data-md-chunk]")).toBeNull();
   view.rerender(viewerElement("# Changed", true, "notes.md", opts));
   expect(await screen.findByRole("heading", { name: "Changed" })).toBeVisible();
   expect(slugRuns.count).toBeGreaterThan(parsesAfterMount);

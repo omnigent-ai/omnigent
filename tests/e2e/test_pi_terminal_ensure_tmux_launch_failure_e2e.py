@@ -1,4 +1,4 @@
-"""Run the real ``omnigent pi --server ''`` CLI with a tmux shim that passes ``-V`` but fails
+"""Run the real ``omnigent pi --server <url>`` CLI with a tmux shim that passes ``-V`` but fails
 ``new-session`` with its reason on stdout: the CLI must die on the terminal ensure, and the
 runner log's ``tmux launch failed (rc=1): ...`` line must carry that reason, never nothing."""
 
@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -142,7 +143,9 @@ def _stop_local_stack(omnigent: Path, env: dict[str, str]) -> None:
     reason=f"the pi terminal-ensure journey requires a runnable 'pi' CLI; {_PI_REASON}",
 )
 @pytest.mark.timeout(_JOURNEY_TIMEOUT_S + 120)
-def test_pi_terminal_ensure_failure_keeps_tmux_diagnostic(tmp_path: Path) -> None:
+def test_pi_terminal_ensure_failure_keeps_tmux_diagnostic(
+    tmp_path: Path, pi_cli_server: Callable[[dict[str, str]], str]
+) -> None:
     shim_dir = tmp_path / "bin"
     shim_dir.mkdir()
     _make_failing_tmux(shim_dir)
@@ -156,10 +159,11 @@ def test_pi_terminal_ensure_failure_keeps_tmux_diagnostic(tmp_path: Path) -> Non
 
     omnigent = omnigent_console_script()
 
+    server_url = pi_cli_server(env)
     captured = io.BytesIO()
     child = pexpect.spawn(
         str(omnigent),
-        ["pi", "--server", ""],
+        ["pi", "--server", server_url],
         env=env,
         encoding=None,
         dimensions=(_PTY_ROWS, _PTY_COLS),
