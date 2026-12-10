@@ -44,7 +44,8 @@ export type WorkspacePlace =
       comparisonRoot?: string;
       fileTab?: true;
     }
-  | { kind: "pulls" }
+  /** `chosen`: the person asked for the list, so it stays the list even with one PR. */
+  | { kind: "pulls"; chosen?: true }
   | {
       kind: "pull";
       url: string;

@@ -4,7 +4,7 @@
 // follows what it shows.
 
 import { SearchIcon } from "lucide-react";
-import { lazy, Suspense, useCallback, useMemo } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { CompactShortcutKeys } from "@/components/ui/kbd";
@@ -21,6 +21,8 @@ import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { useSessionPullRequests } from "@/newPullRequestPage/hooks/useSessionPullRequests";
+import { sessionPullRequestsTarget } from "./pullRequestListBeside";
 import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
@@ -182,7 +184,9 @@ function PlaceView(props: WorkspacePlaceViewProps) {
  * else the classic one. Neither shows while the route is asked, so nothing flashes.
  */
 function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
-  if (!usePullRequestsV2()) return <ClassicPullRequestPlaceView {...props} />;
+  const pullRequestsV2 = usePullRequestsV2();
+  useOnlyPullRequestOpens(props.conversationId, props.place, pullRequestsV2, props.onNavigate);
+  if (!pullRequestsV2) return <ClassicPullRequestPlaceView {...props} />;
   const pending = (
     <div className="flex min-h-0 flex-1" data-testid="workspace-pull-request-place" />
   );
@@ -195,6 +199,32 @@ function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequ
       />
     </Suspense>
   );
+}
+
+/**
+ * The list a person didn't ask for moves to the session's only pull request, as the classic
+ * panel opens one PR's details: in place, so Back leaves the app as from any first page.
+ */
+function useOnlyPullRequestOpens(
+  conversationId: string,
+  place: PullRequestPlace,
+  enabled: boolean,
+  onNavigate: WorkspacePlaceViewProps["onNavigate"],
+) {
+  const listing = enabled && place.kind === "pulls" && place.chosen !== true;
+  // The server's list, branch-inferred PRs included; a host's read that finds one refreshes it.
+  const { data } = useSessionPullRequests(conversationId, undefined, { enabled: listing });
+  const target = data ? sessionPullRequestsTarget(data.prs.map((pr) => pr.url)) : null;
+  const only = listing && target?.kind === "pull" ? target.url : null;
+  const latestNavigate = useRef(onNavigate);
+  latestNavigate.current = onNavigate;
+  useEffect(() => {
+    if (only === null) return;
+    latestNavigate.current(
+      { kind: "pull", url: only, view: "summary", list: true },
+      { replace: true },
+    );
+  }, [only]);
 }
 
 function FilesPlaceView({

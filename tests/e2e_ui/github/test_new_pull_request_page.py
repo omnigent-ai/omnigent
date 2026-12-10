@@ -967,6 +967,33 @@ def test_a_long_pull_request_titles_tab_menu_keeps_a_menus_width(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_the_pull_requests_app_opens_the_sessions_only_pull_request(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """The app opens the session's one PR, here its branch's, until the list is asked for."""
+    with _pull_request_stack(tmp_path, linked=False) as session:
+        sidebar = _open_pull_request_list(page, session)
+        header_link = sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")
+        rows = sidebar.locator("[data-pull-request-row]").filter(visible=True)
+        expect(header_link.filter(visible=True).or_(rows).first).to_be_visible(timeout=60_000)
+        page.screenshot(path=str(tmp_path / "only-pull-request-light.png"))
+        page.emulate_media(color_scheme="dark")
+        page.screenshot(path=str(tmp_path / "only-pull-request-dark.png"))
+        page.emulate_media(color_scheme="light")
+        expect(header_link.filter(visible=True)).to_have_count(1)
+        # Asked for, the list stays the list, and still after a reload.
+        sidebar.get_by_role("button", name="Pull requests", exact=True).click()
+        expect(rows).to_have_count(1, timeout=30_000)
+        page.wait_for_timeout(3_000)
+        expect(header_link.filter(visible=True)).to_have_count(0)
+        page.reload()
+        open_right_rail(page)
+        expect(rows).to_have_count(1, timeout=60_000)
+        page.wait_for_timeout(3_000)
+        expect(header_link.filter(visible=True)).to_have_count(0)
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_link_a_pr_and_the_command_palette_open_the_link_picker(
     page: Page, unlinked_pull_request_session: PullRequestSession
 ) -> None:

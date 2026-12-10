@@ -75,6 +75,26 @@ vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
 // Pull Requests v2: off unless a test turns it on.
 const pullRequestsV2 = vi.hoisted(() => ({ on: false }));
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestsV2.on }));
+// The session's PRs as the server lists them; undefined while the list loads.
+const sessionPrs = vi.hoisted(() => ({
+  urls: undefined as string[] | undefined,
+  enabled: [] as boolean[],
+}));
+vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", () => ({
+  useSessionPullRequests: (
+    _session: string | undefined,
+    _live: unknown,
+    { enabled = true }: { enabled?: boolean } = {},
+  ) => {
+    sessionPrs.enabled.push(enabled);
+    return {
+      data:
+        enabled && sessionPrs.urls
+          ? { prs: sessionPrs.urls.map((url) => ({ url })), synced: true }
+          : undefined,
+    };
+  },
+}));
 const newPage = vi.hoisted(() => ({ props: null as Record<string, unknown> | null, loads: 0 }));
 // The factory runs when the page's module is first imported, which `loads` counts.
 vi.mock("./PullRequestPlaceView", () => {
@@ -180,14 +200,15 @@ function renderView(
       />
     );
   }
-  render(
+  const tree = () => (
     <QueryClientProvider client={client}>
       <TooltipProvider>
         <View />
       </TooltipProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { onNavigate, onOpen, fileSettings };
+  const rendered = render(tree());
+  return { onNavigate, onOpen, fileSettings, rerender: () => rendered.rerender(tree()) };
 }
 
 const toggleCommands = () =>
@@ -207,6 +228,8 @@ beforeEach(() => {
   pageRoute.value = null;
   pageRoute.asked = 0;
   pullRequestsV2.on = false;
+  sessionPrs.urls = undefined;
+  sessionPrs.enabled = [];
   newPage.props = null;
   window.localStorage.clear();
   for (const key of Object.keys(captured) as (keyof typeof captured)[]) captured[key] = null;
@@ -597,6 +620,58 @@ describe("which pull request page a tab shows", () => {
   });
 });
 
+describe("the Pull Requests app with the session's only pull request", () => {
+  const ONLY = "https://github.com/acme/app/pull/7";
+  const opened = { kind: "pull", url: ONLY, view: "summary", list: true };
+
+  beforeEach(() => {
+    pullRequestsV2.on = true;
+  });
+
+  it.each([
+    ["the classic panel, without a route", null],
+    ["the new page, where the route serves it", { route: "server", key: "server:conv_1" } as const],
+  ])("opens its details in place, as the classic panel does, in %s", async (_label, route) => {
+    pageRoute.value = route;
+    sessionPrs.urls = [ONLY];
+    const { onNavigate } = renderView({ kind: "pulls" });
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a list that loads late, then opens it", async () => {
+    const { onNavigate, rerender } = renderView({ kind: "pulls" });
+    expect(onNavigate).not.toHaveBeenCalled();
+    sessionPrs.urls = [ONLY];
+    rerender();
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
+  });
+
+  it.each([
+    ["none", []],
+    ["two", [ONLY, PR]],
+  ])("keeps the list with %s", (_label, urls) => {
+    sessionPrs.urls = urls;
+    const { onNavigate } = renderView({ kind: "pulls" });
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("keeps a list the person asked for, and doesn't read the session's PRs for it", () => {
+    sessionPrs.urls = [ONLY];
+    const { onNavigate } = renderView({ kind: "pulls", chosen: true });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(sessionPrs.enabled.every((enabled) => !enabled)).toBe(true);
+  });
+
+  it("keeps the list with Pull Requests v2 off", () => {
+    pullRequestsV2.on = false;
+    sessionPrs.urls = [ONLY];
+    const { onNavigate } = renderView({ kind: "pulls" });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(sessionPrs.enabled.every((enabled) => !enabled)).toBe(true);
+  });
+});
+
 describe("pull request tab", () => {
   it("shows the session's pull requests in upstream's panel", () => {
     renderView({ kind: "pulls" }, { active: false });
@@ -641,7 +716,7 @@ describe("pull request tab", () => {
     const { onNavigate, onOpen } = renderView({ kind: "pull", url: PR, view: "summary" });
     captured.page!.onShowAllPullRequests();
     expect(onOpen).toHaveBeenCalledWith(
-      { place: { kind: "pulls" } },
+      { place: { kind: "pulls", chosen: true } },
       { opener: "user", disposition: "focus" },
     );
     expect(onNavigate).not.toHaveBeenCalled();

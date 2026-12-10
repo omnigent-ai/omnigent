@@ -113,9 +113,9 @@ export function pullRequestListAdded(current: PullRequestPlace): PlaceViewAction
   return { type: "navigate", place: { ...current, list: true }, replace: true };
 }
 
-/** The list a pull request's tab returns to: all of them, in this tab. */
+/** The list a pull request's tab returns to: all of them, in this tab, asked for. */
 export function pullRequestListShown(): PlaceViewAction {
-  return { type: "navigate", place: { kind: "pulls" }, replace: false };
+  return { type: "navigate", place: { kind: "pulls", chosen: true }, replace: false };
 }
 
 const SUBVIEW_NAMES = {

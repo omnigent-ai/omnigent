@@ -154,7 +154,7 @@ export function pullRequestChosen(
 export function allPullRequestsChosen(): PlaceViewAction {
   return {
     type: "open",
-    link: { place: { kind: "pulls" } },
+    link: { place: { kind: "pulls", chosen: true } },
     options: { opener: "user", disposition: "focus" },
   };
 }

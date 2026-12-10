@@ -85,7 +85,7 @@ describe("pull request tab", () => {
     ).toEqual({ type: "none" });
     expect(pullRequestListShown()).toEqual({
       type: "navigate",
-      place: { kind: "pulls" },
+      place: { kind: "pulls", chosen: true },
       replace: false,
     });
   });
