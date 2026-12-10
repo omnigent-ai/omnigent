@@ -21,6 +21,7 @@ vi.mock("@/store/chatStore", () => ({
 
 import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
 import { PullRequestRefreshFailedError } from "@/lib/pullRequestRefreshFailure";
+import { forgetRepositoryAccounts } from "@/pullRequestPage/pullRequestAccountScope";
 import { type PullRequestInfo, usePullRequestInfo } from "./usePullRequests";
 
 vi.mock("@/lib/pullRequestRpc", async (importOriginal) =>
@@ -95,7 +96,9 @@ beforeEach(() => {
   resetHostTransportRecovery();
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => new Response(JSON.stringify(answers.length > 1 ? answers.shift() : answers[0]))),
+    vi.fn(
+      async () => new Response(JSON.stringify(answers.length > 1 ? answers.shift() : answers[0])),
+    ),
   );
 });
 
@@ -105,8 +108,15 @@ afterEach(() => {
 });
 
 describe("a PR's read after the page has shown it", () => {
-  it("keeps the PR and fails when the read comes back without it", async () => {
-    answers = [loaded("Add offline PRs"), UNOPENED];
+  it.each([
+    ["gh pr view failed", UNOPENED, /couldn’t open the repository/],
+    [
+      "the host's sign-in check gave no answer",
+      { ...UNOPENED, accounts: [], accounts_check: "failed" },
+      /sign-in/,
+    ],
+  ])("keeps the PR and fails when %s", async (_case, failed, reason) => {
+    answers = [loaded("Add offline PRs"), failed];
     const client = renderProbe();
     await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
 
@@ -114,7 +124,7 @@ describe("a PR's read after the page has shown it", () => {
 
     await waitFor(() => expect(seen.error).toBeInstanceOf(PullRequestRefreshFailedError));
     expect(seen.info?.pr?.title).toBe("Add offline PRs");
-    expect((seen.error as Error).message).toMatch(/couldn’t open the repository/);
+    expect((seen.error as Error).message).toMatch(reason);
   });
 
   it("shows the next good read once one comes back", async () => {
@@ -130,9 +140,9 @@ describe("a PR's read after the page has shown it", () => {
     expect(seen.error).toBeNull();
   });
 
-  it("shows a sign-out gh answered for, as a first read would", async () => {
-    // gh's own check answered, and lists no account: the host is signed out.
-    const signedOut = { ...UNOPENED, accounts: [], selected_account: null };
+  it("shows a sign-in gh found failing, as a first read would", async () => {
+    // gh checked the account and its token fails.
+    const signedOut = { ...UNOPENED, accounts: [{ ...ACCOUNT, state: "error" }] };
     answers = [loaded("Add offline PRs"), signedOut];
     const client = renderProbe();
     await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
@@ -143,15 +153,16 @@ describe("a PR's read after the page has shown it", () => {
     expect(seen.error).toBeNull();
   });
 
-  it("keeps the PR when the host's sign-in check itself gave no answer", async () => {
-    answers = [loaded("Add offline PRs"), { ...UNOPENED, accounts: [], accounts_check: "failed" }];
+  it("shows the new account's answer after an account switch", async () => {
+    answers = [loaded("Add offline PRs"), UNOPENED];
     const client = renderProbe();
     await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
 
-    await act(() => client.refetchQueries());
+    // The switch saved another account for the repository; it can't open this PR.
+    await act(async () => forgetRepositoryAccounts(client, { session: "conv_2", prUrl: PR }));
 
-    await waitFor(() => expect(seen.error).toBeInstanceOf(PullRequestRefreshFailedError));
-    expect(seen.info?.pr?.title).toBe("Add offline PRs");
+    await waitFor(() => expect(seen.info?.pr).toBeNull());
+    expect(seen.error).toBeNull();
   });
 
   it("shows the host's answer on a first read that finds no PR", async () => {

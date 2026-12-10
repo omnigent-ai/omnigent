@@ -1,7 +1,4 @@
-// A pull request page that has shown its PR keeps it through a read that comes back without it.
-// The host can't tell a rate-limited or timed-out `gh pr view` from lost access to the repository,
-// and GitHub refuses whatever the account can't do, so the page keeps what it showed and says the
-// read failed. A sign-out `gh` answered for shows, as on a first read.
+// Keep a shown PR through a read that failed; a sign-in the host checked and found failing replaces it.
 
 import { githubRecovery } from "@/lib/codeHostRecovery";
 import type { NormalizedPullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
@@ -15,19 +12,21 @@ export class PullRequestRefreshFailedError extends Error {
 }
 
 /**
- * Whether `gh` answered that the host has no working sign-in: its account check gave an answer
- * (no `accounts_check: "failed"`), listing no account, or only ones whose check failed. A check
- * that timed out, or an older host that lists no accounts, says nothing.
+ * Whether `gh` checked the host's sign-in and found every listed account failing. An empty
+ * listing (an older gh's plain check gives one), an unchecked or timed-out account, or a check
+ * with no answer says nothing.
  */
 function definitelySignedOut(next: NormalizedPullRequestInfo): boolean {
   const accounts = next.auth.accounts;
-  if (next.accounts_check === "failed" || accounts === null) return false;
-  return accounts.every((account) => account.state !== "success" && account.state !== "timeout");
+  if (next.auth.authenticated || next.accounts_check === "failed" || !accounts?.length) {
+    return false;
+  }
+  return accounts.every((account) => account.state === "error");
 }
 
 /**
  * Whether `next` lost a PR `previous` showed: it's the same PR's read, and it found no PR because
- * the host couldn't confirm its sign-in or open the repository. A definite sign-out, or an answer
+ * the host couldn't confirm its sign-in or open the repository. A failing sign-in, or an answer
  * that the workspace has no git repo, remote or CLI, or no PR for its branch, is a real change and
  * replaces it.
  */
@@ -36,6 +35,8 @@ export function lostLoadedPullRequest(
   next: NormalizedPullRequestInfo,
 ): boolean {
   const shown = previous?.pr?.url;
+  // After an account switch the new account's answer shows, whatever it is.
+  if (previous?.account_changed) return false;
   if (!shown || next.pr || !next.available || next.reason === "no_remote") return false;
   const selected = next.selected_pr_url;
   if (selected && selected.toLowerCase() !== shown.toLowerCase()) return false;
@@ -54,6 +55,6 @@ export function lostPullRequestReason(next: NormalizedPullRequestInfo): string {
     case "sign-in-not-working":
       return "The session’s host couldn’t confirm its GitHub sign-in.";
     default:
-      return "The session’s host couldn’t open the repository. GitHub may not have answered, or the account may have lost access.";
+      return "The session’s host couldn’t open the repository. The code host may not have answered, or the account may have lost access.";
   }
 }

@@ -4622,9 +4622,9 @@ describe("on the new pull request page", () => {
       ).toBe(true),
     );
     expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
-    expect(screen.getByRole("textbox", { name: "New PR comment" })).toHaveValue(
-      "Looks good once CI passes",
-    );
+    // The same editor, never remounted: a restored copy would be a new node.
+    expect(screen.getByRole("textbox", { name: "New PR comment" })).toBe(box);
+    expect(box).toHaveValue("Looks good once CI passes");
   });
 
   it("keeps a half-written comment when the page switches", async () => {

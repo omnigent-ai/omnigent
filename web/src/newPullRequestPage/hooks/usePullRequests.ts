@@ -469,6 +469,8 @@ export interface PullRequestInfo {
    * rate limited), so its accounts may be the last good ones. Never a sign-out.
    */
   accounts_check?: "failed";
+  /** Set on the page only, once an account switch made this read's account unknown. */
+  account_changed?: true;
   /** Set by this client on an overview restored from this device, until GitHub answers again. */
   restored?: true;
   /**
