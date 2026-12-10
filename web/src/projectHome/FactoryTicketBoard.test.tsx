@@ -3557,66 +3557,86 @@ describe("Factory ticket board levels", () => {
     expect(await within(reopened).findByText("It loops after sign-in.")).toBeInTheDocument();
   });
 
-  it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
-    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
-    const pullRequest = "https://github.com/example/repo/pull/7";
-    const recorded = serve({
-      owned: false,
-      level: LEVEL_READ,
-      override: (_method, path) => {
-        if (path === `${ticketPath}/pull-requests`)
-          return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
-        if (path === `${ticketPath}/pull-requests/status`) {
-          const checks = { failing: 0, pending: 0, total: 0, partial: false };
-          const closed = { url: pullRequest, state: "CLOSED", is_draft: false, checks };
-          return [200, { object: "list", data: [{ ...closed, merge_state_status: null }] }];
-        }
-        return undefined;
-      },
-    });
-    renderHome(true);
-    const unreadCard = await screen.findByRole("link", { name: /Fix the login redirect/ });
-    expect(unreadCard).toHaveTextContent("Unread");
-    // New activity shows on the comment count, in the highlight color with a dot.
-    expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveAttribute("data-unread");
-    expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveClass(
-      "text-brand-accent",
-    );
-    const panel = await openTicketCard();
-    expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
-    // A Viewer sees the ticket's pull requests and their live state too.
-    const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
-    expect(await within(pullRequests).findByTestId("pr-status-pills")).toHaveTextContent(
-      /^Closed$/,
-    );
-    expect(within(panel).getByText("It loops after sign-in.")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /New ticket/ })).toBeNull();
-    expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
-    expect(within(panel).queryByRole("combobox", { name: "Stage" })).toBeNull();
-    expect(within(panel).queryByRole("button", { name: "Edit description" })).toBeNull();
-    await waitFor(() =>
-      expect(recorded).toContainEqual({
-        method: "POST",
-        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
-        body: { position: 1 },
-      }),
-    );
-    expect(recorded.filter((request) => request.method !== "GET").map((r) => r.path)).toEqual([
-      `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
-    ]);
-    // Reading it clears its card's unread dot.
-    const lane = screen.getByRole("region", { name: "Open" });
-    await waitFor(() =>
-      expect(
-        within(lane).getByRole("link", { name: /Fix the login redirect/ }),
-      ).not.toHaveTextContent("Unread"),
-    );
-    const readComments = within(
-      within(lane).getByRole("link", { name: /Fix the login redirect/ }),
-    ).getByTestId("factory-card-comments");
-    expect(readComments).not.toHaveAttribute("data-unread");
-    expect(readComments).not.toHaveClass("text-brand-accent");
-  });
+  // An unread ticket with no comments yet still shows its unread mark on the comment slot.
+  it.each([1, 0])(
+    "shows a Viewer the board and the ticket read-only, and marks what they read (%i comments)",
+    async (comments) => {
+      const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      const pullRequest = "https://github.com/example/repo/pull/7";
+      const recorded = serve({
+        owned: false,
+        level: LEVEL_READ,
+        override: (method, path, _body, url) => {
+          if (
+            method === "GET" &&
+            path === `/v1/projects/${PROJECT_ID}/tickets` &&
+            url.searchParams.get("stage_id") === "open"
+          )
+            return [200, { object: "list", data: [ticket({ comment_count: comments })] }];
+          if (path === ticketPath) return [200, ticket({ comment_count: comments })];
+          if (path === `${ticketPath}/pull-requests`)
+            return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
+          if (path === `${ticketPath}/pull-requests/status`) {
+            const checks = { failing: 0, pending: 0, total: 0, partial: false };
+            const closed = { url: pullRequest, state: "CLOSED", is_draft: false, checks };
+            return [200, { object: "list", data: [{ ...closed, merge_state_status: null }] }];
+          }
+          return undefined;
+        },
+      });
+      renderHome(true);
+      const unreadCard = await screen.findByRole("link", { name: /Fix the login redirect/ });
+      expect(unreadCard).toHaveTextContent("Unread");
+      // New activity shows on the comment count, in the highlight color with a dot.
+      expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveAttribute(
+        "data-unread",
+      );
+      expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveClass(
+        "text-brand-accent",
+      );
+      if (comments === 0)
+        expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveTextContent(
+          /^Unread$/,
+        );
+      const panel = await openTicketCard();
+      expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
+      // A Viewer sees the ticket's pull requests and their live state too.
+      const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
+      expect(await within(pullRequests).findByTestId("pr-status-pills")).toHaveTextContent(
+        /^Closed$/,
+      );
+      expect(within(panel).getByText("It loops after sign-in.")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /New ticket/ })).toBeNull();
+      expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
+      expect(within(panel).queryByRole("combobox", { name: "Stage" })).toBeNull();
+      expect(within(panel).queryByRole("button", { name: "Edit description" })).toBeNull();
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "POST",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+          body: { position: 1 },
+        }),
+      );
+      expect(recorded.filter((request) => request.method !== "GET").map((r) => r.path)).toEqual([
+        `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+      ]);
+      // Reading it clears its card's unread dot.
+      const lane = screen.getByRole("region", { name: "Open" });
+      await waitFor(() =>
+        expect(
+          within(lane).getByRole("link", { name: /Fix the login redirect/ }),
+        ).not.toHaveTextContent("Unread"),
+      );
+      const readCard = within(lane).getByRole("link", { name: /Fix the login redirect/ });
+      if (comments === 0) {
+        expect(within(readCard).queryByTestId("factory-card-comments")).toBeNull();
+        return;
+      }
+      const readComments = within(readCard).getByTestId("factory-card-comments");
+      expect(readComments).not.toHaveAttribute("data-unread");
+      expect(readComments).not.toHaveClass("text-brand-accent");
+    },
+  );
 
   it("shows a pull request an agent links while the ticket is open", async () => {
     let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
