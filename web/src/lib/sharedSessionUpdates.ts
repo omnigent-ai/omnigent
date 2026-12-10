@@ -642,6 +642,17 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       this.tryRejoin(message.leader);
       return;
     }
+    if (this.mode === "pending" && message.type !== "leader") {
+      // Already asked to join, so asking again would only make the leader restate
+      // every tab's rows. The leader isn't watching this tab's rows yet, so rows are
+      // none of its business; what isn't about a watched row is for every tab.
+      if (message.type !== "frame") return;
+      const { frame } = message;
+      if (frame.type === "snapshot" || frame.type === "removed") return;
+      const announced = frameForTab(frame, new Set(), new Set(message.discovered));
+      if (announced !== null) this.deliver(announced);
+      return;
+    }
     // A leader this tab hasn't joined: a new one took over, so join it.
     if (message.type === "leader" || message.leader !== this.leaderId) {
       this.leaderId = null;

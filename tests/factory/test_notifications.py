@@ -788,10 +788,10 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
 
 
 @pytest.mark.asyncio
-async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
+async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Inactive projects drain from the outbox without starving an active project."""
+    """Inactive projects stay pending while pagination reaches an active project."""
     monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
     # Their ids sort first, so their events come first in the outbox.
     turned_off = board.project("0" * 31 + "1")
@@ -832,21 +832,22 @@ async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
         passes += 1
     assert board.sent.to() == [lead] and passes == 4
     page = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
-    assert page.items == []
-    skipped_page = board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED])
-    assert skipped_page.next_cursor is not None
-    skipped = (
-        skipped_page.items
+    assert page.next_cursor is not None
+    pending = (
+        page.items
         + board.factory.tickets.pending_notifications(
-            [NOTIFICATION_SKIPPED], after=skipped_page.next_cursor
+            [NOTIFICATION_PENDING], after=page.next_cursor
         ).items
     )
-    assert {event.project_id for event in skipped} == {
+    assert len(pending) == 36
+    assert {event.project_id for event in pending} == {
         turned_off.id,
-        deleted.id,
         flag_off.id,
         unverified.id,
     }
+    skipped_page = board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED])
+    assert skipped_page.next_cursor is None
+    assert {event.project_id for event in skipped_page.items} == {deleted.id}
     # The off owner's flag was read for that owner and in their scope.
     assert ("off@example.com", 0, "off@example.com") in board.flag_reads
 
@@ -2272,19 +2273,22 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(board: _Boa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["create", "enter", "storage", "query"])
+@pytest.mark.parametrize("phase", ["create", "enter", "storage", "query", "flag", "flag-handoff"])
 async def test_background_provider_outage_isolated_and_aged_events_expire(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     phase: str,
 ) -> None:
-    """One workspace's provider outage leaves other deliveries live and expires unopened work."""
+    """Inactive handoffs expire, ending project reads that ordinary delivery tests miss."""
     from contextlib import contextmanager
     from contextvars import ContextVar
 
     from omnigent.factory import background
 
+    pending_state = (
+        NOTIFICATION_HANDOFF_PENDING if phase == "flag-handoff" else NOTIFICATION_PENDING
+    )
     projects = {}
     for workspace in (0, 7, 9):
         with workspace_scope(workspace):
@@ -2292,6 +2296,12 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
             lead = board.lead(project)
             ticket = board.ticket(project)
             board.comment(project, ticket, "Deliver this")
+            if workspace == 7 and phase == "flag-handoff":
+                event = board.factory.tickets.first_event(project.id, ticket, "comment")
+                assert event is not None
+                assert board.factory.tickets.set_notification_state(
+                    event, NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[lead]
+                )
             projects[workspace] = (project, ticket, lead)
     visited = []
     principal: ContextVar[int | None] = ContextVar("notification_principal", default=None)
@@ -2302,10 +2312,14 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
         assert current_workspace_id() == workspace
         if unavailable and workspace == 7 and phase == "enter":
             raise envelope.EnvelopeCipherUnavailableError("private principal details")
+        if unavailable and workspace == 7 and phase in {"flag", "flag-handoff"}:
+            # A false flag has no exception to distinguish a transient failure from an opt-out.
+            board.flag_off.add(OWNER)
         token = principal.set(workspace)
         try:
             yield
         finally:
+            board.flag_off.discard(OWNER)
             principal.reset(token)
 
     def provider(workspace):
@@ -2326,7 +2340,8 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
                 raise OperationalError("SELECT", {}, Exception("private storage details"))
         return read_events(events)
 
-    monkeypatch.setattr(board.factory.tickets, "notification_events", storage)
+    if phase not in {"flag", "flag-handoff"}:
+        monkeypatch.setattr(board.factory.tickets, "notification_events", storage)
     if phase == "query":
         pending_page = board.factory.tickets.pending_notifications
         page_size = sum(
@@ -2352,27 +2367,45 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     assert set(visited) == {0, 7, 9}
     project, ticket, _lead = projects[7]
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+        assert board.states(project, ticket) == [pending_state]
     pending = next(
         event
-        for event in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+        for event in board.factory.tickets.pending_notifications([pending_state]).items
         if event.workspace_id == 7 and event.ticket_id == ticket and event.kind == "comment"
     )
     clock = board.worker._clock
     boundary = pending.created_at + notifications.PENDING_MAX_AGE_SECONDS
+    if phase == "flag-handoff":
+        boundary += notifications.HANDOFF_SAVE_GRACE_SECONDS
     monkeypatch.setattr(board.worker, "_clock", lambda: boundary - 1)
-    assert await board.worker.run_pass()
+    with recorded_statements(board.db_uri) as statements:
+        assert await board.worker.run_pass()
+    if phase in {"flag", "flag-handoff"}:
+        assert (
+            sum(statement.lstrip().upper().startswith("SELECT") for statement in statements) == 8
+        )
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+        assert board.states(project, ticket) == [pending_state]
     monkeypatch.setattr(board.worker, "_clock", lambda: boundary)
     assert not await board.worker.run_pass()
     with workspace_scope(7):
         assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    if phase == "flag-handoff":
+        with recorded_statements(board.db_uri) as settled_statements:
+            assert not await board.worker.run_pass()
+        queries = [
+            statement
+            for statement in settled_statements
+            if not statement.lstrip().upper().startswith(("PRAGMA", "BEGIN"))
+        ]
+        assert len(queries) == 7
+        assert all("project_ticket_events" in statement for statement in queries)
     assert "private principal details" not in caplog.text
     assert "private storage details" not in caplog.text
-    assert (
-        "storage unavailable" if phase in {"storage", "query"} else "workspace 7"
-    ) in caplog.text
+    if phase not in {"flag", "flag-handoff"}:
+        assert (
+            "storage unavailable" if phase in {"storage", "query"} else "workspace 7"
+        ) in caplog.text
     monkeypatch.setattr(board.worker, "_clock", clock)
     with workspace_scope(7):
         board.comment(project, ticket, "Deliver after principal recovery")

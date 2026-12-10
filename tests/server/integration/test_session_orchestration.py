@@ -2703,6 +2703,50 @@ async def test_cancelled_request_still_finishes_an_independent_create(
         await auth_app.state.startup_inputs.shutdown()
 
 
+async def test_cancelled_child_create_is_removed_after_its_insert_lands(
+    auth_client, peers, db_uri, monkeypatch
+):
+    """A child create cancelled while its session is inserted is undone once the insert lands.
+
+    The insert's thread outlives the cancelled await; the undo still needs the session
+    it stores, or the child stays behind.
+    """
+    import asyncio
+    import threading
+
+    source, _, _ = peers
+    stored, delivered = threading.Event(), threading.Event()
+    inserted: list[str] = []
+    create = SqlAlchemyConversationStore.create_conversation
+
+    def held_create(self, *args, **kwargs):
+        conversation = create(self, *args, **kwargs)
+        if kwargs.get("parent_conversation_id") == source["id"]:
+            inserted.append(conversation.id)
+            stored.set()
+            # The row is committed; its result reaches the request only after the cancel.
+            assert delivered.wait(5)
+        return conversation
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "create_conversation", held_create)
+    request = asyncio.create_task(
+        auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(stored.wait, 5)
+        request.cancel()
+        delivered.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        delivered.set()
+    [child_id] = inserted
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
+
+
 async def test_cancelled_child_create_is_removed_after_its_grant_lands(
     auth_client, peers, db_uri, monkeypatch
 ):

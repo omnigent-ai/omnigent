@@ -520,8 +520,18 @@ class FactoryNotifications:
         owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
         with owner_scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
-                await self._settle_all(events, NOTIFICATION_SKIPPED)
-                return False
+                again = False
+                for event in events:
+                    if (
+                        event.notification_state == NOTIFICATION_HANDOFF_PENDING
+                        and self._clock() - event.created_at
+                        >= PENDING_MAX_AGE_SECONDS + HANDOFF_SAVE_GRACE_SECONDS
+                    ):
+                        state = await self._expired_handoff(project, event)
+                        again |= state == NOTIFICATION_HANDOFF_PENDING
+                    else:
+                        again |= await self._expire_unopened([event])
+                return again
             if events[0].notification_state == NOTIFICATION_DIGEST:
                 imported = False
                 for event in events:
@@ -994,7 +1004,9 @@ class FactoryNotifications:
                 return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
         return None
 
-    async def _expired_handoff(self, project: Project, event: TicketEvent) -> int | None:
+    async def _expired_handoff(
+        self, project: Project, event: TicketEvent | PendingNotification
+    ) -> int | None:
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
             return NOTIFICATION_SKIPPED
 

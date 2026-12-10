@@ -971,6 +971,36 @@ def _publish_and_persist_resource_event(
     :param conversation_store: Store for persisting the item.
     :param resource: Full resource dict for created events.
     """
+    item = _publish_resource_event(session_id, event_type, resource_id, resource_type, resource)
+    _persist_resource_event(session_id, item, conversation_store)
+
+
+async def _publish_and_persist_resource_event_off_loop(
+    session_id: str,
+    event_type: str,
+    resource_id: str,
+    resource_type: str,
+    conversation_store: ConversationStore,
+    resource: dict[str, Any] | None = None,
+) -> None:
+    """:func:`_publish_and_persist_resource_event` with the append in a worker thread.
+
+    The event is still published first, on the loop. The append is a synchronous
+    database write, so it runs in a thread that a cancelled caller waits for.
+    Parameters are those of :func:`_publish_and_persist_resource_event`.
+    """
+    item = _publish_resource_event(session_id, event_type, resource_id, resource_type, resource)
+    await to_thread_joined(_persist_resource_event, session_id, item, conversation_store)
+
+
+def _publish_resource_event(
+    session_id: str,
+    event_type: str,
+    resource_id: str,
+    resource_type: str,
+    resource: dict[str, Any] | None,
+) -> NewConversationItem:
+    """Publish a resource SSE event; return the conversation item that records it."""
     from omnigent.entities.conversation import ResourceEventData
 
     sse_payload: dict[str, Any] = {"type": event_type}
@@ -983,7 +1013,7 @@ def _publish_and_persist_resource_event(
 
     session_stream.publish(session_id, sse_payload)
 
-    item = NewConversationItem(
+    return NewConversationItem(
         type="resource_event",
         response_id=session_id,
         data=ResourceEventData(
@@ -993,6 +1023,12 @@ def _publish_and_persist_resource_event(
             resource=resource,
         ),
     )
+
+
+def _persist_resource_event(
+    session_id: str, item: NewConversationItem, conversation_store: ConversationStore
+) -> None:
+    """Append a resource event's conversation item; a failure is logged, not raised."""
     try:
         conversation_store.append(session_id, [item])
     except (AttributeError, TypeError, ValueError, RuntimeError):
@@ -11006,13 +11042,18 @@ async def _stream_live_events(
     emitting ``session.heartbeat`` events on a fixed cadence (see
     :data:`_SESSION_STREAM_HEARTBEAT_INTERVAL_S`). Without that,
     a stream that sits between turns has nothing crossing the wire;
-    the client's SSE read-timeout and this route's
-    ``request.is_disconnected()`` check (only polled on event
-    arrival) both lag for minutes after a half-open socket forms
+    the client's SSE read-timeout and the server's disconnect
+    detection both lag for minutes after a half-open socket forms
     (e.g. after a laptop sleep). The heartbeat gives both sides a
     regular byte to fire against.
 
-    :param request: The FastAPI request, used to detect disconnect.
+    A client disconnect ends the stream without a per-event check:
+    ``StreamingResponse`` cancels this generator when the ASGI server
+    reports ``http.disconnect``, or when a send to the gone client
+    fails, whether or not events are flowing.
+
+    :param request: The FastAPI request, used to authorize
+        child-session events.
     :param session_id: Session/conversation identifier whose stream
         to subscribe to, e.g. ``"conv_abc123"``.
     :param on_subscribed: Optional snapshot-on-connect hook forwarded to
@@ -11068,8 +11109,6 @@ async def _stream_live_events(
             )
         ) as live_events:
             async for event in live_events:
-                if await request.is_disconnected():
-                    break
                 event_type = event.get("type")
                 if not isinstance(event_type, str):
                     raise ValueError(
@@ -14027,6 +14066,7 @@ __all__ = [
     "_prune_pre_resolved_harness_elicitations",
     "_prune_session_read_state",
     "_publish_and_persist_resource_event",
+    "_publish_and_persist_resource_event_off_loop",
     "_publish_btw_sidechat",
     "_publish_changed_files_invalidated",
     "_publish_codex_approval_mode",
