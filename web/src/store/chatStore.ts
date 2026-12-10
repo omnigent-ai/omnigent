@@ -4278,7 +4278,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (next !== null) {
         const resend = setTimeout(
           () => {
-            if (owns()) attempt(next);
+            if (!owns()) return;
+            // A timer that fired late (a sleeping laptop) doesn't stretch the budget.
+            if (rateLimitBudgetSpent(next)) refused(spentRateLimit(), next);
+            else attempt(next);
           },
           Math.max(0, next.at - Date.now()),
         );

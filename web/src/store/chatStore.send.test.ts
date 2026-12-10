@@ -2546,6 +2546,37 @@ describe("chatStore — stop", () => {
       });
     });
 
+    it("gives up on a stop whose resend timer fired past its budget", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const warned = vi.spyOn(toast, "warning");
+      onTestFinished(() => warned.mockRestore());
+      runningTurn();
+      const seen = answerInterrupts(
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      // The refusal is handled and its resend scheduled (at least 1 s out).
+      await vi.advanceTimersByTimeAsync(100);
+      // A sleeping laptop: the clock moves past the budget before the timer runs.
+      const realNow = Date.now.bind(Date);
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 61_000);
+      onTestFinished(() => clock.mockRestore());
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(seen.posts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(warned).toHaveBeenCalledTimes(1);
+    });
+
     it("doesn't resend a refused interrupt once its turn has ended", async () => {
       vi.useFakeTimers();
       onTestFinished(() => {

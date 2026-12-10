@@ -907,7 +907,8 @@ export function WorkingIndicator() {
     blockedOn,
     scopedConversationId ? scopedState.status === "streaming" : rootLocalSending,
   );
-  if (waitsOnBackgroundAgents) {
+  // A stop still waiting for the server outranks what the session waits on.
+  if (waitsOnBackgroundAgents && !stopRequested) {
     // The turn ended and the composer is free, but the session isn't idle:
     // name the agent it still waits on rather than shimmering "Working…".
     const label = backgroundAgentsLabel(backgroundAgents);
@@ -930,7 +931,7 @@ export function WorkingIndicator() {
   // Background shells outliving a finished turn keep the session in progress,
   // but the agent isn't thinking: show the static terminal glyph, not a spinner.
   // The main composer's pill announces the count; side chats have no pill.
-  if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking)) {
+  if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking) && !stopRequested) {
     const label = `${bgCount} background task${bgCount === 1 ? "" : "s"} running`;
     return (
       <>
