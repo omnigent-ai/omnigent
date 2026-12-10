@@ -1094,13 +1094,24 @@ class FactoryRuntime:
                 return None
         return session
 
-    def project_session(self, project: Project, session_id: str | None) -> Conversation | None:
+    def project_session(
+        self,
+        project: Project,
+        session_id: str | None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
         """*session_id* when it may receive *project*'s ticket deliveries: an open session
         filed in the project and owned by the project's owner. Otherwise ``None``, and a
         session outside the project or its owner's sessions is logged."""
         if session_id is None or self._sessions is None:
             return None
-        session = self._sessions.get_conversation(session_id)
+        if label_keys is None:
+            session = self._sessions.get_conversation(session_id)
+        else:
+            session = self._sessions.get_conversation(
+                session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
+            )
         if session is None or session.archived or is_session_closed(session.labels, session.title):
             return None
         owner = self._session_owner(session) if self._session_owner is not None else None

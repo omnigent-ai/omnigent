@@ -30,6 +30,7 @@ from tests.e2e_ui.files._diffs_review import (
 )
 from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
+    _pick_comparison,
     git_session,  # noqa: F401 — shared real-host fixture
 )
 
@@ -624,6 +625,49 @@ def test_a_million_line_review_loads_and_find_searches_it_without_a_long_stall(
     expect(review.get_by_text("export const value0_5000 = 'large';")).to_be_in_viewport(
         timeout=30_000
     )
+
+
+# Enough files that loading every one ahead of the last takes tens of seconds on a real host.
+_SCROLLED_FILE_COUNT = 1_500
+
+
+def _scrolled_file(index: int) -> str:
+    return f"src/scroll/File{index:04}.ts"
+
+
+def test_files_scrolled_to_in_a_large_review_load_before_the_ones_above_them(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Wheeling quickly to the end of 1,500 changed files shows the files on screen within
+    seconds, though most files above them haven't loaded yet."""
+    base_url, session_id = git_session
+    files = {
+        _scrolled_file(index): ("", f"export const value{index} = 'scrolled';\n")
+        for index in range(_SCROLLED_FILE_COUNT)
+    }
+    commit_then_edit(_repository(tmp_path), files)
+    sidebar, review = open_diffs(page, base_url, session_id)
+    _pick_comparison(page, sidebar, "All branch changes")
+    last = _SCROLLED_FILE_COUNT - 1
+    last_header = file_header(review, _scrolled_file(last))
+    expect(file_header(review, _scrolled_file(0))).to_be_visible(timeout=60_000)
+
+    scroller = review.locator(".diff-review-scroll")
+    scroller.hover()
+    for _ in range(200):
+        if _in_view(last_header, scroller):
+            break
+        page.mouse.wheel(0, 4_000)
+        page.wait_for_timeout(20)
+    expect(last_header).to_be_in_viewport()
+
+    # The files on screen load next: long before every file above them could.
+    for index in (last, last - 3):
+        expect(review.get_by_text(f"export const value{index} = 'scrolled';")).to_be_visible(
+            timeout=10_000
+        )
 
 
 # The rich diff's look, read from the rendered page: an added section's bar and tint, a changed

@@ -4519,8 +4519,6 @@ async def test_run_prewarms_zygote_during_capability_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Runner prewarming overlaps the dial, and a dial that hangs does not hold discovery back."""
-    from tests.budgets import budget
-
     monkeypatch.setattr("omnigent.host.connect._FIRST_DIAL_WARMUP_MAX_WAIT_S", 0.01)
     host = _make_host_process()
     host._zygote = _FakeZygote(fail_at="none", running=True)  # type: ignore[assignment]

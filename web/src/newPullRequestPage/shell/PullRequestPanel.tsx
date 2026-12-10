@@ -53,7 +53,10 @@ import {
 import { CommentReactionsBar } from "@/pullRequestComments/CommentReactionsBar";
 import { PullRequestCommentEditSurface } from "@/pullRequestComments/PullRequestCommentEditSurface";
 import { PullRequestCommentRecoveries } from "@/pullRequestComments/PullRequestCommentRecoveries";
-import { PullRequestCommentComposer } from "./PullRequestCommentComposer";
+import {
+  PullRequestAddCommentButton,
+  PullRequestCommentComposer,
+} from "./PullRequestCommentComposer";
 import {
   EarlierConversations,
   PullRequestChangesReview,
@@ -241,7 +244,7 @@ import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWor
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
 import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { PullRequestStackScope } from "@/pullRequestPage/PullRequestStack";
-import { changedFilesTabCount } from "@/pullRequestPage/pullRequestSections";
+import { changesTabCount, pullRequestLineTotals } from "@/pullRequestPage/pullRequestSections";
 import { useShownChangesPair } from "@/pullRequestPage/useShownChangesPair";
 import { DiffReviewBaseMenu } from "@/components/diff-review/DiffReviewBaseMenu";
 import { useBaseMenuFocusHandoff } from "@/components/diff-review/useBaseMenuFocusHandoff";
@@ -404,6 +407,7 @@ import {
 } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 import { CommentTimeLink } from "@/pullRequestComments/CommentTimeLink";
+import { AddCommentCommandScope } from "@/lib/commentBoxOpenRequests";
 
 // Upstream's pull request page imports these from the panel.
 export { refreshSessionPullRequests, useSessionHostOffline as useHostOffline };
@@ -2899,7 +2903,7 @@ function PullRequestDetailsProviders({
               {...references}
             >
               <MarkdownCompletionProvider source={completion}>
-                {children}
+                <AddCommentCommandScope>{children}</AddCommentCommandScope>
               </MarkdownCompletionProvider>
             </PullRequestReferenceScope>
           </PullRequestAttachmentsProvider>
@@ -4200,6 +4204,8 @@ export function PullRequestPanelDetails({
       provider={copy}
     />
   );
+  // Activity's Add a comment opens the pinned box, the page's one comment box.
+  const activityAddComment = canEdit && data.selected_pr_url && <PullRequestAddCommentButton />;
   // A push opens its commit on Commits, where this PR shows them.
   const openCommit = showCommitsTab
     ? (sha: string) => {
@@ -4235,6 +4241,7 @@ export function PullRequestPanelDetails({
         openCommit={openCommit}
         revealRequest={activityReveal.request}
         onRevealSettled={activityReveal.settle}
+        addComment={activityAddComment}
       />
     </>
   );
@@ -4268,7 +4275,7 @@ export function PullRequestPanelDetails({
     selectedPrUrl: data.selected_pr_url ?? null,
     titleEditable: canEdit && editCapabilities.details,
     files: completeFiles,
-    lineTotals: completeFiles && changedLineTotals(completeFiles),
+    lineTotals: pullRequestLineTotals(pr, () => completeFiles && changedLineTotals(completeFiles)),
     mergeStatus: pullRequestStatusDisplay(pr, mergeReadiness),
     headChecks: pr.checks,
     heading: showHeading ? <PanelTitle /> : undefined,
@@ -4288,7 +4295,7 @@ export function PullRequestPanelDetails({
       shown: shownTab,
       select: setActiveTab,
       commits: { shown: showCommitsTab, count: commits.data?.total_count },
-      changes: changedFilesTabCount(changes.data),
+      changes: changesTabCount(pr, changes.data),
     },
     sections: {
       reviewers: reviewersSection,

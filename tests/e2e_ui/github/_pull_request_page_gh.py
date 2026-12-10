@@ -10,7 +10,8 @@ branch's PR, and any others the session links, read by URL or number. The list's
 stats read answers each PR's diff size and update time from ``config["stats"]``.
 Its one write, ``gh pr ready``, changes whether the PR is a draft in ``pending.json``, which
 every read answers from. A test pushes to the PR with :func:`push`, which moves its head in
-``pending.json`` too; the PR's files and patch at each head come from ``config["revisions"]``.
+``pending.json`` too; the PR's files and patch at each head come from ``config["revisions"]``,
+and :func:`slow_changes` holds them back.
 
 It's built on ``_gh_shim.py``'s prelude, installer and call log, so every call lands in
 ``gh-calls.log`` with its exit code and a call it doesn't know fails. It's a separate script
@@ -30,6 +31,7 @@ FAKE_GH = (
     GH_STAND_IN_PRELUDE
     + r"""
 import subprocess
+import time
 
 repo = config["repo"]
 owner = repo.split("/")[0]
@@ -134,7 +136,11 @@ if args[:1] == ["api"] and commit_lookup and not on_branch():
     answer([])
 if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
     answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
+# A slow GitHub keeps the PR's files and patch back, though its overview answers at once.
+slow_changes = state.get("slow_changes", False)
 if args[:2] == ["pr", "diff"] and number in args:
+    if slow_changes:
+        time.sleep(20)
     finish(0, text=revision["patch"])
 if args[:2] == ["pr", "ready"]:
     state["draft"] = "--undo" in args
@@ -169,6 +175,8 @@ if args[:1] == ["api"] and f"repos/{repo}/pulls" in args and any(
 if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}" in args:
     answer({**pull(), "changed_files": len(revision["files"])})
 if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}/files?per_page=100" in args:
+    if slow_changes:
+        time.sleep(20)
     # ``--slurp`` answers a list of pages.
     answer([revision["files"]] if "--slurp" in args else revision["files"])
 if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}/commits?per_page=100" in args:
@@ -224,6 +232,12 @@ def fake_state(binary: Path) -> dict[str, Any]:
     return json.loads(state.read_text()) if state.exists() else {}
 
 
+def slow_changes(binary: Path) -> None:
+    """From now on, the PR's files and patch take 20 s to answer; its overview doesn't wait."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "slow_changes": True}))
+
+
 def take_pull_request_off_branch(binary: Path) -> None:
     """From now on, the checkout's branch has no PR; it can still be read by number."""
     state = fake_state(binary)
@@ -249,6 +263,7 @@ def pull_request_config(
     head_ref: str | None = None,
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
+    size: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -262,8 +277,11 @@ def pull_request_config(
     :param head_ref: The head branch's name as GitHub reports it; ``feature`` by default.
     :param body: The PR's description, in place of the stand-in's own.
     :param comments: The PR's conversation comments, as ``gh pr view`` and GraphQL read them.
+    :param size: The ``additions``, ``deletions``, ``changedFiles`` and ``updatedAt`` the PR's
+        overview reports, as newer hosts read them; absent, the overview has none.
     """
     pr = _overview(repo, number, title, draft=draft, branch=head_ref or "feature")
+    pr.update(size or {})
     if head_owner is not None:
         pr["headRepositoryOwner"] = {"login": head_owner}
     if body is not None:

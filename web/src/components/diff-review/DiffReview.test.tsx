@@ -383,6 +383,39 @@ describe("DiffReview placement", () => {
   });
 });
 
+describe("DiffReview rendered files", () => {
+  it("reports the files it renders as the reader scrolls, once per change", async () => {
+    const paths = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const onRenderedFilesChange = vi.fn();
+    const shown = (...shownPaths: string[]) => (
+      <DiffReview
+        {...props(ready, {
+          files: paths.map((path) => reviewFile(path, "modified", { additions: 1, deletions: 1 })),
+          contents: new Map(shownPaths.map((path) => [path, contentFor(path)])),
+          revealPath: paths[0]!,
+          onRenderedFilesChange,
+        })}
+      />
+    );
+    const view = render(shown("src/a.ts", "src/b.ts"));
+    await settle();
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    expect(onRenderedFilesChange.mock.calls).toEqual([[["src/a.ts", "src/b.ts"]]]);
+
+    // The same files on screen report nothing new; another one does.
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    view.rerender(shown("src/b.ts", "src/c.ts"));
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    expect(onRenderedFilesChange.mock.calls).toEqual([
+      [["src/a.ts", "src/b.ts"]],
+      [["src/b.ts", "src/c.ts"]],
+    ]);
+  });
+});
+
 describe("DiffReview layout", () => {
   afterEach(() => {
     vi.restoreAllMocks();

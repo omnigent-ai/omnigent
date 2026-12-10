@@ -676,6 +676,17 @@ class ConversationStore(ABC):
         """Compare-and-set delivery state; None discards a canceled, unsent input."""
         raise NotImplementedError
 
+    def replace_automatic_expiry(
+        self, conversation_id: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        """Compare and replace the private catch-up ledger without exposing it to clients."""
+        raise NotImplementedError
+
+    def get_automatic_expiry(self, conversation_id: str) -> str | None:
+        """Read the private catch-up ledger, or nothing for an unsupported store."""
+        del conversation_id
+        return None
+
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Atomically settle the startup label against current pending rows.
 
