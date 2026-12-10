@@ -482,6 +482,7 @@ class _HelperShellCancellation:
         self._helper: subprocess.Popen[str] | None = None
         self._stdin_lock: threading.Lock | None = None
         self._escalation: threading.Timer | None = None
+        self._escalated = False
 
     @property
     def is_cancelled(self) -> bool:
@@ -514,13 +515,17 @@ class _HelperShellCancellation:
             self._forward_cancel(helper, stdin_lock)
         return True
 
-    def answered(self) -> None:
-        """Stop forwarding once the helper's response has been read."""
+    def answered(self) -> bool:
+        """Stop forwarding once the helper's response has been read.
+
+        :returns: Whether the escalation killed the helper, which must then be retired.
+        """
         with self._lock:
             self._helper = None
             if self._escalation is not None:
                 self._escalation.cancel()
                 self._escalation = None
+            return self._escalated
 
     def cancel(self) -> None:
         with self._lock:
@@ -562,6 +567,7 @@ class _HelperShellCancellation:
         with self._lock:
             # The helper may have answered and moved on to another request.
             if self._helper is helper:
+                self._escalated = True
                 kill_tree(helper)
 
 
@@ -943,7 +949,10 @@ class _HelperProcessClient:
                         return {"error": "Shell command was cancelled", "cancelled": True}
                     line = self._proc.stdout.readline()
                 finally:
-                    cancellation.answered()
+                    escalated = cancellation.answered()
+                if escalated and line:
+                    # A helper killed after replying can still look alive to the next request.
+                    self._stop_locked()
             if not line:
                 raise RuntimeError(self._helper_exit_detail_locked())
             result = json.loads(line)

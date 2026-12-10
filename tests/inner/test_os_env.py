@@ -533,6 +533,60 @@ def test_an_unanswered_shell_cancellation_replaces_the_helper(
         _kill_recorded(shell_pid)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
+def test_a_cancellation_escalation_after_the_reply_retires_the_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os_env = create_os_environment(
+        OSEnvSpec(cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+    client = os_env._helper
+    cancellation = os_env_module._HelperShellCancellation()
+    answered = cancellation.answered
+    killed: list[subprocess.Popen[str]] = []
+
+    def escalate_then_answer() -> bool:
+        # The escalation timer fires after the reply is read, before answered() runs.
+        helper = cancellation._helper
+        assert helper is not None
+        killed.append(helper)
+        cancellation._kill_unanswered(helper)
+        return answered()
+
+    monkeypatch.setattr(cancellation, "answered", escalate_then_answer)
+    try:
+        request: dict[str, object] = {"op": "shell", "command": "echo first", "timeout": 10}
+        assert client.cancellable_shell(request, cancellation)["stdout"] == "first\n"
+        [helper] = killed
+        assert helper.wait(timeout=5) == -signal.SIGKILL
+        # The killed helper may not have exited yet when the next request checks it.
+        monkeypatch.setattr(helper, "poll", lambda: None)
+
+        follow_up: dict[str, object] = {"op": "shell", "command": "echo second", "timeout": 10}
+        result = client.cancellable_shell(follow_up, os_env_module._HelperShellCancellation())
+        assert result["stdout"] == "second\n"
+        assert client._proc is not None and client._proc is not helper
+    finally:
+        os_env.close()
+
+
+def test_a_cancellation_escalation_after_answered_leaves_the_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[object] = []
+    monkeypatch.setattr(os_env_module, "kill_tree", killed.append)
+    cancellation = os_env_module._HelperShellCancellation()
+    helper = Mock(spec=subprocess.Popen)
+    cancellation._helper = helper
+
+    assert cancellation.answered() is False
+    cancellation._kill_unanswered(helper)
+
+    assert killed == []
+    assert cancellation.answered() is False
+
+
 # ---------------------------------------------------------------------------
 # _read_impl — binary file handling
 # ---------------------------------------------------------------------------
