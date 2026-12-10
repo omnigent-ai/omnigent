@@ -128,15 +128,19 @@ is saved.
   `scheduled` run keyed `retry:<attempt>:<original key>`. Its `scheduled_at` is
   the failure time, or one second after the failed run's own if the startup
   failed within that second, so a retry always sorts after the run it retries.
-- **Deferred starts.** A startup whose runner launched but never connected while
-  its host still reported it alive, as under a rate limit, fails with
-  `rate_limited`. It never started, so it is deferred outside `max_retries`, with
-  or without the release feature: each try is due after a jittered step from
+- **Deferred starts.** With the `automation_deferred_starts` release feature, a
+  startup whose runner launched but never connected while its host still
+  reported it alive, as under a rate limit, fails with `rate_limited`. It never
+  started, so it is deferred whatever `max_retries` allows, and deferred starts
+  don't use up the task's retries: each try is due after a jittered step from
   `DEFERRED_START_STEPS_S` (30 s, 60, 120, 240, then 300), half to all of the
   step, and none is recorded `DEFERRED_START_DEADLINE_S` (30 minutes) after the
   occurrence was due, or once the task's next occurrence is due. The scheduler
-  starts a retry only when it is due; an older scheduler starts it on its next
-  poll, as it does any retry.
+  starts a retry only when it is due. A scheduler from before deferred starts
+  claims one on its next poll and cancels it as `retry_cancelled` once it is
+  past `max_retries`, so enable the feature only after every scheduler on the
+  database is upgraded. Off, such a startup fails `launch_failed` and its host
+  isn't asked about the runner; a deferred try already waiting still starts.
 - **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
   to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
   live lease, and the built-in executor calls it just before it sends the prompt

@@ -210,11 +210,13 @@ def original_trigger_key(trigger_key: str) -> str:
     return trigger_key[len(_RETRY_TRIGGER_PREFIX) :].partition(":")[2]
 
 
-def previous_trigger_key(trigger_key: str) -> str:
-    """The key of the attempt a retry keyed *trigger_key* follows, e.g. its occurrence's own."""
+def earlier_trigger_keys(trigger_key: str) -> list[str]:
+    """The keys of the tries of its occurrence before a run with *trigger_key*, first one first."""
     attempt = retry_attempt(trigger_key)
+    if attempt == 0:
+        return []
     original = original_trigger_key(trigger_key)
-    return original if attempt <= 1 else f"{_RETRY_TRIGGER_PREFIX}{attempt - 1}:{original}"
+    return [original, *(f"{_RETRY_TRIGGER_PREFIX}{n}:{original}" for n in range(1, attempt))]
 
 
 def retry_trigger_key(trigger_key: str) -> str:

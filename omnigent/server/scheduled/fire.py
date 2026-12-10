@@ -3072,10 +3072,26 @@ _RATE_LIMITED_START_ERROR = (
 )
 
 
+def _deferred_starts_enabled(deps: FireDeps) -> bool:
+    """Whether the database scheduler defers a startup a rate limit kept from connecting."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return (
+        bool(getattr(deps.app_state, "scheduled_task_dispatch_enabled", False))
+        and flags is not None
+        and flags.enabled(Feature.AUTOMATION_DEFERRED_STARTS)
+    )
+
+
 async def _raise_if_runner_alive(deps: FireDeps, host_conn: Any, runner_id: str | None) -> None:
-    """Raise :class:`RunnerConnectRateLimited` when *runner_id* still runs on its host."""
+    """Raise :class:`RunnerConnectRateLimited` when *runner_id* still runs on its host.
+
+    Off with ``automation_deferred_starts``: the launch fails as before, and the host
+    isn't asked.
+    """
     from omnigent.server.routes.sessions import _query_host_runner_status
 
+    if not _deferred_starts_enabled(deps):
+        return
     if host_conn is None or runner_id is None or deps.host_registry is None:
         return
     if await _query_host_runner_status(host_conn, deps.host_registry, runner_id) == "alive":

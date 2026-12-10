@@ -4499,6 +4499,124 @@ async def test_continue_dispatch_failure_records_a_failed_run() -> None:
     ]
 
 
+# Whether a runner that never connected makes its startup ``rate_limited``, by the
+# deployment's features, the scheduler, and what its host reports about the runner.
+_NEVER_CONNECTED_CASES = pytest.mark.parametrize(
+    ("features", "dispatch", "status", "error_code", "asked"),
+    [
+        ("serving_capacity", True, "alive", "rate_limited", 1),
+        ("serving_capacity", True, "dead", "launch_failed", 1),
+        ("serving_capacity", True, None, "launch_failed", 1),
+        ("", True, "alive", "launch_failed", 0),
+        ("serving_capacity,-automation_deferred_starts", True, "alive", "launch_failed", 0),
+        ("serving_capacity", False, "alive", "launch_failed", 0),
+    ],
+    ids=["alive", "dead", "status_unknown", "flag_off", "flag_named_off", "legacy_timers"],
+)
+
+
+def _runner_statuses(monkeypatch: pytest.MonkeyPatch, status: str | None) -> list[str]:
+    """Answer host runner-status queries with *status*; returns the runners asked about."""
+    import omnigent.server.routes.sessions as sessions_routes
+
+    asked: list[str] = []
+
+    async def _query(host_conn: Any, host_registry: Any, runner_id: str) -> str | None:
+        asked.append(runner_id)
+        return status
+
+    monkeypatch.setattr(sessions_routes, "_query_host_runner_status", _query)
+    return asked
+
+
+def _scheduler_state(features: str, dispatch: bool) -> SimpleNamespace:
+    """An ``app.state`` with *features*, on the database scheduler or legacy timers."""
+    return SimpleNamespace(
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        scheduled_task_dispatch_enabled=dispatch,
+    )
+
+
+@pytest.mark.asyncio
+@_NEVER_CONNECTED_CASES
+async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_alive(
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    dispatch: bool,
+    status: str | None,
+    error_code: str,
+    asked: int,
+) -> None:
+    import omnigent.server.routes._host_launch as host_launch
+    import omnigent.server.routes.sessions as sessions_routes
+
+    def _resolve_host_launch(**kwargs: Any) -> Any:
+        conv = kwargs["conversation_store"].get_conversation("conv_1")
+        return SimpleNamespace(conv=conv, conn=object())
+
+    async def _launch_runner_on_host(*args: Any) -> Any:
+        return SimpleNamespace(error=None, runner_id="runner_1")
+
+    async def _never_connects(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(host_launch, "resolve_host_launch", _resolve_host_launch)
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", _launch_runner_on_host)
+    monkeypatch.setattr(sessions_routes, "_wait_for_runner_client", _never_connects)
+    queried = _runner_statuses(monkeypatch, status)
+    dispatcher = fire_mod._make_connected_host_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": _task()}),
+            conversation_store=FakeConversationStore(),
+            host_store=FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}),
+            host_registry=FakeHostRegistry(online={"host_1"}),
+            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/rev1")}),
+            app_state=_scheduler_state(features, dispatch),
+        )
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        await dispatcher(_FakeConversation(id="conv_1", agent_id="ag_1"), _task(user_id=None))
+
+    assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
+    # Off, nothing asks the host; on, one status query on this failure path.
+    assert queried == ["runner_1"] * asked
+
+
+@pytest.mark.asyncio
+@_NEVER_CONNECTED_CASES
+async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_while_alive(
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    dispatch: bool,
+    status: str | None,
+    error_code: str,
+    asked: int,
+) -> None:
+    from omnigent.server.routes import sessions
+
+    async def _unreachable(*, conv: Any, **_: Any) -> tuple[None, Any]:
+        return None, conv
+
+    monkeypatch.setattr(sessions, "ensure_runner_connected", _unreachable)
+    queried = _runner_statuses(monkeypatch, status)
+    conv_store = _ExistingConversationStore(_continued_session(runner_id="runner_prev"))
+    dispatcher = fire_mod._make_reuse_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": _continuing_task()}),
+            conversation_store=conv_store,
+            host_registry=FakeHostRegistry(online={"host_1"}),
+            app_state=_scheduler_state(features, dispatch),
+        )
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        await dispatcher(conv_store.existing["conv_prev"], _continuing_task())
+
+    assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
+    assert queried == ["runner_prev"] * asked
+
+
 @pytest.mark.parametrize(
     ("enabled", "source_length"), [(False, 5), (True, 5), (True, 256), (True, 257)]
 )

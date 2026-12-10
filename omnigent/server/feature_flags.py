@@ -49,6 +49,7 @@ class Feature(StrEnum):
     AUTOMATIONS_V2 = "automations_v2"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
+    AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
@@ -246,6 +247,20 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.27.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_DEFERRED_STARTS,
+        description=(
+            "Defer an automation run whose runner a rate limit kept from connecting while "
+            "its host reported it alive: it starts again after a growing, jittered wait, "
+            "for up to 30 minutes, with or without retries. Enable it only once every "
+            "database scheduler sharing the database runs a release with deferred starts; "
+            "an older one starts a deferred run at once or cancels it past max_retries"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATION_OVERLAP_MODE,

@@ -2322,7 +2322,12 @@ def test_manual_requests_stay_bound_to_the_authorized_session(store, phase) -> N
 
 
 def _failed_claim(
-    store: SqlAlchemyScheduledTaskStore, task, *, retryable: bool = True, after: int = 30
+    store: SqlAlchemyScheduledTaskStore,
+    task,
+    *,
+    retryable: bool = True,
+    after: int = 30,
+    error_code: str = "host_offline",
 ):
     """Claim *task*'s due occurrence and fail its startup *after* seconds later."""
     now = task.next_run_at
@@ -2333,8 +2338,21 @@ def _failed_claim(
         run,
         now=lambda: now + after,
         status="failed",
-        error_code="host_offline",
+        error_code=error_code,
         retryable=retryable,
+    )
+
+
+def _fail_waiting_try(store: SqlAlchemyScheduledTaskStore, waiting, error_code: str):
+    """Claim a waiting retry or deferred start when it is due and fail its startup."""
+    _, claimed = store.claim_pending_run(waiting, now=waiting.scheduled_at, lease_seconds=120)
+    assert claimed is not None, "the waiting try was cancelled when claimed"
+    return store.transition_starting_run(
+        claimed,
+        now=lambda: waiting.scheduled_at + 5,
+        status="failed",
+        error_code=error_code,
+        retryable=True,
     )
 
 
@@ -2511,6 +2529,54 @@ def test_a_rate_limited_startup_is_deferred_with_backoff_until_its_deadline(
         )
     # Outside max_retries, growing to the cap, and none due 30 minutes after the occurrence.
     assert waits == [30, 60, 120, 240, 300, 300, 300]
+
+
+@pytest.mark.parametrize(
+    ("edit", "kept"),
+    [
+        ({"state": "active"}, True),
+        ({"max_retries": 0}, True),
+        ({"max_retries": 1}, True),
+        ({"state": "paused"}, False),
+    ],
+    ids=["unchanged_state", "unchanged_max_retries", "max_retries_below_the_attempt", "paused"],
+)
+def test_a_task_edit_keeps_a_waiting_deferred_start_unless_it_pauses_the_task(
+    store: SqlAlchemyScheduledTaskStore, edit: dict, kept: bool
+) -> None:
+    task = _due_task(store)
+    assert task.max_retries == 0
+    _failed_claim(store, task, error_code="rate_limited")
+    [deferred] = _pending_retries(store, task.id)
+    _fail_waiting_try(store, deferred, "rate_limited")
+    [waiting] = _pending_retries(store, task.id)
+    assert waiting.trigger_key == f"retry:2:schedule:{task.next_run_at}"
+
+    store.update(task.id, **edit)
+
+    if kept:
+        assert [run.id for run in _pending_retries(store, task.id)] == [waiting.id]
+        _fail_waiting_try(store, waiting, "rate_limited")
+    else:
+        assert _pending_retries(store, task.id) == []
+        assert store.list_runs(task.id)[0][0].error_code == "task_paused"
+
+
+def test_deferred_starts_leave_the_tasks_retries_for_a_later_failure(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = store.update(_due_task(store).id, max_retries=1)
+    occurrence = f"schedule:{task.next_run_at}"
+    _failed_claim(store, task, error_code="rate_limited")
+    [deferred] = _pending_retries(store, task.id)
+    assert deferred.trigger_key == f"retry:1:{occurrence}"
+
+    # Once the limit lifts the start fails for another reason: the task's one retry is left.
+    failed = _fail_waiting_try(store, deferred, "launch_failed")
+    [retry] = _pending_retries(store, task.id)
+    assert (retry.trigger_key, retry.scheduled_at) == (f"retry:2:{occurrence}", failed.finished_at)
+    _fail_waiting_try(store, retry, "launch_failed")
+    assert _pending_retries(store, task.id) == []
 
 
 def test_a_retry_is_dated_after_a_run_that_failed_in_the_second_it_was_due(
