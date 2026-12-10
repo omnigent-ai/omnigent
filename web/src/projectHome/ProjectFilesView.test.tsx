@@ -250,14 +250,40 @@ describe("Factory files", () => {
     },
   );
 
+  // BOM decoding must preserve saved comment offsets, including resolved deep links.
   it.each([false, true])(
-    "preserves UTF-8 text and BOM without executing a misleading HTML filename: %s",
+    "keeps text inert and existing BOM-file comment coordinates stable: %s",
     async (bom) => {
       const state = await serve();
       state.file.filename = bom ? "notes.txt" : "page.html";
       state.file.content_type = "text/plain";
-      state.content = (bom ? "\ufeff" : "") + "<strong>Literal project text</strong>";
-      const client = mount(view(1));
+      state.content = bom ? "\ufeffAlpha Beta" : "<strong>Literal project text</strong>";
+      if (bom)
+        state.comments = [
+          {
+            ...comment,
+            status: "addressed",
+            start_index: 6,
+            end_index: 10,
+            anchor_content: "Beta",
+          },
+        ];
+      const client = mount(view(1), undefined, [bom ? "/?comment=comment" : "/"]);
+      if (bom) {
+        expect(await screen.findByText("Review this")).toBeVisible();
+        const line = document.querySelector('[data-line="1"]')!;
+        expect(line.textContent?.slice(6, 10)).toBe("Beta");
+        await waitFor(() =>
+          expect(line.querySelector('span[aria-hidden="true"]')).toHaveStyle({
+            left: "calc(0.75rem + 6ch)",
+            width: "4ch",
+          }),
+        );
+        expect(
+          client.getQueryData<{ content: string }>([...key, "content", "viewer"])?.content,
+        ).toBe("Alpha Beta");
+        return;
+      }
       expect(await screen.findByText(/Literal project text/)).toBeVisible();
       expect(document.querySelector("iframe[srcdoc],script")).toBeNull();
       expect(client.getQueryData<{ content: string }>([...key, "content", "viewer"])?.content).toBe(

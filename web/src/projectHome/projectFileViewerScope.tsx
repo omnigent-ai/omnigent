@@ -4,7 +4,7 @@ import type { ProjectFile } from "@/lib/factoryApi";
 export interface ProjectFileScope {
   projectId: string;
   file: ProjectFile;
-  /** The active viewer's MIME-selected path, including a retained dirty presentation. */
+  /** The active viewer's path selected from the file's MIME type. */
   renderPath?: string;
   level: number;
   owner: string;
@@ -36,12 +36,10 @@ export function projectFileContentUrl(id: string): string | null {
     : null;
 }
 
-/** Refuse lossy decoding before exposing project bytes to an editor. Keep a UTF-8 BOM. */
+/** Decode strict UTF-8 without a leading BOM, preserving existing comment coordinates. */
 export async function decodeProjectText(blob: Blob): Promise<string | null> {
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      await blob.arrayBuffer(),
-    );
+    return new TextDecoder("utf-8", { fatal: true }).decode(await blob.arrayBuffer());
   } catch {
     return null;
   }
