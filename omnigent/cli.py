@@ -6025,6 +6025,53 @@ def extensions_doctor(extension_id: str) -> None:
     click.echo(f"browser bundle: ok ({bundle.digest}){suffix}")
 
 
+@extensions_cli.command("check")
+@click.argument(
+    "project_dir",
+    default=".",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+)
+def extensions_check(project_dir: Path) -> None:
+    """Check an extension's source tree before installing it.
+
+    Imports each entry point PROJECT_DIR's pyproject.toml declares, validates
+    its manifest against the project metadata, and resolves its browser bundle,
+    as the server does at startup. Runs the project's own code.
+    """
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+    from omnigent.extensions import check_extension_project
+    from omnigent.extensions.assets import ExtensionAssetError
+
+    def failure(message: str) -> click.ClickException:
+        # A failed check is the project's to fix; the stale-host hint can't help.
+        error = click.ClickException(message)
+        setattr(error, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        return error
+
+    try:
+        results = check_extension_project(project_dir.resolve())
+    except ExtensionAssetError as exc:
+        raise failure(str(exc)) from exc
+    for result in results:
+        if result.error is not None:
+            click.echo(f"rejected {result.entry_point}: {result.error}", err=True)
+            continue
+        assert result.manifest is not None
+        bundle = "not declared" if result.bundle is None else f"ok ({result.bundle.digest})"
+        click.echo(f"ok {result.manifest.id} {result.manifest.version}: browser bundle {bundle}")
+    failed = sum(result.error is not None for result in results)
+    if failed:
+        raise failure(f"{failed} of {len(results)} extension entry point(s) failed")
+
+
+@extensions_cli.command("skill")
+def extensions_skill() -> None:
+    """Print the agent skill for building an extension."""
+    from importlib import resources
+
+    click.echo(resources.files("omnigent.extensions").joinpath("SKILL.md").read_text(), nl=False)
+
+
 @cli.command("diagnose")
 @click.option(
     "--server",
