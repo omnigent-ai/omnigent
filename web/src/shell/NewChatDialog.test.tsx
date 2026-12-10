@@ -11534,6 +11534,34 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-page-back"));
     expect(screen.getByTestId("new-chat-landing-agent-a1")).toBeTruthy();
   });
+
+  it("lists Genie third in the Other page, after OpenCode and Pi", () => {
+    mockAgents([
+      testAgent("a1", "claude-native-ui", {
+        display_name: "Claude Code",
+        harness: "claude-native",
+      }),
+      testAgent("a_kiro", "kiro-native-ui", { display_name: "Kiro", harness: "kiro-native" }),
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+      testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
+      testAgent("a_opencode", "opencode-native-ui", {
+        display_name: "OpenCode",
+        harness: "opencode-native",
+      }),
+    ]);
+    renderLanding();
+    openPicker();
+    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+    const rows = screen
+      .getAllByTestId(/^new-chat-landing-agent-(a_|g1$)/)
+      .map((row) => row.dataset.testid);
+    expect(rows).toEqual([
+      "new-chat-landing-agent-a_opencode",
+      "new-chat-landing-agent-a_pi",
+      "new-chat-landing-agent-g1",
+      "new-chat-landing-agent-a_kiro",
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------
