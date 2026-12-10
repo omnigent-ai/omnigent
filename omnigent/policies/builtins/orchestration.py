@@ -173,7 +173,7 @@ def _quote_blind_statements(command: str) -> list[list[str]]:
     return statements
 
 
-def _interpreter_command_string(tokens: list[str]) -> tuple[str | None, bool]:
+def _interpreter_command_string(tokens: list[str]) -> tuple[str | None, bool] | None:
     """
     Resolve the ``-c`` command string of a shell interpreter and whether it runs.
 
@@ -184,11 +184,13 @@ def _interpreter_command_string(tokens: list[str]) -> tuple[str | None, bool]:
     yields a syntax-only result; anything unclear is treated as executing.
 
     :param tokens: Resolved invocation tokens, e.g. ``["bash", "-n", "-c", "x"]``.
-    :returns: ``(command string, syntax_only)``; the string is ``None`` when
-        *tokens* is not an interpreter ``-c`` invocation.
+    :returns: ``None`` when *tokens* is not a shell interpreter. Otherwise
+        ``(command string, syntax_only)``, where the string is ``None`` when the
+        interpreter runs a script or stdin (``bash ./x.sh -c ...`` passes ``-c``
+        to the script as an argument).
     """
     if tokens[0].rsplit("/", 1)[-1] not in SHELL_INTERPRETERS:
-        return None, False
+        return None
     noexec = interactive = has_c = False
     i = 1
     while i < len(tokens):
@@ -264,16 +266,18 @@ def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
             resolved = argv
         if not resolved:
             continue
-        body, syntax_only = _interpreter_command_string(resolved)
-        if syntax_only:
-            statements.append([resolved[0].rsplit("/", 1)[-1], *resolved[1:]])
-            continue
-        shared_body = unwrap_shell_command(resolved)
-        bodies = [b for b in dict.fromkeys([body, shared_body]) if b is not None]
-        if bodies:
-            for inner in bodies:
+        parsed = _interpreter_command_string(resolved)
+        if parsed is None:
+            # Not an interpreter: ``eval`` / ``env -S`` still use the shared parser.
+            inner = unwrap_shell_command(resolved)
+            if inner is not None:
                 statements.extend(_shell_statements(inner, _depth + 1))
-            continue
+                continue
+        else:
+            body, syntax_only = parsed
+            if body is not None and not syntax_only:
+                statements.extend(_shell_statements(body, _depth + 1))
+                continue
         statements.append([resolved[0].rsplit("/", 1)[-1], *resolved[1:]])
     return statements
 

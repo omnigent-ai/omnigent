@@ -295,6 +295,8 @@ def test_blast_radius_recoverable_variants_ask_not_deny(command: str) -> None:
         "bash -n -c 'rm -rf /etc'",  # -n parses without executing
         "bash -n -c 'git push --force origin main'",
         "bash -nc 'rm -rf /etc'",
+        "bash ./validate.sh -c 'rm -rf /etc'",  # -c after the script is a script argument
+        "sh script.sh -c 'git push --force origin main'",
         "sh -o noexec -c 'rm -rf /etc'",
     ],
 )
