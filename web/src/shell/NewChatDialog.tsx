@@ -1218,9 +1218,16 @@ type ModelCatalogAvailability = "available" | "unavailable" | "unknown";
 // list from whatever is launchable rather than showing an empty group.
 const PRIMARY_HARNESS_ORDER: readonly string[] = ["claude", "cursor", "codex"];
 // Preferred order within the "Other..." submenu.
-const SECONDARY_HARNESS_ORDER: readonly string[] = ["opencode", "pi"];
+const SECONDARY_HARNESS_ORDER: readonly string[] = ["opencode", "pi", "genie"];
 // How many rows the backfill promotes — matches the inline list's usual size.
 const INLINE_HARNESS_FALLBACK = PRIMARY_HARNESS_ORDER.length;
+
+// The key a harness row is ordered by. The built-in Genie isn't a native coding agent.
+function harnessOrderKey(agent: AvailableAgent): string {
+  return isBuiltInGenie(agent)
+    ? "genie"
+    : (nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "");
+}
 
 function agentHasAdvancedSettings(
   agent: AvailableAgent | undefined,
@@ -1657,8 +1664,8 @@ export function AgentHarnessPicker({
         continue;
       }
       if (unavailable) unavailableIds.add(agent.id);
-      const key = nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "";
-      const primary = PRIMARY_HARNESS_ORDER.includes(key) || agent.id === promotedHarnessId;
+      const primary =
+        PRIMARY_HARNESS_ORDER.includes(harnessOrderKey(agent)) || agent.id === promotedHarnessId;
       // Unavailable primaries demote to "Other..." — the main list stays
       // launch-ready; the selected harness always keeps its slot.
       if (primary && (selected || !unavailable)) {
@@ -1666,7 +1673,7 @@ export function AgentHarnessPicker({
       } else more.push(agent);
     }
     const rank = (agent: AvailableAgent, order: readonly string[]) => {
-      const index = order.indexOf(nativeCodingAgentForAvailableAgent(agent)?.iconKind ?? "");
+      const index = order.indexOf(harnessOrderKey(agent));
       return index < 0 ? order.length : index;
     };
     ready.sort(
