@@ -93,6 +93,7 @@ import {
   GitBranchIcon,
   GitForkIcon,
   GitPullRequestIcon,
+  Grid2X2Icon,
   InboxIcon,
   ListChecksIcon,
   ListChevronsDownUpIcon,
@@ -6182,7 +6183,10 @@ export function ConversationMenuItems({
       )}
       {!kanbanCard && !isArchived && gridOptions.length > 0 && (
         <C.Sub>
-          <C.SubTrigger className="mobile-touch-target">Open in grid</C.SubTrigger>
+          <C.SubTrigger className="mobile-touch-target">
+            <Grid2X2Icon aria-hidden className="size-3.5" />
+            Open in grid
+          </C.SubTrigger>
           <C.SubContent>
             {gridOptions.map(({ targetId, edge, label }) => (
               <C.Item
