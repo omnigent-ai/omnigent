@@ -1648,16 +1648,42 @@ describe("chatStore — send (first-send ordering)", () => {
     });
 
     it("reads as an ordinary failure when a resend fails for another reason", async () => {
-      idleSession([released("q_a", "hi", 1)]);
-      answerPosts([() => mockResponse({}, { ok: false, status: 503 })]);
+      // B waited behind A, so it carries a later refusal order.
+      idleSession([
+        released("q_a", "hi", 1),
+        {
+          queueId: "q_b",
+          text: "B",
+          conversationId: "conv_existing",
+          agentId: "agent_xyz",
+          rateLimit: { retries: 0, resendAt: null, order: 2 },
+        },
+      ]);
+      const posts = answerPosts([
+        () => mockResponse({}, { ok: false, status: 503 }),
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+      ]);
 
       useChatStore.getState().maybeFlushQueuedHead();
 
       await vi.waitFor(() =>
         expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
       );
-      expect(useChatStore.getState().queuedMessages[0]).toMatchObject({ text: "hi" });
-      expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toBeUndefined();
+      let queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => m.text)).toEqual(["hi", "B"]);
+      // Reads as an ordinary failure but keeps its place: B can't go first...
+      expect(queued[0]?.rateLimit).toMatchObject({ failed: true, order: 1 });
+      useChatStore.getState().steerMessage("q_b");
+      await tick();
+      expect(posts).toHaveLength(1);
+      // ...and A's own Retry still sends it, under its id.
+      useChatStore.getState().steerMessage(queued[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      expect((posts[1] as { data: { stable_id: string } }).data.stable_id).toBe(
+        released("q_a", "hi", 1).stableId,
+      );
+      queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => m.text)).toEqual(["B"]);
     });
 
     it("keeps a queued message for the user's Retry once its retries run out", async () => {

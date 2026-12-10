@@ -1,3 +1,4 @@
+// When a 429'd action retries: the longer of backoff and Retry-After, within its retry and time budget.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   RATE_LIMITED_RETRIES_MAX,

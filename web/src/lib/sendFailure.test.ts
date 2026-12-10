@@ -1,3 +1,4 @@
+// How a failed send reads, including a 429's calm "not sent" text with or without a wait.
 import { describe, expect, it } from "vitest";
 import { describeSendFailure } from "./sendFailure";
 import { ApiError } from "./sessionsApi";

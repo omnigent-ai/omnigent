@@ -395,6 +395,30 @@ describe("QueuedMessagesStrip", () => {
     expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
   });
 
+  it("labels a rate-limited resend that failed otherwise as a failure, keeping its Retry first", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            {
+              ...msg("q_a", "A"),
+              requiresRetry: true,
+              rateLimit: { retries: 1, since: 1, resendAt: null, order: 1, failed: true },
+            },
+            { ...msg("q_b", "B"), rateLimit: { retries: 0, resendAt: null, order: 2 } },
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("Send failed")).toBeInTheDocument();
+    expect(screen.queryByTestId("queued-message-rate-limited")).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry queued message" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
+  });
+
   it("keeps Send now blocked on a row dragged above a message waiting for its Retry", () => {
     render(
       <TooltipProvider>

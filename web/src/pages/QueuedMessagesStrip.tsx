@@ -252,7 +252,7 @@ function QueuedRow({
         )}
       </div>
       {message.requiresRetry &&
-        (message.rateLimit === undefined ? (
+        (message.rateLimit === undefined || message.rateLimit.failed ? (
           <span className="shrink-0 text-xs text-destructive">Send failed</span>
         ) : (
           // Ran out of automatic retries under a rate limit: nothing failed, it waits for Retry.

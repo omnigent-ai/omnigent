@@ -802,8 +802,10 @@ export interface QueuedMessage {
    * The server rate limited this message's send (429). Held until `resendAt`
    * (epoch ms; `null` once released), then sent again like any queued message.
    * `order` is when it was first refused, which keeps refused messages in order.
+   * `failed`: a resend then failed for another reason, so it waits for Retry as an
+   * ordinary failure, keeping its place.
    */
-  rateLimit?: RateLimitedRetries & { resendAt: number | null; order: number };
+  rateLimit?: RateLimitedRetries & { resendAt: number | null; order: number; failed?: true };
   /**
    * Queued beside the session on screen (a side chat), whose composer takes no
    * text back after a reload.
@@ -3017,12 +3019,17 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             requeueRateLimited(head, err, head.rateLimit);
             return;
           }
-          // A rate-limit resend that failed otherwise may have arrived: it waits for Retry.
-          // One only held behind another (never refused itself) keeps the usual cooldown.
+          // A rate-limit resend that failed otherwise may have arrived: it waits for Retry,
+          // keeping its place. One only held behind another (never refused itself) keeps
+          // the usual cooldown.
           const requeued =
             head.rateLimit === undefined || head.rateLimit.retries === 0
               ? head
-              : { ...head, rateLimit: undefined, requiresRetry: true };
+              : {
+                  ...head,
+                  rateLimit: { ...head.rateLimit, resendAt: null, failed: true as const },
+                  requiresRetry: true,
+                };
           backgroundFlushCooldownUntil.set(
             conversationId,
             Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS,
@@ -5062,8 +5069,16 @@ function queuedSendOptions(
         return {
           queuedMessages: [
             ...s.queuedMessages.slice(0, at),
-            // Failed for another reason than a rate limit, so it no longer reads as one.
-            { ...message, stableId, requiresRetry: true, rateLimit: undefined },
+            // Failed for another reason than a rate limit: it reads as an ordinary failure
+            // but keeps its place among refused messages.
+            {
+              ...message,
+              stableId,
+              requiresRetry: true,
+              ...(message.rateLimit
+                ? { rateLimit: { ...message.rateLimit, resendAt: null, failed: true as const } }
+                : {}),
+            },
             ...s.queuedMessages.slice(at),
           ],
         };

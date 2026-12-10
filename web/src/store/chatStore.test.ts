@@ -15142,7 +15142,10 @@ describe("chatStore — background cross-session flush", () => {
     await vi.waitFor(() =>
       expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
     );
-    expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toBeUndefined();
+    expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toMatchObject({
+      failed: true,
+      order: 1,
+    });
     expect(posts).toBe(1);
   });
 
