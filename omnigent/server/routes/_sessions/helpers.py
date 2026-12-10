@@ -12219,7 +12219,7 @@ def _repl_terminal_ui_labels(
     construction and such sessions fall back to the passive "Connecting…"
     band instead. Stamping the same label at creation closes the gap.
 
-    Mirrors the runner's own auto-create predicate (non-native harness,
+    Mirrors the runner's own auto-create predicate (``hosts_repl_terminal``,
     top-level session — see ``_auto_create_repl_terminal``'s call site in
     ``omnigent/runner/app.py``); the caller adds the host-bound check.
 
@@ -12232,7 +12232,7 @@ def _repl_terminal_ui_labels(
     :returns: ``{ui_key: "terminal"}`` when the runner will host a REPL
         terminal, else ``{}``.
     """
-    from omnigent.harness_aliases import is_native_harness
+    from omnigent.harness_aliases import hosts_repl_terminal
 
     if agent_cache is None or harness_override == "auto":
         return {}
@@ -12248,7 +12248,7 @@ def _repl_terminal_ui_labels(
             # own later stamp rather than guessing at creation.
             return {}
         harness = _spec_harness(spec)
-    if is_native_harness(harness):
+    if not hosts_repl_terminal(harness):
         return {}
     return {_CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
 
