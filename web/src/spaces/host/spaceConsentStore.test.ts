@@ -16,7 +16,7 @@ const SCOPE: SpaceConsentScope = {
   viewerId: "viewer@example.com",
   spaceId: "space-1",
   revisionId: "revision-1",
-  publishedByViewer: false,
+  ownsSpace: false,
 };
 
 function scope(overrides: Partial<SpaceConsentScope> = {}): SpaceConsentScope {
@@ -39,12 +39,12 @@ describe("space consent store", () => {
     expect(isSpaceConsentRemembered(SCOPE)).toBe(true);
   });
 
-  it("asks again for another revision unless the viewer published it", () => {
+  it("asks again for another revision unless the viewer owns the space", () => {
     rememberSpaceConsent(SCOPE);
     expect(isSpaceConsentRemembered(scope({ revisionId: "revision-2" }))).toBe(false);
-    expect(
-      isSpaceConsentRemembered(scope({ revisionId: "revision-2", publishedByViewer: true })),
-    ).toBe(true);
+    expect(isSpaceConsentRemembered(scope({ revisionId: "revision-2", ownsSpace: true }))).toBe(
+      true,
+    );
   });
 
   it("keeps kinds, viewers, spaces and projects apart", () => {

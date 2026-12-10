@@ -261,7 +261,7 @@ describe("Ask again in Space details", () => {
       spaceId: BOARD.id,
       projectId: "project-1",
       revisionId: "rev-1",
-      publishedByViewer: false,
+      ownsSpace: false,
     });
     const capabilities = await openDetails();
 
@@ -281,7 +281,7 @@ describe("Ask again in Space details", () => {
       viewerId: VIEWER,
       spaceId: BOARD.id,
       revisionId: "rev-1",
-      publishedByViewer: false,
+      ownsSpace: false,
     });
     const capabilities = await openDetails();
     const blocked = [
@@ -307,7 +307,7 @@ describe("Ask again in Space details", () => {
         viewerId: VIEWER,
         spaceId: BOARD.id,
         revisionId: "rev-1",
-        publishedByViewer: false,
+        ownsSpace: false,
       }),
     ).toBe(false);
   });
@@ -318,7 +318,7 @@ describe("Ask again in Space details", () => {
       viewerId: VIEWER,
       spaceId: BOARD.id,
       revisionId: "rev-1",
-      publishedByViewer: false,
+      ownsSpace: false,
     });
     const capabilities = await openDetails();
 
@@ -333,7 +333,7 @@ describe("Ask again in Space details", () => {
       viewerId: "an-earlier-registration",
       spaceId: BOARD.id,
       revisionId: "rev-1",
-      publishedByViewer: false,
+      ownsSpace: false,
     });
     const capabilities = await openDetails();
     expect(within(capabilities).queryByRole("button", { name: "Ask again" })).toBeNull();

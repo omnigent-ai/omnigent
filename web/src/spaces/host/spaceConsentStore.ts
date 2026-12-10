@@ -12,8 +12,8 @@ export interface SpaceConsentScope {
   projectId?: string;
   /** The revision on screen. */
   revisionId: string;
-  /** content.published_by_viewer === true */
-  publishedByViewer: boolean;
+  /** Whether the viewer owns the space: only then does an Allow carry over to new revisions. */
+  ownsSpace: boolean;
 }
 
 interface RememberedEntry {
@@ -90,8 +90,9 @@ export function isSpaceConsentRemembered(scope: SpaceConsentScope): boolean {
   if (revokedInThisTab.has(revocationKey(scope.kind, scope.viewerId, scope.spaceId))) return false;
   const entry = readMap()?.[scopeKey(scope)];
   if (entry === undefined) return false;
-  // A revision someone else published asks again; the viewer's own carries over.
-  return entry.revisionId === scope.revisionId || scope.publishedByViewer === true;
+  // In a space they own, the viewer's Allow covers its new revisions too; elsewhere a new
+  // revision, which someone else may have published, asks again.
+  return entry.revisionId === scope.revisionId || scope.ownsSpace;
 }
 
 /** Stores the viewer's Allow for this scope and revision, keeping the newest entries. */

@@ -4732,30 +4732,6 @@ def test_the_viewers_own_spaces_page_in_id_order(spaces: Fixture) -> None:
     assert spaces.service(2).shelf()["has_owned"] is False
 
 
-def test_content_says_whether_the_viewer_published_the_live_revision(spaces: Fixture) -> None:
-    owner = spaces.service()
-    app = publish_board(owner)
-    spaces.access.share(app, 2, EDIT)
-    teammate = spaces.service(2)
-    assert owner.content(app["id"])["published_by_viewer"] is True
-    assert teammate.content(app["id"])["published_by_viewer"] is False
-
-    # After the teammate publishes a new revision, the flag follows the publisher.
-    revision = make_revision(teammate, app, CARDS)
-    republished = teammate.publish(
-        app["id"], {"revision_id": revision["id"], "if_version": app["version"]}
-    )
-    assert owner.content(app["id"])["revision_id"] == republished["published_revision"]
-    assert owner.content(app["id"])["published_by_viewer"] is False
-    assert teammate.content(app["id"])["published_by_viewer"] is True
-
-    # The teammate's username registered again is someone else, and did not publish it.
-    registered_again = SpaceService(
-        spaces.store, spaces.access, SpaceViewer(person(2), "registered-again"), None
-    )
-    assert registered_again.content(app["id"])["published_by_viewer"] is False
-
-
 def test_space_code_never_learns_who_its_viewers_are(spaces: Fixture) -> None:
     """Space code gets an opaque ID per viewer, the same across the space's records and
     different in every space, and a name only when the server has a real one."""

@@ -75,20 +75,6 @@ describe("space API", () => {
       expect((await getSpaceContent("app-1")).automation).toBeUndefined();
     });
 
-    it.each([
-      [true, true],
-      [false, undefined],
-      [undefined, undefined],
-      ["true", undefined],
-      [1, undefined],
-    ])("says the viewer published it only for a literal true (%j)", async (wire, parsed) => {
-      fetchMock.mockResolvedValueOnce(
-        json(wire === undefined ? WIRE_CONTENT : { ...WIRE_CONTENT, published_by_viewer: wire }),
-      );
-
-      expect((await getSpaceContent("app-1")).published_by_viewer).toBe(parsed);
-    });
-
     it("drops a schedule that isn't text and keeps the rest", async () => {
       fetchMock.mockResolvedValueOnce(
         json({
