@@ -182,6 +182,8 @@ describe("authenticatedFetch rate-limited writes", () => {
     });
 
     it.each([
+      // A success that arrives after B's would otherwise paint A's older value over B.
+      ["a 200", (resolve: (res: Response) => void) => resolve(new Response("{}", { status: 200 }))],
       ["a 500", (resolve: (res: Response) => void) => resolve(new Response("{}", { status: 500 }))],
       [
         "a network failure",
@@ -189,9 +191,9 @@ describe("authenticatedFetch rate-limited writes", () => {
           reject(new TypeError("Failed to fetch")),
       ],
     ] as const)(
-      "reports a superseded retry that then fails with %s as superseded",
-      async (_failure, failRetry) => {
-        // A's retry is in flight when B goes out, then fails some other way than a 429.
+      "reports a superseded retry that then answers with %s as superseded",
+      async (_answer, failRetry) => {
+        // A's retry is in flight when B goes out and lands, then answers some other way than a 429.
         const sent: string[] = [];
         let settleRetry: () => void = () => {};
         fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
@@ -223,7 +225,7 @@ describe("authenticatedFetch rate-limited writes", () => {
         settleRetry();
         await vi.runAllTimersAsync();
 
-        // Not an ordinary failure, which would roll B back.
+        // Not an ordinary answer, which would roll B back or paint A over it.
         expect(isSupersededWrite(await older)).toBe(true);
       },
     );

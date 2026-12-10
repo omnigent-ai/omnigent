@@ -767,8 +767,9 @@ async function sendRetryingRateLimits(
 
 /**
  * Send a retry. If a newer write with the same key went out while it was in
- * flight, a failure is reported as superseded, since the newer write owns the
- * outcome and an ordinary error would roll it back.
+ * flight, its answer is reported as superseded, since the newer write owns the
+ * outcome: an ordinary error would roll it back, and a late success would paint
+ * this write's older value over it.
  */
 async function sendRetry(
   send: () => Promise<Response>,
@@ -784,7 +785,7 @@ async function sendRetry(
     throw error;
   }
   // A 429 is handled by the next wait, which checks the same thing.
-  if (!response.ok && response.status !== 429 && superseded()) throw supersededWriteError();
+  if (response.status !== 429 && superseded()) throw supersededWriteError();
   return response;
 }
 
