@@ -48,6 +48,10 @@ _LOCK_TIMEOUT_S: Final[float] = 10.0
 # What ChromeBrowserState.tab_owner returns for a tab being closed: no session can claim it.
 CLOSING_TAB_OWNER: Final[str] = "<closing>"
 
+# Answered new-tab requests kept per session, of each kind; a viewer asks again only for
+# requests a lost connection left unanswered, which are recent.
+MAX_TAB_REQUESTS: Final[int] = 50
+
 
 class ChromeBrowserSetup(BaseModel):
     """The host's profile-setup progress, as runners show it in the tab."""
@@ -61,6 +65,35 @@ class ChromeBrowserSetup(BaseModel):
     message: str | None = None
     # The running setup finishes when its window closes, so the tab says to close it.
     close_when_done: bool = False
+
+
+class ChromeTabRequests(BaseModel):
+    """How a session's new-tab requests ended, by the viewer's request id, oldest first."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # Request id -> the tab (DevTools target id) it opened.
+    opened: dict[str, str] = Field(default_factory=dict)
+    # Requests no tab opened for.
+    failed: list[str] = Field(default_factory=list)
+
+    def answered(self, request_id: str) -> bool:
+        """Whether *request_id* has ended, either way."""
+        return request_id in self.opened or request_id in self.failed
+
+    def with_answer(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
+        """These requests with *request_id* opened as *tab_id*, or failed when it is None."""
+        opened = dict(self.opened)
+        failed = [each for each in self.failed if each != request_id]
+        opened.pop(request_id, None)
+        if tab_id is None:
+            failed.append(request_id)
+        else:
+            opened[request_id] = tab_id
+        return ChromeTabRequests(
+            opened=dict(list(opened.items())[-MAX_TAB_REQUESTS:]),
+            failed=failed[-MAX_TAB_REQUESTS:],
+        )
 
 
 class ChromeBrowserState(BaseModel):
@@ -84,6 +117,9 @@ class ChromeBrowserState(BaseModel):
     closing_tabs: list[str] = Field(default_factory=list)
     # Session id -> the runner that last showed its tabs, which may serve several sessions.
     session_runners: dict[str, str] = Field(default_factory=dict)
+    # Session id -> how its viewers' new-tab requests ended. Kept with ``tabs``: a request
+    # whose tab is gone with them is opened again when asked again.
+    tab_requests: dict[str, ChromeTabRequests] = Field(default_factory=dict)
 
     def tab_owner(self, target_id: str) -> str | None:
         """Return the session that owns *target_id*, :data:`CLOSING_TAB_OWNER`, or None."""

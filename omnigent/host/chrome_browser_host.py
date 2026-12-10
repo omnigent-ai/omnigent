@@ -670,6 +670,7 @@ class ChromeBrowserHost:
             current = {**state.session_runners, **launches}
             for session in [s for s, runner in current.items() if runner == runner_id]:
                 state.session_runners.pop(session, None)
+                state.tab_requests.pop(session, None)
                 for target_id in state.tabs.pop(session, []):
                     if target_id not in state.closing_tabs:
                         state.closing_tabs.append(target_id)
@@ -880,6 +881,7 @@ class ChromeBrowserHost:
         def forget(state: ChromeBrowserState) -> None:
             state.tabs = {}
             state.closing_tabs = []
+            state.tab_requests = {}
 
         return update_state(self._state_file, forget)
 

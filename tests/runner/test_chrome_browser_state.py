@@ -11,9 +11,11 @@ import pytest
 
 from omnigent.runner.chrome_browser_state import (
     CLOSING_TAB_OWNER,
+    MAX_TAB_REQUESTS,
     SETUP_RUNNING,
     ChromeBrowserSetup,
     ChromeBrowserState,
+    ChromeTabRequests,
     host_chrome_turned_off,
     read_state,
     record_host_chrome_turned_off,
@@ -40,6 +42,7 @@ def test_round_trip_keeps_every_field(tmp_path: Path) -> None:
         tabs={"session-a": ["TAB1", "TAB2"]},
         closing_tabs=["TAB3"],
         session_runners={"session-a": "runner-1"},
+        tab_requests={"session-a": ChromeTabRequests(opened={"r1": "TAB1"}, failed=["r2"])},
     )
 
     write_state(path, state)
@@ -133,3 +136,17 @@ def test_turning_host_chrome_off_survives_any_runners_rewrite_of_the_state(
     record_host_chrome_turned_off(path, False)
     assert not host_chrome_turned_off(path)
     record_host_chrome_turned_off(path, False)
+
+
+def test_a_request_answer_replaces_its_earlier_one_and_old_answers_are_dropped() -> None:
+    requests = ChromeTabRequests().with_answer("r1", None).with_answer("r1", "TAB1")
+    assert requests == ChromeTabRequests(opened={"r1": "TAB1"})
+    assert requests.answered("r1")
+    assert not requests.answered("r2")
+
+    for index in range(MAX_TAB_REQUESTS + 5):
+        requests = requests.with_answer(f"o{index}", f"TAB{index}").with_answer(f"f{index}", None)
+
+    assert len(requests.opened) == len(requests.failed) == MAX_TAB_REQUESTS
+    assert "r1" not in requests.opened
+    assert requests.failed[-1] == f"f{MAX_TAB_REQUESTS + 4}"

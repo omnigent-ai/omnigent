@@ -55,7 +55,7 @@ export interface SessionWorkspaceState {
   /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
   closingChromeBrowserTabs?: string[];
   /** Pages the rail is reopening because the host lost the session's tabs, until each reopens. */
-  restoringChromeBrowserTabs?: SavedChromeBrowserTab[];
+  restoringChromeBrowserTabs?: RestoringChromeBrowserTab[];
   /** Which of those was shown, to show again. */
   restoringShownChromeBrowserTab?: string | null;
   /** The host's blank tabs standing in for those pages, closed once one has reopened. */
@@ -79,14 +79,28 @@ export interface SessionWorkspaceState {
 /** One of the session's Chrome tabs, as the host listed it. */
 export type SavedChromeBrowserTab = ChromeBrowserTab;
 
+/** A page being reopened, with the request asking the host for it, which a reload asks again. */
+export interface RestoringChromeBrowserTab extends SavedChromeBrowserTab {
+  requestId?: string;
+}
+
+/** What a host accepts as a new-tab request id. */
+export function isChromeTabRequestId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+}
+
 // Bounds what a stored Chrome tab list may hold; addresses and titles share Browser pages' limits.
 const MAX_SAVED_CHROME_TABS = 100;
 
 /** A tab's title as saved: Chrome titles an untitled page with its address, kept only if safe. */
 function savedChromeTabTitle(title: string): string {
   const trimmed = title.trim();
-  // An address has no spaces, so "Re: meeting notes" stays a title; one with or without a
-  // scheme is kept only as Browser pages keep addresses.
+  // A web address is checked even with spaces in it, as Chrome shows a query's spaces.
+  if (/^https?:\/\//i.test(trimmed) && !isPersistableBrowserUrl(trimmed.replace(/\s/g, "%20"))) {
+    return "";
+  }
+  // Otherwise an address has no spaces, so "Re: meeting notes" stays a title; one with or
+  // without a scheme is kept only as Browser pages keep addresses.
   if (trimmed !== "" && !/\s/.test(trimmed)) {
     const address = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
     if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || /[./?#;]/.test(trimmed)) {
@@ -96,23 +110,30 @@ function savedChromeTabTitle(title: string): string {
   return title.slice(0, MAX_BROWSER_TITLE_LENGTH);
 }
 
-function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
+function sanitizeSavedChromeBrowserTabs(value: unknown): RestoringChromeBrowserTab[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  const tabs: SavedChromeBrowserTab[] = [];
+  const tabs: RestoringChromeBrowserTab[] = [];
   for (const raw of value.slice(0, MAX_SAVED_CHROME_TABS)) {
     if (typeof raw !== "object" || raw === null) continue;
-    const { id, title, url } = raw as Record<string, unknown>;
+    const { id, title, url, requestId } = raw as Record<string, unknown>;
     if (typeof id !== "string" || id === "" || tabs.some((tab) => tab.id === id)) continue;
     // Like Browser pages, an address that may carry a credential isn't kept, nor the title of
     // its page, which Chrome may have made from the address.
     const keepUrl = isPersistableBrowserUrl(url);
-    tabs.push({
+    const tab: RestoringChromeBrowserTab = {
       id,
       title: keepUrl && typeof title === "string" ? savedChromeTabTitle(title) : "",
       url: keepUrl ? url : "",
-    });
+    };
+    if (isChromeTabRequestId(requestId)) tab.requestId = requestId;
+    tabs.push(tab);
   }
   return tabs;
+}
+
+/** The host's tabs as saved, which carry no request. */
+function sanitizeListedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
+  return sanitizeSavedChromeBrowserTabs(value)?.map(({ id, title, url }) => ({ id, title, url }));
 }
 
 /** A browser tab's last http(s) page. */
@@ -277,7 +298,7 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (typeof record.chromeBrowserOpen === "boolean") {
     state.chromeBrowserOpen = record.chromeBrowserOpen;
   }
-  const chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(record.chromeBrowserTabs);
+  const chromeBrowserTabs = sanitizeListedChromeBrowserTabs(record.chromeBrowserTabs);
   if (chromeBrowserTabs) state.chromeBrowserTabs = chromeBrowserTabs;
   if (record.shownChromeBrowserTab === null || typeof record.shownChromeBrowserTab === "string") {
     state.shownChromeBrowserTab = record.shownChromeBrowserTab;
@@ -386,7 +407,7 @@ export function saveSessionWorkspaceState(
   const next = { ...prev, ...patch };
   // What the host reported goes through the same checks a read applies.
   if (patch.chromeBrowserTabs) {
-    next.chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(patch.chromeBrowserTabs);
+    next.chromeBrowserTabs = sanitizeListedChromeBrowserTabs(patch.chromeBrowserTabs);
   }
   if (patch.restoringChromeBrowserTabs) {
     next.restoringChromeBrowserTabs = sanitizeSavedChromeBrowserTabs(

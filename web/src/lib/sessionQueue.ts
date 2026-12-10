@@ -8,6 +8,8 @@ export interface SessionQueue<T> {
   notify: (conversationId: string) => void;
   /** Hear when an item is added or the session is notified; returns an unsubscribe. */
   subscribe: (conversationId: string, listener: () => void) => () => void;
+  /** Drop every session's waiting items, as a page reload does. */
+  clear: () => void;
 }
 
 export function createSessionQueue<T>(): SessionQueue<T> {
@@ -27,6 +29,9 @@ export function createSessionQueue<T>(): SessionQueue<T> {
       return items;
     },
     notify,
+    clear() {
+      queued.clear();
+    },
     subscribe(conversationId, listener) {
       const forSession = listeners.get(conversationId) ?? new Set<() => void>();
       forSession.add(listener);

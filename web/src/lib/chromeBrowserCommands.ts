@@ -5,12 +5,15 @@
 import type {
   ChromeBrowserTab,
   FailedTabAction,
+  TabRequestAnswers,
 } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
 import { createSessionQueue } from "./sessionQueue";
 
 /** A new tab the rail asked for: blank, or at `url`. */
 export interface ChromeBrowserNewTab {
   url?: string;
+  /** Names the request to the host, which opens one tab for it however often it is sent. */
+  requestId?: string;
 }
 
 const newTabs = createSessionQueue<ChromeBrowserNewTab>();
@@ -18,9 +21,22 @@ const newTabs = createSessionQueue<ChromeBrowserNewTab>();
 // hands them to a live pane even when storage refuses the write.
 const closes = createSessionQueue<string>();
 
+/** Drop every session's queued new tabs and closes, as a page reload does. */
+export function resetChromeBrowserCommandsForTests(): void {
+  newTabs.clear();
+  closes.clear();
+}
+
 /** Ask the session's pane for a new tab; it opens once the pane is live. */
-export function queueChromeBrowserNewTab(conversationId: string, url?: string): void {
-  newTabs.push(conversationId, url === undefined ? {} : { url });
+export function queueChromeBrowserNewTab(
+  conversationId: string,
+  url?: string,
+  requestId?: string,
+): void {
+  newTabs.push(conversationId, {
+    ...(url !== undefined && { url }),
+    ...(requestId !== undefined && { requestId }),
+  });
 }
 
 /** The new tabs waiting for the session's pane, oldest first, removed from the queue. */
@@ -60,7 +76,12 @@ export interface ChromeBrowserTabsReport {
   tabControls: boolean;
   /** The first report of a connection, when the host may have lost the session's tabs. */
   firstOfConnection: boolean;
-  /** A tab one of the rail's new tabs opened as, in the order they were asked for. */
+  /**
+   * How the session's new-tab requests ended, from a host that answers them by id. It is the
+   * only word on them there; an older host leaves it out.
+   */
+  requests?: TabRequestAnswers;
+  /** From an older host: the tab the oldest of the rail's new tabs opened as. */
   openedTabId?: string;
   /** A tab action the host couldn't carry out. */
   failed?: FailedTabAction;

@@ -502,7 +502,9 @@ warning. Page addresses are never logged above debug level.
   there. The rail refreshes the list while the Chrome browser is on screen, so
   tabs opened meanwhile appear the next time it is. The rail remembers the tabs'
   pages on this device, except addresses that may carry a credential: when the
-  host has none of them, as after the session was stopped, they reopen there. When the same Chrome is open in several windows, the last one
-  resized sets the page size for all of them.
+  host has none of them, as after the session was stopped, they reopen there,
+  and the blank tab the host opened meanwhile closes once one is back, unless
+  you have used it. When the same Chrome is open in several windows, the last
+  one resized sets the page size for all of them.
 - The picture is a stream of JPEG frames relayed through the server, so expect
   more delay than a local browser, growing with the distance to the host.

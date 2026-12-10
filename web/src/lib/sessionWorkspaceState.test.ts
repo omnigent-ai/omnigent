@@ -84,6 +84,28 @@ describe("sessionWorkspaceState", () => {
     });
   });
 
+  it("keeps the request of a Chrome page being reopened, and only a well-formed one", () => {
+    writeSessionWorkspaceState("conv_chrome_requests", {
+      chromeBrowserTabs: [
+        { id: "t1", title: "Docs", url: "https://example.com/", requestId: "r1" } as never,
+      ],
+      restoringChromeBrowserTabs: [
+        { id: "t1", title: "Docs", url: "https://example.com/", requestId: "r1" },
+        { id: "t2", title: "Guide", url: "https://example.org/", requestId: "not an id!" },
+      ],
+    });
+
+    const state = readSessionWorkspaceState("conv_chrome_requests");
+    expect(state.restoringChromeBrowserTabs).toEqual([
+      { id: "t1", title: "Docs", url: "https://example.com/", requestId: "r1" },
+      { id: "t2", title: "Guide", url: "https://example.org/" },
+    ]);
+    // The host's own list carries none.
+    expect(state.chromeBrowserTabs).toEqual([
+      { id: "t1", title: "Docs", url: "https://example.com/" },
+    ]);
+  });
+
   it.each(["chromeBrowserTabs", "restoringChromeBrowserTabs"] as const)(
     "keeps no Chrome tab address that may carry a credential in %s, on write as on read",
     (field) => {
@@ -109,6 +131,12 @@ describe("sessionWorkspaceState", () => {
             url: "https://example.com/cb?access_token=x",
           },
           { id: "t4", title: "about:blank", url: "about:blank" },
+          // A web address with spaces, as Chrome shows a query's, is checked all the same.
+          {
+            id: "t10",
+            title: "https://example.com/cb?q=a b&access_token=x",
+            url: "https://example.org/safe",
+          },
           ...Array.from({ length: 120 }, (_, index) => ({
             id: `extra-${index}`,
             title: "",
@@ -134,6 +162,7 @@ describe("sessionWorkspaceState", () => {
       ]);
       expect(saved("t8")).toEqual(["Re: meeting notes", "https://example.org/mail"]);
       expect(saved("t9")).toEqual(["", "https://example.org/safe"]);
+      expect(saved("t10")).toEqual(["", "https://example.org/safe"]);
       expect(tabs).toHaveLength(100);
       const stored = localStorage.getItem(STORAGE_KEY) ?? "";
       // An unsafe address already in storage is dropped on read too.

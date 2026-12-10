@@ -247,6 +247,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  // The Chrome rail keeps sessions' pending tabs and queued requests in module state.
+  resetChromeBrowserTabsForTests();
   vi.clearAllMocks();
   vi.restoreAllMocks();
   isMobileMock.mockReturnValue(false);
@@ -1489,7 +1491,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     // Asked again, twice, before the host has listed its tabs: one new tab, shown meanwhile.
     await openNewChromeBrowser();
     await openNewChromeBrowser();
-    expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{}]);
+    expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
     expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(1);
   });
 
@@ -1552,8 +1554,6 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     ];
     beforeEach(() => {
       chromePane.props = null;
-      takeChromeBrowserNewTabs("conv_ws");
-      resetChromeBrowserTabsForTests();
     });
 
     function renderChromeTabs(tabs = TABS) {
@@ -1709,7 +1709,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       await openNewChromeBrowser();
 
       // Asked twice before the host answered: one new tab.
-      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{}]);
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
       const tabs = screen.getAllByRole("tab", { name: "New tab" });
       expect(tabs).toHaveLength(2);
       expect(tabs[1]).toHaveAttribute("aria-selected", "true");
@@ -3343,8 +3343,6 @@ describe("WorkspacePanel desktop menu commands", () => {
   });
 
   it("opens the Chrome browser tab for New Browser Tab when it is the default browser", () => {
-    resetChromeBrowserTabsForTests();
-    takeChromeBrowserNewTabs("conv_ws");
     writeDefaultBrowser("chrome");
     offerChromeBrowserToLinks();
     try {
@@ -3361,7 +3359,7 @@ describe("WorkspacePanel desktop menu commands", () => {
       // Pressed twice more before the host answered: one new tab, shown in the rail meanwhile.
       act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
       act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
-      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{}]);
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
     } finally {
       cachedInfo.value = null;
@@ -3686,8 +3684,6 @@ describe("WorkspacePanel desktop menu commands", () => {
       { id: "t2", title: "Guide", url: "https://example.org/guide" },
     ];
     beforeEach(() => {
-      takeChromeBrowserNewTabs("conv_ws");
-      resetChromeBrowserTabsForTests();
       vi.mocked(toast.error).mockClear();
       writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
     });
@@ -3721,7 +3717,9 @@ describe("WorkspacePanel desktop menu commands", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
       act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
-      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ url: "https://example.org/guide" }]);
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
+        { url: "https://example.org/guide", requestId: expect.any(String) },
+      ]);
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
     });
 
@@ -3738,7 +3736,7 @@ describe("WorkspacePanel desktop menu commands", () => {
       fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
       act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
       expect(takeChromeBrowserNewTabs("conv_switch")).toEqual([
-        { url: "https://example.org/guide" },
+        { url: "https://example.org/guide", requestId: expect.any(String) },
       ]);
 
       rerender({ conversationId: "conv_other" });
@@ -3817,7 +3815,7 @@ describe("WorkspacePanel desktop menu commands", () => {
       takeChromeBrowserNewTabs("conv_reopen");
       reopen();
       expect(takeChromeBrowserNewTabs("conv_reopen")).toEqual([
-        { url: "https://example.org/guide" },
+        { url: "https://example.org/guide", requestId: expect.any(String) },
       ]);
       const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
       // The pane sends it, and the host then opens it.
