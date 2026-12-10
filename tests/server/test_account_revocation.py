@@ -403,7 +403,8 @@ def test_daily_budget_write_obeys_account_lifecycle(
         writer_name = "set_daily_ask_approved"
     else:
         body = {"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.2}}
-        writer_name = "add_daily_cost"
+        # A native usage report writes its daily cost with its usage, in one transaction.
+        writer_name = "set_session_usage"
 
     reached, resume = Event(), Event()
     original = getattr(conversations, writer_name)
