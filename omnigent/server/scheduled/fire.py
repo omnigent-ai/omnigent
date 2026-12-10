@@ -3067,7 +3067,7 @@ class RunnerConnectRateLimited(RuntimeError):
 
 
 _RATE_LIMITED_START_ERROR = (
-    "rate limited: the runner started but couldn't connect to the server; "
+    "the runner started but couldn't connect to the server (likely rate limited); "
     "the run starts again once it can"
 )
 

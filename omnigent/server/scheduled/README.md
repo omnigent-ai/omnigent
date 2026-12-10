@@ -137,10 +137,13 @@ is saved.
   step, and none is recorded `DEFERRED_START_DEADLINE_S` (30 minutes) after the
   occurrence was due, or once the task's next occurrence is due. The scheduler
   starts a retry only when it is due. A scheduler from before deferred starts
-  claims one on its next poll and cancels it as `retry_cancelled` once it is
-  past `max_retries`, so enable the feature only after every scheduler on the
-  database is upgraded. Off, such a startup fails `launch_failed` and its host
-  isn't asked about the runner; a deferred try already waiting still starts.
+  handles a deferred try as it handles any retry: it claims it on its next poll,
+  then cancels it as `retry_cancelled` once it is past `max_retries`, or starts
+  it. Either way the occurrence ends as it does today without the feature, and
+  the claim keeps it from running twice, so the feature is safe while older
+  schedulers still share the database. Off, such a startup fails
+  `launch_failed` and its host isn't asked about the runner; a deferred try
+  already waiting still starts.
 - **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
   to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
   live lease, and the built-in executor calls it just before it sends the prompt

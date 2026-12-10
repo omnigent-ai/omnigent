@@ -2562,6 +2562,22 @@ def test_a_task_edit_keeps_a_waiting_deferred_start_unless_it_pauses_the_task(
         assert store.list_runs(task.id)[0][0].error_code == "task_paused"
 
 
+def test_a_deferred_start_claimed_before_it_is_due_starts_once(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    # A scheduler from before deferred starts claims every pending run on its next poll.
+    task = _due_task(store)
+    failed = _failed_claim(store, task, error_code="rate_limited")
+    [deferred] = _pending_retries(store, task.id)
+    assert deferred.scheduled_at > failed.finished_at
+
+    first = store.claim_pending_run(deferred, now=failed.finished_at, lease_seconds=120)
+    again = store.claim_pending_run(deferred, now=failed.finished_at, lease_seconds=120)
+
+    assert first is not None and first[1].status == "starting"
+    assert again is None
+
+
 def test_deferred_starts_leave_the_tasks_retries_for_a_later_failure(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:

@@ -253,9 +253,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Defer an automation run whose runner a rate limit kept from connecting while "
             "its host reported it alive: it starts again after a growing, jittered wait, "
-            "for up to 30 minutes, with or without retries. Enable it only once every "
-            "database scheduler sharing the database runs a release with deferred starts; "
-            "an older one starts a deferred run at once or cancels it past max_retries"
+            "for up to 30 minutes, with or without retries. Safe beside older database "
+            "schedulers: one that claims a deferred run cancels it past max_retries or "
+            "starts it at once, as it does any retry, and never runs it twice"
         ),
         owner="server",
         review_by_release="0.32.0",
