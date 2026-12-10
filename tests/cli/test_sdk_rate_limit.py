@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import httpx
@@ -117,18 +122,20 @@ async def test_the_backoff_doubles_across_requests_until_a_success(
 ) -> None:
     # At the top of its jitter, each wait is its full backoff step.
     monkeypatch.setattr(sdk_rate_limit, "random", SimpleNamespace(random=lambda: 1.0))
-    answers = iter(
-        [_rate_limited(), _rate_limited(), None, _rate_limited(), _rate_limited(), None]
-    )
+    answers = iter([_rate_limited(), _rate_limited(), None, _rate_limited(), None])
 
     def handler(request: httpx.Request) -> httpx.Response:
-        answer = next(answers)
-        return answer or httpx.Response(202, json={"item_id": "item_1"})
+        return next(answers) or httpx.Response(202, json={"item_id": "item_1"})
 
-    await _send_message(handler)
-    await _send_message(handler)
+    message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    async with open_sdk_client(
+        "http://127.0.0.1:9", transport=httpx.MockTransport(handler)
+    ) as client:
+        await client.sessions.post_event(_SESSION, {"type": "message", "data": message})
+        await client.sessions.post_event(_SESSION, {"type": "message", "data": message})
 
-    assert waits == [1.0, 2.0, 1.0, 2.0]
+    # The first send's success resets the backoff the second send starts from.
+    assert waits == [1.0, 2.0, 1.0]
 
 
 @pytest.mark.asyncio
@@ -190,3 +197,102 @@ def test_a_wait_is_the_longer_of_the_hint_and_the_backoff(
     response = httpx.Response(429, headers=headers)
     for _ in range(50):
         assert low <= retry_wait_seconds(response, backoff=4.0) <= high
+
+
+_ROW = {"id": "5f0f4a3f7b0c4c05a6c81e2b6d5c0a11", "agent_id": "ag_1", "status": "idle"}
+_NATIVE_HARNESSES = [
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "devin",
+    "goose",
+    "hermes",
+    "kimi",
+    "kiro",
+    "opencode",
+    "pi",
+    "qwen",
+]
+
+
+@pytest.fixture
+def list_server() -> Iterator[SimpleNamespace]:
+    """A stand-in server whose first session list is rate limited."""
+    state = SimpleNamespace(lists=0, url="")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/v1/sessions":
+                state.lists += 1
+                if state.lists == 1:
+                    self._reply(429, {"error": {"code": "rate_limited", "message": "slow down"}})
+                else:
+                    row = {**_ROW, "created_at": 1, "updated_at": 1}
+                    self._reply(200, {"data": [row], "has_more": False})
+            elif path == "/v1/me":
+                self._reply(200, {"id": "user_1"})
+            else:
+                self._reply(404, {"error": {"code": "not_found", "message": path}})
+
+        def _reply(self, status: int, body: dict[str, object]) -> None:
+            payload = json.dumps(body).encode()
+            self.send_response(status)
+            if status == 429:
+                self.send_header("retry-after", "1")
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    state.url = f"http://127.0.0.1:{server.server_address[1]}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def _list_first(client, **_: object) -> str:  # type: ignore[no-untyped-def]
+    """Stands in for the interactive picker: list once and take the first session."""
+    return (await client.sessions.list(limit=10, visibility="mine"))[0].id
+
+
+@pytest.mark.parametrize("harness", _NATIVE_HARNESSES)
+def test_a_native_resume_picker_waits_out_a_rate_limited_list(
+    harness: str, list_server: SimpleNamespace, waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host import identity
+    from omnigent.repl import _resume_picker
+
+    monkeypatch.setattr(_resume_picker, "pick_conversation_by_wrapper_label_from_sdk", _list_first)
+    monkeypatch.setattr(identity, "load_host_identity_if_present", lambda *a, **k: None)
+    module = importlib.import_module(f"omnigent.harnesses.{harness}_native.main")
+
+    chosen = module._resolve_session_id_for_resume(
+        base_url=list_server.url, headers={}, session_id=None, resume_picker=True
+    )
+
+    assert chosen == _ROW["id"]
+    assert (list_server.lists, len(waits)) == (2, 1)
+
+
+def test_the_cross_agent_resume_picker_waits_out_a_rate_limited_list(
+    list_server: SimpleNamespace, waits: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import chat, resume_dispatch
+    from omnigent.repl import _resume_picker
+
+    monkeypatch.setattr(_resume_picker, "pick_conversation_cross_agent_from_sdk", _list_first)
+    monkeypatch.setattr(chat, "_remote_headers", lambda **_: {})
+
+    chosen = resume_dispatch._pick_conversation_for_resume(server=list_server.url)
+
+    assert chosen == _ROW["id"]
+    assert (list_server.lists, len(waits)) == (2, 1)
