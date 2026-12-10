@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { useSpaceRailTabState } from "@/spaces/ui/SpaceRailTabs";
 import { invalidateSpaces, useShowSpaceInSession } from "@/spaces/ui/spaceQueries";
 import { setSpaceDraft } from "@/spaces/ui/spaceDrafts";
-import { clearSpaceRailRequest, useSpaceRailRequest } from "@/lib/spaceRailTabs";
+import { clearSpaceRailRequest, endSpaceOpening, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { spaceIdFromRailKey, spaceRailKey } from "@/spaces/host/spaceSession";
 
 import type { NewTabSpace } from "./newTabEntries";
@@ -106,17 +106,29 @@ export function useWorkspaceSpaceTabs({
     },
     [store],
   );
+  // Spaces whose tab the strip refused (it was full), as `conversationId\nkey`.
+  const refusedRef = useRef(new Set<string>());
+  // A space that can't get a tab ends its request and its opening screen, which would wait on.
+  const giveUp = useCallback((sessionId: string, key: string) => {
+    if (pendingRef.current?.conversationId === sessionId && pendingRef.current.key === key)
+      pendingRef.current = null;
+    const request = useSpaceRailRequest.getState().requested;
+    if (request?.conversationId === sessionId && request.key === key) clearSpaceRailRequest();
+    const spaceId = spaceIdFromRailKey(key);
+    if (spaceId !== null) endSpaceOpening(spaceId);
+  }, []);
   const onRequestSelect = useCallback(
     (key: string) => {
       const target = store.tabs().find((tab) => "place" in tab && spaceKeyOfTab(tab) === key);
       if (target === undefined) {
-        pendingRef.current = { conversationId, key };
+        if (refusedRef.current.has(`${conversationId}\n${key}`)) giveUp(conversationId, key);
+        else pendingRef.current = { conversationId, key };
         return false;
       }
       selectForSpaces(target.id);
       return true;
     },
-    [store, conversationId, selectForSpaces],
+    [store, conversationId, selectForSpaces, giveUp],
   );
   const endPending = useCallback(() => {
     pendingRef.current = null;
@@ -196,15 +208,20 @@ export function useWorkspaceSpaceTabs({
       if (place === null) return;
       if (place.id !== undefined && store.restoreClosedSpaceTab(place.id)) return;
       const name = namesRef.current.get(key) ?? "the space";
+      // The open settles later, maybe after a switch to another session.
+      const sessionId = conversationId;
+      const refusal = `${sessionId}\n${key}`;
+      refusedRef.current.delete(refusal);
       void store
         .open({ place }, { opener: "restore", disposition: "background", position: "end" })
         .then((result) => {
           if (result.ok) return;
-          if (pendingRef.current?.key === key) endPending();
+          refusedRef.current.add(refusal);
+          giveUp(sessionId, key);
           if ("reason" in result) toast.error(`Couldn't open a tab for ${name}. ${result.reason}`);
         });
     },
-    [store, endPending],
+    [store, conversationId, giveUp],
   );
   useEffect(() => {
     if (pending || listedSignature === null) return;
@@ -283,8 +300,9 @@ export function useWorkspaceSpaceTabs({
   ]);
 
   // The viewer's pick of another tab ends any request still waiting: a move from a tab still
-  // there to one already there. The strip's own moves, such as selecting the first tab to arrive
-  // or the next one after a removal, don't. Otherwise a waiting space's tab selects once it opens.
+  // there to one already there, or to one the viewer opened. The strip's own moves, such as
+  // selecting the first space tab to arrive or the next one after a removal, don't. Otherwise a
+  // waiting space's tab selects once it opens.
   const seenStripRef = useRef<SeenStrip | null>(null);
   useEffect(() => {
     const seen = seenStripRef.current;
@@ -303,7 +321,7 @@ export function useWorkspaceSpaceTabs({
       selectedTabId !== seen.selectedTabId &&
       selectedTabId !== null &&
       selectedTabId !== requested &&
-      seen.tabIds.has(selectedTabId) &&
+      (seen.tabIds.has(selectedTabId) || selectedTab?.openedBy !== "restore") &&
       tabs.some((tab) => tab.id === seen.selectedTabId);
     if (viewerPicked) {
       endPending();
@@ -312,7 +330,7 @@ export function useWorkspaceSpaceTabs({
     const waiting = pendingRef.current;
     const target = waiting && tabs.find((tab) => spaceKeyOfTab(tab) === waiting.key);
     if (target) selectForSpaces(target.id);
-  }, [tabs, selectedTabId, conversationId, endPending, selectForSpaces]);
+  }, [tabs, selectedTab, selectedTabId, conversationId, endPending, selectForSpaces]);
 
   const fullScreen = canFullScreen && maximized && selectedSpaceKey !== null;
   const renderSpace = spaceRail.render;

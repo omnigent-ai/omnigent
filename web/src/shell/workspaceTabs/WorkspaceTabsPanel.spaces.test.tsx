@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  beginSpaceOpening,
   requestSpaceRailTab,
   resetSpaceRailRequests,
   useSpaceRailRequest,
@@ -367,6 +368,48 @@ describe("space tabs in the tabs sidebar", () => {
     );
   });
 
+  it("keeps a file the viewer opens while a link's space tab is still opening", async () => {
+    const held = holdLinks();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithSpaces(<WorkspaceTabsPanel {...panelProps()} />, {
+      queryClient,
+      path: `/c/${SESSION}?space=report`,
+    });
+    await waitFor(() => expect(held).toHaveLength(1));
+    // The viewer opens a file in the foreground, a new tab, before Report's tab exists.
+    const { store } = workspaceTabsSession(SESSION);
+    await act(() => store.open({ place: { kind: "files", path: "notes.md" } }, { opener: "user" }));
+    const files = store.tabs().find((each) => "place" in each && each.place.kind === "files")!;
+    expect(store.selectedTabId()).toBe(files.id);
+    await act(async () => held[0]!.answer());
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(2));
+    expect(store.selectedTabId()).toBe(files.id);
+  });
+
+  it("ends the opening screen for a link whose space tab can't open", async () => {
+    const { store } = workspaceTabsSession(SESSION);
+    for (let index = 0; index < MAX_WORKSPACE_TABS; index += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+      await store.open(
+        { place: { kind: "files", path: `f${index}.ts` } },
+        { opener: "user", disposition: "background", position: "end" },
+      );
+    }
+    beginSpaceOpening("board", "Board");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithSpaces(<WorkspaceTabsPanel {...panelProps()} />, {
+      queryClient,
+      path: `/c/${SESSION}?space=board`,
+    });
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Couldn't open a tab for Board. Close some workspace tabs to open more.",
+      ),
+    );
+    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
+    expect(useSpaceRailRequest.getState().requested).toBeNull();
+  });
+
   it("lets later picks show their space after a request whose tab can't open", async () => {
     const { store } = workspaceTabsSession(SESSION);
     for (let index = 0; index < MAX_WORKSPACE_TABS - 1; index += 1) {
@@ -386,8 +429,9 @@ describe("space tabs in the tabs sidebar", () => {
         "Couldn't open a tab for Report. Close some workspace tabs to open more.",
       ),
     );
+    // A request made after the refusal ends at once instead of waiting for a tab.
     act(() => requestSpaceRailTab(SESSION, "space:report", { maximize: true }));
-    await settle();
+    await waitFor(() => expect(useSpaceRailRequest.getState().requested).toBeNull());
     const boardTab = store
       .tabs()
       .find((each) => "place" in each && spaceKeyOfTab(each) === "space:board")!;
