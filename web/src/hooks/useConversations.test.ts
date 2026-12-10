@@ -3361,6 +3361,45 @@ describe("useBulkArchiveConversations", () => {
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ["conversations"] });
   });
 
+  it("lets a single-session unarchive land after that session's queued bulk archive", async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const writes: [string, boolean][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]?.split("?")[0] ?? "";
+      if (init?.method !== "PATCH") return Promise.resolve(mockResponse({}));
+      const { archived } = JSON.parse(init.body as string) as { archived: boolean };
+      writes.push([id, archived]);
+      const respond = () => mockResponse(conversation({ id, archived, updated_at: 1 }));
+      if (!archived) return Promise.resolve(respond());
+      return new Promise((resolve) => {
+        held.push(() => resolve(respond()));
+      });
+    });
+
+    const { queryClient, rendered } = renderBulkArchiveHook();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const single = renderHook(() => useArchiveConversation(), { wrapper });
+    rendered.result.current.mutate({ ids, archived: true });
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    // Unarchive the last session from its own menu while the bulk archive still runs.
+    single.result.current.mutate({ id: "conv_8", archived: false });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held archive in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+    await waitFor(() => expect(single.result.current.isSuccess).toBe(true));
+
+    // Asked last, so it lands last: the session ends unarchived.
+    expect(writes.filter(([id]) => id === "conv_8").at(-1)).toEqual(["conv_8", false]);
+  });
+
   it("throws with failed ids when some archives fail", async () => {
     fetchMock
       .mockResolvedValueOnce(
