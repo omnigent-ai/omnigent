@@ -51,15 +51,17 @@ export interface SseFrame {
   readonly id: string | null;
 }
 
+// As an SSE parser reads it: the last `id:` field wins, and one containing NUL is ignored.
 function frameId(text: string): string | null {
+  let id: string | null = null;
   for (const raw of text.split("\n")) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     if (line.startsWith("id:")) {
-      const value = line.slice(3);
-      return value.startsWith(" ") ? value.slice(1) : value;
+      const value = line.slice(3).startsWith(" ") ? line.slice(4) : line.slice(3);
+      if (!value.includes("\0")) id = value;
     }
   }
-  return null;
+  return id;
 }
 
 /** Reads whole SSE frames off one response body. */

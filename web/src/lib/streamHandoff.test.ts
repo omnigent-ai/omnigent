@@ -1,3 +1,4 @@
+// Stream positions, SSE frame reading and the splice a planned stream handoff relies on.
 import { describe, expect, it } from "vitest";
 import {
   SpliceableSseBody,
@@ -101,6 +102,16 @@ describe("SseFrameReader", () => {
     source.close();
     expect((await reader.next())?.id).toBe("t-1");
     expect(await reader.next()).toBeNull();
+  });
+
+  it("reads a frame's id as an SSE parser does: the last field wins, one with NUL is ignored", async () => {
+    const source = pushable();
+    const reader = new SseFrameReader(source.body);
+    source.push("event: x\nid: t-1\nid: t-2\ndata: {}\n\n");
+    source.push("event: y\nid: t-3\nid: t-\u00004\ndata: {}\n\n");
+    source.close();
+    expect((await reader.next())?.id).toBe("t-2");
+    expect((await reader.next())?.id).toBe("t-3");
   });
 });
 
