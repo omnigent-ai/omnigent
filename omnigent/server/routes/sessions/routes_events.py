@@ -1757,13 +1757,11 @@ def register_events_routes(
                 forwarding_source_id = source.id
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 
-            capped_project_relay = (
-                source.project_id is not None
-                and source.project_id == conv.project_id
-                and any(
-                    key in source.labels
-                    for key in (TURN_LEVEL_CAP_LABEL, FORWARDED_INPUT_CAP_LABEL)
-                )
+            same_project = getattr(request.state, "factory_same_project_message", False) or (
+                source.project_id is not None and source.project_id == conv.project_id
+            )
+            capped_project_relay = same_project and any(
+                key in source.labels for key in (TURN_LEVEL_CAP_LABEL, FORWARDED_INPUT_CAP_LABEL)
             )
             if factory_message_actor is not None or context is not None or capped_project_relay:
                 from omnigent.server.factory_turn_cap import effective_level_cap, enabled

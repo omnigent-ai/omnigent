@@ -81,6 +81,9 @@ pytestmark = pytest.mark.asyncio
         ("owner-only", "queued", "lead-to-role", "claude-sdk", "forwarded"),
         ("owner-only", "immediate", "lead-to-role", "claude-sdk", "immutable"),
         ("manager", "queued", "lead-to-role", "codex-native", "requester-off"),
+        ("owner-only", "queued", "through-child", "claude-sdk", "forwarded"),
+        ("owner-only", "queued", "through-child", "claude-sdk", "immutable"),
+        ("owner-only", "queued", "filed-child", "claude-sdk", "forwarded"),
     ],
 )
 async def test_shared_factory_project_messages_keep_the_turn_author(
@@ -127,8 +130,18 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             app.state.factory, "enabled_for", lambda user: user != actor and enabled_for(user)
         )
     target = store.get_conversation(target_id)
+    relay_child = (
+        store.create_conversation(
+            agent_id=target.agent_id,
+            parent_conversation_id=source_id,
+            kind="sub_agent",
+            sub_agent_name="helper",
+        )
+        if direction == "through-child"
+        else None
+    )
     _with_tools(client, db_uri)
-    if direction == "lead-to-role":
+    if direction in {"lead-to-role", "through-child", "filed-child"}:
         _work_as_reviewer(
             db_uri, target.project_id, target.labels[PROJECT_IDENTITY_LABEL_KEY], target_id
         )
@@ -180,6 +193,22 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
         if delivery != "queued":
             store.set_labels(target_id, {"omnigent.startup": "ready"})
             _bind_runner(db_uri, target_id)
+        if relay_child is not None:
+            assert relay_child.project_id is None
+            first_hop = await client.post(
+                f"/v1/sessions/{relay_child.id}/events",
+                headers=headers,
+                json={"type": "session_message", "data": {"message": "Pass this to the reviewer"}},
+            )
+            assert first_hop.status_code == 202, first_hop.text
+            [saved_child] = store.list_pending_inputs(relay_child.id)
+            assert saved_child.created_by == actor
+            assert saved_child.data.startup_options.factory_level_cap == LEVEL_EDIT
+            store.set_labels(relay_child.id, {"omnigent.startup": "ready"})
+            child_headers = _bind_runner(db_uri, relay_child.id)
+            await session_inputs(app)._deliver(app, relay_child.id, saved_child)
+            source_id = relay_child.id
+            headers = {**HEADERS, **child_headers, ORCHESTRATION_SOURCE_HEADER: source_id}
         response = await client.post(
             f"/v1/sessions/{target_id}/events",
             headers={"X-Forwarded-Email": actor} if delivery == "direct" else headers,
@@ -605,6 +634,17 @@ async def _factory_message_peers(
         }
     if direction == "role-to-lead":
         source_id, target_id = target_id, source_id
+    elif direction == "filed-child":
+        store = app.state.factory.conversation_store
+        child = store.create_conversation(
+            agent_id=sessions[0].agent_id,
+            parent_conversation_id=source_id,
+            project_id=project_id,
+            kind="sub_agent",
+            sub_agent_name="helper",
+        )
+        store.set_conversation_project(source_id, None)
+        source_id = child.id
     app.state.factory.conversation_store.set_labels(target_id, {"omnigent.startup": "pending"})
     headers = {
         **HEADERS,
