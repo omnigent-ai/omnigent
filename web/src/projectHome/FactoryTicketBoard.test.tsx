@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import {
   factoryKeys,
@@ -461,7 +461,13 @@ function captureSessionFrames() {
   };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  vi.stubGlobal(
+    "fetch",
+    async () => new Response(JSON.stringify({ features: { reduced_ui_polling: true } })),
+  );
+  const info = await resolveServerInfo();
+  info.features = { ...info.features, reduced_ui_polling: true };
   identity.known = true;
   identity.owner = null;
   for (const listener of identity.listeners) listener();
@@ -8605,7 +8611,9 @@ describe("Pinned final result", () => {
       expect(within(panel).getByText(/Choose a release window/)).toBeInTheDocument();
       if (change === "author-context") {
         await waitFor(() =>
-          expect(client.getQueryData(["factory", "session-readable", "author-session"])).toBe(true),
+          expect(client.getQueryData(["conversation-backfill", "author-session"])).toMatchObject({
+            id: "author-session",
+          }),
         );
         fireEvent.click(await within(pin).findByRole("button", { name: "Implementation" }));
         await waitFor(() =>
@@ -8618,13 +8626,11 @@ describe("Pinned final result", () => {
         authorStatus = 404;
         await act(async () => {
           await client.invalidateQueries({
-            queryKey: ["factory", "session-readable", "author-session"],
+            queryKey: ["conversation-backfill", "author-session"],
           });
         });
         await waitFor(() =>
-          expect(client.getQueryData(["factory", "session-readable", "author-session"])).toBe(
-            false,
-          ),
+          expect(client.getQueryData(["conversation-backfill", "author-session"])).toBe(null),
         );
         fireEvent.click(await within(returned).findByRole("button", { name: "Implementation" }));
         await waitFor(() =>
