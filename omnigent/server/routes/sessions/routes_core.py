@@ -4036,6 +4036,7 @@ def register_core_routes(
                         _comments_fingerprints_sync(ids),
                         _pull_request_summaries_sync(ids),
                         liveness_lookup(ids) if liveness_lookup is not None else None,
+                        _session_agents(read[0]),
                     )
 
             batch = await asyncio.to_thread(_read_batch)
@@ -4051,9 +4052,10 @@ def register_core_routes(
                 comments_fingerprints,
                 summaries,
                 liveness,
+                agents,
             ) = batch
             # Spec loads for the harness may fetch bundles: outside the read scope.
-            agent_metadata = await asyncio.to_thread(_session_agent_metadata, convs)
+            agent_metadata = await asyncio.to_thread(_session_agent_metadata, convs, agents)
             pull_requests = _pull_requests_from_summaries(summaries)
         else:
             (
@@ -4624,7 +4626,9 @@ def register_core_routes(
                             )
 
         leave_hub: Callable[[], None] | None = None
-        if not agent_scope_enabled(websocket):
+        # An agent's connection is scoped to its own sessions whenever that scope
+        # is on, which can change while it's open, so it never shares reads.
+        if not is_agent_connection(websocket):
             hub, leave_hub = join_hub(
                 (_discovery_key(user_id), effective_admin(True)), lambda: watched
             )

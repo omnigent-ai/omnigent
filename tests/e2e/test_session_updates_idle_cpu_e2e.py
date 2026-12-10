@@ -170,7 +170,11 @@ class _Watcher:
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._read, daemon=True)
         self._thread.start()
-        self.snapshot = self.watch(session_ids)
+        try:
+            self.snapshot = self.watch(session_ids)
+        except BaseException:
+            self.close()
+            raise
 
     def _read(self) -> None:
         with contextlib.suppress(Exception):
@@ -214,12 +218,13 @@ class _Watcher:
 
 @contextlib.contextmanager
 def _watchers(base_url: str, count: int, session_ids: list[str]) -> Iterator[list[_Watcher]]:
-    watchers = [_Watcher(base_url, session_ids) for _ in range(count)]
-    try:
+    with contextlib.ExitStack() as stack:
+        watchers = []
+        for _ in range(count):
+            watcher = _Watcher(base_url, session_ids)
+            stack.callback(watcher.close)
+            watchers.append(watcher)
         yield watchers
-    finally:
-        for watcher in watchers:
-            watcher.close()
 
 
 class _Poller:

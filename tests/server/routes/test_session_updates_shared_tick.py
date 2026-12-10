@@ -283,7 +283,7 @@ def test_light_rows_match_full_rows_for_every_row_kind(
 # ── the list read: blobs left out loudly; everything else as a full read ──
 
 
-def test_list_read_omits_blobs_loudly_and_matches_a_full_read(stores) -> None:
+def test_list_read_omits_blobs_loudly_and_matches_a_full_read(stores, db_uri: str) -> None:
     conversation_store = stores[0]
     session_id = _seed(
         stores,
@@ -296,7 +296,12 @@ def test_list_read_omits_blobs_loudly_and_matches_a_full_read(stores) -> None:
     conversation_store.set_session_state(session_id, {"k": "v"})
     conversation_store.set_labels(session_id, {"a": "1"})
     full = conversation_store.get_conversations([session_id])[session_id]
-    light = conversation_store.get_conversations_for_list([session_id])[session_id]
+    with recorded_statements(db_uri) as statements:
+        light = conversation_store.get_conversations_for_list([session_id])[session_id]
+    # The blobs are not even selected, let alone decoded.
+    selected = " ".join(sql for sql in statements if sql.lstrip().upper().startswith("SELECT"))
+    for column in ("session_state", "session_usage", "inference_snapshot", "terminal_launch_args"):
+        assert column not in selected
     assert isinstance(light, ListConversation)
     for name in LIST_OMITTED_FIELDS:
         with pytest.raises(OmittedListFieldError):
@@ -661,23 +666,55 @@ def test_admin_view_and_users_never_share(app: FastAPI, stores, fast_rescan: Non
     assert _hubs_for(ALICE, True) == _hubs_for(ALICE, False) == _hubs_for(BOB, True) == []
 
 
-def test_agent_scoped_sockets_read_on_their_own(
+def test_agent_connections_keep_their_own_scope_when_it_turns_on(
     app: FastAPI, stores, fast_rescan: None, monkeypatch
 ) -> None:
-    class _NoHidden:
-        def hidden_ids(self, connection: object, convs: list[Any]) -> set[str]:
-            return set()
+    """An agent's socket never shares reads, so scope turning on later filters only it.
 
-    app.state.agent_session_scope = _NoHidden()
-    monkeypatch.setattr(routes_core, "agent_scope_enabled", lambda connection: True)
-    session_id = _seed(stores, title="scoped")
-    with TestClient(app).websocket_connect(
-        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
-    ) as ws:
-        _watch(ws, [session_id])
-        assert _hubs_for(ALICE) == []
-        stores[0].update_conversation(session_id, title="still fresh")
-        assert _next_changed(ws, session_id)["title"] == "still fresh"
+    A person's socket and an agent's socket for the same user both connect
+    while agent scope is off. Once it turns on, the agent's socket must drop
+    the session its scope hides, and the person's socket must keep it.
+    """
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+    visible = _seed(stores, title="the agent's own")
+    hidden = _seed(stores, title="someone else's work")
+    scope = {"on": False}
+
+    class _HideOne:
+        def hidden_ids(self, connection: object, convs: list[Any]) -> set[str]:
+            return {hidden}
+
+    app.state.agent_session_scope = _HideOne()
+    monkeypatch.setattr(
+        routes_core,
+        "agent_scope_enabled",
+        lambda connection: routes_core.is_agent_connection(connection) and scope["on"],
+    )
+    agent_headers = {"X-Forwarded-Email": ALICE, ORCHESTRATION_SOURCE_HEADER: "agent"}
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as person,
+        client.websocket_connect("/v1/sessions/updates", headers=agent_headers) as agent,
+    ):
+        assert set(_watch(person, [visible, hidden])) == {visible, hidden}
+        assert set(_watch(agent, [visible, hidden])) == {visible, hidden}
+        # Only the person's socket shares: the agent's reads on its own.
+        assert len(_hubs_for(ALICE)) == 1
+        scope["on"] = True
+        deadline = time.monotonic() + 5
+        while True:
+            frame = receive_json_before(agent, deadline)
+            if frame["type"] == "removed":
+                assert frame["ids"] == [hidden]
+                break
+        assert [
+            frame for frame in _frames(person, _TICK_S * 8) if frame["type"] == "removed"
+        ] == []
+        stores[0].update_conversation(hidden, title="still listed")
+        assert _next_changed(person, hidden)["title"] == "still listed"
 
 
 # ── the hub itself ────────────────────────────────────────────────────────
