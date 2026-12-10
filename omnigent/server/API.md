@@ -1307,6 +1307,18 @@ Request body matches `SessionForkRequest`:
     source's full native transcript. When null or omitted, the full
     history is copied.
 
+  side_chat (boolean, default false)
+    Creates the fork as a side chat: hidden from the session list,
+    listed by `GET /v1/sessions/{source_id}/side_chats`, and allowed
+    only for the owner of the source's root session (403 otherwise).
+    The fork records the source response it branched from in the
+    `omnigent.side_chat.source_response_id` label: `up_to_response_id`
+    when given (a side chat from that response, copying history only up
+    to it), otherwise the source's newest response when it has one. The
+    list endpoint returns it as `source_response_id` on each entry (null
+    for side chats created before this was recorded), so clients can link
+    a response to its side chats. Only the owner gets any entries.
+
   host_type (string, "external" | "managed", default "external")
     How the fork's host is obtained. `"external"` (the default, and
     the pre-existing behavior): the fork is created unbound and the

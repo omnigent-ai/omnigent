@@ -320,6 +320,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
+    PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -328,6 +329,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
@@ -500,6 +502,22 @@ def _list_page_without_side_chats(
         page, visible = wider, wider_visible
     page.data = visible
     return page
+
+
+def _last_response_id(conversation_store: ConversationStore, session_id: str) -> str | None:
+    """The response of a session's newest persisted item, or ``None`` when it has none.
+
+    Input still waiting to be sent to the model belongs to no response yet, so it is skipped.
+
+    :param conversation_store: Store holding the session's items.
+    :param session_id: Session to read, e.g. ``"conv_abc123"``.
+    :returns: The newest item's response id, e.g. ``"resp_abc123"``.
+    """
+    newest = conversation_store.list_items(session_id, limit=20, order="desc").data
+    for item in newest:
+        if item.response_id and item.response_id != PENDING_INPUT_RESPONSE_ID:
+            return item.response_id
+    return None
 
 
 def _require_attachment_compatible_history(
@@ -6247,6 +6265,16 @@ def register_core_routes(
         if body.side_chat:
             extra_labels[SIDE_CHAT_LABEL_KEY] = "1"
             extra_labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source_id
+            # The anchor for the parent's "N side chats" link. An unknown
+            # `up_to_response_id` is rejected by the fork itself, so it is
+            # recorded as given.
+            anchor_response_id = body.up_to_response_id
+            if anchor_response_id is None:
+                anchor_response_id = await asyncio.to_thread(
+                    _last_response_id, conversation_store, source_id
+                )
+            if anchor_response_id is not None:
+                extra_labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] = anchor_response_id
 
         # A managed fork's chosen sandbox host id is born with the row, as on a
         # create: the caller routes the fork by it until its host binds, so no

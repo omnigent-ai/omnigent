@@ -4333,12 +4333,16 @@ class SideChatSummary(BaseModel):
     :param object: Fixed resource type, always ``"side_chat"``.
     :param created_at: Unix epoch seconds when the side chat was created.
     :param title: The side chat's title, when available.
+    :param source_response_id: The parent response the side chat was forked from, e.g.
+        ``"resp_abc123"``; the parent's transcript links the side chat under it. ``None``
+        for side chats created before the server recorded it.
     """
 
     id: str
     object: Literal["side_chat"] = "side_chat"
     created_at: int
     title: str | None = None
+    source_response_id: str | None = None
 
 
 class SideChatList(BaseModel):

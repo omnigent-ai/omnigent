@@ -1283,12 +1283,16 @@ export async function rewindSession(
  * branch may belong to a previous host and must not be required to send.
  *
  * @param sourceId - The parent conversation to fork, e.g. "conv_abc123".
+ * @param settings - Model and effort picks for the side chat's first turn.
+ * @param options.upToResponseId - Copy the parent's transcript only up to and including
+ *   this response, e.g. "resp_abc123"; omitted, the whole transcript is copied.
  * @returns The new side-chat session id.
  * @throws Error when the source is disconnected or the fork / runner launch fails.
  */
 export async function createSideChat(
   sourceId: string,
   settings?: SideChatModelSettings,
+  options: { upToResponseId?: string } = {},
 ): Promise<{ childSessionId: string }> {
   let source = await getSession(sourceId);
   if (
@@ -1309,6 +1313,7 @@ export async function createSideChat(
     title: "Side chat",
     sideChat: true,
     config: settings,
+    upToResponseId: options.upToResponseId,
   });
   if (runnerId) {
     await updateSession(fork.id, { runnerId });
