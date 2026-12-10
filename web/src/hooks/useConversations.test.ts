@@ -29,6 +29,7 @@ import {
   undoArchiveConversations,
   retryListFetch,
   useConversations,
+  useCreateProject,
   useLeaveSession,
   useSessionSearch,
   useDeleteProject,
@@ -3548,6 +3549,42 @@ describe("useMoveToNest", () => {
   );
 });
 
+describe("useCreateProject", () => {
+  it("retries a create the rate limiter refused, as the New project button sends it", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    // Short real waits: no Retry-After and no jitter make the refused create's retry due in 0.5 s.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    let creates = 0;
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(() => {
+      creates += 1;
+      return Promise.resolve(
+        creates === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({ id: "p_new", name: "New" }),
+      );
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useCreateProject(), { wrapper });
+
+    result.current.mutate({ name: "New" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true), { timeout: 3_000 });
+
+    expect(creates).toBe(2);
+    expect(result.current.data?.id).toBe("p_new");
+  });
+});
+
 describe("useMoveToProject", () => {
   it("keeps a newer move when an older one refused with 429 would retry after it", async () => {
     // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
@@ -3612,6 +3649,65 @@ describe("useMoveToProject", () => {
     expect(moves).toEqual(["p_alpha", "p_beta"]);
     expect(result.current.data?.project_id).toBe("p_beta");
     expect(toasts).toEqual([]);
+  });
+
+  it("doesn't let a move whose new project's create was refused with 429 land after a newer unfile", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold any retry past the wait below.
+    resetRateLimitWindowForTests();
+    // No Retry-After and no jitter: a retried create would be due in 0.5 s.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const moves: string[] = [];
+    let creates = 0;
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/v1/projects" && init?.method === "POST") {
+        creates += 1;
+        // Refused once. A retry would create the project, then file the session into it.
+        return Promise.resolve(
+          creates === 1
+            ? mockResponse(
+                { error: { code: "rate_limited", message: "slow down" } },
+                { ok: false, status: 429 },
+              )
+            : mockResponse({ id: "p_gamma", name: "Gamma" }),
+        );
+      }
+      if (String(input) === "/v1/projects") {
+        return Promise.resolve(mockResponse({ object: "list", data: [] }));
+      }
+      const { project_id: projectId } = JSON.parse(String(init?.body)) as { project_id: string };
+      moves.push(projectId);
+      return Promise.resolve(
+        mockResponse({
+          id: "conv_move",
+          object: "conversation",
+          title: "t",
+          created_at: 0,
+          updated_at: 2,
+          project_id: projectId,
+        }),
+      );
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useMoveToProject(), { wrapper });
+
+    result.current.mutate({ id: "conv_move", project: "Gamma" });
+    await waitFor(() => expect(creates).toBe(1));
+    result.current.mutate({ id: "conv_move", project: "" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Past a retried create's due time: the older move must not file the session into Gamma.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    expect(moves).toEqual([""]);
+    expect(creates).toBe(1);
   });
 
   it("resolves the project name to an id, then PATCHes project_id", async () => {

@@ -428,7 +428,11 @@ describe("authenticatedFetch rate-limited writes", () => {
         "POST /v1/sessions/s4/elicitations/e1/resolve",
         () => sessions.approve("s4", "e1", { action: "accept" }),
       ],
-      ["POST /v1/projects", () => projects.createProject("P")],
+      // As the New project button sends it; an on-demand create inside a move doesn't retry.
+      [
+        "POST /v1/projects",
+        () => projects.createProject("P", undefined, false, { retryRateLimited: true }),
+      ],
       ["DELETE /v1/projects/p2", () => projects.deleteProject("p2")],
       ["DELETE /v1/scheduled-tasks/t1", () => tasks.deleteScheduledTask("t1")],
       ["POST /v1/scheduled-tasks/t2/run", () => tasks.runScheduledTaskNow("t2")],
@@ -457,9 +461,9 @@ describe("authenticatedFetch rate-limited writes", () => {
   });
 
   it("leaves writes that don't opt in to main's behavior: one try, then the 429", async () => {
-    answers(refused, ok);
+    answers(refused);
     const { updateSession } = await import("./sessionsApi");
-    const { updateProjectConfig } = await import("./projectsApi");
+    const { createProject, updateProjectConfig } = await import("./projectsApi");
     const { setMcpServerEnabled } = await import("./mcpServerEnabledApi");
     const { updateScheduledTask } = await import("./scheduledTasksApi");
 
@@ -469,12 +473,15 @@ describe("authenticatedFetch rate-limited writes", () => {
       setMcpServerEnabled("host-1", { harness: "claude", server: "alpha", enabled: false }),
       // An automation edit sets many fields with no one key to supersede it by.
       updateScheduledTask("t9", { name: "Edited" }),
+      // A create on demand, as a move to a new project makes it.
+      createProject("Q"),
     ]);
     await vi.runAllTimersAsync();
 
-    // The first is refused and fails as on main; none of them is sent twice.
+    // Each is refused and fails as on main; none of them is sent twice.
     expect(outcomes[0]).toMatchObject({ status: "rejected", reason: { status: 429 } });
-    expect(sentAt).toHaveLength(4);
+    expect(outcomes.map((outcome) => outcome.status)).toEqual(Array(5).fill("rejected"));
+    expect(sentAt).toHaveLength(5);
   });
 
   it.each(["GET", "HEAD", undefined])("doesn't retry a read (%s)", async (method) => {

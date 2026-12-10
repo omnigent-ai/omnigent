@@ -3446,7 +3446,7 @@ export function useCreateProject() {
       name: string;
       config?: ProjectConfig;
       factoryEnabled?: boolean;
-    }) => apiCreateProject(name, config, factoryEnabled),
+    }) => apiCreateProject(name, config, factoryEnabled, { retryRateLimited: true }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },

@@ -129,15 +129,21 @@ export async function getProject(id: string): Promise<Project> {
 /**
  * Create a project, optionally with initial `config` defaults. Rejects with the
  * server's message on a duplicate name (409) so callers can surface it inline.
+ *
+ * Only the New project button retries a create the rate limiter refused. A
+ * create made on demand inside another action, like a move to a new project,
+ * fails at once as before, so its delayed retry can't land that action after
+ * a newer one.
  */
 export async function createProject(
   name: string,
   config?: ProjectConfig,
   factoryEnabled = false,
+  { retryRateLimited = false }: { retryRateLimited?: boolean } = {},
 ): Promise<Project> {
   const res = await authenticatedFetch("/v1/projects", {
     method: "POST",
-    retryRateLimited: true,
+    retryRateLimited,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       name,
