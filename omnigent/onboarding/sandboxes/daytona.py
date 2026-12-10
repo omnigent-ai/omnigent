@@ -107,6 +107,7 @@ changing it requires a replacement sandbox."""
 
 # SDK 2.x ignores this variable and always connects to Daytona Cloud.
 _API_URL_ENV_VAR: str = "DAYTONA_API_URL"
+_LEGACY_API_URL_ENV_VAR: str = "DAYTONA_SERVER_URL"
 _CLOUD_API_URL: str = "https://app.daytona.io/api"
 
 # Clients need both the proxy address and its CA to use mounted secrets over HTTPS.
@@ -419,17 +420,19 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         launcher's credentials.
 
         :returns: The shared client instance.
-        :raises click.ClickException: When ``DAYTONA_API_URL`` names an
-            endpoint other than Daytona Cloud.
+        :raises click.ClickException: When the configured endpoint is not Daytona Cloud.
         """
         if self._client is None:
             import daytona
 
-            api_url = os.environ.get(_API_URL_ENV_VAR, "").strip().rstrip("/")
-            if api_url and api_url != _CLOUD_API_URL:
+            url_var = (
+                _API_URL_ENV_VAR if os.environ.get(_API_URL_ENV_VAR) else _LEGACY_API_URL_ENV_VAR
+            )
+            api_url = os.environ.get(url_var, "")
+            if api_url and api_url.strip().rstrip("/") != _CLOUD_API_URL:
                 # SDK 2.x ignores the URL and would send this API key to Daytona Cloud.
                 raise click.ClickException(
-                    f"{_API_URL_ENV_VAR} points at a Daytona other than Daytona Cloud, "
+                    f"{url_var} points at a Daytona other than Daytona Cloud, "
                     "but Daytona SDK 2.x connects only to Daytona Cloud. For a "
                     "self-hosted Daytona, use Omnigent 0.25, the last release on "
                     "Daytona SDK 0.x."

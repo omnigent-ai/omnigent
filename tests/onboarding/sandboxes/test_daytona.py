@@ -1025,22 +1025,37 @@ def test_launcher_reuses_one_client(fake_daytona: _FakeDaytonaState) -> None:
 
 
 @pytest.mark.parametrize(
-    ("api_url", "refused"),
+    ("api_url", "legacy_url", "refused"),
     [
-        ("https://daytona.example.com/api", True),
-        ("https://app.daytona.io/api/", False),
-        ("", False),
+        ("https://daytona.example.com/api", "https://app.daytona.io/api", True),
+        ("https://app.daytona.io/api/", "https://daytona.example.com/api", False),
+        (None, "https://daytona.example.com/api", True),
+        ("", "https://daytona.example.com/api", True),
+        (None, "https://app.daytona.io/api/", False),
+        (None, None, False),
     ],
-    ids=["self-hosted", "cloud", "unset"],
+    ids=[
+        "primary-self-hosted",
+        "primary-cloud",
+        "legacy-self-hosted",
+        "empty-primary",
+        "legacy-cloud",
+        "unset",
+    ],
 )
 def test_self_hosted_api_url_is_refused(
     fake_daytona: _FakeDaytonaState,
     monkeypatch: pytest.MonkeyPatch,
-    api_url: str,
+    api_url: str | None,
+    legacy_url: str | None,
     refused: bool,
 ) -> None:
     """SDK 2.x would send the API key to Daytona Cloud, so a self-hosted URL stops the launch."""
-    monkeypatch.setenv("DAYTONA_API_URL", api_url)
+    for name, value in (("DAYTONA_API_URL", api_url), ("DAYTONA_SERVER_URL", legacy_url)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
     launcher = DaytonaSandboxLauncher()
 
     if refused:
