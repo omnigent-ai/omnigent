@@ -245,13 +245,13 @@ def test_permissions_modal_controls_drive_server_state(
     _open_share_modal(page)
     dialog = page.get_by_role("dialog")
 
-    # General access: No access -> Read creates a __public__ grant.
+    # General access: No access -> Viewer creates a __public__ grant.
     public_level = dialog.get_by_role("combobox", name="General access")
     expect(public_level).to_have_text("No access")
     assert _PUBLIC_USER not in _permissions(base_url, session_id)
     public_level.click()
-    page.get_by_role("option", name="Read", exact=True).click()
-    expect(public_level).to_have_text("Read")
+    page.get_by_role("option", name="Viewer", exact=True).click()
+    expect(public_level).to_have_text("Viewer")
     # Wait for the mutation before cross-checking the grant through the API.
     _wait_for(lambda: _permissions(base_url, session_id).get(_PUBLIC_USER) == _LEVEL_READ)
 
@@ -266,17 +266,17 @@ def test_permissions_modal_controls_drive_server_state(
         f"clipboard URL {clipboard!r} is not a /c/<id> session link"
     )
 
-    # ── Grant a user at Read via the add-user form ───────────────────
+    # ── Invite a user as a Viewer via the add-user form ──────────────
     dialog.get_by_placeholder("alice@example.com").fill(grantee)
-    dialog.get_by_role("button", name="Grant").click()
+    dialog.get_by_role("button", name="Invite").click()
     # The new row renders the grantee and the REST state agrees at Read.
     expect(dialog.get_by_title(grantee)).to_be_visible()
     _wait_for(lambda: _permissions(base_url, session_id).get(grantee) == _LEVEL_READ)
 
-    # ── Change that user's level Read → Edit via the row select ──────
+    # ── Change that user's role Viewer → Editor via the row select ───
     level_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
     level_select.click()
-    page.get_by_role("option", name="Edit").click()
+    page.get_by_role("option", name="Editor", exact=True).click()
     _wait_for(lambda: _permissions(base_url, session_id).get(grantee) == _LEVEL_EDIT)
 
     # ── Revoke the user: row disappears, grant is gone server-side ───
@@ -381,8 +381,8 @@ def test_public_edit_ceiling_grant_downgrade_revoke(
         general = dialog.get_by_role("combobox", name="General access")
         expect(general).to_have_text("No access")
         general.click()
-        page.get_by_role("option", name="Edit", exact=True).click()
-        expect(general).to_have_text("Edit")
+        page.get_by_role("option", name="Editor", exact=True).click()
+        expect(general).to_have_text("Editor")
         _wait_for(
             lambda: (
                 _permissions(base_url, session_id, headers=admin_headers).get(_PUBLIC_USER) == 2
@@ -437,7 +437,7 @@ def test_public_edit_ceiling_grant_downgrade_revoke(
         page.set_viewport_size({"width": 390, "height": 844})
         dialog = page.get_by_role("dialog")
         general = dialog.get_by_role("combobox", name="General access")
-        expect(general).to_have_text("Read")
+        expect(general).to_have_text("Viewer")
         page.screenshot(path=str(tmp_path / "public-sharing-mobile.png"))
         assert dialog.evaluate("(el) => el.scrollWidth <= el.clientWidth")
         general.click()

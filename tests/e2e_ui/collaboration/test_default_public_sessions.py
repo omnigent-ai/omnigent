@@ -113,7 +113,7 @@ def test_admin_default_public_all_makes_new_sessions_public(
 
         expect(
             _share_dialog_general_access(page, f"{server.public_url}/c/{new_session}")
-        ).to_have_text("Read")
+        ).to_have_text("Viewer")
         expect(
             _share_dialog_general_access(page, f"{server.public_url}/c/{server.session_id}")
         ).to_have_text("No access")
