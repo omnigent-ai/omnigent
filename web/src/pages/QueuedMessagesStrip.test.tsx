@@ -395,6 +395,28 @@ describe("QueuedMessagesStrip", () => {
     expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
   });
 
+  it("keeps Send now blocked on a row dragged above a message waiting for its Retry", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            msg("q_b", "B"),
+            {
+              ...msg("q_a", "A"),
+              requiresRetry: true,
+              rateLimit: { retries: 4, since: 1, resendAt: null, order: 1 },
+            },
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Retry queued message" })).toBeEnabled();
+  });
+
   it("gives every row action a 44px mobile tap target with a composer-sized icon", () => {
     render(
       <TooltipProvider>

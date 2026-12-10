@@ -98,6 +98,21 @@ function rateLimitResendAt(message: QueuedMessage): number | null {
   return message.rateLimit?.resendAt ?? null;
 }
 
+/**
+ * Whether another of the messages was refused by a rate limit before `message`
+ * (the store's own rule: one never refused yields to any refused message), so
+ * `message` can't be sent ahead of it.
+ */
+function refusedEarlier(messages: QueuedMessage[], message: QueuedMessage): boolean {
+  const order = message.rateLimit?.order;
+  return messages.some(
+    (m) =>
+      m !== message &&
+      m.rateLimit !== undefined &&
+      (order === undefined || m.rateLimit.order < order),
+  );
+}
+
 /** "Rate limited, sending in 8s", counting down to a held message's automatic resend. */
 function RateLimitCountdown({ resendAt }: { resendAt: number }) {
   const [now, setNow] = useState(() => Date.now());
@@ -351,7 +366,7 @@ export function QueuedMessagesStrip({
   };
 
   const steerBlocked = messages.some((m) => m.waitingForHost || rateLimitResendAt(m) !== null);
-  const rows = messages.map((message, index) => (
+  const rows = messages.map((message) => (
     <QueuedRow
       key={message.queueId}
       message={message}
@@ -359,7 +374,7 @@ export function QueuedMessagesStrip({
       onEdit={onEdit}
       onSteer={onSteer}
       // Nothing is sent past a message a rate limit refused earlier; its own Retry still works.
-      steerBlocked={steerBlocked || messages.slice(0, index).some((m) => m.rateLimit !== undefined)}
+      steerBlocked={steerBlocked || refusedEarlier(messages, message)}
       reorderable={onReorder !== undefined}
       recallsOnArrowUp={message.queueId === arrowUpRecallQueueId}
     />
