@@ -129,7 +129,8 @@ def _broker_repository(url: str) -> str | None:
     """
     if not url.lower().startswith("https://"):
         return None
-    parsed = GitHubProvider().parse_remote_url(url, NO_INSTANCES)
+    # Trailing slashes go first so ``.../app.git/`` still loses its ``.git``.
+    parsed = GitHubProvider().parse_remote_url(url.rstrip("/"), NO_INSTANCES)
     if parsed is None or parsed.host != "github.com":
         return None
     return parsed.repository

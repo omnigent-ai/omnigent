@@ -148,10 +148,18 @@ def _require(urls: list[str], store: _Store, client: _VisibilityClient) -> None:
     )
 
 
-def test_private_repo_without_connection_is_rejected() -> None:
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/example-org/private.git",
+        "https://github.com/example-org/private.git/",
+    ],
+)
+def test_private_repo_without_connection_is_rejected(url) -> None:
     client = _VisibilityClient({"example-org/private": False})
     with pytest.raises(OmnigentError) as excinfo:
-        _require(["https://github.com/example-org/private.git"], _Store(None), client)
+        _require([url], _Store(None), client)
+    assert client.checked == ["example-org/private"]
     assert excinfo.value.code == ErrorCode.INVALID_INPUT
     assert "Connect GitHub" in str(excinfo.value)
     assert "example-org/private" in str(excinfo.value)

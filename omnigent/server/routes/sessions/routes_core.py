@@ -1231,10 +1231,14 @@ def register_core_routes(
         repos = [parse_repo_workspace(w) for w in workspaces]
         # A private repo with no GitHub connection would only fail inside the
         # started sandbox; reject it here with a pointer to Connect GitHub.
+        # Off by default: an image's shared-token helper can clone it unlinked.
+        feature_flags = getattr(request.app.state, "feature_flags", None)
         github_store = getattr(request.app.state, "github_store", None)
         github_client = getattr(request.app.state, "github_client", None)
         if (
-            repos
+            feature_flags is not None
+            and feature_flags.enabled(Feature.PRIVATE_CLONE_PREFLIGHT)
+            and repos
             and user_id is not None
             and github_store is not None
             and github_client is not None
