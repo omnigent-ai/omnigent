@@ -5,7 +5,11 @@
 
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { rateLimitedRetryAt, type RateLimitedRetries } from "@/lib/rateLimitedRetry";
+import {
+  RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitedRetryAt,
+  type RateLimitedRetries,
+} from "@/lib/rateLimitedRetry";
 import { formatDuration } from "@/lib/relativeTime";
 import { ApiError, parseRetryAfterMs } from "@/lib/sessionsApi";
 
@@ -79,5 +83,7 @@ async function sendRetryingRateLimits(
   await new Promise((resolve) => {
     setTimeout(resolve, Math.max(0, next.at - Date.now()));
   });
+  // A timer that fired late (a hidden tab, a sleeping laptop) doesn't stretch the budget.
+  if (Date.now() - next.since >= RATE_LIMITED_WAIT_MAX_MS) return response;
   return sendRetryingRateLimits(send, toastId, next);
 }

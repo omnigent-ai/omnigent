@@ -56,6 +56,22 @@ describe("createWithRateLimitRetries", () => {
     expect(send).toHaveBeenCalledTimes(5);
   });
 
+  it("doesn't send once the budget has passed, even if its timer fires late", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(answer(429, { "Retry-After": "1" }))
+      .mockResolvedValue(answer(201));
+
+    const created = createWithRateLimitRetries(send, "create-5");
+    await vi.advanceTimersByTimeAsync(0);
+    // A hidden tab or a sleeping laptop: the clock runs on, the scheduled retry hasn't fired.
+    vi.setSystemTime(Date.now() + 61_000);
+    await vi.advanceTimersByTimeAsync(1_125);
+
+    expect((await created).status).toBe(429);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it.each([403, 500, 504])("doesn't retry a %i", async (status) => {
     const send = vi.fn().mockImplementation(async () => answer(status));
 
