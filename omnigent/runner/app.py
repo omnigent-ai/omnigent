@@ -1934,7 +1934,9 @@ def create_runner_app(
         """
         from omnigent.terminals.pane_reaper import PANE_OUTPUT_BUSY_WINDOW_S
 
-        if resource_registry.session_has_background_agents(session_id):
+        if resource_registry is not None and resource_registry.session_has_background_agents(
+            session_id
+        ):
             return True
         if not include_pane_activity:
             return False
@@ -2135,8 +2137,8 @@ def create_runner_app(
         approval_waits: dict[str, list[str]] = {}
         # Terminal ensure can start native work before any harness or web turn.
         # Read current resources so deleting a terminal also retires this pin.
-        terminals = resource_registry.terminal_registry
-        if terminals is not None:
+        terminals = resource_registry.terminal_registry if resource_registry is not None else None
+        if terminals is not None and resource_registry is not None:
             from omnigent.harnesses.claude_native.bridge import fresh_approval_wait_markers
 
             for session_id, name, _ in terminals.native_panes():

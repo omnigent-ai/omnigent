@@ -1557,7 +1557,7 @@ def _exit_without_teardown(code: int) -> NoReturn:
     """
     sys.stdout.flush()
     sys.stderr.flush()
-    threading._shutdown()  # type: ignore[attr-defined]  # private, as in multiprocessing
+    threading._shutdown()  # ty: ignore[missing-attribute]  # private, as in multiprocessing
     atexit._run_exitfuncs()
     sys.stdout.flush()
     sys.stderr.flush()

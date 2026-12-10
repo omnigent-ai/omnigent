@@ -381,10 +381,10 @@ def claude_model_command_arg(
     return claude_model_alias(model, env)
 
 
-def _model_version_key(model: str) -> tuple[tuple[int, str | int], ...]:
+def _model_version_key(model: str) -> tuple[tuple[int, int, str], ...]:
     """Order model ids naturally by their numeric segments (``4-8`` < ``5``)."""
     return tuple(
-        (1, int(part)) if part.isdigit() else (0, part)
+        (1, int(part), "") if part.isdigit() else (0, 0, part)
         for part in re.split(r"(\d+)", normalized_model_id(model))
         if part
     )

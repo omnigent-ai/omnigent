@@ -75,7 +75,7 @@ def absolute_codex_path(value: str, base: Path) -> str:
 def _resolve_profile_paths(config: dict[str, Any], source_home: Path) -> None:
     """Normalize Codex 0.155 typed path fields, not symbolic permission keys."""
 
-    def resolve(value: Any, segments: list[str]) -> Any:
+    def resolve(value: Any, segments: Sequence[str]) -> Any:
         if not segments:
             return absolute_codex_path(value, source_home) if isinstance(value, str) else value
         segment, *remaining = segments

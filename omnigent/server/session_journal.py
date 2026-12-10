@@ -255,7 +255,7 @@ def entry_to_response(entry: JournalEntry) -> SessionJournalEntry:
         scheduled_task_run_id=entry.scheduled_task_run_id,
         step=entry.step,
         author=SessionJournalAuthor(type="omnigent" if omnigent else "agent"),
-        kind=entry.kind,  # type: ignore[arg-type]
+        kind=entry.kind,  # ty: ignore[invalid-argument-type]
         content=entry.content,
         workflow_id=entry.workflow_id,
     )

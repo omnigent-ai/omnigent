@@ -262,7 +262,7 @@ class ScheduledTaskStore(ABC):
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
         kinds: Collection[str] | None = None,
-    ) -> list[ScheduledTask]:
+    ) -> builtins.list[ScheduledTask]:
         """
         List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
 

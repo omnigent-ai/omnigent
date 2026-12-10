@@ -107,7 +107,7 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
-    def list(self, *, user_id: str | None) -> list[Project]:
+    def list(self, *, user_id: str | None) -> builtins.list[Project]:
         """
         List the owner's projects ordered by ``created_at ASC, id ASC``.
 

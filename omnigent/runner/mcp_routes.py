@@ -399,10 +399,7 @@ def register_mcp_routes(
     ) -> dict[str, str] | None:
         from omnigent.spec.types import ApiKeyAuth, DatabricksAuth, ProviderAuth
 
-        spec_entry = _session_spec_cache.get(session_id)
-        if spec_entry is None:
-            return None
-        spec = spec_entry.spec if hasattr(spec_entry, "spec") else spec_entry
+        spec = _unwrap_resolved_spec(_session_spec_cache.get(session_id))
         if spec is None:
             return None
 

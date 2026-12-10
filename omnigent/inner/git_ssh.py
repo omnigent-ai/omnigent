@@ -404,6 +404,9 @@ class GitSshBroker:
                 _write_frame(sock, b"D", b"Git SSH transfer limit exceeded", write_lock)
 
         def pump_input() -> None:
+            stdin = process.stdin
+            if stdin is None:
+                return
             try:
                 while True:
                     frame = _read_frame(sock)
@@ -417,13 +420,13 @@ class GitSshBroker:
                     if over_limit:
                         deny_transfer()
                         break
-                    process.stdin.write(frame[1])
-                    process.stdin.flush()
+                    stdin.write(frame[1])
+                    stdin.flush()
             except (OSError, ValueError, GitSshDenied):
                 _signal_ssh_group(process, signal.SIGTERM)
             finally:
                 with contextlib.suppress(OSError):
-                    process.stdin.close()
+                    stdin.close()
 
         def pump_output(stream: BinaryIO, kind: bytes) -> None:
             try:

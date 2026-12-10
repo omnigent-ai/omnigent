@@ -6914,7 +6914,7 @@ class _SPAStaticFiles(StaticFiles):
         super().__init__(*args, **kwargs)
         self._index_html: bytes | None = None
         self._index_etag: str | None = None
-        index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
+        index_file = Path(self.directory) / "index.html"  # ty: ignore[invalid-argument-type]
         if index_file.is_file():
             html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
             self._index_html = html.encode("utf-8")

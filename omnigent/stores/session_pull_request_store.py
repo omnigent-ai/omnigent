@@ -22,7 +22,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -281,7 +281,15 @@ def _new_entry(
     report: PullRequestReport, run_id: str | None = None, *, run_recorded: bool = False
 ) -> StoredPullRequest:
     return StoredPullRequest(
-        **{**asdict(report), "title": _clean_title(report.title)},
+        url=report.url,
+        provider=report.provider,
+        host=report.host,
+        repository=report.repository,
+        number=report.number,
+        relationship=report.relationship,
+        first_seen_at=report.first_seen_at,
+        last_seen_at=report.last_seen_at,
+        title=_clean_title(report.title),
         run_id=run_id,
         run_recorded=run_recorded,
     )

@@ -563,7 +563,7 @@ class OpenCodeNativeServer:
                 )
 
         try:
-            while chunk := stream.read1(8 * 1024):  # type: ignore[attr-defined]
+            while chunk := stream.read1(8 * 1024):  # ty: ignore[missing-attribute]
                 parts = chunk.split(b"\n")
                 for index, part in enumerate(parts):
                     remaining = MAX_STDERR_RECORD_BYTES - len(pending)

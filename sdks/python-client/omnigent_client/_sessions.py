@@ -28,7 +28,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 from pydantic import TypeAdapter
@@ -670,7 +670,7 @@ class SessionsNamespace:
 
     async def list_registered_agents(
         self, *, stop_at: str | None = None
-    ) -> list[AgentCatalogEntry]:
+    ) -> builtins.list[AgentCatalogEntry]:
         """List server and user registrations with server-first name precedence.
 
         :param stop_at: Stop after a validated page containing this name.
@@ -746,7 +746,7 @@ class SessionsNamespace:
         self,
         *,
         harness: str | None = None,
-    ) -> list[LaunchHost]:
+    ) -> builtins.list[LaunchHost]:
         """
         List the caller's connected hosts a runner could be launched on, with readiness.
 
@@ -802,7 +802,7 @@ class SessionsNamespace:
         include_archived: bool = False,
         visibility: Literal["all", "mine", "shared", "archived"] = "all",
         kind: Literal["default", "sub_agent", "any"] | None = None,
-    ) -> list[SessionListItem]:
+    ) -> builtins.list[SessionListItem]:
         """
         List sessions with cursor-based pagination.
 
@@ -865,7 +865,7 @@ class SessionsNamespace:
         raise_for_status(resp.status_code, response_body(resp), resp.headers)
         body = require_json_object(resp, "GET /v1/sessions")
         data = body.get("data", [])
-        return [SessionListItem.from_dict(d) for d in data]  # type: ignore[attr-defined]
+        return [SessionListItem.from_dict(d) for d in cast(list[dict[str, Any]], data)]
 
     async def bind_runner(
         self,

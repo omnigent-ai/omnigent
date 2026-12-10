@@ -817,7 +817,8 @@ async def execute_project_update(
     if new_name is not None and new_name != project.get("name"):
         payload["name"] = new_name
     if "icon" in args:
-        stored = project.get("config") if isinstance(project.get("config"), dict) else {}
+        raw_config = project.get("config")
+        stored = raw_config if isinstance(raw_config, dict) else {}
         config = {key: value for key, value in stored.items() if key != "icon"}
         if icon:
             config["icon"] = icon

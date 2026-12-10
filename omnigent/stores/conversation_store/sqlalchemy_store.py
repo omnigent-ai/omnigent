@@ -3978,7 +3978,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).all()
             decoded = self._decode_item_data_batch([row.data for row in rows])
             for row, data_json in zip(rows, decoded, strict=True):
-                result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
+                result[row.conversation_id].append(_to_item(row, data_json))  # ty: ignore[invalid-argument-type]
         return result
 
     def _encode_item_data(self, data_json: str) -> str:

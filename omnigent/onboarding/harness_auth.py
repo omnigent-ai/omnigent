@@ -222,7 +222,7 @@ def store_harness_credential(
         )
     else:
         entry = build_gateway_provider_entry(
-            base_url=base_url.strip(),  # type: ignore[union-attr]  # validated above
+            base_url=base_url.strip(),  # ty: ignore[missing-union-attribute]  # validated above
             api_key_ref=api_key_ref,
             families=[family],
             wire_api=wire_api,

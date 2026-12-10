@@ -945,7 +945,7 @@ def resolve_claude_model_access(
             return ClaudeModelAccess(
                 base_url,
                 header,
-                lambda: token,
+                lambda static_token=token: static_token,
                 private_paths,
                 source_env_names=source_env_names,
                 static_credential_value=token,

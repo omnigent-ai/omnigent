@@ -976,7 +976,7 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
         # Only codex has a model_provider concept; a claude analog (e.g. an
         # wrapper-written settings.json) would be a different mechanism and a
         # deliberate extension, not a value to silently accept here.
-        if cli_raw != "codex":
+        if not isinstance(cli_raw, str) or cli_raw != "codex":
             raise OmnigentError(
                 f"provider {name!r}: kind 'cli-config' requires cli: 'codex' "
                 f"(the only CLI with config-file model providers), got {cli_raw!r}.",
@@ -994,7 +994,7 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
         return ProviderEntry(
             name=name,
             kind=kind,
-            cli=cli_raw,
+            cli="codex",
             model_provider=model_provider_raw,
             display_name=display_name_raw if isinstance(display_name_raw, str) else None,
             # A codex cli-config provider serves the openai surface, like a codex
@@ -1043,7 +1043,7 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
             name=name,
             kind=kind,
             profile=profile_raw if isinstance(profile_raw, str) else None,
-            connection=connection_raw,
+            connection="databricks" if connection_raw is not None else None,
             native_gemini=native_gemini,
             default_families=_parse_default_families(
                 name, default_raw, served, pi_capable=not native_gemini

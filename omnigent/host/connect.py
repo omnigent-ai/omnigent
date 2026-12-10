@@ -4667,7 +4667,11 @@ class HostProcess:
                 frame.request_id, "failed", error=message, error_code="invalid_server"
             )
 
-        if frame.harness not in HARNESS_EXECUTORS or frame.server == "omnigent":
+        if (
+            frame.harness not in ("claude", "codex")
+            or frame.harness not in HARNESS_EXECUTORS
+            or frame.server == "omnigent"
+        ):
             return rejected("This MCP server cannot be toggled")
         servers = configured_mcp_servers()
         if any(
@@ -4789,7 +4793,7 @@ class HostProcess:
             return None
         if rows is None:
             return None
-        routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
+        routable = [rid for row in rows if isinstance(rid := row.get("id"), str) and rid]
         return ModelOptionsResult(models=rows, routable_models=routable)
 
     async def _probed_claude_model_options(self) -> ModelOptionsResult | None:

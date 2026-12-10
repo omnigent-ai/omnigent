@@ -25,7 +25,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import TypeAlias, TypedDict, cast
+from typing import Any, TypeAlias, TypedDict, cast
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from starlette.types import ASGIApp, Message, Scope
@@ -1079,7 +1079,7 @@ async def _refresh_auth_token(
         return current_token
     refresh_id = uuid.uuid4().hex
     started = time.monotonic()
-    fields = {
+    fields: dict[str, Any] = {
         "credential_scope": "runner_tunnel",
         "token_refresh_id": refresh_id,
         "cached_token_present": current_token is not None,

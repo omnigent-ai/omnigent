@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any, get_args
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
 
 from omnigent.server import schemas as _srv_events
 
@@ -46,7 +49,7 @@ from ._types import ErrorInfo, Response
 _log = logging.getLogger("omnigent_client.sse")
 
 
-def _wire_type(cls: type) -> str:
+def _wire_type(cls: type[BaseModel]) -> str:
     """
     Extract the wire ``type`` literal from a server event class.
 
@@ -61,7 +64,7 @@ def _wire_type(cls: type) -> str:
     :returns: The wire ``type`` literal, e.g.
         ``"response.output_text.delta"``.
     """
-    return cls.model_fields["type"].annotation.__args__[0]  # type: ignore[union-attr]
+    return get_args(cls.model_fields["type"].annotation)[0]
 
 
 # Wire type literals — pulled from the server's typed source of

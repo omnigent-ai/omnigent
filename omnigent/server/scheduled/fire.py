@@ -3389,33 +3389,33 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
 
         if deps.sandbox_config is None or deps.managed_launches is None or deps.host_store is None:
             raise RuntimeError("managed sandboxes are not configured")
+        sandbox_config = deps.sandbox_config
+        host_store = deps.host_store
         tracker = deps.managed_launches
         tracker.begin(conv.id)
         # Kept, because a later launch of the session replaces the tracker's entry.
         begun = tracker.get(conv.id)
-        _publish_sandbox_status(
-            conv.id, "provisioning", provider=deps.sandbox_config.default.provider
-        )
+        _publish_sandbox_status(conv.id, "provisioning", provider=sandbox_config.default.provider)
 
         async def _launch() -> None:
             try:
                 # A continue task's sandbox host outlives a session reset; a new
                 # sandbox generation replaces it rather than a second host row.
                 existing = (
-                    await asyncio.to_thread(deps.host_store.get_host, host_id)
+                    await asyncio.to_thread(host_store.get_host, host_id)
                     if host_id is not None
                     else None
                 )
                 await _run_managed_launch(
                     session_id=conv.id,
                     owner=task.user_id or RESERVED_USER_LOCAL,
-                    sandbox_config=deps.sandbox_config,
+                    sandbox_config=sandbox_config,
                     repos=tuple(
                         parse_repo_workspace(value) for value in _sandbox_workspaces(task)
                     ),
                     tracker=tracker,
                     conversation_store=deps.conversation_store,
-                    host_store=deps.host_store,
+                    host_store=host_store,
                     host_registry=deps.host_registry,
                     tunnel_registry=deps.tunnel_registry,
                     provider=None,
@@ -3670,7 +3670,7 @@ class _ClaimedRunRecorder:
     ) -> str:
         if self._deps.startup_inputs is not None:
             return await self._deps.startup_inputs.record_launch_failure(conversation_id, reason)
-        return await reason() if callable(reason) else reason
+        return reason if isinstance(reason, str) else await reason()
 
     async def _abandon_unregistered_sandbox(
         self,

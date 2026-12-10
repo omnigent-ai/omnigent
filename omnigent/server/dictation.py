@@ -346,7 +346,7 @@ class SherpaDictationEngine:
             model; silently skipped when absent or incomplete.
         :raises RuntimeError: If the ASR file set is incomplete.
         """
-        import sherpa_onnx  # type: ignore[import-not-found]
+        import sherpa_onnx  # ty: ignore[import-not-found]
 
         files = _asr_files(asr_dir)
         if files is None:

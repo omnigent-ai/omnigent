@@ -1,4 +1,4 @@
-# Pre-commit hooks for this repository: ruff, Pyrefly, project-specific lint,
+# Pre-commit hooks for this repository: ruff, ty, project-specific lint,
 # and standard file-hygiene checks.
 #
 # A built web-UI bundle may be committed at this path (vendored, minified
@@ -31,12 +31,12 @@ repos:
         entry: .venv/bin/python -m ruff format --force-exclude
         types: [python]
 
-      - id: pyrefly
-        name: pyrefly
+      - id: ty
+        name: ty
         language: system
-        entry: .venv/bin/pyrefly check
+        entry: .venv/bin/ty check
         pass_filenames: false
-        files: ^(omnigent/.*\.pyi?|sdks/python-client/.*\.py|pyproject\.toml|pyrefly\.toml|uv\.lock)$
+        files: ^(omnigent/.*\.pyi?|sdks/python-client/.*\.py|pyproject\.toml|uv\.lock)$
 
       # Project-specific test-quality lint rules (dev/lint/). Run on test
       # files only — the patterns never occur in production code.

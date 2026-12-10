@@ -536,7 +536,8 @@ def run_isolated(
     conflicts = popen_kwargs.keys() & isolation.keys()
     if conflicts:
         raise ValueError(f"run_isolated manages process isolation; remove {sorted(conflicts)}")
-    with subprocess.Popen(args, **popen_kwargs, **isolation) as process:
+    merged_kwargs: dict[str, Any] = {**popen_kwargs, **isolation}
+    with subprocess.Popen(args, **merged_kwargs) as process:
         remember_process_group(process)
         try:
             stdout, stderr = process.communicate(timeout=timeout)

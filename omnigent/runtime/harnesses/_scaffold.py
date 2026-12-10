@@ -1098,7 +1098,7 @@ class HarnessApp:
         # (Callable[[Request, Exception], ...]) — the OmnigentError
         # subclass annotation is what we actually want at runtime, but
         # the static type doesn't accept it. Cast at the boundary.
-        app.add_exception_handler(OmnigentError, _handle_omnigent_error)  # type: ignore[arg-type]
+        app.add_exception_handler(OmnigentError, _handle_omnigent_error)  # ty: ignore[invalid-argument-type]
         # Health probe lives at root (matches AP's app.py:125).
         app.add_api_route("/health", _health, methods=["GET"])
         app.include_router(self._build_v1_router(), prefix="/v1")

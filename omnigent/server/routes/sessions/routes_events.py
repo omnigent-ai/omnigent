@@ -2084,7 +2084,7 @@ def register_events_routes(
             if peer_message:
                 current_source = await asyncio.to_thread(
                     require_orchestration_source,
-                    request,
+                    cast("Request", request),
                     user_id,
                     conversation_store,
                     permission_store,

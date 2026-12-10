@@ -137,7 +137,7 @@ class _LoopThread:
 
     def run(self, coroutine: Awaitable[_T]) -> _T:
         """Run *coroutine* on the loop and wait for its result."""
-        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)  # type: ignore[arg-type]
+        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)  # ty: ignore[invalid-argument-type]
         return future.result(timeout=_REQUEST_TIMEOUT_SECONDS)
 
 

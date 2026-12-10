@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import sqlalchemy as sa
 import zstandard
@@ -52,8 +52,9 @@ def _convert(to_binary: bool) -> None:
         raise RuntimeError("Inference snapshot compression requires an online migration")
     bind = op.get_bind()
     temporary = "_inference_snapshot_blob" if to_binary else "_inference_snapshot_text"
-    target_type: sa.types.TypeEngine[Any] = (
-        sa.LargeBinary() if to_binary else sa.Text().with_variant(LONGTEXT(), "mysql")
+    target_type = cast(
+        sa.types.TypeEngine[Any],
+        sa.LargeBinary() if to_binary else sa.Text().with_variant(LONGTEXT(), "mysql"),
     )
     columns = {col["name"]: col["type"] for col in sa.inspect(bind).get_columns(_TABLE)}
     if temporary not in columns:

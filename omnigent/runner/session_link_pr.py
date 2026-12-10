@@ -69,7 +69,8 @@ def _link_summary(result: dict[str, Any], url: str, action: str) -> dict[str, An
         result.get("selected_pr_url") if isinstance(result.get("selected_pr_url"), str) else url
     )
     entry = next((entry for entry in listed if entry.get("url") == linked), {})
-    pr = result.get("pr") if isinstance(result.get("pr"), dict) else {}
+    raw_pr = result.get("pr")
+    pr = raw_pr if isinstance(raw_pr, dict) else {}
     summary = {
         "linked": linked,
         "title": entry.get("title") or pr.get("title"),

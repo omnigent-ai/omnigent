@@ -366,7 +366,7 @@ def bundle_without_tool_groups(source_bundle: bytes, groups: frozenset[str]) -> 
         tarfile.open(fileobj=source, mode="r") as archive,
     ):
         members = [
-            (member, archive.extractfile(member).read() if member.isfile() else None)  # type: ignore[union-attr]
+            (member, archive.extractfile(member).read() if member.isfile() else None)  # ty: ignore[missing-union-attribute]
             for member in archive.getmembers()
         ]
     specs = _spec_member_names(members)

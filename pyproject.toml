@@ -355,7 +355,7 @@ loadtest = [
 [dependency-groups]
 lint = [
     "ruff>=0.6",
-    "pyrefly==1.1.1",
+    "ty>=0.0.1a0",
     "pre-commit>=3.5",
     # Bundled protoc for scripts/gen_protobuf.py. Capped <=1.81.1 so gencode stays
     # protobuf 6.x: cwsandbox/modal pin a 6.x runtime, and a 7.x runtime still loads it.
@@ -728,3 +728,68 @@ known-first-party = ["omnigent"]
 # for registration, so F401 remains expected in this package.
 "omnigent/server/routes/sessions/__init__.py" = ["ARG001", "ARG002", "BLE001", "E501", "F401"]
 "omnigent/server/routes/sessions/*.py" = ["ARG001", "ARG002", "BLE001", "E501", "F401"]
+
+[tool.ty.environment]
+python-version = "3.12"
+# Check as CI does, on Linux, so Linux-only modules such as the bwrap request helpers
+# check the same on a Mac.
+python-platform = "linux"
+# Editable workspace packages are project sources, not third-party site packages.
+root = [".", "sdks/python-client"]
+
+[tool.ty.src]
+include = [
+    "omnigent",
+    "sdks/python-client",
+]
+# Protobuf/Connect-generated code (DO NOT EDIT); callers still resolve types against it.
+exclude = [
+    "omnigent/api/**/*_pb2.py",
+    "omnigent/api/**/*_pb2.pyi",
+    "omnigent/api/**/*_connect.py",
+]
+
+[tool.ty.analysis]
+# Optional/proprietary integrations are intentionally absent from the
+# standard development environment.
+allowed-unresolved-imports = [
+    "boxlite",
+    "boxlite.**",
+    "blaxel",
+    "blaxel.**",
+    "copilot",
+    "copilot.**",
+    "cursor_sdk",
+    "cursor_sdk.**",
+    "cwsandbox",
+    "cwsandbox.**",
+    "databricks",
+    "databricks.**",
+    "daytona",
+    "daytona.**",
+    "e2b",
+    "e2b.**",
+    "google.auth",
+    "google.auth.**",
+    "google.protobuf.*_pb2",
+    "google.protobuf.*_pb2.**",
+    "hvac",
+    "hvac.**",
+    "islo",
+    "islo.**",
+    "kubernetes",
+    "kubernetes.**",
+    "microsandbox",
+    "microsandbox.**",
+    "modal",
+    "modal.**",
+    "numpy",
+    "numpy.**",
+    "omnigent.onboarding.internal_*",
+    "omnigent.onboarding.sandboxes.lake*",
+    "openshell",
+    "openshell.**",
+]
+
+[tool.ty.terminal]
+error-on-warning = false

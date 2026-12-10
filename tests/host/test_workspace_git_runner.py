@@ -769,7 +769,7 @@ async def test_a_watcher_that_fails_to_start_closes_its_descriptor(
     # Held here, so only the watcher itself can close them.
     queues: list[Any] = []
     if watcher == "kqueue":
-        # pyrefly: ignore[missing-attribute]  # macOS and BSD only
+        # macOS and BSD only
         real_kqueue = select.kqueue
 
         def tracked_kqueue() -> Any:

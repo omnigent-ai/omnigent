@@ -1294,24 +1294,24 @@ def _server_event_to_sdk_event(event: object) -> object | None:
         ReasoningTextDeltaEvent,
     )
 
-    def _resp(env: object) -> SDKResponse:
-        raw = env.response.model_dump()  # type: ignore[attr-defined]
+    def _resp(response: Any) -> SDKResponse:
+        raw = response.model_dump()
         return SDKResponse.from_dict(raw)
 
     if isinstance(event, CreatedEvent):
-        return ResponseCreated(response=_resp(event))
+        return ResponseCreated(response=_resp(event.response))
     if isinstance(event, QueuedEvent):
-        return ResponseQueued(response=_resp(event))
+        return ResponseQueued(response=_resp(event.response))
     if isinstance(event, InProgressEvent):
-        return ResponseInProgress(response=_resp(event))
+        return ResponseInProgress(response=_resp(event.response))
     if isinstance(event, CompletedEvent):
-        return ResponseCompleted(response=_resp(event))
+        return ResponseCompleted(response=_resp(event.response))
     if isinstance(event, FailedEvent):
-        return ResponseFailed(response=_resp(event), source=event.source)
+        return ResponseFailed(response=_resp(event.response), source=event.source)
     if isinstance(event, CancelledEvent):
-        return ResponseCancelled(response=_resp(event))
+        return ResponseCancelled(response=_resp(event.response))
     if isinstance(event, IncompleteEvent):
-        resp = _resp(event)
+        resp = _resp(event.response)
         reason = resp.incomplete_details.reason if resp.incomplete_details else ""
         return ResponseIncomplete(response=resp, reason=reason)
     if isinstance(event, OutputTextDeltaEvent):
@@ -1518,6 +1518,10 @@ class _SessionsChatReplAdapter:
         # the command handler; suppress the matching visible
         # ``slash_command`` item when it arrives on the live stream.
         self._pending_local_skill_slash_commands: list[tuple[str, str]] = []
+        self._server_log_path: pathlib.Path | None = None
+        self._runner_log_path: pathlib.Path | None = None
+        self._event_log_path: pathlib.Path | None = None
+        self._live_call_id_to_tool_metadata: dict[str, tuple[str, dict[str, Any]]] | None = None
 
     async def _recover_runner_if_needed(self) -> None:
         """
@@ -3537,8 +3541,8 @@ async def run_repl(
     )
     # Make per-invocation log paths visible to slash commands such as
     # /logs without broadening the slash-command dispatch signature.
-    session._server_log_path = server_log_path  # type: ignore[attr-defined]
-    session._runner_log_path = runner_log_path  # type: ignore[attr-defined]
+    session._server_log_path = server_log_path
+    session._runner_log_path = runner_log_path
 
     # True once any TextDelta has been rendered for the current
     # turn. Used to suppress the duplicate full-text that arrives
@@ -3671,8 +3675,8 @@ async def run_repl(
             tape_entry = _event_tape.record_raw(event, path="sessions")
 
         if isinstance(event, _StatusEv):
-            if tape_entry is not None:
-                _event_tape.update_translation(tape_entry, event)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_translation(tape_entry, event)
             if event.status == "running":
                 from omnigent_client import BlockContext, ResponseStartBlock
 
@@ -3696,12 +3700,12 @@ async def run_repl(
                         ),
                     )
                 )
-                if tape_entry is not None:
-                    _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+                if _event_tape is not None and tape_entry is not None:
+                    _event_tape.update_format(tape_entry, items_out)
                 for item in items_out:
                     host.output(item)
-                if tape_entry is not None and items_out:
-                    _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+                if _event_tape is not None and tape_entry is not None and items_out:
+                    _event_tape.mark_rendered(tape_entry, len(items_out))
                 # The bound agent (and its llm_model / harness /
                 # context_window) can change between turns via an
                 # in-place agent switch from another client. The
@@ -3723,18 +3727,18 @@ async def run_repl(
                 # when the event carries no error detail.
                 if event.status == "failed":
                     err_items = _render_failed_status_error(fmt, host, event)
-                    if tape_entry is not None and err_items:
-                        _event_tape.mark_rendered(tape_entry, len(err_items))  # type: ignore[union-attr]
+                    if _event_tape is not None and tape_entry is not None and err_items:
+                        _event_tape.mark_rendered(tape_entry, len(err_items))
 
                 items_out = list(
                     fmt.format_text_done(TextDone(full_text="", has_code_blocks=False))
                 )
-                if tape_entry is not None:
-                    _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+                if _event_tape is not None and tape_entry is not None:
+                    _event_tape.update_format(tape_entry, items_out)
                 for item in items_out:
                     host.output(item)
-                if tape_entry is not None and items_out:
-                    _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+                if _event_tape is not None and tape_entry is not None and items_out:
+                    _event_tape.mark_rendered(tape_entry, len(items_out))
                 host.stop_timer()
                 turn_done = getattr(session, "_turn_done", None)
                 if turn_done is not None:
@@ -3757,8 +3761,8 @@ async def run_repl(
             return
 
         if isinstance(event, _AgentChangedEv):
-            if tape_entry is not None:
-                _event_tape.update_translation(tape_entry, event)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_translation(tape_entry, event)
                 _maybe_log_tape_entry(tape_entry)
             # Another client switched the session's agent in place. The
             # event is a trigger, not a data source — it carries no
@@ -3769,8 +3773,8 @@ async def run_repl(
             return
 
         if isinstance(event, _SICEv):
-            if tape_entry is not None:
-                _event_tape.update_translation(tape_entry, event)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_translation(tape_entry, event)
             if event.data.data.get("is_meta") is True:
                 if tape_entry is not None:
                     _maybe_log_tape_entry(tape_entry)
@@ -3781,12 +3785,12 @@ async def run_repl(
                 else:
                     text = _extract_message_text(event.data.data)
                     items_out = [fmt.user_message(text)]
-                    if tape_entry is not None:
-                        _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+                    if _event_tape is not None and tape_entry is not None:
+                        _event_tape.update_format(tape_entry, items_out)
                     for item in items_out:
                         host.output(item)
-                    if tape_entry is not None:
-                        _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+                    if _event_tape is not None and tape_entry is not None:
+                        _event_tape.mark_rendered(tape_entry, len(items_out))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -3823,14 +3827,14 @@ async def run_repl(
             if isinstance(carrier, str) and carrier != session.session_id:
                 subagent_force_expand.add(carrier)
             subagent_poll_wake.set()
-            if tape_entry is not None:
-                _event_tape.update_translation(tape_entry, event)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_translation(tape_entry, event)
                 _maybe_log_tape_entry(tape_entry)
             return
 
         sdk_ev = _server_event_to_sdk_event(event)
-        if tape_entry is not None:
-            _event_tape.update_translation(tape_entry, sdk_ev)  # type: ignore[union-attr]
+        if _event_tape is not None and tape_entry is not None:
+            _event_tape.update_translation(tape_entry, sdk_ev)
         if sdk_ev is None:
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
@@ -3842,12 +3846,12 @@ async def run_repl(
             _saw_text_deltas = True
             _prose_tracker.on_delta(sdk_ev.delta)
             items_out = list(fmt.format_text_chunk(TextChunk(text=sdk_ev.delta)))
-            if tape_entry is not None:
-                _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_format(tape_entry, items_out)
             for item in items_out:
                 host.output(item)
-            if tape_entry is not None and items_out:
-                _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None and items_out:
+                _event_tape.mark_rendered(tape_entry, len(items_out))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -3872,24 +3876,24 @@ async def run_repl(
             items_out = [
                 Text.from_markup(f"  [{fmt.muted}]Compacting conversation context…[/{fmt.muted}]")
             ]
-            if tape_entry is not None:
-                _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_format(tape_entry, items_out)
             for item in items_out:
                 host.output(item)
-            if tape_entry is not None and items_out:
-                _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None and items_out:
+                _event_tape.mark_rendered(tape_entry, len(items_out))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
 
         if isinstance(sdk_ev, _CC):
             items_out = [Text.from_markup(f"  [{fmt.muted}]Compaction complete.[/{fmt.muted}]")]
-            if tape_entry is not None:
-                _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_format(tape_entry, items_out)
             for item in items_out:
                 host.output(item)
-            if tape_entry is not None and items_out:
-                _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None and items_out:
+                _event_tape.mark_rendered(tape_entry, len(items_out))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -3908,12 +3912,12 @@ async def run_repl(
                     ),
                 ),
             )
-            if tape_entry is not None:
-                _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_format(tape_entry, items_out)
             for item in items_out:
                 host.output(item)
-            if tape_entry is not None and items_out:
-                _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None and items_out:
+                _event_tape.mark_rendered(tape_entry, len(items_out))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -3934,12 +3938,12 @@ async def run_repl(
                     ),
                 ),
             )
-            if tape_entry is not None:
-                _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_format(tape_entry, items_out)
             for item in items_out:
                 host.output(item)
-            if tape_entry is not None and items_out:
-                _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None and items_out:
+                _event_tape.mark_rendered(tape_entry, len(items_out))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -3968,8 +3972,8 @@ async def run_repl(
                     session,
                     item,
                 ):
-                    if tape_entry is not None:
-                        _event_tape.update_format(tape_entry, [])  # type: ignore[union-attr]
+                    if _event_tape is not None and tape_entry is not None:
+                        _event_tape.update_format(tape_entry, [])
                         _maybe_log_tape_entry(tape_entry)
                     return
                 # An assistant message whose prose is no longer in flight
@@ -4010,10 +4014,10 @@ async def run_repl(
                     # segment's entry).
                     if not _streamed_match:
                         _prose_tracker.consume_match(item)
-                    if tape_entry is not None:
-                        _event_tape.update_format(tape_entry, flush_items)  # type: ignore[union-attr]
+                    if _event_tape is not None and tape_entry is not None:
+                        _event_tape.update_format(tape_entry, flush_items)
                         if flush_items:
-                            _event_tape.mark_rendered(  # type: ignore[union-attr]
+                            _event_tape.mark_rendered(
                                 tape_entry,
                                 len(flush_items),
                             )
@@ -4027,13 +4031,13 @@ async def run_repl(
                     )
                     if call_id_to_tool_metadata is None:
                         call_id_to_tool_metadata = {}
-                        session._live_call_id_to_tool_metadata = call_id_to_tool_metadata  # type: ignore[attr-defined]
+                        session._live_call_id_to_tool_metadata = call_id_to_tool_metadata
                     if item_type == "function_call":
                         call_id = item.get("call_id")
                         name, arguments = _tool_metadata_from_function_call_item(item)
                         if isinstance(call_id, str) and name is not None:
                             call_id_to_tool_metadata[call_id] = (name, arguments or {})
-                    if tape_entry is not None:
+                    if _event_tape is not None and tape_entry is not None:
                         captured: list[FormattedItem | None] = []
                         original_output = host.output
 
@@ -4057,8 +4061,8 @@ async def run_repl(
                             )
                         finally:
                             host.output = original_output
-                        _event_tape.update_format(tape_entry, captured)  # type: ignore[union-attr]
-                        _event_tape.mark_rendered(tape_entry, len(captured))  # type: ignore[union-attr]
+                        _event_tape.update_format(tape_entry, captured)
+                        _event_tape.mark_rendered(tape_entry, len(captured))
                     else:
                         if plan.flush_inflight_text:
                             # See above: commit in-flight prose at the
@@ -4070,8 +4074,8 @@ async def run_repl(
                             fmt,
                             call_id_to_tool_metadata=call_id_to_tool_metadata,
                         )
-                elif tape_entry is not None and not tape_handled:
-                    _event_tape.update_format(tape_entry, [])  # type: ignore[union-attr]
+                elif _event_tape is not None and tape_entry is not None and not tape_handled:
+                    _event_tape.update_format(tape_entry, [])
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -4118,12 +4122,12 @@ async def run_repl(
                     ),
                 )
             )
-            if tape_entry is not None:
-                _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_format(tape_entry, items_out)
             for item in items_out:
                 host.output(item)
-            if tape_entry is not None and items_out:
-                _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None and items_out:
+                _event_tape.mark_rendered(tape_entry, len(items_out))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -4144,12 +4148,12 @@ async def run_repl(
                     ),
                 )
             )
-            if tape_entry is not None:
-                _event_tape.update_format(tape_entry, items_out)  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None:
+                _event_tape.update_format(tape_entry, items_out)
             for item in items_out:
                 host.output(item)
-            if tape_entry is not None and items_out:
-                _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+            if _event_tape is not None and tape_entry is not None and items_out:
+                _event_tape.mark_rendered(tape_entry, len(items_out))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -4798,7 +4802,7 @@ async def run_repl(
 
             _sid = resume_conversation_id or f"fresh-{int(_dbg_time.time())}"
             _event_log_path = open_event_log(_sid)
-            session._event_log_path = _event_log_path  # type: ignore[attr-defined]
+            session._event_log_path = _event_log_path
             _event_log_fh = open(_event_log_path, "a")  # noqa: SIM115 — closed in finally below
 
         # Mirror the legacy CLI's mascot-art startup banner so the
@@ -6652,7 +6656,8 @@ async def _cmd_report(
 
     from rich.text import Text
 
-    session_id: str | None = session.session_id if hasattr(session, "session_id") else None
+    raw_session_id = getattr(session, "session_id", None)
+    session_id: str | None = raw_session_id if isinstance(raw_session_id, str) else None
 
     try:
         version = _pkg_version("omnigent")

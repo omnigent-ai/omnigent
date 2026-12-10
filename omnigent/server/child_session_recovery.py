@@ -250,7 +250,8 @@ async def restore_active_children(
                 owner = await store_call(store.get_conversation, snapshot.parent_conversation_id)
                 child = await store_call(store.get_conversation, snapshot.id)
             if (
-                owner is None
+                parent.runner_id is None
+                or owner is None
                 or owner.runner_id != parent.runner_id
                 or not _restorable(owner)
                 or child is None

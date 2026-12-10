@@ -343,16 +343,16 @@ class AgentSessionScope:
                 or event_type == "external_btw_dismiss"
                 else "change"
             )
-            checks = [(session_id, operation)]
+            checks: list[tuple[str, SessionOperation]] = [(session_id, operation)]
             # A superseded report only redirects readers; it never changes its target.
             if event_type == "external_session_superseded":
                 target = event.data.get("target_conversation_id")
                 if isinstance(target, str):
                     checks.append((target, "read"))
-            for target, operation in checks:
-                if (target, operation) not in checked:
-                    self.require(connection, target, operation)
-                    checked.add((target, operation))
+            for target, check_operation in checks:
+                if (target, check_operation) not in checked:
+                    self.require(connection, target, check_operation)
+                    checked.add((target, check_operation))
 
     def _require_patch_scope(
         self, connection: HTTPConnection, session_id: str, body: dict[str, Any]

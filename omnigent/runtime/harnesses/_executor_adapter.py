@@ -299,16 +299,16 @@ class ExecutorAdapter(HarnessApp):
         # Install stable bridges once on first use — the SDK closure-captures them from the first
         # turn; per-turn rebinding would leave later tool calls dispatching into a dead ctx.
         if getattr(executor, "_tool_executor", None) is None:
-            executor._tool_executor = self._stable_tool_executor  # type: ignore[attr-defined]
+            executor._tool_executor = self._stable_tool_executor  # ty: ignore[missing-attribute]
         if getattr(executor, "_elicitation_handler", None) is None:
-            executor._elicitation_handler = self._stable_elicitation_handler  # type: ignore[attr-defined]
+            executor._elicitation_handler = self._stable_elicitation_handler  # ty: ignore[missing-attribute]
         # ACP-shaped executors also accept a choice bridge, to offer the agent's own
         # permission scopes; the others don't define the attribute at all.
         if (
             hasattr(executor, "_elicitation_choice_handler")
             and executor._elicitation_choice_handler is None  # type: ignore[attr-defined]
         ):
-            executor._elicitation_choice_handler = (  # type: ignore[attr-defined]
+            executor._elicitation_choice_handler = (  # ty: ignore[invalid-assignment]
                 self._stable_elicitation_choice_handler
             )
         # PiExecutor parks ``ctx.ui`` dialogs as form elicitations. Decline must
@@ -317,7 +317,7 @@ class ExecutorAdapter(HarnessApp):
             hasattr(executor, "_form_elicitation_handler")
             and executor._form_elicitation_handler is None  # type: ignore[attr-defined]
         ):
-            executor._form_elicitation_handler = (  # type: ignore[attr-defined]
+            executor._form_elicitation_handler = (  # ty: ignore[invalid-assignment]
                 self._stable_form_elicitation_handler
             )
         # The claude-sdk executor also accepts an AskUserQuestion bridge that
@@ -326,16 +326,16 @@ class ExecutorAdapter(HarnessApp):
         if (
             hasattr(executor, "_ask_question_handler") and executor._ask_question_handler is None  # type: ignore[attr-defined]
         ):
-            executor._ask_question_handler = (  # type: ignore[attr-defined]
+            executor._ask_question_handler = (  # ty: ignore[invalid-assignment]
                 self._stable_ask_question_handler
             )
         if getattr(executor, "_policy_evaluator", None) is None:
-            executor._policy_evaluator = self._stable_policy_evaluator  # type: ignore[attr-defined]
+            executor._policy_evaluator = self._stable_policy_evaluator  # ty: ignore[missing-attribute]
         # The claude-sdk executor reports retries it waits out inside the harness.
         if (
             hasattr(executor, "_tool_retry_notifier") and executor._tool_retry_notifier is None  # type: ignore[attr-defined]
         ):
-            executor._tool_retry_notifier = self._stable_tool_retry_notifier  # type: ignore[attr-defined]
+            executor._tool_retry_notifier = self._stable_tool_retry_notifier  # ty: ignore[invalid-assignment]
         self._current_ctx = ctx
         self._current_agent = request.model
         # Clear per-turn state so stale entries from an errored prior turn don't bleed through.
@@ -652,8 +652,9 @@ class ExecutorAdapter(HarnessApp):
                     from opentelemetry import trace as otel_trace
 
                     provider = otel_trace.get_tracer_provider()
-                    if hasattr(provider, "force_flush"):
-                        provider.force_flush(timeout_millis=5000)
+                    force_flush = getattr(provider, "force_flush", None)
+                    if callable(force_flush):
+                        force_flush(timeout_millis=5000)
                 except Exception:
                     pass
             # Compare-and-clear: only null the slot when it still points at THIS turn's ctx
@@ -1679,7 +1680,7 @@ def _classify_httpx_exception(exception: BaseException) -> str | None:
 def _classify_anthropic_exception(exception: BaseException) -> str | None:
     """Map an Anthropic SDK exception to a semantic code. Returns ``None`` when not recognized."""
     try:
-        import anthropic  # type: ignore[import-not-found]
+        import anthropic  # ty: ignore[import-not-found]
     except ImportError:
         return None
 

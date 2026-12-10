@@ -722,7 +722,7 @@ async def search_text(
                             if note and note not in warnings:
                                 warnings.append(note)
                             break
-                        batch.append(TextSearchMatch(**record["match"]))  # type: ignore[arg-type]
+                        batch.append(TextSearchMatch(**record["match"]))  # ty: ignore[invalid-argument-type]
                         found += 1
                         if len(batch) == _TEXT_MATCH_BATCH:
                             yield SearchTextResponse(matches=batch)

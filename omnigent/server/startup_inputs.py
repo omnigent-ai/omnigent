@@ -703,14 +703,14 @@ class ManagedStartupInputs:
                         expected="in_progress",
                         status="failed",
                     )
-        reason = await reason() if callable(reason) else reason
+        resolved_reason = reason if isinstance(reason, str) else await reason()
         if undelivered:
             await self._report_failure(
                 session_id,
                 "launch_failed",
-                f"The message could not be delivered: {reason[:1000]}",
+                f"The message could not be delivered: {resolved_reason[:1000]}",
             )
-        return reason
+        return resolved_reason
 
     async def release_held_inputs(
         self, session_id: str, message: str, *, move_claim: str | None

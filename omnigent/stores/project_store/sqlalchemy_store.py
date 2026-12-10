@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import zstandard
 from sqlalchemy import (
@@ -405,10 +405,14 @@ def _decode_order(raw: bytes | str | memoryview | None) -> ProjectOrderPreferenc
         # The original format stored only the manual ID array.
         if isinstance(decoded, list):
             decoded = {"sort_mode": "manual", "ordered_project_ids": decoded}
-        if not isinstance(decoded, dict) or decoded.get("sort_mode") not in (
-            "alphabetical",
-            "manual",
-        ):
+        if not isinstance(decoded, dict):
+            return default
+        raw_sort_mode = decoded.get("sort_mode")
+        if raw_sort_mode == "alphabetical":
+            sort_mode: Literal["alphabetical", "manual"] = "alphabetical"
+        elif raw_sort_mode == "manual":
+            sort_mode = "manual"
+        else:
             return default
         ids = decoded.get("ordered_project_ids")
         if ids is None:
@@ -422,7 +426,7 @@ def _decode_order(raw: bytes | str | memoryview | None) -> ProjectOrderPreferenc
         ):
             return default
         return {
-            "sort_mode": decoded["sort_mode"],
+            "sort_mode": sort_mode,
             "ordered_project_ids": list(dict.fromkeys(ids)),
         }
     except (ValueError, RecursionError, zstandard.ZstdError):
@@ -698,7 +702,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         with self._session("select_projects_for_access") as session:
             return {row.id: project_entity(row) for row in session.scalars(stmt)}
 
-    def list(self, *, user_id: str | None) -> list[Project]:
+    def list(self, *, user_id: str | None) -> builtins.list[Project]:
         """List the owner's projects ordered by ``created_at ASC, id ASC``."""
         with self._session("list_projects") as session:
             stmt = (

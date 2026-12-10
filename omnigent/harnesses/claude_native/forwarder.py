@@ -2259,7 +2259,7 @@ def _value_at_path(value: object, path: tuple[str | int, ...]) -> object:
     """Read a nested dict/list value."""
     current = value
     for part in path:
-        current = current[part]  # type: ignore[index]
+        current = current[part]  # ty: ignore[not-subscriptable]
     return current
 
 
@@ -2267,8 +2267,8 @@ def _set_value_at_path(value: object, path: tuple[str | int, ...], replacement: 
     """Replace a nested dict/list string in a copied payload."""
     current = value
     for part in path[:-1]:
-        current = current[part]  # type: ignore[index]
-    current[path[-1]] = replacement  # type: ignore[index]
+        current = current[part]  # ty: ignore[not-subscriptable]
+    current[path[-1]] = replacement  # ty: ignore[invalid-assignment]
 
 
 def _truncated_batch_field(

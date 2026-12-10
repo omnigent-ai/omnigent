@@ -10874,7 +10874,7 @@ async def _relay_runner_stream(
         outage_runner_id = None
         outage_turn_id = None
         outage_bound_elsewhere = False
-        attributes = {
+        attributes: dict[str, Any] = {
             "outage_id": recovered_id,
             "runner_id": recovered_runner_id,
             "recovery_attempt": max(1, retries),
@@ -11976,13 +11976,15 @@ async def _relay_runner_stream_once(
                         session_stream.publish(session_id, event)
                         elicitation_id = event.get("elicitation_id")
                         if isinstance(elicitation_id, str) and elicitation_id:
+                            raw_action = event.get("action")
+                            raw_reason = event.get("reason")
                             await asyncio.to_thread(
                                 _publish_elicitation_resolved_to_ancestors,
                                 conversation_store,
                                 session_id,
                                 elicitation_id,
-                                event.get("action"),
-                                reason=event.get("reason"),
+                                raw_action if isinstance(raw_action, str) else None,
+                                reason=raw_reason if isinstance(raw_reason, str) else None,
                             )
                         continue
                     session_stream.publish(session_id, event)

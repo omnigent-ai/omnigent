@@ -174,7 +174,7 @@ def table(*, title: str | None = None, **kwargs: object) -> Table:
         header_style="bold omni.accent",
         border_style="omni.muted",
         title_style="bold omni.accent",
-        **kwargs,  # type: ignore[arg-type]
+        **kwargs,  # ty: ignore[invalid-argument-type]
     )
 
 
@@ -187,10 +187,10 @@ def panel(renderable: object, *, title: str | None = None, **kwargs: object) -> 
     :returns: A configured ``Panel``.
     """
     return Panel(
-        renderable,  # type: ignore[arg-type]
+        renderable,  # ty: ignore[invalid-argument-type]
         title=title,
         border_style="omni.accent",
-        **kwargs,  # type: ignore[arg-type]
+        **kwargs,  # ty: ignore[invalid-argument-type]
     )
 
 

@@ -518,7 +518,7 @@ def _escalate(cfg: _DriveCfg, reason: str) -> PolicyResponse:
     :returns: A :class:`PolicyResponse` with the configured verdict.
     """
     action = cfg.write_down_action
-    return {"result": action, "reason": f"{cfg.deny_reason} {reason}"}  # type: ignore[typeddict-item]
+    return {"result": action, "reason": f"{cfg.deny_reason} {reason}"}  # ty: ignore[invalid-argument-type, invalid-explicit-return]
 
 
 def _read_confidential_update(event: PolicyEvent, cfg: _DriveCfg) -> list[StateUpdateEntry]:

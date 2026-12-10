@@ -14,7 +14,7 @@ import click
 
 def spawn_server_process(
     argv: Sequence[str], *, listener: socket.socket | None = None, **kwargs: Any
-) -> subprocess.Popen[bytes]:
+) -> subprocess.Popen[Any]:
     """Spawn a server, optionally handing it a listener the caller still owns."""
     if os.name != "posix" or listener is None:
         # Windows keeps the existing pick-then-bind behavior.
