@@ -2921,16 +2921,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         from omnigent.stores.conversation_store import apply_session_usage_delta
 
         def write(session: Session) -> dict[str, Any]:
-            q = select(SqlConversationMetadata).where(
+            # Select only the usage column: the lock is held on the row either
+            # way, and this avoids loading the full metadata row (incl. blobs).
+            q = select(SqlConversationMetadata.session_usage).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id == conversation_id,
             )
             if self._meta_supports_for_update:
                 q = q.with_for_update()
-            meta = session.scalars(q).first()
-            current: dict[str, Any] = (
-                dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
-            )
+            raw_usage = session.scalars(q).first()
+            current: dict[str, Any] = dict(json.loads(raw_usage)) if raw_usage else {}
             apply_session_usage_delta(current, delta)
             session.execute(
                 update(SqlConversationMetadata)
@@ -2952,10 +2952,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Atomically add *delta_usd* to a user's spend for one UTC day.
 
-        Dialect-aware: SQLite and PostgreSQL both support
-        ``INSERT ... ON CONFLICT ... DO UPDATE``, used here for a true
-        atomic increment (``cost_usd = cost_usd + :delta``) so
-        concurrent turns never lose updates. Other dialects fall back
+        Dialect-aware: SQLite, PostgreSQL and MySQL support an atomic
+        upsert (``ON CONFLICT ... DO UPDATE`` / ``ON DUPLICATE KEY
+        UPDATE``), used here for a true atomic increment
+        (``cost_usd = cost_usd + :delta``) so concurrent turns never
+        lose updates. Other dialects fall back
         to a SELECT-then-INSERT/UPDATE inside the same transaction.
         ``delta_usd <= 0`` is a no-op (never creates a row).
 
@@ -2972,7 +2973,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         def write(session: Session) -> None:
             require_active_account(session, user_id)
             dialect = session.bind.dialect.name if session.bind is not None else ""
-            if dialect == "sqlite" or is_postgresql_family(dialect):
+            if dialect in ("sqlite", "mysql", "mariadb") or is_postgresql_family(dialect):
                 self._upsert_daily_cost_dialect(session, dialect, user_id, day_utc, delta_usd, now)
                 return
             # Generic dialect fallback — SELECT-then-INSERT/UPDATE in one
@@ -3011,8 +3012,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         now: int,
     ) -> None:
         """
-        Atomic ``INSERT ... ON CONFLICT DO UPDATE`` increment for
-        SQLite / PostgreSQL.
+        Atomic upsert increment for SQLite / PostgreSQL (``ON CONFLICT DO
+        UPDATE``) and MySQL / MariaDB (``ON DUPLICATE KEY UPDATE``).
 
         Extracted from :meth:`add_daily_cost` so each method stays
         small; the outer method selects the dialect branch and this
@@ -3021,8 +3022,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         existing ``cost_usd`` is incremented by the new row's value.
 
         :param session: Active SQLAlchemy session.
-        :param dialect: ``"sqlite"`` or ``"postgresql"`` (the caller
-            gates all other dialects onto the generic fallback).
+        :param dialect: ``"sqlite"``, ``"postgresql"``, ``"mysql"`` or
+            ``"mariadb"`` (the caller gates all other dialects onto the
+            generic fallback).
         :param user_id: The user the cost is attributed to, e.g.
             ``"alice@example.com"``.
         :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g.
@@ -3034,6 +3036,22 @@ class SqlAlchemyConversationStore(ConversationStore):
         # dialect-specific ``Insert`` classes; their runtime shape is
         # identical for this UPSERT.
         stmt: Any
+        if dialect in ("mysql", "mariadb"):
+            from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+            stmt = mysql_insert(SqlUserDailyCost).values(
+                user_id=user_id,
+                day_utc=day_utc,
+                cost_usd=delta_usd,
+                updated_at=now,
+            )
+            session.execute(
+                stmt.on_duplicate_key_update(
+                    cost_usd=SqlUserDailyCost.cost_usd + stmt.inserted.cost_usd,
+                    updated_at=stmt.inserted.updated_at,
+                )
+            )
+            return
         if dialect == "sqlite":
             from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -3160,10 +3178,28 @@ class SqlAlchemyConversationStore(ConversationStore):
         def write(session: Session) -> None:
             require_active_account(session, user_id)
             dialect = session.bind.dialect.name if session.bind is not None else ""
-            if dialect == "sqlite" or is_postgresql_family(dialect):
+            if dialect in ("sqlite", "mysql", "mariadb") or is_postgresql_family(dialect):
                 # Typed as Any to sidestep the mypy variance between the
-                # two dialect-specific ``Insert`` classes.
+                # dialect-specific ``Insert`` classes.
                 stmt: Any
+                if dialect in ("mysql", "mariadb"):
+                    from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+                    mysql_stmt = mysql_insert(SqlUserDailyCost).values(
+                        user_id=user_id,
+                        day_utc=day_utc,
+                        cost_usd=0.0,
+                        ask_approved_usd=ask_approved_usd,
+                        updated_at=now,
+                    )
+                    # Touch only the approval (+ stamp), never the accumulated cost.
+                    session.execute(
+                        mysql_stmt.on_duplicate_key_update(
+                            ask_approved_usd=mysql_stmt.inserted.ask_approved_usd,
+                            updated_at=mysql_stmt.inserted.updated_at,
+                        )
+                    )
+                    return
                 if dialect == "sqlite":
                     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
