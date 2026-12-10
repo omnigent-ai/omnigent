@@ -939,6 +939,40 @@ describe("project document anchors", () => {
       );
     },
   );
+  // Source quotes include Markdown syntax that the rendered-text matcher never sees.
+  it("keeps raw Markdown Source anchors for existing comments and new drafts", async () => {
+    const state = await serve();
+    state.content = "# Heading\n\nBody";
+    state.comments = [{ ...comment, start_index: 0, end_index: 9, anchor_content: "# Heading" }];
+    mount();
+    fireEvent.click(await screen.findByText("Review this"));
+    await mode("Source");
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("dialog").querySelector('[data-line="1"] .bg-yellow-400\\/25'),
+      ).not.toBeNull(),
+    );
+    const line = screen.getByRole("dialog").querySelector('[data-line="1"]')!;
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    Object.defineProperty(range, "getClientRects", { value: () => [new DOMRect(0, 0, 100, 20)] });
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(line);
+    fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+    fill("File comment", "Source quote");
+    expect(button("Post comment")).toBeEnabled();
+    click("Post comment");
+    await waitFor(() =>
+      expect(state.posted[0]).toMatchObject({
+        start_index: 0,
+        end_index: 9,
+        anchor_content: "# Heading",
+      }),
+    );
+  });
+
   it("uses the Markdown MIME for duplicate quotes in Edit and Source", async () => {
     const state = await serve();
     state.file.filename = "notes.txt";

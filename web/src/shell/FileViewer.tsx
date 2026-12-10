@@ -922,6 +922,17 @@ function FileViewerBody({
   useEffect(() => {
     if (!projectDocument || detectLang(path) !== "markdown" || !fileQuery.data) return;
     let cancelled = false;
+    const sourceAnchor = (comment: Comment): Comment | null => {
+      if (!comment.anchor_content || isFormattedMarkdownAnchor(comment)) return null;
+      const start = anchorStartIn(fileContent, comment.anchor_content, comment.start_index);
+      return start < 0
+        ? null
+        : {
+            ...comment,
+            start_index: start,
+            end_index: start + comment.anchor_content.length,
+          };
+    };
     void Promise.all([
       import("@tiptap/core"),
       import("@tiptap/markdown"),
@@ -938,17 +949,18 @@ function FileViewerBody({
           setProjectAnchorMatch({
             content: fileContent,
             match: (comment) =>
-              helpers.findPmRangeForComment(doc, comment, fileContent, manager) !== null,
+              helpers.findPmRangeForComment(doc, comment, fileContent, manager) !== null ||
+              sourceAnchor(comment) !== null,
             remap: (comment) =>
               helpers.findPmRangeForComment(doc, comment, fileContent, manager)
                 ? helpers.remapMarkdownComment(doc, comment, fileContent, manager)
-                : null,
+                : sourceAnchor(comment),
             originalRangeMatches: (comment) => {
-              const moved = helpers.remapMarkdownComment(doc, comment, fileContent, manager);
+              const moved = helpers.findPmRangeForComment(doc, comment, fileContent, manager)
+                ? helpers.remapMarkdownComment(doc, comment, fileContent, manager)
+                : sourceAnchor(comment);
               return (
-                helpers.findPmRangeForComment(doc, comment, fileContent, manager) !== null &&
-                moved.start_index === comment.start_index &&
-                moved.end_index === comment.end_index
+                moved?.start_index === comment.start_index && moved.end_index === comment.end_index
               );
             },
           });
@@ -957,9 +969,10 @@ function FileViewerBody({
         if (!cancelled)
           setProjectAnchorMatch({
             content: fileContent,
-            match: () => false,
-            originalRangeMatches: () => false,
-            remap: () => null,
+            match: (comment) => sourceAnchor(comment) !== null,
+            originalRangeMatches: (comment) =>
+              fileContent.slice(comment.start_index, comment.end_index) === comment.anchor_content,
+            remap: sourceAnchor,
           });
       });
     return () => {
