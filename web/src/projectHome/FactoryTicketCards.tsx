@@ -254,7 +254,9 @@ export function TicketCard({
         "focus-visible:border-primary/60 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
         related && "border-muted-foreground/50 bg-muted/30",
         cancelled && "bg-muted/40 text-muted-foreground",
-        needsYou && "border-brand-accent/60! bg-brand-accent/5! ring-1 ring-brand-accent/15",
+        needsYou &&
+          !selected &&
+          "border-brand-accent/60! bg-brand-accent/5! ring-1 ring-brand-accent/15 focus-visible:border-primary/60! focus-visible:bg-primary/5!",
         selected && "border-primary ring-1 ring-primary/20",
         dragging && "opacity-40",
       )}

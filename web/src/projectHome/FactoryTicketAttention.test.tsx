@@ -114,6 +114,7 @@ it("retains the ask after a comment until the server clears it, then removes att
   const rendered = render(view(question));
   fireEvent.click(screen.getByRole("button", { name: "A. Compact" }));
   await waitFor(() => expect(post).toHaveBeenCalledWith("Decision: A. Compact", expect.anything()));
+  await screen.findByText("Answer posted.");
   expect(screen.getByRole("region", { name: "Question for you" })).toBeInTheDocument();
   expect(screen.getByTestId("factory-card-needs-you")).toBeInTheDocument();
   rendered.rerender(view(null));
