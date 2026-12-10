@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import sys
@@ -41,6 +43,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -50,7 +53,7 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, aclosing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from types import ModuleType
 from typing import Any, NamedTuple, Protocol, TypeAlias, cast
@@ -124,9 +127,15 @@ from .executor import (
     classify_tool_result,
     describe_exception,
     is_interruption_marker,
+    unterminated_turn_usage_reporter,
     without_tool_history,
 )
-from .native_attachments import framework_notices, unresolved_attachment_marker
+from .native_attachments import (
+    FRAMEWORK_NOTICE_BLOCK_TYPE,
+    UPLOAD_REFERENCE_KEY,
+    framework_notices,
+    unresolved_attachment_marker,
+)
 from .sandbox import (
     HarnessSandboxValidationError,
     SandboxPolicy,
@@ -162,6 +171,20 @@ _REPLAYED_HISTORY_WINDOW_SHARE = 0.5
 _REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
 # An image's token cost does not follow its encoded size; this also floors a PDF's estimate.
 _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
+# Share of the replay budget kept for the summary of history that does not fit.
+_REPLAY_SUMMARY_BUDGET_SHARE = 0.2
+# A summary longer than this is not worth the output tokens, whatever the window.
+_REPLAY_SUMMARY_MAX_TOKENS = 16_000
+# Summaries of summaries before an oversized restored history falls back to trimming.
+_REPLAY_COMPACTION_MAX_ROUNDS = 3
+# Bounds the wait before the first reply: summarizer calls per compaction and total time.
+_REPLAY_SUMMARY_MAX_CALLS = 8
+_REPLAY_COMPACTION_TIMEOUT_SECONDS = 900.0
+# Suffix of the client key a summarizer CLI is registered under while it runs.
+_REPLAY_SUMMARY_KEY_SUFFIX = "::replay-summary"
+_REPLAY_SUMMARY_HEADING = (
+    "[Summary of the earlier conversation, written when this session was restored:]"
+)
 
 # Claude Code forwards the ANTHROPIC_CUSTOM_HEADERS value verbatim as
 # request headers. The Databricks Unity Gateway only serves Claude requests
@@ -769,6 +792,529 @@ def _estimated_replay_tokens(blocks: list[_JsonObject]) -> int:
             continue
         tokens += len(str(text).encode("utf-8")) // _REPLAYED_HISTORY_BYTES_PER_TOKEN
     return tokens
+
+
+def _replay_omitted_count(prior: list[Message], budget: int | None) -> int:
+    """
+    Count the oldest prior messages a replay leaves out to fit *budget*.
+
+    :param prior: Prior messages in transcript order.
+    :param budget: Estimated replay tokens allowed, or ``None`` for no limit.
+    :returns: How many messages from the start of *prior* do not fit.
+    """
+    if budget is None:
+        return 0
+    remaining_tokens = budget
+    for kept, message in enumerate(reversed(prior)):
+        remaining_tokens -= _estimated_replay_tokens(_render_prior_message(message))
+        if remaining_tokens < 0:
+            return len(prior) - kept
+    return 0
+
+
+def _split_replayed_history(
+    messages: list[Message], budget: int | None
+) -> tuple[list[Message], list[Message]]:
+    """
+    Split a fresh client's history into the messages a replay omits and the rest.
+
+    :param messages: Conversation history ending at the turn's user message.
+    :param budget: Estimated replay tokens allowed, or ``None`` for no limit.
+    :returns: ``(omitted, retained)``, both in transcript order; *retained*
+        keeps the latest user message.
+    """
+    if not _has_replayable_history(messages):
+        return [], list(messages)
+    latest_index = max(i for i, msg in enumerate(messages) if msg.get("role") == "user")
+    prior_indices = [i for i in range(len(messages)) if i != latest_index]
+    omitted_count = _replay_omitted_count([messages[i] for i in prior_indices], budget)
+    omitted_indices = set(prior_indices[:omitted_count])
+    return (
+        [messages[i] for i in sorted(omitted_indices)],
+        [msg for i, msg in enumerate(messages) if i not in omitted_indices],
+    )
+
+
+def _replay_summary_parts(message: Message) -> list[str | _JsonObject]:
+    """
+    Render one message for the replay summarizer.
+
+    :param message: A prior inner :class:`Message`.
+    :returns: Role-labelled text, including a text document's decoded contents,
+        with each image or PDF as its own Anthropic block in order, e.g.
+        ``["user: Here", {"type": "image", ...}]``.
+    """
+    parts: list[str | _JsonObject] = []
+    lines: list[str] = []
+    for block in _render_prior_message(message):
+        source = block.get("source")
+        if block.get("type") == "text":
+            lines.append(str(block.get("text", "")))
+        elif isinstance(source, dict) and source.get("type") == "text":
+            lines.append(f"[document]\n{source.get('data', '')}")
+        else:
+            if lines:
+                parts.append("\n".join(lines))
+                lines = []
+            parts.append(block)
+    if lines:
+        parts.append("\n".join(lines))
+    return parts
+
+
+def _split_utf8(text: str, max_bytes: int) -> list[str]:
+    """
+    Split *text* into pieces of at most *max_bytes* UTF-8 bytes, losing nothing.
+
+    :param text: Text to split.
+    :param max_bytes: Largest piece size in bytes, at least ``4``.
+    :returns: The pieces in order.
+    """
+    # Lone surrogates from JSON input cannot be encoded; they are not readable text anyway.
+    encoded = text.encode("utf-8", errors="replace")
+    pieces: list[str] = []
+    start = 0
+    while start < len(encoded):
+        end = min(start + max_bytes, len(encoded))
+        # Back off to a character boundary: continuation bytes are 0b10xxxxxx.
+        while end < len(encoded) and encoded[end] & 0xC0 == 0x80:
+            end -= 1
+        pieces.append(encoded[start:end].decode("utf-8"))
+        start = end
+    return pieces
+
+
+_REPLAY_SUMMARY_SEPARATOR = "\n\n"
+
+
+def _replay_summary_chunks(messages: list[Message], chunk_tokens: int) -> list[list[_JsonObject]]:
+    """
+    Group messages into transcripts that each fit one summarizer call.
+
+    :param messages: Messages to summarize, in transcript order.
+    :param chunk_tokens: Estimated tokens one transcript may use, e.g. ``40000``.
+    :returns: Transcripts in order, each as Anthropic blocks: text pieces joined
+        by blank lines, with images and PDFs between them. Text larger than one
+        transcript is split across consecutive ones.
+    :raises RuntimeError: If one image or PDF alone exceeds a transcript.
+    """
+    max_bytes = max(chunk_tokens * _REPLAYED_HISTORY_BYTES_PER_TOKEN, 4)
+    chunks: list[list[str | _JsonObject]] = []
+    current: list[str | _JsonObject] = []
+    current_bytes = 0
+    separator = _REPLAY_SUMMARY_SEPARATOR
+    for message in messages:
+        for part in _replay_summary_parts(message):
+            pieces: list[str | _JsonObject] = (
+                list(_split_utf8(part, max_bytes)) if isinstance(part, str) else [part]
+            )
+            for piece in pieces:
+                if isinstance(piece, str):
+                    size = len(piece.encode("utf-8"))
+                else:
+                    size = _estimated_replay_tokens([piece]) * _REPLAYED_HISTORY_BYTES_PER_TOKEN
+                    if size > max_bytes:
+                        raise RuntimeError("an attachment is too large to summarize")
+                # Joining adds a separator before every piece but the first.
+                if current and current_bytes + len(separator) + size > max_bytes:
+                    chunks.append(current)
+                    current, current_bytes = [], 0
+                current_bytes += size + (len(separator) if current else 0)
+                current.append(piece)
+    if current:
+        chunks.append(current)
+    return [_joined_summary_blocks(chunk) for chunk in chunks]
+
+
+def _joined_summary_blocks(parts: Sequence[str | _JsonObject]) -> list[_JsonObject]:
+    """
+    Join summarizer parts into Anthropic blocks, merging adjacent text.
+
+    :param parts: Text pieces and attachment blocks, in order.
+    :returns: Blocks whose consecutive text pieces are joined by blank lines.
+    """
+    blocks: list[_JsonObject] = []
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, str):
+            texts.append(part)
+            continue
+        if texts:
+            blocks.append(_text_block(_REPLAY_SUMMARY_SEPARATOR.join(texts)))
+            texts = []
+        blocks.append(part)
+    if texts:
+        blocks.append(_text_block(_REPLAY_SUMMARY_SEPARATOR.join(texts)))
+    return blocks
+
+
+def _replay_summary_request(
+    transcript: list[_JsonObject], previous_summary: str, summary_tokens: int
+) -> str | list[_JsonObject]:
+    """
+    Build one summarizer prompt for a slice of the omitted history.
+
+    :param transcript: The slice, from :func:`_replay_summary_chunks`.
+    :param previous_summary: Summary of the history before the slice, or ``""``.
+    :param summary_tokens: Token budget for the summary, e.g. ``8000``.
+    :returns: The prompt text, or Anthropic blocks when the slice holds an
+        image or PDF.
+    """
+    # Ask for half the allowance: the replay estimate counts words generously.
+    words = max(summary_tokens // 2, 50)
+    opening = ""
+    if previous_summary:
+        opening = f"Summary of the conversation before this part:\n{previous_summary}\n\n"
+    parts: list[str | _JsonObject] = [f"{opening}Conversation:"]
+    for block in transcript:
+        text = block.get("text")
+        parts.append(text if block.get("type") == "text" and isinstance(text, str) else block)
+    parts.append(
+        "Summarize the conversation above, including the earlier summary if there is "
+        f"one, in at most {words} words. Reply with the summary only."
+    )
+    blocks = _joined_summary_blocks(parts)
+    if all(block.get("type") == "text" for block in blocks):
+        return "\n\n".join(str(block["text"]) for block in blocks)
+    return blocks
+
+
+def _input_item_id(message: Message) -> str | None:
+    """The stored item id of a turn's initiating message, when it has one."""
+    item_id = message.get("input_item_id")
+    return item_id if isinstance(item_id, str) and item_id else None
+
+
+def _checkpoint_item(message: Message) -> _JsonObject:
+    """
+    Convert an inner message to the session item a compaction checkpoint stores.
+
+    Tool history becomes assistant text, as the replay renders it, because a
+    checkpoint holds only conversation messages.
+
+    :param message: An inner :class:`Message`.
+    :returns: A ``message`` item, e.g.
+        ``{"type": "message", "role": "user", "content": "hi"}``.
+    """
+    role = str(message.get("role", "user"))
+    content = message.get("content")
+    if role in ("user", "assistant", "system") and isinstance(content, (str, list)):
+        if isinstance(content, list):
+            content = _checkpoint_content(content)
+        return {"type": "message", "role": role, "content": content}
+    text = "\n".join(
+        str(block.get("text", "")) for block in _render_prior_message(message) if "text" in block
+    )
+    # Tool output is the assistant's own work, never the user's words.
+    return {"type": "message", "role": "assistant", "content": text}
+
+
+def _checkpoint_content(content: list[object]) -> list[object]:
+    """
+    Store each resolved upload as its reference, which a reload resolves again.
+
+    The resize notice after a swapped upload is dropped too; resolving restores it.
+
+    :param content: A message's content blocks, attachments inlined.
+    :returns: The blocks with each referenced upload's bytes replaced by its
+        ``file_id``, e.g. ``{"type": "input_image", "file_id": "file_1"}``.
+    """
+    stored: list[object] = []
+    swapped = False
+    for block in content:
+        if isinstance(block, dict):
+            if swapped and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE:
+                swapped = False
+                continue
+            reference = block.get(UPLOAD_REFERENCE_KEY)
+            if isinstance(reference, str) and reference and _get_inline_data_uri_info(block):
+                drop = ("image_url", "file_data", UPLOAD_REFERENCE_KEY)
+                stored.append(
+                    {**{k: v for k, v in block.items() if k not in drop}, "file_id": reference}
+                )
+                swapped = True
+                continue
+        swapped = False
+        stored.append(block)
+    return stored
+
+
+# Checkpoint blocks whose content is text rather than an attachment.
+_CHECKPOINT_TEXT_BLOCK_TYPES = frozenset({"text", "input_text", "output_text"})
+
+
+def _checkpoint_survives_storage(messages: list[Message]) -> bool:
+    """
+    Whether storing a checkpoint of *messages* keeps every attachment in it.
+
+    Storage strips inline payloads, and a resolved attachment no longer carries
+    the upload reference a reload would fetch it back through. Text is not
+    checked: a data URI quoted in text is shortened the same way in any history.
+
+    :param messages: Inner messages the checkpoint would replay.
+    :returns: ``False`` when storage would drop an attachment or reject the checkpoint.
+    """
+    from omnigent.entities.conversation import CompactionData
+
+    items = [_checkpoint_item(message) for message in messages]
+    try:
+        stored = CompactionData(
+            summary="", last_item_id="", token_count=0, compacted_messages=items
+        ).compacted_messages
+    except ValueError:
+        return False
+    return _checkpoint_attachments(stored or []) == _checkpoint_attachments(items)
+
+
+def _checkpoint_attachments(items: list[_JsonObject]) -> list[object]:
+    """The non-text content blocks of checkpoint items, in order."""
+    return [
+        block
+        for item in items
+        if isinstance(item.get("content"), list)
+        for block in item["content"]
+        if not (isinstance(block, dict) and block.get("type") in _CHECKPOINT_TEXT_BLOCK_TYPES)
+    ]
+
+
+def _is_compact_command(content: object) -> bool:
+    """
+    Whether a user message's content is exactly the ``/compact`` command.
+
+    :param content: Message content, a string or a list of content blocks.
+    :returns: ``True`` for ``"/compact"`` alone, as text or one text block.
+    """
+    if content == "/compact":
+        return True
+    if not isinstance(content, list) or len(content) != 1:
+        return False
+    block = content[0]
+    return (
+        isinstance(block, dict)
+        and block.get("type") in {"text", "input_text"}
+        and block.get("text") == "/compact"
+    )
+
+
+@dataclass
+class _ReplayCompaction:
+    """A restored history compacted to fit a fresh client's replay budget.
+
+    :param summary: Summary of the messages the replay would have omitted.
+    :param messages: Summary message followed by the retained history.
+    """
+
+    summary: str
+    messages: list[Message]
+
+
+# Billing buckets a summarizer call adds to its turn; window fill is measured separately.
+_SUMMARY_BILLING_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+
+
+@dataclass
+class _SummaryBilling:
+    """Usage of the restored-history summarizer calls one turn made.
+
+    :param usage: Summed billing buckets, e.g. ``{"input_tokens": 900}``.
+    :param model: Model the summarizer ran on, for pricing.
+    """
+
+    usage: dict[str, int] = field(default_factory=dict)
+    model: str | None = None
+
+    def add(self, usage: object, model: str | None) -> None:
+        """
+        Add one summarizer call's ``ResultMessage.usage``.
+
+        :param usage: The call's usage dict as the SDK reported it.
+        :param model: The model the call ran on.
+        """
+        if not isinstance(usage, dict):
+            return
+        for key in _SUMMARY_BILLING_KEYS:
+            value = usage.get(key)
+            if isinstance(value, int):
+                self.usage[key] = self.usage.get(key, 0) + value
+        self.model = self.model or model
+
+    def merged_into(
+        self,
+        turn_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
+    ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+        """
+        Add the summarizer's billing to a terminal event's usage.
+
+        :param turn_usage: The turn's own usage, or ``None``.
+        :returns: Usage whose billing buckets and ``total_tokens`` include the
+            summarizer's calls; ``context_tokens`` is left as the turn measured it.
+        """
+        if not self.usage:
+            return turn_usage
+        merged = dict(turn_usage or {})
+        for key, value in self.usage.items():
+            merged[key] = (merged.get(key) or 0) + value
+        merged["total_tokens"] = (merged.get("input_tokens") or 0) + (
+            merged.get("output_tokens") or 0
+        )
+        merged["model"] = merged.get("model") or self.model
+        return merged
+
+
+def _llm_request_policy_data(
+    *,
+    model: str | None,
+    prompt: str | list[_JsonObject],
+    tools_count: int,
+    system_prompt: str | None,
+) -> _JsonObject:
+    """
+    Build the ``PHASE_LLM_REQUEST`` payload for one model round trip.
+
+    :param model: The request's model, e.g. ``"claude-sonnet-4-5"``.
+    :param prompt: The prompt sent, as text or Anthropic content blocks.
+    :param tools_count: How many tools the request advertises.
+    :param system_prompt: The request's system prompt, if any.
+    :returns: The payload the policy evaluator receives.
+    """
+    last_user_message = ""
+    if isinstance(prompt, str):
+        last_user_message = prompt[:500]
+    else:
+        parts: list[str] = []
+        for block in prompt:
+            text = block.get("text")
+            if block.get("type") in ("text", "input_text") and isinstance(text, str):
+                parts.append(text)
+        last_user_message = " ".join(parts)[:500]
+    return {
+        "model": model,
+        "messages_count": len(prompt) if isinstance(prompt, list) else 1,
+        "tools_count": tools_count,
+        "system_prompt_preview": (system_prompt[:200] if system_prompt else ""),
+        "last_user_message": last_user_message,
+    }
+
+
+def _replay_summary_message(summary: str) -> Message:
+    """
+    Wrap a restored history's summary as the message that replaces it.
+
+    :param summary: Summary text from the summarizer.
+    :returns: A user message, the shape Claude Code gives its own summaries.
+    """
+    return {"role": "user", "content": f"{_REPLAY_SUMMARY_HEADING}\n\n{summary}"}
+
+
+def _replay_summary_system_prompt() -> str:
+    """The shared summarization instructions, as the summarizer CLI's system prompt."""
+    from omnigent.llms.summarize import build_summarization_prompt
+
+    return build_summarization_prompt([])
+
+
+def _replay_summary_options(
+    sdk: _ClaudeSDK, options: SdkOptions, *, strict_mcp_config: bool
+) -> SdkOptions:
+    """
+    Derive launch options for a CLI that only summarizes and can run no tool.
+
+    The copy keeps the turn's model, credentials, gateway and sandbox settings.
+
+    :param sdk: The SDK module, for its hook matcher.
+    :param options: The turn's launch options; left unchanged.
+    :param strict_mcp_config: Whether to skip the user's MCP servers; off where
+        a managed MCP config makes Claude Code refuse the flag.
+    :returns: Options without tools, MCP servers, skills, plugins or hooks,
+        reading the same settings files as the turn; every MCP tool is denied
+        by rule, and any other tool call that remains reachable is denied.
+    :raises ValueError: If the turn's settings are not a JSON object.
+    """
+    settings = json.loads(getattr(options, "settings", None) or "{}")
+    if not isinstance(settings, dict):
+        raise ValueError("Claude CLI settings must be a JSON object")
+    # Settings hooks would run for each summary; managed-policy hooks still do.
+    settings["disableAllHooks"] = True
+    summary_options = copy.copy(options)
+    summary_options.settings = json.dumps(settings, separators=(",", ":"))
+    # Deny rules outrank any allow rule in settings, and hold without hooks.
+    summary_options.disallowed_tools = [
+        *(getattr(options, "disallowed_tools", None) or []),
+        "mcp__*",
+        *([] if strict_mcp_config else _managed_mcp_server_deny_rules()),
+    ]
+    summary_options.env = dict(getattr(options, "env", None) or {})
+    summary_options.system_prompt = _replay_summary_system_prompt()
+    summary_options.tools = []
+    summary_options.allowed_tools = []
+    summary_options.mcp_servers = {}
+    summary_options.strict_mcp_config = strict_mcp_config
+    # Managed MCP servers still load; a pre-tool hook denies them in every mode.
+    summary_options.permission_mode = "default"
+    summary_options.can_use_tool = _deny_replay_summary_tool
+    hook_matcher = getattr(sdk, "HookMatcher", None)
+    summary_options.hooks = (
+        {"PreToolUse": [hook_matcher(matcher=None, hooks=[_deny_replay_summary_hook])]}
+        if hook_matcher is not None
+        else None
+    )
+    summary_options.agents = None
+    summary_options.plugins = []
+    # Without skills the SDK stops defaulting the setting sources; keep the turn's.
+    setting_sources = getattr(options, "setting_sources", None)
+    if setting_sources is None and getattr(options, "skills", None) is not None:
+        setting_sources = ["user", "project"]
+    summary_options.setting_sources = setting_sources
+    summary_options.skills = None
+    summary_options.max_turns = 1
+    summary_options.include_partial_messages = False
+    summary_options.stderr = _log_replay_summary_stderr
+    return summary_options
+
+
+def _managed_mcp_server_deny_rules() -> list[str]:
+    """
+    Deny rules naming each server in Claude Code's enterprise MCP config.
+
+    :returns: Rules such as ``["mcp__corp_search"]``, for CLIs that predate ``mcp__*``.
+    """
+    from omnigent.host.mcp_inventory import managed_claude_mcp_config
+
+    _present, servers = managed_claude_mcp_config()
+    return [f"mcp__{re.sub(r'[^a-zA-Z0-9_-]', '_', str(name))}" for name in servers]
+
+
+async def _deny_replay_summary_hook(
+    _payload: Any,  # type: ignore[explicit-any]  # HookInput TypedDict
+    _tool_use_id: str | None,
+    _context: Any,  # type: ignore[explicit-any]  # HookContext
+) -> dict[str, Any]:  # type: ignore[explicit-any]  # HookJSONOutput
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "Summarizing history uses no tools.",
+        }
+    }
+
+
+async def _deny_replay_summary_tool(
+    _tool_name: str,
+    _tool_input: dict[str, Any],  # type: ignore[explicit-any]  # SDK tool input
+    _context: Any,  # type: ignore[explicit-any]  # ToolPermissionContext
+) -> Any:  # type: ignore[explicit-any]  # PermissionResult
+    from claude_agent_sdk import PermissionResultDeny
+
+    return PermissionResultDeny(message="Summarizing history uses no tools.")
+
+
+def _log_replay_summary_stderr(line: str) -> None:
+    logger.debug("Claude CLI stderr (replay summary): %s", line)
 
 
 def _parse_data_uri(uri: str) -> tuple[str, str]:
@@ -2780,6 +3326,12 @@ class ClaudeSDKExecutor(Executor):
         # Force-close tasks for clients evicted on turn cancellation and
         # safety-check interrupts, kept referenced so they are not GC'd mid-run.
         self._cancel_close_tasks: set[asyncio.Task[None]] = set()
+        # In-flight compactions of a restored history, keyed by session, so an
+        # interrupt can stop one before the turn's client exists.
+        self._replay_compactions: dict[str, asyncio.Task[_ReplayCompaction | None]] = {}
+        self._interrupted_replays: set[str] = set()
+        # Set by close(): a turn still starting must not launch summarizer CLIs.
+        self._closed = False
 
         # True when the gateway transport was derived from a ~/.databrickscfg
         # profile (no gateway host or base URL supplied directly). Gates the
@@ -3274,6 +3826,327 @@ class ClaudeSDKExecutor(Executor):
         options.cli_path = launcher
         return relay, launcher
 
+    async def _open_client(
+        self,
+        sdk: _ClaudeSDK,
+        *,
+        session_key: str,
+        options: SdkOptions,
+        model: str | None,
+        static_api_key: str | None,
+        prepare_cli: bool,
+        relay_tools: list[ToolSpec] | None,
+    ) -> _ClaudeClientState:
+        """
+        Return the session's client, launching a new CLI with its managed resources.
+
+        :param prepare_cli: Whether a new CLI needs a managed relay entry or launcher.
+        :param relay_tools: Tools the managed relay serves, or ``None`` for none.
+        :returns: The connected client's state.
+        """
+        mcp_relay = None
+        cli_launcher = None
+        # Freeze the full turn environment before a new contained CLI starts.
+        if prepare_cli and session_key not in self._clients:
+            mcp_relay, cli_launcher = await self._prepare_managed_cli(
+                options, relay_tools, session_key
+            )
+        try:
+            state = await self._get_or_create_client_state(
+                sdk,
+                session_key=session_key,
+                options=options,
+                model=model,
+                **({"static_api_key": static_api_key} if static_api_key is not None else {}),
+            )
+        except BaseException:
+            await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
+            raise
+        if mcp_relay is not None or cli_launcher is not None:
+            state.mcp_relay, state.cli_launcher = mcp_relay, cli_launcher
+        return state
+
+    async def _compact_replayed_history(
+        self,
+        sdk: _ClaudeSDK,
+        *,
+        messages: list[Message],
+        budget: int,
+        compact_all: bool,
+        session_key: str,
+        options: SdkOptions,
+        model: str | None,
+        static_api_key: str | None,
+        managed_mcp: bool,
+        prepare_cli: bool,
+        billing: _SummaryBilling,
+    ) -> _ReplayCompaction | None:
+        """
+        Summarize the restored history a fresh client's replay cannot fit.
+
+        A summary that still leaves the replay over budget is summarized again
+        with the oldest retained messages.
+
+        :param messages: Conversation history ending at the turn's user message.
+        :param budget: Estimated replay tokens allowed, e.g. ``100000``.
+        :param compact_all: Summarize every message before the latest user
+            message, for a ``/compact`` command, which is itself dropped.
+        :param managed_mcp: Whether an enterprise MCP config is present.
+        :param billing: Collects every summarizer call's usage, failed ones included.
+        :returns: The compacted history, or ``None`` when summarizing failed, a
+            policy rejected a summary request or response, or
+            the result still does not fit, so the caller trims as before.
+        """
+        summary_limit = _REPLAY_SUMMARY_MAX_TOKENS
+        env = getattr(options, "env", None) or {}
+        configured_output = str(env.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""))
+        if configured_output.isdigit():
+            # The summarizer inherits the turn's output cap; a longer summary would be cut.
+            summary_limit = min(summary_limit, int(configured_output) // 2)
+        summary_tokens = max(min(int(budget * _REPLAY_SUMMARY_BUDGET_SHARE), summary_limit), 1)
+        chunk_tokens = max(budget - summary_tokens, 1)
+        try:
+            async with asyncio.timeout(_REPLAY_COMPACTION_TIMEOUT_SECONDS):
+                return await self._summarize_until_replay_fits(
+                    sdk,
+                    messages=messages,
+                    budget=budget,
+                    summary_tokens=summary_tokens,
+                    chunk_tokens=chunk_tokens,
+                    compact_all=compact_all,
+                    session_key=session_key,
+                    options=options,
+                    model=model,
+                    static_api_key=static_api_key,
+                    managed_mcp=managed_mcp,
+                    prepare_cli=prepare_cli,
+                    billing=billing,
+                )
+        except Exception:  # any summarizer failure falls back to trimming
+            logger.warning(
+                "ClaudeSDKExecutor: could not summarize restored history for session %s; "
+                "replaying only the newest messages that fit.",
+                session_key,
+                exc_info=True,
+            )
+            return None
+
+    async def _summarize_until_replay_fits(
+        self,
+        sdk: _ClaudeSDK,
+        *,
+        messages: list[Message],
+        budget: int,
+        summary_tokens: int,
+        chunk_tokens: int,
+        compact_all: bool,
+        session_key: str,
+        options: SdkOptions,
+        model: str | None,
+        static_api_key: str | None,
+        managed_mcp: bool,
+        prepare_cli: bool,
+        billing: _SummaryBilling,
+    ) -> _ReplayCompaction | None:
+        """
+        Summarize in rounds until the summary and retained history fit *budget*.
+
+        :returns: The compacted history, or ``None`` when it still does not fit.
+        :raises Exception: Whatever a summarizer call raised.
+        """
+        if compact_all:
+            latest_index = max(i for i, msg in enumerate(messages) if msg.get("role") == "user")
+            omitted, retained = messages[:latest_index] + messages[latest_index + 1 :], []
+        else:
+            omitted, retained = _split_replayed_history(messages, chunk_tokens)
+            # Later rounds retain only some of these; spend no summary on a lossy checkpoint.
+            if not _checkpoint_survives_storage(retained):
+                logger.warning(
+                    "ClaudeSDKExecutor: restored history for session %s retains attachments "
+                    "a checkpoint cannot keep; replaying only the newest messages that fit.",
+                    session_key,
+                )
+                return None
+        calls = 0
+        for _ in range(_REPLAY_COMPACTION_MAX_ROUNDS):
+            summary = ""
+            transcripts = _replay_summary_chunks(omitted, chunk_tokens)
+            calls += len(transcripts)
+            if calls > _REPLAY_SUMMARY_MAX_CALLS:
+                raise RuntimeError(
+                    f"restored history needs more than {_REPLAY_SUMMARY_MAX_CALLS} "
+                    "summarizer calls"
+                )
+            for transcript in transcripts:
+                summary = await self._run_replay_summary(
+                    sdk,
+                    _replay_summary_request(transcript, summary, summary_tokens),
+                    session_key=session_key,
+                    options=_replay_summary_options(
+                        sdk, options, strict_mcp_config=not managed_mcp
+                    ),
+                    model=model,
+                    static_api_key=static_api_key,
+                    prepare_cli=prepare_cli,
+                    billing=billing,
+                )
+            summary_message = _replay_summary_message(summary)
+            compacted = [summary_message, *retained]
+            if compact_all:
+                # A lone message is never split out of a replay, so measure it, leaving
+                # the summary allowance for the conversation that follows.
+                fits = (
+                    _estimated_replay_tokens(_render_prior_message(summary_message))
+                    <= chunk_tokens
+                )
+            else:
+                fits = not _split_replayed_history(compacted, budget)[0]
+            if fits:
+                logger.info(
+                    "ClaudeSDKExecutor: summarized %d restored messages for session %s",
+                    len(omitted),
+                    session_key,
+                )
+                return _ReplayCompaction(summary=summary, messages=compacted)
+            if compact_all:
+                omitted = [summary_message]
+            else:
+                omitted, retained = _split_replayed_history(compacted, chunk_tokens)
+        logger.warning(
+            "ClaudeSDKExecutor: restored history for session %s still exceeds %d tokens "
+            "after summarizing; replaying only the newest messages that fit.",
+            session_key,
+            budget,
+        )
+        return None
+
+    async def _run_replay_summary(
+        self,
+        sdk: _ClaudeSDK,
+        request: str | list[_JsonObject],
+        *,
+        session_key: str,
+        options: SdkOptions,
+        model: str | None,
+        static_api_key: str | None,
+        prepare_cli: bool,
+        billing: _SummaryBilling,
+    ) -> str:
+        """
+        Run one summarizer request on its own short-lived CLI.
+
+        The turn's LLM policies apply to each request and response, as to any
+        round trip; a request they do not allow is never sent.
+
+        :param request: Prompt from :func:`_replay_summary_request`.
+        :param session_key: The session whose history is summarized.
+        :param options: Options from :func:`_replay_summary_options`.
+        :param billing: Receives the call's usage, even when the summary is rejected.
+        :returns: The summary text.
+        :raises RuntimeError: If a policy rejects the request or response, or the
+            CLI reports an error or returns no text.
+        """
+        if self._closed:
+            raise RuntimeError("Claude SDK executor closed before summarizing")
+        await self._check_replay_summary_policy(
+            "PHASE_LLM_REQUEST",
+            {
+                **_llm_request_policy_data(
+                    model=model,
+                    prompt=request,
+                    tools_count=0,
+                    system_prompt=getattr(options, "system_prompt", None),
+                ),
+                "replay_summary": True,
+            },
+        )
+        key = f"{session_key}{_REPLAY_SUMMARY_KEY_SUFFIX}"
+        texts: list[str] = []
+        result_text = ""
+        call_usage = _SummaryBilling()
+        # Unset when no model is pinned; the CLI reports the one it chose.
+        call_model = model
+        try:
+            client_state = await self._open_client(
+                sdk,
+                session_key=key,
+                options=options,
+                model=model,
+                static_api_key=static_api_key,
+                prepare_cli=prepare_cli,
+                relay_tools=None,
+            )
+            client = client_state.client
+            await client.query(
+                request
+                if isinstance(request, str)
+                else _multimodal_message_iter(request, session_id=key),
+                session_id=key,
+            )
+            async for message in client.receive_response():
+                if isinstance(message, sdk.AssistantMessage):
+                    call_model = (
+                        concrete_reported_model(getattr(message, "model", None)) or call_model
+                    )
+                    texts.extend(
+                        block.text for block in message.content if isinstance(block, sdk.TextBlock)
+                    )
+                elif isinstance(message, sdk.ResultMessage):
+                    # Spent tokens count even when the summary is then rejected.
+                    billing.add(message.usage, call_model)
+                    call_usage.add(message.usage, call_model)
+                    _notify_usage_from_dict(model=call_model, usage=call_usage.merged_into(None))
+                    stop_reason = getattr(message, "stop_reason", None)
+                    if message.is_error or stop_reason == "max_tokens":
+                        raise RuntimeError(
+                            "Claude summarizer failed: "
+                            f"{message.result or stop_reason or message.subtype}"
+                        )
+                    result_text = message.result or ""
+        except asyncio.CancelledError:
+            self._evict_client_on_cancel(key)
+            raise
+        finally:
+            await self._close_live_client(key)
+        summary = (result_text or "".join(texts)).strip()
+        if not summary:
+            raise RuntimeError("Claude summarizer returned no text")
+        await self._check_replay_summary_policy(
+            "PHASE_LLM_RESPONSE",
+            {
+                "model": call_model,
+                "text_preview": summary[:500],
+                "tool_calls_count": 0,
+                "usage": call_usage.merged_into(None) or {},
+                "replay_summary": True,
+            },
+        )
+        return summary
+
+    async def _check_replay_summary_policy(self, phase: str, data: _JsonObject) -> None:
+        """
+        Apply the turn's LLM policy to one summarizer round trip.
+
+        The server resolves an approval verdict into allow or deny before
+        answering; any verdict still not allowing the call rejects the summary,
+        and the turn trims instead. Policies see the first 500 characters of a
+        request, as for the turn's own request; the summarized messages already
+        passed policy when they were first sent.
+
+        :param phase: ``"PHASE_LLM_REQUEST"`` or ``"PHASE_LLM_RESPONSE"``.
+        :param data: The phase's payload.
+        :raises RuntimeError: If the verdict is anything but allow.
+        """
+        policy_eval = getattr(self, "_policy_evaluator", None)
+        if policy_eval is None:
+            return
+        verdict = await policy_eval(phase, data)
+        if verdict.action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+            raise RuntimeError(
+                f"Summary {phase} not allowed by policy ({verdict.action}): "
+                f"{verdict.reason or 'no reason given'}"
+            )
+
     async def _reconnect_signed_in_mcp_servers(self, state: _ClaudeClientState) -> bool:
         """Reconnect servers the host reports signed in since this client last checked.
 
@@ -3433,6 +4306,12 @@ class ClaudeSDKExecutor(Executor):
         await self._close_live_client(session_key, expected_client=state.client)
 
     async def close(self) -> None:
+        self._closed = True
+        # A turn whose summary is stopped here ends cancelled instead of starting its turn.
+        for session_key, compaction in self._replay_compactions.items():
+            self._interrupted_replays.add(session_key)
+            compaction.cancel()
+
         async def release_owned_resources() -> None:
             first_error: BaseException | None = None
             for session_key in list(self._clients):
@@ -3469,6 +4348,11 @@ class ClaudeSDKExecutor(Executor):
             raise
 
     async def interrupt_session(self, session_key: str) -> bool:
+        compaction = self._replay_compactions.get(session_key)
+        if compaction is not None:
+            self._interrupted_replays.add(session_key)
+            compaction.cancel()
+            return True
         state = self._clients.get(session_key)
         if state is None:
             return False
@@ -4398,8 +5282,35 @@ class ClaudeSDKExecutor(Executor):
         The SDK receives the latest user message as a prompt and runs its full
         agent loop (which may include multiple internal tool calls).  We
         observe the message stream and yield ExecutorEvents for the Session
-        to record in History.
+        to record in History. The turn's terminal event also bills any calls
+        that summarized a restored history.
         """
+        billing = _SummaryBilling()
+        billed = False
+        report_unterminated_usage = unterminated_turn_usage_reporter()
+        events = self._run_turn_events(messages, tools, system_prompt, config, billing)
+        try:
+            async with aclosing(events):
+                async for event in events:
+                    if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)):
+                        event.usage = billing.merged_into(event.usage)
+                        billed = True
+                    yield event
+        except BaseException:
+            # Cancelled or abandoned with no terminal event, e.g. by a watchdog.
+            if not billed and billing.usage:
+                report_unterminated_usage(cast(ExecutorUsage, billing.merged_into(None)))
+            raise
+
+    async def _run_turn_events(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None,
+        billing: _SummaryBilling,
+    ) -> AsyncGenerator[ExecutorEvent, None]:
+        """The events of :meth:`run_turn`, before summarizer usage is billed."""
         sdk = cast(_ClaudeSDK, _ensure_sdk())
         from claude_agent_sdk.types import StreamEvent as _StreamEvent
 
@@ -4424,15 +5335,19 @@ class ClaudeSDKExecutor(Executor):
             return
         await self._evict_terminated_client(session_key)
         resume_session = session_key in self._clients
-        prompt = (
-            self._build_prompt(
+        # Set only when this turn launches a client that replays the history.
+        replay_budget: int | None = None
+        if resume_session:
+            prompt = self._build_prompt(
                 messages,
                 resume_session=True,
                 after_interrupt=self._clients[session_key].interruption_marker_pending,
             )
-            if resume_session
-            else await self._fresh_session_prompt(messages, cfg)
-        )
+        else:
+            replay_budget = await self._replay_budget(messages, cfg)
+            prompt = self._build_prompt(
+                messages, resume_session=False, history_token_budget=replay_budget
+            )
         if not prompt:
             # Resumed sessions can have nothing new to say; signal turn
             # completion with no assistant text instead of an empty string.
@@ -4458,7 +5373,10 @@ class ClaudeSDKExecutor(Executor):
             if rebuild:
                 await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
-                prompt = await self._fresh_session_prompt(messages, cfg)
+                replay_budget = await self._replay_budget(messages, cfg)
+                prompt = self._build_prompt(
+                    messages, resume_session=False, history_token_budget=replay_budget
+                )
 
         from omnigent.harnesses.claude_native.bridge import (
             MANAGED_MCP_RELAY_MISSING_WARNING,
@@ -4801,28 +5719,20 @@ class ClaudeSDKExecutor(Executor):
                 compacted_messages=compacted_messages,
             )
 
-        mcp_relay = None
-        cli_launcher = None
-        # Freeze the full turn environment before a new contained CLI starts.
-        if (managed_mcp or brokered) and session_key not in self._clients:
-            mcp_relay, cli_launcher = await self._prepare_managed_cli(
-                options, managed_relay_tools if managed_mcp else None, session_key
-            )
-        try:
-            client_state = await self._get_or_create_client_state(
-                sdk,
-                session_key=session_key,
-                options=options,
-                model=model,
-                **({"static_api_key": static_api_key} if static_api_key is not None else {}),
-            )
-        except BaseException:
-            await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
-            raise
+        # Opening a client rewrites its options in place; summarizers start from the originals.
+        summary_base_options = copy.copy(options)
+        summary_base_options.env = dict(getattr(options, "env", None) or {})
+        client_state = await self._open_client(
+            sdk,
+            session_key=session_key,
+            options=options,
+            model=model,
+            static_api_key=static_api_key,
+            prepare_cli=managed_mcp or brokered,
+            relay_tools=managed_relay_tools if managed_mcp else None,
+        )
         client = client_state.client
         runtime_connection = client_state.runtime_connection
-        if mcp_relay is not None or cli_launcher is not None:
-            client_state.mcp_relay, client_state.cli_launcher = mcp_relay, cli_launcher
 
         # ── LLM_REQUEST policy evaluation ────────────────────────
         # If the executor adapter installed a ``_policy_evaluator``
@@ -4830,24 +5740,9 @@ class ClaudeSDKExecutor(Executor):
         # can evaluate LLM_REQUEST policies before the LLM call.
         _policy_eval = getattr(self, "_policy_evaluator", None)
         if _policy_eval is not None:
-            # Extract the user prompt text for PII scanning.
-            _last_user_msg = ""
-            if isinstance(prompt, str):
-                _last_user_msg = prompt[:500]
-            elif isinstance(prompt, list):
-                _parts: list[str] = []
-                for block in prompt:
-                    text = block.get("text")
-                    if block.get("type") in ("text", "input_text") and isinstance(text, str):
-                        _parts.append(text)
-                _last_user_msg = " ".join(_parts)[:500]
-            _req_data: _JsonObject = {
-                "model": model,
-                "messages_count": len(prompt) if isinstance(prompt, list) else 1,
-                "tools_count": len(tools),
-                "system_prompt_preview": (system_prompt[:200] if system_prompt else ""),
-                "last_user_message": _last_user_msg,
-            }
+            _req_data = _llm_request_policy_data(
+                model=model, prompt=prompt, tools_count=len(tools), system_prompt=system_prompt
+            )
             _req_verdict = await _policy_eval("PHASE_LLM_REQUEST", _req_data)
             if _req_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _req_verdict.reason or "no reason given"
@@ -4857,6 +5752,112 @@ class ClaudeSDKExecutor(Executor):
                     preserve_session=self._has_replacement_client(session_key, client),
                 )
                 return
+
+        if replay_budget is not None:
+            from omnigent.inner.executor import (
+                CompactionComplete,
+                CompactionFailed,
+                CompactionStarted,
+            )
+
+            latest_user = next(msg for msg in reversed(messages) if msg.get("role") == "user")
+            # A cold /compact summarizes the whole history; a turn only what would not fit.
+            compact_command = _is_compact_command(latest_user.get("content"))
+            if compact_command or _split_replayed_history(messages, replay_budget)[0]:
+                self._interrupted_replays.discard(session_key)
+                stopped = self._closed
+                try:
+                    if not stopped:
+                        compaction_task = asyncio.create_task(
+                            self._compact_replayed_history(
+                                sdk,
+                                messages=messages,
+                                budget=replay_budget,
+                                compact_all=compact_command,
+                                session_key=session_key,
+                                options=summary_base_options,
+                                model=model,
+                                static_api_key=static_api_key,
+                                managed_mcp=managed_mcp,
+                                prepare_cli=managed_mcp or brokered,
+                                billing=billing,
+                            )
+                        )
+                        # Registered until the summary ends, so an interrupt in between lands.
+                        self._replay_compactions[session_key] = compaction_task
+                        try:
+                            yield CompactionStarted()
+                            try:
+                                compaction = await compaction_task
+                            except asyncio.CancelledError:
+                                current = asyncio.current_task()
+                                if current is not None and current.cancelling():
+                                    raise
+                                compaction = None
+                            if (
+                                compaction is not None
+                                and _policy_eval is not None
+                                and not compact_command
+                            ):
+                                # The turn will send the summary, which its request check never
+                                # saw; a denial keeps the trimmed replay it allowed.
+                                rebuilt_verdict = await _policy_eval(
+                                    "PHASE_LLM_REQUEST",
+                                    _llm_request_policy_data(
+                                        model=model,
+                                        prompt=self._build_prompt(
+                                            compaction.messages,
+                                            resume_session=False,
+                                            history_token_budget=replay_budget,
+                                        ),
+                                        tools_count=len(tools),
+                                        system_prompt=system_prompt,
+                                    ),
+                                )
+                                if rebuilt_verdict.action == "POLICY_ACTION_DENY":
+                                    compaction = None
+                            if compaction is None:
+                                yield CompactionFailed()
+                            else:
+                                yield CompactionComplete(
+                                    summary=compaction.summary,
+                                    token_count=sum(
+                                        _estimated_replay_tokens(_render_prior_message(message))
+                                        for message in compaction.messages
+                                    ),
+                                    model=billing.model or model,
+                                    compacted_messages=[
+                                        _checkpoint_item(message)
+                                        for message in compaction.messages
+                                    ],
+                                    # Messages sent while the summary ran replay after it.
+                                    covered_item_id=_input_item_id(latest_user),
+                                )
+                                prompt = self._build_prompt(
+                                    compaction.messages,
+                                    resume_session=False,
+                                    history_token_budget=replay_budget,
+                                )
+                        finally:
+                            if not compaction_task.done():
+                                compaction_task.cancel()
+                            if self._replay_compactions.get(session_key) is compaction_task:
+                                del self._replay_compactions[session_key]
+                        stopped = self._closed or session_key in self._interrupted_replays
+                        self._interrupted_replays.discard(session_key)
+                except BaseException:
+                    # Cancelled or closed mid-summary: the unprimed client must not be resumed.
+                    self._evict_client_on_cancel(session_key, expected_client=client)
+                    raise
+                if stopped or compact_command:
+                    # The fresh client never received the history, so a later turn must not
+                    # resume on it.
+                    await self._close_live_client(session_key, expected_client=client)
+                    if stopped:
+                        yield TurnCancelled(runtime_connection=runtime_connection)
+                    else:
+                        yield TurnComplete(response=None, runtime_connection=runtime_connection)
+                    return
 
         transcript = client_state.transcript
         compaction_generation = transcript.generation
@@ -5497,31 +6498,28 @@ class ClaudeSDKExecutor(Executor):
             return self._resolved_default_model
         return self._model_override
 
-    async def _fresh_session_prompt(
-        self, messages: list[Message], cfg: ExecutorConfig
-    ) -> str | list[_JsonObject]:
+    async def _replay_budget(self, messages: list[Message], cfg: ExecutorConfig) -> int | None:
         """
-        Build the first prompt for a newly launched client.
+        Size the history a newly launched client replays in its first prompt.
 
         Prior history is replayed within a share of the turn model's context
         window, so a long session still fits after its client restarts.
 
         :param messages: Conversation history as inner :class:`Message` dicts.
         :param cfg: The turn's executor config, carrying any model override.
-        :returns: The prompt from :meth:`_build_prompt`.
+        :returns: Estimated replay tokens allowed, or ``None`` with no prior history.
         """
-        budget = None
-        if _has_replayable_history(messages):
-            base_model = self._model_override if cfg.model else await self._spec_or_default_model()
-            # Off-loop: the window lookup may fetch the model catalog.
-            window = await run_sync_on_thread(
-                _resolve_replay_context_window,
-                self._context_window,
-                base_model,
-                cfg.model,
-            )
-            budget = int(window * _REPLAYED_HISTORY_WINDOW_SHARE)
-        return self._build_prompt(messages, resume_session=False, history_token_budget=budget)
+        if not _has_replayable_history(messages):
+            return None
+        base_model = self._model_override if cfg.model else await self._spec_or_default_model()
+        # Off-loop: the window lookup may fetch the model catalog.
+        window = await run_sync_on_thread(
+            _resolve_replay_context_window,
+            self._context_window,
+            base_model,
+            cfg.model,
+        )
+        return int(window * _REPLAYED_HISTORY_WINDOW_SHARE)
 
     @staticmethod
     def _build_prompt(
@@ -5577,18 +6575,10 @@ class ClaudeSDKExecutor(Executor):
         latest_index = max(i for i, msg in enumerate(messages) if msg.get("role") == "user")
         prior = messages[:latest_index] + messages[latest_index + 1 :]
 
-        kept: list[list[_JsonObject]] = []
-        remaining_tokens = history_token_budget
-        for msg in reversed(prior):
-            rendered = _render_prior_message(msg)
-            if remaining_tokens is not None:
-                remaining_tokens -= _estimated_replay_tokens(rendered)
-                if remaining_tokens < 0:
-                    break
-            kept.append(rendered)
+        omitted = _replay_omitted_count(prior, history_token_budget)
+        kept = [_render_prior_message(msg) for msg in prior[omitted:]]
 
         prior_blocks: list[_JsonObject] = [_text_block("Conversation so far:")]
-        omitted = len(prior) - len(kept)
         if omitted:
             logger.info(
                 "ClaudeSDKExecutor: replaying %d of %d prior messages within %d tokens",
@@ -5601,7 +6591,7 @@ class ClaudeSDKExecutor(Executor):
                     f"[Earlier messages omitted to fit the model's context window: {omitted}.]"
                 )
             )
-        for rendered in reversed(kept):
+        for rendered in kept:
             prior_blocks.extend(rendered)
         prior_blocks.append(_text_block(""))
         prior_blocks.append(
@@ -5684,13 +6674,7 @@ class ClaudeSDKExecutor(Executor):
         for msg in reversed(messages):
             if msg.get("role") == "user":
                 content = msg.get("content")
-                if content == "/compact" or (
-                    isinstance(content, list)
-                    and len(content) == 1
-                    and isinstance(content[0], dict)
-                    and content[0].get("type") in {"text", "input_text"}
-                    and content[0].get("text") == "/compact"
-                ):
+                if _is_compact_command(content):
                     # The runner dispatches earlier input before a compact control.
                     # Compaction may emit no assistant text; keep it out of later prompts.
                     if not trailing:

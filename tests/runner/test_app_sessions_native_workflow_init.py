@@ -1170,6 +1170,7 @@ async def test_sessions_native_resolves_file_id_before_harness() -> None:
         "type": "input_image",
         "filename": "photo.png",
         "image_url": "data:image/png;base64,cG5nLWJ5dGVz",
+        "upload_file_id": "07b38328508bae2010c8b9933a310846",
     }
     assert "file_id" not in image_block
 
@@ -1238,6 +1239,7 @@ async def test_sessions_native_malformed_file_metadata_is_nonfatal() -> None:
         "type": "input_image",
         "filename": "photo.png",
         "image_url": "data:image/png;base64,cG5nLWJ5dGVz",
+        "upload_file_id": "07b38328508bae2010c8b9933a310846",
     }
     assert "file_id" not in image_block
 
@@ -1332,6 +1334,7 @@ async def test_sessions_native_resolves_history_file_id_on_cold_reload() -> None
         "type": "input_image",
         "filename": "photo.png",
         "image_url": "data:image/png;base64,cG5nLWJ5dGVz",
+        "upload_file_id": "file_img",
     }
     assert "file_id" not in prior_image_block
 
@@ -2981,6 +2984,8 @@ class _NativeSeedServerClient(NullServerClient):
         self.items_params: list[Any] = []
         self.file_calls: list[str] = []
         self.posted_events: list[dict[str, Any]] = []
+        # Bytes served for every uploaded file; none by default.
+        self.uploads: list[bytes] = []
 
     async def get(self, url: str, **kwargs: Any) -> Any:
         if url.endswith("/items"):
@@ -2994,6 +2999,13 @@ class _NativeSeedServerClient(NullServerClient):
             return _ItemsResponse()
         if "/resources/files/" in url:
             self.file_calls.append(url)
+            if self.uploads:
+                request = httpx.Request("GET", url)
+                if url.endswith("/content"):
+                    return httpx.Response(200, content=self.uploads[0], request=request)
+                return httpx.Response(
+                    200, json={"content_type": "image/png", "name": "shot.png"}, request=request
+                )
         return await super().get(url, **kwargs)
 
     async def post(self, url: str, **kwargs: Any) -> Any:
@@ -3096,16 +3108,18 @@ async def test_native_session_create_seeds_harness_compaction_anchor(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("has_anchor", "full_context"),
+    ("has_anchor", "full_context", "upload"),
     [
-        pytest.param(True, True, id="compacted"),
-        pytest.param(True, False, id="summary-only"),
-        pytest.param(False, True, id="compaction-not-persisted"),
+        pytest.param(True, True, False, id="compacted"),
+        pytest.param(True, True, True, id="compacted-upload-reference"),
+        pytest.param(True, False, False, id="summary-only"),
+        pytest.param(False, True, False, id="compaction-not-persisted"),
     ],
 )
 async def test_harness_compaction_after_tool_call_keeps_turn_text_once(
     has_anchor: bool,
     full_context: bool,
+    upload: bool,
 ) -> None:
     """Replay pre-tool text once; leave history intact if compaction lacks an anchor."""
     spec = AgentSpec(
@@ -3122,6 +3136,9 @@ async def test_harness_compaction_after_tool_call_keeps_turn_text_once(
             ("assistant", "output_text", "Reading notes."),
         ]
     ]
+    if upload:
+        # A checkpoint holds an upload by reference only.
+        compacted_messages[1]["content"].insert(0, {"type": "input_image", "file_id": "file_1"})
     stream_finished = asyncio.Event()
     harness_client = _ScriptedHarnessClient(
         [
@@ -3155,10 +3172,12 @@ async def test_harness_compaction_after_tool_call_keeps_turn_text_once(
         ],
         stream_finished=stream_finished,
     )
+    server_client = _NativeSeedServerClient([{"id": "item_latest"}] if has_anchor else [])
+    server_client.uploads = [b"PNG"] if upload else []
     app = create_runner_app(
         process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
         spec_resolver=await _spec_resolver_returning(spec),
-        server_client=_NativeSeedServerClient([{"id": "item_latest"}] if has_anchor else []),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
     )
 
     session_id = uuid.uuid4().hex
@@ -3214,11 +3233,21 @@ async def test_harness_compaction_after_tool_call_keeps_turn_text_once(
     assert len(harness_client.posted_bodies) == 2
     next_request = harness_client.posted_bodies[1]["content"]
     assert [
-        (item["role"], "".join(part["text"] for part in item["content"]))
+        (item["role"], "".join(part.get("text", "") for part in item["content"]))
         if item["type"] == "message"
         else (item["type"], item["call_id"])
         for item in next_request
     ] == [*expected_history, ("user", "next")]
+    if upload:
+        # The next turn gets the upload's bytes back, while the stored checkpoint keeps its id.
+        [image] = [part for part in next_request[1]["content"] if part["type"] == "input_image"]
+        assert image["image_url"] == "data:image/png;base64,UE5H" and "file_id" not in image
+        [stored] = [
+            event["data"]["compacted_messages"]
+            for event in server_client.posted_events
+            if event.get("type") == "compaction"
+        ]
+        assert stored[1]["content"][0] == {"type": "input_image", "file_id": "file_1"}
 
 
 def test_kimi_auto_create_clears_forwarder_state_before_supervising() -> None:

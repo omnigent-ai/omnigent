@@ -8810,6 +8810,11 @@ async def _forward_event_to_runner(
     # harness don't have access to the server's file store — the
     # LLM endpoint needs the actual content, not an internal ID.
     forwarded_data = dict(body.data)
+    if isinstance(forwarded_data.get("content"), list):
+        from omnigent.inner.native_attachments import without_upload_references
+
+        # Only the resolver below records an upload reference; a client cannot.
+        forwarded_data["content"] = without_upload_references(forwarded_data["content"])
     if (
         file_store is not None
         and artifact_store is not None
@@ -8824,6 +8829,13 @@ async def _forward_event_to_runner(
             b for b in forwarded_data["content"] if isinstance(b, dict) and "file_id" in b
         ]
         if _unresolved:
+            from omnigent.harness_aliases import is_claude_sdk_harness_name
+
+            # Claude SDK checkpoints a block without its bytes; other harnesses, on
+            # any runner version, may send the reference on to a strict schema.
+            keep_upload_reference = is_claude_sdk_harness_name(
+                await asyncio.to_thread(_resolve_harness, conv)
+            )
             try:
                 # Store and artifact reads are synchronous; keep them off the event loop.
                 forwarded_data["content"] = await asyncio.to_thread(
@@ -8832,6 +8844,7 @@ async def _forward_event_to_runner(
                     file_store,
                     artifact_store,
                     session_id=session_id,
+                    keep_upload_reference=keep_upload_reference,
                 )
                 _logger.debug(
                     "Resolved %d file_id block(s) for session=%s before forwarding",
@@ -11020,12 +11033,13 @@ async def _relay_runner_stream_once(
     heartbeat_seen = False
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
-        # status edges and input-only failures are handled below; an older runner
-        # ignores the parameters.
+        # status edges, input-only failures and restored-history summary evaluations
+        # are handled here; an older runner ignores the parameters.
         async with runner_client.stream(
             "GET",
             f"/v1/sessions/{session_id}/stream"
-            "?accepts_inferred_status=true&accepts_input_only_failures=true",
+            "?accepts_inferred_status=true&accepts_input_only_failures=true"
+            "&accepts_replay_summary_policy=true",
             timeout=_relay_timeout,
         ) as resp:
             resp.raise_for_status()

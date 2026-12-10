@@ -8022,10 +8022,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 remapped: list[str] = []
                 for decoded_data in decoded_compactions:
                     compaction_data = json.loads(decoded_data)
-                    boundary_id = compaction_data.get("last_item_id")
-                    mapped_boundary_id = copied_item_ids.get(boundary_id)
-                    if mapped_boundary_id is not None:
-                        compaction_data["last_item_id"] = mapped_boundary_id
+                    for boundary_key in ("last_item_id", "covered_item_id"):
+                        mapped_boundary_id = copied_item_ids.get(compaction_data.get(boundary_key))
+                        if mapped_boundary_id is not None:
+                            compaction_data[boundary_key] = mapped_boundary_id
                     # Replay snapshots own attachment references just like message rows.
                     if file_id_map:
                         for message in compaction_data.get("compacted_messages") or []:

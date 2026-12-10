@@ -682,6 +682,10 @@ class CompactionData(BaseModel):
         Codex writes a UUID string to ``payload.window_id`` on its
         ``type == "compacted"`` rollout JSONL record; older Codex rollouts
         used integer counters there.
+    :param covered_item_id: Set when ``compacted_messages`` cover the history
+        only through this item, e.g. ``"msg_abc123"``: items stored after it,
+        before this compaction, replay after the checkpoint. ``None`` means the
+        checkpoint covers everything stored before it.
     """
 
     summary: str
@@ -690,6 +694,7 @@ class CompactionData(BaseModel):
     token_count: int
     compacted_messages: list[dict[str, Any]] | None = None
     window_id: int | str | None = None
+    covered_item_id: str | None = None
 
     @field_validator("compacted_messages")
     @classmethod

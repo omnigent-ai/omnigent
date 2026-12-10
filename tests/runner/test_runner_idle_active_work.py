@@ -1209,6 +1209,60 @@ async def test_input_only_failure_support_is_scoped_to_the_server_connection(
 
 
 @pytest.mark.asyncio
+async def test_replay_summary_policy_support_is_scoped_to_the_server_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a server that advertises side-call summary evaluations is sent them."""
+    from omnigent.entities import Conversation
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PAYLOAD_KEY,
+        build_runner_session_init_payload,
+    )
+    from tests.runner.conftest import _runner_client
+
+    def envelope_init(session_id: str, *, advertise: bool) -> dict[str, object]:
+        conversation = Conversation(
+            id=session_id,
+            created_at=1,
+            updated_at=1,
+            agent_id="ag",
+            root_conversation_id=session_id,
+        )
+        payload = build_runner_session_init_payload(conversation, server_version="0.22.0")
+        if not advertise:
+            envelope = payload[SESSION_INIT_PAYLOAD_KEY]
+            assert isinstance(envelope, dict)
+            envelope.pop("accepts_replay_summary_policy")
+        return payload
+
+    monkeypatch.setattr(runner_app, "_server_accepts_replay_summary_policy", False)
+    sid = "conv_summary_new_server"
+    app = await _native_app_with_session(sid)
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json=envelope_init("conv_summary_older_server", advertise=False)
+        )
+        assert created.status_code == 201, created.text
+        assert runner_app._server_accepts_replay_summary_policy is False
+        created = await client.post("/v1/sessions", json=envelope_init(sid, advertise=True))
+        assert created.status_code == 201, created.text
+        assert runner_app._server_accepts_replay_summary_policy is True
+
+        # A reconnect forgets it until the new connection's relay stream says so again.
+        await app.state.catch_up_scan()
+        assert runner_app._server_accepts_replay_summary_policy is False
+        runner_app._session_event_queues_ref[sid].put_nowait(None)
+        await client.get(f"/v1/sessions/{sid}/stream")
+        assert runner_app._server_accepts_replay_summary_policy is False
+        runner_app._session_event_queues_ref[sid].put_nowait(None)
+        await client.get(
+            f"/v1/sessions/{sid}/stream", params={"accepts_replay_summary_policy": "true"}
+        )
+        assert runner_app._server_accepts_replay_summary_policy is True
+
+
+@pytest.mark.asyncio
 async def test_required_native_terminal_exit_releases_idle_pin() -> None:
     """A required terminal that dies after delivery cannot leave the runner pinned."""
     from omnigent.runner.resource_registry import TerminalExitEvent, TerminalLifecycle

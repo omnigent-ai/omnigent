@@ -86,6 +86,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The relay records an ``input_only`` failure under its own response id and
     # keeps the tracked turn; an older server would end that turn instead.
     accepts_input_only_failures: bool = False
+    # The policy endpoint treats an evaluation marked ``replay_summary`` as a side
+    # call; an older server would let a denied summary replace the turn's reply.
+    accepts_replay_summary_policy: bool = False
     # Whether the server can route. The runner holds no routing backends of
     # its own, so this is how it learns to advertise ``sys_advise_models``.
     smart_routing_available: bool = False
@@ -144,6 +147,7 @@ def build_runner_session_init_payload(
         require_recovery_admission=require_recovery_admission,
         accepts_inferred_status=True,
         accepts_input_only_failures=True,
+        accepts_replay_summary_policy=True,
         smart_routing_available=smart_routing_available,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,

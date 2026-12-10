@@ -210,7 +210,10 @@ def _normalize_message_content(
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return content
+        from .native_attachments import without_upload_references
+
+        # The Responses API rejects fields it does not know.
+        return without_upload_references(content)
     return str(content)
 
 

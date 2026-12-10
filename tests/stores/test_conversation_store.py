@@ -6109,6 +6109,7 @@ def test_fork_remaps_attachments_in_compaction_snapshot(
                     last_item_id=boundary.id,
                     token_count=10,
                     compacted_messages=snapshot,
+                    covered_item_id=boundary.id,
                 ),
             )
         ],
@@ -6123,6 +6124,8 @@ def test_fork_remaps_attachments_in_compaction_snapshot(
     compaction = fork_items[1].data
     assert isinstance(compaction, CompactionData)
     assert compaction.last_item_id == fork_items[0].id
+    # The checkpoint's covered input points at the fork's copy, too.
+    assert compaction.covered_item_id == fork_items[0].id
     assert compaction.compacted_messages is not None
     assert compaction.compacted_messages[0]["content"] == [
         {"type": "input_image", "file_id": "fork-image", "filename": "image.png"},

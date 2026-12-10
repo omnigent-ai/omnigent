@@ -1354,6 +1354,38 @@ async def test_llm_response_deny_by_function_policy(
     )
 
 
+@pytest.mark.parametrize("replay_summary", [False, True])
+async def test_llm_response_deny_marks_the_relayed_turn_unless_a_side_call(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    replay_summary: bool,
+) -> None:
+    """A denied restored-history summary must not replace the turn's own reply."""
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions.common import (
+        _llm_response_denied_turns,
+        _runner_relay_tasks,
+    )
+
+    _patch_default_policies(monkeypatch, f"{__name__}._deny_llm_response_with_pii")
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    payload = _llm_response_payload(text_preview="Your SSN is 123-45-6789")
+    if replay_summary:
+        payload["event"]["data"]["replay_summary"] = True
+    relay_task = asyncio.get_running_loop().create_future()
+    monkeypatch.setitem(_runner_relay_tasks, session_id, SimpleNamespace(task=relay_task))
+    try:
+        resp = await client.post(f"/v1/sessions/{session_id}/policies/evaluate", json=payload)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["result"] == "POLICY_ACTION_DENY"
+        assert (session_id in _llm_response_denied_turns) is not replay_summary
+    finally:
+        _llm_response_denied_turns.pop(session_id, None)
+        relay_task.cancel()
+
+
 async def test_llm_response_allow_when_no_matching_policy(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
