@@ -304,7 +304,7 @@ describe("QueuedMessagesStrip", () => {
             messages={[
               {
                 ...msg("q_1", "held"),
-                rateLimit: { resends: 1, since: 1_000_000, resendAt: 1_002_500 },
+                rateLimit: { retries: 1, since: 1_000_000, resendAt: 1_002_500 },
               },
               msg("q_2", "after"),
             ]}

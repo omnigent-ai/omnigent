@@ -117,11 +117,8 @@ import { randomUUID } from "@/lib/randomUUID";
 import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
-import {
-  describeSendFailure,
-  rateLimitedResendAt,
-  type RateLimitedResends,
-} from "@/lib/sendFailure";
+import { describeSendFailure } from "@/lib/sendFailure";
+import { rateLimitedRetryAt, type RateLimitedRetries } from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
 import {
@@ -322,7 +319,7 @@ export interface SendOptions {
    * A queued message's resends after 429s. With `onError` set, a 429 still holds
    * the send for an automatic resend only when this is given.
    */
-  rateLimitResends?: RateLimitedResends;
+  rateLimitRetries?: RateLimitedRetries;
   /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
   beforePost?: () => Promise<string | null>;
   /**
@@ -805,7 +802,7 @@ export interface QueuedMessage {
    * The server rate limited this message's send (429). Held until `resendAt`
    * (epoch ms; `null` once released), then sent again like any queued message.
    */
-  rateLimit?: RateLimitedResends & { resendAt: number | null };
+  rateLimit?: RateLimitedRetries & { resendAt: number | null };
   /**
    * Queued beside the session on screen (a side chat), whose composer takes no
    * text back after a reload.
@@ -3598,10 +3595,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         !heldForHost &&
         holdTarget !== null &&
         !(initialDraft !== undefined && !initialDispatched) &&
-        (opts?.onError === undefined || opts?.rateLimitResends !== undefined);
+        (opts?.onError === undefined || opts?.rateLimitRetries !== undefined);
       const rateLimitHold =
         rateLimitedHere && err instanceof ApiError
-          ? rateLimitedResendAt(err, opts?.rateLimitResends)
+          ? rateLimitedRetryAt(err, opts?.rateLimitRetries)
           : null;
       if (rateLimitHold !== null && holdTarget !== null) {
         holdRateLimitedSend(
@@ -4875,19 +4872,23 @@ function holdSendForHost(
 }
 
 /**
- * Queue a send the server rate limited (429) at the head of its conversation's
- * queue, which waits until `resendAt`. The release then lets the queue's flush
- * send it again. Editing or removing it meanwhile cancels the resend.
+ * Queue a send the server rate limited (429) ahead of its conversation's other
+ * queued messages (after any held the same way, so they keep their order). The
+ * queue waits until `next.at`; the release then lets its flush send it again.
+ * Editing or removing it meanwhile cancels the resend.
  */
 function holdRateLimitedSend(
   conversationId: string,
   message: Omit<QueuedMessage, "queueId" | "conversationId">,
-  rateLimit: { resendAt: number; resends: number; since: number },
+  next: { at: number; retries: number; since: number },
 ): void {
   queueSeq += 1;
   const queueId = `q_${queueSeq}`;
+  const rateLimit = { retries: next.retries, since: next.since, resendAt: next.at };
   setActive((s) => {
-    const at = s.queuedMessages.findIndex((m) => m.conversationId === conversationId);
+    const at = s.queuedMessages.findIndex(
+      (m) => m.conversationId === conversationId && (m.rateLimit?.resendAt ?? null) === null,
+    );
     const index = at === -1 ? s.queuedMessages.length : at;
     const held: QueuedMessage = { ...message, queueId, conversationId, rateLimit };
     return {
@@ -4902,7 +4903,7 @@ function holdRateLimitedSend(
         const released = { ...held, rateLimit: { ...held.rateLimit, resendAt: null } };
         return { queuedMessages: s.queuedMessages.map((m) => (m === held ? released : m)) };
       }),
-    Math.max(0, rateLimit.resendAt - Date.now()),
+    Math.max(0, next.at - Date.now()),
   );
 }
 
@@ -4916,7 +4917,7 @@ function queuedSendOptions(
     replyDraft: message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
-    rateLimitResends: message.rateLimit ?? { resends: 0 },
+    rateLimitRetries: message.rateLimit ?? { retries: 0 },
     onError: (error) => {
       setActive((s) => {
         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};

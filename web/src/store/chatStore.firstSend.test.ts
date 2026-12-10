@@ -13,7 +13,7 @@ import {
   promoteSessionDraft,
   setSessionDraft,
 } from "@/lib/sessionDrafts";
-import { RATE_LIMITED_RESENDS_MAX } from "@/lib/sendFailure";
+import { RATE_LIMITED_RETRIES_MAX } from "@/lib/rateLimitedRetry";
 import { latestActivityErrorState } from "@/lib/sessionError";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import {
@@ -1300,7 +1300,9 @@ describe("chatStore — send (first-send ordering)", () => {
 
     it("waits in the queue and resends under the same id on its own", async () => {
       vi.useFakeTimers();
-      onTestFinished(() => vi.useRealTimers());
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
       const random = vi.spyOn(Math, "random").mockReturnValue(0);
       onTestFinished(() => random.mockRestore());
       idleSession();
@@ -1316,7 +1318,7 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(state.queuedMessages).toEqual([
         expect.objectContaining({
           text: "hi",
-          rateLimit: expect.objectContaining({ resends: 1, resendAt: expect.any(Number) }),
+          rateLimit: expect.objectContaining({ retries: 1, resendAt: expect.any(Number) }),
         }),
       ]);
       expect(state.blocks.filter((b) => b.type === "error")).toEqual([]);
@@ -1377,7 +1379,7 @@ describe("chatStore — send (first-send ordering)", () => {
           conversationId: "conv_existing",
           agentId: "agent_xyz",
           stableId: "a".repeat(32),
-          rateLimit: { resends: RATE_LIMITED_RESENDS_MAX, since: Date.now(), resendAt: null },
+          rateLimit: { retries: RATE_LIMITED_RETRIES_MAX, since: Date.now(), resendAt: null },
         },
       ]);
       const posts = answerPosts([rateLimited]);
