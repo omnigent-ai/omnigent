@@ -1050,7 +1050,10 @@ class ChromeBrowserSession:
         method = event.get("method")
         params = event.get("params", {})
         if method == _SCREENCAST_STARTED_EVENT:
-            self._measured_generation = event.get("generation", 0)
+            generation = event.get("generation", 0)
+            # An earlier start, such as the old tab's during a switch, can finish last.
+            if generation == self._screencast_generation:
+                self._measured_generation = generation
             return
         if method in {"Target.targetCreated", "Target.targetInfoChanged"}:
             target = params.get("targetInfo", {})

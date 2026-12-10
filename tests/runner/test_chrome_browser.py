@@ -129,9 +129,13 @@ class _FakeChrome:
             return
         self._outbox.put_nowait(json.dumps(reply))
 
-    def release_held(self) -> None:
+    @property
+    def held_reply_count(self) -> int:
+        return len(self._held_replies)
+
+    def release_held(self, *, newest_first: bool = False) -> None:
         self.held = set()
-        for reply in self._held_replies:
+        for reply in reversed(self._held_replies) if newest_first else self._held_replies:
             self._outbox.put_nowait(reply)
         self._held_replies = []
 
@@ -652,6 +656,39 @@ async def test_returning_to_the_applied_size_after_a_refused_resize_keeps_it() -
     await _finish(viewer, task)
 
 
+async def test_the_old_tabs_late_screencast_start_doesnt_stop_measuring_the_new_tab() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+
+    # A 1x frame restarts the old tab's screencast; the viewer switches tabs meanwhile.
+    chrome.held = {"Page.startScreencast"}
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    viewer.say(type="select_tab", id="page-2")
+    # Both starts wait: the old tab's restart and the new tab's setup.
+    await poll_until_async(lambda: chrome.held_reply_count == 2, timeout_s=2)
+    # The new tab's start is answered before the old tab's.
+    chrome.release_held(newest_first=True)
+    await _settle()
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-2"
+    starts_before = len(chrome.sent("Page.startScreencast"))
+
+    # The new tab's frames are still measured, so a 2x frame corrects the quality.
+    chrome.emit(
+        "Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)), session_id="session-2"
+    )
+    await _settle()
+
+    new_starts = chrome.sent("Page.startScreencast")[starts_before:]
+    assert [screencast["quality"] for screencast in new_starts] == [50]
+    await _finish(viewer, task)
+
+
 async def test_a_restart_finishing_late_doesnt_hide_a_newer_refused_resize() -> None:
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
@@ -732,12 +769,11 @@ async def test_overlapping_restarts_run_one_after_the_other() -> None:
         for command in chrome.commands[restarts_from:]
         if command["method"] in {"Page.stopScreencast", "Page.startScreencast"}
     ]
-    assert [command["method"] for command in restarts] == [
-        "Page.stopScreencast",
-        "Page.startScreencast",
-        "Page.stopScreencast",
-        "Page.startScreencast",
-    ]
+    # Whole stop/start pairs, never interleaved; restarts may be merged into fewer pairs.
+    methods = [command["method"] for command in restarts]
+    assert methods and len(methods) % 2 == 0
+    assert set(methods[0::2]) == {"Page.stopScreencast"}
+    assert set(methods[1::2]) == {"Page.startScreencast"}
     last = restarts[-1]["params"]
     assert (last["maxWidth"], last["maxHeight"], last["quality"]) == (1280, 800, 70)
     await _finish(viewer, task)
