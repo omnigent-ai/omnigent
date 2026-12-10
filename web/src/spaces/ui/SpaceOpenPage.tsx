@@ -99,7 +99,7 @@ export function SpaceOpenPage() {
         (shown) => shown.id === spaceId,
       );
     if (known !== null && shownThere) {
-      openSpaceAtKnownSession(data, known, open, { keepSidebar, fullScreen });
+      void openSpaceAtKnownSession(data, known, open, { keepSidebar, fullScreen });
       return () => {
         cancelled = true;
       };

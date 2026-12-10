@@ -22,6 +22,7 @@ import type { Space } from "../api/spaceApi";
 import {
   getSpaceSession,
   linkSpaceToSession,
+  onSpaceActionsMoving,
   recordSpaceActionDelivery,
   requestSpaceAction as queueSpaceAction,
 } from "../api/spaceApi";
@@ -120,17 +121,18 @@ export function onSpaceShownForActions(listener: SpaceShownForActionsListener): 
 // tab. The next open goes there at once (see `openSpaceAtKnownSession`). An entry is replaced,
 // never changed, so a check begun for one can tell whether it still stands.
 const lastOpenedBeside = new Map<string, { sessionId: string }>();
+// Another session is about to take the space's actions, asked by this module or any other
+// caller: the remembered one is forgotten before the request goes out, so a check still under
+// way for it links nothing after this.
+onSpaceActionsMoving((appId, sessionId) => {
+  if (lastOpenedBeside.get(appId)?.sessionId !== sessionId) lastOpenedBeside.delete(appId);
+});
 
 async function showSpaceInSession(
   appId: string,
   sessionId: string,
   options: { handlesActions?: boolean } = {},
 ): Promise<void> {
-  // Another session is about to take the space's actions: the remembered one is forgotten
-  // before the request goes out, so a check still under way for it links nothing after this.
-  if (options.handlesActions !== false && lastOpenedBeside.get(appId)?.sessionId !== sessionId) {
-    lastOpenedBeside.delete(appId);
-  }
   const apps = await linkSpaceToSession(appId, sessionId, true, options);
   sessionSpacesListeners.forEach((listener) => listener(sessionId, apps));
   if (options.handlesActions !== false) {
@@ -205,14 +207,15 @@ export function knownSpaceSession(appId: string): string | null {
 /**
  * Opens the space beside `sessionId` at once, for a caller that knows the session exists and
  * shows the space. The server is asked before linking; a session that is no longer the space's
- * is forgotten, without moving the viewer again.
+ * is forgotten, without moving the viewer again. Resolves once the server has been asked and
+ * any link made.
  */
 export function openSpaceAtKnownSession(
   app: SpaceInfo,
   sessionId: string,
   navigate: SpaceNavigate,
   { keepSidebar = false, fullScreen = true }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
-): void {
+): Promise<void> {
   const remembered = lastOpenedBeside.get(app.id);
   requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen, keepSidebar });
   navigate(spaceSessionUrl(sessionId));
@@ -220,7 +223,7 @@ export function openSpaceAtKnownSession(
   // meanwhile, that is where it stands now, and this answer changes nothing.
   const stillStands = () =>
     remembered?.sessionId === sessionId && lastOpenedBeside.get(app.id) === remembered;
-  void getSpaceSession(app.id)
+  return getSpaceSession(app.id)
     .then((sessionNow) => {
       if (!stillStands()) return undefined;
       if (sessionNow !== sessionId) {

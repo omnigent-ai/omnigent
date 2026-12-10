@@ -999,6 +999,18 @@ export async function getSessionSpaceChoices(
   }));
 }
 
+type SpaceActionsMovingListener = (appId: string, sessionId: string) => void;
+const actionsMovingListeners = new Set<SpaceActionsMovingListener>();
+
+/**
+ * Tells, before the request goes out, when a space is about to be shown beside a session to
+ * take its actions, whoever asks: what a tab remembers of the space's session may no longer hold.
+ */
+export function onSpaceActionsMoving(listener: SpaceActionsMovingListener): () => void {
+  actionsMovingListeners.add(listener);
+  return () => actionsMovingListeners.delete(listener);
+}
+
 /**
  * Shows a space beside a session or stops showing it there. Showing it also sends the space's
  * actions from its own page to that session when the viewer can edit the space.
@@ -1009,6 +1021,9 @@ export async function linkSpaceToSession(
   linked: boolean,
   { handlesActions = true }: { handlesActions?: boolean } = {},
 ): Promise<Space[]> {
+  if (linked && handlesActions) {
+    actionsMovingListeners.forEach((listener) => listener(appId, sessionId));
+  }
   // Showing a space beside a session also sends it the space's actions, unless the session
   // is only one the space points to.
   const body = handlesActions ? { linked } : { linked, handles_actions: false };

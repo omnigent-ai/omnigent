@@ -1,4 +1,7 @@
-import { waitFor } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { useShowSpaceInSession } from "@/spaces/ui/spaceQueries";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
 import { landingDrafts } from "@/shell/landingDrafts";
@@ -277,7 +280,10 @@ describe("space session", () => {
       rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
     );
 
-    openSpaceAtKnownSession(EDITOR, "s_1", navigate, { keepSidebar: true, fullScreen: false });
+    const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigate, {
+      keepSidebar: true,
+      fullScreen: false,
+    });
 
     // Opened before the server has answered anything.
     expect(requestSpaceRailTab).toHaveBeenCalledWith("s_1", "space:app-1", {
@@ -288,14 +294,8 @@ describe("space session", () => {
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
 
     // Still the space's session: it gets the usual link, and stays known once that is done.
-    const linked = new Promise<void>((resolve) => {
-      const stop = onSessionSpacesChanged(() => {
-        stop();
-        resolve();
-      });
-    });
     answerSession({ status: 200, body: undefined });
-    await linked;
+    await checked;
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(1);
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(knownSpaceSession("app-1")).toBe("s_1");
@@ -332,7 +332,7 @@ describe("space session", () => {
           }),
       ),
     );
-    openSpaceAtKnownSession(EDITOR, "s_1", navigate);
+    const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigate);
 
     // The viewer starts another session from the space meanwhile, which takes its actions.
     // Its link is still on its way when the reopen's answer comes.
@@ -340,9 +340,7 @@ describe("space session", () => {
     await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_2`);
     expect(knownSpaceSession("app-1")).toBeNull();
     answerSession();
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 20);
-    });
+    await checked;
     // The late answer sends no link that could land after the new session's and undo it.
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
 
@@ -371,14 +369,80 @@ describe("space session", () => {
       rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
     );
 
-    openSpaceAtKnownSession(EDITOR, "s_1", navigate);
+    await openSpaceAtKnownSession(EDITOR, "s_1", navigate);
 
     // The viewer stays where the open put them; the next open looks the session up again.
-    await waitFor(() => expect(knownSpaceSession("app-1")).toBeNull());
+    expect(knownSpaceSession("app-1")).toBeNull();
     // Neither the session it knew nor the one that is the space's now is linked.
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(0);
     expect(navigate).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgets the session it knew, without moving the viewer again, when its link fails", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    await openSpaceFullScreen(EDITOR, navigate);
+    fakeServer.reset();
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      // Still the space's session by the lookup, and gone by the time it is linked.
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.status(404), ctx.json({}))),
+    );
+
+    await openSpaceAtKnownSession(EDITOR, "s_1", navigate);
+
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(1);
+    expect(knownSpaceSession("app-1")).toBeNull();
+    expect(navigate).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgets the session it knew when the side panel shows the space beside another to take its actions", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+        res(ctx.json({ items: [] })),
+      ),
+    );
+    await openSpaceFullScreen(EDITOR, navigate);
+    const queryClient = new QueryClient();
+    const { result } = renderHook(() => useShowSpaceInSession(), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children),
+    });
+
+    // Hiding it somewhere, or a show that takes no actions, leaves the space's session as it was.
+    await act(() =>
+      result.current.mutateAsync({ spaceId: "app-1", sessionId: "s_2", shown: false }),
+    );
+    await act(() =>
+      result.current.mutateAsync({
+        spaceId: "app-1",
+        sessionId: "s_2",
+        shown: true,
+        handlesActions: false,
+      }),
+    );
+    expect(knownSpaceSession("app-1")).toBe("s_1");
+
+    // The panel's own show, as Try again does for an unfinished space: forgotten as it is sent.
+    let shown: Promise<unknown> = Promise.resolve();
+    act(() => {
+      shown = result.current.mutateAsync({ spaceId: "app-1", sessionId: "s_2", shown: true });
+    });
+    await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_2`);
+    expect(knownSpaceSession("app-1")).toBeNull();
+    await act(async () => {
+      await shown;
+    });
   });
 
   it("forgets the session it knew once the space is shown beside another to take its actions", async () => {

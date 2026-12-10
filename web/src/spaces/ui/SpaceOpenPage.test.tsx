@@ -200,12 +200,8 @@ describe("a space's link", () => {
 
   it("goes at once to the session it last opened the space beside, asking the server afterwards", async () => {
     await openOnce();
-    let answerLookup: (sessionId: string) => void = () => {};
-    vi.mocked(getSpaceSession).mockReturnValue(
-      new Promise((resolve) => {
-        answerLookup = resolve;
-      }),
-    );
+    // What the server answers, and the link that follows, are the session helpers' to test.
+    vi.mocked(getSpaceSession).mockReturnValue(neverAnswers());
 
     fireEvent.click(screen.getByRole("link", { name: "Board" }));
 
@@ -214,11 +210,6 @@ describe("a space's link", () => {
     expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board");
     expect(openSpaceFullScreen).toHaveBeenCalledTimes(1);
     expect(linkSpaceToSession).toHaveBeenCalledTimes(1);
-
-    // Still the space's session: the usual link follows.
-    await act(async () => answerLookup("conv_7"));
-    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalledTimes(2));
-    expect(linkSpaceToSession).toHaveBeenLastCalledWith("board", "conv_7", true, {});
   });
 
   it.each<[string, (queryClient: QueryClient) => void]>([
