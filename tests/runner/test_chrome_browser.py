@@ -129,9 +129,9 @@ class _FakeChrome:
             return
         self._outbox.put_nowait(json.dumps(reply))
 
-    def release_held(self) -> None:
+    def release_held(self, *, newest_first: bool = False) -> None:
         self.held = set()
-        for reply in self._held_replies:
+        for reply in reversed(self._held_replies) if newest_first else self._held_replies:
             self._outbox.put_nowait(reply)
         self._held_replies = []
 
@@ -649,6 +649,39 @@ async def test_returning_to_the_applied_size_after_a_refused_resize_keeps_it() -
     assert chrome.sent("Emulation.setDeviceMetricsOverride")[-1]["width"] == 1280
     screencast = chrome.sent("Page.startScreencast")[-1]
     assert (screencast["maxWidth"], screencast["maxHeight"]) == (2560, 1600)
+    await _finish(viewer, task)
+
+
+async def test_the_old_tabs_late_screencast_start_doesnt_stop_measuring_the_new_tab() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+
+    # A 1x frame restarts the old tab's screencast; the viewer switches tabs meanwhile.
+    chrome.held = {"Page.startScreencast"}
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    viewer.say(type="select_tab", id="page-2")
+    await _settle()
+    # The new tab's start is answered before the old tab's.
+    chrome.release_held(newest_first=True)
+    await _settle()
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-2"
+    starts_before = len(chrome.sent("Page.startScreencast"))
+
+    # The new tab's frames are still measured, so a 2x frame corrects the quality.
+    chrome.emit(
+        "Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)), session_id="session-2"
+    )
+    await _settle()
+
+    assert [screencast["quality"] for screencast in chrome.sent("Page.startScreencast")][
+        starts_before:
+    ] == [50]
     await _finish(viewer, task)
 
 

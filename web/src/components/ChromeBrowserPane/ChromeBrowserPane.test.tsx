@@ -263,7 +263,7 @@ describe("ChromeBrowserPane", () => {
       removeEventListener: () => densityListeners.delete(query),
     }));
     vi.stubGlobal("devicePixelRatio", 2);
-    render(<ChromeBrowserPane conversationId="conv_1" />);
+    const { unmount } = render(<ChromeBrowserPane conversationId="conv_1" />);
     act(() => resizeStage(800.4, 600));
     await goLive();
 
@@ -275,6 +275,8 @@ describe("ChromeBrowserPane", () => {
       { type: "resize", width: 800, height: 600, device_scale_factor: 1 },
     ]);
     expect([...densityListeners.keys()]).toEqual(["(resolution: 1dppx)"]);
+    unmount();
+    expect(densityListeners.size).toBe(0);
   });
 
   it("draws and acknowledges a frame only on the socket it came from", async () => {
