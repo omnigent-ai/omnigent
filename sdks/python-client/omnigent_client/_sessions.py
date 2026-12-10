@@ -21,6 +21,7 @@ callers obtain it via ``client.sessions.create()``.
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import json
 import logging
@@ -1534,6 +1535,8 @@ class SessionsNamespace:
     async def stream(
         self,
         session_id: str,
+        *,
+        opened: asyncio.Event | None = None,
     ) -> AsyncIterator[ServerStreamEvent]:
         """
         Live-tail the session's SSE event stream.
@@ -1550,6 +1553,7 @@ class SessionsNamespace:
 
         :param session_id: Session/conversation identifier, e.g.
             ``"conv_abc123"``.
+        :param opened: Set once the server accepts the stream, before its first event.
         :yields: :class:`ServerStreamEvent` envelopes whose ``type`` is a
             :class:`omnigent.server.schemas.ServerStreamEvent`
             member and whose ``data`` is the event-specific payload
@@ -1562,6 +1566,7 @@ class SessionsNamespace:
             self._http,
             self._base,
             session_id,
+            opened=opened,
         ):
             yield event
 
@@ -1573,6 +1578,8 @@ async def _stream_session_events(
     http: httpx.AsyncClient,
     base_url: str,
     session_id: str,
+    *,
+    opened: asyncio.Event | None = None,
 ) -> AsyncIterator[ServerStreamEvent]:
     """
     Open a single SSE connection and yield parsed
@@ -1587,6 +1594,7 @@ async def _stream_session_events(
         ``"http://localhost:8000"``.
     :param session_id: Session/conversation identifier whose stream
         to subscribe to, e.g. ``"conv_abc123"``.
+    :param opened: Set once the server accepts the stream.
     :yields: :class:`ServerStreamEvent` envelopes parsed from the SSE
         ``data:`` payload.
     :raises OmnigentError: If the stream open fails with a non-2xx
@@ -1613,6 +1621,8 @@ async def _stream_session_events(
                 "instead of an event stream",
                 resp.status_code,
             )
+        if opened is not None:
+            opened.set()
 
         async for event in _parse_sse_lines(resp.aiter_lines()):
             yield event
