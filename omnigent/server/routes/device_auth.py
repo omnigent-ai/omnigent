@@ -48,11 +48,13 @@ Refresh tokens: short access tokens + rotating, revocable refresh tokens.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import html
 import logging
 import os
 import secrets
+import threading
 import time
 from collections.abc import Callable
 
@@ -62,6 +64,7 @@ from starlette.datastructures import FormData
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.device_grant_store import DeviceGrantStore, hash_secret
 from omnigent.server.routes._oauth import (
@@ -409,8 +412,13 @@ def create_oauth_token_router(
     router = APIRouter()
     # Throttle for the opportunistic grant purge (bounds the table without a
     # separate scheduler). Mutable one-field dict so the closures can update
-    # it. ``0.0`` forces a purge on the first refresh after boot.
+    # it. ``0.0`` forces a purge on the first refresh after boot. Refreshes run
+    # in worker threads, so the check-and-set is locked.
     _last_purge = {"at": 0.0}
+    _purge_lock = threading.Lock()
+    # The client-credentials handler keeps per-IP throttle state that isn't
+    # thread-safe, so its exchanges run one at a time, as they did on the loop.
+    _client_credentials_lock = asyncio.Lock()
 
     def _maybe_purge() -> None:
         """Purge expired/aged grants at most once per interval.
@@ -421,9 +429,10 @@ def create_oauth_token_router(
         one row per login. Piggyback the purge on refresh instead.
         """
         now_wall = time.time()
-        if now_wall - _last_purge["at"] < _PURGE_MIN_INTERVAL_SECONDS:
-            return
-        _last_purge["at"] = now_wall
+        with _purge_lock:
+            if now_wall - _last_purge["at"] < _PURGE_MIN_INTERVAL_SECONDS:
+                return
+            _last_purge["at"] = now_wall
         try:
             device_grant_store.purge_expired(
                 int(now_wall), max_lifetime_seconds=_grant_max_lifetime
@@ -461,6 +470,10 @@ def create_oauth_token_router(
         RFC 8628 / 6749 error shapes: ``authorization_pending``,
         ``slow_down``, ``expired_token``, ``access_denied``,
         ``invalid_grant``, ``invalid_client``, ``unsupported_grant_type``.
+
+        Each grant's store reads and writes run in a worker thread, so a slow
+        database doesn't stall the server. A cancelled request still waits for
+        them, so a rotation or redemption is never left half done.
         """
         form = await request.form()
         grant_type = str(form.get("grant_type") or "")
@@ -476,12 +489,16 @@ def create_oauth_token_router(
             if handle_device_code is None:
                 return _oauth_error("unsupported_grant_type")
             try:
-                return handle_device_code(str(form.get("device_code") or ""))
+                return await to_thread_joined(
+                    handle_device_code, str(form.get("device_code") or "")
+                )
             except OmnigentError:
                 return _oauth_error("invalid_grant")
         if grant_type == "refresh_token":
             try:
-                return _handle_refresh_grant(str(form.get("refresh_token") or ""))
+                return await to_thread_joined(
+                    _handle_refresh_grant, str(form.get("refresh_token") or "")
+                )
             except OmnigentError:
                 return _oauth_error("invalid_grant")
         if grant_type == "client_credentials":
@@ -490,7 +507,8 @@ def create_oauth_token_router(
             # client-secret gate. Its handler carries the throttle.
             if handle_client_credentials is None:
                 return _oauth_error("unsupported_grant_type")
-            return handle_client_credentials(request, form)
+            async with _client_credentials_lock:
+                return await to_thread_joined(handle_client_credentials, request, form)
         return _oauth_error("unsupported_grant_type")
 
     def _handle_refresh_grant(refresh_token: str) -> Response:
@@ -592,22 +610,34 @@ def create_oauth_token_router(
         """
         form = await request.form()
         refresh_token = str(form.get("refresh_token") or "")
+        revoked_id = await to_thread_joined(
+            _revoke_presented_grant, refresh_token, _grant_id_from_bearer(request)
+        )
+        if revoked_id is None:
+            # Idempotent: nothing to revoke is still "revoked" from the
+            # caller's perspective. Don't leak which tokens exist.
+            return JSONResponse(status_code=200, content={"revoked": True})
+        _logger.info("oauth/revoke: revoked grant %s", revoked_id)
+        return JSONResponse(status_code=200, content={"revoked": True})
+
+    def _revoke_presented_grant(refresh_token: str, bearer_grant_id: str | None) -> str | None:
+        """Revoke the grant a refresh token, else the caller's access token, names.
+
+        :param refresh_token: The presented refresh token, or ``""``.
+        :param bearer_grant_id: The ``grant_id`` on the caller's access token, if any.
+        :returns: The revoked grant's id, or ``None`` when neither names a grant.
+        """
         grant = None
         if refresh_token:
             grant = device_grant_store.get_by_refresh_hash(
                 hash_secret(refresh_token, cookie_secret)
             )
+        if grant is None and bearer_grant_id is not None:
+            grant = device_grant_store.get_by_id(bearer_grant_id)
         if grant is None:
-            grant_id = _grant_id_from_bearer(request)
-            if grant_id is not None:
-                grant = device_grant_store.get_by_id(grant_id)
-        if grant is None:
-            # Idempotent: nothing to revoke is still "revoked" from the
-            # caller's perspective. Don't leak which tokens exist.
-            return JSONResponse(status_code=200, content={"revoked": True})
+            return None
         device_grant_store.revoke(grant.id)
-        _logger.info("oauth/revoke: revoked grant %s", grant.id)
-        return JSONResponse(status_code=200, content={"revoked": True})
+        return grant.id
 
     def _grant_id_from_bearer(request: Request) -> str | None:
         auth_header = request.headers.get("Authorization", "")
@@ -717,8 +747,10 @@ def create_device_auth_router(
         if now_wall - _last_purge["at"] >= _PURGE_MIN_INTERVAL_SECONDS:
             _last_purge["at"] = now_wall
             try:
-                device_grant_store.purge_expired(
-                    int(now_wall), max_lifetime_seconds=_grant_max_lifetime
+                await to_thread_joined(
+                    device_grant_store.purge_expired,
+                    int(now_wall),
+                    max_lifetime_seconds=_grant_max_lifetime,
                 )
             except Exception:  # housekeeping must never fail a request
                 _logger.exception("device grant purge failed")
@@ -744,7 +776,8 @@ def create_device_auth_router(
         grant_id = secrets.token_urlsafe(16)
         user_code = _generate_user_code()
         now = int(time.time())
-        device_grant_store.create_grant(
+        await to_thread_joined(
+            device_grant_store.create_grant,
             grant_id,
             device_code_hash=hash_secret(device_code, cookie_secret),
             user_code=user_code,
@@ -843,7 +876,7 @@ def create_device_auth_router(
                 _consent_html(prompt_for_code=True, base_path=base_path), status_code=200
             )
 
-        grant = device_grant_store.get_by_user_code(user_code)
+        grant = await asyncio.to_thread(device_grant_store.get_by_user_code, user_code)
         now = int(time.time())
         if grant is None or grant.status != "pending" or grant.expires_at <= now:
             return HTMLResponse(
@@ -884,7 +917,11 @@ def create_device_auth_router(
 
         form = await request.form()
         user_code = (str(form.get("user_code") or "")).strip()
-        grant = device_grant_store.get_by_user_code(user_code) if user_code else None
+        grant = (
+            await asyncio.to_thread(device_grant_store.get_by_user_code, user_code)
+            if user_code
+            else None
+        )
         now = int(time.time())
         if grant is None or grant.status != "pending" or grant.expires_at <= now:
             return HTMLResponse(
@@ -905,7 +942,8 @@ def create_device_auth_router(
                 status_code=200,
             )
 
-        approved = device_grant_store.approve(
+        approved = await to_thread_joined(
+            device_grant_store.approve,
             grant.id,
             user_id=user_id,
             now_epoch_seconds=now,
@@ -934,9 +972,13 @@ def create_device_auth_router(
             return _oauth_error("unauthorized", status_code=401)
         form = await request.form()
         user_code = (str(form.get("user_code") or "")).strip()
-        grant = device_grant_store.get_by_user_code(user_code) if user_code else None
+        grant = (
+            await asyncio.to_thread(device_grant_store.get_by_user_code, user_code)
+            if user_code
+            else None
+        )
         if grant is not None:
-            device_grant_store.deny(grant.id)
+            await to_thread_joined(device_grant_store.deny, grant.id)
         return HTMLResponse(_consent_html(denied=True), status_code=200)
 
     # ── Token + revocation endpoints ──────────────────────────────
