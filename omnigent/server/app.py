@@ -2733,8 +2733,9 @@ def create_app(
         whenever Factory exists, even if Factory reads off when the app is built. For a
         deployment that turns Factory on per request, where nothing is known at build
         time; each call is still refused unless Factory is on for its project's owner.
-    :param websocket_limits: Per-connection inbound frame limits for WebSocket
-        endpoints (see :mod:`omnigent.server.traffic_limits`). A static value or a
+    :param websocket_limits: Inbound frame limits per connection, and connection
+        limits per user, for WebSocket endpoints (see
+        :mod:`omnigent.server.traffic_limits`). A static value or a
         zero-arg callable read once per new connection; ``None`` reads
         ``traffic_limits.websocket`` from the server config, which is empty
         (nothing limited) unless configured.
