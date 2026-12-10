@@ -27,6 +27,7 @@ import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import {
   agentTooltipNames,
+  cardActivity,
   CardStatusProvider,
   TicketCardStatusLine,
   useCardStatus,
@@ -3556,57 +3557,86 @@ describe("Factory ticket board levels", () => {
     expect(await within(reopened).findByText("It loops after sign-in.")).toBeInTheDocument();
   });
 
-  it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
-    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
-    const pullRequest = "https://github.com/example/repo/pull/7";
-    const recorded = serve({
-      owned: false,
-      level: LEVEL_READ,
-      override: (_method, path) => {
-        if (path === `${ticketPath}/pull-requests`)
-          return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
-        if (path === `${ticketPath}/pull-requests/status`) {
-          const checks = { failing: 0, pending: 0, total: 0, partial: false };
-          const closed = { url: pullRequest, state: "CLOSED", is_draft: false, checks };
-          return [200, { object: "list", data: [{ ...closed, merge_state_status: null }] }];
-        }
-        return undefined;
-      },
-    });
-    renderHome(true);
-    expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
-      "Unread",
-    );
-    const panel = await openTicketCard();
-    expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
-    // A Viewer sees the ticket's pull requests and their live state too.
-    const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
-    expect(await within(pullRequests).findByTestId("pr-status-pills")).toHaveTextContent(
-      /^Closed$/,
-    );
-    expect(within(panel).getByText("It loops after sign-in.")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /New ticket/ })).toBeNull();
-    expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
-    expect(within(panel).queryByRole("combobox", { name: "Stage" })).toBeNull();
-    expect(within(panel).queryByRole("button", { name: "Edit description" })).toBeNull();
-    await waitFor(() =>
-      expect(recorded).toContainEqual({
-        method: "POST",
-        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
-        body: { position: 1 },
-      }),
-    );
-    expect(recorded.filter((request) => request.method !== "GET").map((r) => r.path)).toEqual([
-      `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
-    ]);
-    // Reading it clears its card's unread dot.
-    const lane = screen.getByRole("region", { name: "Open" });
-    await waitFor(() =>
-      expect(
-        within(lane).getByRole("link", { name: /Fix the login redirect/ }),
-      ).not.toHaveTextContent("Unread"),
-    );
-  });
+  // An unread ticket with no comments yet still shows its unread mark on the comment slot.
+  it.each([1, 0])(
+    "shows a Viewer the board and the ticket read-only, and marks what they read (%i comments)",
+    async (comments) => {
+      const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      const pullRequest = "https://github.com/example/repo/pull/7";
+      const recorded = serve({
+        owned: false,
+        level: LEVEL_READ,
+        override: (method, path, _body, url) => {
+          if (
+            method === "GET" &&
+            path === `/v1/projects/${PROJECT_ID}/tickets` &&
+            url.searchParams.get("stage_id") === "open"
+          )
+            return [200, { object: "list", data: [ticket({ comment_count: comments })] }];
+          if (path === ticketPath) return [200, ticket({ comment_count: comments })];
+          if (path === `${ticketPath}/pull-requests`)
+            return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
+          if (path === `${ticketPath}/pull-requests/status`) {
+            const checks = { failing: 0, pending: 0, total: 0, partial: false };
+            const closed = { url: pullRequest, state: "CLOSED", is_draft: false, checks };
+            return [200, { object: "list", data: [{ ...closed, merge_state_status: null }] }];
+          }
+          return undefined;
+        },
+      });
+      renderHome(true);
+      const unreadCard = await screen.findByRole("link", { name: /Fix the login redirect/ });
+      expect(unreadCard).toHaveTextContent("Unread");
+      // New activity shows on the comment count, in the highlight color with a dot.
+      expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveAttribute(
+        "data-unread",
+      );
+      expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveClass(
+        "text-brand-accent",
+      );
+      if (comments === 0)
+        expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveTextContent(
+          /^Unread$/,
+        );
+      const panel = await openTicketCard();
+      expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
+      // A Viewer sees the ticket's pull requests and their live state too.
+      const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
+      expect(await within(pullRequests).findByTestId("pr-status-pills")).toHaveTextContent(
+        /^Closed$/,
+      );
+      expect(within(panel).getByText("It loops after sign-in.")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /New ticket/ })).toBeNull();
+      expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
+      expect(within(panel).queryByRole("combobox", { name: "Stage" })).toBeNull();
+      expect(within(panel).queryByRole("button", { name: "Edit description" })).toBeNull();
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "POST",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+          body: { position: 1 },
+        }),
+      );
+      expect(recorded.filter((request) => request.method !== "GET").map((r) => r.path)).toEqual([
+        `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+      ]);
+      // Reading it clears its card's unread dot.
+      const lane = screen.getByRole("region", { name: "Open" });
+      await waitFor(() =>
+        expect(
+          within(lane).getByRole("link", { name: /Fix the login redirect/ }),
+        ).not.toHaveTextContent("Unread"),
+      );
+      const readCard = within(lane).getByRole("link", { name: /Fix the login redirect/ });
+      if (comments === 0) {
+        expect(within(readCard).queryByTestId("factory-card-comments")).toBeNull();
+        return;
+      }
+      const readComments = within(readCard).getByTestId("factory-card-comments");
+      expect(readComments).not.toHaveAttribute("data-unread");
+      expect(readComments).not.toHaveClass("text-brand-accent");
+    },
+  );
 
   it("shows a pull request an agent links while the ticket is open", async () => {
     let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
@@ -6945,8 +6975,8 @@ describe("Factory board retained state", () => {
     const card_status = {
       observed_at: Math.floor(Date.now() / 1000),
       wait: null,
-      agents: [agent],
-      agents_total: 1,
+      agents: [agent, { ...agent, session_id: "working", name: "Reviewer", state: "running" }],
+      agents_total: 2,
       agents_total_capped: false,
     };
     serve({
@@ -7012,7 +7042,16 @@ describe("Factory board retained state", () => {
       .getAllByTestId("factory-avatar")
       .find((avatar) => avatar.textContent === "LP")!;
     await staysOffCard(owner, "Owner: Lee Park", card);
-    await staysOffCard(within(card).getByTestId("factory-card-agents"), "1 agentBuilder", card);
+    await staysOffCard(
+      within(card).getByTestId("factory-card-agents"),
+      "2 agentsBuilderReviewer",
+      card,
+    );
+    await staysOffCard(
+      within(card).getByTestId("factory-card-activity"),
+      "Reviewer · working",
+      card,
+    );
     await staysOffCard(
       within(mine).getByTestId("factory-card-needs-you"),
       "Needs your input",
@@ -9160,12 +9199,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
       ] as const;
     }),
     ["Malformed", { ...status, wait: wait("unknown") }, "Waiting"],
-    [
-      "Old update",
-      { ...status, agents: [{ ...agent, last_update: serverEpoch - 1900 }] },
-      "Possibly stalled",
-    ],
-    ["Running", status, "Linked session running"],
+    ["Old update", { ...status, agents: [{ ...agent, last_update: serverEpoch - 1900 }] }, null],
+    ["Running", status, null],
     [
       "Hidden",
       {
@@ -9174,7 +9209,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
         agents_total: 500,
         agents_total_capped: true,
       },
-      "Session activity unknown",
+      null,
     ],
     [
       "Idle",
@@ -9273,9 +9308,30 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   expect(card("Other person").queryByTestId("factory-card-needs-you")).toBeNull();
   expect(card("Unrouted").getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
   expect(card("Unrouted").queryByTestId("factory-card-needs-you")).toBeNull();
+  // Session activity is the corner mark, which says in its name what its tooltip says.
+  const activity = (title: string) => card(title).queryByTestId("factory-card-activity");
+  expect(activity("Running")).toHaveAttribute("data-activity", "running");
+  expect(activity("Running")).toHaveAccessibleName(/^Builder · working, Last update /);
+  expect(activity("Old update")).toHaveAttribute("data-activity", "stalled");
+  expect(activity("Old update")).toHaveAccessibleName(
+    /^Builder · possibly stalled, No recorded session update for \d+ min$/,
+  );
+  expect(activity("Hidden")).toHaveAccessibleName("Session activity unknown");
+  expect(activity("Idle")).toBeNull();
+  expect(activity("Older server")).toBeNull();
+  expect(board.queryByText(/Linked session running|Possibly stalled/)).toBeNull();
   expect(card("Hidden").getByText("500+ agents")).toBeVisible();
   expect(card("Hidden").queryByText("Builder")).toBeNull();
-  expect(card("Running").getByText(/Last recorded session update:/)).toBeInTheDocument();
+  // Only the corner mark reads a working session; the agents' text keeps the rest.
+  expect(card("Running").queryByText(/Builder: running/)).toBeNull();
+  // The hand outranks the activity mark, so the agents' text reads the working session instead.
+  expect(activity("Question")).toBeNull();
+  expect(
+    card("Question").getByText(/Builder: running\. Last recorded session update:/),
+  ).toBeInTheDocument();
+  expect(
+    card("Idle").getByText(/Builder: idle\. Last recorded session update:/),
+  ).toBeInTheDocument();
   expect(card("Older server").queryByTestId("factory-card-status")).toBeNull();
   const lists = () =>
     recorded.filter(({ path }) => path.split("?")[0] === `/v1/projects/${PROJECT_ID}/tickets`)
@@ -9339,9 +9395,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   expect(lists()).toBe(beforeCovered);
   fireEvent.click(projectViews.getByRole("link", { name: "Board" }));
   await waitFor(() => expect(lists()).toBeGreaterThan(beforeCovered));
-  expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
-    "Linked session running",
-  );
+  expect(activity("Running")).toHaveAttribute("data-activity", "running");
   fireEvent.click(screen.getByRole("tab", { name: "Files" }));
   await screen.findByRole("tabpanel", { name: "Files" });
   expect(board.getByText("Running", { exact: true })).toBeVisible();
@@ -9358,19 +9412,13 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   for (const [path, count] of Object.entries(beforeFiles)) {
     expect(perList()[path]).toBeGreaterThan(count);
   }
-  expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
-    "Linked session running",
-  );
+  expect(activity("Running")).toHaveAttribute("data-activity", "running");
   unavailable = true;
   await act(async () => {
     vi.advanceTimersByTime(61_000);
   });
-  expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
-    "Session activity unknown",
-  );
-  expect(card("Old update").getByTestId("factory-card-status-text")).toHaveTextContent(
-    "Session activity unknown",
-  );
+  expect(activity("Running")).toHaveAccessibleName("Session activity unknown");
+  expect(activity("Old update")).toHaveAccessibleName("Session activity unknown");
   expect(card("Question").getByRole("img", { name: "Needs your input" })).toBeInTheDocument();
   for (const direction of ["ahead", "behind"]) {
     expect
@@ -9613,6 +9661,58 @@ it.each([
 function named(session_id: string, name: string | null, redacted?: boolean) {
   return { session_id, involvement: null, name, identity_id: null, redacted };
 }
+
+// The corner mark lists each working session; quiet runs and stale facts say so instead.
+it.each([
+  ["working", [["a", "Builder", "running", 60]], false, "running", ["Builder · working"]],
+  [
+    "working and quiet",
+    [
+      ["a", "Builder", "running", 60],
+      ["b", "Reviewer", "running", 1900],
+    ],
+    false,
+    "running",
+    ["Builder · working", "Reviewer · possibly stalled"],
+  ],
+  [
+    "quiet",
+    [["b", "Reviewer", "running", 1900]],
+    false,
+    "stalled",
+    ["Reviewer · possibly stalled"],
+  ],
+  ["stale", [["a", "Builder", "running", 60]], true, "unknown", ["Session activity unknown"]],
+  [
+    "waiting for approval",
+    [["a", "Builder", "waiting for approval", 60]],
+    false,
+    "unknown",
+    ["Session activity unknown"],
+  ],
+  ["idle", [["a", "Builder", "idle", 60]], false, null, []],
+] as const)("marks card activity when %s", (_case, rows, stale, kind, titles) => {
+  const observed = 2_000_000_000;
+  const status = {
+    observed_at: observed,
+    receivedAt: 1_000,
+    wait: null,
+    agents: rows.map(([session_id, name, state, age]) => ({
+      session_id,
+      name,
+      identity_id: null,
+      state,
+      last_update: observed - age,
+      raised_ask: false,
+      can_respond: false,
+    })),
+    agents_total: rows.length,
+    agents_total_capped: false,
+  };
+  const activity = cardActivity(status, stale ? 1_000 + 61_000 : 1_000);
+  expect(activity?.kind ?? null).toBe(kind);
+  expect(activity?.lines.map((line) => line.title) ?? []).toEqual(titles);
+});
 
 describe("Rules contents", () => {
   const rows = [
