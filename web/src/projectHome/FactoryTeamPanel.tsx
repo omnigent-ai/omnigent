@@ -7,10 +7,11 @@ import { ChevronRightIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
-import { Link } from "@/lib/routing";
+import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
+import { projectLeadPanelSearch } from "./projectHomeNavigation";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -113,6 +114,8 @@ function TeamMemberRow({
   identity: ProjectIdentity;
   onOpenInTeam: () => void;
 }) {
+  const [search] = useSearchParams();
+  const navigate = useNavigate();
   const sessionId = identity.active_session_id;
   const name = (
     <>
@@ -134,7 +137,24 @@ function TeamMemberRow({
     );
   }
   return (
-    <Link to={`/c/${encodeURIComponent(sessionId)}`} className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}>
+    <Link
+      to={`/c/${encodeURIComponent(sessionId)}`}
+      className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}
+      onClick={(event) => {
+        if (
+          !identity.is_lead ||
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey ||
+          event.altKey
+        )
+          return;
+        event.preventDefault();
+        void navigate({ search: `?${projectLeadPanelSearch(search, sessionId)}` });
+      }}
+    >
       {name}
       <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
     </Link>
