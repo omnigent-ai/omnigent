@@ -371,7 +371,7 @@ export function FactoryRulesOverview({
             </>
           )}
           <p className="text-muted-foreground">
-            Full role instructions stay in Team. Only the owner can change reviewers.
+            Full role instructions stay in Team. Owners and Managers can change reviewers.
           </p>
           {!manage && (
             <Button variant="outline" size="sm" onClick={onTeam}>

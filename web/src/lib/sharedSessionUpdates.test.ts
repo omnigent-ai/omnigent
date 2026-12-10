@@ -1,6 +1,8 @@
+// Guards shared-tab watch acknowledgement and discovery through browser transport boundaries.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionListWireItem } from "./sessionListCache";
 import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
+import { SessionUpdatesSocket } from "./sessionUpdatesSocket";
 import {
   frameForTab,
   ticketWatchesKey,
@@ -81,12 +83,28 @@ class FakeChannelHub {
     return channel;
   }
 
+  /** While set, tabs' requests to join wait here, as they do while the leader's tab is busy. */
+  heldWatches: (() => void)[] | null = null;
+
   post(sender: FakeChannel, message: unknown): void {
-    for (const channel of this.channels) {
-      if (channel !== sender && channel.name === sender.name) {
-        channel.onmessage?.({ data: structuredClone(message) });
+    const send = () => {
+      for (const channel of this.channels) {
+        if (channel !== sender && channel.name === sender.name) {
+          channel.onmessage?.({ data: structuredClone(message) });
+        }
       }
+    };
+    if (this.heldWatches !== null && (message as { type?: string }).type === "watch") {
+      this.heldWatches.push(send);
+      return;
     }
+    send();
+  }
+
+  releaseWatches(): void {
+    const held = this.heldWatches ?? [];
+    this.heldWatches = null;
+    for (const send of held) send();
   }
 
   close(channel: FakeChannel): void {
@@ -277,6 +295,84 @@ describe("SharedSessionUpdates", () => {
     expect(first.transport.watched.toSorted()).toEqual(["a", "b", "c"]);
   });
 
+  // Real watch acknowledgements must clear coverage even when no readable row remains for a tab.
+  it.each(["leader", "follower"])(
+    "delivers an authoritative empty snapshot to the %s through the socket",
+    async (target) => {
+      const wires: BrowserSocket[] = [];
+      class BrowserSocket {
+        static OPEN = 1;
+        readyState = 0;
+        onopen: (() => void) | null = null;
+        onclose: (() => void) | null = null;
+        onmessage: ((event: MessageEvent) => void) | null = null;
+        constructor() {
+          wires.push(this);
+        }
+        send() {}
+        open() {
+          this.readyState = BrowserSocket.OPEN;
+          this.onopen?.();
+        }
+        close() {
+          this.readyState = 3;
+          this.onclose?.();
+        }
+        emit(frame: SessionUpdatesFrame) {
+          this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+        }
+      }
+      vi.stubGlobal("WebSocket", BrowserSocket);
+      const environment = (tabId: string): SharedUpdatesEnvironment => ({
+        locks: locks as unknown as SharedUpdatesEnvironment["locks"],
+        openChannel: (name) => hub.open(name),
+        scope: "empty-coverage",
+        tabId,
+      });
+      const first = new SharedSessionUpdates(new SessionUpdatesSocket(), () =>
+        environment("leader"),
+      );
+      const second = new SharedSessionUpdates(new SessionUpdatesSocket(), () =>
+        environment("follower"),
+      );
+      const received: SessionUpdatesFrame[] = [];
+      const announcements: string[][] = [];
+      const watched = target === "leader" ? first : second;
+      watched.subscribe((frame, discovered = []) => {
+        received.push(frame);
+        announcements.push([...discovered]);
+      });
+      try {
+        const firstIds = target === "leader" ? ["card-session"] : ["other"];
+        first.setWatched(firstIds);
+        first.start();
+        await settle();
+        const wire = wires[0];
+        wire.open();
+        second.setWatched(target === "leader" ? ["other"] : ["card-session"]);
+        second.start();
+        await settle();
+        wire.emit({ type: "snapshot", items: firstIds.map(row) });
+        if (target === "follower") expect(received).toEqual([]);
+        wire.emit({ type: "snapshot", items: [row("card-session"), row("other")] });
+        expect(received.at(-1)).toEqual({ type: "snapshot", items: [row("card-session")] });
+        received.length = 0;
+        (target === "leader" ? second : first).setWatched(["other", "new-other"]);
+        wire.emit({ type: "snapshot", items: [row("other"), row("new-other")] });
+        expect(received.at(-1)).toEqual({ type: "snapshot", items: [] });
+        watched.setWatched([]);
+        wire.emit({ type: "snapshot", items: [row("other"), row("new-other")] });
+        wire.emit({ type: "changed", items: [row("card-session")] });
+        expect(received.at(-1)).toEqual({ type: "changed", items: [row("card-session")] });
+        expect(announcements.at(-1)).toEqual(["card-session"]);
+      } finally {
+        first.stop();
+        second.stop();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("avoids unchanged follower snapshots but re-acknowledges fresh ticket subscribers", async () => {
     const first = openTab(["a", "b"]);
     await settle();
@@ -343,7 +439,7 @@ describe("SharedSessionUpdates", () => {
     expect(second.transport.running).toBe(false);
     expect(second.updates.isConnected()).toBe(true);
     expect(second.frames).toContainEqual({ type: "ticket_subscriptions_reset" });
-    expect(second.frames.some((frame) => frame.type === "snapshot")).toBe(false);
+    expect(second.frames).toContainEqual({ type: "snapshot", items: [] });
     second.frames.length = 0;
     first.transport.push({ type: "heartbeat" });
     expect(second.frames).toEqual([{ type: "heartbeat" }]);
@@ -368,7 +464,10 @@ describe("SharedSessionUpdates", () => {
     second.frames.length = 0;
     first.transport.push({ type: "snapshot", items: [row("leader")] });
     expect(second.transport.running).toBe(false);
-    expect(second.frames).toEqual([{ type: "ticket_subscriptions_reset" }]);
+    expect(second.frames).toEqual([
+      { type: "ticket_subscriptions_reset" },
+      { type: "snapshot", items: [] },
+    ]);
     // A combined server watch sends its ticket acknowledgements after its snapshot.
     first.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
     expect(second.frames.at(-1)).toEqual({ type: "ticket_activity", ...ticket, position: 4 });
@@ -516,6 +615,41 @@ describe("SharedSessionUpdates", () => {
 
     expect(ids(first.frames.at(-1))).toEqual(["new"]);
     expect(ids(second.frames.at(-1))).toEqual(["new"]);
+  });
+
+  it("delivers an announcement to a tab that has asked to join and not yet been taken in", async () => {
+    // The leader shows the joining tab's row itself, so its socket carries frames about it.
+    const first = openTab(["a", "b"]);
+    await settle();
+    first.transport.setConnected(true);
+    // The tab has asked to join; its request has not reached the leader yet.
+    hub.heldWatches = [];
+    const second = openTab(["b"]);
+    await settle();
+    const watchesBefore = first.transport.watches.length;
+    first.transport.push({ type: "snapshot", items: [row("a"), row("b")] });
+    first.transport.push({ type: "changed", items: [row("a")] });
+    first.transport.push({ type: "changed", items: [row("b")] });
+    first.transport.push({ type: "removed", ids: ["b"] });
+    first.transport.push({ type: "changed", items: [row("new")] });
+    // Not about any row: every tab gets it, as each would on its own socket.
+    first.transport.push({ type: "hosts_changed" });
+
+    // Rows reach a tab only once the leader has taken it in, its own included.
+    expect(second.frames.map((frame) => [frame.type, ...ids(frame)])).toEqual([
+      ["changed", "new"],
+      ["hosts_changed"],
+    ]);
+
+    // It asked once. Asking again on each frame would make the leader restate every tab's rows.
+    expect(hub.heldWatches).toHaveLength(1);
+    hub.releaseWatches();
+    await settle();
+    // Joining makes the leader restate the tab's rows once.
+    expect(first.transport.watches.length).toBe(watchesBefore + 1);
+    expect(second.transport.running).toBe(false);
+    first.transport.push({ type: "changed", items: [row("b")] });
+    expect(ids(second.frames.at(-1))).toEqual(["b"]);
   });
 
   it("mirrors the shared socket's connection state in a tab without one", async () => {

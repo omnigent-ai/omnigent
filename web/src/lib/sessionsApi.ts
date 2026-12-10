@@ -16,6 +16,7 @@ import type { SideChatModelSettings } from "./sideChat";
 import type { MessageContentBlock } from "./blocks";
 import type { McpServerStartup } from "./events";
 import { authenticatedFetch } from "./identity";
+import { ApiError, apiErrorFromResponse } from "./apiError";
 import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "./sessionHost";
 import { backgroundSessionTitlesRequestHeaders } from "./backgroundSessionTitlesPreferences";
@@ -453,98 +454,7 @@ async function readJsonOrThrow<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
-/**
- * An HTTP error from an AP route, carrying the server's machine-readable
- * `code` so callers can branch on the failure kind (e.g. show a friendly
- * message for ``runner_unavailable``) instead of string-matching the
- * status line.
- *
- * The server's :class:`OmnigentError` serializes as
- * ``{"error": {"code": "...", "message": "..."}}`` (see the FastAPI
- * exception handler in ``server/app.py``); `code` is `null` when the
- * body wasn't in that shape.
- */
-export class ApiError extends Error {
-  readonly status: number;
-  readonly code: string | null;
-  /** The response's `Retry-After`, in milliseconds, when it sent one. */
-  readonly retryAfterMs: number | null;
-  constructor(
-    message: string,
-    status: number,
-    code: string | null,
-    retryAfterMs: number | null = null,
-  ) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = code;
-    this.retryAfterMs = retryAfterMs;
-  }
-}
-
-const IMF_FIXDATE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
-
-/**
- * Parse a `Retry-After` header, either delta-seconds or an HTTP date.
- *
- * @param value - The header value, or `null` when absent.
- * @param now - Clock for the HTTP-date form.
- * @returns Milliseconds to wait, or `null` when absent or malformed.
- */
-export function parseRetryAfterMs(value: string | null, now: number = Date.now()): number | null {
-  if (value === null) return null;
-  const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1_000;
-  // Only IMF-fixdate, the form RFC 9110 requires senders to use. Date.parse
-  // accepts far more ("-1", "Mon 1", "January 1, 2027"), and a misread hint
-  // would skip or stretch the backoff; anything else falls back to it.
-  if (!IMF_FIXDATE.test(trimmed)) return null;
-  const date = Date.parse(trimmed);
-  return Number.isNaN(date) ? null : Math.max(0, date - now);
-}
-
-/**
- * Build an {@link ApiError} from a non-OK response, preferring the
- * server's `error.message` / `error.code` over the bare status line.
- * Falls back to ``"<status> <statusText>"`` when the body is missing or
- * not the AP error shape.
- *
- * Routes that raise FastAPI's `HTTPException` directly (the upload route's
- * 415/413, the 501 "not configured" guards) serialize as `{"detail": "…"}`
- * instead, so that shape is read too — otherwise those failures reach the
- * user as a bare status line ("415 ", with statusText empty over HTTP/2)
- * rather than the reason the server actually gave.
- *
- * Databricks-backed stores propagate rejections as a top-level
- * `{"error_code": "…", "message": "…"}` envelope (e.g. a title the
- * workspace storage refuses), so that shape is read as well.
- */
-export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
-  let message = `${res.status} ${res.statusText}`.trim();
-  let code: string | null = null;
-  try {
-    const body = (await res.json()) as {
-      error?: { code?: string; message?: string };
-      detail?: unknown;
-      message?: unknown;
-      error_code?: unknown;
-    };
-    // FastAPI's validation errors put a list in `detail`; only a plain
-    // string is a message meant for the user.
-    if (body.error?.message) message = body.error.message;
-    else if (typeof body.detail === "string" && body.detail) message = body.detail;
-    else if (typeof body.message === "string" && body.message) message = body.message;
-    if (body.error?.code) code = body.error.code;
-    else if (typeof body.error_code === "string" && body.error_code) code = body.error_code;
-  } catch {
-    // Non-JSON / empty body — keep the status-line fallback.
-  }
-  // `headers` is optional on hand-built Response stand-ins.
-  const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, retryAfterMs);
-}
+export { ApiError, apiErrorFromResponse, parseRetryAfterMs } from "./apiError";
 
 function postEventResponseFromWire(wire: {
   queued: boolean;

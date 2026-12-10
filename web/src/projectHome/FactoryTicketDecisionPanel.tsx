@@ -1,8 +1,9 @@
 // The ticket's open ask. For someone it waits on: the question, who asked and when,
-// and the choices it lists as one-click answers. For anyone else: one quiet line.
+// and the choices it lists as one-click answers. Other responders stay explicitly named.
 // An answer is an ordinary comment; the server decides whether it answers the ask.
 
 import { useState } from "react";
+import { HandIcon } from "lucide-react";
 import type { UseMutationResult } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { writeErrorMessage, type IdentityPage, type TicketAsk } from "@/lib/factoryApi";
@@ -12,11 +13,11 @@ import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { rolesBySession } from "./FactoryTicketRoles";
 import {
   askAudience,
+  askAttentionText,
   askRecommendation,
   decisionComment,
   decisionOptions,
   questionStem,
-  waitingOnText,
 } from "./factoryTicketDecision";
 import { personLabel } from "./factoryTicketLabels";
 
@@ -59,20 +60,21 @@ export function FactoryTicketDecision({
   const audience = askAudience(ask, viewerId);
   const question = (ask.question ?? "").trim();
   const isQuestion = ask.reason === QUESTION_REASON;
+  const title = askAttentionText(ask, viewerId);
   if (audience.kind !== "you") {
-    let suffix = "";
-    if (question) suffix = `: ${question}`;
-    else if (!isQuestion) suffix = ` for ${ask.reason}`;
     return (
-      <p
-        role="note"
-        aria-label="Waiting on"
+      <section
+        aria-label={title}
         data-testid="factory-ticket-waiting"
-        className="rounded-md bg-muted/60 px-3 py-2 text-sm whitespace-pre-wrap text-muted-foreground"
+        className="flex flex-col gap-3 rounded-lg border border-border bg-muted/40 p-3"
       >
-        {waitingOnText(audience)}
-        {suffix}
-      </p>
+        <p className="flex items-start gap-2 text-sm font-semibold">
+          <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
+          {title}
+        </p>
+        {question && <p className="text-sm whitespace-pre-wrap">{question}</p>}
+        {!isQuestion && <p className="text-sm">Required sign-off: {ask.reason}</p>}
+      </section>
     );
   }
   const asker = askerName(ask, identities, viewerId);
@@ -82,28 +84,30 @@ export function FactoryTicketDecision({
   const options = isQuestion && canAnswer ? decisionOptions(question) : [];
   const recommendation = askRecommendation(question, options);
   const stem = questionStem(question, recommendation?.line ?? null, options.length > 0);
-  const title = isQuestion ? "Question for you" : "Decision needed";
   return (
     <section
       aria-label={title}
       data-testid="factory-ticket-decision"
-      className="flex flex-col gap-2.5 rounded-lg border border-brand-accent/30 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10"
+      className="flex flex-col gap-3 rounded-lg border border-brand-accent/50 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10"
     >
-      <p className="text-xs">
-        <span className="font-medium text-brand-accent">{title}</span>
-        <span className="text-muted-foreground">
-          {asker && ` · from ${asker}`}
-          {forWhom && requestedBy !== ask.raised_by_user_id && `, for ${forWhom}`}
-          {typeof ask.raised_at === "number" && (
-            <>
-              {" · "}
-              <SessionUpdatedLabel updatedAt={ask.raised_at} />
-            </>
-          )}
-        </span>
+      <p className="flex items-start gap-2 text-sm font-semibold text-brand-accent">
+        <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
+        {title}
+      </p>
+      <p className="text-xs text-muted-foreground">
+        {asker && `From ${asker}`}
+        {forWhom && requestedBy !== ask.raised_by_user_id && `, for ${forWhom}`}
+        {typeof ask.raised_at === "number" && (
+          <>
+            {" · "}
+            <SessionUpdatedLabel updatedAt={ask.raised_at} />
+          </>
+        )}
       </p>
       {stem ? (
-        <TicketMarkdown className="font-medium">{stem}</TicketMarkdown>
+        <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
+          {stem}
+        </TicketMarkdown>
       ) : (
         <p className="text-sm font-medium">This ticket needs your response.</p>
       )}
@@ -113,7 +117,7 @@ export function FactoryTicketDecision({
         </p>
       )}
       {!isQuestion && (
-        <p className="text-sm text-muted-foreground">It waits on the {ask.reason} sign-off.</p>
+        <p className="text-sm text-muted-foreground">Required sign-off: {ask.reason}</p>
       )}
       {!canAnswer && (
         <p className="text-sm text-muted-foreground">

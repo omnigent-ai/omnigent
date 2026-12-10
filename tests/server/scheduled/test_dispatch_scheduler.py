@@ -2929,8 +2929,9 @@ _DISPATCH_READS = (
 )
 
 
+@pytest.mark.parametrize("check", ["returns_false", "raises"])
 async def test_paused_dispatch_reads_nothing_and_resumes_without_catching_up(
-    store, monkeypatch
+    store, monkeypatch, caplog, check
 ) -> None:
     task = _task(store)
     clock = FakeClock(task.next_run_at + 7200)
@@ -2941,20 +2942,33 @@ async def test_paused_dispatch_reads_nothing_and_resumes_without_catching_up(
         fired.append(lease.run)
         await lease.finish("running")
 
+    def dispatch_enabled() -> bool:
+        if not enabled and check == "raises":
+            # A flag lookup that fails counts as off.
+            raise RuntimeError("flag service unavailable")
+        return enabled
+
     scheduler = PersistentTaskScheduler(
         store,
         fire,
         AsyncMock(),
-        dispatch_enabled=lambda: enabled,
+        dispatch_enabled=dispatch_enabled,
         now=clock.now,
         poll_seconds=3600,
     )
     await scheduler.start()
     try:
-        with monkeypatch.context() as paused:
+        with (
+            monkeypatch.context() as paused,
+            caplog.at_level(logging.ERROR, logger=_SCHEDULER_LOGGER),
+        ):
             for name in _DISPATCH_READS:
                 paused.setattr(store, name, Mock(side_effect=AssertionError(name)))
             await scheduler.poll_once()
+        failures = _events(caplog, "scheduled_task_operation_failed")
+        assert [event["operation"] for event in failures] == (
+            ["dispatch_check"] if check == "raises" else []
+        )
         # Run now records the request but leaves it for a later poll.
         requested = await scheduler.run_now(task)
         assert requested.status == "scheduled"
@@ -2973,29 +2987,6 @@ async def test_paused_dispatch_reads_nothing_and_resumes_without_catching_up(
     assert [run.scheduled_at for run in scheduled] == [task.next_run_at]
     assert [run.id for run in fired if run.trigger_key.startswith("manual:")] == [requested.id]
     assert store.get(task.id).next_run_at > clock.now()
-
-
-async def test_failing_dispatch_check_keeps_dispatching(store, caplog) -> None:
-    task = _task(store)
-    clock = FakeClock(task.next_run_at + 60)
-    fired = []
-
-    async def fire(snapshot, lease):
-        fired.append(snapshot.id)
-        await lease.finish("running")
-
-    def broken_check() -> bool:
-        raise RuntimeError("flag service unavailable")
-
-    scheduler = PersistentTaskScheduler(
-        store, fire, AsyncMock(), dispatch_enabled=broken_check, now=clock.now
-    )
-    with caplog.at_level(logging.ERROR, logger=_SCHEDULER_LOGGER):
-        await scheduler.poll_once()
-        await _drain(scheduler)
-
-    assert fired == [task.id]
-    assert "Could not check whether dispatch is enabled" in caplog.text
 
 
 async def test_live_poll_interval_overrides_poll_seconds(store, monkeypatch) -> None:

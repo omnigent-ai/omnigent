@@ -34,6 +34,7 @@ from omnigent.session_import.local import (
     load_qwen_session,
 )
 from omnigent.session_import.models import LocalSessionImport, SessionImportNotFoundError
+from tests._helpers.claude_compaction import claude_record, retained_compaction_transcript
 from tests._helpers.codex_rollout import (
     CodexRollout,
     CodexThreadRow,
@@ -856,6 +857,7 @@ def test_load_claude_session_keeps_full_history_below_size_threshold(tmp_path: P
     _write_claude_transcript_with_compaction(tmp_path, session_id)
 
     imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is False
 
     # Pre-compaction turn, the summary, and the post-compaction turn all present.
     texts = [
@@ -872,6 +874,7 @@ def test_load_claude_session_keeps_full_history_below_size_threshold(tmp_path: P
 def test_load_claude_session_trims_to_last_compaction_when_large(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A transcript past the size threshold imports only from the last compaction summary."""
     session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
@@ -879,7 +882,12 @@ def test_load_claude_session_trims_to_last_compaction_when_large(
     # Force the large-file path without writing multiple megabytes.
     monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
 
-    imported = load_claude_session(session_id, claude_home=tmp_path)
+    with caplog.at_level("WARNING", logger=local_import.__name__):
+        imported = load_claude_session(session_id, claude_home=tmp_path)
+
+    # A compaction that names no kept turns is not incomplete.
+    assert "metadata is incomplete" not in caplog.text
+    assert imported.trimmed is True
 
     texts = [
         block["text"]
@@ -906,6 +914,7 @@ def test_load_claude_session_large_without_compaction_imports_all(
     monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
 
     imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is False
 
     # No isCompactSummary boundary → trimming is a no-op, first message stays.
     assert imported.title == "inspect TODO.md"
@@ -951,6 +960,7 @@ def test_load_claude_session_trims_to_final_compaction_with_multiple(
     monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
 
     imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is True
 
     texts = [
         block["text"]
@@ -962,6 +972,139 @@ def test_load_claude_session_trims_to_final_compaction_with_multiple(
     assert "first summary" not in texts
     assert "second summary" in texts
     assert "after second" in texts
+
+
+def _retained_compaction_records(
+    session_id: str, *, segment_only: bool = False
+) -> list[dict[str, Any]]:
+    """The shared kept-turns compaction, plus one turn after it."""
+    return [
+        *retained_compaction_transcript(session_id=session_id, segment_only=segment_only),
+        claude_record("user", "next", "summary", "post-compaction request", session_id=session_id),
+    ]
+
+
+def _compact_metadata(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """The ``compactMetadata`` of the records' compaction boundary."""
+    return next(record for record in records if record.get("type") == "system")["compactMetadata"]
+
+
+def _write_claude_records(tmp_path: Path, session_id: str, records: list[dict[str, Any]]) -> Path:
+    """Write ``records`` as the session's transcript under a fake Claude home."""
+    transcript = tmp_path / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+    return transcript
+
+
+@pytest.mark.parametrize("segment_only", [False, True], ids=["messages", "segment"])
+@pytest.mark.parametrize("request_written_last", [False, True], ids=["as-written", "reordered"])
+def test_load_claude_session_trim_keeps_the_turns_the_compaction_kept(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    segment_only: bool,
+    request_written_last: bool,
+) -> None:
+    """A trimmed import keeps the turns Claude kept outside its summary, after the summary.
+
+    They follow the compaction's own order, as the live snapshot does, even when the
+    file has them in another order. The turn before them stays summarized.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id, segment_only=segment_only)
+    call = next(record for record in records if record["uuid"] == "call")
+    call["message"]["content"].insert(0, {"type": "text", "text": "reading the file"})
+    if request_written_last:
+        records.insert(3, records.pop(1))
+    _write_claude_records(tmp_path, session_id, records)
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is True
+
+    data = [item.data.model_dump(exclude_none=True) for item in imported.items]
+    assert [item.type for item in imported.items] == [
+        "message",
+        "message",
+        "message",
+        "function_call",
+        "function_call_output",
+        "message",
+    ]
+    assert data[0]["content"][0]["text"] == "summary of older context"
+    assert data[1]["content"][0]["text"] == "continue the retained request"
+    assert data[2]["content"][0]["text"] == "reading the file"
+    assert (data[3]["call_id"], data[4]["call_id"]) == ("call-1", "call-1")
+    assert data[4]["output"] == "retained tool result"
+    assert data[5]["content"][0]["text"] == "post-compaction request"
+    # The kept request is the first real user turn left, so it titles the import.
+    assert imported.title == "continue the retained request"
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("names-none", None),
+        ("message-missing", "Claude retained message is not available yet"),
+        ("segment-missing", "Incomplete Claude preserved segment"),
+    ],
+)
+def test_load_claude_session_trim_starts_at_the_summary_without_kept_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+    reason: str | None,
+) -> None:
+    """A boundary that names no kept turns, or names a missing one, trims from the summary on.
+
+    Naming none is the usual case and stays quiet; a missing record logs why.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id, segment_only=fault == "segment-missing")
+    metadata = _compact_metadata(records)
+    if fault == "names-none":
+        del metadata["preservedMessages"], metadata["preservedSegment"]
+    elif fault == "segment-missing":
+        metadata["preservedSegment"]["tailUuid"] = "missing"
+    else:
+        metadata["preservedMessages"]["uuids"].append("missing")
+    _write_claude_records(tmp_path, session_id, records)
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    with caplog.at_level("WARNING", logger=local_import.__name__):
+        imported = load_claude_session(session_id, claude_home=tmp_path)
+
+    texts = [item.data.model_dump()["content"][0]["text"] for item in imported.items]
+    assert imported.trimmed is True
+    assert texts == ["summary of older context", "post-compaction request"]
+    if reason is None:
+        assert "metadata is incomplete" not in caplog.text
+    else:
+        assert f"Claude compaction metadata is incomplete ({reason})" in caplog.text
+
+
+def test_claude_compaction_records_hold_turns_only_when_a_compaction_names_kept_ones(
+    tmp_path: Path,
+) -> None:
+    """Without kept-turn metadata, a trim reads only the compaction's own records."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id)
+    transcript = _write_claude_records(tmp_path, session_id, records)
+
+    assert set(local_import._claude_compaction_records(transcript)) == {
+        record["uuid"] for record in records
+    }
+
+    metadata = _compact_metadata(records)
+    del metadata["preservedMessages"], metadata["preservedSegment"]
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+
+    assert set(local_import._claude_compaction_records(transcript)) == {"boundary", "summary"}
 
 
 def test_load_claude_session_trims_at_real_two_mb_threshold(tmp_path: Path) -> None:
@@ -1000,6 +1143,7 @@ def test_load_claude_session_trims_at_real_two_mb_threshold(tmp_path: Path) -> N
     assert transcript.stat().st_size > 2 * 1024 * 1024
 
     imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is True
 
     texts = [
         block["text"]
@@ -1641,6 +1785,7 @@ def test_load_codex_session_trims_to_the_last_compaction_only_above_the_item_cap
     imported = load_codex_session(session_id, codex_home=tmp_path)
 
     assert _codex_item_texts(imported) == (post if trimmed else pre + post)
+    assert imported.trimmed is trimmed
     assert imported.items[0].type == ("compaction" if trimmed else "message")
     baseline = [["compaction summary baseline"]] if compacted else []
     assert _codex_compaction_baselines(imported) == baseline

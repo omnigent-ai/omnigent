@@ -18,6 +18,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.project_store.access import Grant, Page
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -482,6 +483,96 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
     url = f"https://github.com/example/{SECRET}/pull/1"
     await call("PATCH", human_path, outputs=[{"type": "pull_request", "url": url}])
     assert (await call("GET", human_path + "/pull-requests"))["data"] == [{"url": url.lower()}]
+
+
+async def test_activity_resolves_visible_person_mentions_without_changing_stored_comments(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = board.request
+    _share(db_uri, board.project, LEVEL_EDIT)
+    ticket = await call("POST", title="Mention presentation")
+    text = f"Thanks @Bob. Keep `@Alice`, @{BOB}, and @unknown as written."
+
+    posted = await call("POST", f"/{ticket['id']}/comments", text=text)
+    expected = [
+        {"form": "bob", "label": "Bob"},
+        {"form": BOB, "label": "Bob"},
+    ]
+    assert posted["comment"]["payload"]["person_mentions"] == expected
+
+    stored = board.factory.tickets.list_events(board.project, ticket["id"]).items[-1]
+    assert stored.payload == {"text": text, "audience": "human"}
+    activity = (await call("GET", f"/{ticket['id']}/events"))["data"][-1]
+    assert activity["payload"]["person_mentions"] == expected
+
+    project = board.factory.project(board.project)
+    assert project is not None
+    hidden = "charlie@example.test"
+    board.factory.grant_project(project, hidden, LEVEL_READ, actor=ALICE)
+    hidden_comment = await call("POST", f"/{ticket['id']}/comments", text="Ask @Charlie.")
+    assert hidden_comment["comment"]["payload"]["person_mentions"] == [
+        {"form": "charlie", "label": "Charlie"}
+    ]
+    reader_activity = await call("GET", f"/{ticket['id']}/events", user=AS_BOB)
+    assert "person_mentions" not in reader_activity["data"][-1]["payload"]
+
+    reader_ticket = await call("POST", user=AS_BOB, title="Reader-owned ticket")
+    reader_comment = await call(
+        "POST", f"/{reader_ticket['id']}/comments", user=AS_BOB, text="Ask @Alice."
+    )
+    assert "person_mentions" not in reader_comment["comment"]["payload"]
+
+    control_ticket = await call("POST", title="No mention")
+    control_path = f"/{control_ticket['id']}"
+    with recorded_statements(db_uri) as baseline:
+        await call("POST", control_path + "/comments", text="No person mentioned")
+        await call("GET", control_path + "/events")
+
+    code_ticket = await call("POST", title="Code mention")
+    code_path = f"/{code_ticket['id']}"
+    with recorded_statements(db_uri) as code_statements:
+        await call("POST", code_path + "/comments", text="~~~\n@Bob\n~~~ and ``@Bob``")
+        await call("GET", code_path + "/events")
+    assert sum("project_shares" in statement for statement in code_statements) == sum(
+        "project_shares" in statement for statement in baseline
+    )
+
+    provider = board.factory._access_provider
+
+    def incomplete_grants(_project: Any, *, after: str | None, limit: int) -> Page[Grant]:
+        start = int(after or 0)
+        return Page(
+            [
+                Grant(user_id=f"member{index:03d}@example.test", level=LEVEL_READ)
+                for index in range(start, start + limit)
+            ],
+            str(start + limit),
+        )
+
+    truncated_ticket = await call("POST", title="Large membership")
+    truncated_path = f"/{truncated_ticket['id']}"
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", incomplete_grants)
+        truncated_comment = await call(
+            "POST", truncated_path + "/comments", text="Ask @member000."
+        )
+        assert "person_mentions" not in truncated_comment["comment"]["payload"]
+        truncated_activity = (await call("GET", truncated_path + "/events"))["data"][-1]
+        assert truncated_activity["payload"] == {
+            "text": "Ask @member000.",
+            "audience": "human",
+        }
+
+    def fail_grants(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("lookup unavailable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", fail_grants)
+        fallback = await call("GET", f"/{ticket['id']}/events")
+        assert fallback["data"][-1]["payload"] == {
+            "text": "Ask @Charlie.",
+            "audience": "human",
+        }
 
 
 async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:

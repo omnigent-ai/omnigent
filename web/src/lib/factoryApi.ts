@@ -1024,6 +1024,21 @@ export function listTickets(
   );
 }
 
+/** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
+export function listProjectTickets(
+  projectId: string,
+  options: { stageId?: string; after?: string | null; limit: number },
+  signal?: AbortSignal,
+): Promise<Page<Ticket>> {
+  return ticketPage(
+    projectPath(
+      projectId,
+      `/tickets${query({ stage_id: options.stageId, after: options.after, limit: options.limit })}`,
+    ),
+    signal,
+  );
+}
+
 /** One page of tickets in a stage's lane. */
 const CELL_PAGE = 10;
 
@@ -1510,7 +1525,7 @@ export function setFactoryRouter(
   return send(projectPath(projectId, "/factory/router"), "PUT", { identity_id: identityId });
 }
 
-/** Only the owner chooses which role may review changes on their behalf. */
+/** A project owner or Manager chooses which role may review changes. */
 export function setFactoryReviewer(
   projectId: string,
   identityId: string | null,
@@ -1521,7 +1536,7 @@ export function setFactoryReviewer(
 /** The server permits at most five reviewers, with review-stage work sent to the first. */
 export const FACTORY_REVIEWERS_MAX = 5;
 
-/** Only the owner, in person, may choose the ordered reviewers; an empty list means owner only. */
+/** An owner or Manager, in person, may choose reviewers; an empty list means owner only. */
 export function setFactoryReviewers(
   projectId: string,
   identityIds: readonly string[],

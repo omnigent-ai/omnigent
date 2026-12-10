@@ -37,6 +37,10 @@ dependencies = [
     "openai>=1.0,<2.45",
     # >=14: the `e2b` extra's SDK (>=2.26) needs rich>=14 (was >=13,<14).
     "rich>=14,<16",
+    # The Chrome browser's "Copy from my Chrome" decrypts Chrome's cookies (AES)
+    # and encodes site names as Chrome does (UTS #46).
+    "cryptography>=42",
+    "idna>=3.7",
     "prompt_toolkit>=3.0,<4",
     "mcp>=1.0,<2",
     # Space collection schemas and action params (omnigent/spaces/); mcp already needs >=4.20.

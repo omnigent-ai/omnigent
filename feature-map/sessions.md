@@ -286,14 +286,16 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  For every automatic review project, the Board shows a separate **Agent review**
-  status. Before another surface loads role details (for example Team, Project
-  settings or an open ticket), it points to **Reviewer details in Team** without
-  adding a role read to Board opening; once loaded, it shows the configured
-  reviewers or **No reviewer set**. The Team tool shows the same status below its
-  members. When one is missing, Project settings offers
-  **Choose an existing role**; selecting one writes immediately and updates the
-  Board and Team through the existing reviewer setting.
+  For every automatic review project, Project settings shows **Reviewer setup**
+  with the configured reviewers or **No reviewer set**. When one is missing, it
+  offers **Choose an existing role**; selecting one writes immediately through
+  the existing reviewer setting.
+  While a review project has no reviewer, the owner, who alone sets reviewers,
+  sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
+  its **Team** item). For that, Board opening reads the project's roles, for the
+  owner only. The Team tool then starts with a **No reviewer set** notice whose
+  **Choose reviewer** opens the Team dialog on **Routing**, at the reviewer picker.
+  Both clear once a reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
   channels · Beta** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
@@ -762,8 +764,10 @@ the header menu), and each place is a separate entry point.
   the server still checks access to the selected project on every request.
   Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
   board controls row, or choose **New ticket**. The same row holds view navigation
-  and the **All tickets**, **Needs you**, **Needs input** and **Yours** filters;
-  **All tickets** clears the needs and Yours filters.
+  and, beside **Group**, the **Filter tickets** funnel. Its menu filters by
+  **Owner** (**Yours**) and **Ticket action** (**Needs you** or **Needs input**);
+  with nothing checked the board shows every ticket, and **Clear filters** unchecks
+  them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
@@ -912,7 +916,11 @@ the header menu), and each place is a separate entry point.
   Omnigent desktop app?**; **Open in app** opens it there and makes later links
   move on their own. Turn it on or off under Settings → General → Conversation
   links → **Open conversations in the desktop app**. Links to a file or to
-  Canvas stay in the browser.
+  Canvas stay in the browser. On a Databricks account's shared host, which
+  serves several workspaces, the address's `?o=<workspace id>` picks the
+  workspace: the app opens the conversation there if it is connected to that
+  workspace, and otherwise (or when the address names none) the conversation
+  stays in the browser.
 
 **Pop out a session (desktop layouts):** open a session's header ⋯ menu, or a
 sidebar row's menu or right-click menu, and choose **Open in new window**. A
@@ -1191,7 +1199,11 @@ session. Owner defaults to Me; Others shows shared projects and sessions, and se
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
-minutes old. With the flag off, the funnel sits on the Sessions header and
+minutes old. Its repo, PR number and branch link to their pages on the code host:
+the branch only as an open PR's head in the source repository its host names (a fork
+PR's fork), and a button beside it copies its name; see
+`sidebar-flyout-link-click` in `pull-request-conversations.md` for the PR link's
+click. With the flag off, the funnel sits on the Sessions header and
 offers Owner and Archived only.
 
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
@@ -1862,8 +1874,8 @@ feature overrides cannot enable unavailable ticket routes.
   runner; a child bound to a runner of its own still tears it down.
 - **`stop`, `side-chat-lifecycle`, hosted side chats (own environment):**
   `tests/e2e_ui/sessions/test_stop_side_chats.py::test_stop_session_stops_hosted_side_chats`
-  drives both desktop sidebar menus and the mobile long-press menu with a real
-  host. Side chats share their parent's runner. Closing one leaves its parent
+  drives the desktop row's actions menu and the mobile long-press menu with a
+  real host. Side chats share their parent's runner. Closing one leaves its parent
   and sibling working; stopping the parent stops that shared runner and keeps
   all histories. An unrelated session stays online, and a new side chat
   relaunches its parent before both share the replacement runner.

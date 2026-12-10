@@ -36,6 +36,7 @@ class UvicornTunnelKwargs(TypedDict):
     ws_max_size: int
     ws_ping_interval: float
     ws_ping_timeout: float
+    timeout_keep_alive: int
 
 
 def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
@@ -60,4 +61,6 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
         ws_max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         ws_ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         ws_ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+        # Outlast httpx's 5 s idle expiry so pooled requests do not race a server close.
+        timeout_keep_alive=75,
     )

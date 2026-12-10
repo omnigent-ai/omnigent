@@ -71,3 +71,19 @@ where React's `setState` throws `window is not defined`. Both `dist/index.mjs` a
 1.2.2, the latest release when the patch was written, has the same code. On an upgrade, redo
 the patch for the new version, or drop it once upstream clears the previous timer.
 `components/ui/hover-card.test.tsx` fails if a version bump drops the fix.
+
+## `streamdown@2.5.0`
+
+Backports the element re-render fix from streamdown 2.6.0
+(vercel/streamdown commit `89c687789aebe46469c6597e34657146763acaa7`). Upstream memoizes
+each Markdown element on its `className` and source position alone and ignores its children.
+An edit that keeps every touched element's line and column, such as one hash replaced by
+another, leaves the old text on screen. A list or table whose bounds stay the same also
+keeps every stale row inside it. The patch compares every prop except `node` with
+`Object.is` for all element components, and the code component also compares the fence's
+`metastring`. Only `dist/chunk-BO2N2NFS.js` is patched; the block-level memo still skips
+blocks whose source is unchanged.
+
+Drop the patch when upgrading to streamdown 2.6.0 or later. `ai-elements/message.test.tsx`
+("renders the new text of … edited in place") and both `PullRequestDetails.test.tsx`
+description-save tests fail if a version bump drops the fix without upstream's.

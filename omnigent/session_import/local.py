@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Sequence
+from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping, Sequence
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
@@ -23,6 +23,12 @@ from omnigent.harnesses.claude_native.bridge import (
     RESUME_COPY_MARKER_SUFFIX,
     ClaudeTranscriptItem,
     read_transcript_items_from_offset,
+)
+from omnigent.harnesses.claude_native.compaction_snapshot import (
+    PreservedCompactionSnapshot,
+    compaction_summary_boundary,
+    preserved_compaction_snapshot,
+    read_transcript_records,
 )
 from omnigent.harnesses.codex_native.bridge import bridge_root
 from omnigent.harnesses.kimi_native.credentials import resolve_user_kimi_home
@@ -546,22 +552,99 @@ def _claude_native_title(transcript_path: Path) -> str | None:
 
 
 def _items_from_last_compaction(
-    items: Sequence[ClaudeTranscriptItem],
+    items: Sequence[ClaudeTranscriptItem], transcript_path: Path
 ) -> Sequence[ClaudeTranscriptItem]:
-    """Slice ``items`` from the last compaction summary onward.
+    """Slice ``items`` to what the agent still sees after its last compaction.
 
     Claude flags the continuation summary it writes after compacting its own
     context with ``is_compact_summary`` — the durable compaction boundary (see
     :mod:`omnigent.harnesses.claude_native.bridge`). The live agent resumes from
-    that summary, not the full transcript, so keeping the summary and everything
-    after it mirrors the agent's working context. Returns ``items`` unchanged
-    when the transcript was never compacted.
+    that summary, then the recent turns the compaction kept outside it, not from
+    the full transcript. Keeping those, in that order, and everything after them
+    mirrors the agent's working context. Returns ``items`` unchanged when the
+    transcript was never compacted.
     """
     last = None
     for index, item in enumerate(items):
         if item.is_compact_summary:
             last = index
-    return items if last is None else items[last:]
+    if last is None:
+        return items
+    kept = _claude_kept_record_uuids(transcript_path, items[last])
+    if not kept:
+        return items[last:]
+    by_record: dict[str, list[ClaudeTranscriptItem]] = {uid: [] for uid in kept}
+    for item in items[:last]:
+        group = by_record.get(_claude_record_uuid(item))
+        if group is not None:
+            group.append(item)
+    retained = [item for uid in kept for item in by_record[uid]]
+    return [items[last], *retained, *items[last + 1 :]]
+
+
+def _claude_record_uuid(item: ClaudeTranscriptItem) -> str:
+    """Return the uuid of the transcript record ``item`` was parsed from."""
+    return item.source_id.partition(":")[0]
+
+
+def _claude_kept_record_uuids(transcript_path: Path, summary: ClaudeTranscriptItem) -> list[str]:
+    """Return the records a compaction kept outside ``summary``, in its snapshot's order."""
+    summary_uuid = _claude_record_uuid(summary)
+    try:
+        snapshot = _claude_preserved_snapshot(
+            _claude_compaction_records(transcript_path), summary_uuid
+        )
+    except ValueError as exc:
+        _logger.warning(
+            "Claude compaction metadata is incomplete (%s); importing from its summary on", exc
+        )
+        return []
+    if snapshot is None:
+        return []
+    return [uid for uid, _ in snapshot.entries if uid != summary_uuid]
+
+
+def _claude_compaction_records(transcript_path: Path) -> dict[str, dict[str, object]]:
+    """Read the transcript records a compaction snapshot can draw on.
+
+    Most compactions name no kept turns, so unless a line mentions the metadata that
+    names them, only summaries, boundaries and attachments are read. Large transcripts
+    reach this path, so their turns aren't held a second time.
+    """
+    with transcript_path.open("rb") as transcript:
+        names_kept_turns = any(
+            b'"preservedMessages"' in line or b'"preservedSegment"' in line for line in transcript
+        )
+    if names_kept_turns:
+        # ponytail: holds every record when a compaction names kept turns; read only the
+        # named ones if peak memory on huge transcripts becomes a problem.
+        return read_transcript_records(transcript_path, skip_undecodable=True)
+    return read_transcript_records(
+        transcript_path,
+        skip_undecodable=True,
+        keep=lambda record: (
+            record.get("isCompactSummary") is True
+            or record.get("type") in ("system", "attachment")
+        ),
+    )
+
+
+def _claude_preserved_snapshot(
+    records: Mapping[str, dict[str, object]], summary_uuid: str
+) -> PreservedCompactionSnapshot | None:
+    """Return the summary and the turns its compaction kept, or ``None`` if it names none.
+
+    :raises ValueError: When the compaction names kept turns the transcript can't supply.
+    """
+    summary = records.get(summary_uuid)
+    boundary = None if summary is None else compaction_summary_boundary(records, summary)
+    metadata = None if boundary is None else boundary.get("compactMetadata")
+    if not isinstance(metadata, dict) or not metadata.keys() & {
+        "preservedMessages",
+        "preservedSegment",
+    }:
+        return None
+    return preserved_compaction_snapshot(records, summary_uuid)
 
 
 def _claude_import_item_data(item: ClaudeTranscriptItem) -> dict[str, object]:
@@ -610,7 +693,7 @@ def load_claude_session(
     # docs/session-compaction.md.
     source_items: Sequence[ClaudeTranscriptItem] = parsed.items
     if _exceeds_compaction_trim_size(transcript_path):
-        source_items = _items_from_last_compaction(parsed.items)
+        source_items = _items_from_last_compaction(parsed.items, transcript_path)
     items = tuple(
         NewConversationItem(
             type=item.item_type,
@@ -629,6 +712,7 @@ def load_claude_session(
         workspace=_claude_workspace(transcript_path),
         items=items,
         native_title=_claude_native_title(transcript_path),
+        trimmed=len(source_items) < len(parsed.items),
     )
 
 
@@ -1101,16 +1185,17 @@ def load_codex_session(
     items, workspace = _codex_items_from_records(
         chain(inherited, [] if first is None else [first], own_records)
     )
-    items = _codex_items_within_import_cap(items)
-    if not items:
+    capped = _codex_items_within_import_cap(items)
+    if not capped:
         raise SessionImportNotFoundError(f"Codex session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="codex",
         external_session_id=session_id,
         workspace=workspace,
-        items=tuple(items),
+        items=tuple(capped),
         native_title=_codex_native_title(home, session_id, thread_row),
         archived=_codex_thread_archived(home, thread_row, rollout_path),
+        trimmed=len(capped) < len(items),
     )
 
 

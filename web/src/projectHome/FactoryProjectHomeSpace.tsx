@@ -14,16 +14,22 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { useViewerId } from "@/hooks/useViewerId";
 import { SpaceView } from "@/spaces/ui/SpaceView";
 import { SPACES_KEY, isSpaceUnavailable, useSpace } from "@/spaces/ui/spaceQueries";
 
 export function FactoryProjectHomeSpace({
+  projectId,
+  projectName,
   spaceId,
   active,
   unlinking = false,
   onChangeSpace,
   onUnlink,
 }: {
+  /** The project whose Home this is; the space may read its tickets. */
+  projectId: string;
+  projectName: string;
   spaceId: string;
   active: boolean;
   unlinking?: boolean;
@@ -35,6 +41,7 @@ export function FactoryProjectHomeSpace({
   if (active && !opened) setOpened(true);
 
   const queryClient = useQueryClient();
+  const viewerId = useViewerId();
   const space = useSpace(opened ? spaceId : null, { watch: active });
   const [refreshing, setRefreshing] = useState(false);
 
@@ -109,6 +116,9 @@ export function FactoryProjectHomeSpace({
         space={space.data}
         onReloadSpace={reloadSpace}
         toolbarTarget={null}
+        ticketsProject={{ id: projectId, name: projectName }}
+        ticketsViewerId={viewerId}
+        ticketsActive={active}
         renderToolbar={(commentsButton) => (
           <>
             <span className="min-w-0 truncate text-sm font-medium text-foreground">
