@@ -79,7 +79,9 @@ describe("SessionTitleInstructionsControl", () => {
     fireEvent.click(screen.getByTestId("session-title-instructions-save"));
 
     await waitFor(() => expect(saveMock).toHaveBeenCalledWith("Use French titles."));
-    await waitFor(() => expect(screen.getByTestId("session-title-instructions-save")).toBeEnabled());
+    await waitFor(() =>
+      expect(screen.getByTestId("session-title-instructions-save")).toBeEnabled(),
+    );
     expect(toast.error).not.toHaveBeenCalled();
     expect(toast.success).not.toHaveBeenCalled();
   });
