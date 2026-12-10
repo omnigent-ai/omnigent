@@ -734,24 +734,68 @@ async def test_a_new_tab_opens_blank_or_at_its_address_and_is_shown() -> None:
     await _finish(viewer, task)
 
 
-async def test_a_new_tab_shown_but_slow_to_report_stays_open(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("action", ["new_tab", "close_background", "select_tab", "close_shown"])
+async def test_an_action_that_took_effect_reports_no_failure_when_its_report_is_slow(
+    monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
     monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.2)
-    chrome = _FakeChrome(created_id="page-2")
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE, _THIRD_PAGE], created_id="new-1")
     viewer, task = await _start(chrome)
-    # The new tab is attached and streaming; only its state report never comes back.
+    viewer.say(type="select_tab", id="page-2")
+    await poll_until_async(lambda: _attached_targets(chrome)[-1] == "page-2", timeout_s=5)
+    await _settle()
+    # Each action takes effect; only the state report after it never comes back.
     chrome.unanswered = {"Page.getNavigationHistory"}
 
-    viewer.say(type="new_tab")
-    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
-    chrome.emit("Page.screencastFrame", _screencast_frame(), session_id="session-2")
+    if action == "new_tab":
+        viewer.say(type="new_tab")
+        done = lambda: _attached_targets(chrome)[-1] == "new-1"  # noqa: E731
+    elif action == "close_background":
+        viewer.say(type="close_tab", id="page-3")
+        done = lambda: chrome.sent("Target.closeTarget")  # noqa: E731
+    elif action == "select_tab":
+        viewer.say(type="select_tab", id="page-3")
+        done = lambda: _attached_targets(chrome)[-1] == "page-3"  # noqa: E731
+    else:
+        viewer.say(type="close_tab", id="page-2")
+        done = lambda: chrome.sent("Target.closeTarget")  # noqa: E731
+    await poll_until_async(done, timeout_s=5)
+    await asyncio.sleep(0.5)
+    chrome.emit(
+        "Page.screencastFrame", _screencast_frame(), session_id=f"session-{chrome._attached}"
+    )
     await poll_until_async(lambda: viewer.frames, timeout_s=5)
 
     assert not task.done()
-    assert chrome.sent("Target.closeTarget") == []
-    assert _attached_targets(chrome) == ["page-1", "page-2"]
-    assert viewer.of_type("notice")[-1]["message"] == "The browser is taking a while to respond."
+    assert viewer.of_type("notice") == []
+    if action == "new_tab":
+        # Kept open: the stream shows it.
+        assert chrome.sent("Target.closeTarget") == []
+    if action == "close_shown":
+        # The tab before it took the stream, and nothing after it or new was tried.
+        assert _attached_targets(chrome) == ["page-1", "page-2", "page-1"]
+        assert chrome.sent("Target.createTarget") == []
+        assert chrome.sent("Target.closeTarget") == [{"targetId": "page-2"}]
+    await _finish(viewer, task)
+
+
+async def test_a_new_tab_that_fails_to_set_up_is_closed_again() -> None:
+    chrome = _FakeChrome(created_id="broken")
+    viewer, task = await _start(chrome)
+    chrome.refused = {"Page.startScreencast"}
+
+    viewer.say(type="new_tab")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+
+    assert chrome.sent("Target.closeTarget") == [{"targetId": "broken"}]
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": "The browser didn't accept that. Try again.",
+            "failed_tab_action": "new_tab",
+        }
+    ]
+    assert not task.done()
     await _finish(viewer, task)
 
 
@@ -781,11 +825,16 @@ async def test_closing_a_background_tab_leaves_the_shown_one() -> None:
     viewer, task = await _start(chrome)
 
     viewer.say(type="close_tab", id="page-2")
+    # A tab being closed can't be picked or closed again, and an unknown one isn't closed.
+    viewer.say(type="select_tab", id="page-2")
+    viewer.say(type="close_tab", id="page-2")
     viewer.say(type="close_tab", id="unknown")
+    await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
     await _settle()
 
     assert chrome.sent("Target.closeTarget") == [{"targetId": "page-2"}]
     assert _attached_targets(chrome) == ["page-1"]
+    assert _picker(viewer) == ["page-1"]
     chrome.emit("Target.targetDestroyed", {"targetId": "page-2"}, in_page=False)
     await _settle()
     assert not task.done()
@@ -902,19 +951,27 @@ async def test_a_close_chrome_cannot_finish_leaves_the_tab_listed() -> None:
     await _finish(viewer, task)
 
 
-async def test_a_tab_being_closed_cannot_be_selected_or_closed_again() -> None:
+async def test_a_close_chrome_never_answers_leaves_the_tab_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.2)
     chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
     viewer, task = await _start(chrome)
+    chrome.unanswered = {"Target.closeTarget"}
 
     viewer.say(type="close_tab", id="page-2")
-    viewer.say(type="select_tab", id="page-2")
-    viewer.say(type="close_tab", id="page-2")
-    await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
-    await _settle()
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
 
-    assert chrome.sent("Target.closeTarget") == [{"targetId": "page-2"}]
-    assert _attached_targets(chrome) == ["page-1"]
-    assert _picker(viewer) == ["page-1"]
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": "The browser is taking a while to respond.",
+            "failed_tab_action": "close_tab",
+            "tab_id": "page-2",
+        }
+    ]
+    assert _picker(viewer) == ["page-1", "page-2"]
+    assert not task.done()
     await _finish(viewer, task)
 
 
@@ -1217,6 +1274,19 @@ async def test_a_new_tab_another_session_claims_never_gets_the_address(tmp_path:
         "session-b": ["taken-1"],
     }
     await _finish(viewer, task)
+
+
+async def test_losing_every_new_tab_while_attaching_ends_before_ready(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    chrome = _FakeChrome(targets=[])
+    taken = [f"taken-{n}" for n in range(1, 4)]
+    _created_tabs_claimed_by(chrome, state_file, "session-b", taken, set(taken))
+    viewer, task = await _start(chrome, ownership=TabOwnership("session-a", state_file))
+
+    with pytest.raises(ChromeBrowserError) as ended:
+        await asyncio.wait_for(task, timeout=2)
+    assert ended.value.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE
+    assert viewer.of_type("ready") == []
 
 
 async def test_losing_every_new_tab_to_other_sessions_keeps_the_stream(tmp_path: Path) -> None:

@@ -853,8 +853,9 @@ class ChromeBrowserSession:
     async def _send_state(self) -> None:
         try:
             history = await self._page("Page.getNavigationHistory")
-        except CdpCommandError:
-            # The page is between documents; the navigation's next event sends state.
+        except (CdpCommandError, TimeoutError):
+            # The page is between documents, or slow to say; its next event sends state. A
+            # report failing after an action took effect mustn't read as the action failing.
             return
         entries = history.get("entries", [])
         index = history.get("currentIndex", 0)
@@ -1179,6 +1180,9 @@ class ChromeBrowserSession:
                 if await self._attach(target_id):
                     return
             except (CdpCommandError, TimeoutError):
+                # Shown already, and only what followed failed: it stays.
+                if self._target_id == target_id:
+                    return
                 # E.g. the tab closed meanwhile; the next one may still do.
                 continue
         if not await self._show_new_tab():

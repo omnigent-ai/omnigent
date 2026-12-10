@@ -105,6 +105,10 @@ describe("parseServerMessage", () => {
     expect(
       parseServerMessage('{"type":"notice","message":"no","failed_tab_action":"zoom"}'),
     ).toEqual({ type: "notice", message: "no" });
+    // A new tab that didn't open has no tab yet.
+    expect(
+      parseServerMessage('{"type":"notice","message":"no","failed_tab_action":"new_tab"}'),
+    ).toEqual({ type: "notice", message: "no", failed: { action: "new_tab" } });
     expect(parseServerMessage('{"type":"future"}')).toBeNull();
     expect(parseServerMessage("not json")).toBeNull();
   });
