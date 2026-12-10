@@ -1015,7 +1015,10 @@ export function FactoryTicketBoard({
   const actions: TicketActions = actionsAvailable
     ? {
         ...chosenActions,
-        owner: ownerSupported && ownerScopeMatches && ownerAllowed ? chosenOwner?.ids : undefined,
+        owner:
+          ownerSupported && ownerScopeMatches && ownerAllowed
+            ? chosenOwner?.ids.slice().sort()
+            : undefined,
         onUnsupportedOwnerFilter: () => {
           if (!chosenOwner || ownerSelection.current !== chosenOwner) return;
           const next = { ...chosenOwner, ids: chosenOwner.ids.slice(0, 1), limited: true };
@@ -1154,7 +1157,7 @@ export function FactoryTicketBoard({
               viewerId={viewerId}
               needs={actions.needs}
               onNeedsChange={(needs) => setChosenActions((current) => ({ ...current, needs }))}
-              ownerIds={typeof actions.owner === "string" ? [actions.owner] : (actions.owner ?? [])}
+              ownerIds={actions.owner ? (chosenOwner?.ids ?? []) : []}
               onOwnerChange={(ids) =>
                 setChosenOwner(ids.length ? { projectId, viewerId, ids } : null)
               }

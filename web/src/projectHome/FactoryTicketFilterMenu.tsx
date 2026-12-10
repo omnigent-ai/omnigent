@@ -134,9 +134,7 @@ export function TicketFilterMenu({
   const toggle: FilterMenuToggle = (category, option) => {
     if (category === owner.id)
       onOwnerChange(
-        ownerIds.includes(option)
-          ? ownerIds.filter((id) => id !== option)
-          : [...ownerIds, option].sort(),
+        ownerIds.includes(option) ? ownerIds.filter((id) => id !== option) : [...ownerIds, option],
       );
     // The server takes one ask filter, so picking the other replaces it.
     else onNeedsChange(needs === option ? undefined : (option as TicketNeeds));

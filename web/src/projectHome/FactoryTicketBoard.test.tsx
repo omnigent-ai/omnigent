@@ -6627,7 +6627,7 @@ describe("Factory board groups", () => {
         .map(({ path }) => new URL(path, "http://localhost").searchParams.getAll("owner"));
     expect(refreshOwners(filteredRefresh).length).toBeGreaterThan(0);
     for (const owners of refreshOwners(filteredRefresh)) {
-      expect(owners.slice().sort()).toEqual([firstOwner, secondOwner].sort());
+      expect(owners).toEqual([firstOwner, secondOwner].sort());
     }
     const assertUnsupportedOwner = async (mode: "missing" | "different") => {
       ownerEcho = mode;
@@ -6664,6 +6664,22 @@ describe("Factory board groups", () => {
     });
     expect(refreshOwners(clearedRefresh).length).toBeGreaterThan(0);
     expect(refreshOwners(clearedRefresh).every((owners) => owners.length === 0)).toBe(true);
+    await toggleFilter("Owner", "Yours");
+    ownerEcho = "missing";
+    await toggleFilter("Owner", "No owner");
+    await screen.findByText(
+      "This server can filter by one owner at a time. Kept the first selected owner.",
+    );
+    const fallbackRefresh = recorded.length;
+    await act(async () => {
+      await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
+    });
+    expect(refreshOwners(fallbackRefresh).length).toBeGreaterThan(0);
+    expect(refreshOwners(fallbackRefresh).every((owners) => owners.join() === identity.owner)).toBe(
+      true,
+    );
+    ownerEcho = "valid";
+    await toggleFilter("Owner", "Yours");
     await toggleFilter("Owner", `Sam ${firstOwner}`);
     groups = [];
     await act(async () => {
